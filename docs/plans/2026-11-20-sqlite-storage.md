@@ -2355,12 +2355,15 @@ What the slice adds, by crate:
 
 What it proves, on synthetic sources only (a 1.0 directory with one template): the dry run and the real import
 share one check and one refusal set (the dry run checks the source only and does not open the destination's database, so a later resume can still refuse it); a dry run, or a refusal, creates nothing and leaves an existing
-destination byte-identical; an existing destination reached through an aliased parent resumes, and a missing parent of an explicit destination refuses with exit 2 and creates nothing, the data home included; a source's bytes, inodes, modes and write times survive every mode; a template
+destination byte-identical, with entries, sizes, modes, ownership, device and inode identity, link counts,
+and modification and change times preserved. Access times of source and destination are excluded, including
+for `--resume` dry runs and refusals ([ADR 0025](../decisions/0025-import-access-times.md)); no timestamp is
+restored to hide a change. An existing destination reached through an aliased parent resumes, and a missing parent of an explicit destination refuses with exit 2 and creates nothing, the data home included; a source's bytes, inodes, modes and write times survive every mode; a template
 row, its manifest row and the progress record commit or roll back together, including on a conflict; a resume
 checks every retained hash before it admits a new row, and refuses a changed or missing source; a SIGTERM
 that arrives while the writer is blocked waits for the writer and for both guards to drain; an explicit
 `ORCH_DATA_DIR` never creates a data home inside the source, and a destination that is a symbolic link is
-refused without touching its metadata. Linux only.
+refused without changing its non-access-time metadata. Linux only.
 
 Not proven, and carried by T21 unchanged: every other family and its order; `config.yml`,
 `state.json`, events, attachments and the large-body registration of T11; R121 and R125; completion and the
