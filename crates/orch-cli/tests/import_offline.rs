@@ -195,7 +195,8 @@ fn missing_destination_below_a_source_alias_is_refused_before_creation() {
     assert!(!root.path().join("source/ordinary/new-data-home").exists());
 }
 
-// Capture bytes and metadata without changing file or directory atime.
+// Capture bytes and non-access-time metadata; retain the O_NOATIME observer.
+// Ordinary source or destination reads may advance atime (ADR 0025).
 #[cfg(target_os = "linux")]
 fn snapshot(root: &Path) -> std::collections::BTreeMap<std::path::PathBuf, (Vec<u8>, Vec<i128>)> {
     use std::io::Read;
@@ -241,8 +242,6 @@ fn snapshot(root: &Path) -> std::collections::BTreeMap<std::path::PathBuf, (Vec<
             m.uid() as i128,
             m.gid() as i128,
             m.size() as i128,
-            m.atime() as i128,
-            m.atime_nsec() as i128,
             m.mtime() as i128,
             m.mtime_nsec() as i128,
             m.ctime() as i128,
@@ -253,6 +252,33 @@ fn snapshot(root: &Path) -> std::collections::BTreeMap<std::path::PathBuf, (Vec<
     let mut out = std::collections::BTreeMap::new();
     walk(root, root, &mut out);
     out
+}
+
+// An unrelated reader may advance atime without changing the import destination.
+#[test]
+#[cfg(target_os = "linux")]
+fn destination_snapshot_allows_access_time_changes_but_preserves_write_times() {
+    use std::os::unix::fs::MetadataExt;
+    use std::time::{Duration, SystemTime};
+    let root = tempfile::tempdir().unwrap();
+    let payload = root.path().join("payload");
+    std::fs::write(&payload, [0, 255, 1, 2]).unwrap();
+    for path in [root.path(), payload.as_path()] {
+        std::fs::File::open(path)
+            .unwrap()
+            .set_times(
+                std::fs::FileTimes::new()
+                    .set_accessed(SystemTime::UNIX_EPOCH + Duration::from_secs(1)),
+            )
+            .unwrap();
+    }
+    let before = snapshot(root.path());
+    std::fs::read_dir(root.path()).unwrap().count();
+    assert_eq!(std::fs::read(&payload).unwrap(), [0, 255, 1, 2]);
+    for path in [root.path(), payload.as_path()] {
+        assert_ne!(std::fs::metadata(path).unwrap().atime(), 1);
+    }
+    assert_eq!(snapshot(root.path()), before);
 }
 
 // Old atime makes an ordinary directory enumeration observable even on relatime.
@@ -343,8 +369,17 @@ fn snapshots_and_cli_refusals_preserve_old_destination_directory_and_file_timest
             "refusal must preserve the entire destination"
         );
         assert_eq!(
-            paths.iter().map(|path| times(path)).collect::<Vec<_>>(),
+            paths
+                .iter()
+                .map(|path| {
+                    let t = times(path);
+                    (t.2, t.3, t.4, t.5)
+                })
+                .collect::<Vec<_>>(),
             before
+                .iter()
+                .map(|t| (t.2, t.3, t.4, t.5))
+                .collect::<Vec<_>>()
         );
     }
 }
@@ -376,18 +411,7 @@ fn source_bytes_inodes_modes_and_write_times_survive_dry_run_import_resume_and_r
         "synthetic legacy\n",
     )
     .unwrap();
-    fn source_snapshot(
-        root: &Path,
-    ) -> std::collections::BTreeMap<std::path::PathBuf, (Vec<u8>, Vec<i128>)> {
-        let mut result = snapshot(root);
-        // Reading a source can advance kernel atime; never restore it by writing.
-        for (_, times) in result.values_mut() {
-            times[7] = 0;
-            times[8] = 0;
-        }
-        result
-    }
-    let before = source_snapshot(&root.path().join("source"));
+    let before = snapshot(&root.path().join("source"));
     for args in [&["--dry-run"][..], &[][..], &["--resume"][..]] {
         let output = run(root.path(), args);
         assert_eq!(
@@ -395,13 +419,13 @@ fn source_bytes_inodes_modes_and_write_times_survive_dry_run_import_resume_and_r
             Some(if args.contains(&"--dry-run") { 0 } else { 1 }),
             "{output:?}"
         );
-        assert_eq!(source_snapshot(&root.path().join("source")), before);
+        assert_eq!(snapshot(&root.path().join("source")), before);
     }
     std::fs::write(root.path().join("source/.orchestry/config.yml"), "null").unwrap();
-    let injected = source_snapshot(&root.path().join("source"));
+    let injected = snapshot(&root.path().join("source"));
     for args in [&["--resume", "--dry-run"][..], &["--resume"][..]] {
         assert_eq!(run(root.path(), args).status.code(), Some(2));
-        assert_eq!(source_snapshot(&root.path().join("source")), injected);
+        assert_eq!(snapshot(&root.path().join("source")), injected);
     }
 }
 
@@ -692,14 +716,7 @@ fn explicit_destination_never_initializes_an_unused_home_in_the_source() {
     let source = root.path().join("source");
     let home = source.join(".orchestry/unused-data-home");
     let destination = root.path().join("explicit-destination");
-    let observe = || {
-        let mut rows = snapshot(&source);
-        for (_, metadata) in rows.values_mut() {
-            metadata[7] = 0;
-            metadata[8] = 0;
-        }
-        rows
-    };
+    let observe = || snapshot(&source);
     let before = observe();
     for args in [&["--dry-run"][..], &[][..], &["--resume"][..]] {
         let output = command_at_home(root.path(), args, &home)
@@ -721,7 +738,7 @@ fn explicit_destination_never_initializes_an_unused_home_in_the_source() {
 
 #[test]
 #[cfg(target_os = "linux")]
-fn refused_destination_symlink_preserves_even_its_read_time() {
+fn refused_destination_symlink_preserves_its_non_access_time_metadata() {
     use std::os::unix::fs::MetadataExt;
     let root = fixture();
     assert_eq!(run(root.path(), &[]).status.code(), Some(1));
@@ -743,8 +760,6 @@ fn refused_destination_symlink_preserves_even_its_read_time() {
             m.dev(),
             m.ino(),
             m.mode(),
-            m.atime(),
-            m.atime_nsec(),
             m.mtime(),
             m.mtime_nsec(),
             m.ctime(),

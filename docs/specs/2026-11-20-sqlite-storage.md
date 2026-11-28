@@ -4984,10 +4984,13 @@ the target, and "Not yet built" lists what is missing.
   waits for the receipt of a batch the writer has admitted, closes the writer and only then releases both
   locks. Before the first write that is exit 2; after it, exit 1.
 - The source is never written, and the command creates nothing it does not use: the tests compare bytes,
-  inodes, modes and write times before and after a dry run, an import, a resume and each refusal (access times of
-  the source are excluded because reading it advances them), and show that an explicit destination leaves an
-  unused data home inside the source uncreated. A refused destination that is itself a symbolic link keeps even
-  its own access time; a link above an absent destination is not covered by that test (see "Destination").
+  inodes, modes and write times before and after a dry run, an import, a resume and each refusal. A dry run or
+  refusal, including `--resume`, preserves destination bytes, entries, sizes, modes, ownership, device and inode
+  identity, link counts, and modification and change times. Source and destination access times are excluded:
+  ordinary reads may advance them ([ADR 0025](../decisions/0025-import-access-times.md), owner decision 2026-11-28).
+  No timestamp is restored to hide a change. An explicit destination leaves an unused data home inside the
+  source uncreated. A refused destination that is itself a symbolic link keeps its non-access-time metadata;
+  a link above an absent destination is not covered by that test (see "Destination").
 
 Not yet built, so that no reader takes this slice for the importer of R64 to R70, R99 and R112: every family
 but templates (tasks, agents, goals, teams, messages, context, runs, run events, attachments, `config.yml`
