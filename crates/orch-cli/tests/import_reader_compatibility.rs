@@ -113,6 +113,53 @@ fn snapshot(root: &Path, source: bool) -> Snapshot {
     out
 }
 
+// Keep every byte and metadata check, but do not print whole file contents on
+// failure: a boundary fixture can contain millions of JSON nodes and overwhelm
+// the gate's bounded evidence exporter before it can retain the assertion.
+#[track_caller]
+fn assert_snapshot_eq(actual: Snapshot, expected: &Snapshot, tree: &str, args: &[&str]) {
+    assert_eq!(
+        actual.keys().collect::<Vec<_>>(),
+        expected.keys().collect::<Vec<_>>(),
+        "{tree} snapshot entries changed after {args:?}"
+    );
+    for (path, (bytes, metadata)) in &actual {
+        let (before_bytes, before_metadata) = &expected[path];
+        assert!(
+            bytes == before_bytes,
+            "{tree} snapshot bytes changed at {path:?} after {args:?} ({} -> {} bytes)",
+            before_bytes.len(),
+            bytes.len()
+        );
+        assert_eq!(
+            metadata, before_metadata,
+            "{tree} snapshot metadata changed at {path:?} after {args:?}"
+        );
+    }
+}
+
+#[test]
+fn snapshot_byte_failure_identifies_the_path_without_dumping_boundary_input() {
+    let root = fixture();
+    put(root.path(), "tasks/_index.json", vec![b'0'; 2_000_000]);
+    let before = snapshot(&root.path().join("source"), true);
+    let mut after = before.clone();
+    after
+        .get_mut(Path::new(".orchestry/tasks/_index.json"))
+        .unwrap()
+        .0[0] = b'1';
+    let failure = std::panic::catch_unwind(|| {
+        assert_snapshot_eq(after, &before, "source", &["--dry-run"]);
+    })
+    .expect_err("a changed byte must refuse equality even at unchanged length");
+    let diagnostic = failure.downcast_ref::<String>().unwrap();
+    assert!(
+        diagnostic.contains("source snapshot bytes changed at \".orchestry/tasks/_index.json\"")
+    );
+    assert!(diagnostic.contains("--dry-run"));
+    assert!(diagnostic.len() < 512, "{diagnostic}");
+}
+
 #[test]
 fn repeated_snapshots_preserve_stale_directory_access_time() {
     use std::time::{Duration, SystemTime};
@@ -163,8 +210,18 @@ fn refusal_parity(root: &Path, existing: bool) -> Value {
         let value = run(root, args, 2);
         assert_eq!(value["imported"], 0);
         assert_eq!(value["unfinished"], false);
-        assert_eq!(snapshot(&root.join("source"), true), source);
-        assert_eq!(snapshot(&root.join("data"), false), destination);
+        assert_snapshot_eq(
+            snapshot(&root.join("source"), true),
+            &source,
+            "source",
+            args,
+        );
+        assert_snapshot_eq(
+            snapshot(&root.join("data"), false),
+            &destination,
+            "destination",
+            args,
+        );
         if !existing {
             assert!(!root.join("data").exists());
         }
