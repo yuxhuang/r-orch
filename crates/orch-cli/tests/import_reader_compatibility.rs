@@ -113,6 +113,137 @@ fn snapshot(root: &Path, source: bool) -> Snapshot {
     out
 }
 
+// Keep every byte and metadata check, but do not print whole file contents on
+// failure: a boundary fixture can contain millions of JSON nodes and overwhelm
+// the gate's bounded evidence exporter before it can retain the assertion.
+#[track_caller]
+fn assert_snapshot_eq(actual: Snapshot, expected: &Snapshot, tree: &str, args: &[&str]) {
+    assert!(
+        actual.keys().eq(expected.keys()),
+        "{tree} snapshot entries changed after {args:?}: {} -> {}; first added {:?}; first missing {:?}",
+        expected.len(),
+        actual.len(),
+        actual.keys().find(|path| !expected.contains_key(*path)),
+        expected.keys().find(|path| !actual.contains_key(*path))
+    );
+    // Keep the diagnostic names in the same order as snapshot's metadata vector.
+    const FIELDS: [&str; 13] = [
+        "device",
+        "inode",
+        "mode",
+        "links",
+        "uid",
+        "gid",
+        "size",
+        "atime",
+        "atime_nsec",
+        "mtime",
+        "mtime_nsec",
+        "ctime",
+        "ctime_nsec",
+    ];
+    for (path, (bytes, metadata)) in &actual {
+        let (before_bytes, before_metadata) = &expected[path];
+        assert!(
+            bytes == before_bytes,
+            "{tree} snapshot bytes changed at {path:?} after {args:?} ({} -> {} bytes); first differing byte {}",
+            before_bytes.len(),
+            bytes.len(),
+            bytes
+                .iter()
+                .zip(before_bytes)
+                .position(|(a, b)| a != b)
+                .unwrap_or(bytes.len().min(before_bytes.len()))
+        );
+        assert_eq!(
+            metadata,
+            before_metadata,
+            "{tree} snapshot metadata changed at {path:?} after {args:?}; field {}",
+            metadata
+                .iter()
+                .zip(before_metadata)
+                .position(|(a, b)| a != b)
+                .and_then(|index| FIELDS.get(index))
+                .copied()
+                .unwrap_or("count")
+        );
+    }
+}
+
+fn snapshot_failure(actual: Snapshot, expected: &Snapshot) -> String {
+    let failure = std::panic::catch_unwind(|| {
+        assert_snapshot_eq(actual, expected, "source", &["--dry-run"]);
+    })
+    .expect_err("a changed snapshot must refuse equality");
+    *failure.downcast::<String>().unwrap()
+}
+
+#[test]
+fn snapshot_byte_failure_identifies_the_path_without_dumping_boundary_input() {
+    let root = fixture();
+    put(root.path(), "tasks/_index.json", vec![b'0'; 2_000_000]);
+    let before = snapshot(&root.path().join("source"), true);
+    let mut after = before.clone();
+    after
+        .get_mut(Path::new(".orchestry/tasks/_index.json"))
+        .unwrap()
+        .0[0] = b'1';
+    let diagnostic = snapshot_failure(after, &before);
+    assert!(
+        diagnostic.contains("source snapshot bytes changed at \".orchestry/tasks/_index.json\"")
+    );
+    assert!(diagnostic.contains("--dry-run"));
+    assert!(diagnostic.contains("first differing byte 0"));
+    assert!(diagnostic.len() < 512, "{diagnostic}");
+}
+
+#[test]
+fn snapshot_missing_entry_failure_names_the_path_without_dumping_all_entries() {
+    let before: Snapshot = (0..2_000)
+        .map(|index| {
+            (
+                PathBuf::from(format!("entry-{index:04}")),
+                (vec![], vec![0; 13]),
+            )
+        })
+        .collect();
+    let mut after = before.clone();
+    after.remove(Path::new("entry-1000")).unwrap();
+    let diagnostic = snapshot_failure(after, &before);
+    assert!(diagnostic.contains("first missing Some(\"entry-1000\")"));
+    assert!(
+        diagnostic.len() < 512,
+        "diagnostic length: {}",
+        diagnostic.len()
+    );
+}
+
+#[test]
+fn snapshot_added_entry_failure_names_the_unexpected_path() {
+    let root = fixture();
+    let before = snapshot(&root.path().join("source"), true);
+    let mut after = before.clone();
+    after.insert(PathBuf::from("extra"), (vec![], vec![0; 13]));
+    let diagnostic = snapshot_failure(after, &before);
+    assert!(diagnostic.contains("first added Some(\"extra\")"));
+    assert!(diagnostic.len() < 512, "{diagnostic}");
+}
+
+#[test]
+fn snapshot_metadata_only_failure_names_the_changed_field() {
+    let root = fixture();
+    let before = snapshot(&root.path().join("source"), true);
+    let mut after = before.clone();
+    after
+        .get_mut(Path::new(".orchestry/templates/probe.md"))
+        .unwrap()
+        .1[2] ^= 0o100;
+    let diagnostic = snapshot_failure(after, &before);
+    assert!(diagnostic.contains("field mode"));
+    assert!(diagnostic.contains(".orchestry/templates/probe.md"));
+    assert!(diagnostic.len() < 1_024, "{diagnostic}");
+}
+
 #[test]
 fn repeated_snapshots_preserve_stale_directory_access_time() {
     use std::time::{Duration, SystemTime};
@@ -163,8 +294,18 @@ fn refusal_parity(root: &Path, existing: bool) -> Value {
         let value = run(root, args, 2);
         assert_eq!(value["imported"], 0);
         assert_eq!(value["unfinished"], false);
-        assert_eq!(snapshot(&root.join("source"), true), source);
-        assert_eq!(snapshot(&root.join("data"), false), destination);
+        assert_snapshot_eq(
+            snapshot(&root.join("source"), true),
+            &source,
+            "source",
+            args,
+        );
+        assert_snapshot_eq(
+            snapshot(&root.join("data"), false),
+            &destination,
+            "destination",
+            args,
+        );
         if !existing {
             assert!(!root.join("data").exists());
         }
@@ -553,14 +694,25 @@ fn terminal_index_open_error_is_io_and_never_an_unreadable_index() {
         };
         let write_args: &[&str] = if existing { &["--resume"] } else { &[] };
         let dry = run(root.path(), dry_args, 2);
+        assert_snapshot_eq(
+            snapshot(&root.path().join("data"), false),
+            &before,
+            "destination",
+            dry_args,
+        );
         let write = run(root.path(), write_args, 2);
+        assert_snapshot_eq(
+            snapshot(&root.path().join("data"), false),
+            &before,
+            "destination",
+            write_args,
+        );
         assert_eq!(dry["preflight"], write["preflight"]);
         assert_eq!(
             finding(&dry["preflight"], "io")["path"],
             ".orchestry/tasks/_index.json"
         );
         assert_eq!(notes(&dry["preflight"], "index_unreadable").count(), 0);
-        assert_eq!(snapshot(&root.path().join("data"), false), before);
         assert_eq!(dry["imported"], 0);
         assert_eq!(write["unfinished"], false);
         let after = fs::metadata(&index).unwrap();
