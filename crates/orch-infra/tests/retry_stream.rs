@@ -598,6 +598,72 @@ async fn sqlite_stream_preserves_existing_decoder_acceptance_of_optional_null_me
 }
 
 #[tokio::test]
+async fn sqlite_registered_size_mismatch_is_corrupt_before_any_callback() {
+    let rig = Fixture::new("sqlite");
+    rig.put("a", 1, "good".into()).await;
+    let text = "x".repeat(65_537);
+    rig.put("z", 2, text.clone()).await;
+    // Keep the manifest, object bytes/hash and disk location valid. Only the
+    // registration disagrees with the selected manifest's declared chunk size.
+    let conn = rusqlite::Connection::open(rig.objects.join("orch.db")).unwrap();
+    assert_eq!(
+        conn.execute(
+            "UPDATE blobs SET size=size+1 WHERE project_id='p' AND sha256=?1",
+            [BlobHash::of(text.as_bytes()).to_string()],
+        )
+        .unwrap(),
+        1
+    );
+    drop(conn);
+    let snapshot = rig.snapshot().await;
+    let (out, seen) = sink(format!("good{text}").into_bytes());
+    let result = snapshot
+        .read_retry_text(None, 2, out, CancellationToken::new())
+        .await;
+    {
+        let seen = seen.lock().unwrap();
+        assert_eq!((seen.rows, seen.calls, seen.bytes), (0, 0, 0));
+    }
+    assert!(matches!(result, Err(RetryStreamError::Corrupt)));
+    drop(snapshot);
+    rig.close().await;
+}
+
+#[tokio::test]
+async fn file_short_non_final_chunk_is_corrupt_before_any_callback() {
+    let rig = Fixture::new("file");
+    rig.put("a", 1, "good".into()).await;
+    let first = "x".repeat(MAX_BLOB_BYTES as usize - 1);
+    let last = "yz";
+    let text = format!("{first}{last}");
+    rig.put("z", 2, text.clone()).await;
+    // Valid UTF-8, object hashes and whole hash; total bytes still require a
+    // chunked reference. Only the non-final chunk's length is noncanonical.
+    let disk = DiskBlobStore::open(&ConfinedDir::open(&rig.objects).unwrap()).unwrap();
+    let chunks = [
+        disk.put(first.as_bytes()).unwrap().to_string(),
+        disk.put(last.as_bytes()).unwrap().to_string(),
+    ];
+    let path = rig.objects.join("state.json");
+    let mut doc: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    doc["retries"]["rows"]["z"]["error"]["chunks"] = serde_json::json!(chunks);
+    std::fs::write(path, serde_json::to_vec(&doc).unwrap()).unwrap();
+    let snapshot = rig.snapshot().await;
+    let (out, seen) = sink(format!("good{text}").into_bytes());
+    let result = snapshot
+        .read_retry_text(None, 2, out, CancellationToken::new())
+        .await;
+    {
+        let seen = seen.lock().unwrap();
+        assert_eq!((seen.rows, seen.calls, seen.bytes), (0, 0, 0));
+    }
+    assert!(matches!(result, Err(RetryStreamError::Corrupt)));
+    drop(snapshot);
+    rig.close().await;
+}
+
+#[tokio::test]
 async fn valid_objects_still_require_the_whole_hash_and_utf8_to_verify() {
     for defect in 0..3 {
         let kind = if defect == 2 { "file" } else { "sqlite" };
