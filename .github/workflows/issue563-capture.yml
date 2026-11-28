@@ -65,8 +65,9 @@ jobs:
           # Only the fixed source and locked dependencies are built. The list is also
           # nextest's reusable binary metadata, so later invocations cannot rebuild.
           with (out/'binaries.json').open('w') as f:
-              subprocess.run(['cargo','nextest','list','--locked','-p','orch-cli','--test','import_reader_compatibility','-E',expr,'--message-format','json'],stdout=f,check=True,timeout=1800)
-          metadata=json.loads((out/'binaries.json').read_text())
+              subprocess.run(['cargo','nextest','list','--locked','-p','orch-cli','--test','import_reader_compatibility','-E',expr,'--list-type','binaries-only','--message-format','json'],stdout=f,check=True,timeout=1800)
+          metadata=json.loads(subprocess.check_output(['cargo','nextest','list','--binaries-metadata',str(out/'binaries.json'),'-E',expr,'--message-format','json'],text=True,timeout=120))
+          (out/'selected-tests.json').write_text(json.dumps(metadata,indent=2)+'\n')
           selected=[]
           for suite in metadata['rust-suites'].values():
               for name, case in suite['testcases'].items():
