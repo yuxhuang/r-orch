@@ -197,10 +197,12 @@ For a source refusal it compares the complete preflight report between dry-run a
 writing modes, checks exit 2, zero imported batches and `unfinished: false`, and observes
 source bytes, inventory, inodes, modes, link counts and write times. It tests both an absent
 destination and a native destination seeded by a real template import; a refused resume
-must preserve the destination's bytes, inventory and all observed metadata, including
-access time; the observer uses `O_NOATIME` for file reads and directory descriptor
-enumeration. Source access time is excluded because reading may advance it. No timestamp
-is restored to hide a change.
+must preserve the destination's bytes, inventory, device and inode identity, sizes, modes,
+link counts, ownership, and modification and change times. Access time is excluded for both
+source and destination: ordinary reads may advance it. This applies to refusals and dry runs,
+including `--resume`, under the [owner's access-time decision](../decisions/0025-import-access-times.md).
+The observer still uses `O_NOATIME` for file reads and directory descriptor enumeration.
+No timestamp is restored to hide a change.
 
 | Vectors | Command test |
 |---|---|
