@@ -20,6 +20,10 @@ pub(super) struct DiagnosticPage {
     pub(super) output: VerifiedDiagnosticFile,
 }
 
+/// Consume and drop each page's output before awaiting `next` again. Output
+/// retains the whole reservation; holding earlier pages across admission can
+/// saturate the shared bound and form a hold-and-wait cycle. The full lifecycle
+/// consumer must preserve this order, including when it performs page actions.
 pub(super) struct DiagnosticSession<'a> {
     snapshot: &'a dyn RetryTextRead,
     scratch: Arc<RetryDiagnosticScratch>,
@@ -431,7 +435,7 @@ mod tests {
         }
     }
     #[tokio::test]
-    async fn real_session_retains_resource_recovery_limit_on_four_adapters_at_1000() {
+    async fn real_session_walks_four_adapters_at_1000_and_retains_each_effective_limit() {
         for kind in ["memory", "backed", "file", "sqlite"] {
             let fixture = Fixture::new(kind).await;
             fixture

@@ -38,6 +38,7 @@ struct Output {
 
 /// A verified, rewound frame extent. No writable or raw handle escapes.
 pub(super) struct VerifiedDiagnosticFile {
+    // Keep the file before the guard: close before releasing final capacity.
     file: File,
     length: u64,
     position: u64,
@@ -76,6 +77,7 @@ impl Seek for VerifiedDiagnosticFile {
 
 // The completed blocking result and the unused slots retain the same guard.
 struct Files {
+    // Close every unused file before releasing this guard.
     files: std::array::IntoIter<Option<File>, MAX_ATTEMPTS>,
     reservation: Arc<tokio::sync::OwnedSemaphorePermit>,
 }
@@ -160,6 +162,10 @@ impl RetryTextSink for Sink {
 /// accounts for transient factory verification handles. Composition must
 /// retain admission while either a detached worker or a returned file owns any
 /// of these descriptors, including after caller cancellation and shutdown.
+/// The supplied reservation must cover `bit_length(limit)` spool slots plus
+/// every transient factory descriptor (one extra for the production factory),
+/// acquired from the shared bound before queue submission. This internal entry
+/// point trusts that composition contract.
 /// File creation and final rewind run on blocking tasks; synchronous callbacks
 /// write directly on the adapter's blocking worker with backpressure. Failed
 /// attempts close their owners before reuse. If a worker outlives cancellation,
@@ -967,6 +973,48 @@ mod tests {
                 drop(permit);
             });
         assert_eq!(capacity.available_permits(), 10);
+    }
+
+    #[tokio::test]
+    async fn malformed_factory_slots_are_corrupt_before_callbacks() {
+        for shape in 0..3 {
+            let (tmp, directory) = fixture();
+            let capacity = Arc::new(tokio::sync::Semaphore::new(10));
+            let reservation = Arc::new(capacity.clone().acquire_many_owned(10).await.unwrap());
+            let reader = Reader {
+                fault: Fault::None,
+                calls: Mutex::new(vec![]),
+                max_calls: 0,
+            };
+            let result = super::read_retry_diagnostics(
+                &reader,
+                move |count| {
+                    assert_eq!(count, 3);
+                    let mut files = anonymous_files(
+                        &directory,
+                        match shape {
+                            0 => count - 1,
+                            1 => count + 1,
+                            _ => count,
+                        },
+                    )?;
+                    if shape == 2 {
+                        files[1].take();
+                    }
+                    Ok(files)
+                },
+                None,
+                4,
+                CancellationToken::new(),
+                reservation,
+            )
+            .await;
+            assert!(matches!(result, Err(RetryStreamError::Corrupt)));
+            assert!(reader.calls.lock().unwrap().is_empty());
+            assert_eq!(capacity.available_permits(), 10);
+            #[cfg(target_os = "linux")]
+            assert_eq!(spool_descriptors(tmp.path()), 0);
+        }
     }
 
     fn direct_sink(file: File, token: CancellationToken) -> Sink {

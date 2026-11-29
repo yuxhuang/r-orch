@@ -1726,6 +1726,7 @@ pub(crate) struct RetryDiagnosticScratch {
     admission: Arc<tokio::sync::Semaphore>,
     // Keep the trusted root and exclusive daemon lock alive with the factory.
     _data: Arc<orch_infra::data_dir::DataDir>,
+    shutdown: tokio_util::sync::CancellationToken,
 }
 
 #[allow(dead_code, reason = "T12 first-use and T24 activation remain held")]
@@ -1756,6 +1757,7 @@ impl RetryDiagnosticScratch {
                         .clone()
                 },
                 _data: data,
+                shutdown: tokio_util::sync::CancellationToken::new(),
             }))
         })
         .await
@@ -1782,6 +1784,7 @@ impl RetryDiagnosticScratch {
         tokio::select! {
             biased;
             _ = cancellation.cancelled() => Err(RetryStreamError::Cancelled),
+            _ = self.shutdown.cancelled() => Err(RetryStreamError::Cancelled),
             permit = self.admission.clone().acquire_many_owned(attempts + 1) => {
                 Ok(Arc::new(permit.map_err(|_| RetryStreamError::Cancelled)?))
             }
@@ -1814,7 +1817,9 @@ impl RetryDiagnosticScratch {
     }
 
     pub(crate) fn shutdown(&self) {
-        self.admission.close();
+        // A later daemon generation still shares the bound. Stop only this
+        // factory's waiters; never poison the process-wide semaphore.
+        self.shutdown.cancel();
     }
 }
 
@@ -1920,6 +1925,42 @@ pub(crate) mod diagnostic_fixture {
         assert!(
             Arc::ptr_eq(&first.admission, &second.admission),
             "a second factory bypassed daemon admission"
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_is_local_and_a_later_factory_keeps_the_global_bound() {
+        let fixture = Fixture::new("memory").await;
+        let first = RetryDiagnosticScratch::new(fixture.scratch._data.clone())
+            .await
+            .unwrap();
+        let second = RetryDiagnosticScratch::new(fixture.scratch._data.clone())
+            .await
+            .unwrap();
+        first.shutdown();
+        assert!(matches!(
+            first
+                .reserve(1, &tokio_util::sync::CancellationToken::new())
+                .await,
+            Err(orch_core::store::retries::stream::RetryStreamError::Cancelled)
+        ));
+        let second_permit = second
+            .reserve(1, &tokio_util::sync::CancellationToken::new())
+            .await;
+        assert!(
+            second_permit.is_ok(),
+            "shutdown poisoned the daemon-wide bound"
+        );
+        drop(second_permit);
+        let later = RetryDiagnosticScratch::new(fixture.scratch._data.clone())
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&second.admission, &later.admission));
+        assert!(
+            later
+                .reserve(1, &tokio_util::sync::CancellationToken::new())
+                .await
+                .is_ok()
         );
     }
 
