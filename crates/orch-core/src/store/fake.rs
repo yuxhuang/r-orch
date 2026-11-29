@@ -1113,6 +1113,27 @@ mod claimed_run_tests {
     #[test]
     fn claimed_run_tuple_and_counters_follow_the_grant() {
         let mut view = view();
+        let owner = view.caller.clone();
+        for field in 0..4 {
+            view.caller.principal = Principal::Task {
+                identity: "synthetic".into(),
+                task: if field == 0 { "other" } else { "t" }.into(),
+                run: if field == 1 { "other" } else { "first" }.into(),
+                lineage: if field == 2 {
+                    "other".into()
+                } else {
+                    view.lineage.clone()
+                },
+                epoch: if field == 3 { 0 } else { 1 },
+            };
+            assert!(matches!(
+                view.allocate_claimed_run(run("first"), 0),
+                Err(StoreError::StaleEpoch)
+            ));
+            assert!(view.project.rows.is_empty());
+            assert!(view.get_lease("t").unwrap().is_none());
+        }
+        view.caller = owner;
         let (lease, record) = allocate(&mut view, run("first"));
         let binding = &view.project.bindings["first"];
         assert_eq!(
@@ -1170,6 +1191,33 @@ mod claimed_run_tests {
                 view.project.allocations["other"].attempt_no
             ),
             (1, 1)
+        );
+        let held = view.get_lease("t").unwrap().unwrap();
+        view.release_lease("t", &held.lineage, held.epoch).unwrap();
+        let first_revision = view.project.rows[&(EntityKind::Run, "first".into())].revision;
+        view.delete(EntityKind::Run, "first", first_revision)
+            .unwrap();
+        view.delete(EntityKind::Run, "second", Revision::ONE)
+            .unwrap();
+        assert!(!view.project.bindings.contains_key("first"));
+        assert!(!view.project.bindings.contains_key("second"));
+        assert_eq!(
+            (
+                view.project.allocations["t"].run_no,
+                view.project.allocations["t"].attempt_no
+            ),
+            (2, 2)
+        );
+        let (lease, record) = allocate(&mut view, run("after-empty"));
+        let binding = &view.project.bindings["after-empty"];
+        assert_eq!(
+            (
+                binding.run_no,
+                binding.attempt_no,
+                lease.epoch,
+                record.position
+            ),
+            (3, Some(3), 3, 4)
         );
     }
 

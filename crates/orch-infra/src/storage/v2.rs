@@ -1180,6 +1180,28 @@ mod claimed_run_tests {
     async fn claimed_run_tuple_and_counters_follow_the_grant() {
         let root = tempfile::tempdir().unwrap();
         let storage = FileStorage::new(root.path());
+        for field in 0..4 {
+            let mut bad = caller();
+            bad.principal = orch_core::store::Principal::Task {
+                identity: "synthetic".into(),
+                task: if field == 0 { "other" } else { "t" }.into(),
+                run: if field == 1 { "other" } else { "first" }.into(),
+                lineage: if field == 2 { "other" } else { FIRST_LINEAGE }.into(),
+                epoch: if field == 3 { 0 } else { 1 },
+            };
+            storage
+                .transaction(bad, Lane::Claims, |u| {
+                    assert!(matches!(
+                        u.allocate_claimed_run(run("first"), 0),
+                        Err(StoreError::StaleEpoch)
+                    ));
+                    assert!(u.get(EntityKind::Run, "first")?.is_none());
+                    assert!(u.get_lease("t")?.is_none());
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        }
         let (lease, record) = allocate(&storage, run("first")).await;
         assert_eq!(record.entity, Entity::Run(Box::new(run("first"))));
         let value = document(&storage);

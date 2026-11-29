@@ -750,8 +750,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn claimed_run_damaged_allocation_state_is_refused_and_never_repaired() {
+    #[tokio::test]
+    async fn claimed_run_damaged_allocation_state_is_refused_and_never_repaired() {
         for kind in ["run_no", "attempt_no"] {
             for damage in [None, Some(-1), Some(0)] {
                 let (_temp, data) = crate::sqlite::test_data();
@@ -774,12 +774,22 @@ mod tests {
                         .unwrap();
                     }
                 }
+                let error = sql
+                    .allocate_claimed_run(&allocation_caller(), run(), 0)
+                    .unwrap_err();
                 assert!(
-                    matches!(
-                        sql.allocate_claimed_run(&allocation_caller(), run(), 0),
-                        Err(super::super::SqliteError::EntityCorrupt { .. })
-                    ),
-                    "{kind} {damage:?}"
+                    match (&error, damage) {
+                        (super::super::SqliteError::CounterMissing { name, .. }, None) =>
+                            *name == kind,
+                        (
+                            super::super::SqliteError::CounterNegative { name, value, .. },
+                            Some(-1),
+                        ) => *name == kind && *value == -1,
+                        (super::super::SqliteError::CounterBehind { name, value, .. }, Some(0)) =>
+                            *name == kind && *value == 0,
+                        _ => false,
+                    },
+                    "{kind} {damage:?}: {error:?}"
                 );
                 let after: Option<i64> = tx
                     .query_row("SELECT value FROM counters WHERE name=?1", [name], |r| {
@@ -815,6 +825,158 @@ mod tests {
                 );
             }
         }
+        for kind in ["run_no", "attempt_no"] {
+            for damage in [None, Some(-1), Some(0)] {
+                public_counter_damage_does_not_latch(kind, damage).await;
+            }
+        }
+        for damage in [Some(0), Some(1)] {
+            public_counter_damage_does_not_latch("epoch", damage).await;
+        }
+    }
+
+    async fn public_counter_damage_does_not_latch(kind: &'static str, damage: Option<i64>) {
+        use crate::sqlite::{SqliteStorage, StorageOptions};
+        use orch_core::store::{StorageExt, leases::ClaimedRunOutcome};
+        let (_temp, data) = crate::sqlite::test_data();
+        let data = std::sync::Arc::new(data);
+        // This fixture proves classification and rollback, not wall-clock admission.
+        let options = || StorageOptions {
+            unbounded_read_admission: true,
+            write_admission: Some(std::sync::Arc::new(|_, _| None)),
+            ..Default::default()
+        };
+        let storage = SqliteStorage::open(data.clone(), options()).unwrap();
+        let ClaimedRunOutcome::Granted { lease, .. } = storage
+            .transaction(allocation_caller(), orch_core::store::Lane::Claims, |u| {
+                u.allocate_claimed_run(run(), 0)
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("held")
+        };
+        storage
+            .transaction(
+                allocation_caller(),
+                orch_core::store::Lane::Claims,
+                move |u| u.release_lease("t", &lease.lineage, lease.epoch),
+            )
+            .await
+            .unwrap();
+        storage.close().await.unwrap();
+        let physical = NativeSql::allocation_key("t", kind);
+        {
+            let mut conn = crate::sqlite::open_connection(
+                &data,
+                crate::sqlite::ConnectionRole::Writer,
+                crate::sqlite::Synchronous::Normal,
+            )
+            .unwrap();
+            let tx = conn.transaction().unwrap();
+            if kind == "epoch" {
+                tx.execute(
+                    "UPDATE task_epochs SET next_epoch=?1 WHERE project_id='p' AND task_id='t'",
+                    [damage.unwrap()],
+                )
+                .unwrap();
+            } else if let Some(value) = damage {
+                tx.execute(
+                    "UPDATE counters SET value=?2 WHERE project_id='p' AND name=?1",
+                    params![physical, value],
+                )
+                .unwrap();
+            } else {
+                tx.execute(
+                    "DELETE FROM counters WHERE project_id='p' AND name=?1",
+                    [&physical],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let storage = SqliteStorage::open(data.clone(), options()).unwrap();
+        storage
+            .transaction(allocation_caller(), orch_core::store::Lane::Claims, |u| {
+                let mut refused = run();
+                refused.id = "refused".into();
+                let error = u.allocate_claimed_run(refused, 0).unwrap_err();
+                assert!(matches!(error, StoreError::Backend(_)));
+                assert_eq!(error.to_string(), "SQLite storage operation failed");
+                assert!(u.get_lease("t")?.is_none());
+                assert!(u.get(EntityKind::Run, "refused")?.is_none());
+                let mut unrelated = run();
+                unrelated.id = "ordinary".into();
+                unrelated.task_id = "other".into();
+                unrelated.agent_id = "other".into();
+                let record = u.create(Entity::Run(Box::new(unrelated)))?;
+                assert_eq!(record.position, 2);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert!(storage.failure_state().failure().is_none());
+        let record = storage
+            .transaction(allocation_caller(), orch_core::store::Lane::Entities, |u| {
+                let mut later = run();
+                later.id = "later".into();
+                later.task_id = "other".into();
+                later.agent_id = "other".into();
+                u.create(Entity::Run(Box::new(later)))
+            })
+            .await
+            .unwrap();
+        assert_eq!(record.position, 3);
+        {
+            let mut conn = crate::sqlite::open_connection(
+                &data,
+                crate::sqlite::ConnectionRole::Writer,
+                crate::sqlite::Synchronous::Normal,
+            )
+            .unwrap();
+            let tx = conn.transaction().unwrap();
+            let retained: Option<i64> = if kind == "epoch" {
+                Some(
+                    tx.query_row(
+                        "SELECT next_epoch FROM task_epochs WHERE project_id='p' AND task_id='t'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap(),
+                )
+            } else {
+                tx.query_row(
+                    "SELECT value FROM counters WHERE project_id='p' AND name=?1",
+                    [physical],
+                    |r| r.get(0),
+                )
+                .optional()
+                .unwrap()
+            };
+            assert_eq!(retained, damage);
+            assert_eq!(
+                tx.query_row(
+                    "SELECT next_epoch FROM task_epochs WHERE project_id='p' AND task_id='t'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+                if kind == "epoch" { damage.unwrap() } else { 2 }
+            );
+            assert_eq!(
+                tx.query_row("SELECT COUNT(*) FROM leases", [], |r| r.get::<_, i64>(0))
+                    .unwrap(),
+                0
+            );
+            assert_eq!(
+                tx.query_row("SELECT COUNT(*) FROM runs WHERE id='refused'", [], |r| r
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                0
+            );
+            tx.rollback().unwrap();
+        }
+        storage.close().await.unwrap();
     }
 
     #[test]
@@ -979,6 +1141,51 @@ mod tests {
             crate::sqlite::StorageOptions::default(),
         )
         .unwrap();
+        let current_lineage = storage
+            .transaction(allocation_caller(), orch_core::store::Lane::Claims, |u| {
+                use orch_core::store::leases::{ClaimOutcome, NewLease};
+                let ClaimOutcome::Granted(lease) = u.claim_lease(
+                    &NewLease {
+                        task: "probe".into(),
+                        agent: "probe".into(),
+                        run: "probe".into(),
+                    },
+                    0,
+                )?
+                else {
+                    panic!("held")
+                };
+                u.release_lease("probe", &lease.lineage, lease.epoch)?;
+                Ok(lease.lineage)
+            })
+            .await
+            .unwrap();
+        for field in 0..4 {
+            let mut bad = allocation_caller();
+            bad.principal = orch_core::store::Principal::Task {
+                identity: "synthetic".into(),
+                task: if field == 0 { "other" } else { "t" }.into(),
+                run: if field == 1 { "other" } else { "r" }.into(),
+                lineage: if field == 2 {
+                    "other".into()
+                } else {
+                    current_lineage.clone()
+                },
+                epoch: if field == 3 { 0 } else { 1 },
+            };
+            storage
+                .transaction(bad, orch_core::store::Lane::Claims, |u| {
+                    assert!(matches!(
+                        u.allocate_claimed_run(run(), 0),
+                        Err(StoreError::StaleEpoch)
+                    ));
+                    assert!(u.get(EntityKind::Run, "r")?.is_none());
+                    assert!(u.get_lease("t")?.is_none());
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        }
         let ClaimedRunOutcome::Granted { lease, record } = storage
             .transaction(allocation_caller(), orch_core::store::Lane::Claims, |u| {
                 u.allocate_claimed_run(run(), 0)
@@ -4015,14 +4222,13 @@ impl<'a, 'conn> NativeSql<'a, 'conn> {
             }
         }
         if history && integer(lease.epoch)? <= highest_epoch {
-            return Err(native_corrupt(
-                Family::Run,
-                &run.id,
-                "epoch counter",
-                "allocation",
-            ));
+            return Err(NativeError::Counter(Box::new(
+                super::SqliteError::LeaseCorrupt(
+                    "task epoch counter is behind claimed Run history".into(),
+                ),
+            )));
         }
-        let next = |kind, highest| -> NativeResult<(String, i64)> {
+        let next = |kind: &'static str, highest| -> NativeResult<(String, i64)> {
             let name = Self::allocation_key(&run.task_id, kind);
             let last: Option<i64> = self
                 .tx
@@ -4032,13 +4238,27 @@ impl<'a, 'conn> NativeSql<'a, 'conn> {
                     |r| r.get(0),
                 )
                 .optional()?;
-            if last.is_some_and(|n| n < 0 || n < highest) || (last.is_none() && history) {
-                return Err(native_corrupt(
-                    Family::Run,
-                    &run.id,
-                    "allocation counter",
-                    "counter",
-                ));
+            // Counter damage follows the existing position/epoch refusal class;
+            // it is not structural entity corruption that latches the writer.
+            let damage = match last {
+                None if history => Some(super::SqliteError::CounterMissing {
+                    project: self.project.into(),
+                    name: kind,
+                }),
+                Some(value) if value < 0 => Some(super::SqliteError::CounterNegative {
+                    project: self.project.into(),
+                    name: kind,
+                    value,
+                }),
+                Some(value) if value < highest => Some(super::SqliteError::CounterBehind {
+                    project: self.project.into(),
+                    name: kind,
+                    value,
+                }),
+                _ => None,
+            };
+            if let Some(error) = damage {
+                return Err(NativeError::Counter(Box::new(error)));
             }
             let number = last
                 .unwrap_or(0)
