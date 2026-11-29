@@ -1,6 +1,6 @@
 # 0018. Model fenced leases independently of the product
 
-- Status: Proposed
+- Status: proposed
 - Date: 2026-11-20
 
 The owner requested a throwaway experiment. Product contracts are governed by
