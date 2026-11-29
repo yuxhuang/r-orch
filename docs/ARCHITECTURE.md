@@ -529,14 +529,16 @@ retry reads of both references do their blob I/O on the blocking boundary. `main
 neither variant. These are reference-port contracts; the SQLite mapping, the callers and the import and restore
 paths remain with T10, T12, T21 and T23.
 
-The SQLite mapping of a retry's chunk list is decided apart (ADR 0020 decision 11, issue 546), and decided is all it is:
-it is not built. At `main` the SQLite adapter still writes the whole ordered list into the `retry_queue.error` document
-and refuses a document over 4 MiB with `Unrepresentable`, which size alone should never do. The decision moves the list
+The SQLite mapping of a retry's chunk list is decided apart (ADR 0020 decision 11, issue 546) and is built at
+`ecea67ca0`. Before it, the SQLite adapter wrote the whole ordered list into the `retry_queue.error` document and
+refused a document over 4 MiB with `Unrepresentable`, which size alone should never do. Migration 007 now moves the list
 into rows of a table of its own, `retry_blob_refs` (one row per chunk occurrence, repeats included), behind a header of
-at most 121 bytes in the same column, and converts every valid embedded list in the numbered migration. A blob sweep, a
-backup or an export then validates every retry row of its project before it trusts the names, and holds off for that
-project when one row is damaged. The memory fake and the file reference are not touched. The daemon runs on the 1.0 file
-backend until the SQLite switch (T24), which waits for a verified commit of `main` that contains the migration.
+at most 121 bytes in the same column, and converts every valid embedded list. The adapter provides what a consumer needs
+to trust the names: `check_named_complete`, which validates every retry row of a project without opening an object, and
+`named_objects_page`, a paged enumeration of the names. The consumers that must use them in one snapshot, a blob sweep, a
+backup and an export, are not built, and each must hold off for a project when one row is damaged. The memory fake and
+the file reference are not touched. The daemon runs on the 1.0 file backend until the SQLite switch (T24), which waits
+for a verified commit of `main` that contains the migration.
 
 The file reference checks its persisted request-key rows when it loads a document: the epoch is at most `i64::MAX`
 (the ceiling `RequestScope::of` applies), the expiry is exactly one hour after creation, a row refuses an unknown field
