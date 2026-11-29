@@ -47,6 +47,11 @@ const EXCEPTIONS: &[(&str, usize, &str)] = &[
         "cfg(test) ETXTBSY-safe version-probe script writer",
     ),
     (
+        "orch-infra/src/data_dir/spool.rs",
+        1,
+        "cfg(test) synthetic SIGKILL child; parent reaps it before fixture cleanup",
+    ),
+    (
         "orch-infra/src/sqlite/writer/tests/mod.rs",
         1,
         "cfg(test) bounded writer scenario; child is killed and reaped before fixture cleanup",
@@ -70,6 +75,13 @@ const EXCEPTIONS: &[(&str, usize, &str)] = &[
         "orch-infra/src/workspace/test_support.rs",
         2,
         "cfg(test) scripted/real process fake",
+    ),
+    (
+        "orch-engine/src/orchestrator/claim_v2/tests/sqlite.rs",
+        1,
+        "cfg(test) self-test executable selects the exact interrupted_reservation_child test; \
+         env_clear and private fixture paths isolate it; a 30-second output wait and \
+         kill-on-drop bound cleanup",
     ),
     (
         "orch-engine/src/orchestrator/tests/resilience.rs",
