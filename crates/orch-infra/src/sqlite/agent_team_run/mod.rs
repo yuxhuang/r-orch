@@ -580,6 +580,44 @@ mod tests {
     }
 
     #[test]
+    fn claimed_run_held_keeps_the_existing_worker_and_ordinary_run_unbound() {
+        use orch_core::store::leases::ClaimedRunOutcome;
+        let (_temp, data) = crate::sqlite::test_data();
+        let disk = DiskBlobStore::open(data.root()).unwrap();
+        let mut conn = native_conn();
+        let tx = conn.transaction().unwrap();
+        let mut sql = NativeSql::new(&tx, &disk, "p", 123);
+        let ClaimedRunOutcome::Granted { lease, .. } = sql
+            .allocate_claimed_run(&allocation_caller(), run(), 0)
+            .unwrap()
+        else {
+            panic!("held")
+        };
+        let mut ordinary = run();
+        ordinary.id = "ordinary".into();
+        sql.create(Entity::Run(Box::new(ordinary.clone()))).unwrap();
+        assert_eq!(
+            sql.allocate_claimed_run(&allocation_caller(), ordinary, 1)
+                .unwrap(),
+            ClaimedRunOutcome::Held(lease)
+        );
+        let workers: Vec<(String, Option<String>)> = tx
+            .prepare("SELECT id,worker_id FROM runs ORDER BY position")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            workers,
+            vec![
+                ("r".into(), Some("local_worker".into())),
+                ("ordinary".into(), None)
+            ]
+        );
+    }
+
+    #[test]
     fn claimed_run_caught_late_failure_restores_lease_tuple_references_and_counters() {
         use orch_core::store::leases::ClaimedRunOutcome;
         let (_temp, data) = crate::sqlite::test_data();
@@ -687,6 +725,15 @@ mod tests {
                 panic!("held")
             };
             assert_eq!((lease.epoch, record.position), (5, 5));
+            assert_eq!(
+                tx.query_row(
+                    "SELECT COUNT(*) FROM runs WHERE id LIKE 'imported-%' AND worker_id IS NULL",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap(),
+                4
+            );
             let tuple: (i64, i64, i64, i64, i64) = tx
                 .query_row(
                     "SELECT run_no,counted,epoch,attempt_no,attempt FROM runs WHERE id='r'",
@@ -1134,7 +1181,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sqlite_claimed_run_guard_and_counters_survive_release_and_reopen() {
+    async fn sqlite_claimed_run_worker_guard_and_counters_survive_release_and_reopen() {
         use crate::sqlite::{SqliteStorage, StorageOptions};
         use orch_core::store::{StorageExt, leases::ClaimedRunOutcome};
         let (_temp, data) = crate::sqlite::test_data();
@@ -1166,6 +1213,29 @@ mod tests {
                     .unwrap();
             }
             record = public_claimed_identity_checks(&storage, record).await;
+            let conn = crate::sqlite::open_connection(
+                &data,
+                crate::sqlite::ConnectionRole::Reader,
+                crate::sqlite::Synchronous::Normal,
+            )
+            .unwrap();
+            let workers: (Option<String>, Option<String>) = conn
+                .query_row(
+                    "SELECT r.worker_id,l.worker_id FROM runs r LEFT JOIN leases l ON l.project_id=r.project_id AND l.run_id=r.id WHERE r.project_id='p' AND r.id='r'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(workers.0.as_deref(), Some("local_worker"), "phase {phase}");
+            assert_eq!(
+                workers.1.as_deref(),
+                if phase < 2 {
+                    Some("local_worker")
+                } else {
+                    None
+                },
+                "phase {phase}"
+            );
         }
         storage
             .transaction(
@@ -4346,7 +4416,7 @@ impl<'a, 'conn> NativeSql<'a, 'conn> {
             self.tx.execute("INSERT INTO counters(project_id,name,value) VALUES(?1,?2,?3) ON CONFLICT(project_id,name) DO UPDATE SET value=excluded.value", params![self.project,name,number])?;
         }
         let (form, id) = key(&run.id);
-        self.tx.execute("UPDATE runs SET run_no=?4,counted=1,epoch=?5,attempt_no=?6 WHERE project_id=?1 AND id_form=?2 AND id=?3", params![self.project,form,id,run_no,integer(lease.epoch)?,attempt_no])?;
+        self.tx.execute("UPDATE runs SET run_no=?4,counted=1,epoch=?5,attempt_no=?6,worker_id='local_worker' WHERE project_id=?1 AND id_form=?2 AND id=?3", params![self.project,form,id,run_no,integer(lease.epoch)?,attempt_no])?;
         Ok(())
     }
 
