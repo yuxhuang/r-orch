@@ -11,10 +11,25 @@
   port. It supersedes no accepted ADR.
 - Amended: decision 8 (28 November 2026) adds the permanent input refusal of issue 441, decision 9 (2026-11-28)
   adds a bounded, verified streaming read of a retry's whole text for its first production consumer (T12) and records
-  how that consumer recovers from `Resource` (issue 554), and decision 10 (2026-11-28) gives the claimed-Run case that
-  decision 8 held a contract: one lease operation that allocates a claimed Run (issue 441). Decisions 1
+  how that consumer recovers from `Resource` (issue 554), decision 10 (2026-11-28) gives the claimed-Run case that
+  decision 8 held a contract: one lease operation that allocates a claimed Run (issue 441), and decision 11 (2026-11-29)
+  decides the stored format of a retry diagnostic on SQLite (issue 546; built by PR #578, not yet qualified). Decisions 1
   to 7 stand as written; decision 9 adds a port trait and a supertrait edge and changes no signature of decisions 1 to 4;
-  decision 10 adds one required method to `LeaseWrite` and changes no other signature.
+  decision 10 adds one required method to `LeaseWrite` and changes no other signature. Decision 11 changes the physical
+  layout of decision 4's mapping on SQLite alone, and adds one additive verifier to the frozen surface of decision 9's
+  stream.
+- Amended: decision 12 (2026-11-29) adds the finish operation of R36 to the port, as a contract that no adapter
+  implements yet. It adds two traits, two supertrait edges and one error variant, and (the lead's decision of the same
+  day on the finish's deadline) one method of `Storage`, the daemon-owned write entry; it changes no existing
+  signature. It carries the lead's rulings of the two gaps of the stored formats that it first returned: gap G-1,
+  which amends Entity format v1 for the five token columns of `runs`, and gap G-2, an inline result of at most 65,536
+  bytes, both option A and neither with a migration. It also carries the lead's rulings of the same day on four
+  points of the independent review: what a run's deletion takes (I3: the usage goes with the run, the result stays),
+  where a replayed finish gets its error and tokens (I4), where the five token totals come from (I5), and the bound on the
+  ids of a result (N5, checked at row 7 only when a result is to be stored). A later ruling of the same day, on a design
+  of the fence of an unknown commit, adds one parameter to the write entry (a `CommitEvidence`), a registration in the
+  writer for every unknown outcome, and a closure unit for a permanently refused run. Nothing in it is built, and it
+  releases no hold.
 - Scope of the decision: contracts, and the memory and file references that meet them. The change that carries this
   ADR implements decisions 1 to 4 in `orch-core`, the memory fake and the file reference and registers the shared
   tests on both (decision 6 names them). Nothing here is wired into the running daemon. When it was written no SQLite
@@ -319,7 +334,7 @@ reference conformance reconciliation (#196) landed and #130 closed:
      conservative: SQLite's charge of eight times the encoded document plus the task key plus 4,096 bytes is kept, as are the
      64 MiB shared counter, the 65,536-byte window and the whole text. The reviewer's probe showed what that costs: 1,000
      synthetic inline rows of 65,536 bytes are served on the file reference and refused with `Resource` on SQLite at limits
-     128, 200 and 1,000, while limit 126 succeeds (127 was not probed; the producer's proof below measured limit 125 served). The reviewer's alternative, a charge close to the decoded
+     128, 200 and 1,000, while limit 126 succeeds (127 was not probed; the producer's proof below observed limit 125 served at `e05b4d0a7` on Linux). The reviewer's alternative, a charge close to the decoded
      footprint, is not adopted here: this follow-up retains the conservative admission, and the controller's acceptance of that choice is still pending. The review's other
      option, a stated recovery for a refused page, is what this bullet records. The contract is therefore the consumer's, and the port does not retry. A `Resource`, and only a `Resource`, permits a call
      again with `floor(limit / 2)` on the same snapshot and the unchanged cursor, with a fresh provisional sink each time.
@@ -328,21 +343,23 @@ reference conformance reconciliation (#196) landed and #130 closed:
      `1 + floor(log2(limit))` attempts, 10 for 1,000), and is returned as `Resource`. Every other error, `Cancelled`
      included, propagates at once. The full statement is the spec's "Recovering from `Resource`" under "Bounded read of a
      retry's text". Its proof is two tests of the public matrix `retry_stream.rs`, each on the four
-     registrations (the plan's "Bounded retry text read"; 12 passed, 0 failed in the producer's run). The first,
+     registrations (the plan's "Bounded retry text read"; 12 passed, 0 failed on Linux at `e05b4d0a7`, in the producer's run and again in the independent review). The first,
      `all_adapters_limit_1000_large_inline_bounded_resource_recovery`, seeds 1,001 inline rows of 65,536 bytes (the extra
      row forces a cursor even where 1,000 is admitted) and shows a successful full traversal by bounded reduction: the memory
      fake, its disk-backed form and the file reference serve limit 1,000, and SQLite refuses 1,000, 500 and 250 and then serves
-     limit 125, which is measured. It does not require one attempt to succeed at 1,000 on any adapter. The second,
+     limit 125. That sequence is an observation at `e05b4d0a7` on Linux, printed by the test and not asserted by it, so a safe
+     admission improvement may change it without failing the test. The test does not require one attempt to succeed at
+     1,000 on any adapter. The second,
      `all_adapters_resource_recovery_discards_provisional_page_and_stops_at_one`, injects a sink `Resource` after bytes have
-     been delivered, replays 8 then 4 from the unchanged cursor, shows a terminal `Resource` at limit 1 after 1,000, 500, 250,
+     been delivered (which proves recovery on every adapter whatever it admits), replays 8 then 4 from the unchanged cursor, shows a terminal `Resource` at limit 1 after 1,000, 500, 250,
      125, 62, 31, 15, 7, 3, 1 on all four, and then reads healthily at limit 1 from the same cursor and snapshot. Both loops
      are the tests' own and stand for the consumer. No production code implements the policy and no consumer exists, so this
      records a contract and its producer proof and releases nothing; the consumer's own implementation and proof, and the
      controller's acceptance, are owed.
    - *What stays as it was.* No stored format, schema or setting changes. The 4 MiB serialized-manifest limit on the
-     SQLite write side, and the error a write over it returns, are not changed here: that disposition is the
-     controller's, under open issue [#546](https://github.com/yuxhuang/r-orch/issues/546), and the cap is no logical
-     length ceiling and no reason to map a write refusal to this read's `Resource`.
+     SQLite write side, and the error a write over it returns, are not changed here: that disposition is decision 11's
+     (issue [#546](https://github.com/yuxhuang/r-orch/issues/546); built by PR #578, which removed the limit and its error on SQLite), and the cap is no
+     logical length ceiling and no reason to map a write refusal to this read's `Resource`.
    - *Owners and release.* A storage-port builder owns the trait and the three adapters; the T12 owner owns the first
      consumer and its bounded sink. This decision releases no production read. A read is released when the accepted
      trait and adapter commit is part of the consumer's candidate, the consuming call has passed the independent code
@@ -464,6 +481,197 @@ reference conformance reconciliation (#196) landed and #130 closed:
       next grant), and each field of a task principal (task, run, lineage, epoch) is refused with `StaleEpoch`, with
       nothing allocated, on all three adapters.
 
+11. **A retry diagnostic keeps its chunk list in rows, not in its document (issue 546).** These are the lead's rulings of
+    2026-11-29, taken after an independent data review and a red-team review of the design, and the lead's adjudication of
+    their findings the same day. Decision 3 promised that a retry owns its whole `error` text and decision 4 that size
+    alone never refuses a valid diagnostic. SQLite did not meet either: it wrote the ordered chunk list into the
+    `retry_queue.error` document, 94 bytes per chunk, and refused a document over `MAX_STORED_BYTES` (4 MiB) with
+    `Unrepresentable`. A text of 44,618 chunks and a tail of 1 to 9 bytes fits (4,194,304 bytes); a tail of 10 bytes
+    does not (4,194,305), so the first refused length is 44,618 × 67,108,864 + 10 = 2,994,263,293,962 bytes, about
+    2.72 TiB. The contract is the spec's "Retry diagnostic format v2 (SQLite, issue 546)"; the work is in the plan's
+    section of the same name. The format is **built by PR #578** (migration 007, on `main` `aa7cb89c1`): the
+    migration, readers, writer and verifier exist and have named tests (the plan's "Where each vector is carried"); at
+    the pin, before the code, none existed. The daemon uses the file backend, and issue 546 stays open until the
+    implementation is qualified: an independent code review passed with conditions on 2026-11-29 (the evidence below),
+    and hosted CI on the actual merge is required before it lands.
+    - *L1: the format.* Each indirect diagnostic stores one ordered row per chunk occurrence, repeats included, in a new
+      table `retry_blob_refs` keyed by project, task and ordinal. The column keeps a header of at most 121 bytes:
+      `{"v":2,"refs":{"sha256":H,"bytes":N}}`, used for every text over 65,536 bytes, also a single object. The v1 inline
+      document stays byte-identical, and the acceptance of a v1 inline document stays the frozen reader's, explicit
+      `null` members included. The serializer's `Unrepresentable` branch is removed. Replacement, deletion and rollback
+      keep the queue row and its chunk rows in agreement. No port type, signature, threshold or blob-store rule changes,
+      and the memory fake and the file reference are not touched.
+    - *L2, option A: the migration converts.* The numbered migration converts each valid embedded manifest in its own
+      transaction, preserving the whole hash, the byte count, the order and the multiplicity, without opening or writing
+      an object. Existing damage stays observable damage, a missing registration included. Inside the transaction it
+      compares the converted header and every ordered occurrence with the original, and it rolls back on an operational
+      error or a mismatch, so the predecessor binary can still open the database. The next free migration number is
+      taken at integration. *Ruling of 2026-11-29 on the review's second finding:* the rule applies to a native read
+      failure of the stored text as well. A value within the 4 MiB SQL guard that is not valid UTF-8 fails to decode, is
+      not a document refusal, and aborts the migration: all writes roll back and the version stays 6. A value over the
+      guard is never decoded and stays in place. Document refusals and native failures keep the classification they have
+      at the predecessor. No production change followed. The daemon then cannot start on that database, and each
+      failing start adds a database copy (#104).
+    - *L3, option A: a pull-based verifier.* `orch_core::store::retries::stream` gains `verify_retry_object_stream`,
+      which takes a fallible cursor instead of a cloneable iterator. The bounded read then validates and delivers in one
+      snapshot with bounded metadata memory. `verify_retry_objects` keeps its signature and becomes a wrapper, so there
+      is one verifier. Without it, a list larger than the admission counter ends in `Resource`: roughly 500,000 chunks
+      or 30 TiB by an estimate (about 130 bytes of memory per entry), not a measurement. The format does not depend on
+      the verifier, and L1 and L2 stand without it.
+    - *LD1: ordering.* T24 activation requires a verified commit of `main` that contains the migration. An activation
+      before that reopens the rollback questions below and requires escalation.
+    - *LD2: naming fails closed.* A read that enumerates names for a deletion on absence, or for a claim of a complete
+      set, must first validate every retry row of its project in the same snapshot (`check_named_complete`). A damaged
+      row blocks the sweep, a backup and an export of that project and nothing else, as `named_objects` does at the pin,
+      and the hold ends when the row is replaced, removed or repaired. Rows of chunks with no header pin their objects.
+    - *LD3: owners.* T15 owns the fail-closed sweep. T22 owns the report of every damaged row and orphan reference. T23
+      owns the fail-closed backup and export, and a specified and tested cross-version restore under R77, R100 and R78
+      against the replaced state. T24 owns the rollback statement and, with #104 and T21, the growth of database copies
+      by repeated failed starts. T12 owns the stall that a damaged due row causes. The first-use hold of T12 and every
+      existing condition of T24 stay.
+    - *Rollback.* The migration is forward only. The only window that relies on a revert is before any database is
+      activated (LD1). After it committed on a database in use there is no way back in place, the older binary refuses
+      the newer version, and the pre-migration copy (R124) is a database-only recovery point: it loses every later
+      write and may name blobs that a later sweep has deleted. Restoring it is `orch db restore` and nothing else; which
+      binary does that across schema versions is T23's to specify and is not specified yet. A backup before the upgrade
+      (`orch db backup`, R75) is the restorable point of database and blobs.
+    - *Evidence.* At the pin: source reading, a Python model and a scratch-database probe, none of which runs product
+      code. In PR #578 each vector of the plan has a committed test, except the process-kill case of vector G6(b), which
+      a private driver ran (a recorded check, not automated CI; only its ignored child helper is committed). The
+      integrated runs, the first red of the fast gate, the independent review and the hosted CI of the first head are
+      recorded in the spec's "Evidence for the migration 007 change". The review's I2 case (invalid UTF-8) has no
+      committed test; a probe recorded there shows it.
+
+12. **The finish of a run is one typed port operation (R36).** This is the lead's decision of 2026-11-29, option A of
+    the question that the T12 engine work raised when it reached the finish transaction: the unit of work could not
+    write a result row, a nullable usage or a project total, and could not tell the current lineage once a lease was
+    gone. The engine was not allowed to write SQL of its own, and not allowed to keep those values in context or
+    config rows, which would have been an on-disk contract that nobody decided. The contract is the spec's "The finish
+    operation on the port"; the work is in the plan's "R36 finish port". Nothing is built: this decision fixes
+    signatures and behaviour before the producer starts.
+    - *The surface.* `orch_core::store::finish` adds `FinishWrite` (`finish_run`, `get_run_usage`, `get_run_result`,
+      `get_totals`) as a supertrait of `UnitOfWork`, and `FinishRead` (the three reads) as a supertrait of
+      `ReadSnapshot`. `StoreError` gains `InvalidFinish(String)`. The engine submits one daemon-owned `Lane::Entities` write (the write
+      entry below), and the memory fake, the file reference and SQLite implement the same contract.
+    - *Who decides what.* The engine decides policy inside the same unit of work and passes it as values: the run's
+      outcome, the next `Task` and `Agent` with the revisions it read, the retry row, the totals to add, whether the
+      workspace is removed. Storage decides the fence and applies the values. So the rule that a stale finish changes
+      only its run is enforced where the lease is read, and no caller can apply half a finish.
+    - *Sources the request cannot supply.* The current lineage, the run's claim (its task, its agent, its epoch), the
+      live lease and whether the run is finished are read from storage in the transaction. The request's lineage and
+      epoch are compared and never stored. A run's claim outlives its lease on all three adapters (decision 10), which
+      is what lets a finish be judged after the release.
+    - *Three fencing answers.* A lineage other than the current one, or a lease of the run under one, is refused and
+      changes no row. The token of the run's live lease (its lineage and its epoch, R132) commits the whole finish. The
+      token of the run's claim, when no lease names the run or a newer one does, changes that run's outcome and usage
+      and nothing else. Any other token, a run that no allocation made and an unknown run are refused. The answers are values of `FinishOutcome`, not errors, so a
+      consumer matches them exhaustively. A run that no allocation made cannot be finished by this operation, with or
+      without a lease.
+    - *Authority.* A finish is refused for every principal but the owner, the authority that reserved the run, which
+      is the daemon's own supervisor in 1.1. The dispatcher's matrix is not changed. This is the one operation of the
+      port that refuses a principal by its kind; the lead's decision asked for it.
+    - *Replay.* The whole finish needs an unfinished run and finishes it in the same step, so it is applied at most
+      once to a run, however many leases the run is given: a total, the agent's move, a retry and a result cannot
+      repeat. A finished run's outcome is never rewritten. A later finish may only fill a usage field that is still
+      unknown, and, when it holds a live lease on the finished run, release that lease (`ReleasedOnly`, the fourth
+      value of `FinishOutcome` beside `Finished`, `RunOnly` and `Refused`).
+    - *Unknown is not zero.* Usage is `RunUsage`, whose seven fields are each absent when unknown. A token total has no
+      stored value until a finish reports that count.
+    - *Rulings and recorded gaps.* The first draft of this decision returned two gaps to the lead; the lead ruled both on
+      2026-11-29, option A each, and the spec carries the rulings. **G-1 (ruled A):** the five token columns of `runs`
+      were all-or-nothing projections of `Run.tokens` in Entity format v1, and a differing native value was read as
+      corruption, so a nullable count had no native home. Entity format v1 is amended: the finish owns the five columns,
+      each independently; a new run row starts with them NULL; an ordinary update and a move preserve them; a read
+      neither derives nor compares them; `tokens_total` stays the projection of `Run.tokens.total`; there is no
+      backfill, no migration and no change of the domain. **G-2 (ruled A):** a result summary is inline UTF-8 of at most
+      65,536 bytes in 1.1, refused as `Unrepresentable` before any write when longer, on every adapter; the engine
+      bounds it at a character boundary, emits no spooled blob result, and carries full failure text in `Run.error` and
+      `Retry.error` (R97). That is an exception to R97's whole-text promise for result summaries, stated in R97 and
+      R129. **G-3, recorded, not decided:** the lineage of a released claim is not durable, which is sound while the
+      daemon is the only caller and must be closed before 1.5 admits another. **G-4, recorded:** the names of the nine
+      totals in `counters` are a proposal that the importer must share; the spec says that the five token deltas come
+      from the finish's observed usage and that no total of the derived `total` exists.
+    - *Rulings on the review's issues, with their boundaries.* The lead ruled four points on 2026-11-29, and each
+      ruling decides what it says and nothing beyond it; the spec's "Rulings on the review's issues I3, I4 and I5 and nit
+      N5, and on the fence design" holds them in one table. **I3 (option A):** usage belongs to the `Run` row and goes
+      with it; a stored result belongs to the project and the run id and stays after the run's deletion, read by those
+      two ids in a unit of work and in a committed snapshot with no live `Run` required; a `Run` created under the same
+      id afterwards reads seven unknown usage fields and the original result, and a later finish under that id keeps the
+      first result (first writer wins, pinned unconditionally). The engine's ids are unique for the life of the project and
+      the engine never reuses one, so the port-level re-creation widens no engine rule. It changes no total, rotation,
+      claim, retry, intent, schema, migration or signature. **I4:** a replayed finish takes `error`, `error_kind` and
+      `Run.tokens` from the run as stored in the same unit of work, and takes them as absent where the run holds none;
+      nothing is rebuilt, and the spool's format stays R129's. **I5:** the five token deltas are the finish's own usage
+      counts, applied once by the whole finish, with unknown and zero kept apart; `Run.tokens.total` keeps its uses; the
+      nine names stay G-4. **N5 (narrowed):** the inclusive 65,536-byte bound applies to the ids that the result row
+      stores (the run id, the claim's task id, the stored task's goal id), at row 7 and only when a whole finish is about
+      to store a result, before any write, and nothing is cut. A stale-epoch finish, a release-only finish and a finish
+      with no result are not checked. The intent-name check of `remove_workspace` stays at row 5a. The goal id leg cannot
+      fire, because a task's `goal_id` is bounded at 65,536 bytes by every create and update.
+    - *What stays open.* The evidence against the producer's source (U-1) is a reading until the consumer's first case
+      passes; one function for R41's judgement of a run and the live closure (U-5) is code that nobody has written; the
+      builder verifies, and does not assume, that a lost wait for the writer's receipt happens only at a runtime shutdown
+      (U-6) and that at most one retained episode is open at a time (U-7); what `leases.expire` does to an unrenewed lease
+      is the maintenance job's (O-5); the rows that the closure leaves in three states (a lease that names a finished run; a task in
+      progress that no run and no lease names after an absent run; and the same after a run that was not owned, which a
+      start inherits) have no builder yet: T15, T13 with R41 and T22 own what ends and reports them, T13 owns proving the
+      recovery and whether a remote run reaches the function, and no ownership of a remote run is assumed; 1.0's per-tick
+      rule for such a task (`reconcile_orphaned_tasks`: `failed`, no ownership test) and the order in which the agent names
+      a task relative to R35's transaction (a restart that finds a `preparing` run) are open, T13 with T14 and T12's
+      builder to settle and prove;
+      the usage of a run that the closure ends is T20's to cover or to disclose (O-3). G-3
+      stays owner-only and G-4 belongs to the importer.
+    - *The write entry and the fence of an unknown commit (E with O-4, ruled 2026-11-29).* `Storage` gains
+      `write_daemon_owned(caller, lane, work, evidence)`, a required method that the three adapters implement, where
+      `evidence` is an `Arc<dyn CommitEvidence>`, a one-method trait that the consumer implements by reading its own unit's
+      rows. The method is `write` without a request deadline: once the work is accepted, elapsed request time alone cannot
+      withdraw or roll it back. Its return type stays `Result<()>` and its meaning is strict: `Ok` is a known commit,
+      `Err` is a known noncommit or a failed or closed writer, and the entry never returns while a commit is unknown and
+      the writer is live. The adapter owns the settlement of an unknown commit, through the caller's cancellation: it opens a fresh
+      read-only snapshot of the same `Caller`, asks the evidence at R128's intervals, and holds every lane meanwhile, and the
+      writer's existing 60 s latch fails it closed. The writer registers every unknown outcome before it replies or admits
+      another write, a result without a retry code included, and the registration grants no backoff, retry code,
+      `SQLITE_IOERR` count or rebuild right. Every ask is interruptible at a failure and a shutdown. A lost join or a panic
+      of the entry's own task while the writer lives cannot clear the hold: the writer fails closed. The entry never
+      rebuilds the callback, which is consumed at most once. A failed writer admits no new write. At the port every failed-writer,
+      overloaded, closed-writer and other adapter answer is a `StoreError::Backend` with a message, and the contract adds no
+      variant: the consumer handles every `Err(Backend)` by one rule, and reads no text. The ordinary budgets, the
+      lane order, the bounded queue (a full queue still refuses before admission), the caller's authority and the
+      transaction's rollback are unchanged. On SQLite it is the retained write with no deadline followed by that settlement;
+      the memory fake and the file reference use their ordinary transactional path and never ask the evidence. The R36
+      finish goes through it, and the engine depends on the core port alone. The spec's "The daemon-owned write entry"
+      holds the contract, its tests (D1 to D6, S1 to S16) and the evidence table of the finish.
+    - *A permanently refused finish in a running daemon (O-2, O-6, O-7, O-8, O-9).* The supervisor closes the run by one
+      more unit through the same entry, with its own evidence: R41's cancellation of that one run (the run and the task
+      `cancelled`, the task's retry row removed, the agent idle), without an automatic retry, and the spool file is removed
+      only after that unit commits. R41's judgement of one run and the closure are one function. That the process has ended
+      is a precondition of building the unit, since a transaction cannot observe a process; inside the transaction the unit
+      binds the trusted handle's identities to the stored run, task, agent and lease. A newer claim protects its task, agent
+      and lease; a task mismatch authorizes no change of a related row; for a missing run only a lease that the trusted
+      supervisor handle identifies positively is released. The task, its retry row and the agent are written only when the
+      stored task is in progress and the stored agent's current task names it, all three together, so a task that lease
+      expiry or an operator requeued, and one that was deleted or reassigned, keeps its rows. `Refused(EarlierLineage)`
+      gets no closure, and a valid file of that answer takes precedence over every removal at a start, whether the token is
+      the stale one of a replaced state or a current one against a lease of another lineage, and whether or not the run is
+      finished: it is discarded and counted only when the run is stored finished and no lease names it (the footprint of a
+      restore's closure), and otherwise the file stays, no row changes, and an operator or R41 recovery is reported, with no
+      claim that a live daemon converges on it and no retry as an ordinary finish. A file that fails its check is a
+      different thing and is removed at a start. The usage, result, totals and rotation of a closed run are lost and no value
+      is made up for it. Every `Err(Backend)` and `StaleRevision` of a submission is one logical finish's retry, paced at
+      R128's intervals and bounded by one budget that the consumer owns across the fresh submissions (60 s from the first
+      retry answer, not restarted by a submission); a finish that waits within its budget holds claims back until its disposition or its parking,
+      admits no submission at or after the end of the budget, and keeps the hold through the settlement of a submission that
+      was admitted before that end (the file is parked at once at the end of the budget only when no submission is outstanding,
+      and otherwise at that submission's retry answer). `CounterExhausted` parks the file, is reported for the project and holds no
+      claim. R129's row distinguishes the closure, the known no-op, the retry, the parked file and the terminal removal.
+      Three states leave rows that the closure does not end (a lease that names a finished run; a task in progress that no run
+      and no lease names, after an absent run; and the same after a run that was not owned); T15, T13 with R41 (a start
+      included) and with T14 (the tick), and T22 own what ends and what reports them.
+    - *Prerequisite.* The claimed-run allocation of decision 10 (PR #573). The finish reads the claim that allocation
+      writes, so the producer's base contains it.
+    - *What it releases.* Nothing. The engine's finish and replay need a verified producer commit with its parity
+      receipt, and T12's first-use holds and T24's activation conditions stay.
+
 ## Alternatives considered
 
 - **Select pending messages by recipient and filter each page in the client.** A page of non-matching rows hides
@@ -528,7 +736,7 @@ reference conformance reconciliation (#196) landed and #130 closed:
   the same fault, so the two public entry points would disagree about one disk. Rejected by the controller's ruling of
   2026-11-28 before the final freeze.
 - **Map a refused serialized-manifest write to `Resource`.** `Resource` is this read's statement about its own live
-  memory; the write-side 4 MiB cap is a different contract, left to issue #546.
+  memory; the write-side 4 MiB cap is a different contract, decided by decision 11 (issue #546).
 - **Claim, then bind, as two operations (option B of decision 10).** A fenced bind or create after `claim_lease` in the
   same outer transaction is a smaller change to the lease API. It makes the caller carry the failure: a callback that
   catches a failed bind commits the lease with no Run, and the contract would have to split atomicity of the operation
@@ -540,6 +748,123 @@ reference conformance reconciliation (#196) landed and #130 closed:
   refused and never repaired in dispatch.
 - **Infer a claimed Run in the references from a live lease.** The references drop a lease on release, so the guard
   would disappear exactly when decision 8's case needs it. Rejected for a binding that outlives the lease.
+- **Keep the chunk list in the document and raise or remove the 4 MiB cap.** SQLite's own value limit (1,000,000,000
+  bytes by default, not lowered in the connection setup; not verified for the bundled build flags) remains a ceiling near
+  650 TiB, the whole list is read into memory at once, and the bounded read's charge grows with it. Rejected for rows.
+- **Manifest segments: several rows that each hold a JSON list of at most 4 MiB.** It removes the cap but keeps the
+  hand-written JSON list reader, adds rules for segment sizes, and saves only a row count, which costs nothing here.
+  Rejected.
+- **Publish the list itself to the blob store, recursively.** No schema change, but index objects need their own
+  registration, sweep, export and verify rules, a windowed parser and a depth rule: a new pattern where the repository
+  already has one. Rejected.
+- **Reuse `task_blob_refs` or `entity_blob_refs`.** The spec says the retry mapping shares none of their tables, a retry
+  may outlive its task, and `entity_blob_refs` has a closed family list. Rejected for `retry_blob_refs`.
+- **Keep reading the v1 embedded list for ever and convert nothing.** No migration risk, but every consumer keeps two
+  sources and the unbounded document parse stays. Rejected for the converting migration (L2).
+- **Refuse a populated predecessor, as migrations 003 to 006 do.** Those refused because no faithful backfill existed.
+  Here one exists, and a refusal would stop a daemon over a valid row. It is acceptable only while no database is
+  activated, which LD1 makes a gate. Rejected.
+- **Table-only naming, with the damaged rows reported later by `orch db verify`.** The report would come after the
+  sweep, and a duplicated one-object manifest would yield no naming row, so its recoverable object would become
+  disposable. Rejected for the whole-project check (LD2).
+- **A marker table of the rows the migration left.** New schema and write-path upkeep, and it covers only damage that
+  existed at migration time. Rejected for the stateless scan.
+- **Check the conversion by tests alone.** Migration 006 checks its copy in the transaction; a defect outside the
+  vectors would commit and surface days later. Rejected for the in-transaction comparison.
+- **A common logical ceiling on all adapters.** It amends R97 and decision 4, which the owner has not done. Rejected.
+
+- **Let the engine write the finish in SQL.** It breaks goal decision 3 (the engine reaches state only through the
+  port) and leaves the memory fake and the file reference without the behaviour, so no shared test could run. Rejected
+  by the lead (option B of the question).
+- **Keep results, usage and totals in config or context rows.** An on-disk contract that nobody decided, invisible to
+  `orch db verify`, the export and the importer. Rejected.
+- **Small finish primitives that the engine composes (a fence query, a usage write, a result write, a totals add).**
+  The fence would be advice: a caller could write a total after a stale answer, and "only that run's row" would hold
+  by convention. Rejected for one operation that classifies before it writes.
+- **Let storage compute the task's next status, the retry delay and the agent's totals.** That is engine policy (1.0's
+  transitions, the retry backoff, auto-approval) and would put it under the port. Rejected: the engine passes values.
+- **Answer the fencing outcomes as `StaleEpoch`.** One error for an earlier lineage, a stale epoch and a foreign token
+  would leave the consumer unable to tell which spooled finish to remove and which run was written. Rejected for typed
+  outcomes; `StaleEpoch` keeps its meaning for renew, release and append.
+- **Rewrite a finished run's outcome on a late finish.** A cancelled run would become succeeded after the fact, and a
+  replay could flip a status. Rejected: the first outcome stays and only unknown usage is filled.
+- **Add a lineage column to `runs`, or keep a released lease as a tombstone.** Either makes the claim's lineage
+  durable, and either is a migration. Not needed while the daemon is the only caller (G-3); left for the release that
+  admits workers.
+- **Decide G-1 or G-2 in the first draft of this record.** Both amend a format that an earlier decision of the lead
+  fixed, so the draft returned them; the lead ruled both option A on 2026-11-29 and this record carries the rulings.
+- **Remove a run's result with the run (I3, the rule of an earlier draft of this record).** It keeps `orch db verify`'s
+  "a result row names a run" true, and it contradicts decision 10 of the goal, which keeps results, and the reader that the
+  port offers, which the lead ruled must keep a result accessible after the run's deletion. Not taken.
+- **G-1 option B: an optional `usage` member in the `Run` detail, with the columns derived from it.** It changes the
+  domain type and every consumer of `Run`, as `process_start` did, to avoid one independent record in a row. Not taken.
+- **G-1 option C: store all five token counts or none.** R86 requires a count that was not reported to be empty, so
+  this needs the owner to amend R86. Not taken.
+- **G-2 option B: a `/result` locator in the Run format. G-2 option C: a reference table by migration.** Both give a long
+  result a native form at the price of a format change or a migration for a case 1.0 never produced (it cut a summary
+  to 2,000 characters). Not taken.
+- **Send the finish through `write` (option A of the deadline question).** On SQLite `write` gives every job its
+  arrival plus the lane's budget (200 ms for `Entities`) as a deadline for the whole retained episode, the commit and
+  its retries included, so a finish would be rolled back by elapsed request time after its callback ran once. The
+  decision would describe a behaviour the adapter cannot provide. Rejected.
+- **Let the engine call the SQLite adapter's retained write (option C).** It couples the engine to one adapter and
+  bypasses the shared conformance boundary that decision 3 of the goal requires. Rejected.
+- **Fence the whole finish on the epoch that the run's claim recorded.** The first draft did, and an independent
+  review refuted it: R132 fences on the lease, and a standalone `claim_lease` can give an existing run a lease with a
+  newer epoch, whose holder would have been refused and its finish discarded. Rejected: the lease is the fence, and
+  the claim's epoch judges a token only where the lease cannot.
+- **Treat a lease whose epoch differs from the claim's as corrupt data.** A port operation can write that state, and
+  on SQLite the corruption class stops the writer. Rejected with the draft above.
+
+- **Keep the entry as first signed, and call redelivery the reconciliation (R0).** The replay table makes a second
+  delivery of the finish harmless, and the code review recommended it for 1.1. Rejected by the lead's fence ruling: the
+  entry cannot tell an unknown commit from a rollback, it releases every lane before anything is read, and it is the
+  blind redelivery that R128 forbids.
+- **A typed `CommitUnknown` error and an unfenced read (R1).** The consumer could detect the case. Rejected: the fence
+  is lost on return, so a read cannot attribute a finished run to this finish or to a cancel that ran in between, and a
+  wrong read repeats or loses a write.
+- **Hand the caller a token (T).** The caller would settle the unknown commit with a token of the writer's hold. Rejected:
+  engine cancellation would become responsible for the availability of the whole writer, and any engine defect that kept
+  a token could stall or fail it. It is larger than one parameter: a token protocol on three adapters.
+- **A finish-specific storage entry that owns the `RunFinish` and rebuilds it.** It overturns the form that decision B
+  chose (a generic entry and one callback), and the caller's cascade writes could not join the unit. Rejected.
+- **Register the evidence from inside the callback, on `UnitOfWork`.** It changes the unit that every write uses and
+  means nothing through `write`. Rejected.
+- **Release the fence after a few failed reads and return "unknown".** The event producer does this after five tries.
+  Rejected for the finish: elapsed time would end the fence, against decision B, and the consumer would need the state
+  that the evidence removes.
+- **For a refused finish: a sanitised second finish (no result, no flag, valid usage), a quarantine directory for the file,
+  or waiting for the restart.** The first keeps usage and totals but needs a repair rule per defect, for paths that a
+  correct engine cannot reach (the lead chose to fabricate nothing, O-3). The second adds a filesystem name under R101 and
+  R102 and new backup and restore rules. The third leaves the run unfinished until a restart, which the lead's ruling
+  excludes. Rejected.
+- **Close the run as failed and send its task through the ordinary failure and retry path.** A retry would repeat work that
+  the agent may already have committed, and a deterministic defect would loop. Rejected for R41's cancellation without an
+  automatic retry.
+- **A closure for `Refused(EarlierLineage)`.** The answer can come from a damaged lease in a store that no restore touched,
+  and an automatic write on damaged lease data is the wrong default; R36 and R132 say a refused call changes no row.
+  Rejected: the file is discarded only on proof of the restore's footprint, and otherwise kept and reported.
+- **Treat `CounterExhausted` as permanent and close the run.** The ceiling is project-wide, so every later finish would be
+  discarded one by one. Rejected: the file is parked and the error is reported for the project.
+- **Hold claims for as long as a file is parked, and retry `CounterExhausted` at R128's intervals.** A ceiling is permanent,
+  so the hold would never end and dispatch for the project would stop with only a report. Rejected: only a finish that waits
+  within its budget holds claims (through the answer of a submission admitted within it), and a parked file holds none.
+- **A typed `storage_unavailable` signal at the port.** It would let the consumer separate a failed writer from any other
+  `Backend`. It needs a `StoreError` variant, which changes a frozen trait, and it is not needed: a failed writer refuses a
+  fresh callback before it runs, so one rule is safe for every `Err(Backend)`. Rejected; classifying by error text is
+  forbidden.
+- **A writer-owned budget across submissions.** The writer would carry the episode of a logical finish through its fresh
+  callbacks. It needs an identity of a logical operation in the entry, which is a port change. Rejected for the consumer's
+  budget, which needs none; the writer's 60 s bound stays per submission.
+- **Terminal removal before classification at a start.** A file that names no unfinished run would be removed first. A
+  finished run with a damaged lease would then lose the repair record and the obligation. Rejected: a valid file is
+  classified first, and only an invalid file is removed before that.
+- **A closure that writes the task and the agent whatever their state.** 1.0's dead-entry recovery cancelled the task that a
+  dead running entry named, whatever its status short of terminal, and tested no ownership (`force_task_cancelled`); only
+  its sweep for an in-progress task that no entry names is conditioned on `in_progress`, and it ran only after the start
+  had found a dead entry. A closure with no test would cancel a task that lease expiry or an operator had requeued.
+  Rejected: the closure writes them only under the stored ownership test, a deliberate narrowing of 1.0. Its price is
+  named in the consequences.
 
 ## Consequences
 
@@ -612,13 +937,21 @@ reference conformance reconciliation (#196) landed and #130 closed:
 - SQLite's variant is wider than the shared rule. Every native `SqliteError::Unrepresentable` that reaches a public
   converter becomes the public variant: also an entity encoding of another family, a message outside the schema's
   bounds on write, a retry diagnostic whose stored document is over its bound, a cursor shape, and the identity of a
-  claimed Run (held above; decision 10 adds the guard to the references, for a Run that its operation allocated). The memory and file references do not enforce the others, and the shared tests prove parity for
-  the Task and Context rules and, by decision 10, the identity of a Run that the allocation made. Whether the retry diagnostic document bound needs a refusal on the references, or a
-  disposition of its own that keeps R97's whole-text promise, is issue 546.
+  claimed Run (held above; decision 10 adds the guard to the references, for a Run that its operation allocated). The
+  memory and file references do not enforce the others, and the shared tests prove parity for the Task and Context rules
+  and, by decision 10, the identity of a Run that the allocation made. The retry diagnostic document bound needs no
+  refusal on the references: decision 11 keeps R97's whole-text promise by removing it on SQLite, and built that in
+  PR #578 (issue 546), so a retry write no longer has that cause.
 - Three follow-ups are filed and are not part of this contract: the bound constants are written twice, in `orch-core`
   and in the SQLite codec, with the shared tests as the only guard against drift (issue 544); which refusal wins on
   `update` at a row on the revision ceiling differs between SQLite and the references (issue 545); and the retry
-  diagnostic document bound (issue 546).
+  diagnostic document bound (issue 546, decision 11, built by PR #578).
+- Decision 11 gives up, for a path that R97 itself calls rare: a second table and a migration; the task id repeated in
+  every chunk row; two rows for a single-object diagnostic instead of one; a permanent frozen v1 reader (kept in the
+  migration's module) for a population that should be empty before activation; and one pass over a project's retry rows
+  per sweep, backup or export, which the earlier design did not need. One damaged retry row holds the blob sweep of its
+  whole project until it is replaced or removed: that costs disk space and never data. A write of very many chunks holds
+  the writer for its inserts (100,000 rows took 0.5 s in the probe).
 - Nothing here activates a consumer. The reference tests are the Linux public matrix `permanent_input` of `orch-infra`
   (20 scenarios on each of the three adapters, three file-only and three SQLite-only fault and reopen tests: 66), the
   private unit tests of `orch-core` and the file reference, and the migrated fixtures. This ADR records the names and
@@ -638,3 +971,51 @@ reference conformance reconciliation (#196) landed and #130 closed:
 - Nothing here activates a consumer or closes issue 441. The daemon continues to use the file backend and `claim_v2`
   continues to use `claim_lease` and an ordinary `create`. The proof that this decision requires is the public matrix
   of the spec's R144 on the three adapters, and a result is a receipt of the PR that carries the change.
+- Decision 12 adds a source obligation and no stored format of its own: every implementor of `UnitOfWork` and of
+  `ReadSnapshot` must implement the finish traits, every implementor of `Storage` must implement
+  `write_daemon_owned` (a test double that wraps a `Storage` forwards it), and a consumer that matches `StoreError`
+  without a wildcard must handle `InvalidFinish`. Its ruling of G-1 changes how Entity format v1 reads and writes five
+  existing columns, with no schema change. `docs/TRAITS-FROZEN.md` records the signatures in the change that
+  implements them.
+- The finish is the first writer of `results`, of `runs.model` and `runs.adapter_version`, of the five token columns of
+  `runs` and of the totals in `counters`. A backup, an export and `orch db verify` must carry and check them (T22,
+  T23), and the importer writes the same totals (T21) and leaves the five columns of an imported run NULL. Under G-1
+  Entity format v1 no longer derives the five columns: `orch db verify`, the export and the import preserve each
+  independently and impose no sum with `Run.tokens`. An ordinary `delete` of a run removes its usage and leaves its
+  result, which stays readable by project and run id (I3), so `orch db verify` must not require that a result row names a
+  run and the backup and the export carry such rows; a total is never reduced by a delete.
+- A consumer has one rule that storage cannot enforce for it: a unit of work that calls `finish_run` returns the
+  error of a failed finish or writes nothing else, and adds the writes of a permanent failure only after `Finished`.
+  It claims one lease per run and never writes a finished run back to an unfinished status. It builds the outcome of a
+  replayed finish from the stored run where the spool record has no `error`, `error_kind` or `Run.tokens` (and
+  rebuilds no error text that was never stored). It submits each finish through the write entry with an evidence that it
+  authors against the producer's finish, in which "no effect" covers the whole unit, cascades included. For a finish that
+  the request permanently refuses, or that answers `UnknownRun` or `NotTheClaim`, it closes the run by one more unit
+  through the same entry and removes the file only after that unit commits, writing the run's task and agent only when the
+  stored task is in progress and the agent's current task names it; for `EarlierLineage` it removes the file only
+  on proof of the restore's footprint, before and above any generic removal at a start, and otherwise keeps it with no row
+  changed; it handles every `Err(Backend)` alike, keeps the file for a paced retry inside one budget that it owns, and holds
+  claims back only while a finish waits within that budget, or until the answer of a submission admitted within it. It never loops on a damaged state as an ordinary finish.
+- The contract gives up a durable record of which lineage claimed a finished run, and a result longer than 65,536
+  bytes in 1.1 (G-2, option A), an exception to R97's promise that a text over 64 KiB is stored whole, recorded in R97
+  and R129 for result summaries alone. It also gives up the result, usage, totals and rotation of a run that the closure
+  ends, and no value is made up for them (O-3).
+- The write entry gives the finish a write that no request deadline withdraws, and a settlement of an unknown commit
+  that the adapter owns. It gives up throughput during a rare fault: while an unknown commit is read back, every lane
+  waits, for at most 60 s, and a read pool that stays saturated for that long fails the writer and needs a restart. The
+  one change to a landed component is the writer's registration of every unknown outcome. While the entry runs, and
+  while its retries last, it holds the writer as any retained operation does (R128), so a request of another lane waits
+  and may meet its own deadline.
+- The ownership test narrows the closure and R41 against 1.0. A run that is not owned while its task is still in progress
+  (the agent missing, cleared or reassigned) is ended, and its task stays in progress with no run and no lease naming it,
+  as does the task after an absent run; a start inherits this because R41's judgement and the closure are one function.
+  T13 with R41 owns what ends that state and proving it, and T22 whether `orch db verify` reports it. 1.0 also ended it on
+  a tick (`reconcile_orphaned_tasks` wrote `failed`, with no ownership test, and sent a `remote-ctl:` task to the mirror
+  quarantine path); whether 1.1 keeps a tick rule, its status and its ownership test are T13's with T14's to settle and
+  prove, and this decision grants no sweep authority. A stop while a run is `preparing` and its agent does not yet name the
+  task is the same state if `Agent.current_task` is written after R35's commit, and an owned run (its task cancelled and its
+  agent idled by the closure's owned case) if it is written inside it; which order holds is undecided and T13 pins and
+  proves it, with the seeded snapshots in which the agent has no current task or names another task kept apart from the
+  crash, since those preserve the task, its retry row and the agent under either order. 1.0 is no source for the order: a
+  local 1.0 run had no running entry while `preparing` (the pid-zero entry is the remote branch's) and was ended alone. Whether a remote run
+  reaches the function is unverified, and no ownership of a remote run is assumed.
