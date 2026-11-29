@@ -48,9 +48,6 @@ fn text_error(error: text::TextError) -> SqliteError {
     use text::TextError::*;
     match error {
         Publish(error) => publish_error(error),
-        Unrepresentable => SqliteError::Unrepresentable(
-            "retry diagnostic exceeds the stored document bound".into(),
-        ),
         Access(kind) => SqliteError::Io(kind.into()),
         Corrupt(detail) => corrupt(detail),
     }

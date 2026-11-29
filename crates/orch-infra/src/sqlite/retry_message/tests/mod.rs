@@ -13,6 +13,7 @@ use crate::sqlite::{SqliteError, migrations, test_data};
 
 mod damage;
 mod large;
+mod occurrences;
 mod order;
 
 pub(super) struct Rig {
@@ -27,6 +28,8 @@ pub(super) fn rig() -> Rig {
     let blobs = DiskBlobStore::open(data.root()).unwrap();
     let conn = Connection::open_in_memory().unwrap();
     conn.execute_batch(migrations::INITIAL_SCHEMA).unwrap();
+    conn.execute_batch(include_str!("../../migrations/007_retry_occurrences.sql"))
+        .unwrap();
     Rig {
         temp,
         _data: data,
@@ -211,14 +214,14 @@ fn text_one_byte_over_the_threshold_is_one_published_object() {
     for (task, text) in [("ascii", text_of(65_537)), ("multi", multi)] {
         rig.put("p", &retry(task, 3, 10, &text));
         let stored = rig.stored("p", task);
-        assert!(stored.starts_with(r#"{"v":1,"blob":"#), "{stored}");
+        assert!(stored.starts_with(r#"{"v":2,"refs":"#), "{stored}");
         let hash = BlobHash::of(text.as_bytes()).to_string();
         // One object, whose name is the whole hash, listed once.
         assert!(rig.objects().contains(&hash));
         assert_eq!(
             stored.matches(&hash).count(),
-            2,
-            "whole hash and its one chunk"
+            1,
+            "constant header holds the whole hash"
         );
         assert!(
             rig.registrations("p")
@@ -387,5 +390,24 @@ fn named_objects_list_each_indirect_row_in_task_byte_order() {
         .collect();
     assert_eq!(rows, [("B", 0, 80_000), ("b", 0, 70_000)]);
     assert_eq!(named[0].sha256, BlobHash::of(second.as_bytes()).to_string());
-    assert_eq!(named[1].whole_sha256, named[1].sha256);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&rig.stored("p", "b")).unwrap()["refs"]["sha256"],
+        named[1].sha256
+    );
+}
+
+#[test]
+fn indirect_diagnostics_use_occurrence_rows_and_a_constant_header() {
+    let mut rig = rig();
+    let value = retry("t", 1, 1, &text_of(65_537));
+    rig.put("p", &value);
+    let doc: serde_json::Value = serde_json::from_str(&rig.stored("p", "t")).unwrap();
+    assert_eq!(doc["v"], 2);
+    assert_eq!(doc["refs"]["bytes"], 65_537);
+    let count: i64 = rig
+        .conn
+        .query_row("SELECT count(*) FROM retry_blob_refs", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(rig.reader("p").read_retry("t").unwrap(), Some(value));
 }

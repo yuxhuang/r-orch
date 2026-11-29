@@ -3,17 +3,11 @@
 //! The column holds one JSON document, so no diagnostic, whatever its bytes,
 //! can be read as a reference. Text of at most [`INLINE_TEXT_MAX_BYTES`] UTF-8
 //! bytes is the document's `inline` member. Longer text is published to the
-//! blob store first and the document's `blob` member names it: the SHA-256 of
-//! the whole value, its length and one entry per ordered object. Objects are
-//! at most [`MAX_BLOB_BYTES`] each, so text up to one object is a single entry
-//! whose hash is the whole hash, and longer text is split by bytes: a
-//! character may straddle a boundary, and the joined bytes are decoded only
-//! after the whole length and hash match. Every occurrence keeps its position,
-//! so identical objects are listed once for each. The whole hash of a split
-//! value names no object.
-//!
-//! This mapping shares no table or tag with the task and entity formats; it
-//! uses the same two thresholds and the same split.
+//! blob store first. A v2 `refs` header holds its whole hash and byte count;
+//! `retry_blob_refs` holds every ordered object occurrence, including repeats.
+//! Splits are by bytes, so a character may straddle two objects. Only the
+//! verified joined bytes are decoded. The whole hash names no object for a
+//! split value. This mapping shares no table or tag with other text formats.
 use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
@@ -22,9 +16,8 @@ use crate::blob::{BlobError, BlobHash, DiskBlobStore, INLINE_TEXT_MAX_BYTES, MAX
 use crate::data_dir::confined::ConfinedError;
 
 pub(super) const FORMAT: u8 = 1;
-/// The most bytes one stored document may hold. A manifest entry is about 110
-/// bytes, so this admits text of more than two TiB; it exists so that a damaged
-/// column is refused before it is parsed or allocated.
+/// Refuse a damaged column before parsing or allocation. Indirect headers
+/// have constant size; this bound does not limit diagnostic length.
 pub(super) const MAX_STORED_BYTES: usize = 4 * 1024 * 1024;
 
 /// The blob store as this mapping uses it. A test wraps the disk adapter to fail
@@ -80,8 +73,6 @@ pub(super) enum Stored {
 pub(in crate::sqlite) enum TextError {
     /// Publishing an object failed; nothing refers to it.
     Publish(BlobError),
-    /// The text cannot be stored in the schema's bounds.
-    Unrepresentable,
     /// A transient failure to open or read an object; it proves no damage.
     Access(std::io::ErrorKind),
     /// Stored data that cannot be a document this mapping wrote.
@@ -100,8 +91,34 @@ pub(super) struct Object {
 pub(super) struct Prepared {
     pub document: String,
     pub objects: Vec<Object>,
+    pub chunks: Vec<Chunk>,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Header {
+    v: u8,
+    refs: Refs,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Refs {
+    sha256: String,
+    bytes: u64,
+}
+
+pub(super) fn header(sha256: &str, bytes: u64) -> String {
+    serde_json::to_string(&Header {
+        v: 2,
+        refs: Refs {
+            sha256: sha256.into(),
+            bytes,
+        },
+    })
+    .expect("strings and integers always serialize")
+}
+
+#[cfg(test)]
 fn expected_size(bytes: u64, ordinal: u64) -> u64 {
     (bytes - ordinal * MAX_BLOB_BYTES).min(MAX_BLOB_BYTES)
 }
@@ -110,6 +127,10 @@ fn expected_size(bytes: u64, ordinal: u64) -> u64 {
 /// failure returns before any row can exist; objects already published stay
 /// unreferenced for the normal sweep.
 pub(super) fn encode(objects: &dyn Objects, text: &str) -> Result<Prepared> {
+    encode_split(objects, text, MAX_BLOB_BYTES)
+}
+
+pub(super) fn encode_split(objects: &dyn Objects, text: &str, split: u64) -> Result<Prepared> {
     let bytes = text.as_bytes();
     if bytes.len() <= INLINE_TEXT_MAX_BYTES {
         let document = Document {
@@ -118,14 +139,15 @@ pub(super) fn encode(objects: &dyn Objects, text: &str) -> Result<Prepared> {
             blob: None,
         };
         return Ok(Prepared {
-            document: serialize(&document)?,
+            document: serialize(&document),
             objects: Vec::new(),
+            chunks: Vec::new(),
         });
     }
     let mut chunks = Vec::new();
     let mut distinct = Vec::new();
     let mut seen = HashSet::new();
-    for part in bytes.chunks(MAX_BLOB_BYTES as usize) {
+    for part in bytes.chunks(split as usize) {
         let hash = objects.put(part).map_err(TextError::Publish)?;
         // The row may not name bytes that cannot be read back, so each
         // publication is verified, not assumed. The adapter checks the bytes
@@ -144,27 +166,15 @@ pub(super) fn encode(objects: &dyn Objects, text: &str) -> Result<Prepared> {
             size: part.len() as u64,
         });
     }
-    let document = Document {
-        v: FORMAT,
-        inline: None,
-        blob: Some(Blob {
-            sha256: BlobHash::of(bytes).to_string(),
-            bytes: bytes.len() as u64,
-            chunks,
-        }),
-    };
     Ok(Prepared {
-        document: serialize(&document)?,
+        document: header(&BlobHash::of(bytes).to_string(), bytes.len() as u64),
         objects: distinct,
+        chunks,
     })
 }
 
-fn serialize(document: &Document) -> Result<String> {
-    let text = serde_json::to_string(document).map_err(|_| TextError::Unrepresentable)?;
-    if text.len() > MAX_STORED_BYTES {
-        return Err(TextError::Unrepresentable);
-    }
-    Ok(text)
+fn serialize(document: &Document) -> String {
+    serde_json::to_string(document).expect("strings and integers always serialize")
 }
 
 /// Check a stored document without opening an object. The checks cover the
@@ -174,26 +184,40 @@ pub(super) fn parse(stored: &str) -> Result<Stored> {
     if stored.len() > MAX_STORED_BYTES {
         return Err(TextError::Corrupt("document size"));
     }
-    let document: Document =
+    if let Ok(document) = serde_json::from_str::<Document>(stored) {
+        if document.v != FORMAT {
+            return Err(TextError::Corrupt("format version"));
+        }
+        return match (document.inline, document.blob) {
+            (Some(text), None) if text.len() <= INLINE_TEXT_MAX_BYTES => Ok(Stored::Inline(text)),
+            (Some(_), None) => Err(TextError::Corrupt("inline size")),
+            _ => Err(TextError::Corrupt("document members")),
+        };
+    }
+    let header: Header =
         serde_json::from_str(stored).map_err(|_| TextError::Corrupt("document syntax"))?;
-    if document.v != FORMAT {
+    if header.v != 2 {
         return Err(TextError::Corrupt("format version"));
     }
-    match (document.inline, document.blob) {
-        (Some(text), None) => {
-            if text.len() > INLINE_TEXT_MAX_BYTES {
-                return Err(TextError::Corrupt("inline size"));
-            }
-            Ok(Stored::Inline(text))
-        }
-        (None, Some(blob)) => {
-            check(&blob)?;
-            Ok(Stored::Blob(blob))
-        }
-        _ => Err(TextError::Corrupt("document members")),
-    }
+    check_header(&header.refs.sha256, header.refs.bytes)?;
+    // Rows are loaded by the whole-value reader, streamed by bounded reads.
+    Ok(Stored::Blob(Blob {
+        sha256: header.refs.sha256,
+        bytes: header.refs.bytes,
+        chunks: Vec::new(),
+    }))
 }
 
+fn check_header(hash: &str, bytes: u64) -> Result<()> {
+    hash.parse::<BlobHash>()
+        .map_err(|_| TextError::Corrupt("whole hash syntax"))?;
+    if bytes <= INLINE_TEXT_MAX_BYTES as u64 {
+        return Err(TextError::Corrupt("indirect size"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 fn check(blob: &Blob) -> Result<()> {
     blob.sha256
         .parse::<BlobHash>()
@@ -220,7 +244,6 @@ fn check(blob: &Blob) -> Result<()> {
 /// bytes are decoded. Nothing is allocated from a stored length: the buffer
 /// grows only from objects the adapter has verified.
 pub(super) fn reconstruct(objects: &dyn Objects, blob: &Blob) -> Result<String> {
-    check(blob)?;
     let whole: BlobHash = blob
         .sha256
         .parse()
@@ -407,7 +430,7 @@ pub(super) fn parse_stream(stored: &str) -> orch_core::store::retries::stream::R
     json.expect(b'{')?;
     let mut version = None;
     let mut inline = None;
-    let mut blob = None;
+    let mut refs = None;
     let mut fields = 0u8;
     while !json.take(b'}') {
         let key = json.string()?;
@@ -423,8 +446,12 @@ pub(super) fn parse_stream(stored: &str) -> orch_core::store::retries::stream::R
             "blob" if fields & 2 == 0 => {
                 fields |= 2;
                 if !json.null() {
-                    blob = Some(json.blob()?);
+                    return Err(E::Corrupt);
                 }
+            }
+            "refs" if fields & 4 == 0 => {
+                fields |= 4;
+                refs = Some(json.refs()?);
             }
             _ => return Err(E::Corrupt),
         }
@@ -436,18 +463,21 @@ pub(super) fn parse_stream(stored: &str) -> orch_core::store::retries::stream::R
             return Err(E::Corrupt);
         }
     }
-    if version != Some(FORMAT as u64) || json.peek().is_some() {
+    if json.peek().is_some() {
         return Err(E::Corrupt);
     }
-    match (inline, blob) {
-        (Some(text), None) if text.len() <= INLINE_TEXT_MAX_BYTES => Ok(Stored::Inline(text)),
-        (None, Some(blob)) => {
-            check(&blob).map_err(|_| E::Corrupt)?;
+    match (version, inline, refs) {
+        (Some(1), Some(text), None) if fields & 4 == 0 && text.len() <= INLINE_TEXT_MAX_BYTES => {
+            Ok(Stored::Inline(text))
+        }
+        (Some(2), None, Some(blob)) if fields == 4 => {
+            check_header(&blob.sha256, blob.bytes).map_err(|_| E::Corrupt)?;
             Ok(Stored::Blob(blob))
         }
         _ => Err(E::Corrupt),
     }
 }
+
 struct StreamJson<'a> {
     bytes: &'a [u8],
     at: usize,
@@ -582,33 +612,16 @@ impl StreamJson<'_> {
         }
         Ok(scalar)
     }
-    fn blob(&mut self) -> StreamResult<Blob> {
+    fn refs(&mut self) -> StreamResult<Blob> {
         self.expect(b'{')?;
         let mut hash = None;
         let mut bytes = None;
-        let mut chunks = None;
         while !self.take(b'}') {
             let key = self.string()?;
             self.expect(b':')?;
             match key.as_str() {
                 "sha256" if hash.is_none() => hash = Some(self.string()?),
                 "bytes" if bytes.is_none() => bytes = Some(self.number()?),
-                "chunks" if chunks.is_none() => {
-                    self.expect(b'[')?;
-                    let mut values = Vec::new();
-                    while !self.take(b']') {
-                        values.try_reserve(1).map_err(|_| StreamFailure::Resource)?;
-                        values.push(self.chunk()?);
-                        if self.take(b']') {
-                            break;
-                        }
-                        self.expect(b',')?;
-                        if self.peek() == Some(b']') {
-                            return Err(StreamFailure::Corrupt);
-                        }
-                    }
-                    chunks = Some(values);
-                }
                 _ => return Err(StreamFailure::Corrupt),
             }
             if self.take(b'}') {
@@ -622,32 +635,7 @@ impl StreamJson<'_> {
         Ok(Blob {
             sha256: hash.ok_or(StreamFailure::Corrupt)?,
             bytes: bytes.ok_or(StreamFailure::Corrupt)?,
-            chunks: chunks.ok_or(StreamFailure::Corrupt)?,
-        })
-    }
-    fn chunk(&mut self) -> StreamResult<Chunk> {
-        self.expect(b'{')?;
-        let mut hash = None;
-        let mut size = None;
-        while !self.take(b'}') {
-            let key = self.string()?;
-            self.expect(b':')?;
-            match key.as_str() {
-                "sha256" if hash.is_none() => hash = Some(self.string()?),
-                "size" if size.is_none() => size = Some(self.number()?),
-                _ => return Err(StreamFailure::Corrupt),
-            }
-            if self.take(b'}') {
-                break;
-            }
-            self.expect(b',')?;
-            if self.peek() == Some(b'}') {
-                return Err(StreamFailure::Corrupt);
-            }
-        }
-        Ok(Chunk {
-            sha256: hash.ok_or(StreamFailure::Corrupt)?,
-            size: size.ok_or(StreamFailure::Corrupt)?,
+            chunks: Vec::new(),
         })
     }
 }
@@ -851,7 +839,7 @@ mod fallible_document_tests {
                 inline: Some(text),
                 blob: None,
             };
-            let encoded = serialize(&document).unwrap();
+            let encoded = serialize(&document);
             assert_eq!(parse_stream(&encoded).unwrap(), parse(&encoded).unwrap());
         }
         let encoded = r#"{"inline":"\uD83D\uDE42\u00e9","v":1}"#;
@@ -871,12 +859,7 @@ mod fallible_document_tests {
                 },
             ],
         };
-        let encoded = serialize(&Document {
-            v: FORMAT,
-            inline: None,
-            blob: Some(blob),
-        })
-        .unwrap();
+        let encoded = header(&blob.sha256, blob.bytes);
         assert_eq!(parse_stream(&encoded).unwrap(), parse(&encoded).unwrap());
         for bad in [
             r#"{"v":1,"inline":"x",}"#,
