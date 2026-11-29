@@ -462,7 +462,8 @@ impl Entity { pub fn validate_storage_input(&self) -> Result<()>; }        // Er
   was: a `SqliteError::Store` passes through, and any other native error becomes `StoreError::Backend` with a fixed
   message. **The mapping is wider than the reference adapters' checks:** it covers every native `Unrepresentable`,
   which also arises for entity encodings of the other families, for a message outside the schema's bounds on write, for
-  a retry diagnostic whose stored document is over its bound (issue 546), for cursor shapes, and for the identity of a
+  a retry diagnostic whose stored document is over its bound (issue 546; the format of "Approved for issue 546" below
+  removes that cause once it is built), for cursor shapes, and for the identity of a
   claimed Run (held, below). Parity of the three adapters is stated and tested for the Task and Context rules above and
   for nothing else.
 - **Faults and damaged data stay distinct.** A fault of the backend is `Backend(orch_core::Error)`: an I/O failure of
@@ -684,12 +685,42 @@ it reads through that one.
   probe recorded in the plan's "Bounded retry text read", not by an assertion of that test.
 - **Compatibility.** The whole-value reads of `RetryRead` and `RetryWrite` keep their signatures, orders and errors. The
   trait does not change what is stored: a row is the version-1 document and the chunk mapping of ADR 0020 decision 4.
-  No format, schema or setting changes.
+  No format, schema or setting changes by this trait. (The physical layout of a retry's chunk list on SQLite is
+  decided apart, by ADR 0020 decision 11: see "Approved for issue 546".)
 
 Implemented by: `orch_core::store::fake::FakeStorage` (the logical form and the form with a retry blob store), the
 `orch_infra::storage::v2::FileStorage` reference and `orch_infra::sqlite::SqliteStorage`, each on its `ReadSnapshot`
 type. No production caller exists; the plan's "Bounded retry text read" records what evidence exists and what releases
 the first read.
+
+#### Approved for issue 546 (ADR 0020 decision 11): not built
+
+**Status: approved by the lead on 2026-11-29 and not built.** This subsection records a signature that does not exist
+at `main` `55cc79e06`; nothing above it lists the function, `verify_retry_objects` keeps its signature below, and the
+subsection becomes a record of a landed function only when the function lands and its text is read from the frozen head.
+Until then this is the contract that the builder implements, not a statement about the code.
+
+```rust
+// orch_core::store::retries::stream: additive; no existing item changes
+pub fn verify_retry_object_stream<B: BlobStore + ?Sized>(
+    store: &B, whole: &str,
+    next: &mut dyn FnMut() -> Result<Option<(B::Hash, u64)>>,   // a fallible cursor: Ok(None) ends the list
+    expected: u64, window: &mut [u8], cancel: &CancellationToken,
+    consume: &mut dyn FnMut(&[u8]) -> Result<()>,
+) -> Result<()>;
+```
+
+- **Why.** `verify_retry_objects` takes `objects: impl Iterator<Item = (&'a str, u64)> + Clone`, which a database cursor
+  cannot satisfy without holding every hash in memory. That would bring a `Resource` that depends on the size of the
+  text back to the bounded read of the SQLite retry format (spec, "Retry diagnostic format v2 (SQLite, issue 546)").
+- **One verifier.** `verify_retry_objects` keeps its signature above and becomes a wrapper over the new function, so
+  there is one verification. Native cursor failures, cancellation, a sink's failure, the incremental UTF-8 check and the
+  check of the whole value's hash and length are preserved: success needs the last of them.
+- **The cursor.** `next` yields the objects in list order, one per occurrence with repeats included. The SQLite adapter's
+  `next` steps its row cursor; a statement failure is latched beside the disk observation that `ObservedRetryDisk` keeps
+  and is returned as the native error after the call, so the public error stays as decision 9 defines it.
+- **No other item changes.** No port trait, method, error variant, constant or admission rule is added or changed. The
+  memory fake and the file reference are untouched.
 
 ## 3. `orch_core::adapter`
 

@@ -11,8 +11,11 @@
   port. It supersedes no accepted ADR.
 - Amended: decision 8 (28 November 2026) adds the permanent input refusal of issue 441, and decision 9 (2026-11-28)
   adds a bounded, verified streaming read of a retry's whole text for its first production consumer (T12) and records
-  how that consumer recovers from `Resource` (issue 554). Decisions 1
+  how that consumer recovers from `Resource` (issue 554), and decision 11 (2026-11-29) decides the stored format of a
+  retry diagnostic on SQLite (issue 546; a contract that is not built). Decisions 1
   to 7 stand as written; decision 9 adds a port trait and a supertrait edge and changes no signature of decisions 1 to 4.
+  Decision 11 changes the physical layout of decision 4's mapping on SQLite alone, and adds one additive verifier to
+  the frozen surface of decision 9's stream.
 - Scope of the decision: contracts, and the memory and file references that meet them. The change that carries this
   ADR implements decisions 1 to 4 in `orch-core`, the memory fake and the file reference and registers the shared
   tests on both (decision 6 names them). Nothing here is wired into the running daemon. When it was written no SQLite
@@ -335,9 +338,9 @@ reference conformance reconciliation (#196) landed and #130 closed:
      records a contract and its producer proof and releases nothing; the consumer's own implementation and proof, and the
      controller's acceptance, are owed.
    - *What stays as it was.* No stored format, schema or setting changes. The 4 MiB serialized-manifest limit on the
-     SQLite write side, and the error a write over it returns, are not changed here: that disposition is the
-     controller's, under open issue [#546](https://github.com/yuxhuang/r-orch/issues/546), and the cap is no logical
-     length ceiling and no reason to map a write refusal to this read's `Resource`.
+     SQLite write side, and the error a write over it returns, are not changed here: that disposition is decision 11's
+     (issue [#546](https://github.com/yuxhuang/r-orch/issues/546); a contract that is not built), and the cap is no
+     logical length ceiling and no reason to map a write refusal to this read's `Resource`.
    - *Owners and release.* A storage-port builder owns the trait and the three adapters; the T12 owner owns the first
      consumer and its bounded sink. This decision releases no production read. A read is released when the accepted
      trait and adapter commit is part of the consumer's candidate, the consuming call has passed the independent code
@@ -346,6 +349,56 @@ reference conformance reconciliation (#196) landed and #130 closed:
      its actual limits, the controller has the proofs of the two deferred fixtures named there ([#511](https://github.com/yuxhuang/r-orch/issues/511),
      [#512](https://github.com/yuxhuang/r-orch/issues/512)), and the controller has accepted the `Resource` recovery
      policy in the consumer's own code and proof (the producer's public proof is named under *Recovering from `Resource`*). The other #449 items keep their own triggers.
+
+11. **A retry diagnostic keeps its chunk list in rows, not in its document (issue 546).** These are the lead's rulings of
+    2026-11-29, taken after an independent data review and a red-team review of the design, and the lead's adjudication of
+    their findings the same day. Decision 3 promised that a retry owns its whole `error` text and decision 4 that size
+    alone never refuses a valid diagnostic. SQLite did not meet either: it wrote the ordered chunk list into the
+    `retry_queue.error` document, 94 bytes per chunk, and refused a document over `MAX_STORED_BYTES` (4 MiB) with
+    `Unrepresentable`. A text of 44,618 chunks and a tail of 1 to 9 bytes fits (4,194,304 bytes); a tail of 10 bytes
+    does not (4,194,305), so the first refused length is 44,618 × 67,108,864 + 10 = 2,994,263,293,962 bytes, about
+    2.72 TiB. The contract is the spec's "Retry diagnostic format v2 (SQLite, issue 546)"; the work is in the plan's
+    section of the same name. This decision **records a contract that is not built**: the migration, readers, writer and
+    verifier do not exist at the pin, the daemon uses the file backend, and issue 546 stays open until the
+    implementation is qualified.
+    - *L1: the format.* Each indirect diagnostic stores one ordered row per chunk occurrence, repeats included, in a new
+      table `retry_blob_refs` keyed by project, task and ordinal. The column keeps a header of at most 121 bytes:
+      `{"v":2,"refs":{"sha256":H,"bytes":N}}`, used for every text over 65,536 bytes, also a single object. The v1 inline
+      document stays byte-identical, and the acceptance of a v1 inline document stays the frozen reader's, explicit
+      `null` members included. The serializer's `Unrepresentable` branch is removed. Replacement, deletion and rollback
+      keep the queue row and its chunk rows in agreement. No port type, signature, threshold or blob-store rule changes,
+      and the memory fake and the file reference are not touched.
+    - *L2, option A: the migration converts.* The numbered migration converts each valid embedded manifest in its own
+      transaction, preserving the whole hash, the byte count, the order and the multiplicity, without opening or writing
+      an object. Existing damage stays observable damage, a missing registration included. Inside the transaction it
+      compares the converted header and every ordered occurrence with the original, and it rolls back on an operational
+      error or a mismatch, so the predecessor binary can still open the database. The next free migration number is
+      taken at integration.
+    - *L3, option A: a pull-based verifier.* `orch_core::store::retries::stream` gains `verify_retry_object_stream`,
+      which takes a fallible cursor instead of a cloneable iterator. The bounded read then validates and delivers in one
+      snapshot with bounded metadata memory. `verify_retry_objects` keeps its signature and becomes a wrapper, so there
+      is one verifier. Without it, a list larger than the admission counter ends in `Resource`: roughly 500,000 chunks
+      or 30 TiB by an estimate (about 130 bytes of memory per entry), not a measurement. The format does not depend on
+      the verifier, and L1 and L2 stand without it.
+    - *LD1: ordering.* T24 activation requires a verified commit of `main` that contains the migration. An activation
+      before that reopens the rollback questions below and requires escalation.
+    - *LD2: naming fails closed.* A read that enumerates names for a deletion on absence, or for a claim of a complete
+      set, must first validate every retry row of its project in the same snapshot (`check_named_complete`). A damaged
+      row blocks the sweep, a backup and an export of that project and nothing else, as `named_objects` does at the pin,
+      and the hold ends when the row is replaced, removed or repaired. Rows of chunks with no header pin their objects.
+    - *LD3: owners.* T15 owns the fail-closed sweep. T22 owns the report of every damaged row and orphan reference. T23
+      owns the fail-closed backup and export, and a specified and tested cross-version restore under R77, R100 and R78
+      against the replaced state. T24 owns the rollback statement and, with #104 and T21, the growth of database copies
+      by repeated failed starts. T12 owns the stall that a damaged due row causes. The first-use hold of T12 and every
+      existing condition of T24 stay.
+    - *Rollback.* The migration is forward only. The only window that relies on a revert is before any database is
+      activated (LD1). After it committed on a database in use there is no way back in place, the older binary refuses
+      the newer version, and the pre-migration copy (R124) is a database-only recovery point: it loses every later
+      write and may name blobs that a later sweep has deleted. Restoring it is `orch db restore` and nothing else; which
+      binary does that across schema versions is T23's to specify and is not specified yet. A backup before the upgrade
+      (`orch db backup`, R75) is the restorable point of database and blobs.
+    - *Evidence.* Source reading at the pin, a Python model and a scratch-database probe. None runs product code. The
+      vectors of the plan are the acceptance and have not run.
 
 ## Alternatives considered
 
@@ -410,7 +463,31 @@ reference conformance reconciliation (#196) landed and #130 closed:
   the same fault, so the two public entry points would disagree about one disk. Rejected by the controller's ruling of
   2026-11-28 before the final freeze.
 - **Map a refused serialized-manifest write to `Resource`.** `Resource` is this read's statement about its own live
-  memory; the write-side 4 MiB cap is a different contract, left to issue #546.
+  memory; the write-side 4 MiB cap is a different contract, decided by decision 11 (issue #546).
+- **Keep the chunk list in the document and raise or remove the 4 MiB cap.** SQLite's own value limit (1,000,000,000
+  bytes by default, not lowered in the connection setup; not verified for the bundled build flags) remains a ceiling near
+  650 TiB, the whole list is read into memory at once, and the bounded read's charge grows with it. Rejected for rows.
+- **Manifest segments: several rows that each hold a JSON list of at most 4 MiB.** It removes the cap but keeps the
+  hand-written JSON list reader, adds rules for segment sizes, and saves only a row count, which costs nothing here.
+  Rejected.
+- **Publish the list itself to the blob store, recursively.** No schema change, but index objects need their own
+  registration, sweep, export and verify rules, a windowed parser and a depth rule: a new pattern where the repository
+  already has one. Rejected.
+- **Reuse `task_blob_refs` or `entity_blob_refs`.** The spec says the retry mapping shares none of their tables, a retry
+  may outlive its task, and `entity_blob_refs` has a closed family list. Rejected for `retry_blob_refs`.
+- **Keep reading the v1 embedded list for ever and convert nothing.** No migration risk, but every consumer keeps two
+  sources and the unbounded document parse stays. Rejected for the converting migration (L2).
+- **Refuse a populated predecessor, as migrations 003 to 006 do.** Those refused because no faithful backfill existed.
+  Here one exists, and a refusal would stop a daemon over a valid row. It is acceptable only while no database is
+  activated, which LD1 makes a gate. Rejected.
+- **Table-only naming, with the damaged rows reported later by `orch db verify`.** The report would come after the
+  sweep, and a duplicated one-object manifest would yield no naming row, so its recoverable object would become
+  disposable. Rejected for the whole-project check (LD2).
+- **A marker table of the rows the migration left.** New schema and write-path upkeep, and it covers only damage that
+  existed at migration time. Rejected for the stateless scan.
+- **Check the conversion by tests alone.** Migration 006 checks its copy in the transaction; a defect outside the
+  vectors would commit and surface days later. Rejected for the in-transaction comparison.
+- **A common logical ceiling on all adapters.** It amends R97 and decision 4, which the owner has not done. Rejected.
 
 ## Consequences
 
@@ -484,12 +561,18 @@ reference conformance reconciliation (#196) landed and #130 closed:
   converter becomes the public variant: also an entity encoding of another family, a message outside the schema's
   bounds on write, a retry diagnostic whose stored document is over its bound, a cursor shape, and the identity of a
   claimed Run (held above). The memory and file references do not enforce those, and the shared tests prove parity for
-  the Task and Context rules only. Whether the retry diagnostic document bound needs a refusal on the references, or a
-  disposition of its own that keeps R97's whole-text promise, is issue 546.
+  the Task and Context rules only. The retry diagnostic document bound needs no refusal on the references: decision 11
+  keeps R97's whole-text promise by removing it on SQLite, and builds nothing yet (issue 546).
 - Three follow-ups are filed and are not part of this contract: the bound constants are written twice, in `orch-core`
   and in the SQLite codec, with the shared tests as the only guard against drift (issue 544); which refusal wins on
   `update` at a row on the revision ceiling differs between SQLite and the references (issue 545); and the retry
-  diagnostic document bound (issue 546).
+  diagnostic document bound (issue 546, decision 11, a contract that is not built).
+- Decision 11 gives up, for a path that R97 itself calls rare: a second table and a migration; the task id repeated in
+  every chunk row; two rows for a single-object diagnostic instead of one; a permanent frozen v1 reader (kept in the
+  migration's module) for a population that should be empty before activation; and one pass over a project's retry rows
+  per sweep, backup or export, which the earlier design did not need. One damaged retry row holds the blob sweep of its
+  whole project until it is replaced or removed: that costs disk space and never data. A write of very many chunks holds
+  the writer for its inserts (100,000 rows took 0.5 s in the probe).
 - Nothing here activates a consumer. The reference tests are the Linux public matrix `permanent_input` of `orch-infra`
   (20 scenarios on each of the three adapters, three file-only and three SQLite-only fault and reopen tests: 66), the
   private unit tests of `orch-core` and the file reference, and the migrated fixtures. This ADR records the names and

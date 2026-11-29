@@ -282,6 +282,16 @@ decision 8). It changes no stored data, schema, protocol, requirement row, curso
 consumer. It does not claim parity for the identity of a claimed Run, which stays held with T12, and issue 441 stays
 open for it. No independent review had read this revision when it was written.
 
+The revision that carries this paragraph records the lead's rulings of 2026-11-29 on the stored format of a retry
+diagnostic on SQLite (issue 546; "Retry diagnostic format v2 (SQLite, issue 546)" under "Schema for 1.1"; [ADR
+0020](../decisions/0020-storage-consumer-contracts.md) decision 11) and changes no requirement row. The chunk list of a
+diagnostic moves out of the `retry_queue.error` document into rows of a new table, so that size alone never refuses a
+valid diagnostic on SQLite, as the whole-retry-text contract below says. The revision is a contract and adds no code:
+the migration, the readers, the writer and the verifier are not built, no test has run, the daemon uses the file
+backend, and issue 546 stays open. It changes no port signature, threshold or reference adapter. It records the
+obligations of T12, T15, T22, T23 and T24 and the ordering condition that T24's activation waits for a verified commit
+of `main` that contains the migration. No independent review had read this revision when it was written.
+
 The revision that carries this paragraph records the lead's T12 first-use decision of 2026-11-28 on the private retry
 read and changes nothing else. It adds one port trait, a bounded and verified stream of a retry's whole text, to the
 whole-retry-text contract ("Whole retry text" under "Storage port v2", "Bounded read of a retry's text";
@@ -1429,8 +1439,10 @@ nothing in them is wired into the daemon, and none accepts T10, T12, T14, T21 or
   later chunk fails after an earlier one was published, the previous row stays readable, even when the caller
   catches the error and commits other work in the same unit of work. Objects an interrupted write leaves behind
   follow the blob store's lifecycle. Rows that already hold one object stay readable. The mapping's physical encoding
-  belongs to the adapters, not to this spec, and size alone never refuses a valid diagnostic. This is a decision of
-  2026-11-23 and ships no measurement above 64 MiB.
+  belongs to the adapters, not to this spec, and size alone never refuses a valid diagnostic. On SQLite that holds
+  only once the format of issue 546 is built: at the pin its 4 MiB document bound refuses a text from about 2.72 TiB
+  ("Retry diagnostic format v2 (SQLite, issue 546)"). This is a decision of 2026-11-23 and ships no measurement above
+  64 MiB.
 
   *The reference representation* (ADR 0020 decision 4 has the detail). The mapping is `{sha256, chunks}`: the SHA-256
   of the whole UTF-8 value and the ordered, per-position list of chunk hashes. The file reference stores a retry's
@@ -1630,7 +1642,8 @@ stored data, schema, protocol, requirement row, cursor or dependency, and nothin
   drop its text. That class is ordinary: it retires nothing. Every other arm is as it was. The mapping is wider than the
   rules above: any native `Unrepresentable` that reaches a converter becomes the variant, among them an entity
   encoding refusal of Agent, Team, Run and the four families of R143, a message outside the schema's bounds on write, a
-  cursor shape, a retry diagnostic whose stored document is over its bound, and the claimed-Run guard below. The
+  cursor shape, a retry diagnostic whose stored document is over its bound (until the format of issue 546 is built, which
+  removes that cause; "Retry diagnostic format v2 (SQLite, issue 546)"), and the claimed-Run guard below. The
   memory and file references enforce none of those, so the three adapters are required to agree only on the Task and
   Context rules above.
 - *The consumer.* T12 matches the variant exhaustively, does not reschedule the refused input, and never reads
@@ -1652,7 +1665,8 @@ stored data, schema, protocol, requirement row, cursor or dependency, and nothin
   `update`. On `update` of a row at the revision ceiling SQLite answers the exhausted counter first and the references the
   refusal (issue 545). The 65,536 and canonical-time rules are written twice, in `orch-core` and in the SQLite codec
   (issue 544). Whether a retry diagnostic whose stored document is over its bound (4 MiB on SQLite) needs a refusal on the
-  references, or a disposition that keeps R97's whole-text promise, is issue 546. The references validate on write only:
+  references is decided: it does not, and the disposition that keeps R97's whole-text promise is the format of "Retry
+  diagnostic format v2 (SQLite, issue 546)", which removes the bound on SQLite and is not built. The references validate on write only:
   a stored Task whose times are not canonical can still be read, and an update that keeps them is refused.
 
   Tests required, the public matrix `crates/orch-infra/tests/permanent_input.rs` (66 tests: the 20 scenarios below
@@ -1815,7 +1829,7 @@ unit between threads needs a new design review and an owner's ruling, and is not
 ## Schema for 1.1
 
 The starting point is the 2.0 sketch attached to the goal: 50 tables and one FTS5 index. Times are UTC
-milliseconds; the API keeps ISO-8601 strings. Recommendation for O2: 1.1 creates 33 tables in its first migration; the task-format migration adds two more (difference 9) and the entity-format migrations add two more and rebuild nine (differences 10 and 11): five in the first of them, migration 004, and four in the second.
+milliseconds; the API keeps ISO-8601 strings. Recommendation for O2: 1.1 creates 33 tables in its first migration; the task-format migration adds two more (difference 9) and the entity-format migrations add two more and rebuild nine (differences 10 and 11): five in the first of them, migration 004, and four in the second. The retry diagnostic format (difference 12, approved and not built) adds one more.
 
 | Group | Created in 1.1 |
 |---|---|
@@ -1852,7 +1866,7 @@ empty outside tests.
 - `project_id` in every primary key outside the daemon-wide group.
 - `leases`: `worker_id`, `epoch`, `lineage`, `state`, `offered_at`, `branch`, `base_sha`, `fetch_ref`.
 
-**Differences from the sketch**, 1 to 8 approved with O2, which the owner answered as recommended, and 9 to 11 added after it by the lead's decisions on the task mapping and on the other seven families:
+**Differences from the sketch**, 1 to 8 approved with O2, which the owner answered as recommended, 9 to 11 added after it by the lead's decisions on the task mapping and on the other seven families, and 12 by the lead's decision on retry diagnostics:
 
 | # | Difference | Reason |
 |---|---|---|
@@ -1867,6 +1881,7 @@ empty outside tests.
 | 9 | A numbered migration adds `task_details` and `task_blob_refs` ("Task format v1 (SQLite)"). | The lead's decision on the task mapping (2026-11-23): `Task` has fields, shapes and text sizes that no column of the first migration holds, and R97 needs reachability rows for the objects behind a text. The two tables widen the answer to O2, whose condition named the exact schema of this spec; the owner's merge of this text approves them. |
 | 10 | Migration 004 (`004_agent_team_run.sql`) adds `entity_details` and `entity_blob_refs` and rebuilds `agents`, `teams`, `team_members`, `team_tasks` and `runs` ("Entity format v1 (SQLite)", "Physical schema of migration 004"). | The lead's decision on the Agent, Team and Run mapping (2026-11-23): these three families have fields, shapes, order, repeats, text sizes and attempts that no column of the first migration holds, and a run that no claim made cannot carry the claim columns' `NOT NULL`. `team_tasks` is rebuilt as well, because its team identity needs the key form of an identity over 65,536 bytes; the earlier text of this difference named four tables, and the migration owner's written confirmation of 2026-11-24 covers the fifth. The tables widen O2's answer as difference 9 does; the owner's merge of this text approves them. |
 | 11 | Migration 005 (`005_context_config_template_goal.sql`) rebuilds `context_entries`, `project_config`, `templates` and `goals`, creating no table ("Physical schema of migration 005"). | The lead's decision on Context, Config, Template and Goal (2026-11-23): the original times, the independent TTL and expiry, the positions, the provenance and the R97 references have no place in the first migration's rows. It reuses the pair of difference 10. |
+| 12 | A numbered migration adds `retry_blob_refs` (the next free number; 007 at the pin) and converts the embedded manifests of `retry_queue.error` (["Retry diagnostic format v2 (SQLite, issue 546)"](#retry-diagnostic-format-v2-sqlite-issue-546)). Approved, not built. | The lead's decision of 2026-11-29 on issue 546: the retry mapping was the one R97 mapping that kept its chunk list inside a document, and a document bound refuses a valid diagnostic from about 2.72 TiB. One table of rows keyed by task and ordinal, as the Task and entity formats already do, removes the bound. It widens the answer to O2 by one table, which the owner's merge of this text approves. |
 
 Rows the daemon keeps without a table of their own: the generation, the restore lineage and the saved
 dispatch state in `daemon_config`; each maintenance job's times under `maintenance/<job>` in `daemon_config`; 1.0's totals in
@@ -1880,7 +1895,7 @@ decision of the owner.
 
 *The migration ledger (R21).* `schema_migrations` has two columns, `version INTEGER PRIMARY KEY` and `applied_at INTEGER
 NOT NULL` (`crates/orch-infra/src/sqlite/schema.sql`, a STRICT table), and `PRAGMA user_version` carries the number
-(`SCHEMA_VERSION` is 6). What a start checks is the number alone:
+(`SCHEMA_VERSION` is 6 at the pin; the retry format of issue 546 raises it by one when it is built). What a start checks is the number alone:
 
 - The versions in the table must be exactly 1 to `user_version`. An extra, a missing or a gapped row is refused as
   `SqliteError::Migration("schema_migrations disagrees with user_version")` and nothing is repaired
@@ -2285,7 +2300,9 @@ the last naming row (R60).
   over 67,108,864 bytes, and none may be added until the reference accepts one. Their physical layouts are not
   compared with each other.
 - Retry diagnostics (`retry_queue.error`) have their own mapping, which the issue 109 work defines and which uses the
-  same two thresholds and the same split. It shares none of this section's tables or tags. One internal helper for
+  same two thresholds and the same split. It shares none of this section's tables or tags. Its physical layout is
+  decided separately ("Retry diagnostic format v2 (SQLite, issue 546)"): the ordered chunk list moves into the rows of
+  `retry_blob_refs`, which only the retry mapping uses. One internal helper for
   splitting, hashing and reassembling is recommended for both mappings; the format does not require it.
 
 **What each later task owes.**
@@ -3150,6 +3167,313 @@ acceptable until a native merge of inline and indirect keys is asked for (it is 
 budget exists for it). None blocks the documentation; (2) must be settled in the code
 PR that writes `local`. The run and goal orders, once open here, are settled by the lead's decision of 2026-11-23 and
 written in "Run and goal default order" above.
+
+### Retry diagnostic format v2 (SQLite, issue 546)
+
+**Status: approved contract, not built.** The lead ruled on 2026-11-29 on three points (L1 to L3 below) and adjudicated
+the review findings on the same day, after an independent data review and a red-team review of the design and a delta
+read of its revision (verdict: pass with implementation conditions). At the pin (`55cc79e06`) none of it exists in
+code: the SQLite retry mapping still writes the ordered chunk list inside `retry_queue.error` and refuses a document
+over 4 MiB. Nothing here is wired to the daemon, which uses the file backend until T24. Issue 546 stays open until the
+implementation is qualified. This section changes no requirement row, no port signature and no reference adapter, and it
+does not release any hold of T12 or T24. No independent review had read this revision when it was written.
+
+Three kinds of statement are kept apart:
+
+| Kind | Where | What it means |
+|---|---|---|
+| Approved contract | "The format" to "Bounded read" below | What the implementation must do. Not built |
+| Unimplemented consumers | "What each later task owes" | The sweep, verify, backup, export and restore, the activation order and the due read. Owned by T15, T22, T23, T24 and T12. None is built or proven by this issue |
+| Observed proof | "Evidence at the pin" | What was actually read or run, and what it does not show |
+
+**Why.** R97 says that a text value over 64 KiB is stored in the blob store and returned whole, and the spec of "Whole
+retry text" says that "size alone never refuses a valid diagnostic". The SQLite mapping holds the whole chunk list in one
+JSON document, 94 bytes per chunk, and refuses the write once the document passes `MAX_STORED_BYTES` (4 MiB) with
+`Unrepresentable`. Computed from the encoding, a text of 44,618 chunks of 67,108,864 bytes and a tail of 1 to 9 bytes
+gives a document of exactly 4,194,304 bytes and is stored; a tail of 10 bytes gives 4,194,305 and is refused. The first
+refused length is 44,618 × 67,108,864 + 10 = 2,994,263,293,962 bytes (about 2.72 TiB). On SQLite the retry mapping was the only
+R97 mapping that kept its chunk list inside a document: the Task and entity formats keep theirs in rows
+(`task_blob_refs`, `entity_blob_refs`).
+
+**The rulings.**
+
+| Ruling | Decision |
+|---|---|
+| L1 | The chunk list moves out of the document into rows of a new table, one row per ordered occurrence, repeats included. The column keeps a fixed-size header of at most 121 bytes. Inline text (65,536 bytes or fewer) keeps its stored bytes. The retry text serializer loses its `Unrepresentable` branch |
+| L2 (option A) | The numbered migration converts every valid embedded manifest in its own transaction, with no object I/O, keeps existing damage observable, and aborts on any operational failure |
+| L3 (option A) | An additive pull-based verifier in `orch-core` lets the bounded read validate and deliver in one snapshot with bounded metadata memory. The frozen `verify_retry_objects` keeps its signature |
+| LD1 (option A) | T24 activation requires a verified commit of `main` that contains this migration. Any proposal to activate earlier reopens the rollback questions of "Migration and rollback boundaries" and requires escalation |
+| LD2 | A naming read that claims completeness must validate every retry row of its project in the same snapshot as its enumeration (D5 below). L2 includes an in-transaction comparison of every converted row |
+| LD3 | The obligations of T15, T22, T23, T24, #104 and T12 are recorded in their own rows, below |
+
+#### The format
+
+A numbered migration (the next free number when it is integrated; 007 at the pin, which ends at
+`006_message_format.sql`) creates one table and one index, and `SCHEMA_VERSION` rises by one:
+
+```sql
+CREATE TABLE retry_blob_refs (
+  project_id TEXT NOT NULL, task_id TEXT NOT NULL,
+  ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
+  sha256 TEXT NOT NULL CHECK (length(sha256) = 64 AND length(CAST(sha256 AS BLOB)) = 64
+                              AND sha256 NOT GLOB '*[^0-9a-f]*'),
+  size INTEGER NOT NULL CHECK (size BETWEEN 1 AND 67108864),
+  PRIMARY KEY (project_id, task_id, ordinal)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX retry_blob_refs_by_hash ON retry_blob_refs (project_id, sha256);
+```
+
+- One row per ordered occurrence, so a chunk that repeats is listed once per position. Row *i* has `ordinal = i`.
+- Only the retry mapping writes or deletes these rows. It shares no table with the Task or entity formats, as "Task
+  format v1 (SQLite)" requires.
+- There is no foreign key, as in every other table of the schema. Agreement between the queue row and its chunk rows is
+  kept by the write path and checked by the reads and by the check of "Reads and naming".
+- Size: about 184 bytes per chunk row with its index, measured on a scratch database of 100,000 synthetic rows. A
+  diagnostic of 1 GiB is 16 rows.
+
+**The column.** `retry_queue.error` stays one JSON document, so no diagnostic can be read as a reference.
+
+| Text | Stored document | Rule |
+|---|---|---|
+| At most 65,536 UTF-8 bytes | `{"v":1,"inline":"<text>"}` | Unchanged, byte for byte. A reader accepts a v1 inline document exactly as the frozen reader of the pin does: `"blob"` may be absent or `null`, whitespace and escaped member names are accepted as `serde_json` accepts them |
+| More than 65,536 bytes, one object or many | `{"v":2,"refs":{"sha256":"<whole hash>","bytes":<length>}}`, with the list in `retry_blob_refs` | New. Every indirect text uses rows, also a single object, so that one write path is used by every diagnostic over 64 KiB. Accepted only in this exact shape: both members of `refs`, no other member at either level, `bytes` above 65,536 |
+| A v1 document with a `blob` member that is not `null` | Read only by the migration | After the migration it is `Corrupt("document members")`, whatever the list holds |
+| A v1 document that carries `refs`, also `"refs":null` | Refused, as at the pin, where `refs` is an unknown member | |
+| Anything else | Refused with the label the pin gives it | |
+
+The largest valid documents are 393,235 bytes for inline text (65,536 NUL bytes, six bytes each once escaped) and 121
+bytes for a header with a 20-digit length. `MAX_STORED_BYTES` (4 MiB) stays as the read-side guard against a damaged
+column, including the SQL guard `length(CAST(error AS BLOB)) <= ?`; it no longer bounds any text. The recommended
+construction parses the frozen v1 `Document` type first and, only if that fails, a strict v2 `Header` type with
+unknown members denied and `refs` required. One struct with three optional members would accept
+`{"v":1,"inline":"x","refs":null}`, which the pin refuses. A leftover v1 manifest changes its private label from
+`chunk count` and the like to `document members`. It stays `Corrupt`; labels are private diagnostics, not a port
+contract.
+
+**Write path.** `put_retry` keeps its order: validate, publish every object and read it back, then one savepoint.
+
+```
+put_retry(retry, now)
+  validate                                     -> InvalidRetry  (the only caller refusal)
+  encode: split at 67,108,864, put, get, compare -> Io / Confined / Corrupt("published bytes")
+  SAVEPOINT
+    register each distinct object              (unchanged)
+    DELETE FROM retry_blob_refs WHERE project_id = ? AND task_id = ?
+    UPSERT the retry_queue row with the inline document or the v2 header
+    INSERT one retry_blob_refs row per occurrence, ordinal 0 .. n-1
+  RELEASE, or ROLLBACK TO on any failure       (the existing cleanup rule)
+delete_retry(task)
+  DELETE the task's retry_blob_refs rows and its retry_queue row, in the caller's transaction
+```
+
+- The row and its chunk rows commit together. A replaced or deleted row's objects stay registered; the blob sweep (R60)
+  decides when they go, as today.
+- A write of more than 1,000 chunks (more than 62.5 GiB, which is 1,000 × 64 MiB) is one atomic operation over R27's bound. R27 lets it run whole and
+  counts it. It is not cut into several transactions.
+- The retry text serializer no longer refuses on size and `TextError::Unrepresentable` is removed from the retry
+  mapping. Serializing a document of strings and integers cannot fail, so that call states the invariant instead of
+  mapping an error. A retry write has these refusals and nothing else:
+
+  | Cause | Native error | Class |
+  |---|---|---|
+  | Empty task, attempt 0, negative deadline | `Store(InvalidRetry)` | Caller input |
+  | An object cannot be written or read back | `Io`, `Confined` | Transient |
+  | Read-back bytes differ | `RetryMessageCorrupt("published bytes")` | Ordinary, stored data |
+  | A registration disagrees with an existing row | `RetryMessageCorrupt("blob registration")` | Ordinary, stored data |
+  | Disk full, busy, any other statement failure | `Sql` | Transient |
+  | The text's length | none | none |
+
+**Order and structural rules.** The primary key is the order. A read selects `WHERE project_id = ? AND task_id = ?
+ORDER BY ordinal` and never sorts. A v2 row is valid when all of these hold, checked in this order while the rows
+stream, with constant memory:
+
+1. `bytes` is above 65,536 and the whole hash parses.
+2. The expected count is `ceil(bytes / 67,108,864)`. The read asks for at most that many rows plus one.
+3. Row *i* has `ordinal = i`. A gap is `Corrupt("chunk order")`.
+4. A row at or beyond the expected count, or fewer rows than expected, is `Corrupt("chunk count")`. This check comes
+   before rule 5, because the expected size of a row past the end would underflow.
+5. Row *i* has `size = min(bytes - i × 67,108,864, 67,108,864)`, else `Corrupt("chunk size")`.
+6. The hash parses and the project's `blobs` row for it has the same size and `storage_location = 'disk'`, in the same
+   snapshot, else `Corrupt("blob registration")`.
+
+One statement serves rules 3 to 6 (a primary-key walk joined to the `blobs` primary key):
+
+```sql
+SELECT r.ordinal, r.sha256, r.size, b.size, b.storage_location
+FROM retry_blob_refs r LEFT JOIN blobs b ON b.project_id = r.project_id AND b.sha256 = r.sha256
+WHERE r.project_id = ?1 AND r.task_id = ?2 ORDER BY r.ordinal LIMIT ?3
+```
+
+The whole-value hash and length stay the last check, after the objects are read: a wrong set of rows that passes rules 1
+to 6 still fails it, so no partial or reordered text is returned.
+
+#### Reads and naming
+
+| Read | Contract | Memory |
+|---|---|---|
+| `read_retry`, `read_due_retries`, `read_retries` and the writer's `get`, `due`, `list` | Parse the header, load the rows into the existing in-memory chunk list, then run the existing check, registration and reconstruction. All selected rows are still checked before any object is opened | The whole text, as a whole-value read says. The list adds 0.00016% |
+| `bounded_retry_page` | Preflight each selected row with the statement above and sum `bytes` with checked arithmetic. Deliver by walking the rows a second time in the same snapshot ("Bounded read") | Constant per row: header, task id and one 64 KiB window. The eight-times admission charge now applies to a header of at most 121 bytes |
+| `check_named_complete()` (crate-private) | Walks every `retry_queue` row of the project by `task_id` keyset, in the caller's snapshot or transaction. Each row passes the structural check of a read: native columns, then the document, then for a header the six rules streamed. The first failure is returned as the `Corrupt` that a read of that row returns. No object is opened | One document (at most 4 MiB by the SQL guard, 393,235 bytes for a valid one) and one chunk row at a time |
+| `named_objects_page(after, limit)` (crate-private) | A keyset page over the primary key of `retry_blob_refs`: task, ordinal, hash and size. No document is parsed. The whole-value hash is not a name | One page |
+
+Rules of naming:
+
+1. **A naming read is complete only after `check_named_complete` succeeded in the same snapshot or transaction.** This is
+   the contract at the pin, where `named_objects` parses every row and fails on the first damaged one ("a sweep or a
+   backup must never skip a row"), kept under the new layout. It is a stateless scan: no marker table, so nothing goes
+   stale.
+2. Anything that deletes on the absence of a name, or reports a complete set, holds rule 1 for its project: the blob
+   sweep (T15), a backup and an export (T23). On a failure it deletes nothing and marks nothing in that project, or
+   refuses the command, and names the task. `orch db verify` (T22) runs the same check and reports every failing row
+   instead of stopping at the first.
+3. The check is per project. A damaged row in one project never holds another project.
+4. A read that does not select the damaged row keeps working.
+5. A hold ends when the row is replaced by `put_retry`, removed by `delete_retry`, or repaired by whatever T22 and the
+   RUNBOOK define. This contract adds no repair command.
+6. Chunk rows with no header (damage that this code never writes) are names. They pin their objects and do not fail
+   the check, because they can only add names. T22 reports them.
+
+The cost is one pass over the project's retry rows per sweep, backup or export. The three assertions of the pin
+(`damage.rs`: attempt, blob registration, document size) keep their expected labels and move to
+`check_named_complete`.
+
+#### The migration
+
+One transaction (the runner's per-target transaction), after the `CREATE` statements:
+
+```
+cursor = none
+loop
+  next row after cursor by (project_id, task_id), LIMIT 1        no predicate on the first read
+    columns: project_id, task_id,
+             CASE WHEN length(CAST(error AS BLOB)) <= 4194304 THEN error END
+  classify the document with the FROZEN v1 reader                no registration lookup, no object I/O
+    NULL, or over the cap               -> left
+    inline                              -> unchanged
+    blob, check passed                  -> convert, then verify
+    refused as Corrupt(document ...)    -> left
+  convert: INSERT rows 0 .. n-1 from blob.chunks in list order, repeats included
+           UPDATE error = FROZEN header(blob.sha256, blob.bytes)   must change exactly one row
+  verify:  re-read the rows ORDER BY ordinal: n rows, row i = (i, chunks[i].sha256, chunks[i].size)
+           re-read error: byte-equal to the header just built
+           any difference -> abort "retry format v2 conversion differs"
+end: owners in retry_blob_refs = rows converted; row count = sum of n; retry_queue row count unchanged;
+     any difference -> abort
+log three numbers: unchanged, converted, left                    numbers only: no key, no content
+```
+
+1. Only a document refusal by the frozen reader leaves a row and continues. A statement failure, a type error, an
+   allocation failure or a failed verification aborts the transaction: the database stays at the previous version with
+   every row as it was, and the predecessor binary opens it.
+2. The keyset starts with no cursor. A start at the empty string would skip a row whose task id is empty, which is
+   damage that must still be walked.
+3. No statement stays open over `retry_queue` while the hook writes to it: one row per query.
+4. The hook reads native columns only as keys. A row with a bad attempt or deadline and a valid manifest is converted
+   and stays `Corrupt` on read for its native column; its objects are now named by rows.
+5. A missing or disagreeing registration is not looked at. The row is converted and still reads
+   `Corrupt("blob registration")`. The hook never registers or repairs.
+6. The frozen pieces live in the migration's module and nothing else calls them: the v1 `Document`, `Blob`, `Chunk`,
+   `parse` and `check` as they are at the pin, and a header formatter of its own. A later format change must not change
+   what the migration reads or writes. A test pins both with constants captured at the frozen head, before the first
+   edit.
+7. Memory is one document of at most 4 MiB plus its decoded list per row: bounded, not constant.
+8. The verification is the hook's own guard against a wrong conversion, as the two-way `EXCEPT` check of migration 006 is
+   for that one. It costs one indexed read per converted row.
+
+Rows the hook leaves are existing damage, not made by it: a NULL document, text that is not JSON, a wrong chunk count,
+a document over 4 MiB, a v1 `blob` that fails the frozen check. They are byte-identical after the migration, read as
+`Corrupt`, and hold naming for their project (rule 2 above). A migration that refused such a predecessor would stop a
+daemon over one damaged diagnostic, and was not chosen.
+
+#### Migration and rollback boundaries
+
+Forward only. No public type, port signature, threshold or blob-store rule changes.
+
+| Window | Way back | Status |
+|---|---|---|
+| Before landing | Nothing to undo | |
+| Landed, no activated database (before T24) | Revert the change. A database already at the new version is refused by the reverted binary (`NewerSchema`) and is recreated by import from the untouched 1.0 directory | The only window this contract relies on. It holds because of LD1 |
+| A start whose migration fails | The transaction rolls back: previous version, rows unchanged, the predecessor binary opens it. Steps before this one that the same start committed stay committed | By the runner's structure; test G6 must show it for this migration. Each failing start leaves one more database copy until the disk floor refuses the start (#104) |
+| After the migration committed on a database in use | No way back in place: the older binary refuses the newer version. The spec's only procedure is `orch db restore` of the pre-migration copy (R124, R76), a restore in every respect: new lineage and generation (R77), the live-process refusal (R100), the identity list (R78) | **Not built and not proven.** T23 owns restore. Which binary restores a copy of version *n* over a state of version *n*+1, and that the restore does not migrate the copy again, is not specified anywhere yet |
+
+Never replace `orch.db` by the copy's file by hand. The copy keeps its lineage and epochs, so the next claim can reissue
+a lineage-and-epoch pair that a later lease already held (R77, gate line 9), and R100's check never runs.
+
+What the pre-migration copy recovers at a restore some time after the migration:
+
+| Asset | Recovered |
+|---|---|
+| Database rows as of the migration | Yes, while the copy exists. It is removed after the second later start that migrates |
+| Every write since the migration | No. All are lost, and a restore must say so |
+| Objects that only the copy's rows name | Only until the sweep deletes them, 7 days after their last naming row (R60). Retry rows are short-lived, so most indirect diagnostics in the copy lose their objects first. R124 expects this: `orch db verify --blobs` then names each blob deleted since. No sweep exists at the pin |
+| Objects that live rows still name | Yes |
+
+So the copy is an immediate database recovery point. It is not a restorable point of database and blobs: that is
+`orch db backup` (R75), taken before the upgrade. The conversion adds and removes no object and moves each name from
+the document to rows in one commit, so it exposes no object to a sweep. The exposure comes from rows it leaves, which
+rule 1 of "Reads and naming" closes, and from later deletes judged against an old copy.
+
+#### Bounded read (L3, option A)
+
+`verify_retry_objects` takes a cloneable iterator of borrowed hash strings, which a database cursor cannot satisfy
+without holding every hash in memory, and that would bring a size-dependent `Resource` back on the read side. The
+approved addition, in `orch_core::store::retries::stream`:
+
+```rust
+pub fn verify_retry_object_stream<B: BlobStore + ?Sized>(
+    store: &B, whole: &str,
+    next: &mut dyn FnMut() -> Result<Option<(B::Hash, u64)>>,
+    expected: u64, window: &mut [u8], cancel: &CancellationToken,
+    consume: &mut dyn FnMut(&[u8]) -> Result<()>,
+) -> Result<()>;
+```
+
+- `verify_retry_objects` keeps its signature and becomes a wrapper over it, so there is one verifier. Native cursor
+  failures, cancellation, sink failure, the UTF-8 check and the whole-value hash and length check are preserved.
+- The SQLite adapter's `next` steps the row cursor. A statement failure is latched beside the disk observation that
+  `ObservedRetryDisk` keeps and is returned as the native error after the call.
+- Without it, a list larger than the admission counter would end in `Resource` at limit 1: roughly 500,000 chunks, or
+  30 TiB by an estimate of 130 bytes of memory per entry, which is not a measurement. The estimate is why the addition
+  was approved; the format does not depend on it.
+- Frozen-surface record: `docs/TRAITS-FROZEN.md`, "Approved for issue 546 (not built)".
+
+#### What each later task owes
+
+| Task | Obligation | Proof owed |
+|---|---|---|
+| T12 | A damaged retry row that a due read selects fails that whole page (`read_due_retries` checks every row it selects before it opens an object), and once due it is selected by every later due read until it is replaced or removed. That existed before this change; the consumer decides what to do about it | The T12 tests |
+| T15 | The blob sweep holds rule 1 and rule 2 of "Reads and naming": it enumerates names and runs `check_named_complete` in one snapshot, and on a failure deletes nothing and marks nothing in that project. It counts `retry_blob_refs.sha256` as a naming row for R60 | A test at the real sweep boundary, not only the helper, with the duplicated one-object manifest of vector F11 |
+| T22 | `orch db verify` reports every failing retry row, every chunk row with no header and every orphan reference, instead of stopping at the first | `db_commands` |
+| T23 | A backup and an export refuse, naming the task, when the project's check fails. A restore of a pre-migration copy over a newer state is specified and tested under R77, R100 and R78 against the replaced state, and does not migrate the copy again | `db_backup_restore`, `db_export_import` |
+| T24 | Activation waits for a verified commit of `main` that contains this migration (LD1). It also owns the milestone review of this migration's rollback boundaries (the table above) and, with #104 and T21, the growth of database copies by repeated failed starts | The T24 acceptance record |
+| T26 | The RUNBOOK and the upgrade notes carry the boundaries above in operator terms | "Retry diagnostics and the pre-upgrade backup" (RUNBOOK) and "Upgrading to 1.1" (README) |
+
+#### Evidence at the pin
+
+Nothing of the new format ran as product code. The evidence is:
+
+- *Read from source at the pin:* the retry text module (`retry_message/text.rs`), the retry reads and
+  `named_objects` (`retry_message/retries.rs`), the migration runner and the pre-migration copy
+  (`sqlite/migrations.rs`: one transaction per target, `checked_copy` writes a `database_only` manifest, `retain_two`
+  keeps two copies and runs only after a start that migrated), and the tests that pin today's behaviour:
+  `retry_message/tests/damage.rs` (three `named_objects` assertions: attempt, blob registration, document size) and
+  `retry_stream.rs::sqlite_stream_preserves_existing_decoder_acceptance_of_optional_null_members`.
+- *A synthetic model* in Python, on the system SQLite 3.46.0, which reproduces the arithmetic, the golden document, the
+  damage labels, the naming counterexample (a duplicated one-object manifest yields no naming row) and the two
+  conversion mutants that abort to the previous version. It is a model: it runs no product reader, hook or crash test.
+- *A probe* on a scratch database of 100,000 synthetic chunk rows: about 184 bytes per row, 0.53 s to write, a
+  primary-key walk for the validation statement, a covering-index lookup for the sweep predicate, and the six constraint
+  violations of vector F9 refused. The system SQLite is 3.46.0 and the product bundles 3.54.1, so the probe shows the
+  shape of the plans only. Its logged result for an extra row is a chunk-size error; the contract requires a
+  chunk-count error (F3), so the probe is no evidence for F3.
+
+The vectors of the plan's "Retry diagnostic format v2 (issue 546)" are the implementation acceptance. None has run.
+
+**Open.** (1) Which binary restores a copy of an older version over a newer state, and what the restore tells the
+operator about the writes it loses: T23's contract, unwritten. (2) Whether the user-facing text for a refused sweep, backup or
+export names the task: T15 and T23's wording. (3) Whether any database holds a v1 manifest at activation: nothing is
+known to, since the daemon has not switched and 1.1 is unreleased, but no machine was inspected; LD1 makes it a gate
+and not an assumption. (4) The migration number, which the integrator takes at landing.
 
 ## Transactions and intents
 
