@@ -130,6 +130,7 @@ fn a_page_walk_inside_one_read_transaction_ignores_later_commits() {
     let writer = Connection::open(&path).unwrap();
     writer.pragma_update(None, "journal_mode", "WAL").unwrap();
     writer.execute_batch(migrations::INITIAL_SCHEMA).unwrap();
+    writer.execute_batch(migrations::RETRY_OCCURRENCES).unwrap();
     let (_temp, data) = test_data();
     let blobs = DiskBlobStore::open(data.root()).unwrap();
     let who = caller("p");

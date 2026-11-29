@@ -337,6 +337,46 @@ pub fn verify_retry_objects<'a, B: crate::store::blob::BlobStore + ?Sized>(
     cancel: &CancellationToken,
     consume: &mut dyn FnMut(&[u8]) -> Result<()>,
 ) -> Result<()> {
+    let mut objects = objects;
+    verify_retry_object_stream(
+        store,
+        whole,
+        &mut || {
+            objects
+                .next()
+                .map(|(name, length)| {
+                    name.parse::<B::Hash>()
+                        .map(|hash| (hash, length))
+                        .map_err(|_| RetryStreamError::Corrupt)
+                })
+                .transpose()
+        },
+        expected,
+        window,
+        cancel,
+        consume,
+    )
+}
+
+/// Pull ordered occurrences without retaining or cloning their metadata. The
+/// caller preflights the sequence in the same snapshot. Each successful pull
+/// supplies one owned hash; its object is verified and delivered before the next
+/// pull. Cursor and sink failures are preserved, and output remains provisional
+/// until the enclosing page succeeds.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one bounded operation carries its admitted window and verification context"
+)]
+pub fn verify_retry_object_stream<B: crate::store::blob::BlobStore + ?Sized>(
+    store: &B,
+    whole: &str,
+    next: &mut dyn FnMut() -> Result<Option<(B::Hash, u64)>>,
+    expected: u64,
+    window: &mut [u8],
+    cancel: &CancellationToken,
+    consume: &mut dyn FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
+    check_cancel(cancel)?;
     let mut invoked = false;
     let mut failure = None;
     let result = store.with_stream_hasher(&mut |hasher| {
@@ -347,11 +387,12 @@ pub fn verify_retry_objects<'a, B: crate::store::blob::BlobStore + ?Sized>(
         let result = (|| {
             let mut total = 0u64;
             let mut utf8 = RetryStreamUtf8::default();
-            for (name, length) in objects.clone() {
+            loop {
                 check_cancel(cancel)?;
-                let hash = name
-                    .parse::<B::Hash>()
-                    .map_err(|_| RetryStreamError::Corrupt)?;
+                let Some((hash, length)) = next()? else {
+                    break;
+                };
+                check_cancel(cancel)?;
                 let mut seen = 0u64;
                 let mut callback_error = None;
                 let result = store.read_windowed(&hash, window, cancel, &mut |part| {
@@ -478,3 +519,6 @@ mod tests {
         assert!(budget.reserve(8).is_ok());
     }
 }
+
+#[cfg(test)]
+mod pull_tests;

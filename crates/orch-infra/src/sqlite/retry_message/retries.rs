@@ -1,6 +1,5 @@
 //! One row per task in `retry_queue`, replaced whole, read by deadline and then
 //! task id as bytes. Rows are project-local: another project's row is absent.
-use std::collections::BTreeMap;
 
 use orch_core::store::Caller;
 use orch_core::store::retries::{Retry, RetryCursor, RetryPage, check_limit};
@@ -10,6 +9,60 @@ use super::text::{self, Objects, Stored};
 use super::{corrupt, reference_error, text_error};
 use crate::blob::{BlobReferences, DiskBlobStore};
 use crate::sqlite::{Result, SqliteError};
+
+const CHUNKS: &str = "SELECT r.ordinal,r.sha256,r.size,b.size,b.storage_location
+    FROM retry_blob_refs r LEFT JOIN blobs b ON b.project_id=r.project_id AND b.sha256=r.sha256
+    WHERE r.project_id=?1 AND r.task_id=?2 ORDER BY r.ordinal LIMIT ?3";
+
+fn next_chunk(
+    rows: &mut rusqlite::Rows<'_>,
+    ordinal: &mut u64,
+    bytes: u64,
+    split: u64,
+    deferred: &mut Option<&'static str>,
+) -> Result<Option<text::Chunk>> {
+    let count = bytes.div_ceil(split);
+    let Some(row) = rows.next()? else {
+        if *ordinal != count {
+            return Err(corrupt("chunk count"));
+        }
+        return match deferred.take() {
+            Some(detail) => Err(corrupt(detail)),
+            None => Ok(None),
+        };
+    };
+    if row.get::<_, i64>(0)? != *ordinal as i64 {
+        return Err(corrupt("chunk order"));
+    }
+    // Count precedes size arithmetic, including the extra lookahead occurrence.
+    if *ordinal >= count {
+        return Err(corrupt("chunk count"));
+    }
+    let size = row.get::<_, i64>(2)?;
+    let hash: String = row.get(1)?;
+    // Keep the first size/hash/registration refusal until cardinality is known.
+    // A changed header count must report count, even when it also changes the
+    // expected tail size. Native cursor errors still escape immediately.
+    let registered_size = row.get::<_, Option<i64>>(3)?;
+    let location = row.get::<_, Option<String>>(4)?;
+    let detail = if u64::try_from(size).ok() != Some((bytes - *ordinal * split).min(split)) {
+        Some("chunk size")
+    } else if hash.parse::<crate::blob::BlobHash>().is_err() {
+        Some("chunk hash syntax")
+    } else if registered_size != Some(size) || location.as_deref() != Some("disk") {
+        Some("blob registration")
+    } else {
+        None
+    };
+    if deferred.is_none() {
+        *deferred = detail;
+    }
+    *ordinal += 1;
+    Ok(Some(text::Chunk {
+        sha256: hash,
+        size: size as u64,
+    }))
+}
 
 const COLUMNS: &str = "task_id,attempt,due_at,length(CAST(error AS BLOB)),
     CASE WHEN length(CAST(error AS BLOB)) <= ?2 THEN error END";
@@ -22,8 +75,6 @@ pub(in crate::sqlite) struct NamedObject {
     pub ordinal: u64,
     pub sha256: String,
     pub size: u64,
-    /// The hash of the whole value, which names no object when there are several.
-    pub whole_sha256: String,
 }
 
 struct Raw {
@@ -53,6 +104,7 @@ pub(in crate::sqlite) struct RetryReader<'a> {
     conn: &'a Connection,
     project: &'a str,
     objects: &'a dyn Objects,
+    split: u64,
 }
 
 impl<'a> RetryReader<'a> {
@@ -73,7 +125,15 @@ impl<'a> RetryReader<'a> {
             conn,
             project,
             objects,
+            split: crate::blob::MAX_BLOB_BYTES,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_split(mut self, split: u64) -> Self {
+        assert!((1..=crate::blob::MAX_BLOB_BYTES).contains(&split));
+        self.split = split;
+        self
     }
 
     pub(in crate::sqlite) fn read_retry(&self, task: &str) -> Result<Option<Retry>> {
@@ -203,28 +263,101 @@ impl<'a> RetryReader<'a> {
         })
     }
 
-    /// Every object the project's retry rows name, by task and position. Damage
-    /// in any row is an error: a sweep or a backup must never skip a row.
-    pub(in crate::sqlite) fn named_objects(&self) -> Result<Vec<NamedObject>> {
-        let rows = self.select(
-            &format!("SELECT {COLUMNS} FROM retry_queue WHERE project_id=?1 ORDER BY task_id"),
-            params![self.project, text::MAX_STORED_BYTES as i64],
-        )?;
-        let mut named = Vec::new();
-        for row in rows {
-            if let Stored::Blob(blob) = self.parse(&row)?.1 {
-                for (ordinal, chunk) in blob.chunks.iter().enumerate() {
-                    named.push(NamedObject {
-                        task: row.task.clone(),
-                        ordinal: ordinal as u64,
-                        sha256: chunk.sha256.clone(),
-                        size: chunk.size,
-                        whole_sha256: blob.sha256.clone(),
-                    });
-                }
+    /// Validate every row without opening an object or retaining an occurrence
+    /// list. Completeness and enumeration must use the caller's same snapshot.
+    pub(in crate::sqlite) fn check_named_complete(&self) -> Result<()> {
+        let mut after: Option<String> = None;
+        loop {
+            let row = self
+                .conn
+                .query_row(
+                    &format!(
+                        "SELECT {COLUMNS} FROM retry_queue WHERE project_id=?1
+                    AND (?3 IS NULL OR task_id>?3) ORDER BY task_id LIMIT 1"
+                    ),
+                    params![self.project, text::MAX_STORED_BYTES as i64, after],
+                    raw,
+                )
+                .optional()?;
+            let Some(row) = row else {
+                return Ok(());
+            };
+            let (_, stored) = self.parse_document(&row)?;
+            if let Stored::Blob(blob) = stored {
+                self.walk_chunks(&row.task, blob.bytes, |_| Ok(()))?;
             }
+            after = Some(row.task);
         }
-        Ok(named)
+    }
+
+    /// Enumerates names conservatively, including orphan occurrences. This is
+    /// a complete-set claim only after check_named_complete in this snapshot.
+    pub(in crate::sqlite) fn named_objects_page(
+        &self,
+        after: Option<(&str, u64)>,
+        limit: usize,
+    ) -> Result<Vec<NamedObject>> {
+        check_limit(limit)?;
+        let mut statement = self.conn.prepare_cached(
+            "SELECT task_id,ordinal,sha256,size FROM retry_blob_refs
+             WHERE project_id=?1 AND (?2 IS NULL OR (task_id,ordinal)>(?2,?3))
+             ORDER BY task_id,ordinal LIMIT ?4",
+        )?;
+        Ok(statement
+            .query_map(
+                params![
+                    self.project,
+                    after.map(|a| a.0),
+                    after.map(|a| a.1 as i64),
+                    limit as i64
+                ],
+                |r| {
+                    Ok(NamedObject {
+                        task: r.get(0)?,
+                        ordinal: r.get::<_, i64>(1)? as u64,
+                        sha256: r.get(2)?,
+                        size: r.get::<_, i64>(3)? as u64,
+                    })
+                },
+            )?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(in crate::sqlite) fn named_objects(&self) -> Result<Vec<NamedObject>> {
+        self.check_named_complete()?;
+        let mut named = Vec::new();
+        loop {
+            let after = named
+                .last()
+                .map(|n: &NamedObject| (n.task.as_str(), n.ordinal));
+            let page = self.named_objects_page(after, 1000)?;
+            if page.is_empty() {
+                return Ok(named);
+            }
+            named.extend(page);
+        }
+    }
+
+    fn walk_chunks(
+        &self,
+        task: &str,
+        bytes: u64,
+        mut visit: impl FnMut(text::Chunk) -> Result<()>,
+    ) -> Result<()> {
+        let mut statement = self.conn.prepare_cached(CHUNKS)?;
+        let mut rows = statement.query(params![
+            self.project,
+            task,
+            bytes.div_ceil(self.split) as i64 + 1
+        ])?;
+        let mut ordinal = 0;
+        let mut deferred = None;
+        while let Some(chunk) =
+            next_chunk(&mut rows, &mut ordinal, bytes, self.split, &mut deferred)?
+        {
+            visit(chunk)?;
+        }
+        Ok(())
     }
 
     fn select(&self, sql: &str, args: impl rusqlite::Params) -> Result<Vec<Raw>> {
@@ -258,7 +391,7 @@ impl<'a> RetryReader<'a> {
     }
 
     /// The structural checks of one row: its native columns and its document.
-    fn parse(&self, row: &Raw) -> Result<(u32, Stored)> {
+    fn parse_document(&self, row: &Raw) -> Result<(u32, Stored)> {
         if row.task.is_empty() {
             return Err(corrupt("task id"));
         }
@@ -277,34 +410,18 @@ impl<'a> RetryReader<'a> {
             }));
         };
         let stored = text::parse(stored).map_err(text_error)?;
-        if let Stored::Blob(blob) = &stored {
-            self.registrations(blob)?;
-        }
         Ok((attempt, stored))
     }
 
-    /// Every named object has a registration in this project that agrees with
-    /// the row, in the selecting transaction.
-    fn registrations(&self, blob: &text::Blob) -> Result<()> {
-        let mut sizes = BTreeMap::new();
-        for chunk in &blob.chunks {
-            if sizes.insert(chunk.sha256.as_str(), chunk.size) == Some(chunk.size) {
-                continue;
-            }
-            let registered: Option<(i64, String)> = self
-                .conn
-                .query_row(
-                    "SELECT size,storage_location FROM blobs WHERE project_id=?1 AND sha256=?2",
-                    params![self.project, chunk.sha256],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            match registered {
-                Some((size, location)) if location == "disk" && size as u64 == chunk.size => {}
-                _ => return Err(corrupt("blob registration")),
-            }
+    fn parse(&self, row: &Raw) -> Result<(u32, Stored)> {
+        let (attempt, mut stored) = self.parse_document(row)?;
+        if let Stored::Blob(blob) = &mut stored {
+            self.walk_chunks(&row.task, blob.bytes, |chunk| {
+                blob.chunks.push(chunk);
+                Ok(())
+            })?;
         }
-        Ok(())
+        Ok((attempt, stored))
     }
 
     /// Every row is checked before any object is opened, so proven damage is
@@ -339,6 +456,7 @@ pub(in crate::sqlite) struct Retries<'a, 'conn> {
     tx: &'a Transaction<'conn>,
     caller: &'a Caller,
     objects: &'a dyn Objects,
+    split: u64,
 }
 
 impl<'a, 'conn> Retries<'a, 'conn> {
@@ -359,7 +477,15 @@ impl<'a, 'conn> Retries<'a, 'conn> {
             tx,
             caller,
             objects,
+            split: crate::blob::MAX_BLOB_BYTES,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_split(mut self, split: u64) -> Self {
+        assert!((1..=crate::blob::MAX_BLOB_BYTES).contains(&split));
+        self.split = split;
+        self
     }
 
     fn active(&self) -> Result<()> {
@@ -371,7 +497,9 @@ impl<'a, 'conn> Retries<'a, 'conn> {
     }
 
     fn reader(&self) -> RetryReader<'_> {
-        RetryReader::with_objects(self.tx, &self.caller.project, self.objects)
+        let mut reader = RetryReader::with_objects(self.tx, &self.caller.project, self.objects);
+        reader.split = self.split;
+        reader
     }
 
     // The registrations and the row are one operation: a caught SQL failure,
@@ -409,7 +537,23 @@ impl<'a, 'conn> Retries<'a, 'conn> {
     pub(in crate::sqlite) fn put_retry(&mut self, retry: &Retry, now_ms: i64) -> Result<()> {
         self.active()?;
         retry.validate()?;
-        let prepared = text::encode(self.objects, &retry.error).map_err(text_error)?;
+        let prepared = if self.split == crate::blob::MAX_BLOB_BYTES {
+            text::encode(self.objects, &retry.error)
+        } else {
+            text::encode_split(self.objects, &retry.error, self.split)
+        }
+        .map_err(text_error)?;
+        self.store(retry, &prepared, now_ms)
+    }
+
+    pub(super) fn store(
+        &mut self,
+        retry: &Retry,
+        prepared: &text::Prepared,
+        now_ms: i64,
+    ) -> Result<()> {
+        self.active()?;
+        retry.validate()?;
         self.atomic(|| {
             for object in &prepared.objects {
                 BlobReferences::register_published(
@@ -434,6 +578,16 @@ impl<'a, 'conn> Retries<'a, 'conn> {
                     prepared.document
                 ],
             )?;
+            self.tx.execute("DELETE FROM retry_blob_refs WHERE project_id=?1 AND task_id=?2", params![self.caller.project, retry.task])?;
+            let mut insert = self.tx.prepare_cached("INSERT INTO retry_blob_refs(project_id,task_id,ordinal,sha256,size) VALUES(?1,?2,?3,?4,?5)")?;
+            for (ordinal, chunk) in prepared.chunks.iter().enumerate() {
+                insert.raw_bind_parameter(1, &self.caller.project)?;
+                insert.raw_bind_parameter(2, &retry.task)?;
+                insert.raw_bind_parameter(3, ordinal as i64)?;
+                insert.raw_bind_parameter(4, &chunk.sha256)?;
+                insert.raw_bind_parameter(5, chunk.size as i64)?;
+                insert.raw_execute()?;
+            }
             Ok(())
         })
     }
@@ -441,10 +595,16 @@ impl<'a, 'conn> Retries<'a, 'conn> {
     /// Removes the task's row; true if there was one.
     pub(in crate::sqlite) fn delete_retry(&mut self, task: &str) -> Result<bool> {
         self.active()?;
-        Ok(self.tx.execute(
-            "DELETE FROM retry_queue WHERE project_id=?1 AND task_id=?2",
-            params![self.caller.project, task],
-        )? == 1)
+        self.atomic(|| {
+            self.tx.execute(
+                "DELETE FROM retry_blob_refs WHERE project_id=?1 AND task_id=?2",
+                params![self.caller.project, task],
+            )?;
+            Ok(self.tx.execute(
+                "DELETE FROM retry_queue WHERE project_id=?1 AND task_id=?2",
+                params![self.caller.project, task],
+            )? == 1)
+        })
     }
 
     pub(in crate::sqlite) fn get_retry(&self, task: &str) -> Result<Option<Retry>> {
@@ -518,10 +678,12 @@ impl RetryStreamPage {
 
 use orch_core::store::retries::stream::{
     RETRY_STREAM_WINDOW_BYTES, RetryStreamAdmission, RetryStreamError, RetryStreamPermit,
-    RetryTextPage, RetryTextRow, RetryTextSink, check_cancel, copy_text, verify_retry_objects,
+    RetryTextPage, RetryTextRow, RetryTextSink, check_cancel, copy_text,
+    verify_retry_object_stream,
 };
 use tokio_util::sync::CancellationToken;
 
+#[derive(Debug)]
 pub(in crate::sqlite) enum BoundedRetryError {
     Sql(SqliteError),
     Public(RetryStreamError),
@@ -614,6 +776,42 @@ pub(in crate::sqlite) fn bounded_retry_page(
     sink: &mut dyn RetryTextSink,
     cancel: &CancellationToken,
 ) -> std::result::Result<RetryTextPage, BoundedRetryError> {
+    bounded_retry_page_split(
+        conn,
+        project,
+        disk,
+        after,
+        limit,
+        admission,
+        sink,
+        cancel,
+        crate::blob::MAX_BLOB_BYTES,
+    )
+    .map_err(|error| match error {
+        // Stored-row damage is public corruption, not a backend failure. Keep
+        // native SQLite and object I/O errors on their existing SQL path.
+        BoundedRetryError::Sql(SqliteError::RetryMessageCorrupt(_)) => {
+            BoundedRetryError::Public(RetryStreamError::Corrupt)
+        }
+        other => other,
+    })
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "private split parameter for bounded metadata tests"
+)]
+pub(super) fn bounded_retry_page_split(
+    conn: &Connection,
+    project: &str,
+    disk: &DiskBlobStore,
+    after: Option<&RetryCursor>,
+    limit: usize,
+    admission: &RetryStreamAdmission,
+    sink: &mut dyn RetryTextSink,
+    cancel: &CancellationToken,
+    split: u64,
+) -> std::result::Result<RetryTextPage, BoundedRetryError> {
     check_limit(limit).map_err(RetryStreamError::Store)?;
     if let Some(cursor) = after {
         cursor.validate().map_err(RetryStreamError::Store)?;
@@ -684,25 +882,18 @@ pub(in crate::sqlite) fn bounded_retry_page(
         let length = match &stored {
             Stored::Inline(text) => text.len() as u64,
             Stored::Blob(blob) => {
-                // Do not allocate a BTreeMap of registrations. Repeated
-                // occurrences are checked against the same pinned transaction.
-                let mut registration = conn.prepare_cached(
-                    "SELECT size,storage_location FROM blobs WHERE project_id=?1 AND sha256=?2",
-                )?;
-                for chunk in &blob.chunks {
-                    let found = registration
-                        .query_row(params![project, chunk.sha256], |r| {
-                            Ok((
-                                r.get::<_, i64>(0)?,
-                                r.get_ref(1)?.as_str().is_ok_and(|s| s == "disk"),
-                            ))
-                        })
-                        .optional()?;
-                    if !found.is_some_and(|(size, disk)| {
-                        disk && u64::try_from(size).ok() == Some(chunk.size)
-                    }) {
-                        return Err(RetryStreamError::Corrupt.into());
-                    }
+                let mut statement = conn.prepare_cached(CHUNKS)?;
+                let mut query = statement.query(params![
+                    project,
+                    task,
+                    blob.bytes.div_ceil(split) as i64 + 1
+                ])?;
+                let mut ordinal = 0;
+                let mut deferred = None;
+                while next_chunk(&mut query, &mut ordinal, blob.bytes, split, &mut deferred)?
+                    .is_some()
+                {
+                    check_cancel(cancel)?;
                 }
                 blob.bytes
             }
@@ -761,15 +952,46 @@ pub(in crate::sqlite) fn bounded_retry_page(
                     disk,
                     io: std::sync::Mutex::new(None),
                 };
-                let result = verify_retry_objects(
+                let mut statement = conn.prepare_cached(CHUNKS)?;
+                let mut query = statement.query(params![
+                    project,
+                    row.task,
+                    blob.bytes.div_ceil(split) as i64 + 1
+                ])?;
+                let mut ordinal = 0;
+                let mut deferred = None;
+                let mut native = None;
+                let result = verify_retry_object_stream(
                     &objects,
                     &blob.sha256,
-                    blob.chunks.iter().map(|c| (c.sha256.as_str(), c.size)),
+                    &mut || match next_chunk(
+                        &mut query,
+                        &mut ordinal,
+                        blob.bytes,
+                        split,
+                        &mut deferred,
+                    ) {
+                        Ok(Some(chunk)) => Ok(Some((
+                            chunk
+                                .sha256
+                                .parse()
+                                .map_err(|_| RetryStreamError::Corrupt)?,
+                            chunk.size,
+                        ))),
+                        Ok(None) => Ok(None),
+                        Err(error) => {
+                            native = Some(error);
+                            Err(RetryStreamError::Corrupt)
+                        }
+                    },
                     blob.bytes,
                     window.as_mut_slice(),
                     cancel,
                     &mut consume,
                 );
+                if let Some(error) = native {
+                    return Err(error.into());
+                }
                 if let Some(kind) = objects
                     .io
                     .lock()

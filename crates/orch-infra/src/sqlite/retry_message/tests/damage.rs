@@ -13,9 +13,47 @@ fn insert(rig: &Rig, task: &str, attempt: i64, due: i64, error: Option<&str>) {
 }
 
 fn edit(rig: &Rig, task: &str, change: impl FnOnce(&mut serde_json::Value)) {
-    let mut document: serde_json::Value = serde_json::from_str(&rig.stored("p", task)).unwrap();
+    let mut document = serde_json::json!({"v":2,"blob":super::large::manifest(rig, task)});
     change(&mut document);
-    rig.set_stored("p", task, &document.to_string());
+    let mut refs = document["blob"].clone();
+    let chunks = refs.as_object_mut().unwrap().remove("chunks").unwrap();
+    rig.set_stored(
+        "p",
+        task,
+        &serde_json::json!({"v":2,"refs":refs}).to_string(),
+    );
+    rig.conn
+        .execute_batch("PRAGMA ignore_check_constraints=ON")
+        .unwrap();
+    rig.conn
+        .execute(
+            "DELETE FROM retry_blob_refs WHERE project_id='p' AND task_id=?1",
+            [task],
+        )
+        .unwrap();
+    for (ordinal, chunk) in chunks.as_array().unwrap().iter().enumerate() {
+        rig.conn
+            .execute(
+                "INSERT INTO retry_blob_refs VALUES('p',?1,?2,?3,?4)",
+                params![
+                    task,
+                    ordinal as i64,
+                    chunk["sha256"].as_str().unwrap(),
+                    chunk["size"].as_i64().unwrap()
+                ],
+            )
+            .unwrap();
+    }
+    rig.conn
+        .execute_batch("PRAGMA ignore_check_constraints=OFF")
+        .unwrap();
+}
+
+fn restore(rig: &Rig, task: &str, header: &str, chunks: &serde_json::Value) {
+    rig.set_stored("p", task, header);
+    super::large::edit_chunks(rig, task, |rows| {
+        *rows = chunks["chunks"].as_array().unwrap().clone()
+    });
 }
 
 #[test]
@@ -67,7 +105,7 @@ fn rows_that_no_write_makes_are_stored_data_errors() {
             "document syntax",
         ),
         ("over", 1, 1, Some(over), "inline size"),
-        ("small", 1, 1, Some(small_blob.into()), "whole hash syntax"),
+        ("small", 1, 1, Some(small_blob.into()), "document members"),
         (
             "huge",
             1,
@@ -99,7 +137,7 @@ fn a_damaged_row_fails_every_read_that_returns_it_and_only_those() {
     is_corrupt(reader.read_retry("m"), "attempt");
     is_corrupt(reader.read_due_retries(15, 10), "attempt");
     is_corrupt(reader.read_retries(None, 10), "attempt");
-    is_corrupt(reader.named_objects(), "attempt");
+    is_corrupt(reader.check_named_complete(), "attempt");
     // A row that the deadline or the limit excludes is never resolved.
     assert_eq!(reader.read_due_retries(14, 10).unwrap().len(), 1);
     let first = reader.read_retries(None, 1).unwrap();
@@ -164,11 +202,12 @@ fn a_missing_corrupt_short_or_unregistered_object_is_never_a_partial_text() {
         )
         .unwrap();
     let stored = rig.stored("p", "t");
+    let original = super::large::manifest(&rig, "t");
     edit(&rig, "t", |d| {
         d["blob"]["chunks"][0]["sha256"] = other_hash.clone().into()
     });
     is_corrupt(rig.reader("p").read_retry("t"), "chunk object size");
-    rig.set_stored("p", "t", &stored);
+    restore(&rig, "t", &stored, &original);
     std::fs::remove_file(&path).unwrap();
     registered("DELETE FROM blobs");
     is_corrupt(rig.reader("p").read_retry("t"), "blob registration");
@@ -180,6 +219,7 @@ fn manifest_damage_is_a_stored_data_error() {
     let text = text_of(BIG);
     rig.put("p", &retry("t", 1, 1, &text));
     let good = rig.stored("p", "t");
+    let original = super::large::manifest(&rig, "t");
     type Change = Box<dyn Fn(&mut serde_json::Value)>;
     let cases: Vec<(&str, Change, &str)> = vec![
         (
@@ -241,7 +281,7 @@ fn manifest_damage_is_a_stored_data_error() {
         let reader = rig.reader("p");
         is_corrupt(reader.read_retry("t"), detail);
         is_corrupt(reader.read_retries(None, 1), detail);
-        rig.set_stored("p", "t", &good);
+        restore(&rig, "t", &good, &original);
         eprintln!("{name} refused");
     }
     assert_eq!(
@@ -411,7 +451,7 @@ fn another_projects_registration_cannot_authorize_retry_reads() {
     is_corrupt(reader.read_retry("t"), "blob registration");
     is_corrupt(reader.read_due_retries(10, 2), "blob registration");
     is_corrupt(reader.read_retries(None, 2), "blob registration");
-    is_corrupt(reader.named_objects(), "blob registration");
+    is_corrupt(reader.check_named_complete(), "blob registration");
 }
 
 // Invalid UTF-8 TEXT distinguishes the SQL projection from the parser's same
@@ -455,7 +495,7 @@ fn sql_size_guard_excludes_oversized_text_before_rust_conversion() {
             is_corrupt(reader.read_due_retries(10, 1), "document size");
             is_corrupt(reader.read_retries(None, 1), "document size");
             is_corrupt(reader.read_retries(Some(&after), 1), "document size");
-            is_corrupt(reader.named_objects(), "document size");
+            is_corrupt(reader.check_named_complete(), "document size");
         }
     }
 }

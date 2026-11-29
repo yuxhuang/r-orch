@@ -4,14 +4,37 @@ use crate::blob::MAX_BLOB_BYTES;
 
 const MAX: usize = MAX_BLOB_BYTES as usize;
 
-fn manifest(rig: &Rig, task: &str) -> serde_json::Value {
-    serde_json::from_str::<serde_json::Value>(&rig.stored("p", task)).unwrap()["blob"].clone()
+pub(super) fn manifest(rig: &Rig, task: &str) -> serde_json::Value {
+    let mut header =
+        serde_json::from_str::<serde_json::Value>(&rig.stored("p", task)).unwrap()["refs"].clone();
+    let chunks: Vec<_> = rig.conn.prepare("SELECT sha256,size FROM retry_blob_refs WHERE project_id='p' AND task_id=?1 ORDER BY ordinal").unwrap()
+        .query_map([task], |r| Ok(serde_json::json!({"sha256": r.get::<_,String>(0)?, "size": r.get::<_,i64>(1)?}))).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+    header["chunks"] = chunks.into();
+    header
 }
 
-fn edit_chunks(rig: &Rig, task: &str, change: impl FnOnce(&mut Vec<serde_json::Value>)) {
-    let mut document: serde_json::Value = serde_json::from_str(&rig.stored("p", task)).unwrap();
-    change(document["blob"]["chunks"].as_array_mut().unwrap());
-    rig.set_stored("p", task, &document.to_string());
+pub(super) fn edit_chunks(rig: &Rig, task: &str, change: impl FnOnce(&mut Vec<serde_json::Value>)) {
+    let mut value = manifest(rig, task);
+    change(value["chunks"].as_array_mut().unwrap());
+    rig.conn
+        .execute(
+            "DELETE FROM retry_blob_refs WHERE project_id='p' AND task_id=?1",
+            [task],
+        )
+        .unwrap();
+    for (ordinal, chunk) in value["chunks"].as_array().unwrap().iter().enumerate() {
+        rig.conn
+            .execute(
+                "INSERT INTO retry_blob_refs VALUES('p',?1,?2,?3,?4)",
+                params![
+                    task,
+                    ordinal as i64,
+                    chunk["sha256"].as_str().unwrap(),
+                    chunk["size"].as_i64().unwrap()
+                ],
+            )
+            .unwrap();
+    }
 }
 
 #[test]
@@ -87,27 +110,30 @@ fn repeated_chunks_keep_every_position_and_a_reorder_or_a_lost_one_is_refused() 
         [MAX as u64, MAX as u64, 1]
     );
     assert!(named.iter().all(|n| n.task == "t"));
-    assert!(
-        named
-            .iter()
-            .all(|n| n.whole_sha256 == BlobHash::of(text.as_bytes()).to_string())
+    assert_eq!(
+        manifest(&rig, "t")["sha256"],
+        BlobHash::of(text.as_bytes()).to_string()
     );
     assert_eq!(rig.objects().len(), 2);
     assert_eq!(rig.registrations("p").len(), 2);
     assert!(rig.reader("p").read_retry("t").unwrap().unwrap().error == text);
     drop(text);
 
-    let good = rig.stored("p", "t");
+    let good = manifest(&rig, "t");
     // Dropping one occurrence is a count error: the objects alone cannot tell.
     edit_chunks(&rig, "t", |chunks| {
-        chunks.remove(1);
+        chunks.pop();
     });
     is_corrupt(rig.reader("p").read_retry("t"), "chunk count");
-    rig.set_stored("p", "t", &good);
+    edit_chunks(&rig, "t", |chunks| {
+        *chunks = good["chunks"].as_array().unwrap().clone()
+    });
     // A reordered manifest is refused before any object is opened.
     edit_chunks(&rig, "t", |chunks| chunks.swap(1, 2));
     is_corrupt(rig.reader("p").read_retry("t"), "chunk size");
-    rig.set_stored("p", "t", &good);
+    edit_chunks(&rig, "t", |chunks| {
+        *chunks = good["chunks"].as_array().unwrap().clone()
+    });
     // A damaged and then a missing later object are damage, never truncation.
     let later = manifest(&rig, "t")["chunks"][2]["sha256"]
         .as_str()

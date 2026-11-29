@@ -12,7 +12,10 @@ use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
 
-pub const SCHEMA_VERSION: usize = 6;
+mod retry_occurrences;
+
+pub const SCHEMA_VERSION: usize = 7;
+pub const RETRY_OCCURRENCES: &str = include_str!("migrations/007_retry_occurrences.sql");
 pub const MESSAGE_FORMAT: &str = include_str!("migrations/006_message_format.sql");
 pub const CONTEXT_CONFIG_TEMPLATE_GOAL: &str =
     include_str!("migrations/005_context_config_template_goal.sql");
@@ -54,6 +57,7 @@ pub fn migrate(data: &DataDir, conn: &mut ConnectionHandle<'_>) -> Result<()> {
             AGENT_TEAM_RUN,
             CONTEXT_CONFIG_TEMPLATE_GOAL,
             MESSAGE_FORMAT,
+            RETRY_OCCURRENCES,
         ],
         DiskSpace::read(data)?,
     )
@@ -171,6 +175,11 @@ pub fn apply_migrations(
                     M::up_with_hook("", move |tx: &rusqlite::Transaction<'_>| {
                         refuse_lossy_messages(tx)?;
                         apply_message_format(tx, &sql)
+                    })
+                } else if *step == RETRY_OCCURRENCES {
+                    let sql = sql.clone();
+                    M::up_with_hook("", move |tx: &rusqlite::Transaction<'_>| {
+                        retry_occurrences::apply(tx, &sql)
                     })
                 } else {
                     M::up(sql)
