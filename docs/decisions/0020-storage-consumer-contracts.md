@@ -498,8 +498,10 @@ not renumbered, so that this ADR, the spec, the plan, `docs/TRAITS-FROZEN.md`, `
       passes; one function for R41's judgement of a run and the live closure (U-5) is code that nobody has written; the
       builder verifies, and does not assume, that a lost wait for the writer's receipt happens only at a runtime shutdown
       (U-6) and that at most one retained episode is open at a time (U-7); what `leases.expire` does to an unrenewed lease
-      is the maintenance job's (O-5); the rows that two closure answers leave (a lease that names a finished run, and a task in
-      progress that no run and no lease names) have no builder yet: T15, T13 with R41 and T22 own what ends and reports them;
+      is the maintenance job's (O-5); the rows that the closure leaves in three states (a lease that names a finished run; a task in
+      progress that no run and no lease names after an absent run; and the same after a run that was not owned, which a
+      start inherits) have no builder yet: T15, T13 with R41 and T22 own what ends and reports them, T13 owns proving the
+      recovery and whether a remote run reaches the function, and no ownership of a remote run is assumed;
       the usage of a run that the closure ends is T20's to cover or to disclose (O-3). G-3
       stays owner-only and G-4 belongs to the importer.
     - *The write entry and the fence of an unknown commit (E with O-4, ruled 2026-11-29).* `Storage` gains
@@ -543,8 +545,9 @@ not renumbered, so that this ADR, the spec, the plan, `docs/TRAITS-FROZEN.md`, `
       retry answer, not restarted by a submission); a finish that waits within its budget holds claims back, and its parking
       when the budget is spent ends the hold. `CounterExhausted` parks the file, is reported for the project and holds no
       claim. R129's row distinguishes the closure, the known no-op, the retry, the parked file and the terminal removal.
-      Two closure answers leave rows that the closure does not end (a lease that names a finished run, and a task in progress
-      that no run and no lease names); T15, T13 with R41, and T22 own what ends and what reports them.
+      Three states leave rows that the closure does not end (a lease that names a finished run; a task in progress that no run
+      and no lease names, after an absent run; and the same after a run that was not owned); T15, T13 with R41 (a start
+      included), and T22 own what ends and what reports them.
     - *Prerequisite.* The claimed-run allocation of decision 10 (PR #573). The finish reads the claim that allocation
       writes, so the producer's base contains it.
     - *What it releases.* Nothing. The engine's finish and replay need a verified producer commit with its parity
@@ -725,9 +728,12 @@ not renumbered, so that this ADR, the spec, the plan, `docs/TRAITS-FROZEN.md`, `
 - **Terminal removal before classification at a start.** A file that names no unfinished run would be removed first. A
   finished run with a damaged lease would then lose the repair record and the obligation. Rejected: a valid file is
   classified first, and only an invalid file is removed before that.
-- **A closure that writes the task and the agent whatever their state.** 1.0's recovery cancelled only an in-progress task,
-  and a closure with no such test would cancel a task that lease expiry or an operator had requeued. Rejected: the closure
-  writes them only under the stored ownership test.
+- **A closure that writes the task and the agent whatever their state.** 1.0's dead-entry recovery cancelled the task that a
+  dead running entry named, whatever its status short of terminal, and tested no ownership (`force_task_cancelled`); only
+  its sweep for an in-progress task that no entry names is conditioned on `in_progress`, and it ran only after the start
+  had found a dead entry. A closure with no test would cancel a task that lease expiry or an operator had requeued.
+  Rejected: the closure writes them only under the stored ownership test, a deliberate narrowing of 1.0. Its price is
+  named in the consequences.
 
 ## Consequences
 
@@ -853,3 +859,8 @@ not renumbered, so that this ADR, the spec, the plan, `docs/TRAITS-FROZEN.md`, `
   one change to a landed component is the writer's registration of every unknown outcome. While the entry runs, and
   while its retries last, it holds the writer as any retained operation does (R128), so a request of another lane waits
   and may meet its own deadline.
+- The ownership test narrows the closure and R41 against 1.0. A run that is not owned while its task is still in progress
+  (the agent missing, cleared or reassigned) is ended, and its task stays in progress with no run and no lease naming it,
+  as does the task after an absent run; a start inherits this because R41's judgement and the closure are one function.
+  T13 with R41 owns what ends that state and proving it, and T22 whether `orch db verify` reports it. Whether a remote run
+  reaches the function is unverified, and no ownership of a remote run is assumed.
