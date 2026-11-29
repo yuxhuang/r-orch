@@ -7751,7 +7751,9 @@ activation acceptance.
   column, index, migration or dependency was added. A refused create or update leaves one original row, detail and revision.
 - **What stays permissive.** The domain `Run` validates nothing: a run that holds an empty, control-bearing or pid-less
   value is representable in memory and in the file reference, and only the SQLite write refuses it (code review N2). The
-  validity rule lives once, privately, in `slots()`; no shared function exists (code review I2, open).
+  validity rule lives once, privately, in `slots()`; no shared function exists (code review I2, tracked in [#584](https://github.com/yuxhuang/r-orch/issues/584)).
+  T12 consumer acceptance requires both owners to agree on the rule and verify the producer and codec against the same
+  byte-length and control-character boundaries; the synthetic-only format freeze supplies no such acceptance.
 - **What nothing does yet.** No producer, second transaction, reread, recovery, `process.stop`, restore guard, import
   writer, daemon call or activation uses the field. A stored token alone gives no authority to signal a process.
 
