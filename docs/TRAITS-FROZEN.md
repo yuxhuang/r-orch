@@ -136,6 +136,7 @@ read_lease(task: &str) -> Result<Option<Lease>>;
 read_agent_lease(agent: &str) -> Result<Option<Lease>>;
 read_leases() -> Result<Vec<Lease>>;
 // leases::LeaseWrite (&mut self for changes; &self for reads)
+allocate_claimed_run(run: orch_domain::Run, now_ms: i64) -> Result<ClaimedRunOutcome>;   // required; issue 441
 claim_lease(new: &NewLease, now_ms: i64) -> Result<ClaimOutcome>;
 renew_lease(task: &str, lineage: &str, epoch: u64, now_ms: i64) -> Result<Lease>;
 release_lease(task: &str, lineage: &str, epoch: u64) -> Result<Lease>;
@@ -156,7 +157,9 @@ gaps. Read/prune bounds are 1..=1000; a tail of zero is empty.
 milliseconds from `Clock::now_ms()`; claims/renewals store checked
 `now_ms + LEASE_MS`, where `LEASE_MS: i64 = 120_000`. A late renewal is allowed until explicit release
 (AP12). `ClaimOutcome` is `Granted(Lease)` or `Held(Lease)`; an occupied task, agent
-or run is checked in that order and burns no epoch. Renew, release and append
+or run is checked in that order and burns no epoch. `ClaimedRunOutcome`, declared beside it, is
+`Granted { lease: Lease, record: Record }` or `Held(Lease)` (`Record` is `orch_core::store::Record`;
+"Added for issue 441 (ADR 0020 decision 10)" below). Renew, release and append
 refuse `StaleEpoch` for a missing lease, stale lineage/epoch or mismatching task
 principal. Invalid event arguments return `InvalidEvents(String)`. Operation errors
 leave the operation unchanged; a callback error rolls back the entire unit of work.
@@ -164,7 +167,8 @@ leave the operation unchanged; a callback error rolls back the entire unit of wo
 ### Additive v2 port: entities, paging and operational families (ADR 0017 decision 3; ADR 0020)
 
 Recorded from `crates/orch-core/src/store*` as of `main` at `07b5f967` plus the three additions of issue 109
-(ADR 0020, "Added for issue 109" below): every public trait, trait method, type,
+(ADR 0020, "Added for issue 109" below) and the claimed-Run allocation of issue 441 (ADR 0020 decision 10, "Added
+for issue 441 (ADR 0020 decision 10)" below): every public trait, trait method, type,
 constant and free function, and every public inherent method (the shared validators an adapter calls for parity
 are in the listings below, as one-line comments or as `fn` lines). The `test-support` fakes (`store::*::fake`) are
 not listed; they are the memory reference, not the contract. This is the contract of the
@@ -463,23 +467,85 @@ impl Entity { pub fn validate_storage_input(&self) -> Result<()>; }        // Er
   message. **The mapping is wider than the reference adapters' checks:** it covers every native `Unrepresentable`,
   which also arises for entity encodings of the other families, for a message outside the schema's bounds on write, for
   a retry diagnostic whose stored document is over its bound (issue 546; the format of "Approved for issue 546" below
-  removed that cause on SQLite), for cursor shapes, and for the identity of a
-  claimed Run (held, below). Parity of the three adapters is stated and tested for the Task and Context rules above and
-  for nothing else.
+  removed that cause on SQLite), for cursor shapes, and for the identity of a claimed Run (below, and "Added for issue
+  441 (ADR 0020 decision 10)"). Parity of the three adapters is stated and tested for the Task and Context rules above
+  and for the identity of a Run that `allocate_claimed_run` made, and for nothing else.
 - **Faults and damaged data stay distinct.** A fault of the backend is `Backend(orch_core::Error)`: an I/O failure of
   the file reference is `Backend(Error::Io)`, a statement failure on SQLite is `Backend` with the message `SQLite storage
   operation failed` and latches nothing, and a retry of the same call after the fault clears succeeds. Persisted data
   that does not decode is not an input refusal: the file reference answers `Backend(Error::Serde)` and leaves the
   document unchanged, and SQLite's stored-data damage is the fatal logical-corruption cause that fails the writer and
   answers `Backend` with the message `storage_unavailable`.
-- **Not part of this record.** The identity of a claimed Run is not covered: a Run update that changes `task_id` or
-  `agent_id` of a persisted claim is refused by SQLite's native guard (`Unrepresentable`, "claimed run identity") and by
-  neither reference, so the three adapters differ there. That parity belongs to T12's claim-allocation task
-  (decision of 28 November 2026) and is not claimed here. Which refusal wins when more than one applies is not part of
+- **Not part of this record.** The identity of a claimed Run is not covered by decision 8's rules: a Run update that
+  changes `task_id` or `agent_id` of a persisted claim is refused by SQLite's native guard (`Unrepresentable`, "claimed
+  run identity"), and decision 8's change did not add the guard to the references. Decision 10 adds it, for a Run that
+  `allocate_claimed_run` made, and the parity of that case is recorded in "Added for issue 441 (ADR 0020 decision 10)"
+  below, not here. Which refusal wins when more than one applies is not part of
   the contract, except that all three answer `AlreadyExists` and `IdAlias` before a representability refusal on `create`
   and a stale revision before it on `update`; on `update` of a row at the revision ceiling SQLite answers the exhausted
   counter first and the references the refusal (issue 545). The bound constants are duplicated between
   `orch-core` and the SQLite codec (issue 544).
+
+#### Added for issue 441 (ADR 0020 decision 10)
+
+One required method and one type are added to `orch_core::store::leases` by the change that carries this record. It is
+the lead's decision of 28 November 2026 (option A). Nothing else changes: `claim_lease`, `renew_lease`,
+`release_lease`, the reads and `ClaimOutcome` keep their signatures and contracts, and an ordinary `create` of a Run
+still leaves the claim tuple absent. Nothing in the daemon or the engine calls the method: `claim_v2` still calls
+`claim_lease` and an ordinary `create`, and moving it is T12's. A caller that implements `LeaseWrite` must add the
+method. On the base the three implementers are the memory fake (`store/fake.rs`), the file reference
+(`orch-infra/src/storage/v2.rs`) and SQLite's `Unit` (`sqlite/storage/ports.rs`).
+
+```rust
+// store::leases
+pub enum ClaimedRunOutcome {                  // Debug, Clone, PartialEq
+    Granted { lease: Lease, record: Record }, // the lease granted and the Run created
+    Held(Lease),                              // the conflicting lease; nothing changed
+}
+pub trait LeaseWrite {
+    fn allocate_claimed_run(&mut self, run: orch_domain::Run, now_ms: i64) -> Result<ClaimedRunOutcome>;
+    /* claim_lease, renew_lease, release_lease, get_lease, get_agent_lease, list_leases: unchanged */
+}
+```
+
+- **What a grant does.** The project and the principal come from the unit of work, and the task, the agent and the run
+  identifiers from the `Run` (`task_id`, `agent_id`, `id`). The operation claims the lease as `claim_lease` does (the
+  task's lease, then the agent's, then one that names this run; the same principal checks and fencing; `expires_at` is
+  checked `now_ms + LEASE_MS`), creates the Run as `create` does (revision 1, next position of the family), issues
+  the claim tuple `(run_no, 1, epoch, attempt_no)` from two durable per-task last-issued counters (a pristine counter
+  is 0 and the first grant issues 1; `epoch` is the granted lease's, from the existing epoch allocator) and binds the
+  Run's `task_id` and `agent_id`. `Run.attempt` is the caller's payload and is never read from or written to a counter.
+  The caller supplies no tuple and `Run` has no field for one. The operation authorizes nothing: the dispatcher does.
+- **`Held`.** The lease in the way is returned and nothing is consumed: no epoch, no counter, no Run, no position.
+- **One operation, also when an error is caught.** A duplicate Run (`AlreadyExists`, as for `create`), a refused write,
+  a checked overflow (`CounterExhausted`, of a counter or of `now_ms + LEASE_MS`) or a later failure restores the
+  lease, the epoch, both counters, the binding, the record, its references and its position, also when the callback
+  catches the error and commits other work in the same unit. A callback that returns the error rolls the unit back as
+  for any other operation, and rolling back the unit of a successful grant undoes it.
+- **The guard it adds.** On all three adapters an `update` of a bound Run that changes `task_id` or `agent_id` is
+  `StoreError::Unrepresentable` (the payload-free variant of decision 8), leaving the row, its revision and its
+  position as they were; an update that keeps both succeeds with the next revision. The binding survives the release
+  of the lease and a reopen, and a successful `delete` of the Run removes it and keeps both counters. SQLite's native
+  guard (`NativeError::ClaimedIdentity`) is unchanged and reads the stored tuple.
+- **Damaged allocation state is not input.** A missing counter beside surviving claim history, a negative counter, a
+  counter behind a surviving tuple and (on the references) a malformed binding are refused with nothing changed, as
+  `StoreError::Backend` and never as `Unrepresentable`, and the operation never repairs a counter from the surviving
+  rows. The refusal is an ordinary one that latches nothing, on all three adapters; the scope of the check differs, and
+  the lead accepted it as built. The memory fake answers `Backend` for the allocation only, and judges the whole
+  project's allocation state; the file reference answers `Backend` for every operation on that project's document,
+  because it validates the allocation section when the document loads; SQLite judges the allocating task only and
+  answers `Backend` with the message `SQLite storage operation failed` (a missing counter is `CounterMissing`, a
+  negative one `CounterNegative`, one behind a surviving tuple `CounterBehind`, and an epoch not above a surviving
+  tuple's `LeaseCorrupt`), restores the operation and does not retire the writer, so a healthy sibling task and the next
+  unrelated write succeed. A malformed claim tuple on SQLite stays the fatal `EntityCorrupt` of R140 (`storage_unavailable`)
+  and the native guard is unchanged. A duplicate Run beside damaged state is `Backend` on the references and
+  `AlreadyExists` on SQLite, whose native create runs before its counters are bound; beside sound state all three answer
+  `AlreadyExists`. The spec's "Claimed Run allocation (issue 441)" ("As built") has the evidence.
+- **Not on the port.** The counters, the tuple and the binding are not readable through the port. No public operation
+  seeds them: a legacy import (T21) or another verified bootstrap does it, and the tests seed each adapter through
+  fixtures. The file reference's document gains a serde-defaulted `allocations` section, SQLite keeps the counters as
+  rows of its `counters` table, and the memory fake keeps them in its private state. None of these is part of the
+  contract.
 
 #### Added for issue 109 (ADR 0020)
 

@@ -7,12 +7,17 @@ use orch_infra::{
 };
 use std::sync::Arc;
 
-struct Fixture {
-    storage: SqliteStorage,
-    data: Arc<DataDir>,
+pub(super) struct Fixture {
+    pub(super) storage: SqliteStorage,
+    pub(super) data: Arc<DataDir>,
     _root: tempfile::TempDir,
 }
-fn fixture() -> Fixture {
+
+pub(super) fn open_storage(data: Arc<DataDir>) -> SqliteStorage {
+    SqliteStorage::open(data, StorageOptions::default()).unwrap()
+}
+
+pub(super) fn fixture() -> Fixture {
     let root = tempfile::tempdir().unwrap();
     let data = Arc::new(
         DataDir::acquire(
@@ -27,7 +32,7 @@ fn fixture() -> Fixture {
         )
         .unwrap(),
     );
-    let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+    let storage = open_storage(data.clone());
     Fixture {
         storage,
         data,
