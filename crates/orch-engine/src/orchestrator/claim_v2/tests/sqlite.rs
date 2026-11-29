@@ -12,6 +12,11 @@ pub(super) struct Fixture {
     pub(super) data: Arc<DataDir>,
     _root: tempfile::TempDir,
 }
+
+pub(super) fn open_storage(data: Arc<DataDir>) -> SqliteStorage {
+    SqliteStorage::open(data, StorageOptions::default()).unwrap()
+}
+
 pub(super) fn fixture() -> Fixture {
     let root = tempfile::tempdir().unwrap();
     let data = Arc::new(
@@ -27,7 +32,7 @@ pub(super) fn fixture() -> Fixture {
         )
         .unwrap(),
     );
-    let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+    let storage = open_storage(data.clone());
     Fixture {
         storage,
         data,

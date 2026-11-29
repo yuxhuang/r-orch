@@ -171,11 +171,7 @@ async fn sqlite_reopen(released: bool) {
     let before = state(&f.storage).await;
     f.storage.close().await.unwrap();
     drop(f.storage);
-    let storage = orch_infra::sqlite::SqliteStorage::open(
-        f.data,
-        orch_infra::sqlite::StorageOptions::default(),
-    )
-    .unwrap();
+    let storage = super::sqlite::open_storage(f.data);
     assert_eq!(state(&storage).await, before);
     assert_identity_bound(&storage, (!released).then_some(&lease)).await;
     ordinary_control(&storage).await;
