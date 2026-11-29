@@ -9,7 +9,7 @@ use orch_core::store::attention::{
 };
 use orch_core::store::events::{AppendResult, EventGap, PruneResult, SequencedEvent};
 use orch_core::store::intents::{FinishOutcome, Intent, IntentPayload};
-use orch_core::store::leases::{ClaimOutcome, Lease, NewLease};
+use orch_core::store::leases::{ClaimOutcome, ClaimedRunOutcome, Lease, NewLease};
 use orch_core::store::request_keys::{KeyCheck, RequestScope};
 use orch_core::store::retries::{Retry, RetryCursor, RetryPage};
 
@@ -240,6 +240,15 @@ impl EntityWrite<'_, '_> {
         limit: usize,
     ) -> Result<usize> {
         self.operation(|r| Intents::new(r.tx, r.caller).delete_finished_intents(now, limit))
+    }
+    pub(in crate::sqlite) fn allocate_claimed_run(
+        &mut self,
+        run: orch_domain::Run,
+        now: i64,
+    ) -> Result<ClaimedRunOutcome> {
+        self.ensure_committable()?;
+        let result = self.native.allocate_claimed_run(self.read.caller, run, now);
+        self.read.observed(result)
     }
     pub(in crate::sqlite) fn claim_lease(
         &mut self,

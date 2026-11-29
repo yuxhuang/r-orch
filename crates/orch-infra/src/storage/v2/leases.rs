@@ -188,3 +188,122 @@ impl Leases {
         self.leases.clear();
     }
 }
+
+/// Durable allocation state is independent of the live leases. The map key is
+/// the complete logical task id, so literal and oversized ids never alias.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub(super) struct Allocations {
+    watermarks: BTreeMap<String, Watermarks>,
+    bindings: BTreeMap<String, Binding>,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct Watermarks {
+    run_no: u64,
+    attempt_no: u64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Binding {
+    task: String,
+    agent: String,
+    run_no: u64,
+    counted: bool,
+    epoch: u64,
+    #[serde(deserialize_with = "required_attempt_no")]
+    attempt_no: Option<u64>,
+}
+
+impl Allocations {
+    pub(super) fn validate(
+        &self,
+        rows: &BTreeMap<(orch_core::store::EntityKind, String), orch_core::store::Record>,
+        leases: &Leases,
+    ) -> std::result::Result<(), String> {
+        use orch_core::store::{Entity, EntityKind};
+        let mut run_numbers = std::collections::BTreeSet::new();
+        let mut attempts = std::collections::BTreeSet::new();
+        let mut epochs = std::collections::BTreeSet::new();
+        for marks in self.watermarks.values() {
+            if marks.run_no > i64::MAX as u64 || marks.attempt_no > i64::MAX as u64 {
+                return Err("allocation watermark is out of range".into());
+            }
+        }
+        for (id, binding) in &self.bindings {
+            let Some(record) = rows.get(&(EntityKind::Run, id.clone())) else {
+                return Err("allocation binding has no Run".into());
+            };
+            let Entity::Run(run) = &record.entity else {
+                return Err("allocation binding is not a Run".into());
+            };
+            let Some(marks) = self.watermarks.get(&binding.task) else {
+                return Err("allocation watermark is missing".into());
+            };
+            if run.task_id != binding.task
+                || run.agent_id != binding.agent
+                || binding.run_no > marks.run_no
+                || binding.counted != binding.attempt_no.is_some()
+                || binding.attempt_no.is_some_and(|n| n > marks.attempt_no)
+                || binding.epoch > leases.epochs.get(&binding.task).copied().unwrap_or(0)
+                || !run_numbers.insert((&binding.task, binding.run_no))
+                || !epochs.insert((&binding.task, binding.epoch))
+                || binding
+                    .attempt_no
+                    .is_some_and(|n| !attempts.insert((&binding.task, n)))
+            {
+                return Err("allocation binding is inconsistent".into());
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_identity(&self, run: &orch_domain::Run) -> Result<()> {
+        if let Some(binding) = self.bindings.get(&run.id)
+            && (binding.task != run.task_id || binding.agent != run.agent_id)
+        {
+            return Err(StoreError::Unrepresentable);
+        }
+        Ok(())
+    }
+
+    pub(super) fn bind(&mut self, run: &orch_domain::Run, lease: &Lease) -> Result<()> {
+        let marks = self
+            .watermarks
+            .get(&run.task_id)
+            .cloned()
+            .unwrap_or_default();
+        let next = |last: u64| {
+            last.checked_add(1)
+                .filter(|n| *n <= i64::MAX as u64)
+                .ok_or(StoreError::CounterExhausted)
+        };
+        let run_no = next(marks.run_no)?;
+        let attempt_no = next(marks.attempt_no)?;
+        self.watermarks
+            .insert(run.task_id.clone(), Watermarks { run_no, attempt_no });
+        self.bindings.insert(
+            run.id.clone(),
+            Binding {
+                task: run.task_id.clone(),
+                agent: run.agent_id.clone(),
+                run_no,
+                counted: true,
+                epoch: lease.epoch,
+                attempt_no: Some(attempt_no),
+            },
+        );
+        Ok(())
+    }
+
+    pub(super) fn remove(&mut self, id: &str) {
+        self.bindings.remove(id);
+    }
+}
+
+// An uncounted imported binding must explicitly store null, rather than omit
+// part of its tuple. Serde's normal Option handling would accept a missing key.
+fn required_attempt_no<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<u64>, D::Error> {
+    Option::<u64>::deserialize(deserializer)
+}

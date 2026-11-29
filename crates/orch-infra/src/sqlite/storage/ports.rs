@@ -166,6 +166,15 @@ impl LeaseRead for Snapshot {
     }
 }
 impl LeaseWrite for Unit<'_, '_> {
+    fn allocate_claimed_run(
+        &mut self,
+        run: orch_domain::Run,
+        now_ms: i64,
+    ) -> store::Result<ClaimedRunOutcome> {
+        port(self.ensure_committable())?;
+        let result = self.router.allocate_claimed_run(run, now_ms);
+        self.observed(result)
+    }
     fn claim_lease(&mut self, new: &NewLease, now_ms: i64) -> store::Result<ClaimOutcome> {
         port(self.ensure_committable())?;
         let result = self.router.claim_lease(new, now_ms);
