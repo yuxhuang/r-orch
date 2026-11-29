@@ -1,6 +1,6 @@
 # Fenced lease throwaway prototype
 
-status: approved
+status: done
 owner: senior engineer
 date: 2026-11-20
 plan: [prototype plan](../plans/2026-11-20-fenced-lease-prototype.md)
@@ -78,7 +78,14 @@ Linux check stays and is pending (issue 110).
 ## Verification
 
 All 21 prototype checks passed on macOS at `0d5e91d`, byte-identical to `ec17542`.
-Status stays approved while integrated repository gate/review/PR delivery are pending.
+The experiment was delivered by [PR #108](https://github.com/yuxhuang/r-orch/pull/108),
+owner-merged as `70c182620f41abd00ab88bb53f5e5d57d7a2f5e8` on 2026-11-22 at
+06:48:49 UTC. Its [plan](../plans/2026-11-20-fenced-lease-prototype.md#delivery-disposition)
+records the reviews, actual gate substitution and earlier failures. `done` applies only
+to R1–R7 of this throwaway experiment. Product stale-holder regression coverage
+(R132), physical Linux sleep/wake (R42) and restore termination (R100) remain separate
+obligations tracked by [issue #110](https://github.com/yuxhuang/r-orch/issues/110).
+The later Linux prototype pass above uses injected time and supplies no product proof.
 The older 19-case Linux container result at `bb44f34` does not qualify the later code.
 
 | Id | Result | Commit | Platform |
