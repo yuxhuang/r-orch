@@ -41,9 +41,24 @@ pub mod claim_v2;
 mod collect;
 mod daemon;
 mod dispatch;
+#[allow(
+    dead_code,
+    reason = "inactive T12 consumer pending integrated first-use acceptance"
+)]
+mod lifecycle_v2;
 mod preparation_cleanup;
 mod recovery;
 mod remote;
+#[allow(
+    dead_code,
+    reason = "inactive T12 consumer pending integrated first-use acceptance"
+)]
+mod retry_diagnostics;
+#[allow(
+    dead_code,
+    reason = "inactive T12 consumer pending integrated first-use acceptance"
+)]
+mod retry_page_recovery;
 mod tick;
 
 #[cfg(test)]

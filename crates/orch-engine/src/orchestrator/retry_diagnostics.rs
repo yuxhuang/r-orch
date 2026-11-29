@@ -12,7 +12,7 @@ use orch_core::{
 };
 use std::{
     fs::File,
-    io::{Seek, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     sync::{Arc, Mutex},
 };
 use tokio_util::sync::CancellationToken;
@@ -32,6 +32,52 @@ struct Output {
     rows: usize,
     bytes: u64,
     failed: bool,
+    // Fields drop in declaration order: close the descriptor before capacity.
+    _reservation: Arc<tokio::sync::OwnedSemaphorePermit>,
+}
+
+/// A verified, rewound frame extent. No writable or raw handle escapes.
+pub(super) struct VerifiedDiagnosticFile {
+    file: File,
+    length: u64,
+    position: u64,
+    _reservation: Arc<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl Read for VerifiedDiagnosticFile {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        let bound = usize::try_from(self.length - self.position).unwrap_or(usize::MAX);
+        let length = bytes.len().min(bound);
+        let read = self.file.read(&mut bytes[..length])?;
+        self.position += read as u64;
+        Ok(read)
+    }
+}
+
+impl Seek for VerifiedDiagnosticFile {
+    fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+        let position = match from {
+            SeekFrom::Start(value) => i128::from(value),
+            SeekFrom::Current(value) => i128::from(self.position) + i128::from(value),
+            SeekFrom::End(value) => i128::from(self.length) + i128::from(value),
+        };
+        if position < 0 || position > i128::from(self.length) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "outside verified diagnostic extent",
+            ));
+        }
+        let position = position as u64;
+        self.file.seek(SeekFrom::Start(position))?;
+        self.position = position;
+        Ok(position)
+    }
+}
+
+// The completed blocking result and the unused slots retain the same guard.
+struct Files {
+    files: std::array::IntoIter<Option<File>, MAX_ATTEMPTS>,
+    reservation: Arc<tokio::sync::OwnedSemaphorePermit>,
 }
 
 struct Sink {
@@ -132,7 +178,8 @@ pub(super) async fn read_retry_diagnostics<R, F>(
     after: Option<&RetryCursor>,
     limit: usize,
     cancellation: CancellationToken,
-) -> Result<(RetryTextPage, File, usize)>
+    reservation: Arc<tokio::sync::OwnedSemaphorePermit>,
+) -> Result<(RetryTextPage, VerifiedDiagnosticFile, usize)>
 where
     R: RetryTextRead + ?Sized,
     F: FnOnce(usize) -> Result<[Option<File>; MAX_ATTEMPTS]> + Send + 'static,
@@ -143,21 +190,37 @@ where
     }
     check_cancel(&cancellation)?;
     let attempts = usize::BITS as usize - limit.leading_zeros() as usize;
-    let mut files = tokio::task::spawn_blocking(move || fresh(attempts))
-        .await
-        .map_err(backend)??
-        .into_iter()
-        .flatten();
+    let mut files = tokio::task::spawn_blocking(move || {
+        let files = fresh(attempts)?;
+        // Reject miswired slot counts before any callback. Trust the factory's
+        // exclusive, read/write and anonymous ownership postconditions.
+        for (index, file) in files.iter().enumerate() {
+            if file.is_some() != (index < attempts) {
+                return Err(RetryStreamError::Corrupt);
+            }
+        }
+        Ok(Files {
+            files: files.into_iter(),
+            reservation,
+        })
+    })
+    .await
+    .map_err(backend)??;
     let token = cancellation.clone();
     let (page, output, effective_limit) =
         recover_retry_page(snapshot, after, limit, cancellation.clone(), || {
-            let file = files.next().ok_or(RetryStreamError::Resource)?;
+            let file = files
+                .files
+                .next()
+                .flatten()
+                .ok_or(RetryStreamError::Resource)?;
             let output = Arc::new(Mutex::new(Output {
                 file,
                 remaining: 0,
                 rows: 0,
                 bytes: 0,
                 failed: false,
+                _reservation: files.reservation.clone(),
             }));
             Ok((
                 Box::new(Sink {
@@ -179,8 +242,14 @@ where
         {
             return Err(RetryStreamError::Corrupt);
         }
+        let length = output.file.stream_position().map_err(backend)?;
         output.file.rewind().map_err(backend)?;
-        Ok(output.file)
+        Ok(VerifiedDiagnosticFile {
+            file: output.file,
+            length,
+            position: 0,
+            _reservation: output._reservation,
+        })
     })
     .await
     .map_err(backend)??;
@@ -229,15 +298,25 @@ mod tests {
         after: Option<&RetryCursor>,
         limit: usize,
         token: CancellationToken,
-    ) -> Result<(RetryTextPage, File, usize)> {
+    ) -> Result<(RetryTextPage, VerifiedDiagnosticFile, usize)> {
         super::read_retry_diagnostics(
             snapshot,
             move |count| anonymous_files(&directory, count),
             after,
             limit,
             token,
+            test_reservation().await,
         )
         .await
+    }
+
+    async fn test_reservation() -> Arc<tokio::sync::OwnedSemaphorePermit> {
+        Arc::new(
+            Arc::new(tokio::sync::Semaphore::new(10))
+                .acquire_many_owned(10)
+                .await
+                .unwrap(),
+        )
     }
 
     #[derive(Clone, Copy)]
@@ -504,12 +583,15 @@ mod tests {
             ended: Arc::default(),
             release: Arc::new((Mutex::new(false), Condvar::new())),
         };
-        let mut pending = Box::pin(read_retry_diagnostics(
+        let capacity = Arc::new(tokio::sync::Semaphore::new(10));
+        let reservation = Arc::new(capacity.clone().acquire_many_owned(10).await.unwrap());
+        let mut pending = Box::pin(super::read_retry_diagnostics(
             &reader,
-            dir,
+            move |count| anonymous_files(&dir, count),
             None,
             1000,
             CancellationToken::new(),
+            reservation,
         ));
         tokio::select! {
             _ = reader.started.notified() => {},
@@ -518,6 +600,11 @@ mod tests {
         #[cfg(target_os = "linux")]
         assert_eq!(spool_descriptors(tmp.path()), 10);
         drop(pending);
+        assert_eq!(
+            capacity.available_permits(),
+            0,
+            "adapter retained files without capacity"
+        );
         #[cfg(target_os = "linux")]
         assert_eq!(spool_descriptors(tmp.path()), 1);
         assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
@@ -528,6 +615,7 @@ mod tests {
             .unwrap();
         #[cfg(target_os = "linux")]
         assert_eq!(spool_descriptors(tmp.path()), 0);
+        assert_eq!(capacity.available_permits(), 10);
         assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
     }
     #[cfg(target_os = "linux")]
@@ -571,7 +659,7 @@ mod tests {
                     #[cfg(target_os = "linux")]
                     {
                         use std::os::unix::fs::MetadataExt;
-                        assert_eq!(file.metadata().unwrap().nlink(), 0);
+                        assert_eq!(file.file.metadata().unwrap().nlink(), 0);
                         assert_eq!(spool_descriptors(tmp.path()), 1);
                     }
                     drop(file);
@@ -626,6 +714,256 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn admission_remains_charged_until_returned_output_closes() {
+        let (tmp, directory) = fixture();
+        let capacity = Arc::new(tokio::sync::Semaphore::new(10));
+        let reservation = Arc::new(capacity.clone().acquire_many_owned(10).await.unwrap());
+        let reader = Reader {
+            fault: Fault::None,
+            calls: Mutex::new(vec![]),
+            max_calls: 1,
+        };
+        let (_, output, _) = super::read_retry_diagnostics(
+            &reader,
+            move |count| anonymous_files(&directory, count),
+            None,
+            1000,
+            CancellationToken::new(),
+            reservation,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            capacity.available_permits(),
+            0,
+            "returned file lost admission"
+        );
+        #[cfg(target_os = "linux")]
+        assert_eq!(spool_descriptors(tmp.path()), 1);
+        drop(output);
+        assert_eq!(capacity.available_permits(), 10);
+        #[cfg(target_os = "linux")]
+        assert_eq!(spool_descriptors(tmp.path()), 0);
+    }
+
+    #[tokio::test]
+    async fn factory_receives_exact_attempt_counts_once() {
+        for (limit, expected) in [(1, 1), (2, 2), (3, 2), (4, 3), (1000, 10)] {
+            let (_tmp, directory) = fixture();
+            let reader = Reader {
+                fault: Fault::UntilOne,
+                calls: Mutex::new(vec![]),
+                max_calls: expected,
+            };
+            let (_, output, effective) = super::read_retry_diagnostics(
+                &reader,
+                move |count| {
+                    assert_eq!(count, expected);
+                    anonymous_files(&directory, count)
+                },
+                None,
+                limit,
+                CancellationToken::new(),
+                test_reservation().await,
+            )
+            .await
+            .unwrap();
+            assert_eq!(effective, 1);
+            drop(output);
+        }
+    }
+
+    #[tokio::test]
+    async fn consuming_file_io_failure_is_backend_without_retry() {
+        let (tmp, _) = fixture();
+        let path = tmp.path().join("read-only");
+        std::fs::write(&path, b"").unwrap();
+        let reader = Reader {
+            fault: Fault::None,
+            calls: Mutex::new(vec![]),
+            max_calls: 1,
+        };
+        let error = super::read_retry_diagnostics(
+            &reader,
+            move |count| {
+                let mut files = std::array::from_fn(|_| None);
+                for slot in files.iter_mut().take(count) {
+                    *slot = Some(File::open(&path).unwrap());
+                }
+                std::fs::remove_file(path).unwrap();
+                Ok(files)
+            },
+            Some(&cursor()),
+            1000,
+            CancellationToken::new(),
+            test_reservation().await,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(
+            matches!(error, RetryStreamError::Store(StoreError::Backend(ref error)) if error.to_string().starts_with("retry diagnostic spool: "))
+        );
+        assert_eq!(*reader.calls.lock().unwrap(), vec![(Some(cursor()), 1000)]);
+    }
+
+    #[test]
+    fn factory_cancellation_and_completed_uncollected_result_keep_admission() {
+        // One blocking worker makes the barrier prove the factory completed;
+        // the consumer future remains unpolled, so its result is uncollected.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            for abandon_outstanding in [false, true] {
+                let (tmp, directory) = fixture();
+                let capacity = Arc::new(tokio::sync::Semaphore::new(10));
+                let reservation = Arc::new(capacity.clone().acquire_many_owned(10).await.unwrap());
+                let (entered_tx, entered) = tokio::sync::oneshot::channel();
+                let (release, release_rx) = std::sync::mpsc::channel();
+                let reader = Reader {
+                    fault: Fault::None,
+                    calls: Mutex::new(vec![]),
+                    max_calls: 0,
+                };
+                let mut pending = Box::pin(super::read_retry_diagnostics(
+                    &reader,
+                    move |count| {
+                        let files = anonymous_files(&directory, count)?;
+                        entered_tx.send(()).unwrap();
+                        release_rx.recv().unwrap();
+                        Ok(files)
+                    },
+                    None,
+                    1000,
+                    CancellationToken::new(),
+                    reservation,
+                ));
+                assert!(futures::poll!(&mut pending).is_pending());
+                entered.await.unwrap();
+                assert_eq!(capacity.available_permits(), 0);
+                #[cfg(target_os = "linux")]
+                assert_eq!(spool_descriptors(tmp.path()), 10);
+                if abandon_outstanding {
+                    drop(pending);
+                    assert_eq!(capacity.available_permits(), 0);
+                    release.send(()).unwrap();
+                    tokio::task::spawn_blocking(|| ()).await.unwrap();
+                } else {
+                    release.send(()).unwrap();
+                    tokio::task::spawn_blocking(|| ()).await.unwrap();
+                    assert_eq!(
+                        capacity.available_permits(),
+                        0,
+                        "completed uncollected result lost guard"
+                    );
+                    #[cfg(target_os = "linux")]
+                    assert_eq!(spool_descriptors(tmp.path()), 10);
+                    drop(pending);
+                }
+                assert_eq!(capacity.available_permits(), 10);
+                #[cfg(target_os = "linux")]
+                assert_eq!(spool_descriptors(tmp.path()), 0);
+                assert!(reader.calls.lock().unwrap().is_empty());
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn partial_factory_failure_closes_files_before_returning_capacity() {
+        let (tmp, directory) = fixture();
+        let capacity = Arc::new(tokio::sync::Semaphore::new(10));
+        let reservation = Arc::new(capacity.clone().acquire_many_owned(10).await.unwrap());
+        let reader = Reader {
+            fault: Fault::None,
+            calls: Mutex::new(vec![]),
+            max_calls: 0,
+        };
+        let error = super::read_retry_diagnostics(
+            &reader,
+            move |_| {
+                let _files = anonymous_files(&directory, 3)?;
+                Err(backend("synthetic partial creation failure"))
+            },
+            None,
+            1000,
+            CancellationToken::new(),
+            reservation,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(
+            matches!(error,RetryStreamError::Store(StoreError::Backend(ref e)) if e.to_string().contains("synthetic partial creation failure"))
+        );
+        assert_eq!(capacity.available_permits(), 10);
+        #[cfg(target_os = "linux")]
+        assert_eq!(spool_descriptors(tmp.path()), 0);
+    }
+
+    #[test]
+    fn runtime_shutdown_keeps_outstanding_factory_charged_until_files_close() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (tmp, directory) = fixture();
+        let capacity = Arc::new(tokio::sync::Semaphore::new(10));
+        let (release, release_rx) = std::sync::mpsc::channel();
+        let (entered_tx, entered) = tokio::sync::oneshot::channel();
+        runtime.block_on(async {
+            let reservation = Arc::new(capacity.clone().acquire_many_owned(10).await.unwrap());
+            let reader = Reader {
+                fault: Fault::None,
+                calls: Mutex::new(vec![]),
+                max_calls: 0,
+            };
+            let mut pending = Box::pin(super::read_retry_diagnostics(
+                &reader,
+                move |count| {
+                    let files = anonymous_files(&directory, count)?;
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    Ok(files)
+                },
+                None,
+                1000,
+                CancellationToken::new(),
+                reservation,
+            ));
+            assert!(futures::poll!(&mut pending).is_pending());
+            entered.await.unwrap();
+            drop(pending);
+        });
+        runtime.shutdown_background();
+        assert_eq!(capacity.available_permits(), 0);
+        #[cfg(target_os = "linux")]
+        assert_eq!(spool_descriptors(tmp.path()), 10);
+        release.send(()).unwrap();
+        // A second runtime can wait for the last owner; the original runtime is
+        // gone and cannot perform cleanup or release capacity on its behalf.
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let permit = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    capacity.clone().acquire_many_owned(10),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                #[cfg(target_os = "linux")]
+                assert_eq!(spool_descriptors(tmp.path()), 0);
+                drop(permit);
+            });
+        assert_eq!(capacity.available_permits(), 10);
+    }
+
     fn direct_sink(file: File, token: CancellationToken) -> Sink {
         Sink {
             output: Arc::new(Mutex::new(Output {
@@ -634,6 +972,11 @@ mod tests {
                 rows: 0,
                 bytes: 0,
                 failed: false,
+                _reservation: Arc::new(
+                    Arc::new(tokio::sync::Semaphore::new(10))
+                        .try_acquire_many_owned(10)
+                        .unwrap(),
+                ),
             })),
             cancellation: token,
         }
