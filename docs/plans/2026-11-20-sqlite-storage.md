@@ -319,7 +319,7 @@ strings, on `f4e3bde1e`, on `7800f65a7`.
 | SQLite's two public converters | `crates/orch-infra/src/sqlite/storage/mod.rs`, `crates/orch-infra/src/sqlite/entity_router.rs` | One arm each, after the failure observation. Mapping the entity router alone left 48 passed and 18 failed: the composed `Storage` calls the second converter through `Unit::observed` |
 | The public matrix on the three adapters | `crates/orch-infra/tests/permanent_input.rs` | Written: 66 tests |
 | Fixtures the new rule invalidated | `crates/orch-core/src/test_support/factories.rs`, `crates/orch-engine/src/orchestrator/claim_v2/tests.rs`, `crates/orch-infra/src/sqlite/task_page/tests.rs` | Migrated; deliberately invalid inputs stay invalid |
-| The claimed-Run lifecycle proof on three adapters | T12's claim-allocation lifecycle task | **Held, not built** (below) |
+| The claimed-Run lifecycle proof on three adapters | T12's claim-allocation lifecycle task | **Held, not built** (the proof on a real run); the allocation it needs, and the three-adapter proof of the guard, are the slice "Claimed Run allocation (issue 441)" below, built by the producer's change and inactive |
 
 **Commands that select what exists, and the counts to expect** (Linux, a private checkout, the default Cargo target;
 a selection that matches zero tests, or ignores one, fails the check):
@@ -345,16 +345,17 @@ with `TooManyOpenFiles` at a soft limit of 1,024 files and passed (471, 1 ignore
 scoped Clippy run reported `type_complexity` in a test helper before a named alias fixed it. The matrix count of 66 is
 provisional until the final freeze of the change's head.
 
-**Held: the identity of a claimed Run** (the lead's decision of 28 November 2026, option A). The change proves the
-ordinary public-port refusal and claims no parity for a claimed Run: SQLite's native guard refuses a changed `task_id` or
-`agent_id` on a Run with a stored claim tuple, and the references have no such guard and no durable claim allocation to
-build one from. T12's claim-allocation lifecycle task may develop an inactive candidate, and before the first path that
-relies on a claimed Run's identity is enabled it shows, on the memory fake, the file reference and SQLite, the typed
-refusal, the unchanged Run, revision and claim identity, and the valid same-identity update, varying `task_id` and
-`agent_id` separately with a current revision, during the claim and after the lease is released, with a reopen for the
-persistent stores and an ordinary unclaimed Run as the control. If durable allocation needs new storage paths, a scoped
-producer decision comes first. The native guard is unchanged, and issue 441 stays open: the change refers to it and
-does not close it.
+**Held: the identity of a claimed Run** (the lead's decision of 28 November 2026, option A). The change that carried
+this section proved the ordinary public-port refusal and claimed no parity for a claimed Run: SQLite's native guard refuses
+a changed `task_id` or `agent_id` on a Run with a stored claim tuple, and the references had no such guard and no durable
+claim allocation to build one from. The lead's decision of the same day (option A of "Claimed Run allocation (issue 441)"
+below, ADR 0020 decision 10) supplies that allocation and the reference binding as an inactive slice with its own
+contract. Before the first path that relies on a claimed Run's identity is enabled, the proof stays the one this paragraph
+first required: on the memory fake, the file reference and SQLite, the typed refusal, the unchanged Run, revision and
+claim identity, and the valid same-identity update, varying `task_id` and `agent_id` separately with a current revision,
+during the claim and after the lease is released, with a reopen for the persistent stores and an ordinary unclaimed Run as
+the control. That proof is R144's public matrix. The native guard is unchanged, and issue 441 stays open: the change that
+carried this section refers to it and does not close it, and neither does the slice below.
 
 **Release of the first use.** T12's first Task write, and any retry classification that depends on this variant, are
 released when the controller records all of: a reviewed, accepted producer commit that is part of the consumer's base;
@@ -368,6 +369,172 @@ merge state. Nothing in this section releases them. The claimed-Run proof above 
 in `orch-core` and in the SQLite codec and only the shared tests keep them equal; #545, which refusal wins on `update` of a
 row at the revision ceiling; #546, the stored document bound of a retry diagnostic on SQLite against R97's whole-text
 promise and the references. The security reasoning behind the bounds and the evidence for them stay private.
+
+### Claimed Run allocation (issue 441)
+
+[ADR 0020](../decisions/0020-storage-consumer-contracts.md) decision 10 records the lead's decision of 28 November 2026
+(option A), the spec's "Claimed Run allocation (issue 441)" (under "Storage port v2", requirement R144) states the
+contract, and `docs/TRAITS-FROZEN.md` records the signature (C3, done: "Added for issue 441 (ADR 0020 decision 10)"). Decision 8 held the identity of a
+claimed Run because the port had no durable claim allocation. This slice builds one: a required `LeaseWrite` method
+`allocate_claimed_run(run, now_ms) -> Result<ClaimedRunOutcome>` that claims the lease, issues the Run's claim tuple from
+two durable per-task counters (`run_no` and `attempt_no`), creates the Run and binds its task and agent, as one unit that
+restores everything when it fails, also when the callback catches the error. The three adapters then refuse a changed
+`task_id` or `agent_id` of a bound Run with the same `Unrepresentable`. It is inactive: no daemon path calls it, and the
+engine's `claim_v2` still calls `claim_lease` and an ordinary `create`. A test result is a receipt of the PR that carries
+the change, not a statement of this plan.
+
+**What existed before the slice.** Read at `main` `55cc79e06` (tree `604e5a781`); the producer's change adds the pieces that
+"As built" below lists.
+
+| Piece | Where | State |
+|---|---|---|
+| `LeaseWrite` with `claim_lease`, `renew_lease`, `release_lease` and the reads; `ClaimOutcome` | `crates/orch-core/src/store/leases.rs` | Written. `claim_lease` returns `Granted(Lease)` or `Held(Lease)` and creates no Run |
+| The three `LeaseWrite` implementers | `crates/orch-core/src/store/fake.rs`, `crates/orch-infra/src/storage/v2.rs`, `crates/orch-infra/src/sqlite/storage/ports.rs` | Written; no other implementer exists on the base |
+| The claim tuple, its two-case `CHECK`, the three unique indexes and the native guard | `crates/orch-infra/src/sqlite/schema.sql`, `crates/orch-infra/src/sqlite/agent_team_run/mod.rs` (`claim`, `update`, `NativeError::ClaimedIdentity`) | Written. Ordinary creation leaves the tuple absent; nothing allocates a tuple |
+| Epoch allocator and the lease savepoint | `crates/orch-infra/src/sqlite/leases/mod.rs` (`task_epochs`, `claim_lease`) | Written; the savepoint protects a caller that catches a SQL error |
+| Project counters | `counters (project_id, name, value)` in `crates/orch-infra/src/sqlite/schema.sql`; `position:<family>` rows | Written. No `run_no` or `attempt_no` counter exists |
+| The file reference's document | `crates/orch-infra/src/storage/v2.rs` (`Document`, `#[serde(default)]` sections) | Written. No allocation section, no binding |
+| The reservation helper | `crates/orch-engine/src/orchestrator/claim_v2/mod.rs` | Written, unwired ("No production dispatcher calls it"); calls `claim_lease`, then `create`, then updates the task |
+| The shared lease suite | `crates/orch-engine/tests/storage_contract/leases_v2.rs` | 20 cases, registered as `memory_leases_v2`, `file_leases_v2` and `sqlite_leases_v2` |
+
+**Tasks.** The contract, its implementation and its documentation sync ship in one pull request (the plan lands before or
+in the same change as the code); the later rows are other tasks' work and are listed so that none is forgotten.
+
+| Task | What | Requirements | Paths in scope | Depends on | Verify | PR |
+|---|---|---|---|---|---|---|
+| C1 | The contract: ADR 0020 decision 10, the spec's "Claimed Run allocation (issue 441)" and R144, this section, and the changelog fragment | R144 | `docs/decisions/0020-storage-consumer-contracts.md`, `docs/specs/2026-11-20-sqlite-storage.md`, `docs/plans/2026-11-20-sqlite-storage.md`, `docs/changelog/unreleased/claimed-run-allocation.added.md` | the lead's decision of 28 November 2026 | `cargo xtask changelog check`; `cargo test -p orch-infra --test import_index_reference`; every relative link resolves; `git diff --check` | the producer's PR (an overlay) |
+| C2 | The method, `ClaimedRunOutcome`, the three adapters (file document section, SQLite counter rows, memory state), the guard on the references and the public matrix of R144 | R144 | As built: `crates/orch-core/src/store/leases.rs`, `crates/orch-core/src/store/fake.rs`, `crates/orch-infra/src/storage/v2.rs`, `crates/orch-infra/src/storage/v2/leases.rs`, `crates/orch-infra/src/sqlite/storage/ports.rs`, `crates/orch-infra/src/sqlite/entity_router/operational.rs`, `crates/orch-infra/src/sqlite/agent_team_run/mod.rs` and the standalone target `crates/orch-engine/tests/claimed_run_allocation/` (the planned `sqlite/leases/mod.rs`, `sqlite/leases/adapter.rs` and `storage_contract/leases_v2.rs` are unchanged) | C1 | `cargo test -p orch-engine --test claimed_run_allocation`; `cargo test -p orch-infra --lib claimed_run_`; `cargo test -p orch-core --features test-support --lib claimed_run_`; then the shared lease suite unchanged | the producer's PR |
+| C3 | The as-built sync: the physical counter keys, the test names and counts, and the `docs/TRAITS-FROZEN.md` entry for the method and `ClaimedRunOutcome`. Done against the producer's repaired freeze (`d3d9bfae2`; the first sync was on `d02f332e5`) and, for the damage pins, its test-only review-pin commit `46d58de92`: "As built" below, the spec's "As built" and R144, ADR 0020 decision 10 and `docs/TRAITS-FROZEN.md` | R144 | this section, the spec's R144 and test tables, ADR 0020 decision 10, `docs/TRAITS-FROZEN.md` (outside C1's scope and C2's grant: the controller assigned it) | C2 at its freeze | the commands of C2 against the repaired freeze, the changelog check, the import-index test and the relative links | the producer's PR |
+| C4 | `claim_v2` and the daemon's start call `allocate_claimed_run`; the integrated lifecycle proof on a real run | R35, R144 | T12's paths (`crates/orch-engine/src/orchestrator/`) | C2 landed | the T12 tests of the plan's T12 row, with the claimed-Run identity case | T12's PR |
+| C5 | The importer seeds `run_no` and `attempt_no` from the largest imported values and keeps a larger valid counter | R144 | T21's paths | C2 landed | an importer test per case of the spec's bootstrap bullet (sparse attempts, an uncounted repeat, a larger retained counter) | T21's PR |
+| C6 | `orch db verify` reports a missing, negative or behind counter (proposed, not part of the decision) | R144, R73 | T22's paths | C2 landed; the lead's confirmation | a verify test per damage kind | T22's PR |
+| C7 | An export carries the counters, a task with no Run left included, and an import and a restore reproduce them | R144 | T23's paths | C2 landed | `db_export_import` and `db_backup_restore` with an emptied task | T23's PR |
+
+**Design of C2, as far as the decision fixes it.** One savepoint, or an equivalent staged mutation, brackets the
+claim, the two counter increments, the Run's creation and the binding; a refusal at any step restores the others. Each
+counter is a signed 64-bit last-issued value with a key that is injective in its kind, project, task identity form and
+task identity and cannot collide with `position:<family>` or another counter. The file document carries the counters and
+one binding per allocated Run in a serde-defaulted section, validated on read; the memory fake keeps the same state.
+The producer chose the physical key names, the `StoreError` that a damaged counter maps to on each adapter and the
+proofs of the caught-failure scenarios (no public fault-injection hook was added); they are recorded in "As built"
+below and in the spec. SQLite's native guard is not changed.
+
+**Commands that select what exists, and the counts to expect** (Linux, a private checkout, the default Cargo target; a
+selection that matches zero tests, or ignores one, fails the check). The counts are those of the producer's repaired freeze
+(`d3d9bfae2`, tree `84934c1e`; the counts did not change when the SQLite damage class was repaired, or when the review pins of `46d58de92` were added to tests that already existed), confirmed on Linux by the as-built sync (the sections below record the runs); a result is a receipt of
+the PR that carries the change, not a statement of this plan. The contract's first estimate (33, 12 and 4) is
+superseded: the public matrix is a standalone target and has 47 tests.
+
+| Command | Expect |
+|---|---|
+| `cargo test -p orch-engine --test claimed_run_allocation` | 47 passed, 0 failed (13 scenarios on each of `memory_leases_v2`, `file_leases_v2`, `sqlite_leases_v2` = 39, and 4 reopen tests on each of the file reference and SQLite = 8) |
+| `cargo test -p orch-infra --lib claimed_run_` | 15 passed, 0 failed (14 new: 6 of the file reference, 8 of SQLite; and the existing `sqlite::r142_physical::a_claimed_and_an_unclaimed_run_obey_the_two_case_check_and_crud_never_allocates_or_reassigns`, which the selector matches because `unclaimed_run_` contains `claimed_run_`). |
+| `cargo test -p orch-core --features test-support --lib claimed_run_` | 4 passed, 0 failed (the memory fake's per-adapter scenarios) |
+| `cargo test -p orch-engine --test storage_conformance leases_v2 -- --test-threads=4` | the 60 existing cases (20 on each registration) still pass, unchanged by the slice |
+
+**As built (C3).** Read from the producer's repaired code freeze `d3d9bfae2` (tree `84934c1e`, on `55cc79e06`: 10 code and test
+files and the four documents of the contract), before the producer's final integration. It supersedes the first freeze
+`d02f332e5` (tree `8946f3b3`), whose SQLite damage class the lead's decision required to change. The spec's "Claimed Run allocation (issue 441)" ("As built")
+has the physical keys, the order of the steps, the `StoreError` that a damaged counter produces on each adapter and
+every test, and `docs/TRAITS-FROZEN.md` has the signature; this section has the status.
+
+| Piece | State at the repaired freeze |
+|---|---|
+| `LeaseWrite::allocate_claimed_run` and `ClaimedRunOutcome` | Written in `orch-core`; required, so the memory fake, the file reference and SQLite's `Unit` implement it |
+| Memory fake, file reference | Written: private maps and the `allocations` section, the guard in `update`, the binding removed by `delete`, damage validated, the staged restore; the memory fake's hidden marks after the last delete are asserted `(2, 2)` and then `(3, 3)` |
+| SQLite | Written: two `counters` rows for each task (`claimed_run:<kind>:<form>:<hex>`), the bind step in the native Run module, the operation savepoint, the guard unchanged. A missing, negative or behind counter is an ordinary backend failure (`CounterMissing`, `CounterNegative`, `CounterBehind`; a behind epoch is `LeaseCorrupt`) that retires nothing, and the epoch guard and the attempt watermark are each pinned by a private test with a value that no other check refuses in its place; a malformed claim tuple stays R140's fatal corruption |
+| Public matrix | Written: `crates/orch-engine/tests/claimed_run_allocation/` (47); the existing `storage_contract` suites and registrations are unchanged |
+| Per-adapter proof | Written: 4 (core), 6 (file reference) and 8 (SQLite) tests that read each adapter's own state; the principal's task, run, lineage and epoch are each refused (`StaleEpoch`) on all three; the SQLite damaged-state test also runs the six kinds and the two epoch controls through a real `SqliteStorage`. The public epoch controls answer the same text whichever check refuses (the `1` control is refused by the epoch guard, and with the guard removed by the `runs_epoch` index), so two private pins carry the proof: a behind epoch (`imported-4` at epoch 10, next grant 5: `LeaseCorrupt`) and a sparse attempt watermark (`imported-4` at attempt 7, counter 4: `CounterBehind` on `attempt_no`), each with the state read back unchanged. The memory fake's test has an eleventh kind (a binding at epoch 10 beside a next grant of 5), then a grant at epoch 5, position 5 once repaired |
+| Bootstrap | No operation. The tests seed fixtures that stand for T21's importer; the refusal of an input whose history cannot be established is T21's (C5) |
+| Per-step fault injection | None on the public ports. A caught duplicate and a caught clock overflow are public on all three; a late SQL failure is proved natively on SQLite and the staged exhaustion on the references |
+| Daemon and engine | Not wired: `claim_v2` still calls `claim_lease` and an ordinary `create`; no production path calls the method |
+
+**Checks of the as-built sync** (Linux, a private checkout, the default Cargo target, on the repaired freeze; the
+documentation overlay changes no code, and the code is that of `d3d9bfae2`; the proof-wording correction below follows
+on the review-pin head):
+
+| Check | Result |
+|---|---|
+| `cargo test -p orch-core --features test-support --lib claimed_run_` | 4 passed, 0 failed |
+| `cargo test -p orch-infra --lib claimed_run_` | 15 passed, 0 failed |
+| `cargo test -p orch-engine --test claimed_run_allocation` | 47 passed, 0 failed |
+| `cargo test -p orch-engine --test storage_conformance leases_v2 -- --test-threads=4` | 60 passed, 0 failed |
+| `cargo xtask changelog check` | `changelog: checked 58 fragments`, exit 0 (the fragment of this slice is unchanged) |
+| `cargo test -p orch-infra --test import_index_reference` | 22 passed, 0 failed |
+| `cargo xtask crate-graph` | `layering matches ARCHITECTURE §3.1`, exit 0 |
+| Relative links of the five paths | 36 checked, 0 bad (targets only; anchors are not checked) |
+
+**Proof-wording correction on the review-pin head.** The independent code review of `d3d9bfae2` found no production
+defect and three guards that no test pinned: the SQLite epoch guard, the SQLite attempt watermark and the memory fake's
+epoch guard. The producer's commit `46d58de92` (tree `2e89016d`; production bytes equal to `d3d9bfae2`, two existing
+tests extended, the memory fake's and SQLite's damaged-state tests, the latter with two pins; names and counts
+unchanged) pins them. This overlay corrects the spec's proof wording to what the code
+does: the public `next_epoch` 1 control reaches the epoch guard but cannot show that the guard exists (without it the
+`runs_epoch` index refuses the same input with the same public answer), the two private pins and the memory fake's
+eleventh kind carry that proof, and a task that is held beside damaged state answers `Held` on SQLite and `Backend` on the
+references (the fourth row of the spec's "Differences from the text above"). It changes no runtime, contract or API text.
+Checks of this correction (Linux, a private checkout on `46d58de92` with the two documents changed, the default Cargo
+target):
+
+| Check | Result |
+|---|---|
+| `cargo test -p orch-core --features test-support --lib claimed_run_damaged` | 1 passed, 0 failed (the memory fake, 11 kinds) |
+| `cargo test -p orch-infra --lib claimed_run_damaged` | 2 passed, 0 failed (the file reference's test and SQLite's, with its two pins) |
+| `cargo xtask changelog check` | `changelog: checked 58 fragments`, exit 0 |
+| `cargo test -p orch-infra --test import_index_reference` | 22 passed, 0 failed |
+| Relative links of the spec and the plan | 31 checked, 0 bad; `git diff --check` clean |
+
+The 4, 15 and 47 selections, `fast` and the hosted checks were not rerun here. On `d3d9bfae2` the development `fast` run
+failed only on `sqlite::storage::tests::logical_refusal_after_fresh_fatal_retires_the_snapshot` (issue 494), which passes
+alone (the exact rerun: 1 passed, 0 failed); that is development evidence, and it does not qualify the pin head or the
+integrated head. The combined `fast` run, the delta reviews and the hosted Linux `check` and `test` on the actual merge
+are still open.
+
+**Reds recorded by the producer and the public-proof task (reported, not rerun here; they stay on record).**
+The first compile of the public target failed on the missing method and outcome before the scaffolding existed; a naive
+scaffold failed 2 of 3 on a fixture error and was replaced; a duplicate Run beside an exhausted counter answered
+`CounterExhausted` on the memory fake and `AlreadyExists` on the other two until the memory fake created the Run before it
+advanced the counters (red 0/1, then 4/0). The development `fast` run on an earlier head (`096135317`) failed one test,
+`sqlite::storage::tests::logical_refusal_after_fresh_fatal_retires_the_snapshot` (issue 494), which passes alone (1/0). The
+public-proof task saw an earlier red of 43 passed and 4 failed on an async-close fixture of SQLite, and the existing
+`storage_conformance` suite red at the default thread count on descriptor exhaustion (385 passed, 96 failed), green with
+`--test-threads=4` (481 passed, 0 failed). The repair of the SQLite damage class began with a public regression that
+failed first (0 passed, 1 failed: the allocation answered `storage_unavailable`, the text of a retired writer) and passed after the repair (1 passed), and
+then the whole selections passed (4, 15 and 47). On the first freeze, the development `fast` gate passed
+(`qualifying: no`, local iteration) and a candidate hosted run on a merge of that head with `main` `aa7cb89c1` passed
+`check` and `test`; both are obsolete for qualification, which the repaired and integrated head restarts. All 47 public
+tests failed against a broken implementation. Nine local mutants were each killed by a test, before the SQLite repair's
+regression: the five of the first freeze (a missing memory identity guard, a reset run watermark, a missing memory
+restore, dropped file persistence of the allocation section, and a missing SQLite savepoint rollback) and four more (the
+memory fake discarding its hidden marks on deletion, and the removal of the allocation's principal check on each of the
+three adapters).
+
+**Open at this freeze.**
+
+- *Accepted as built by the lead (damage-scope decision of 28 November 2026).* The damage check's scope and the precedence
+  of a duplicate beside damage (the spec's "Differences from the text above"): the references judge the whole project and
+  SQLite the allocating task, and a duplicate Run beside damaged state is `Backend` on the references and `AlreadyExists` on
+  SQLite. T22 and T23 account for the file reference's wider refusal when they compare adapters. Nothing in these two is pending.
+- *Not proved by the producer's change.* The refusal of an unestablishable bootstrap: the transition from unknown history
+  is T21's (C5), and no public bootstrap API exists, so the tests seed synthetic fixtures. A public per-step failure case
+  does not exist either: the public ports offer no fault injection, as the decision requires, and the three kinds of
+  proof of the spec's "Rollback without a public fault hook" stand in its place.
+- *Not part of the change.* C4 (T12 moves `claim_v2` to the operation), C5, C6 (proposed) and C7 are other tasks'. The
+  final review, `fast` and the hosted Linux `check` and `test` on the actual merge belong to the integrated head, and the
+  pull request stays a draft with issue 441 open and activation held until then.
+
+**Held, with its release event.**
+
+- *The first path that relies on a claimed Run's identity* (T12's start of a run on a claimed Run, `claim_v2` moved to the
+  operation, or any consumer that reads the tuple) is enabled only after: an accepted producer commit that is part of the
+  consumer's base; the public matrix above run on it on Linux for all three adapters; the independent code review (and a
+  security review where the lead finds an authorization surface, since the operation applies the lease fencing and the
+  principal checks) with dispositions; development `fast` and the hosted Linux `check` and `test` on the actual merge, with
+  a `CLEAN` merge state; and the controller's acceptance of T12's integrated lifecycle proof on a real run.
+- *Issue 441* stays open until that release event. The producer's change refers to it and does not close it, and no
+  separate activation or closure belongs to this slice.
+- *Not decided here:* which `StoreError` a damaged counter maps to on each adapter, and the physical key names (C2 reports
+  them); and the `orch db verify` rule (C6, proposed).
 
 ### T8 consumer contracts (issue 109)
 
@@ -1272,11 +1439,11 @@ owner-landing receipt for each exists.
 | T10, Agent, Team and Run | Create, update, delete and move for the three families; the migration; ordinal-keyed members; a numeric `attempt` order for one task's runs; the claim tuple left to the claim path; the prompt slot as a tag, and the prompt helper changed to store and load a prompt through the tag and chunk rows (the helper at the base stores one object of at most 64 MiB); hydration in the selecting snapshot or unit of work; the physical R97 mapping; the shared entity suites registered on SQLite | R142's named tests; `cargo test -p orch-infra --test sqlite_agent_team_run_format --test sqlite_migrations`; the shared suites on SQLite and both references |
 | T10, Context, Config, Template and Goal | The same for the four families; context provenance bound from the caller; the lexical orders on original bytes across indirect keys; positions for context, config and templates; the goal's integration and publication columns kept | R143's named tests, which are unit tests of the library because the driver is crate-private: `cargo test -p orch-infra --lib sqlite::cctg::tests::<name> -- --exact` (one test each) and `sqlite::goal_adapter::tests`, with `cargo test -p orch-infra --test sqlite_migrations --test sqlite_schema`; the shared suites on SQLite and both references, which wait for a `Storage` adapter |
 | T11 | Nothing new: the blob adapter (one object of at most 64 MiB) is used as it is; its prompt helper is changed by T10, not here | `blob_store` unchanged |
-| T12 | The claim path is the only writer of a run's claim tuple, and consumes a run through the port | the T12 tests |
+| T12 | The claim path is the only writer of a run's claim tuple, and that path is `allocate_claimed_run` (R144; "Claimed Run allocation (issue 441)" above); `claim_v2` and the daemon's start call it in place of `claim_lease` and an ordinary `create`; a run is consumed through the port | the T12 tests, with the integrated claimed-Run identity case |
 | T15 | `blobs.sweep` counts `entity_blob_refs.sha256`; `context.expire` is a separate job | `maintenance::a_referenced_blob_is_never_deleted`, extended for each family |
-| T21 | One codec for every entity, never rows inserted by hand; list order, repeats and presence as 1.0 says; the claim tuple of an imported run stays the importer's own rule; position high-water marks initialized and a larger one kept; a time kept as it is | an importer test per case, and the R97 importer test the spec still lists as pending |
-| T22 | `orch db verify` runs the read checks for every entity and finds orphan references, member rows and details; views of the two tables | the schema's view-listing test; `db_commands` |
-| T23 | A backup and a restore carry every object a reference row names, in one point; an export carries both tables, the counters and the positions of emptied families; an import reconstructs every text and checks its hash | `db_backup_restore`, `db_export_import`; a restore that finds a missing, short or reordered chunk refuses |
+| T21 | One codec for every entity, never rows inserted by hand; list order, repeats and presence as 1.0 says; the claim tuple of an imported run stays the importer's own rule, and the importer seeds each task's `run_no` and `attempt_no` counters from the largest imported values and keeps a larger valid counter (R144); position high-water marks initialized and a larger one kept; a time kept as it is | an importer test per case, and the R97 importer test the spec still lists as pending |
+| T22 | `orch db verify` runs the read checks for every entity and finds orphan references, member rows and details; views of the two tables; proposed, and not part of the lead's decision on claimed Run allocation: it also reports a missing, negative or behind `run_no` or `attempt_no` counter (R144) | the schema's view-listing test; `db_commands` |
+| T23 | A backup and a restore carry every object a reference row names, in one point; an export carries both tables, the counters (the `run_no` and `attempt_no` counters of a task with no Run left too) and the positions of emptied families; an import reconstructs every text and checks its hash | `db_backup_restore`, `db_export_import`; a restore that finds a missing, short or reordered chunk refuses |
 | T27 | Records the named checks as run, with counts, on Linux, and rejects an empty or ignored selection | the verification table |
 
 **Holds that stay.** The file runtime stays until the switch (T24). Nothing here wires the daemon or the public cursor,
@@ -2049,7 +2216,7 @@ this is no mutation matrix.
 | #511 (low) | the next change to the retry fixture | `t10_retry_reads.rs` sets file mode `0o000` and expects a refusal, so as root the read succeeds and the test fails (it never passes falsely): run it as an ordinary user and as a privileged one |
 | #512 (medium, flaky) | the next retry-conformance change, or a recurrence | one hosted `overloaded` on the first snapshot after the 1,200-row write, before any retention assertion; the cause is unknown and the same-head rerun passed. Keep the row-retention assertions and the production admission deadline |
 | #390 (open) | the next change to `non_task_cursor/tests.rs` | its comment that describes the Run sort as `name` |
-| #441, #465 | #441: T12 before its first Task write or retry classification (the ordinary public input is the change of "Permanent input refusal (issue 441)"; the identity of a claimed Run stays open with T12's claim-allocation lifecycle task). #465: T16 before the first production caller of the generic `reconcile` | #441: the release event of that section (an accepted producer commit in the consumer's base, the three-adapter public matrix on it, and the review and merge dispositions), and for the claimed Run the lifecycle proof on all three adapters before first use. #465: the guard of issue 465 |
+| #441, #465 | #441: T12 before its first Task write or retry classification (the ordinary public input is the change of "Permanent input refusal (issue 441)"; the identity of a claimed Run stays open with T12's claim-allocation lifecycle task, whose allocation has the contract and inactive slice of "Claimed Run allocation (issue 441)"). #465: T16 before the first production caller of the generic `reconcile` | #441: the release event of that section (an accepted producer commit in the consumer's base, the three-adapter public matrix on it, and the review and merge dispositions), and for the claimed Run the public matrix of R144 on all three adapters and then T12's integrated lifecycle proof before first use. #465: the guard of issue 465 |
 | Bounded retry text read (ADR 0020 decision 9) | T12's first production diagnostic read | the accepted trait and adapter commit in the candidate, the consuming call's independent code and applicable security review, the private Linux evidence of "Bounded retry text read" with its actual limits, the controller's proofs of #511 and #512, and the `Resource` recovery policy of #554 in the consumer with the consumer's own proof (the producer's public proof is in the matrix) |
 | #436 (draft #437), #422 | T16's wiring or the next writer accounting change | the success-path refund guard and the known-error boundaries |
 | #203, #223 | T17 (`commit_seq`); T13 and T24 | their own issue text |
@@ -2092,6 +2259,7 @@ result, and the earlier discriminator and the broader control of #480 stand as r
 | T10, active readers (R127) and the physical R142 corpus (development member `6706afcbc`) | One commit on `07fecf1ed`, not part of PR 385 when read and not wired (it landed on `main` as PR #424, `e087144be`, and the daemon does not call it): the adapter side of R127 (one passive checkpoint on its own connection, the backlog from its frame counts, interruption of a read that is older than 30 s while the backlog is over 256 MiB, `snapshot_expired` for that one owned snapshot) and the physical R142 corpus as `cfg(test)` code on the borrowed entity driver and the shared failure state. Development runs on Linux: `sqlite::read_pool::` 11 passed, `sqlite::storage::` 57 passed, 0 failed (the plan's "As built at `6706afcbc`" has the tests; the 22 physical tests passed in the same development run). Not done: the checkpoint job and its schedule (T15), a whole `fast` run, a hosted run, an independent review, the corpus's whole current qualification, the freeze and the acceptance; nothing is activated |
 | T10 acceptance (storage only) | Recorded in "T10 acceptance record" above, from `main` at `550fa43ad` (tree `214c8a372`) and the hosted push run 46135776569, which passed `check`, `test` and `ambient`. The whole review of PR #427's landing (`24c40bcf4`) and the delta review of the 32 commits after it each passed with conditions; the records of the Linux runs, of issues 166, 167, 286, 379 and 409 (the five closing lines of the pull request that carries it), of issue 127 (the owner closes it by hand) and of what stays open are in that subsection. Nothing is wired or activated, and T12, the importer and every later consumer keep their gates |
 | T8 and T10, permanent input refusal (issue 441) | Contract written by this documentation (ADR 0020 decision 8, the spec's "Permanent input refusal (issue 441)", `docs/TRAITS-FROZEN.md`, the plan's section of that name) for a code candidate whose head is `deb18c4cb` (five commits on `7800f65a7`; draft PR pending). Linux, read from that head: the public matrix `permanent_input` passed 66 of 66 (provisional until the final freeze), the private unit tests and the fixture selections of the plan's section passed with the counts it gives. Pending: development `fast` on the completed head, the independent code and static security delta reviews, the hosted Linux `check` and `test` on the actual merge, and the lead's recommendation. The identity of a claimed Run is held with T12 and issue 441 stays open. Nothing is wired into the daemon, no consumer is released, and no acceptance of T12's first use follows |
+| T12 and the storage port, claimed Run allocation (issue 441) | Contract written by this documentation (ADR 0020 decision 10, the spec's "Claimed Run allocation (issue 441)" and R144, the plan's section of that name, one changelog fragment) from the lead's decision of 28 November 2026 (option A), read against `main` at `55cc79e06`: `LeaseWrite` has three implementers and no operation that creates a Run, the SQLite claim tuple, its `CHECK`, its three unique indexes and its native guard exist, the references have no binding, and no `run_no` or `attempt_no` counter exists. The producer's implementation on the memory fake, the file reference and SQLite and its public matrix (47) are frozen at a code head, and the as-built sync (C3) and the `docs/TRAITS-FROZEN.md` entry are written from it ("As built (C3)" in that section). Pending: three differences of the as-built code from the contract text, pending the lead's disposition, the independent code review and any security review the lead requires, and `fast` and the hosted Linux `check` and `test` on the actual merge. Nothing is wired: the daemon uses the file backend, `claim_v2` still calls `claim_lease` and an ordinary `create`, and issue 441 stays open for T12's integrated lifecycle proof and the controller's acceptance |
 | T2 to T27, except T4 and T4b | pending, as this table stood before 2026-11-21; this revision brings no other row up to date |
 
 ### Train 14: size of the replacement for PR 324 and PR 326

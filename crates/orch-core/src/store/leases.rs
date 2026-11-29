@@ -62,6 +62,13 @@ pub enum ClaimOutcome {
     Held(Lease),
 }
 
+/// The lease and Run created by one atomic allocation, or the conflicting lease.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ClaimedRunOutcome {
+    Granted { lease: Lease, record: super::Record },
+    Held(Lease),
+}
+
 /// Leases as of the enclosing read snapshot.
 #[async_trait]
 pub trait LeaseRead: Send + Sync {
@@ -74,6 +81,14 @@ pub trait LeaseRead: Send + Sync {
 /// Operations share the enclosing unit of work, so a claim commits or rolls
 /// back with the run row and the task status the engine writes beside it.
 pub trait LeaseWrite {
+    /// Claims the lease, allocates both durable task counters, and creates a
+    /// bound Run as one operation. A caught error changes nothing; Held uses
+    /// no epoch, counter or position. Ordinary claim/create remain unbound.
+    fn allocate_claimed_run(
+        &mut self,
+        run: orch_domain::Run,
+        now_ms: i64,
+    ) -> Result<ClaimedRunOutcome>;
     /// Grants a lease only when the task has none and the agent has none.
     /// `now_ms` is from `Clock::now_ms()`; expiry is checked `now_ms + LEASE_MS`.
     fn claim_lease(&mut self, new: &NewLease, now_ms: i64) -> Result<ClaimOutcome>;
