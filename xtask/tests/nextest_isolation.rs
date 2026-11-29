@@ -242,6 +242,15 @@ const LEDGER: &[(&str, Verdict)] = &[
         Verdict::Scoped("scans /proc at :44 but keeps only members of a caller-supplied pgid"),
     ),
     (
+        "crates/orch-engine/src/orchestrator/retry_diagnostics.rs",
+        Verdict::Scoped(
+            "only spool_descriptors reads /proc/self/fd at :535; it counts targets \
+             directly under this fixture's unique temporary root AND with a \
+             retry-read- filename prefix. assert_retry_descriptor_scope pins \
+             that helper and rejects any additional observation in this file",
+        ),
+    ),
+    (
         "crates/orch-infra/src/process/gate/observation.rs",
         Verdict::PerProcess(
             "the REGISTRY the SERIAL at :315 serialises is a process-global \
@@ -447,6 +456,103 @@ fn hits(lines: &[String]) -> Vec<usize> {
         .collect()
 }
 
+/// This Scoped row covers one observation, not every future read in the file.
+/// Pin the helper's executable shape (ignoring whitespace), so predicates left
+/// in a comment, bypassed by an early return, or changed from AND to OR cannot
+/// keep the exemption alive. A changed helper needs a fresh scope assessment.
+const RETRY_DIAGNOSTICS: &str = "crates/orch-engine/src/orchestrator/retry_diagnostics.rs";
+const RETRY_DESCRIPTOR_HELPER: &str = r#"fn spool_descriptors(root: &std::path::Path) -> usize {
+        std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+            .filter(|path| {
+                path.parent() == Some(root)
+                    && path
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with("retry-read-")
+            })
+            .count()
+    }"#;
+
+fn assert_retry_descriptor_scope(lines: &[String]) {
+    let start = lines
+        .iter()
+        .position(|line| line.trim() == "fn spool_descriptors(root: &std::path::Path) -> usize {")
+        .expect("the Scoped descriptor observation belongs to spool_descriptors");
+    let end = (start..lines.len())
+        .find(|&at| lines[at].trim() == "}")
+        .expect("spool_descriptors has a closing brace");
+    let helper = lines[start..=end].join("\n");
+    let compact = |text: &str| text.split_whitespace().collect::<String>();
+    assert_eq!(
+        compact(&helper),
+        compact(RETRY_DESCRIPTOR_HELPER),
+        "the Scoped descriptor helper must retain its root AND filename confinement"
+    );
+    assert_eq!(
+        hits(lines),
+        vec![start + 2],
+        "only the pinned /proc/self/fd read in spool_descriptors is classified Scoped"
+    );
+}
+
+#[test]
+fn retry_descriptor_scope_rejects_loss_of_either_confinement_predicate() {
+    let source = fs::read_to_string(workspace().join(RETRY_DIAGNOSTICS)).unwrap();
+    let lines = |text: &str| text.lines().map(str::to_owned).collect::<Vec<_>>();
+    assert_retry_descriptor_scope(&lines(&source));
+    for (why, mutant) in [
+        (
+            "root predicate removed",
+            source.replacen("path.parent() == Some(root)", "true", 1),
+        ),
+        (
+            "filename predicate removed",
+            source.replacen(".starts_with(\"retry-read-\")", ".starts_with(\"\")", 1),
+        ),
+        (
+            "either predicate suffices",
+            source.replacen("&& path", "|| path", 1),
+        ),
+    ] {
+        assert_ne!(mutant, source, "{why}");
+        assert!(
+            std::panic::catch_unwind(|| assert_retry_descriptor_scope(&lines(&mutant))).is_err(),
+            "{why} must invalidate the Scoped row"
+        );
+    }
+}
+
+#[test]
+fn retry_descriptor_scope_rejects_another_or_relocated_observation() {
+    let source = fs::read_to_string(workspace().join(RETRY_DIAGNOSTICS)).unwrap();
+    let lines = |text: &str| text.lines().map(str::to_owned).collect::<Vec<_>>();
+    assert_retry_descriptor_scope(&lines(&source));
+    for (why, mutant) in [
+        (
+            "another self observation",
+            format!("{source}\nfn extra() {{ std::fs::read_dir(\"/proc/self/fd\"); }}\n"),
+        ),
+        (
+            "another host observation",
+            format!("{source}\nfn extra() {{ std::fs::read_dir(\"/proc\"); }}\n"),
+        ),
+        (
+            "relocated read",
+            source.replacen("std::fs::read_dir(\"/proc/self/fd\")", "elsewhere()", 1)
+                + "\nfn elsewhere() { std::fs::read_dir(\"/proc/self/fd\"); }\n",
+        ),
+    ] {
+        assert_ne!(mutant, source, "{why}");
+        assert!(
+            std::panic::catch_unwind(|| assert_retry_descriptor_scope(&lines(&mutant))).is_err(),
+            "{why} must invalidate the Scoped row"
+        );
+    }
+}
+
 /// The pass split as the configuration defines it: for each profile that sets
 /// a `default-filter`, the filter text and the binaries it names.
 fn split() -> BTreeMap<String, (String, BTreeSet<String>)> {
@@ -608,6 +714,9 @@ fn every_isolation_pattern_is_classified_and_the_configuration_matches() {
     let alone = alone_binaries();
     let mut seen: BTreeSet<&str> = BTreeSet::new();
     for (path, lines) in &files {
+        if path == RETRY_DIAGNOSTICS {
+            assert_retry_descriptor_scope(lines);
+        }
         let found = hits(lines);
         if found.is_empty() {
             continue;
