@@ -547,7 +547,8 @@ not renumbered, so that this ADR, the spec, the plan, `docs/TRAITS-FROZEN.md`, `
       R128's intervals and bounded by one budget that the consumer owns across the fresh submissions (60 s from the first
       retry answer, not restarted by a submission); a finish that waits within its budget holds claims back until its disposition or its parking,
       admits no submission at or after the end of the budget, and keeps the hold through the settlement of a submission that
-      was admitted before that end. `CounterExhausted` parks the file, is reported for the project and holds no
+      was admitted before that end (the file is parked at once at the end of the budget only when no submission is outstanding,
+      and otherwise at that submission's retry answer). `CounterExhausted` parks the file, is reported for the project and holds no
       claim. R129's row distinguishes the closure, the known no-op, the retry, the parked file and the terminal removal.
       Three states leave rows that the closure does not end (a lease that names a finished run; a task in progress that no run
       and no lease names, after an absent run; and the same after a run that was not owned); T15, T13 with R41 (a start
@@ -721,7 +722,7 @@ not renumbered, so that this ADR, the spec, the plan, `docs/TRAITS-FROZEN.md`, `
   discarded one by one. Rejected: the file is parked and the error is reported for the project.
 - **Hold claims for as long as a file is parked, and retry `CounterExhausted` at R128's intervals.** A ceiling is permanent,
   so the hold would never end and dispatch for the project would stop with only a report. Rejected: only a finish that waits
-  within its budget holds claims, and a parked file holds none.
+  within its budget holds claims (through the answer of a submission admitted within it), and a parked file holds none.
 - **A typed `storage_unavailable` signal at the port.** It would let the consumer separate a failed writer from any other
   `Backend`. It needs a `StoreError` variant, which changes a frozen trait, and it is not needed: a failed writer refuses a
   fresh callback before it runs, so one rule is safe for every `Err(Backend)`. Rejected; classifying by error text is
@@ -852,7 +853,7 @@ not renumbered, so that this ADR, the spec, the plan, `docs/TRAITS-FROZEN.md`, `
   stored task is in progress and the agent's current task names it; for `EarlierLineage` it removes the file only
   on proof of the restore's footprint, before and above any generic removal at a start, and otherwise keeps it with no row
   changed; it handles every `Err(Backend)` alike, keeps the file for a paced retry inside one budget that it owns, and holds
-  claims back only while a finish waits within that budget. It never loops on a damaged state as an ordinary finish.
+  claims back only while a finish waits within that budget, or until the answer of a submission admitted within it. It never loops on a damaged state as an ordinary finish.
 - The contract gives up a durable record of which lineage claimed a finished run, and a result longer than 65,536
   bytes in 1.1 (G-2, option A), an exception to R97's promise that a text over 64 KiB is stored whole, recorded in R97
   and R129 for result summaries alone. It also gives up the result, usage, totals and rotation of a run that the closure
@@ -870,6 +871,9 @@ not renumbered, so that this ADR, the spec, the plan, `docs/TRAITS-FROZEN.md`, `
   a tick (`reconcile_orphaned_tasks` wrote `failed`, with no ownership test, and sent a `remote-ctl:` task to the mirror
   quarantine path); whether 1.1 keeps a tick rule, its status and its ownership test are T13's with T14's to settle and
   prove, and this decision grants no sweep authority. A stop while a run is `preparing` and its agent does not yet name the
-  task is the same state if `Agent.current_task` is written after R35's commit and an owned run, cancelled as in 1.0, if it
-  is written inside it; which order holds is undecided and T13 pins and proves it. Whether a remote run
+  task is the same state if `Agent.current_task` is written after R35's commit, and an owned run (its task cancelled and its
+  agent idled by the closure's owned case) if it is written inside it; which order holds is undecided and T13 pins and
+  proves it, with the seeded snapshots in which the agent has no current task or names another task kept apart from the
+  crash, since those preserve the task, its retry row and the agent under either order. 1.0 is no source for the order: a
+  local 1.0 run had no running entry while `preparing` (the pid-zero entry is the remote branch's) and was ended alone. Whether a remote run
   reaches the function is unverified, and no ownership of a remote run is assumed.
