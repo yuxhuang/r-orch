@@ -23,6 +23,10 @@ against it. Changing anything here needs an explicit amendment — it breaks
 > **Amendment 4 adds a companion workspace port**, `TaskWorkspaceManager`, beside `WorkspaceManager`, which does not
 > change: no method, no bound, no serialised byte. It is recorded before its code — see
 > [Amendment 4](#amendment-4--a-task-aware-workspace-port-beside-workspacemanager-t12) below.
+>
+> **Amendment 5 adds a companion held-process port**, `HeldProcessManager`, beside `ProcessManager`, which does not
+> change: no method, no field of `SpawnOptions`, no bound. It is recorded before its code — see
+> [Amendment 5](#amendment-5--a-held-process-port-beside-processmanager-t12) below.
 
 Everything returns `orch_core::Result<T>` = `Result<T, orch_core::Error>` unless
 stated otherwise. Every trait is `Send + Sync` and takes `&self`, never
@@ -805,6 +809,11 @@ a real implementation is a one-line change from the original shape.
 
 `spawn` does **not** handle cancellation — see the spec issue below.
 
+`spawn` starts the child at once and takes its working directory as a `PathBuf`. The held start that T12 needs, and the
+identity of a process that survives a restart, are a companion port,
+[Amendment 5](#amendment-5--a-held-process-port-beside-processmanager-t12); the five methods above stay as they are until
+T24.
+
 ## 5. `orch_core::workspace`
 
 ```rust
@@ -1097,8 +1106,9 @@ pub enum LocalWorkspace {
 /// Process-local and owned. Not `Clone`, not `Serialize`, closes its descriptor on drop.
 pub struct WorkspaceDirectory { /* opaque to orch-core */ }
 impl WorkspaceDirectory {
-    fn recheck(&self) -> Result<()>;       // repeat the exact-name and device/inode check now
-    /* plus whatever lets the spawner establish a child's cwd from the held descriptor (R145 (4)) */
+    pub fn new(file: File, check: impl Fn(&File) -> Result<()> + Send + Sync + 'static) -> Self; // made by infrastructure
+    pub fn recheck(&self) -> Result<()>;               // repeat the exact-name and device/inode check now
+    pub fn checked_file(&self) -> Result<&File>;       // recheck, then lend the held descriptor to the spawner (R145 (4))
 }
 
 pub trait TaskWorkspaceManager: Send + Sync {                       // no default method
@@ -1114,7 +1124,7 @@ implementation. `PrepareResult` keeps its two fields and its bytes (`{"path":…
 `MergeResult` and the five implementations of `WorkspaceManager` in the tree compile as they did: `GitWorkspaceManager`,
 `FakeWorkspaceManager`, `GatedWorkspace` (in two engine test files) and `HeldWorkspace`. `ProcessManager`,
 `SpawnOptions`, `ExecuteParams` and `Adapter` are not changed by this entry: how a held directory reaches a spawned child
-is the open point 1 of R145 and needs its own amendment before any code. `orch-peer`'s wire protocol and files are not
+is [Amendment 5](#amendment-5--a-held-process-port-beside-processmanager-t12). `orch-peer`'s wire protocol and files are not
 touched. `validate` has no task-aware twin: the lexical containment check it makes is replaced, for a task's directory,
 by the checks below.
 
@@ -1154,6 +1164,125 @@ traits to keep in step until T24 removes the v1 port from the daemon.
 **What changes for you.** Nothing at a call site of the v1 port; the file daemon keeps calling it unchanged until T24. A T12
 caller of `merge_back`, `get_changed_files` or `cleanup` on the v1 port is a defect: the T12 equivalents of the collect
 path and of daemon completion call the companion only.
+
+### Amendment 5 — a held-process port beside `ProcessManager` (T12)
+
+Decided in [ADR 0017](decisions/0017-sqlite-storage.md) decision 30; the obligations, the order of the steps and the tests
+are the storage spec's R146 and its "Held process start". **Recorded before its code:** `orch-core` has none of the names
+below until the T12 process slice lands, and that slice may change a spelling only by amending this entry in the same PR.
+
+```rust
+// added to orch_core::process; nothing existing changes
+/// Who a process is, as the kernel reports it: the pid and a token that tells this process from a later one with the
+/// same pid. Compared for equality only, never read as a time.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ProcessIdentity { pub pid: u32, pub start: ProcessStart }
+pub struct ProcessStart(/* opaque text; Clone, Debug, Eq, Hash */);
+impl ProcessStart { pub fn as_str(&self) -> &str; pub fn from_recorded(text: &str) -> Result<Self>; }
+
+/// Where the held child's working directory comes from.
+pub enum HeldEntry<'a> {
+    /// A task's directory. The child's cwd is the object that handle holds, checked again at the handoff.
+    Directory(&'a WorkspaceDirectory),
+    /// Shared mode: the trusted project root, entered by path as `spawn` does. No ownership claim.
+    SharedRoot(&'a Path),
+}
+
+pub struct HeldSpawn<'a> {                    // `SpawnOptions` without `cwd`, plus the program
+    pub command: &'a str,
+    pub args: &'a [String],
+    pub entry: HeldEntry<'a>,
+    pub env: BTreeMap<String, String>,
+    pub stdin: StdioMode,
+    pub inherit_env: EnvInheritance,
+}
+
+/// One child that is created and cannot run its agent yet. Owned, not `Clone`, not `Serialize`.
+pub struct HeldChild { /* opaque to orch-core: a boxed owner that the implementation supplies */ }
+impl HeldChild {
+    pub fn new(owner: Box<dyn HeldOwner>) -> Self;       // for implementations and doubles
+    pub fn identity(&self) -> &ProcessIdentity;
+    pub fn try_exit(&self) -> Option<ExitOutcome>;       // the child ended while held
+    pub fn release(self) -> Result<SpawnedChild>;        // consumes; the agent starts; the ordinary supervisor owns the rest
+    pub async fn abort(self) -> Result<()>;              // consumes; Ok only once the child is gone and reaped
+}                                                        // Drop of an unreleased `HeldChild` aborts it and arranges the reap
+pub trait HeldOwner: Send { /* identity, try_exit, release(self: Box<Self>), abort(self: Box<Self>) */ }
+
+pub enum IdentifiedStop { NotRunning, Replaced, Stopped }   // Replaced: the pid is alive under another start; left alone
+
+#[async_trait]
+pub trait HeldProcessManager: Send + Sync {                  // no default method
+    async fn spawn_held(&self, admission: Box<dyn SpawnReservation>, request: HeldSpawn<'_>) -> Result<HeldChild>;
+    fn observe(&self, pid: u32) -> Result<Option<ProcessStart>>;      // None: no such process; no signal is sent
+    async fn stop_identified(&self, identity: &ProcessIdentity, grace: Duration) -> Result<IdentifiedStop>;
+}
+```
+
+**Not changed.** `ProcessManager` keeps its four methods, gains no method, no supertrait and no blanket implementation.
+`SpawnOptions` keeps its four fields (`cwd` stays a `PathBuf`), and `ExecuteParams`, `Adapter`, `SpawnedChild`, `ExitSignal`,
+`SpawnAdmission`, `SpawnReservation` and `FakeProcessManager` compile as they did. Every implementation of `ProcessManager`
+in the tree (`SystemProcessManager` and `SnapshotEnvProcessManager` in `orch-infra`, `FakeProcessManager` in `orch-core`,
+and the test doubles of the other crates) needs no edit. The eight adapters spawn as they did, through `ProcessManager::spawn`: **how an adapter's chosen
+command line reaches `spawn_held` is not decided by this entry** (spec "Held process start", open point 1) and no adapter
+changes with it. `orch-peer` does not use this port.
+
+**Why.** `spawn` returns a running child: a stop between the spawn and the commit of the run's pid leaves an agent that
+no row names, on a workspace that recovery would hand to a second run (R96). A held child lets the engine commit first
+and release after. `SpawnOptions.cwd` is a `PathBuf`, which a name lookup resolves when the child starts; the handle of
+Amendment 4 is a descriptor, and only a port that takes it can enter the object that was checked. A pid alone cannot tell a
+process from a later one that reuses it; R41, R100 and `process.stop` ask for the start time as well.
+
+**Rules.**
+
+1. **No default body, no forward.** A method of the companion that has no real implementation is not written to call
+   `ProcessManager::spawn`. A type that implements both traits shares nothing between them by default. No `SIGSTOP` after
+   a launch stands in for a held start: the executable that the agent is has not run when the child is returned.
+2. **The child is held, and it is the agent.** `spawn_held` returns, without waiting for the agent to start, one child
+   that leads its own process group as `spawn`'s children do (`Command::process_group(0)`), whose pid and start identity the kernel
+   reported. Trusted setup may run before the return. The selected executable, its dynamic loader and any hook of
+   either cannot run until `release`. The process that is released is the one that becomes the agent: the pid and the
+   start identity do not change at the release.
+3. **Admission.** `spawn_held` takes a reservation that the caller admitted (`try_admit` returned `true`) and consumes it.
+   Its charge, and every other launch resource, are taken before the child is created, stay charged while the child is
+   held, and are given back only when the child has been aborted and reaped or has passed, at `release`, to the ordinary
+   supervision that a spawned child has. Exhaustion fails closed and creates no child. A job that the implementation
+   submitted and that outlives the future that awaited it keeps the charge and the ownership of its child until the child
+   is reaped.
+4. **Entry.** `HeldEntry::Directory` is checked (`WorkspaceDirectory::checked_file`) before anything is created, and the
+   child's working directory is the object that the borrowed descriptor holds, installed from that descriptor: no
+   second path lookup, no display path, no `chdir` of the daemon. The call borrows the handle and keeps none of it: a
+   descriptor that the implementation duplicates is close-on-exec and is closed on every exit of the call and of any job it
+   submitted. A failed check is `Err` of kind `workspace` and creates no child. `HeldEntry::SharedRoot` is the one entry
+   by path, because shared mode makes no ownership claim.
+5. **Descriptors.** No descriptor of the daemon reaches the agent: not the directory handle, not the release channel, not a
+   database, lock or log descriptor. The release channel is private to the child and its owner.
+6. **Parent death and the channel.** A held child exits, without running the agent, when its parent process is gone or
+   when the release channel is lost before `release`. A second holder of the channel's write end (a process that
+   inherited a copy) must not keep it waiting: the exit does not rest on the channel closing alone.
+7. **One release, one ownership.** `release` and `abort` consume the `HeldChild`; neither can be called twice, and a second
+   release is a compile error, not a runtime refusal. If the child ended while held, `release` is `Err` and the agent
+   never ran. Whichever of the two takes the owner first decides; the caller keeps the owner in a place that only one
+   of them can empty (spec "Held process start", step 7). `release` returns the child's pipes and its `ExitSignal`:
+   nothing of the child's output is readable before it.
+8. **Reap.** Dropping an unreleased `HeldChild`, aborting it, a cancelled `spawn_held`, a refused commit and a failed setup
+   each end with the child killed (its group) and reaped, even when the task that owned it has gone. `abort` is `Ok` only
+   when that is done; a failure to confirm it is `Err`, and the drop path keeps trying.
+9. **Identity.** `observe` reports the start identity of a live process, or `None`, and never signals. `stop_identified`
+   signals the process group of `identity.pid` only when `observe` still reports `identity.start` for that pid; a pid under
+   another start is `Replaced` and is not touched; the grace and the kill follow `kill_with_grace`. On Linux the start
+   identity is built from what the kernel reports for the process (its start tick in `/proc/<pid>/stat` and the boot
+   identity); the exact text is the implementation's, and a value of one boot is never equal to one of another.
+10. **The doubles.** `orch_core::test_support` gets a held process double that applies rules 1, 3, 4, 7 and 8 in memory:
+    it refuses an unadmitted reservation and a directory whose recheck fails, creates no child for either, shows its
+    agent's marker only after the one release, and kills nothing it did not create. A double that releases without a
+    prior hold would let an engine test pass without the order.
+
+**What it costs.** One more `Arc<dyn …>` in the engine's dependencies for the T12 lifecycle, a second process port and
+fake to keep in step with the first until T24 removes the v1 launch from the daemon, and a trusted executable in the
+held start that the path and process security review reads (spec "Held process start", open point 3).
+
+**What changes for you.** Nothing at a call site of `ProcessManager`: the file daemon and the adapters spawn as they did.
+A T12 launch that calls `ProcessManager::spawn` for an agent, or commits a pid before the child is held, is a defect.
 
 ---
 

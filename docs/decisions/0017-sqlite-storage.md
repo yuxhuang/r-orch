@@ -16,7 +16,7 @@
   check of decision 16 stays for Linux (an isolated, authorized Linux host; spec R42, issue 110) and is
   pending.
 - Decisions 1 to 6 and 14 restate decisions the owner already took in the goal and are binding. Decisions 7 to 13
-  and 15 to 29 are the design and stay proposed until the owner's approval gate. The numbers in decision 9 are
+  and 15 to 30 are the design and stay proposed until the owner's approval gate. The numbers in decision 9 are
   the owner's to rule (the spec's AP13); no record shows that the owner set them.
 - The owner's answers (2026-11-20 and 2026-11-21): every point of the spec is answered as recommended,
   except AP13, which is answered in its direction; the spec's "Owner's answers" has a row for every id and
@@ -576,7 +576,32 @@ across a crash, lists that do not load everything, and a retried request that ru
     process entry are five slices with five owners; mutually dependent changes land as one integration candidate. The
     decision releases the contract work only and moves no first-use or acceptance hold of T12. Three points are open (the
     spec's "Workspace port and process entry"): how a held directory reaches a child through `ExecuteParams` and
-    `SpawnOptions`, how the review criteria at completion obtain a handle, and what shared mode carries.
+    `SpawnOptions` (decided by decision 30), how the review criteria at completion obtain a handle, and what shared mode
+    carries.
+
+30. **A process is created held, its identity is committed, and only then is it released.** Added 2026-11-29 by the
+    lead's ruling on the T12 held process and directory entry (the owner's merge ratifies it). Decision 29 holds the checked
+    directory until the process exists; the spec's R96 asks that the run's pid and start time be committed before the agent
+    runs. `ProcessManager::spawn` does neither: it returns a child that already runs, and takes its working directory as a
+    `PathBuf` that is looked up when the child starts. A stop between the spawn and the commit leaves an agent that no row
+    names, on a workspace that recovery hands to a second run. A companion port, `HeldProcessManager`, sits beside
+    `ProcessManager` and changes none of it (`docs/TRAITS-FROZEN.md`, Amendment 5; the spec's R146 and "Held process
+    start"). It creates one child that leads its own process group and cannot run the agent's executable, its loader or
+    their hooks, reports the kernel's pid and start identity, and takes the checked directory by borrowing its handle, so
+    that the child's working directory is the object that was checked and not a name looked up again. The engine commits the
+    run as `running`, with the pid, the start identity and the prompt's blob reference, in a second transaction that checks
+    the run's expected revision and its lease; it then releases the child once, by consuming its owner, after a durable
+    receipt. A commit whose outcome is unknown keeps the child held and is decided by a reread through a fresh snapshot
+    that must match this transaction's result exactly; every other failure aborts the child and reaps it. A held child
+    exits without running the agent when its daemon is gone or its release channel is lost, even if another process holds a
+    copy of the channel. After a restart nothing holds release authority: recovery takes a recorded process to be alive
+    only when its pid is observed with its recorded start identity, and never replays an earlier generation's start. The
+    decision refines decision 29's open point 1: `ExecuteParams`, `SpawnOptions` and the adapters do not change, and how an
+    adapter's command line reaches the held start is left open (the spec's open point 1 of "Held process start"). It
+    leaves open where the start identity is recorded, because no run record has a place for it. The mechanism is the
+    producer's, under `unsafe_code = "forbid"`. The core port and its double, the producer in `orch-infra`, and the
+    engine's consumer have separate owners, as decision 29's slices do. The decision releases the contract work only and
+    moves no first-use or acceptance hold of T12; the file daemon launches as before until T24.
 
 ## Alternatives considered
 
