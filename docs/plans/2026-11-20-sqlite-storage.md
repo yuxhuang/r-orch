@@ -404,7 +404,7 @@ in the same change as the code); the later rows are other tasks' work and are li
 |---|---|---|---|---|---|---|
 | C1 | The contract: ADR 0020 decision 10, the spec's "Claimed Run allocation (issue 441)" and R144, this section, and the changelog fragment | R144 | `docs/decisions/0020-storage-consumer-contracts.md`, `docs/specs/2026-11-20-sqlite-storage.md`, `docs/plans/2026-11-20-sqlite-storage.md`, `docs/changelog/unreleased/claimed-run-allocation.added.md` | the lead's decision of 28 November 2026 | `cargo xtask changelog check`; `cargo test -p orch-infra --test import_index_reference`; every relative link resolves; `git diff --check` | the producer's PR (an overlay) |
 | C2 | The method, `ClaimedRunOutcome`, the three adapters (file document section, SQLite counter rows, memory state), the guard on the references and the public matrix of R144 | R144 | As built: `crates/orch-core/src/store/leases.rs`, `crates/orch-core/src/store/fake.rs`, `crates/orch-infra/src/storage/v2.rs`, `crates/orch-infra/src/storage/v2/leases.rs`, `crates/orch-infra/src/sqlite/storage/ports.rs`, `crates/orch-infra/src/sqlite/entity_router/operational.rs`, `crates/orch-infra/src/sqlite/agent_team_run/mod.rs` and the standalone target `crates/orch-engine/tests/claimed_run_allocation/` (the planned `sqlite/leases/mod.rs`, `sqlite/leases/adapter.rs` and `storage_contract/leases_v2.rs` are unchanged) | C1 | `cargo test -p orch-engine --test claimed_run_allocation`; `cargo test -p orch-infra --lib claimed_run_`; `cargo test -p orch-core --features test-support --lib claimed_run_`; then the shared lease suite unchanged | the producer's PR |
-| C3 | The as-built sync: the physical counter keys, the test names and counts, and the `docs/TRAITS-FROZEN.md` entry for the method and `ClaimedRunOutcome`. Done against the producer's repaired freeze (`d3d9bfae2`; the first sync was on `d02f332e5`): "As built" below, the spec's "As built" and R144, ADR 0020 decision 10 and `docs/TRAITS-FROZEN.md` | R144 | this section, the spec's R144 and test tables, ADR 0020 decision 10, `docs/TRAITS-FROZEN.md` (outside C1's scope and C2's grant: the controller assigned it) | C2 at its freeze | the commands of C2 against the repaired freeze, the changelog check, the import-index test and the relative links | the producer's PR |
+| C3 | The as-built sync: the physical counter keys, the test names and counts, and the `docs/TRAITS-FROZEN.md` entry for the method and `ClaimedRunOutcome`. Done against the producer's repaired freeze (`d3d9bfae2`; the first sync was on `d02f332e5`) and, for the damage pins, its test-only review-pin commit `46d58de92`: "As built" below, the spec's "As built" and R144, ADR 0020 decision 10 and `docs/TRAITS-FROZEN.md` | R144 | this section, the spec's R144 and test tables, ADR 0020 decision 10, `docs/TRAITS-FROZEN.md` (outside C1's scope and C2's grant: the controller assigned it) | C2 at its freeze | the commands of C2 against the repaired freeze, the changelog check, the import-index test and the relative links | the producer's PR |
 | C4 | `claim_v2` and the daemon's start call `allocate_claimed_run`; the integrated lifecycle proof on a real run | R35, R144 | T12's paths (`crates/orch-engine/src/orchestrator/`) | C2 landed | the T12 tests of the plan's T12 row, with the claimed-Run identity case | T12's PR |
 | C5 | The importer seeds `run_no` and `attempt_no` from the largest imported values and keeps a larger valid counter | R144 | T21's paths | C2 landed | an importer test per case of the spec's bootstrap bullet (sparse attempts, an uncounted repeat, a larger retained counter) | T21's PR |
 | C6 | `orch db verify` reports a missing, negative or behind counter (proposed, not part of the decision) | R144, R73 | T22's paths | C2 landed; the lead's confirmation | a verify test per damage kind | T22's PR |
@@ -421,7 +421,7 @@ below and in the spec. SQLite's native guard is not changed.
 
 **Commands that select what exists, and the counts to expect** (Linux, a private checkout, the default Cargo target; a
 selection that matches zero tests, or ignores one, fails the check). The counts are those of the producer's repaired freeze
-(`d3d9bfae2`, tree `84934c1e`; the counts did not change when the SQLite damage class was repaired), confirmed on Linux by the as-built sync (the sections below record the runs); a result is a receipt of
+(`d3d9bfae2`, tree `84934c1e`; the counts did not change when the SQLite damage class was repaired, or when the review pins of `46d58de92` were added to tests that already existed), confirmed on Linux by the as-built sync (the sections below record the runs); a result is a receipt of
 the PR that carries the change, not a statement of this plan. The contract's first estimate (33, 12 and 4) is
 superseded: the public matrix is a standalone target and has 47 tests.
 
@@ -442,15 +442,16 @@ every test, and `docs/TRAITS-FROZEN.md` has the signature; this section has the 
 |---|---|
 | `LeaseWrite::allocate_claimed_run` and `ClaimedRunOutcome` | Written in `orch-core`; required, so the memory fake, the file reference and SQLite's `Unit` implement it |
 | Memory fake, file reference | Written: private maps and the `allocations` section, the guard in `update`, the binding removed by `delete`, damage validated, the staged restore; the memory fake's hidden marks after the last delete are asserted `(2, 2)` and then `(3, 3)` |
-| SQLite | Written: two `counters` rows for each task (`claimed_run:<kind>:<form>:<hex>`), the bind step in the native Run module, the operation savepoint, the guard unchanged. A missing, negative or behind counter is an ordinary backend failure (`CounterMissing`, `CounterNegative`, `CounterBehind`; a behind epoch is `LeaseCorrupt`) that retires nothing; a malformed claim tuple stays R140's fatal corruption |
+| SQLite | Written: two `counters` rows for each task (`claimed_run:<kind>:<form>:<hex>`), the bind step in the native Run module, the operation savepoint, the guard unchanged. A missing, negative or behind counter is an ordinary backend failure (`CounterMissing`, `CounterNegative`, `CounterBehind`; a behind epoch is `LeaseCorrupt`) that retires nothing, and the epoch guard and the attempt watermark are each pinned by a private test with a value that no other check refuses in its place; a malformed claim tuple stays R140's fatal corruption |
 | Public matrix | Written: `crates/orch-engine/tests/claimed_run_allocation/` (47); the existing `storage_contract` suites and registrations are unchanged |
-| Per-adapter proof | Written: 4 (core), 6 (file reference) and 8 (SQLite) tests that read each adapter's own state; the principal's task, run, lineage and epoch are each refused (`StaleEpoch`) on all three; the SQLite damaged-state test also runs the six kinds and the two epoch controls through a real `SqliteStorage` |
+| Per-adapter proof | Written: 4 (core), 6 (file reference) and 8 (SQLite) tests that read each adapter's own state; the principal's task, run, lineage and epoch are each refused (`StaleEpoch`) on all three; the SQLite damaged-state test also runs the six kinds and the two epoch controls through a real `SqliteStorage`. The public epoch controls answer the same text whichever check refuses (the `1` control is refused by the epoch guard, and with the guard removed by the `runs_epoch` index), so two private pins carry the proof: a behind epoch (`imported-4` at epoch 10, next grant 5: `LeaseCorrupt`) and a sparse attempt watermark (`imported-4` at attempt 7, counter 4: `CounterBehind` on `attempt_no`), each with the state read back unchanged. The memory fake's test has an eleventh kind (a binding at epoch 10 beside a next grant of 5), then a grant at epoch 5, position 5 once repaired |
 | Bootstrap | No operation. The tests seed fixtures that stand for T21's importer; the refusal of an input whose history cannot be established is T21's (C5) |
 | Per-step fault injection | None on the public ports. A caught duplicate and a caught clock overflow are public on all three; a late SQL failure is proved natively on SQLite and the staged exhaustion on the references |
 | Daemon and engine | Not wired: `claim_v2` still calls `claim_lease` and an ordinary `create`; no production path calls the method |
 
 **Checks of the as-built sync** (Linux, a private checkout, the default Cargo target, on the repaired freeze; the
-documentation overlay changes no code, and the code is that of `d3d9bfae2`):
+documentation overlay changes no code, and the code is that of `d3d9bfae2`; the proof-wording correction below follows
+on the review-pin head):
 
 | Check | Result |
 |---|---|
@@ -462,6 +463,31 @@ documentation overlay changes no code, and the code is that of `d3d9bfae2`):
 | `cargo test -p orch-infra --test import_index_reference` | 22 passed, 0 failed |
 | `cargo xtask crate-graph` | `layering matches ARCHITECTURE §3.1`, exit 0 |
 | Relative links of the five paths | 36 checked, 0 bad (targets only; anchors are not checked) |
+
+**Proof-wording correction on the review-pin head.** The independent code review of `d3d9bfae2` found no production
+defect and three guards that no test pinned: the SQLite epoch guard, the SQLite attempt watermark and the memory fake's
+epoch guard. The producer's commit `46d58de92` (tree `2e89016d`; production bytes equal to `d3d9bfae2`, three existing
+tests extended, names and counts unchanged) pins them. This overlay corrects the spec's proof wording to what the code
+does: the public `next_epoch` 1 control reaches the epoch guard but cannot show that the guard exists (without it the
+`runs_epoch` index refuses the same input with the same public answer), the two private pins and the memory fake's
+eleventh kind carry that proof, and a task that is held beside damaged state answers `Held` on SQLite and `Backend` on the
+references (the fourth row of the spec's "Differences from the text above"). It changes no runtime, contract or API text.
+Checks of this correction (Linux, a private checkout on `46d58de92` with the two documents changed, the default Cargo
+target):
+
+| Check | Result |
+|---|---|
+| `cargo test -p orch-core --features test-support --lib claimed_run_damaged` | 1 passed, 0 failed (the memory fake, 11 kinds) |
+| `cargo test -p orch-infra --lib claimed_run_damaged` | 2 passed, 0 failed (the file reference's test and SQLite's, with its two pins) |
+| `cargo xtask changelog check` | `changelog: checked 58 fragments`, exit 0 |
+| `cargo test -p orch-infra --test import_index_reference` | 22 passed, 0 failed |
+| Relative links of the spec and the plan | 31 checked, 0 bad; `git diff --check` clean |
+
+The 4, 15 and 47 selections, `fast` and the hosted checks were not rerun here. On `d3d9bfae2` the development `fast` run
+failed only on `sqlite::storage::tests::logical_refusal_after_fresh_fatal_retires_the_snapshot` (issue 494), which passes
+alone (the exact rerun: 1 passed, 0 failed); that is development evidence, and it does not qualify the pin head or the
+integrated head. The combined `fast` run, the delta reviews and the hosted Linux `check` and `test` on the actual merge
+are still open.
 
 **Reds recorded by the producer and the public-proof task (reported, not rerun here; they stay on record).**
 The first compile of the public target failed on the missing method and outcome before the scaffolding existed; a naive

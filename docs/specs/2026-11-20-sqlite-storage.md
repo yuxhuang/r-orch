@@ -1806,7 +1806,7 @@ path calls it. The engine's `claim_v2` reservation still calls `claim_lease` and
   producer's and are recorded in "As built" below. The `orch db verify` rule that detects a damaged
   counter is proposed for T22 and is not part of the lead's decision.
 
-- *As built (C3; read from the producer's repaired code freeze `d3d9bfae2`, tree `84934c1e`, on `55cc79e06`).* The
+- *As built (C3; read from the producer's repaired code freeze `d3d9bfae2`, tree `84934c1e`, on `55cc79e06`, and, for the damage pins, its test-only review-pin commit `46d58de92`, tree `2e89016d`, which changes no production byte).* The
   operation is implemented on the three `LeaseWrite` implementers as the bullets above state. It adds the method and
   `ClaimedRunOutcome` to `orch-core`, native state to SQLite (`NativeSql::allocate_claimed_run`, a counter key and a
   bind step in the Run module, with one forwarding method in the entity router and one in the port), an `allocations`
@@ -1830,8 +1830,10 @@ path calls it. The engine's `claim_v2` reservation still calls `claim_lease` and
   create (its own nested savepoint: the row, its detail, blob references and position); then the bind step, which reads
   the task's surviving tuples, validates them, reads both counters, refuses damage, advances both by checked arithmetic,
   upserts them and writes the tuple onto the Run's row; then `RELEASE`. Any error does `ROLLBACK TO` and `RELEASE`, and
-  a cleanup that itself fails poisons the unit and unwinds, so that the transaction cannot commit. Two consequences: a duplicate Run beside sound state is
-  `AlreadyExists` on all three; and on SQLite damage and an exhausted counter are found after the lease and the Run
+  a cleanup that itself fails poisons the unit and unwinds, so that the transaction cannot commit. Three consequences: a duplicate Run beside sound state is
+  `AlreadyExists` on all three; a task that is already held answers `Held` on SQLite, whose claim comes before any counter
+  is read, and the damage on the other two, which validate before they claim (the fourth row of "Differences from the text
+  above"); and on SQLite damage and an exhausted counter are found after the lease and the Run
   were written inside the savepoint, which is why the contract says "nothing changed when the operation returns" and not
   "before any write". What the contract promises is the state a caller can observe once the call has returned, or once the
   savepoint has been rolled back, and not that no temporary write happened (the private damage test reads back 4 Runs,
@@ -1843,9 +1845,9 @@ path calls it. The engine's `claim_v2` reservation still calls `claim_lease` and
 
   | Adapter | Answer | What it checks | Afterwards |
   |---|---|---|---|
-  | Memory fake | `Backend` with `invalid claimed Run allocation state` (a granted epoch not above a surviving binding's: `invalid claimed Run epoch counter`) | The whole project: a counter above `i64::MAX`, a binding whose Run is missing or has another task or agent, a binding with no counter for its task, a `run_no` or counted `attempt_no` above its counter, `counted` disagreeing with `attempt_no`, two bindings of a task sharing a `run_no`, an `epoch` or a counted `attempt_no`. Ten kinds in `claimed_run_damaged_allocation_state_is_refused_and_never_repaired` | The operation was restored; the fake keeps serving |
+  | Memory fake | `Backend` with `invalid claimed Run allocation state` (a granted epoch not above a surviving binding's: `invalid claimed Run epoch counter`) | The whole project: a counter above `i64::MAX`, a binding whose Run is missing or has another task or agent, a binding with no counter for its task, a `run_no` or counted `attempt_no` above its counter, `counted` disagreeing with `attempt_no`, two bindings of a task sharing a `run_no`, an `epoch` or a counted `attempt_no`. Then, after the claim and the fencing check, a granted epoch that is not above the `epoch` of every surviving binding of the task. Eleven kinds in `claimed_run_damaged_allocation_state_is_refused_and_never_repaired`: ten that the project-wide validation finds, and an eleventh that only the epoch check finds, a binding of `imported-4` at epoch 10 beside a next grant of epoch 5 (the test asserts the `Backend` refusal, the rows and counters unchanged and no lease, that the binding is still at 10, and then, with the binding set back to 4, that the next grant has epoch 5 and position 5) | The operation was restored; the fake keeps serving |
   | File reference | `Backend` with `<document path> is not a valid storage document: <detail>`, the detail one of `allocation watermark is out of range`, `allocation binding has no Run`, `allocation binding is not a Run`, `allocation watermark is missing`, `allocation binding is inconsistent` | The same rules, and a binding `epoch` above the task's epoch counter, when the project's document loads, so every operation on that project's document is refused and not only an allocation; and again at the start of an allocation. Thirteen kinds in the same-named test, which also asserts the document's bytes are unchanged | The document is untouched; every operation on that project keeps failing until the document is repaired |
-  | SQLite | A missing counter beside surviving tuples is `SqliteError::CounterMissing`, a negative one `CounterNegative` and one below a surviving `run_no` or counted `attempt_no` `CounterBehind` (the variants that position counters already use), each naming the counter (`run_no` or `attempt_no`); a granted epoch not above a surviving tuple's is `LeaseCorrupt` ("task epoch counter is behind claimed Run history"). The writer classifies each as an ordinary failure, so the call answers `Backend` with `SQLite storage operation failed`, the text of a damaged `task_epochs.next_epoch` | The allocating task only: both counters and the tuples' epochs. A surviving tuple that is malformed or inconsistent (its four columns neither all NULL nor a valid counted or uncounted shape) still raises the native `EntityCorrupt` of `claim tuple` (the fatal cause of R140, `storage_unavailable`); that code is unchanged and no test of the allocation drives it | The savepoint is restored and the writer is not retired: unrelated work in the same callback commits, and the next unrelated writer call succeeds. The damaged value is left as it was. Six kinds (each counter missing, `-1`, `0`) in the same-named private test, and the same six through the public port with the epoch controls, below |
+  | SQLite | A missing counter beside surviving tuples is `SqliteError::CounterMissing`, a negative one `CounterNegative` and one below a surviving `run_no` or counted `attempt_no` `CounterBehind` (the variants that position counters already use), each naming the counter (`run_no` or `attempt_no`); a granted epoch not above a surviving tuple's is `LeaseCorrupt` ("task epoch counter is behind claimed Run history"). The writer classifies each as an ordinary failure, so the call answers `Backend` with `SQLite storage operation failed`, the text of a damaged `task_epochs.next_epoch` | The allocating task only: both counters and the tuples' epochs. A surviving tuple that is malformed or inconsistent (its four columns neither all NULL nor a valid counted or uncounted shape) still raises the native `EntityCorrupt` of `claim tuple` (the fatal cause of R140, `storage_unavailable`); that code is unchanged and no test of the allocation drives it | The savepoint is restored and the writer is not retired: unrelated work in the same callback commits, and the next unrelated writer call succeeds. The damaged value is left as it was. The same-named private test asserts eight exact refusals: six counter kinds (each counter missing, `-1`, `0`), a behind epoch (`LeaseCorrupt`) and a sparse attempt watermark (`CounterBehind`), the last two as the pins below describe; and it runs the six counter kinds again through the public port, with two epoch controls, below |
 
   The SQLite row of the first table below and the rest of this paragraph's points are the build's own, and "Differences
   from the text above" below says which of them the contract text did not foresee and the lead accepted.
@@ -1860,11 +1862,38 @@ path calls it. The engine's `claim_v2` reservation still calls `claim_lease` and
   transaction succeeds (position 3), and reads the database: the damaged counter is exactly as damaged (absent, `-1` or
   `0`), no lease row exists, the refused Run does not exist, and `next_epoch` is 2 (the epoch of the first grant is
   kept, the refused one restored). Two controls use the epoch counter itself: `task_epochs.next_epoch` set to 0 and to 1
-  (behind the first grant's epoch), each answered by the ordinary `LeaseCorrupt` class with the same `Backend` text, with the
-  same unrelated commits and the damaged `next_epoch` left as it was. The initial regression observed red (0 passed,
+  (the epoch of the first grant). Each is answered with the same `Backend` text, with the same unrelated commits and the
+  damaged `next_epoch` left as it was, but that answer does not say which check refused, and the two are not equal proofs.
+  The 0 is refused by the claim itself, before any write, as "Lease adapter contracts" describes
+  (`LeaseCorrupt`, "task_epochs.next_epoch is 0 for task t; it must be at least 1"). The 1 reaches the bind step, whose epoch
+  guard refuses it (`LeaseCorrupt`, "task epoch counter is behind claimed Run history"). Take that guard away and the same
+  input is refused later, by the unique index `runs_epoch` when the bind step writes the tuple onto the Run's row (an SQL
+  constraint error, `UNIQUE constraint failed: runs.project_id, runs.task_id_form, runs.task_id, runs.epoch`, found by a
+  throwaway native probe on this head), which the writer classifies as an ordinary failure with the same public text; a
+  mutant that removed the guard therefore passed this control in the independent review. The control does not prove the guard. The private
+  pin below does. The initial regression observed red (0 passed,
   1 failed, on the first assertion: the allocation answered `storage_unavailable`, the text of a retired writer, where
-  `SQLite storage operation failed` is required) and then green (1 passed) on the producer's repair; the private part of the test now
-  asserts the exact `CounterMissing`, `CounterNegative` and `CounterBehind` variants and their names.
+  `SQLite storage operation failed` is required) and then green (1 passed) on the producer's repair; the private part of the test
+  asserts the exact `CounterMissing`, `CounterNegative` and `CounterBehind` variants and their names, and, for the two pins
+  below, `LeaseCorrupt` and `CounterBehind`.
+
+  *Two private pins that no unique index or lower bound can satisfy by accident.* The independent code review found that
+  two production guards were pinned by no test (its conditions I1 and I2), and that the memory fake's epoch guard was not
+  either (N1). The producer added test-only pins on `46d58de92` (tree `2e89016d`), which changes no production byte of
+  `d3d9bfae2`; the three names and the counts (4, 15, 47) are unchanged. In the private SQLite test, each runs on the
+  imported fixture (four Runs at epochs 1 to 4, `task_epochs.next_epoch` 5, counters `position:run` 4, `run_no` 4 and
+  `attempt_no` 5) after one change:
+
+  | Pin | The change | Required answer | Unchanged afterwards |
+  |---|---|---|---|
+  | Behind epoch | `imported-4`'s epoch set to 10 and `next_epoch` left at 5. The next grant, epoch 5, collides with no Run's epoch (the epochs are 1, 2, 3 and 10), so `runs_epoch` cannot refuse it | `SqliteError::LeaseCorrupt` | 4 Runs, 0 leases, `next_epoch` 5, `imported-4` at epoch 10, `position:run` 4, `run_no` 4, `attempt_no` 5 |
+  | Sparse attempt | `imported-4`'s `attempt_no` set to 7 and the `attempt_no` counter set to 4; the `run_no` counter stays at 4 | `SqliteError::CounterBehind` naming `attempt_no` with value 4: behind the largest counted attempt (7), where the largest `run_no` (4) would let it pass | 4 Runs, 0 leases, `next_epoch` 5, `imported-4` at attempt 7, `position:run` 4, `run_no` 4, `attempt_no` 4 |
+
+  The memory fake's test has an eleventh kind for the same purpose ("Damaged allocation state, as built"): the binding at
+  epoch 10 beside a next grant of 5 is refused, the fake is left as it was, and after the binding is set back to 4 the
+  next grant has epoch 5 and position 5. The producer's local mutants (the SQLite epoch guard removed, the SQLite
+  attempt watermark compared with the `run_no` highest, and the memory fake's epoch guard removed) each failed its pin. These
+  pins are the only proof of those three guards.
 
   *Rollback without a public fault hook.* The public ports offer no per-step failure injection, as the decision
   requires, so the caught-failure guarantee has three kinds of proof. Public, on all three adapters: a duplicate Run
@@ -1899,14 +1928,16 @@ path calls it. The engine's `claim_v2` reservation still calls `claim_lease` and
   the control that then succeeds. Local mutants that remove the allocation's principal check on each adapter were killed.
 
   *Differences from the text above, as built (the lead's damage-scope decision of 28 November 2026 settled the first
-  three; the evidence is the producer's receipt and a throwaway probe, run on the first freeze and again on the repaired
-  freeze and not part of the change).*
+  three; the fourth is the precedence that the independent code review noted and that is recorded beside them; the
+  evidence is the producer's receipt and throwaway probes, run on the first freeze, on the repaired freeze and, for the
+  fourth, on the review-pin head `46d58de92`, and not part of the change).*
 
   | Text | As built | Observed |
   |---|---|---|
   | A damaged counter is in the class of a damaged `task_epochs.next_epoch` or position counter: one refused operation, nothing latched | Met on all three adapters. (The first build retired the SQLite writer; the producer repaired it and the lead required it.) | The public regression above: the six kinds and the two epoch controls refuse the allocation with `SQLite storage operation failed`, restore it, and leave the writer serving. The probe on the repaired freeze, with the counter set to `-1` and with it deleted beside a released Run: the allocation is `Backend("SQLite storage operation failed")` and the next ordinary create succeeds (on the first freeze both answered `storage_unavailable`) |
   | Damage is judged per task | Accepted as built. Counters belong to a task within a project. SQLite checks the allocating task's rows, so a healthy sibling task allocates beside a damaged one. The memory fake validates the whole project's allocation state when it allocates, and the file reference validates the project's allocation section whenever its document loads, so the damage also refuses every other operation on that document (a plain read, an ordinary `get`), which preserves its validated-read contract. T22 and T23 may rely on SQLite's scope and must allow for the file reference's wider refusal when they compare results | A second task allocates on SQLite beside a task with a deleted counter, and is refused on the memory fake and the file reference; a plain read and an ordinary `get` fail on the damaged file document (the probe, run on both freezes) |
   | A duplicate Run is refused as `create` refuses it | Accepted as built. Beside sound state all three answer `AlreadyExists`. Beside damaged state the references answer the damage (`Backend`), because they validate before they create, and SQLite answers `AlreadyExists`, because its native create runs before its counters are bound | A Run id already present with the task's counter deleted: `Backend` on the memory fake and the file reference, `AlreadyExists` on SQLite (the probe, run on both freezes; no test of the change covers it) |
+  | A task that is already held, beside damaged state (the text does not say) | Accepted as built, with the same split as the duplicate row. The memory fake and the file reference validate the allocation state before they claim, so a held task with damaged state answers the damage (`Backend`); on the file reference the damaged document does not load at all. SQLite claims first and returns `Held` with the existing lease before the bind step reads either counter, so it answers `Held`, changes nothing, and finds the damage on the next allocation that is not held. No daemon path calls the operation. A caller that matches `ClaimedRunOutcome` must therefore not take `Held` as proof that the task's counters are sound | A lease held on task `t`, then the `run_no` counter deleted (SQLite and memory fake) or the watermark section emptied (file reference), then an allocation of another Run of `t`: memory fake `Backend` (`invalid claimed Run allocation state`), file reference `Backend` (`... is not a valid storage document: allocation watermark is missing`), SQLite `Held` of the lease of the Run `held` (a throwaway probe on `46d58de92`; no test of the change covers it) |
   | Damage is refused "before any write" | Nothing is changed when the operation returns, or when the savepoint is rolled back; on SQLite the lease and the Run are written inside the savepoint first and restored. The observable is unchanged state, not an absence of temporary writes | The private damage test reads back 4 Runs, 0 leases, `next_epoch` 5 and the `position:run` counter at 4 |
   | A bootstrap refuses an input whose history cannot be established | The transition from unknown history is T21's. No bootstrap operation exists on the port and the tests seed synthetic fixtures; the producer's change does not prove the refusal | Nothing to run |
   | A failure injected after each step, caught in the callback | Not built on the public ports, as the decision requires (no per-step fault injection). The proof has three kinds: the public duplicate and clock-overflow cases (`claimed_run_duplicate_is_refused_and_a_caught_refusal_restores_everything`, `claimed_run_caught_clock_overflow_restores_everything`) and the outer rollback case, the SQLite late-trigger test (`claimed_run_caught_late_failure_restores_lease_tuple_references_and_counters`) and the references' staged exhaustion test (`claimed_run_an_exhausted_counter_restores_everything`) | The tests named |
