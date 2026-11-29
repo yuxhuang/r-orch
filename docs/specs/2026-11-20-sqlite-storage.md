@@ -3613,6 +3613,364 @@ hash, or the project and run of an event file, and the file name is parsed or co
 Change notifications to subscribers are not intents: they stay in memory, and a subscriber that missed one gets
 the resync that protocol 2 already defines. Done intents are deleted after 7 days.
 
+### The finish operation on the port (R36; ADR 0020 decision 12)
+
+This is the storage contract of R36's transaction, written on 2026-11-29 by the lead's decision of that day (option A
+of the question the T12 engine work raised: one typed, additive finish operation inside the existing unit of work).
+It is a contract and not a result: no adapter implements it when this text is written, no engine path calls it, and the
+daemon uses the file backend. The row "Finish a run (R36)" of the table above stays the summary; this subsection is its
+detail. R36, R129 and R132 are not changed by it.
+
+**What was read first.** The facts below were read from the source and probed on the shipped SQL files (`schema.sql`
+and migrations 002 to 007, applied in order to an empty database with SQLite 3.46.0, without the migration hooks).
+F-3 to F-10 hold on `main` at `aa7cb89c1`. F-1 and F-2 describe the port with the claimed-run allocation of ADR 0020
+decision 10 (PR #573, a draft when this was written), which `main` does not have: there the references keep no
+binding and the port has no `allocate_claimed_run`. **That allocation is a prerequisite of this contract** (P-1): the
+finish reads the claim it wrote, and no adapter can implement the finish on a base without it.
+
+| # | Fact | Where |
+|---|---|---|
+| F-1 | `UnitOfWork` offers entity CRUD and the event, lease, intent, request-key, retry and attention sub-ports. Nothing writes a result row, a nullable usage, a project total, or reads the current lineage when no lease remains | `crates/orch-core/src/store.rs`, `store/leases.rs` |
+| F-2 | A run that `allocate_claimed_run` made keeps its claim durably after its lease is released: on SQLite the `runs` row keeps `task_id`, `agent_id` and the claim tuple (`run_no`, `counted`, `epoch`, `attempt_no`), and the references keep a binding per run (`task`, `agent`, `run_no`, `counted`, `epoch`, `attempt_no`). An ordinary update refuses a changed task or agent of a claimed run. A standalone `claim_lease` may still name an existing run and gives that lease the task's next epoch, which the run's claim does not record | `sqlite/agent_team_run/mod.rs` (`bind_claim`, `claim`, `update`); `storage/v2/leases.rs` (`Allocations`); `store/fake.rs` (`RunBinding`) |
+| F-3 | The lineage a run was claimed under is kept by its lease alone. `release_lease` deletes the lease row and `runs` has no lineage column, so after a release nothing records which lineage the claim was made under (probe: no row) | `sqlite/leases/mod.rs`; migration 004 |
+| F-4 | The current lineage is one row of `daemon_config` (`lineage`), read inside the transaction by the lease helpers; the file reference keeps it in a root file and the memory fake in the instance | `sqlite/leases/mod.rs` (`lineage`); `storage/v2.rs`; `store/fake.rs` |
+| F-5 | `runs.tokens_input`, `tokens_output`, `tokens_reasoning`, `tokens_cache_read`, `tokens_cache_write` and `tokens_total` are owned projections of the detail's `tokens`, which is all six counts or absent. Every `create` and `update` of a run rewrites them, and a read that finds one different from the derivation is `NativeError::Corrupt`, the fatal logical-corruption class of R140 | `sqlite/agent_team_run/mod.rs` (`projections`, the read check); the permanent test `native_every_scalar_projection_and_invalid_utf8_are_checked_on_read` |
+| F-6 | `runs.model` and `runs.adapter_version` are kept columns: no entity write sets them, every entity write preserves them, and no read checks them | "Entity format v1 (SQLite)", "Kept columns" |
+| F-7 | `results` exists since the first migration (`run_id` is its key within a project; `task_id` and `created_at` are `NOT NULL`; `summary` has no length check). No code writes or reads it, no domain or port type describes a result, and no reference holds one. `entity_blob_refs` refuses the family `result` | `schema.sql`; migration 004; probe |
+| F-8 | 1.0's project totals (`StateStats`: runs, tasks completed, tasks failed, runtime, tokens) have a table (`counters`, "1.0's totals in `counters`") and no names. The names in use are `position:<family>`, `attention:id`, `intent` and `claimed_run:<kind>:…` | `schema.sql`; `sqlite/` |
+| F-9 | Task format v1's completion rule: a write whose resulting status is `done` sets `landing_state` to `skipped` when it is NULL and keeps an existing value. `Task` has no landing field, so no reference holds one. No 1.1 path stores `pending` or `conflict` (R20); a task that held one could not be made `done`, by the table's own check | "Task format v1 (SQLite)", "Completion and reopening" |
+| F-10 | `RunUsage` (`orch_core::usage`) already carries the seven nullable values of R86 and R87. Its constructor and observers treat a model or version over 65,536 bytes as unknown, never cut; its fields are public, so a caller can still build a longer one | `crates/orch-core/src/usage.rs` |
+
+**Signatures.** The module is `orch_core::store::finish`. `UnitOfWork` gains the supertrait `finish::FinishWrite` and
+`ReadSnapshot` gains `finish::FinishRead`. No existing signature changes. `StoreError` gains one variant.
+
+```rust
+pub trait FinishWrite {
+    /// Stages the finish of one run in this unit of work. Every check precedes the first
+    /// write; a returned error and every `Refused` leave the unit exactly as it was.
+    fn finish_run(&mut self, finish: &RunFinish, now_ms: i64) -> Result<FinishOutcome>;
+    /// `None` when the project has no such run.
+    fn get_run_usage(&self, run: &str) -> Result<Option<RunUsage>>;
+    fn get_run_result(&self, run: &str) -> Result<Option<RunResult>>;
+    fn get_totals(&self) -> Result<ProjectTotals>;
+}
+
+#[async_trait]
+pub trait FinishRead: Send + Sync {
+    async fn read_run_usage(&self, run: &str) -> Result<Option<RunUsage>>;
+    async fn read_run_result(&self, run: &str) -> Result<Option<RunResult>>;
+    async fn read_totals(&self) -> Result<ProjectTotals>;
+}
+
+pub struct RunFinish {
+    pub run: String,
+    /// The token of the run's lease, as the supervisor was granted it (R132).
+    pub lineage: String,
+    pub epoch: u64,
+    pub outcome: RunOutcome,
+    /// `orch_core::RunUsage`: `None` is unknown and is never stored as zero.
+    pub usage: RunUsage,
+    pub result: Option<RunResult>,
+    pub task: Option<TaskFinish>,
+    pub agent: Option<AgentFinish>,
+    /// Present exactly when `task.next.status` is `Retrying`.
+    pub retry: Option<Retry>,
+    pub totals: TotalsDelta,
+    /// Adds `workspace.remove { task }` for the run's task.
+    pub remove_workspace: bool,
+}
+pub struct RunOutcome {
+    /// `Succeeded`, `Failed`, `TimedOut` or `Cancelled`.
+    pub status: RunStatus,
+    pub finished_at: String,
+    pub error: Option<String>,
+    pub error_kind: Option<AdapterErrorKind>,
+    /// The 1.0 field of `Run`, with its 1.0 meaning. It is not the usage of R86.
+    pub tokens: Option<TokenUsage>,
+}
+pub struct TaskFinish { pub next: Task, pub expected: Revision }
+pub struct AgentFinish { pub next: Agent, pub expected: Revision }
+pub struct RunResult { pub summary: String }
+pub struct TotalsDelta {
+    pub runs: u64, pub tasks_completed: u64, pub tasks_failed: u64, pub runtime_ms: u64,
+    pub tokens_input: Option<u64>, pub tokens_output: Option<u64>, pub tokens_reasoning: Option<u64>,
+    pub tokens_cache_read: Option<u64>, pub tokens_cache_write: Option<u64>,
+}
+/// A token total is `None` until a finish reports that count.
+pub struct ProjectTotals {
+    pub runs: u64, pub tasks_completed: u64, pub tasks_failed: u64, pub runtime_ms: u64,
+    pub tokens_input: Option<u64>, pub tokens_output: Option<u64>, pub tokens_reasoning: Option<u64>,
+    pub tokens_cache_read: Option<u64>, pub tokens_cache_write: Option<u64>,
+}
+
+pub enum FinishOutcome {
+    /// The live lease matched. Everything below is staged together.
+    Finished(Box<FinishedRun>),
+    /// Current lineage and this run's own claim, but its lease is not live. Only this run's record may have changed.
+    RunOnly { run: Record, wrote: RunOnlyWrite },
+    /// The live lease matched a run that was already finished: the lease is released and nothing else is applied.
+    /// `wrote` says what changed in the run's record, which may be nothing.
+    ReleasedOnly { run: Record, wrote: RunOnlyWrite, released: Lease },
+    /// Nothing was written.
+    Refused(FinishRefusal),
+}
+pub struct FinishedRun {
+    pub run: Record,
+    pub task: Option<Record>,
+    pub agent: Option<Record>,
+    pub released: Lease,
+    pub retry: RetryDisposition,
+    pub workspace_intent: Option<Intent>,
+}
+pub enum RunOnlyWrite { Outcome, Usage, Nothing }
+pub enum RetryDisposition { None, Stored, Kept(Retry) }
+pub enum FinishRefusal { NotSupervisor, UnknownRun, EarlierLineage, NotTheClaim }
+
+// StoreError
+#[error("invalid finish: {0}")]
+InvalidFinish(String),
+```
+
+Every type derives `Debug`, `Clone` and `PartialEq`. The three reads answer from the unit's own writes and from a
+snapshot's committed state, like every other pair of the port. `get_run_usage` of a run that exists and has no usage is
+`Some` with seven unknown fields. `now_ms` is the caller's `Clock::now_ms()`; the port reads no clock.
+
+**Authority.** The dispatcher still decides who may ask (R52), and its matrix row for lease-bound calls is unchanged.
+The operation adds three checks of its own, each made before any other read of the run:
+
+- *Project.* The run, its task, its agent and its lease are looked up in `Caller.project` alone. A run of another
+  project is absent, so the answer is `Refused(UnknownRun)`.
+- *Supervisor.* In 1.1 the only caller of a finish is the daemon's own supervisor of that run (R36), which is the
+  authority that reserved the run: `Principal::Owner`. A `Principal::Task` and a `Principal::Worker` are answered
+  `Refused(NotSupervisor)`, whatever token they carry. Release 1.5, where a worker supervises its run, widens this by
+  its own decision. The port leaves authorization to the dispatcher everywhere else and checks only that a task
+  principal holds the lease it touches; this check is the same kind, required by the lead's decision for the one
+  operation that may write a result, a total and another entity's row. It has its own answer, and not `StaleEpoch`,
+  because the consumer treats it as a defect of the wiring and never as a stale file.
+- *Token.* The caller proves that it supervised this run by carrying the lineage and the epoch of the run's lease.
+  They are compared with stored values and are never stored from the request.
+
+**Trusted sources.** The operation takes four facts from storage, inside the transaction, and none of them from the
+request:
+
+| Fact | SQLite | File reference | Memory fake |
+|---|---|---|---|
+| The current lineage | `daemon_config`, key `lineage` | the root's lineage file, as the unit of work read it | the instance's lineage, as the unit of work read it |
+| The run's claim: its task, its agent and the epoch of the lease that the allocation granted | the `runs` row: `task_id`, `agent_id` and the claim tuple's `epoch`; an absent tuple is a run that no allocation made | `allocations.bindings[run]` | `bindings[run]` |
+| The live fence (R132) | the `leases` row of the claim's task, when it names this run: `agent_id`, `lineage`, `epoch` | `leases.leases[task]` | the lease of the task |
+| Whether the run is finished | the run's stored `status` | the same | the same |
+
+The request supplies the run id, the token, and the values to store. A task id or an agent id in `task.next` or
+`agent.next` is only compared with the claim's.
+
+**Classification.** The checks run in this order and the first that applies decides. None of them writes.
+
+| # | Condition | Answer |
+|---|---|---|
+| 1 | The principal is not `Owner` | `Refused(NotSupervisor)` |
+| 2 | The request is malformed (below) | `Err(InvalidFinish)`, `Err(InvalidIntent)` or `Err(Unrepresentable)` |
+| 3 | The project has no run of that id | `Refused(UnknownRun)` |
+| 4 | `finish.lineage` is not the current lineage | `Refused(EarlierLineage)` |
+| 5 | The run has no claim: no allocation made it | `Refused(NotTheClaim)` |
+| 6 | The claim's task has a lease that names this run under a lineage other than the current one | `Refused(EarlierLineage)` |
+| 7 | The claim's task has a lease that names this run for the claim's agent under the current lineage, and `finish.epoch` is that lease's epoch | **current**: the whole finish, once (below) |
+| 8 | Otherwise, `finish.epoch` is the claim's epoch | **stale epoch**: this run only |
+| 9 | Otherwise | `Refused(NotTheClaim)` |
+
+The fence of row 7 is the lease, as R132 says: its lineage and its epoch. The claim serves two other purposes. It
+names the run's task and agent, which the request cannot. And it is the only record of the run's token that outlives
+the lease, so it is what row 8 compares once no lease names the run, or once a lease names it with a newer epoch.
+
+- *One lease per run.* `allocate_claimed_run` grants a run its lease and records that lease's epoch as the claim's,
+  so in the engine's lifecycle the two epochs are equal and a new attempt is a new run. The port's standalone
+  `claim_lease` can still name an existing run after its lease was released, and that lease gets a newer epoch (F-2).
+  The finish then follows the table: the token of the newer lease is row 7, the token of the claim is row 8, and
+  after the newer lease is released its token is row 9, because nothing durable records it. A lease that names this
+  run for another agent than the claim's is not this run's fence: rows 7 and 8 ignore it, as they ignore a lease of
+  another run, and `release_lease` ends it. The T12
+  consumer never claims a second lease for a run; the rules below keep the finish safe if something does.
+- *Row 5.* A run that ordinary `create` made, with or without a standalone lease, cannot be finished by this
+  operation, although R132's token would match its lease: without a claim, storage has no trusted task and agent for
+  it and no record that outlives the lease. That is deliberate. The engine makes runs through the allocation alone
+  (P-1), and such a lease is ended by `release_lease`.
+- *Row 6.* `EarlierLineage` means that the token, or the run's own lease, belongs to another lineage than the current
+  one. A restore ends every lease in the transaction that sets the new lineage (R138), so no specified path leaves
+  the lease of row 6; the row is the answer for a store that holds one all the same, and it writes nothing. R36 gives
+  a run that a restore brought back to recovery (R41, R100), which is not this caller's path.
+
+A request is malformed, and nothing but the caller is read for it and nothing written, when `outcome.status` is
+`Preparing` or `Running`; when `retry` is present without a `task` whose next status is `Retrying`, or absent with
+one; when `retry.task` is not `task.next.id`; or when a `usage` count is negative (`InvalidFinish`). A `usage.model`
+or `usage.adapter_version` over 65,536 UTF-8 bytes, and a `result.summary` over that bound while gap G-2 is open, are
+`Unrepresentable` on all three adapters. These are defects of the caller, not states of the data.
+
+One check of the request needs the claim and is made after row 5, before any write, whatever the later rows answer:
+when `remove_workspace` is set and the claim's task is not an intent name (1 to 128 bytes of `A-Z a-z 0-9 . _ -`, not
+`.` or `..`), the answer is `InvalidIntent`. An id that no intent can name would otherwise fail every delivery of the
+finish, so the consumer sets the flag only for a task whose id is an intent name.
+
+**The whole finish (row 7).** It is applied to a run that is not finished, and it finishes that run in the same
+step, so it is applied at most once to a run however many leases the run is given. A run that is already finished
+when its lease matches is the *release-only* case after the list. After the classification and before the first
+write, the operation requires that `task` is present exactly when the claim's task exists, with `task.next.id` equal
+to it and `expected` equal to its revision; and the same for `agent` (`StaleRevision`, or `InvalidFinish` for a
+presence or an identity that does not match). Then, as one step of the caller's transaction (a savepoint on SQLite, a
+copy of the project that replaces it on success in the references; each adapter builds it, the port has none):
+
+1. the run's record: `status`, `finished_at`, `error`, `error_kind` and `tokens` from `outcome`, every other field of
+   the stored `Run` as it was, the revision raised by one and the position kept;
+2. the usage, by the one rule of every usage write of this contract: a field that is stored as unknown takes the
+   request's value, and a known field is never replaced. A run that no finish has touched has seven unknown fields;
+3. the result row, when `result` is present; a row that the run already has is kept, first writer wins, on all three
+   adapters;
+4. the task: `task.next` through the ordinary update, so the completion rule of F-9 applies when its status is `done`.
+   The request carries no landing value: `skipped` is the only one that 1.1 records (R20);
+5. the retry row, first-wins: when the task already has one it is kept and returned as `Kept`, else `retry` is stored
+   (`Stored`);
+6. the agent: `agent.next` through the ordinary update, then `move_to_end`, so its revision rises by two and its
+   position is the newest;
+7. the release of the lease;
+8. the totals, each field added with checked arithmetic (`CounterExhausted` past `i64::MAX`);
+9. the intent `workspace.remove { task }`, when `remove_workspace` is set.
+
+A failure of any step restores every earlier step, also when the caller catches the error and commits other work. The
+caller may add further entity writes of the same finish (the cascade of a permanent failure, R39) to the same unit of
+work after `Finished`, and only after it.
+
+*Release-only.* When row 7 meets a run that is already finished (no operation of this contract leaves a finished run
+with a live lease, but another writer or a standalone claim can), the operation keeps the run's outcome, fills its
+unknown usage fields by the rule of step 2, releases the lease, and applies nothing else: no result, task, retry, agent, total or
+intent, and `task` and `agent` are not compared. The answer is `ReleasedOnly`. The holder can always end its lease,
+and a second lease on a finished run cannot repeat the finish.
+
+**Stale epoch (row 8).** Only this run's stored record may change, and `task`, `agent`, `retry`, `result`, `totals` and
+`remove_workspace` are ignored without being compared with anything:
+
+- the run is not finished and no lease of the current lineage names it for the claim's agent: step 1 and step 2 above,
+  `RunOnly { wrote: Outcome }`;
+- the run is finished, or such a lease still names it (the newer lease of a second claim, whose
+  holder finishes the run): the outcome is left as it is, and the usage is written by the rule of step 2. `RunOnly { wrote: Usage }` when a field was filled (the
+  revision rises by one), else `RunOnly { wrote: Nothing }` and no write at all.
+
+**Replay.** A finish that is delivered again (a spooled finish applied after its commit, R129, or a repeated call)
+finds the run finished and its lease gone, so it is row 8 with a finished run. The table adds the neighbouring cases:
+
+| Delivered | State found | Answer | Changed |
+|---|---|---|---|
+| The same finish, in a later unit of work or later in the same one | finished by that finish | `RunOnly { Nothing }` | nothing: no revision, total, position, retry row, lease, result or intent |
+| A finish, after another path ended the run and released its lease (a cancel, R37; recovery, R41) | finished, usage unknown | `RunOnly { Usage }` | the unknown usage fields that the request knows |
+| That finish again | finished, usage filled | `RunOnly { Nothing }` | nothing |
+| A finish with another outcome than the stored one | finished | `RunOnly { Usage }` or `{ Nothing }` | never the stored outcome; the returned record lets the caller see the difference |
+| A finish, after the task was claimed again for a new run | not finished, the lease names the new run | `RunOnly { Outcome }` | this run's record; not the new run, its lease, the task, the agent or a total |
+| The finish of a second, standalone lease on a run that is already finished | finished, that lease live | `ReleasedOnly` | the lease, and unknown usage fields; no total, position, retry, result or intent |
+| A finish with an earlier lineage, before or after a restart | any | `Refused(EarlierLineage)` | nothing in any table |
+
+A total cannot be added twice, an agent rotated twice, a retry enqueued twice or a result stored twice, because each
+is a step of the whole finish, which needs an unfinished run and finishes it in the same step, and no operation of this
+contract makes a finished run unfinished. The port's ordinary `update` checks no transition, so that last clause is
+also a rule for the consumer: it never writes a finished run back to `Preparing` or `Running`. A lease cannot be released twice, because a release needs the live lease
+that it removes. Neither argument depends on how many leases a run was given.
+
+**Events.** The finish stores no event and no event number. R129's spooled finish carries the last event number so
+that the consumer can append what the collector still holds, or record the gap, in the event lane while the lease is
+live: after step 7 an append or a gap for this run is `StaleEpoch`. That order is the consumer's.
+
+**Field mapping.** "Held" marks a mapping that the existing formats cannot carry; the two gaps follow the table.
+
+| Value | SQLite | File reference and memory fake |
+|---|---|---|
+| `outcome` (`status`, `finished_at`, `error`, `error_kind`, `tokens`) | The `Run` entity through its codec ("Entity format v1 (SQLite)"): the detail, the projections and the R97 form of a long `error`. Nothing new | the `Run` record |
+| `usage.model`, `usage.adapter_version` | `runs.model`, `runs.adapter_version`: NULL for unknown, else the text, at most 65,536 UTF-8 bytes (longer is `Unrepresentable`, F-10) | a per-run usage entry beside the run's binding |
+| `usage.tokens_input`, `tokens_output`, `tokens_reasoning`, `tokens_cache_read`, `tokens_cache_write` | **Held, gap G-1.** The columns exist and are nullable, and Entity format v1 owns them (F-5) | the same per-run usage entry, each `null` when unknown |
+| `result.summary` | `results`: `run_id` the run, `task_id` the claim's task, `goal_id` the stored task's `goalId` or NULL, `summary` the text, `created_at` `now_ms`; `claimed_verdict`, `verdict`, `base_sha`, `head_sha`, `tests_passed` and `tests_failed` NULL in 1.1. At most 65,536 UTF-8 bytes; **longer is held, gap G-2** | a per-run result entry |
+| `task.next` | The `Task` entity; `landing_state` by F-9 | the `Task` record; no landing field exists |
+| `retry` | `put_retry` (ADR 0020 decisions 3, 4 and 11) | the same port call |
+| `agent.next` | The `Agent` entity, then `move_to_end` | the same |
+| the lease | `release_lease` on this transaction (lane 2: "Lease adapter contracts") | the same |
+| `totals` | `counters`, names `total:runs`, `total:tasks_completed`, `total:tasks_failed`, `total:runtime_ms`, `total:tokens_input`, `total:tokens_output`, `total:tokens_reasoning`, `total:tokens_cache_read`, `total:tokens_cache_write`. A missing row of the first four reads 0; a missing token row reads `None`, and a `None` delta creates no row. The engine converts a reported count (`i64`, never negative) to the delta's `u64`; a stored total below 0 is the adapter's counter-damage error, as for a position counter | a totals entry of the project |
+| `remove_workspace` | `add_intent(WorkspaceRemove { task }, now_ms)`; a task id that is not an intent name is `InvalidIntent` and the finish changes nothing | the same |
+
+The usage, result and totals entries of the file reference are new members of its project document, each with a
+default so that an existing document still loads, as `allocations` was added. The file reference is a test reference
+(R17), and its layout is not a product format.
+
+**Gaps returned to the lead.** Neither needs a migration under the recommended option, and the signatures above hold
+under every option.
+
+- *G-1: the five token counts (blocks their native persistence, nothing else).* R86 requires each count empty when it
+  was not reported, never zero. Entity format v1 makes the five columns all-or-nothing projections of `Run.tokens`, and
+  a native value that differs is read as corruption (F-5), so the finish cannot write them and an ordinary run update
+  would overwrite them. Options: **A (recommended)** amend Entity format v1 so that the five columns are owned by the
+  finish, as `model` and `adapter_version` already are in effect (not derived, preserved by `update` and
+  `move_to_end`, not compared on read), with `tokens_total` staying the projection of `Run.tokens.total`. Its cost:
+  one row then holds two independent records, the 1.0 total of `Run.tokens` and the five observed counts, with no
+  rule that the total is their sum, and `orch db verify` and an export must not assume one; **B** add an
+  optional `usage` member to the `Run` detail and derive the columns from it, which changes the domain type and every
+  consumer of `Run`, as `process_start` did; **C** store all five or none, which needs the owner to amend R86. Until
+  the ruling the SQLite adapter stores `model` and `adapter_version` and answers the five counts as unknown; it must
+  not store a zero.
+- *G-2: a result over 65,536 bytes.* `results` has no reference rows, `entity_blob_refs` refuses its family, and a
+  `/result` locator under the family `run` is accepted by the schema but deleted by the next run update. Options:
+  **A (recommended)** 1.1 stores an inline summary only: `finish_run` refuses a longer one with `Unrepresentable`
+  before any write, the consumer bounds what it passes (1.0 cut the summary to 2,000 characters), and a long failure
+  text travels whole in `Run.error` and `Retry.error`, which have their R97 forms; the spool's `FinishResult::Blob` is
+  then never produced; **B** teach the Run format a `/result` locator; **C** a reference table by migration.
+
+Two further facts are recorded and block nothing in 1.1. *G-3:* the lineage of a released claim is not durable (F-3),
+so row 8 trusts the token's lineage where no lease row remains. That is sound while the only caller is the daemon
+(the supervisor check): a task's epochs only grow and its counter is restored with its runs, so every lease that the
+current lineage grants for a task has a higher epoch than the claim of any run that an earlier lineage left there, and
+no honest holder of the current lineage carries such a run's token. A release that admits another caller (1.5) must make the
+claim's lineage durable first. *G-4:* the totals' names above are a proposal like every name of this goal, and the
+importer's "totals become counters" must use the same ones.
+
+**Lane and deadline.** One `Storage::write` on `Lane::Entities`, with no request deadline: a finish is the daemon's own
+work and is never withdrawn ("Lease adapter contracts").
+
+**Tests the producer owes.** One shared suite, `finish_suite`, registered in
+`crates/orch-engine/tests/storage_conformance.rs` as `memory_finish_v2`, `file_finish_v2` and `sqlite_finish_v2`, so
+each case body runs on all three through the public port and reads back through `FinishRead` and the entity reads.
+Each case compares the whole observable state where it says "nothing": every entity, lease, retry, intent, usage,
+result and total of the project.
+
+| Case | Shows |
+|---|---|
+| `finish_matching_claim_commits_every_part_together` | V1: row 7, each of the nine steps read back, the returned records, revisions (+1 run, +1 task, +2 agent) and the agent's position |
+| `finish_caught_failure_restores_every_part` | V2: a stale agent revision after the run, usage, result, task and retry were staged; the error is caught and the unit commits other work; nothing of the finish remains. Again with the error returned |
+| `finish_stale_epoch_changes_only_the_run` | V3: release, claim again for a new run, finish the old run: its outcome and usage, and nothing else |
+| `finish_earlier_lineage_changes_nothing` | V4: the token of a lease that the fixture's restore ended, before and after a reopen, for a finished and an unfinished run |
+| `finish_replay_changes_nothing` | V5: twice in two units and twice in one |
+| `finish_after_another_path_ended_the_run_fills_unknown_usage_only` | V6: the stored outcome survives a different delivered one; a known field is not replaced |
+| `finish_refuses_task_and_worker_principals_and_other_projects` | V7 |
+| `finish_judges_a_token_by_the_lease_then_by_the_claim` | V8: another epoch, a run that no allocation made (with a live standalone lease too), an unknown run; a second standalone lease on an unfinished run, in both orders of the two tokens (the lease's token is the whole finish, the claim's token fills usage only while that lease lives, the released lease's token is refused); a second standalone lease on a finished run (`ReleasedOnly`, every total, position, retry and result as before); a lease for another agent (the claim's token writes the outcome, the lease's token is refused); a run that another writer finished while its lease lived (`ReleasedOnly`) |
+| `finish_keeps_unknown_usage_distinct_from_zero` | V9: each of the seven fields as unknown, as zero or empty where that is a value, and as a value; equal after a read and after a reopen |
+| `finish_retry_is_first_wins_and_needs_a_retrying_task` | V10 |
+| `finish_totals_add_once_and_keep_unreported_tokens_absent` | V11: two finishes, a replay between them, a counter at its ceiling |
+| `finish_refuses_a_malformed_request_before_any_write` | V12: each malformed shape, the workspace intent for a task id of 129 bytes and for one with a byte outside the intent alphabet, and each over-long text |
+| `finish_done_and_review_and_failed_tasks_are_stored_as_given` | V13: each next status; a task or an agent that no longer exists |
+
+SQLite alone, in `orch-infra`: `sqlite_finish_writes_its_native_columns_and_result_row` (the mapping above, column by
+column, and `tasks.landing_state`), `sqlite_finish_refusal_leaves_every_table_identical` (every row of every table,
+the daemon-wide ones included, before and after rows 1, 3, 4, 5, 6 and 9, and after a reopen),
+`sqlite_finish_caught_failure_leaves_every_table_identical` and `sqlite_finish_is_one_entities_lane_job`. The file
+reference alone: `file_finish_survives_a_reopen_and_loads_a_document_without_the_new_members` and
+`file_finish_refuses_a_lease_of_another_lineage`. Row 6 cannot be reached
+through the port, so each adapter proves it on a store it damaged by hand: the SQLite refusal test inserts a lease row
+of another lineage, the second file test loads a document that holds one, and a private unit test of the memory fake,
+`store::fake::tests::finish_refuses_a_lease_of_another_lineage` (feature `test-support`), sets one.
+
+**What this does not establish.** The engine's R36 tests (`transactions::finish_run_is_all_or_nothing`,
+`::finish_with_a_stale_epoch_changes_only_the_run`, `::finish_with_an_earlier_lineage_changes_no_row`) stay the
+consumer's and are not replaced by the suite above. The consumer also owns everything outside the transaction: the
+collector's flush or gap before the release, the verification of a blob before it is named, the spool's write, retry
+and removal (R129), recovery before admission, and what it does with each answer (the spooled finish of a `Refused(EarlierLineage)`,
+`Refused(UnknownRun)` or `Refused(NotTheClaim)` is removed and counted, that of a `RunOnly` or a `ReleasedOnly` is
+removed, and a
+`Refused(NotSupervisor)` is a defect of the wiring). It must return the error of a failed
+finish, or perform no other write in that unit of work, so that a refusal leaves no row changed. A storage test, this
+text and a task's status are not the consumer's acceptance, and every first-use and activation hold of T12 and T24
+stays.
+
 ## Writer lanes
 
 | Lane | Work | Budget for the wait |

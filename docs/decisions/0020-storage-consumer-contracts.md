@@ -16,6 +16,9 @@
   to 7 stand as written; decision 9 adds a port trait and a supertrait edge and changes no signature of decisions 1 to 4.
   Decision 11 changes the physical layout of decision 4's mapping on SQLite alone, and adds one additive verifier to
   the frozen surface of decision 9's stream.
+- Amended: decision 12 (2026-11-29) adds the finish operation of R36 to the port, as a contract that no adapter
+  implements yet. It adds two traits, two supertrait edges and one error variant, changes no existing signature, and
+  returns two gaps of the stored formats to the lead instead of deciding them.
 - Scope of the decision: contracts, and the memory and file references that meet them. The change that carries this
   ADR implements decisions 1 to 4 in `orch-core`, the memory fake and the file reference and registers the shared
   tests on both (decision 6 names them). Nothing here is wired into the running daemon. When it was written no SQLite
@@ -416,6 +419,54 @@ not renumbered, so that this ADR, the spec, the plan, `docs/TRAITS-FROZEN.md`, `
       recorded in the spec's "Evidence for the migration 007 change". The review's I2 case (invalid UTF-8) has no
       committed test; a probe recorded there shows it.
 
+12. **The finish of a run is one typed port operation (R36).** This is the lead's decision of 2026-11-29, option A of
+    the question that the T12 engine work raised when it reached the finish transaction: the unit of work could not
+    write a result row, a nullable usage or a project total, and could not tell the current lineage once a lease was
+    gone. The engine was not allowed to write SQL of its own, and not allowed to keep those values in context or
+    config rows, which would have been an on-disk contract that nobody decided. The contract is the spec's "The finish
+    operation on the port"; the work is in the plan's "R36 finish port". Nothing is built: this decision fixes
+    signatures and behaviour before the producer starts.
+    - *The surface.* `orch_core::store::finish` adds `FinishWrite` (`finish_run`, `get_run_usage`, `get_run_result`,
+      `get_totals`) as a supertrait of `UnitOfWork`, and `FinishRead` (the three reads) as a supertrait of
+      `ReadSnapshot`. `StoreError` gains `InvalidFinish(String)`. The engine submits one `Lane::Entities` write, and the
+      memory fake, the file reference and SQLite implement the same contract.
+    - *Who decides what.* The engine decides policy inside the same unit of work and passes it as values: the run's
+      outcome, the next `Task` and `Agent` with the revisions it read, the retry row, the totals to add, whether the
+      workspace is removed. Storage decides the fence and applies the values. So the rule that a stale finish changes
+      only its run is enforced where the lease is read, and no caller can apply half a finish.
+    - *Sources the request cannot supply.* The current lineage, the run's claim (its task, its agent, its epoch), the
+      live lease and whether the run is finished are read from storage in the transaction. The request's lineage and
+      epoch are compared and never stored. A run's claim outlives its lease on all three adapters (decision 10), which
+      is what lets a finish be judged after the release.
+    - *Three fencing answers.* A lineage other than the current one, or a lease of the run under one, is refused and
+      changes no row. The token of the run's live lease (its lineage and its epoch, R132) commits the whole finish. The
+      token of the run's claim, when no lease names the run or a newer one does, changes that run's outcome and usage
+      and nothing else. Any other token, a run that no allocation made and an unknown run are refused. The answers are values of `FinishOutcome`, not errors, so a
+      consumer matches them exhaustively. A run that no allocation made cannot be finished by this operation, with or
+      without a lease.
+    - *Authority.* A finish is refused for every principal but the owner, the authority that reserved the run, which
+      is the daemon's own supervisor in 1.1. The dispatcher's matrix is not changed. This is the one operation of the
+      port that refuses a principal by its kind; the lead's decision asked for it.
+    - *Replay.* The whole finish needs an unfinished run and finishes it in the same step, so it is applied at most
+      once to a run, however many leases the run is given: a total, the agent's move, a retry and a result cannot
+      repeat. A finished run's outcome is never rewritten. A later finish may only fill a usage field that is still
+      unknown, and, when it holds a live lease on the finished run, release that lease (`ReleasedOnly`, the fourth
+      value of `FinishOutcome` beside `Finished`, `RunOnly` and `Refused`).
+    - *Unknown is not zero.* Usage is `RunUsage`, whose seven fields are each absent when unknown. A token total has no
+      stored value until a finish reports that count.
+    - *Gaps, returned and not decided here.* **G-1:** the five token columns of `runs` are all-or-nothing projections
+      of `Run.tokens` in Entity format v1 and a differing native value is read as corruption, so a nullable count has
+      no native home; the recommendation is to make the five columns the finish's own, with no migration. **G-2:**
+      `results` has no reference rows, so a summary over 65,536 bytes has no reachable native form; the recommendation
+      is an inline summary only in 1.1. **G-3:** the lineage of a released claim is not durable, which is sound while
+      the daemon is the only caller and must be closed before 1.5 admits another. **G-4:** the names of the nine totals
+      in `counters` are a proposal that the importer must share. The lead rules G-1 and G-2 before the producer builds
+      those two mappings; everything else can be built now.
+    - *Prerequisite.* The claimed-run allocation of decision 10 (PR #573). The finish reads the claim that allocation
+      writes, so the producer's base contains it.
+    - *What it releases.* Nothing. The engine's finish and replay need a verified producer commit with its parity
+      receipt, and T12's first-use holds and T24's activation conditions stay.
+
 ## Alternatives considered
 
 - **Select pending messages by recipient and filter each page in the client.** A page of non-matching rows hides
@@ -504,6 +555,32 @@ not renumbered, so that this ADR, the spec, the plan, `docs/TRAITS-FROZEN.md`, `
 - **Check the conversion by tests alone.** Migration 006 checks its copy in the transaction; a defect outside the
   vectors would commit and surface days later. Rejected for the in-transaction comparison.
 - **A common logical ceiling on all adapters.** It amends R97 and decision 4, which the owner has not done. Rejected.
+
+- **Let the engine write the finish in SQL.** It breaks goal decision 3 (the engine reaches state only through the
+  port) and leaves the memory fake and the file reference without the behaviour, so no shared test could run. Rejected
+  by the lead (option B of the question).
+- **Keep results, usage and totals in config or context rows.** An on-disk contract that nobody decided, invisible to
+  `orch db verify`, the export and the importer. Rejected.
+- **Small finish primitives that the engine composes (a fence query, a usage write, a result write, a totals add).**
+  The fence would be advice: a caller could write a total after a stale answer, and "only that run's row" would hold
+  by convention. Rejected for one operation that classifies before it writes.
+- **Let storage compute the task's next status, the retry delay and the agent's totals.** That is engine policy (1.0's
+  transitions, the retry backoff, auto-approval) and would put it under the port. Rejected: the engine passes values.
+- **Answer the fencing outcomes as `StaleEpoch`.** One error for an earlier lineage, a stale epoch and a foreign token
+  would leave the consumer unable to tell which spooled finish to remove and which run was written. Rejected for typed
+  outcomes; `StaleEpoch` keeps its meaning for renew, release and append.
+- **Rewrite a finished run's outcome on a late finish.** A cancelled run would become succeeded after the fact, and a
+  replay could flip a status. Rejected: the first outcome stays and only unknown usage is filled.
+- **Add a lineage column to `runs`, or keep a released lease as a tombstone.** Either makes the claim's lineage
+  durable, and either is a migration. Not needed while the daemon is the only caller (G-3); left for the release that
+  admits workers.
+- **Decide G-1 or G-2 in this record.** Both amend a format that an earlier decision of the lead fixed. Returned.
+- **Fence the whole finish on the epoch that the run's claim recorded.** The first draft did, and an independent
+  review refuted it: R132 fences on the lease, and a standalone `claim_lease` can give an existing run a lease with a
+  newer epoch, whose holder would have been refused and its finish discarded. Rejected: the lease is the fence, and
+  the claim's epoch judges a token only where the lease cannot.
+- **Treat a lease whose epoch differs from the claim's as corrupt data.** A port operation can write that state, and
+  on SQLite the corruption class stops the writer. Rejected with the draft above.
 
 ## Consequences
 
@@ -594,3 +671,14 @@ not renumbered, so that this ADR, the spec, the plan, `docs/TRAITS-FROZEN.md`, `
   (20 scenarios on each of the three adapters, three file-only and three SQLite-only fault and reopen tests: 66), the
   private unit tests of `orch-core` and the file reference, and the migrated fixtures. This ADR records the names and
   counts that are expected, and a result is a receipt of the PR that carries the change.
+- Decision 12 adds a source obligation and no stored format of its own: every implementor of `UnitOfWork` and of
+  `ReadSnapshot` must implement the finish traits, and a consumer that matches `StoreError` without a wildcard must
+  handle `InvalidFinish`. `docs/TRAITS-FROZEN.md` records the signatures in the change that implements them.
+- The finish is the first writer of `results`, of `runs.model` and `runs.adapter_version`, and of the totals in
+  `counters`. A backup, an export and `orch db verify` must carry and check them (T22, T23), and the importer writes
+  the same totals (T21). Until G-1 is ruled, SQLite answers a run's five token counts as unknown.
+- A consumer has one rule that storage cannot enforce for it: a unit of work that calls `finish_run` returns the
+  error of a failed finish or writes nothing else, and adds the writes of a permanent failure only after `Finished`.
+  It claims one lease per run and never writes a finished run back to an unfinished status.
+- The contract gives up a durable record of which lineage claimed a finished run, and a result longer than 65,536
+  bytes in 1.1 if the lead takes the recommendation for G-2.

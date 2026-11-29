@@ -2856,3 +2856,63 @@ Reference no-op writes are tracked in [#204](https://github.com/yuxhuang/r-orch/
 T19 observation wording in [#205](https://github.com/yuxhuang/r-orch/issues/205);
 T15/T19 clock handling in [#206](https://github.com/yuxhuang/r-orch/issues/206).
 [ADR 0019](../decisions/0019-sqlite-storage-attention.md) records the mapping.
+
+### R36 finish port (T12; ADR 0020 decision 12)
+
+The contract is the spec's "The finish operation on the port" and ADR 0020 decision 12 (the lead's decision of
+2026-11-29). This section is the order of work and who owns it. Nothing here is built, and no row records a result.
+
+**Order.**
+
+1. *Prerequisite (P-1).* The claimed-run allocation of ADR 0020 decision 10 (PR #573) is in the producer's base.
+2. *Rulings.* The lead rules gap G-1 (the five token columns) and gap G-2 (a result over 65,536 bytes). The
+   recommended options need no migration. A ruling for another option changes the mapping rows it names and no
+   signature.
+3. *Producer, one storage-port builder.* `orch_core::store::finish` (the two traits, the types, `InvalidFinish`), the
+   memory fake, the file reference and the SQLite adapter, with the shared `finish_suite` registered three times and
+   the adapter-only tests of the spec. Only two things wait for step 2: the native persistence of the five token
+   counts, and a summary over the bound. The rest, the references' usage entries included, is built at once.
+4. *Consumer, the T12 engine owner.* The finish and replay transactions on a verified producer commit, with R36's
+   three engine tests, the collector, the spool (R129) and recovery.
+5. *Shared documents.* `docs/TRAITS-FROZEN.md` and the spec's "Storage port v2" table gain the signatures in the
+   producer's change, written by the one writer of the wave; `docs/ARCHITECTURE.md` gains the trait in its port list.
+
+**Scopes.** Producer: `crates/orch-core/src/store.rs`, `crates/orch-core/src/store/finish*`,
+`crates/orch-core/src/store/fake*`, `crates/orch-infra/src/storage/v2*`, `crates/orch-infra/src/sqlite/storage/`,
+a new `crates/orch-infra/src/sqlite/finish*`, `crates/orch-infra/src/sqlite/leases/mod.rs` (the visibility of the
+lineage read only), `crates/orch-engine/tests/storage_conformance.rs` and
+`crates/orch-engine/tests/storage_contract/`. No migration, no schema file and no change of `orch-domain`. Under the
+recommended G-1 the producer also changes the Run read check and write list of
+`crates/orch-infra/src/sqlite/agent_team_run/mod.rs` for the five columns, and the permanent tests that pin them.
+
+**Verify.** Each selection must run a nonzero number of tests, with 0 failed and 0 ignored:
+
+- `cargo test -p orch-engine --test storage_conformance -- finish_v2` (13 cases on each of `memory_finish_v2`,
+  `file_finish_v2` and `sqlite_finish_v2`: 39);
+- `cargo test -p orch-infra --lib -- sqlite_finish_` (the four SQLite tests) and
+  `cargo test -p orch-infra --lib -- file_finish_` (the two file tests);
+- `cargo test -p orch-core --features test-support -- finish_refuses_a_lease_of_another_lineage` (the memory fake's
+  private test of row 6);
+- `cargo test -p orch-engine --test storage_conformance` whole, to show that no existing registration changed.
+
+The producer also shows, by a change of the code that each named test then fails on, that these five guards are
+tested and not only present: the lineage comparison (row 4), the comparison of the epoch with the lease's (row 7) and
+with the claim's (row 8),
+the requirement of an unfinished run before a total is added (the release-only case), and the rule that a finished
+run's outcome is kept.
+
+**What each task owes.**
+
+| Task | Obligation |
+|---|---|
+| T12 (engine) | One `Lane::Entities` write per finish with no deadline; policy computed from reads of the same unit of work; the consumer's rule of ADR 0020 decision 12; one lease per run, never a second claim for an existing run; the remaining events or their gap written before the finish; `remove_workspace` only for a task whose id is an intent name; R36's three tests, R129 and R41's order; a summary within the bound of G-2 |
+| T13 | Cancel, pause and permanent failure keep "run finished and lease released together", which the finish relies on; recovery closes a run of an earlier lineage by its own path, not through a caller's finish |
+| T20 | The usage that the collector hands to the finish (R86, R87), and its tests through `read_run_usage` |
+| T21 | The totals of `state.json` under the same nine names; no result row and no usage for an imported run |
+| T22 | `orch db verify`: a result row names a run, the totals are not negative, a finished claimed run holds no lease |
+| T23 | A backup and an export carry `results` and the totals; a restore ends every lease in the transaction that sets the new lineage, which is what makes a finish of the earlier lineage find no live lease |
+| 1.5 | Before any principal but the owner may finish a run, the lineage of a claim is made durable (gap G-3) |
+
+**Open.** G-1 and G-2 (the lead). The names of the nine totals (G-4), with the other names of this goal. Whether
+`runs.worker_id` is written for a claimed run: the spec's difference 6 says it holds the built-in local worker, and the
+allocation as built leaves it NULL; the finish does not read it.
