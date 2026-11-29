@@ -19,6 +19,10 @@ against it. Changing anything here needs an explicit amendment — it breaks
 > **Amendment 3 removes seven `Send` bounds** from the additive v2 write side: `UnitOfWork` and its six write
 > traits. Nothing else in `orch_core::store` moved — see
 > [Amendment 3](#amendment-3--the-unit-of-work-stays-on-the-writers-thread) below.
+>
+> **Amendment 4 adds a companion workspace port**, `TaskWorkspaceManager`, beside `WorkspaceManager`, which does not
+> change: no method, no bound, no serialised byte. It is recorded before its code — see
+> [Amendment 4](#amendment-4--a-task-aware-workspace-port-beside-workspacemanager-t12) below.
 
 Everything returns `orch_core::Result<T>` = `Result<T, orch_core::Error>` unless
 stated otherwise. Every trait is `Send + Sync` and takes `&self`, never
@@ -816,6 +820,10 @@ pub trait WorkspaceManager {
 }
 ```
 
+These five methods take a branch or a task id as text and know nothing of who is asking. They are the v1 port and stay
+as they are until the file daemon goes (T24). The task-aware companion that T12 uses is
+[Amendment 4](#amendment-4--a-task-aware-workspace-port-beside-workspacemanager-t12).
+
 ## 6. `orch_core::template`
 
 ```rust
@@ -1070,6 +1078,82 @@ them.
 **What changes for you.** Nothing at a call site that compiled before. Code that needs `UnitOfWork: Send` stops
 compiling and needs a design review, not the bound back. The workspace compile check that the PR carrying the
 seven-bound diff must pass is what shows that nothing on `main` is such code. That diff is the only source change.
+
+### Amendment 4 — a task-aware workspace port beside `WorkspaceManager` (T12)
+
+Decided in [ADR 0017](decisions/0017-sqlite-storage.md) decision 29; the obligations and tests are the storage spec's
+R145 and its "Workspace port and process entry". **Recorded before its code:** `orch-core` has none of the names below
+until the T12 core slice lands, and that slice may change a spelling only by amending this entry in the same PR.
+
+```rust
+// added to orch_core::workspace; nothing existing changes
+pub enum LocalWorkspace {
+    /// A worktree or an isolated copy: the directory of one task.
+    TaskDirectory { display_path: String, branch: Option<String>, directory: WorkspaceDirectory },
+    /// Shared mode: the trusted project root. No ownership claim is made for it.
+    SharedRoot { project_root: PathBuf },
+}
+
+/// Process-local and owned. Not `Clone`, not `Serialize`, closes its descriptor on drop.
+pub struct WorkspaceDirectory { /* opaque to orch-core */ }
+impl WorkspaceDirectory {
+    fn recheck(&self) -> Result<()>;       // repeat the exact-name and device/inode check now
+    /* plus whatever lets the spawner establish a child's cwd from the held descriptor (R145 (4)) */
+}
+
+pub trait TaskWorkspaceManager: Send + Sync {                       // no default method
+    async fn prepare_for_task(&self, &Task, &Agent, &OrchestratorConfig) -> Result<LocalWorkspace>;
+    async fn changed_files_for_task(&self, task_id: &str, recorded_branch: &str) -> Result<Vec<String>>;
+    async fn merge_back_for_task(&self, task_id: &str, recorded_branch: &str) -> Result<MergeResult>;
+    async fn cleanup_for_task(&self, task_id: &str, recorded_branch: Option<&str>) -> Result<()>;
+}
+```
+
+**Not changed.** `WorkspaceManager` keeps its five methods, gains no method, no supertrait and no blanket
+implementation. `PrepareResult` keeps its two fields and its bytes (`{"path":…}`, plus `"branch"` only when set);
+`MergeResult` and the five implementations of `WorkspaceManager` in the tree compile as they did: `GitWorkspaceManager`,
+`FakeWorkspaceManager`, `GatedWorkspace` (in two engine test files) and `HeldWorkspace`. `ProcessManager`,
+`SpawnOptions`, `ExecuteParams` and `Adapter` are not changed by this entry: how a held directory reaches a spawned child
+is the open point 1 of R145 and needs its own amendment before any code. `orch-peer`'s wire protocol and files are not
+touched. `validate` has no task-aware twin: the lexical containment check it makes is replaced, for a task's directory,
+by the checks below.
+
+**Why.** `merge_back(branch)` and `get_changed_files(branch)` receive a branch and nothing else. Both callers (the
+collect path in `orchestrator/collect.rs` and the daemon's completion in `orchestrator/daemon/completion.rs`) hold the task
+id and the proof's stored branch, and pass only the branch. A well-formed branch of task B and one of task A cannot be told
+apart there, and parsing the id out of the branch validates a value against itself. A cache filled by `prepare` cannot carry
+the id across a restart. `PrepareResult` is two strings, so nothing that was verified at prepare time reaches the process
+that is spawned in the directory later.
+
+**Rules.**
+
+1. The task id is an argument of its own, taken from the run or lease that the engine has bound to the call, never from the
+   branch, the proof, a stored path or a title. The engine refuses a recorded branch whose task segment is not that id before
+   it calls the port; the port refuses it again, because it cannot trust its caller. The whole branch is checked: `orchestry/<task id>/`,
+   then 1 to 40 characters of `a-z 0-9 -` or the id again (the fallback slug).
+2. No method of the companion has a default body. A forward to a `WorkspaceManager` method is written by the implementor,
+   after its own ownership checks, and is never inherited: a type that implements both traits shares nothing between
+   them by default.
+3. A refusal is `Err` (kind `workspace`), never `MergeResult::Conflict` and never an empty list, and it happens before any
+   diff, merge, branch deletion or spawn. Failures that are not refusals keep their v1 answers: a `git merge` that fails is
+   still a `Conflict` (and `merge --abort` runs only when git reported a conflict), and a `git diff` that fails is still an
+   empty list.
+4. `WorkspaceDirectory` is created by `prepare_for_task`, held by the engine until the held process exists (spec R96) and
+   dropped on success, refusal, cancellation and failure to spawn. Its descriptor stays in the daemon process: no child
+   inherits it, and no log, event or message carries it. It is never stored, sent, put in a prepare cache or kept
+   across a restart; the engine prepares again from the trusted task and every check is repeated. `display_path` and
+   `branch` are what the engine may store and show.
+5. `prepare_for_task` returns the branch that the reused checkout actually holds, not one derived from the task's current
+   title. `cleanup_for_task` deletes a branch only when `recorded_branch` is `Some` and passes rule 1.
+6. The test double of the companion, in `orch_core::test_support`, applies rules 1 to 3 in memory and records no merge,
+   listing or cleanup for a refused call. A double that accepts any pair would let an engine test pass without the check.
+
+**What it costs.** One more `Arc<dyn …>` in the engine's dependencies for the T12 lifecycle, a second set of fakes, and two
+traits to keep in step until T24 removes the v1 port from the daemon.
+
+**What changes for you.** Nothing at a call site of the v1 port; the file daemon keeps calling it unchanged until T24. A T12
+caller of `merge_back`, `get_changed_files` or `cleanup` on the v1 port is a defect: the T12 equivalents of the collect
+path and of daemon completion call the companion only.
 
 ---
 

@@ -16,7 +16,7 @@
   check of decision 16 stays for Linux (an isolated, authorized Linux host; spec R42, issue 110) and is
   pending.
 - Decisions 1 to 6 and 14 restate decisions the owner already took in the goal and are binding. Decisions 7 to 13
-  and 15 to 28 are the design and stay proposed until the owner's approval gate. The numbers in decision 9 are
+  and 15 to 29 are the design and stay proposed until the owner's approval gate. The numbers in decision 9 are
   the owner's to rule (the spec's AP13); no record shows that the owner set them.
 - The owner's answers (2026-11-20 and 2026-11-21): every point of the spec is answered as recommended,
   except AP13, which is answered in its direction; the spec's "Owner's answers" has a row for every id and
@@ -553,6 +553,31 @@ across a crash, lists that do not load everything, and a retried request that ru
     Positions are allocated per project and family, kept by an update, moved by `move_to_end` and never rewound by a
     delete. A second migration rebuilds the four tables and creates none.
 
+29. **The workspace port is task-aware, and a process enters the directory that was checked.** Added 2026-11-28 by the
+    lead's ruling on the T12 workspace port (option 1 of two; the owner's merge ratifies it). Decision 20 and the spec's
+    R106 and R118 require that a directory or a branch be shown to be one task's before it is reused, entered, merged
+    or removed. The 1.0 `WorkspaceManager` cannot show it: `merge_back(branch)` and `get_changed_files(branch)` receive a
+    branch and no task id, both callers hold the id and pass only the stored branch, and a well-formed branch of one task
+    cannot be told from the branch recorded for another. A prepare result is two strings, so what `prepare` verified is gone
+    when the process is spawned in the directory. A companion port, `TaskWorkspaceManager`, sits beside the old one and
+    changes none of it (`docs/TRAITS-FROZEN.md`, Amendment 4). Its merge, changed-files and cleanup take the task id and
+    the recorded branch as two arguments, the id coming from the run or lease the engine bound to the call and never from
+    the branch, the proof, a stored path or a title. The whole branch shape is checked against that id, including the id
+    fallback slug, and the branch is acted on only when the repository's own listing of `refs/heads/` holds it, loose or
+    packed, and then by the checked ref or the object it resolved to. A directory is one component below `workspaces/`,
+    opened without following a link, listed from its held parent under exactly the id's bytes, the same device and inode as
+    the entry at that name, created exclusively and checked again; a failed check removes only a directory that is provably
+    the one just made and empty. A reused checkout is judged by its own branch, after a title change too. The directory is
+    held by a process-local handle from the preparation to the creation of the process, which is entered by that hold after
+    the check is repeated; the handle is never stored or serialised, and after a restart the engine prepares again from the
+    trusted task. The old port, `PrepareResult` and its bytes, shared mode, remote agents, the file daemon and orch-peer's
+    protocol stay as they are until T24, and no method of the new port has a default body that reaches the old one.
+    The docs, the core trait and its doubles, the confined-directory helper, the workspace implementation and the engine's
+    process entry are five slices with five owners; mutually dependent changes land as one integration candidate. The
+    decision releases the contract work only and moves no first-use or acceptance hold of T12. Three points are open (the
+    spec's "Workspace port and process entry"): how a held directory reaches a child through `ExecuteParams` and
+    `SpawnOptions`, how the review criteria at completion obtain a handle, and what shared mode carries.
+
 ## Alternatives considered
 
 - **Keep files and add indexes, a journal and file locks.** Each 2.0 need (atomic claim, fencing, paging,
@@ -758,6 +783,20 @@ across a crash, lists that do not load everything, and a retried request that ru
   original bytes "including for indirect keys", and the decision for tasks has no such requirement.
 - **A digest as the order of an indirect text, or a truncated prefix.** A digest has no lexical order and a prefix
   cannot order two texts that share it. Rejected: the reference compares bytes.
+- **Take the owner out of the stored branch.** The id would be read from the value it is meant to validate, and the branch
+  of task B recorded for task A passes. Rejected for decision 29: the id must arrive as an argument of its own.
+- **A table from branch to task, filled by `prepare`.** It is gone after a restart, and a table that a later call trusts
+  becomes the authority it was meant to check. Rejected: after a restart the engine prepares again from the trusted task.
+- **Add the task id to the five `WorkspaceManager` methods.** One trait, but it changes five implementations and both
+  callers of the file daemon, which stays active until T24, in the same change as the new rule. Rejected for a companion
+  port that the T12 lifecycle alone uses.
+- **A default method on the new trait that forwards to the old one.** An unchecked path would sit behind a checked name.
+  Rejected: no method of the companion has a default body.
+- **A prepare-only first slice, with merge and entry later (the ruling's option 2).** A smaller first diff that leaves the
+  branch check of R106 and the entry without an owner and cannot close the slice's acceptance. Rejected.
+- **Check the name again just before the spawn and enter by path.** The check and the entry are two lookups of a name, and
+  an entry swapped between them is entered. Rejected for a held directory whose identity is checked at the handoff and
+  that the child's working directory is taken from.
 
 ## Consequences
 
@@ -831,3 +870,9 @@ across a crash, lists that do not load everything, and a retried request that ru
   format's, and the same strict reader. A rendered prompt is always an object on disk, so a run costs one object read
   to show its prompt and equal prompts cost one object. Everything that names an object (the sweep, `orch db verify`, a
   backup, an export and an import) reads `entity_blob_refs` as well as `task_blob_refs`, `task_attachments` and `runs`.
+- Two workspace traits exist until T24 removes the old one from the daemon, with two sets of doubles. The engine's T12
+  lifecycle holds a directory handle for the short span between a preparation and a spawn, and must close it on every exit.
+  The frozen `ExecuteParams` and `SpawnOptions` carry a path and no handle, so a child can be started in the held directory
+  only after a further amendment of those types, which no slice owns yet (spec "Workspace port and process entry", open
+  point 1). The review criteria that run at completion need the same entry, and the port has no read-only open for them
+  (open point 2).
