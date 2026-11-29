@@ -7,6 +7,10 @@
 //! [`claim_due_retry`] deletes a row), admission (disk floor/run cap/unspooled
 //! finishes), dependency/goal/scope checks and dispatcher authorization before
 //! wiring it.
+//! The private lifecycle modes additionally implement missing-row recovery and
+//! explicit retry-wait override, and always delete a stray retry row. Their
+//! caller checks the budget before reservation and composes the start intent
+//! and request key. The public legacy helper contracts below remain narrower.
 //! A `retrying` task is reserved only by [`claim_due_retry`], and only once the
 //! `due_at` of its retry row has passed; [`claim`] and [`claim_explicit_rerun`]
 //! refuse it. An automatic retry keeps its attempt count, so it never resets the

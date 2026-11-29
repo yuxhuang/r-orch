@@ -39,7 +39,7 @@ impl RetryTextRead for Pages {
             );
             assert_eq!(
                 available(&self.scratch),
-                62,
+                61,
                 "previous output retained across next admission"
             );
         }
@@ -54,7 +54,7 @@ impl RetryTextRead for Pages {
             &admission,
         )?;
         sink.write(b"abc", &admission)?;
-        if limit > 1 {
+        if limit > 2 {
             return Err(RetryStreamError::Resource);
         }
         if after.is_some() {
@@ -109,7 +109,7 @@ async fn lifecycle_consumer_drops_output_before_next_await_and_retains_reduced_l
     consume_retry_diagnostics(
         fixture.scratch.clone(),
         &pages,
-        2,
+        4,
         CancellationToken::new(),
         consumer(consumed.clone()),
     )
@@ -119,14 +119,14 @@ async fn lifecycle_consumer_drops_output_before_next_await_and_retains_reduced_l
     assert_eq!(
         *pages.calls.lock().unwrap(),
         vec![
+            (None, 4),
             (None, 2),
-            (None, 1),
             (
                 Some(RetryCursor {
                     due_at: 7,
                     task: "row".into()
                 }),
-                1
+                2
             )
         ]
     );
@@ -147,7 +147,7 @@ async fn lifecycle_consumer_does_not_act_or_retry_after_provisional_typed_failur
         let error = consume_retry_diagnostics(
             fixture.scratch.clone(),
             &pages,
-            2,
+            4,
             CancellationToken::new(),
             consumer(consumed.clone()),
         )
@@ -170,7 +170,7 @@ async fn lifecycle_consumer_does_not_act_or_retry_after_provisional_typed_failur
                     due_at: 7,
                     task: "row".into()
                 }),
-                1
+                2
             )
         );
         assert_eq!(available(&fixture.scratch), 64);

@@ -32,6 +32,8 @@ pub(super) enum StartError {
     Cancelled,
     #[error(transparent)]
     Process(#[from] orch_core::Error),
+    #[error(transparent)]
+    Diagnostics(#[from] orch_core::store::retries::stream::RetryStreamError),
 }
 type Result<T> = std::result::Result<T, StartError>;
 
@@ -69,6 +71,86 @@ enum Reserved {
     AtCapacity,
     Exhausted(Record),
     Replay(Option<String>),
+}
+
+/// The separately owned workspace/process producer supplies this after the
+/// preparing transaction. Dropping its future must retain port cleanup owners.
+pub(super) struct PreparedLaunch {
+    pub(super) prepared: PreparedStart,
+    pub(super) child: HeldChild,
+    pub(super) publication: HeldPublication,
+}
+
+pub(super) struct StartContext<'a> {
+    pub(super) storage: &'a dyn Storage,
+    pub(super) caller: Caller,
+    pub(super) scratch: Arc<crate::container::RetryDiagnosticScratch>,
+    pub(super) diagnostic_limit: usize,
+    pub(super) cancellation: CancellationToken,
+}
+
+pub(super) enum LifecycleOutcome {
+    NotStarted(PrepareOutcome),
+    Released(Box<ReleasedStart>),
+}
+
+/// Actual inactive start call order. Diagnostics are consumed and their
+/// snapshot is dropped before the claim. This does not replay finishes; the
+/// caller must finish R129 replay successfully before invoking this entry.
+pub(super) async fn start_lifecycle<C, F, Fut>(
+    context: StartContext<'_>,
+    request: StartRequest,
+    admission: Box<dyn SpawnReservation>,
+    consume: C,
+    prepare: F,
+    process: Arc<dyn HeldProcessManager>,
+) -> Result<LifecycleOutcome>
+where
+    C: FnMut(&mut dyn std::io::Read) -> orch_core::store::retries::stream::Result<()>
+        + Send
+        + 'static,
+    F: FnOnce(PreparedStart) -> Fut,
+    Fut: std::future::Future<Output = Result<PreparedLaunch>>,
+{
+    dispatcher(&context.caller)?;
+    let snapshot = context.storage.read(context.caller.clone()).await?;
+    super::consume_retry_diagnostics(
+        context.scratch,
+        snapshot.as_ref(),
+        context.diagnostic_limit,
+        context.cancellation.clone(),
+        consume,
+    )
+    .await?;
+    drop(snapshot);
+    let outcome = prepare_start(
+        context.storage,
+        context.caller.clone(),
+        request,
+        admission,
+        context.cancellation.clone(),
+    )
+    .await?;
+    let prepared = match outcome {
+        PrepareOutcome::Prepared(prepared) => *prepared,
+        outcome => return Ok(LifecycleOutcome::NotStarted(outcome)),
+    };
+    let launch = tokio::select! {
+        biased;
+        _ = context.cancellation.cancelled() => return Err(StartError::Cancelled),
+        result = prepare(prepared) => result?,
+    };
+    let started = commit_held_start(
+        context.storage,
+        context.caller,
+        launch.prepared,
+        launch.child,
+        process,
+        launch.publication,
+        context.cancellation,
+    )
+    .await?;
+    Ok(LifecycleOutcome::Released(Box::new(started)))
 }
 
 fn dispatcher(caller: &Caller) -> orch_core::store::Result<()> {
