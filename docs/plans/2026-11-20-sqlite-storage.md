@@ -367,7 +367,7 @@ merge state. Nothing in this section releases them. The claimed-Run proof above 
 **Follow-ups kept with their issues (none is a contract waiver):** #544, the 65,536 and canonical-time bounds are written
 in `orch-core` and in the SQLite codec and only the shared tests keep them equal; #545, which refusal wins on `update` of a
 row at the revision ceiling; #546, the stored document bound of a retry diagnostic on SQLite against R97's whole-text
-promise: decided by the lead's rulings of 2026-11-29 and built at `ecea67ca0`, not yet reviewed or run in hosted CI ("Retry diagnostic format v2 (issue 546)"). The security reasoning behind the bounds and the evidence for them stay private.
+promise: decided by the lead's rulings of 2026-11-29 and built by PR #578, with one independent code review passed with conditions and no hosted CI on the actual merge yet ("Retry diagnostic format v2 (issue 546)"). The security reasoning behind the bounds and the evidence for them stay private.
 
 ### T8 consumer contracts (issue 109)
 
@@ -629,7 +629,7 @@ fake have no reader to retire and are not changed.
   privileged user, and the first snapshot after the 1,200-row write isolated from the retention assertions.
 - [#546](https://github.com/yuxhuang/r-orch/issues/546): the error returned for a serialized retry manifest over the 4 MiB
   write cap no longer exists on SQLite: the format of "Retry diagnostic format v2 (issue 546)" removed the cap and the
-  error (approved 2026-11-29, built at `ecea67ca0`). The issue stays open until the implementation is qualified.
+  error (approved 2026-11-29, built by PR #578). The issue stays open until the implementation is qualified.
 - [#554](https://github.com/yuxhuang/r-orch/issues/554) (the code review's I1, accepted): SQLite refuses a page of 1,000
   inline rows of 65,536 bytes that the file reference serves. The admission is kept by this follow-up (the controller's
   acceptance of that is still pending); the contract for the consumer is the spec's "Recovering from `Resource`" and ADR 0020
@@ -1183,7 +1183,7 @@ hydration seam to the slice that wires the public task page, whose tests check t
 | Task | Owes | Check |
 |---|---|---|
 | T10, task mapping | Create, update, delete and move for `Task`; the migration (next free number); hydration in the selecting snapshot or unit of work; the physical R97 mapping; the creator, `landing_state` and attachment-row rules of the spec; the structured `SqliteError::TaskCorrupt`, fatal under R140, classified before any public conversion; the shared entity suites registered on SQLite for tasks | R141's named tests (the corruption ones among them); `cargo test -p orch-infra --test sqlite_task_format --test sqlite_migrations`; the shared suites on the three references and SQLite, none holding a text over 67,108,864 bytes (the file reference refuses one; the split of K >= 2 is checked only by `sqlite_task_format`) |
-| T10, retry mapping | Its own mapping of `retry_queue.error` with the same thresholds and split, and none of this format's tables. The physical layout of the chunk list is decided apart: rows of `retry_blob_refs` ("Retry diagnostic format v2 (issue 546)"; approved, built at `ecea67ca0`) | The issue 109 tests; independent of R141; the vectors of that section |
+| T10, retry mapping | Its own mapping of `retry_queue.error` with the same thresholds and split, and none of this format's tables. The physical layout of the chunk list is decided apart: rows of `retry_blob_refs` ("Retry diagnostic format v2 (issue 546)"; approved, built by PR #578) | The issue 109 tests; independent of R141; the vectors of that section |
 | T11 | One change in T11's own file, `crates/orch-infra/src/blob/references.rs`: row-only registration of an object that is already published, callable from `crate::sqlite` (a `pub(crate)` method of `BlobReferences`, or `register` split so that its upsert is `pub(crate)` and the `put` stays out of it). The `blobs` row is the one `register` writes for a prompt (`storage_location = 'disk'`, the object's own size, `unreferenced_since` cleared, refused when an existing row disagrees on size or location), and the method never calls `DiskBlobStore::put`. `register` itself, `store_prompt`, `store_attachment` and the two loaders keep their behaviour. At `07bc81124` `register` is a private method (visible only inside the `references` module) that calls `put` before its upsert, so the mapping cannot call it and could only reach it by publishing every object a second time after the spec's step 2 (a second hash and sync of each object, interleaved with row writes). The blob adapter (`DiskBlobStore::put`, `get`) is otherwise used as it is. The owner is T11; which PR carries the change is open (below) | the existing `blob_store` tests unchanged, plus one new test, not yet written, that row-only registration writes the same row as a prompt's, publishes nothing, and refuses a size or location that disagrees |
 | T12 | Nothing new: a consumer reads a `Task` through the port and never through these tables | the T12 tests |
 | T15 | `blobs.sweep` counts `task_blob_refs.sha256` as a naming row. For the retry mapping it counts `retry_blob_refs.sha256` and runs `check_named_complete` first, in the same snapshot, deleting and marking nothing in a project whose check fails ("Retry diagnostic format v2 (issue 546)") | `maintenance::a_referenced_blob_is_never_deleted`, extended for a task text and a split text; for the retry mapping a test at the sweep boundary with a damaged row |
@@ -2092,7 +2092,7 @@ result, and the earlier discriminator and the broader control of #480 stand as r
 | T10 and T16, one retained producer per writer (issues 448, 456, 461 and 465) | Written as a contract in the spec's "One retained producer per writer" and in this plan's subsection of that name, from `main` at `77376bc6c` and from PR #459 at `fd81eacc3`, and read again on `main` at `23ffdc838` after #459 (`930d32585`), #466 (`4d415afb9`), #486 and #488: one retained producer (the event producer), refusal at a taken continuation slot or a queued `Events` entry as `Overloaded` after `Episode::prepare`, the token's retry eligibility after it, and the uncertain-COMMIT boundary of issue 461 item 5 checked against the code and one throwaway test. T16's acceptance carries six obligations, and obligation 6's tests of issue 456 are on `main`. Held, not changed by this text: the first caller of the generic `reconcile` (issue 465, open), the rest of issue 461, the T10 acceptance and every wiring. Whether the daemon wires the producer once per writer is not shown by any code yet: `EventProducer::new` has no production caller |
 | T10, active readers (R127) and the physical R142 corpus (development member `6706afcbc`) | One commit on `07fecf1ed`, not part of PR 385 when read and not wired (it landed on `main` as PR #424, `e087144be`, and the daemon does not call it): the adapter side of R127 (one passive checkpoint on its own connection, the backlog from its frame counts, interruption of a read that is older than 30 s while the backlog is over 256 MiB, `snapshot_expired` for that one owned snapshot) and the physical R142 corpus as `cfg(test)` code on the borrowed entity driver and the shared failure state. Development runs on Linux: `sqlite::read_pool::` 11 passed, `sqlite::storage::` 57 passed, 0 failed (the plan's "As built at `6706afcbc`" has the tests; the 22 physical tests passed in the same development run). Not done: the checkpoint job and its schedule (T15), a whole `fast` run, a hosted run, an independent review, the corpus's whole current qualification, the freeze and the acceptance; nothing is activated |
 | T10 acceptance (storage only) | Recorded in "T10 acceptance record" above, from `main` at `550fa43ad` (tree `214c8a372`) and the hosted push run 46135776569, which passed `check`, `test` and `ambient`. The whole review of PR #427's landing (`24c40bcf4`) and the delta review of the 32 commits after it each passed with conditions; the records of the Linux runs, of issues 166, 167, 286, 379 and 409 (the five closing lines of the pull request that carries it), of issue 127 (the owner closes it by hand) and of what stays open are in that subsection. Nothing is wired or activated, and T12, the importer and every later consumer keep their gates |
-| T8 and T10, retry diagnostic format (issue 546) | Built at `ecea67ca0` (tree `554b6a026`) on `main` `aa7cb89c1`: the lead's rulings of 2026-11-29 (ADR 0020 decision 11, the spec's "Retry diagnostic format v2 (SQLite, issue 546)", the plan's section of that name, `docs/TRAITS-FROZEN.md`, the RUNBOOK and the README upgrade note) and the code that builds them: migration 007, the v2 header and readers, the write path, `check_named_complete`, `named_objects_page` and the pull verifier. The recorded runs are on the production-identical input `387545905` (focused 100/0, `retry_stream` 12/0, `permanent_input` 66/0, development fast 7,187 run, 0 failed); no vector, mutant or fast run on `ecea67ca0`, no hosted CI and no independent review is claimed. The consumers are not built. Issue 546 stays open until the implementation is qualified; T24 activation waits for a verified commit of `main` that contains the migration (LD1) |
+| T8 and T10, retry diagnostic format (issue 546) | Built by PR #578 on `main` `aa7cb89c1`: the lead's rulings of 2026-11-29 (ADR 0020 decision 11, the spec's "Retry diagnostic format v2 (SQLite, issue 546)", the plan's section of that name, `docs/TRAITS-FROZEN.md`, the RUNBOOK and the README upgrade note) and the code that builds them: migration 007, the v2 header and readers, the write path, `check_named_complete`, `named_objects_page` and the pull verifier. Integrated runs on the first head of the PR (builder): focused adapter 101/0, migration 19/0/1, `permanent_input` 66/0, `retry_stream` 14/0, development fast first failed (7,208 passed, 2 failed, 15 ignored: two `s17` peer-readiness tests, issue 527, each passing alone) and then passed on the unchanged head (7,210 passed, 0 failed, 15 ignored), neither hosted CI. Hosted `check` and `test` succeeded on that head and apply to it alone. One independent code review passed with conditions; this documentation corrects its two findings and awaits a scope-limited delta review and fresh hosted CI. The private driver of G6(b) is a recorded check, not CI. The consumers are not built. Issue 546 stays open until the implementation is qualified; T24 activation waits for a verified commit of `main` that contains the migration (LD1) |
 | T8 and T10, permanent input refusal (issue 441) | Contract written by this documentation (ADR 0020 decision 8, the spec's "Permanent input refusal (issue 441)", `docs/TRAITS-FROZEN.md`, the plan's section of that name) for a code candidate whose head is `deb18c4cb` (five commits on `7800f65a7`; draft PR pending). Linux, read from that head: the public matrix `permanent_input` passed 66 of 66 (provisional until the final freeze), the private unit tests and the fixture selections of the plan's section passed with the counts it gives. Pending: development `fast` on the completed head, the independent code and static security delta reviews, the hosted Linux `check` and `test` on the actual merge, and the lead's recommendation. The identity of a claimed Run is held with T12 and issue 441 stays open. Nothing is wired into the daemon, no consumer is released, and no acceptance of T12's first use follows |
 | T2 to T27, except T4 and T4b | pending, as this table stood before 2026-11-21; this revision brings no other row up to date |
 
@@ -2642,24 +2642,24 @@ T24 and issue 127 with the owner. Activation and the full-importer acceptance of
 
 [ADR 0020](../decisions/0020-storage-consumer-contracts.md) decision 11 records the lead's rulings of 2026-11-29, and the
 spec's "Retry diagnostic format v2 (SQLite, issue 546)" states the contract. This section is the work, the owners and
-the acceptance. **Everything in it is approved and steps 1 to 6 are built** at `ecea67ca0` (tree `554b6a026`) on `main`
+the acceptance. **Everything in it is approved and steps 1 to 6 are built** by PR #578 on `main`
 `aa7cb89c1`; before it, at the pin `55cc79e06` (tree `604e5a781`), the retry text module wrote the chunk list into
-`retry_queue.error` and refused a document over 4 MiB. Issue 546 stays open until the implementation is qualified: an
-independent code review and hosted CI on the exact head had not run when this was written. Nothing here releases the
+`retry_queue.error` and refused a document over 4 MiB. Issue 546 stays open until the implementation is qualified: one independent code review passed with conditions
+on 2026-11-29, and hosted CI on the actual merge is required. Nothing here releases the
 first-use hold of T12 or any condition of T24. The migration is number 007 (`007_retry_occurrences.sql`).
 
 | Kind | State |
 |---|---|
 | Approved contract, built | L1 (rows and a 121-byte header), L2 option A (the migration converts and verifies itself), L3 option A (the pull-based verifier), LD1 (migration on `main` before T24 activation), LD2 (fail-closed naming), LD3 (owners) |
-| Implemented at `ecea67ca0` | The migration, the v2 header and reader, the write path, `check_named_complete`, `named_objects_page`, `verify_retry_object_stream`, and a committed test for every vector below except the process-kill case of G6(b) ("Where each vector is carried") |
+| Implemented in PR #578 | The migration, the v2 header and reader, the write path, `check_named_complete`, `named_objects_page`, `verify_retry_object_stream`, and a committed test for every vector below except the process-kill case of G6(b) ("Where each vector is carried") |
 | Unimplemented consumers | The blob sweep (T15), `orch db verify` (T22), backup, export and restore (T23), the activation (T24), the due-read stall (T12) |
-| Observed proof | At the pin: source reading, a Python model and a scratch-database probe. At the frozen head: development runs on the production-identical input `387545905`, listed under "Evidence at the frozen head" below. Not run on `ecea67ca0`: the vectors, the mutants and the fast gate; no hosted CI; no independent review |
+| Observed proof | At the pin: source reading, a Python model and a scratch-database probe. For the change: the integrated runs, the first red and the unchanged-head pass of the fast gate, the independent review, the historical hosted CI of the first head and the invalid-UTF-8 probe, each labelled as builder, reviewer or pending in the spec's "Evidence for the migration 007 change". The process-kill case of G6(b) is a private driver, not CI. Pending: hosted CI on every later head and on the actual merge |
 
 **Work split** (one pull request if the verifier goes with it, estimated at under 1,800 changed lines; otherwise the
 format first and the verifier second). Steps 1 to 6 are code; step 7 is this documentation, written by the
 documentation owner and not by the builder.
 
-0. At the frozen head and before any edit, capture the golden v1 documents of G0 and G1 from the existing encoder, and
+0. Before any edit of the code, capture the golden v1 documents of G0 and G1 from the existing encoder, and
    confirm C2. Keep them as constants.
 1. Migration: the SQL file, the raised `SCHEMA_VERSION`, the frozen v1 reader and header formatter in the migration's
    module, the hook with its verification and its `cfg(test)` fault point, the schema snapshot and the project-table
@@ -2678,9 +2678,9 @@ documentation owner and not by the builder.
    the public rollback test is dropped because no serializer refusal exists to inject.
 7. Documentation: the spec section, ADR 0020 decision 11, the rows below, `docs/TRAITS-FROZEN.md` ("Approved for
    issue 546"), ARCHITECTURE, the RUNBOOK section "Retry diagnostics and the pre-upgrade backup", the README upgrade note
-   and one changelog fragment. Written first as a contract, and refreshed once, in one pass, against the frozen head
-   `ecea67ca0`: the frozen-surface record in `docs/TRAITS-FROZEN.md` states the verifier's signature as read from that
-   head, and the changelog fragment `retry-diagnostic-format.fixed.md` replaced the docs-only note.
+   and one changelog fragment. Written first as a contract, then refreshed against the built code and corrected
+   after the independent review (the evidence, and the invalid-UTF-8 rule): the frozen-surface record in
+   `docs/TRAITS-FROZEN.md` states the verifier's signature as read from the code, and the changelog fragment `retry-diagnostic-format.fixed.md` replaced the docs-only note.
 
 Review: one independent code review. The hook parses stored documents and touches no request input, path,
 authorisation, importer, restore or process spawn, so the owner's rule of 2026-11-27 does not require a security review.
@@ -2698,15 +2698,16 @@ authorisation, importer, restore or process spawn, so the owner's rule of 2026-1
 
 **Vectors.** All are synthetic. `MAX` is 67,108,864. The frozen v1 reader has no seam and always uses `MAX`; fixtures
 of the G vectors are literal v1 documents captured at step 0. G0 is derived from the source's member order and the
-capture must confirm it. At `ecea67ca0` each vector has a committed test, except the process-kill case of G6(b), which
-a private harness ran ("Where each vector is carried" below). The recorded runs of those tests are on the
-production-identical input `387545905`; none was repeated on `ecea67ca0` when this was written.
+capture must confirm it. In PR #578 each vector has a committed test, except the process-kill case of G6(b), which
+a private driver ran ("Where each vector is carried" below). The recorded runs of those tests, the first red of the
+fast gate and its pass on the unchanged head are in the spec's "Evidence for the migration 007 change"; they are
+development runs, not hosted CI.
 
 Must succeed:
 
 | # | Vector | Expect |
 |---|---|---|
-| W1 | Inline text of 65,536 NUL bytes | Document of 393,235 bytes, v1, no chunk row, byte-identical to the frozen head |
+| W1 | Inline text of 65,536 NUL bytes | Document of 393,235 bytes, v1, no chunk row, byte-identical to the v1 writer's output at the pin |
 | W2 | 65,537 bytes; exactly `MAX`; `MAX` + 2 with a character across the boundary; `a`+`a`+`z` with repeats | Header v2; 1, 1, 2 and 3 rows; ordinals from 0; sizes `[…, remainder]`; every read returns the whole text |
 | W3 | `store` of a synthetic list: 49,999 entries of `MAX` with hash F, then one entry of 10 bytes with hash T. F is registered with size `MAX`, T with size 10. No object bytes | `Ok`; 50,000 rows; header `bytes` = 49,999 × 67,108,864 + 10 = 3,355,376,091,146; two registrations; never `Unrepresentable` |
 | W4 | Replace a 3-chunk row by a 1-chunk row, then by inline text | 1 row, then 0 rows, for that project only; old registrations remain |
@@ -2748,9 +2749,10 @@ Must fail, each with the named error and nothing partial:
 | G5 | Open a database of the new version with the previous binary's migration list | `NewerSchema` |
 | G8 | A `cfg(test)` fault between convert and verify that (a) swaps two equal-size rows, (b) drops a repeated row, (c) rewrites the header's `bytes` | The migration fails with "retry format v2 conversion differs"; the state is G6's |
 
-**Where each vector is carried at `ecea67ca0`.** Paths are under `crates/orch-infra/src/sqlite/` unless a crate is
+**Where each vector is carried.** Paths are under `crates/orch-infra/src/sqlite/` unless a crate is
 named; "retry tests" is `retry_message/tests/`, "hook tests" is `migrations/retry_occurrences/tests.rs`. Read from the
-source at that head. A name here says which test carries the vector, not that it ran on this head.
+source of PR #578. A name here says which test carries the vector, not that it passed on a given head: the runs are
+in the spec's "Evidence for the migration 007 change".
 
 | Vectors | Test |
 |---|---|
@@ -2767,7 +2769,7 @@ source at that head. A name here says which test carries the vector, not that it
 | G3 | hook tests, `wrong_counts_and_duplicate_one_object_manifest_are_preserved_without_refs` |
 | G4, G7 | hook tests, `missing_and_cross_project_registration_stay_missing_and_empty_keys_are_walked` |
 | G5 | hook tests, `shipped_runner_converts_and_predecessor_list_refuses_newer_schema`; `crates/orch-infra/tests/sqlite_migrations.rs::registry_reaches_seven_and_repeats_without_changes` |
-| G6 | (a) and (c) hook tests, `statement_failure_after_two_conversions_rolls_back_and_next_attempt_succeeds`; (b) **no committed test**: a private harness that kills the process inside the hook, with only its helper `retry_migration_crash_child` committed and `#[ignore]`d |
+| G6 | (a) and (c) hook tests, `statement_failure_after_two_conversions_rolls_back_and_next_attempt_succeeds`; (b) **no committed test**: a private driver (not committed, so a recorded check and not CI) that kills the process inside the hook, with only its helper `retry_migration_crash_child` committed and `#[ignore]`d |
 | G8 | hook tests, `comparison_faults_abort_header_rewrite_swapped_equal_chunks_and_lost_repeat`; `only_document_refusals_are_left_type_failures_abort` for a statement or type failure |
 | F1, F2, F4, F5, F6 | retry tests, `occurrences.rs::occurrence_damage_obeys_order_count_size_and_whole_value_precedence`, with `damage.rs` and `large.rs` moved from JSON chunks to rows |
 | F3 | `occurrences.rs::extra_occurrence_is_count_damage_on_all_selecting_reads` |
@@ -2790,7 +2792,15 @@ hook treats a statement failure as "left" (G6a); M12 the hook's keyset starts at
 
 The builders report each of M1 to M12 killed, on their own component heads (adapter 10 variants, migration 7, pull
 verifier 8). M8's original form, a size check in `serialize`, has no seam now that the serializer carries no list; the W3
-test is its gate at the write seam. None of these mutation runs was repeated on `ecea67ca0`.
+test is its gate at the write seam. The builders' campaign is 26 runtime variants (adapter 10, migration 7, pull verifier 8, the `Corrupt` mapping 1), each
+killed by a test; the reviewer ran six more of its own against `retries.rs` (four killed, one equivalent, one for the
+private label order that no test pins). None of these runs was repeated for this documentation.
+
+**Not carried by a committed test (the review's I2, ruled 2026-11-29).** A retry `error` value of at most 4 MiB that
+is not valid UTF-8 aborts migration 007 (version stays 6, all writes roll back). No vector covers it:
+`only_document_refusals_are_left_type_failures_abort` pins the same rule only for an integer value. The spec's
+"Invalid UTF-8 in a stored diagnostic" gives the rule and the probe that observed it; the RUNBOOK carries the operator
+consequence and #104 the repeated-copy growth. A committed test is the lead's decision, not part of this correction.
 
 Not provable in this issue, and owed by its consumers: the sweep deletes nothing in a project whose check fails (T15);
 a backup or an export refuses it (T23); verify lists every failing row and every chunk row without a header (T22).

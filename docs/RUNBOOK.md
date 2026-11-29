@@ -434,10 +434,11 @@ listeners remains deferred.
 ## Retry diagnostics and the pre-upgrade backup
 
 **Status: the migration is built; the commands are specified, not built.** The retry format and its migration, number
-007, exist in code at `ecea67ca0`; an independent review and hosted CI had not run on that head when this was written.
-The running daemon uses the 1.0 file backend and SQLite is inactive, so no database in use has been migrated by it. None
-of the commands or messages below (`orch db backup`, `verify` and `restore`, the sweep, and the refusals of a backup or
-an export) exists at `main` `aa7cb89c1`. This entry states what an operator must know before a SQLite database is
+007, exist in the code of PR #578. An independent code review passed with conditions on 2026-11-29 and this entry
+carries its two corrections; hosted CI on the actual merge is required before the change lands. The running daemon uses
+the 1.0 file backend and SQLite is inactive, so no database in use has been migrated by it. None of the commands or
+messages below (`orch db backup`, `verify` and `restore`, the sweep, and the refusals of a backup or an export) exists at
+`main` `aa7cb89c1`. This entry states what an operator must know before a SQLite database is
 activated and the migration changes it (issue 546; the spec's "Retry diagnostic format v2 (SQLite, issue 546)", ADR 0020
 decision 11). Do not read it as a procedure you can run today.
 
@@ -476,16 +477,18 @@ The copy is a database recovery point. It is **not** a restorable point of datab
    directory made with `orch db backup`.
 2. Start the new daemon. Expected: it writes `backups/pre-migration-v<from>-<UTC time>/`, then migrates. The log counts
    the retry rows as three numbers: unchanged (inline), converted and left. The numbers carry no task id and no text.
-3. A `left` count above zero means the database already held retry rows that the migration refuses to touch (a
-   document that is not JSON, one with a wrong chunk count, a NULL, one over 4 MiB). They are unchanged and read as
-   damaged. Go to "A damaged retry row holds a sweep".
+3. A `left` count above zero means the database already held retry rows that the migration refuses to touch (text that
+   is valid UTF-8 but not a valid document, one with a wrong chunk count, a NULL, one over 4 MiB). They are unchanged
+   and read as damaged. Go to "A damaged retry row holds a sweep". A row whose text is not valid UTF-8 is different: if
+   it is at most 4 MiB the migration aborts instead (next table), and only above 4 MiB is it left.
 
 ### Troubleshooting
 
 | Symptom | Cause | Fix |
 |---|---|---|
 | The start fails with `retry format v2 conversion differs` | The migration compared a converted row with the original and found a difference, so it rolled back. The database is at the previous version with every row as it was, and the previous binary opens it | Do not retry in a loop. Each failing start writes one more copy under `backups/` until the disk floor refuses the start (R124; copy retention on a failed start belongs to #104). Keep the logs and report it |
-| Any other migration failure | The migration aborts on every failure that is not a refused document: a statement error, an allocation failure or a failed comparison. Same state as above | As above |
+| The start fails with `invalid utf-8 sequence` in the migration error | A retry row's `error` value of at most 4,194,304 bytes is stored as TEXT but is not valid UTF-8. The migration reads each such value as text, so the read fails, and a native read failure is not a refused document: it aborts the migration, rolls back every write and leaves the database at version 6. The error text does not name the row. The previous binary opens the database. A value over 4,194,304 bytes is never decoded and is left in place instead. No writer produces this damage: it comes from corruption or a hand edit | Do not retry in a loop: every failing start writes another pre-migration copy under `backups/` until the disk floor refuses the start (#104), and the same copy of the database fails the same way each time. Keep the logs and report it. No repair command exists, and the migration does not skip the row |
+| Any other migration failure | The migration aborts on every failure that is not a refused document: a statement error, a type error, an allocation failure or a failed comparison. Same state as above | As above |
 | A sweep, backup or export refuses and names a task (T15, T23; specified) | One retry row of that project is damaged: a NULL or oversized document, text that is not JSON, a wrong chunk count, a chunk row that is missing, a missing registration, or a native column that is invalid. A complete set of names cannot be trusted | The hold is for that project only. It ends when the row is replaced by a new write for the task, or removed (starting a run for the task and cancelling it both delete its retry row: R35, R37). No repair command exists; T22's `orch db verify` reports every failing row, and the RUNBOOK will name any repair when it exists |
 | `orch db verify` (T22; specified) lists chunk rows with no header | Damage that this code never writes. The objects they name stay pinned | Report it. Do not delete rows by hand |
 

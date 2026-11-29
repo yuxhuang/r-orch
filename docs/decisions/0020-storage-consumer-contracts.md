@@ -12,7 +12,7 @@
 - Amended: decision 8 (28 November 2026) adds the permanent input refusal of issue 441, and decision 9 (2026-11-28)
   adds a bounded, verified streaming read of a retry's whole text for its first production consumer (T12) and records
   how that consumer recovers from `Resource` (issue 554), and decision 11 (2026-11-29) decides the stored format of a
-  retry diagnostic on SQLite (issue 546; built at `ecea67ca0`, not yet qualified). Decisions 1
+  retry diagnostic on SQLite (issue 546; built by PR #578, not yet qualified). Decisions 1
   to 7 stand as written; decision 9 adds a port trait and a supertrait edge and changes no signature of decisions 1 to 4.
   Decision 11 changes the physical layout of decision 4's mapping on SQLite alone, and adds one additive verifier to
   the frozen surface of decision 9's stream.
@@ -339,7 +339,7 @@ reference conformance reconciliation (#196) landed and #130 closed:
      controller's acceptance, are owed.
    - *What stays as it was.* No stored format, schema or setting changes. The 4 MiB serialized-manifest limit on the
      SQLite write side, and the error a write over it returns, are not changed here: that disposition is decision 11's
-     (issue [#546](https://github.com/yuxhuang/r-orch/issues/546); built at `ecea67ca0`, which removed the limit and its error on SQLite), and the cap is no
+     (issue [#546](https://github.com/yuxhuang/r-orch/issues/546); built by PR #578, which removed the limit and its error on SQLite), and the cap is no
      logical length ceiling and no reason to map a write refusal to this read's `Resource`.
    - *Owners and release.* A storage-port builder owns the trait and the three adapters; the T12 owner owns the first
      consumer and its bounded sink. This decision releases no production read. A read is released when the accepted
@@ -363,11 +363,11 @@ not renumbered, so that this ADR, the spec, the plan, `docs/TRAITS-FROZEN.md`, `
     `Unrepresentable`. A text of 44,618 chunks and a tail of 1 to 9 bytes fits (4,194,304 bytes); a tail of 10 bytes
     does not (4,194,305), so the first refused length is 44,618 × 67,108,864 + 10 = 2,994,263,293,962 bytes, about
     2.72 TiB. The contract is the spec's "Retry diagnostic format v2 (SQLite, issue 546)"; the work is in the plan's
-    section of the same name. The format is **built at `ecea67ca0`** (tree `554b6a026`, on `main` `aa7cb89c1`): the
+    section of the same name. The format is **built by PR #578** (migration 007, on `main` `aa7cb89c1`): the
     migration, readers, writer and verifier exist and have named tests (the plan's "Where each vector is carried"); at
     the pin, before the code, none existed. The daemon uses the file backend, and issue 546 stays open until the
-    implementation is qualified: an independent code review and hosted CI on the exact head had not run when this was
-    written.
+    implementation is qualified: an independent code review passed with conditions on 2026-11-29 (the evidence below),
+    and hosted CI on the actual merge is required before it lands.
     - *L1: the format.* Each indirect diagnostic stores one ordered row per chunk occurrence, repeats included, in a new
       table `retry_blob_refs` keyed by project, task and ordinal. The column keeps a header of at most 121 bytes:
       `{"v":2,"refs":{"sha256":H,"bytes":N}}`, used for every text over 65,536 bytes, also a single object. The v1 inline
@@ -380,7 +380,12 @@ not renumbered, so that this ADR, the spec, the plan, `docs/TRAITS-FROZEN.md`, `
       an object. Existing damage stays observable damage, a missing registration included. Inside the transaction it
       compares the converted header and every ordered occurrence with the original, and it rolls back on an operational
       error or a mismatch, so the predecessor binary can still open the database. The next free migration number is
-      taken at integration.
+      taken at integration. *Ruling of 2026-11-29 on the review's second finding:* the rule applies to a native read
+      failure of the stored text as well. A value within the 4 MiB SQL guard that is not valid UTF-8 fails to decode, is
+      not a document refusal, and aborts the migration: all writes roll back and the version stays 6. A value over the
+      guard is never decoded and stays in place. Document refusals and native failures keep the classification they have
+      at the predecessor. No production change followed. The daemon then cannot start on that database, and each
+      failing start adds a database copy (#104).
     - *L3, option A: a pull-based verifier.* `orch_core::store::retries::stream` gains `verify_retry_object_stream`,
       which takes a fallible cursor instead of a cloneable iterator. The bounded read then validates and delivers in one
       snapshot with bounded metadata memory. `verify_retry_objects` keeps its signature and becomes a wrapper, so there
@@ -405,9 +410,11 @@ not renumbered, so that this ADR, the spec, the plan, `docs/TRAITS-FROZEN.md`, `
       binary does that across schema versions is T23's to specify and is not specified yet. A backup before the upgrade
       (`orch db backup`, R75) is the restorable point of database and blobs.
     - *Evidence.* At the pin: source reading, a Python model and a scratch-database probe, none of which runs product
-      code. At `ecea67ca0` each vector of the plan has a committed test, except the process-kill case of vector G6,
-      which a private harness ran. Development runs on the production-identical input `387545905` are recorded in the
-      spec's "Evidence at the frozen head"; none was repeated on `ecea67ca0`.
+      code. In PR #578 each vector of the plan has a committed test, except the process-kill case of vector G6(b), which
+      a private driver ran (a recorded check, not automated CI; only its ignored child helper is committed). The
+      integrated runs, the first red of the fast gate, the independent review and the hosted CI of the first head are
+      recorded in the spec's "Evidence for the migration 007 change". The review's I2 case (invalid UTF-8) has no
+      committed test; a probe recorded there shows it.
 
 ## Alternatives considered
 
@@ -571,12 +578,12 @@ not renumbered, so that this ADR, the spec, the plan, `docs/TRAITS-FROZEN.md`, `
   bounds on write, a retry diagnostic whose stored document is over its bound, a cursor shape, and the identity of a
   claimed Run (held above). The memory and file references do not enforce those, and the shared tests prove parity for
   the Task and Context rules only. The retry diagnostic document bound needs no refusal on the references: decision 11
-  keeps R97's whole-text promise by removing it on SQLite, and built that at `ecea67ca0` (issue 546), so a retry write
+  keeps R97's whole-text promise by removing it on SQLite, and built that in PR #578 (issue 546), so a retry write
   no longer has that cause.
 - Three follow-ups are filed and are not part of this contract: the bound constants are written twice, in `orch-core`
   and in the SQLite codec, with the shared tests as the only guard against drift (issue 544); which refusal wins on
   `update` at a row on the revision ceiling differs between SQLite and the references (issue 545); and the retry
-  diagnostic document bound (issue 546, decision 11, built at `ecea67ca0`).
+  diagnostic document bound (issue 546, decision 11, built by PR #578).
 - Decision 11 gives up, for a path that R97 itself calls rare: a second table and a migration; the task id repeated in
   every chunk row; two rows for a single-object diagnostic instead of one; a permanent frozen v1 reader (kept in the
   migration's module) for a population that should be empty before activation; and one pass over a project's retry rows

@@ -645,7 +645,7 @@ cleans up leftover task copies on a worker. See [docs/RUNBOOK.md](docs/RUNBOOK.m
 **Not released, and the daemon does not use SQLite yet.** 1.1 replaces the file backend with SQLite and is a breaking
 release (one import per project, one way). Its full upgrade notes are written with the rest of the 1.1 documentation.
 What follows is the part that the retry-diagnostic format (issue 546) already fixes. The format and its migration are in
-the code (`ecea67ca0`) but not yet reviewed or released, and the daemon does not run them. The `orch db` commands named
+the code of PR #578 (migration 007) but not released, and the daemon does not run them. The `orch db` commands named
 below are not built.
 
 - **Back up first.** Take `orch db backup` of the data directory before any upgrade that migrates a database. It is the
@@ -660,6 +660,10 @@ below are not built.
 - **A damaged retry diagnostic holds a project's sweep, backup and export** until it is replaced or removed. (Those
   commands are not built; the check they must run is.) See
   [the RUNBOOK](docs/RUNBOOK.md#retry-diagnostics-and-the-pre-upgrade-backup).
+- **One kind of damage stops the start instead.** If a retry diagnostic of at most 4 MiB holds bytes that are not valid
+  UTF-8, migration 007 aborts, rolls back and leaves the database at the previous version, so the daemon does not start
+  on it. Each failed start writes another safety copy until the disk floor refuses the start (#104). Do not retry in a
+  loop. See the same RUNBOOK entry.
 
 ### Upgrading from v0.13.0
 

@@ -463,7 +463,7 @@ impl Entity { pub fn validate_storage_input(&self) -> Result<()>; }        // Er
   message. **The mapping is wider than the reference adapters' checks:** it covers every native `Unrepresentable`,
   which also arises for entity encodings of the other families, for a message outside the schema's bounds on write, for
   a retry diagnostic whose stored document is over its bound (issue 546; the format of "Approved for issue 546" below
-  removed that cause on SQLite at `ecea67ca0`), for cursor shapes, and for the identity of a
+  removed that cause on SQLite), for cursor shapes, and for the identity of a
   claimed Run (held, below). Parity of the three adapters is stated and tested for the Task and Context rules above and
   for nothing else.
 - **Faults and damaged data stay distinct.** A fault of the backend is `Backend(orch_core::Error)`: an I/O failure of
@@ -697,15 +697,15 @@ Implemented by: `orch_core::store::fake::FakeStorage` (the logical form and the 
 type. No production caller exists; the plan's "Bounded retry text read" records what evidence exists and what releases
 the first read.
 
-#### Approved for issue 546 (ADR 0020 decision 11): built at `ecea67ca0`
+#### Approved for issue 546 (ADR 0020 decision 11): built by PR #578
 
-**Status: approved by the lead on 2026-11-29 and built at `ecea67ca0`** (tree `554b6a026`, on `main` `aa7cb89c1`).
-The signature below is read from that head (`crates/orch-core/src/store/retries/stream.rs`, a `pub fn` of the public
+**Status: approved by the lead on 2026-11-29 and built by PR #578 (migration 007), on `main` `aa7cb89c1`.**
+The signature below is read from the PR's code (`crates/orch-core/src/store/retries/stream.rs`, a `pub fn` of the public
 module `orch_core::store::retries::stream`); at `main` `55cc79e06` the function did not exist. `verify_retry_objects`
 keeps its signature and is now a wrapper over it. Its tests are the 14 of `stream/pull_tests.rs`, and the SQLite
 adapter's use of it is carried by `sqlite_cursor_interrupt_is_latched_as_native_sql_after_pull_verification` (plan,
-"Where each vector is carried"). No independent review and no hosted CI had run on the head when this was written, and
-the daemon does not use the SQLite adapter that calls the function.
+"Where each vector is carried"). An independent code review passed with conditions on 2026-11-29, and hosted CI on the actual
+merge is required before landing. The daemon does not use the SQLite adapter that calls the function.
 
 ```rust
 // orch_core::store::retries::stream: additive; no existing item changes
