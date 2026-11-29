@@ -640,31 +640,6 @@ talking to a v0.5.0 worker still sees the v0.5.0 failures. Changes you may notic
 Rolling back to v0.5.0 cancels remote runs in flight (stop with none in flight first), and v0.5.0 never
 cleans up leftover task copies on a worker. See [docs/RUNBOOK.md](docs/RUNBOOK.md) for each message.
 
-### Upgrading to 1.1 (SQLite storage): notes owed by issue 546
-
-**Not released, and the daemon does not use SQLite yet.** 1.1 replaces the file backend with SQLite and is a breaking
-release (one import per project, one way). Its full upgrade notes are written with the rest of the 1.1 documentation.
-What follows is the part that the retry-diagnostic format (issue 546) already fixes. The format and its migration are in
-the code of PR #578 (migration 007) but not released, and the daemon does not run them. The `orch db` commands named
-below are not built.
-
-- **Back up first.** Take `orch db backup` of the data directory before any upgrade that migrates a database. It is the
-  only restorable point of the database and its blobs. (The command is specified and not built.)
-- **The safety copy is not that backup.** A daemon writes `backups/pre-migration-v<from>-<UTC time>/` before it migrates
-  (it keeps the two newest). The copy holds the database alone: restoring it loses every write made after the
-  migration, and a blob that only the copy's rows name is gone once the sweep has deleted it, 7 days after its last
-  naming row.
-- **Rolling back after a migration needs a restore.** An older binary refuses a newer database. The way back is
-  `orch db restore`, and which binary restores a copy across schema versions is not specified yet. Never replace
-  `orch.db` by hand.
-- **A damaged retry diagnostic holds a project's sweep, backup and export** until it is replaced or removed. (Those
-  commands are not built; the check they must run is.) See
-  [the RUNBOOK](docs/RUNBOOK.md#retry-diagnostics-and-the-pre-upgrade-backup).
-- **One kind of damage stops the start instead.** If a retry diagnostic of at most 4 MiB holds bytes that are not valid
-  UTF-8, migration 007 aborts, rolls back and leaves the database at the previous version, so the daemon does not start
-  on it. Each failed start writes another safety copy until the disk floor refuses the start (#104). Do not retry in a
-  loop. See the same RUNBOOK entry.
-
 ### Upgrading from v0.13.0
 
 **Upgrading to 1.0.0 is a behaviour change: no orch command that reads or changes a project works without a running daemon.**

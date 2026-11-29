@@ -170,8 +170,6 @@ reviewed or merged.
   ready fixes for the current critical path in priority order: blocking first, then high, then routine work.
 - Each fix task names the code, prerequisite PRs and decisions it needs. When a draft PR supplies the code,
   develop against its frozen commit now and land the fix with or immediately after its prerequisite.
-- When escalating a decision to the owner, hold only the tasks that depend on the decision. Keep dispatching
-  independent work. Pause the goal only when the decision blocks all remaining work or the owner directs a pause.
 - Every approval hold on a blocking or high fix names the exact event that releases it. The supervisor checks
   for that event and releases the hold when it occurs.
 - Keep later-milestone fixes in their assigned milestones. Reassess them when the critical path moves and

@@ -41,9 +41,12 @@ pub mod claim_v2;
 mod collect;
 mod daemon;
 mod dispatch;
+mod lifecycle_v2;
 mod preparation_cleanup;
 mod recovery;
 mod remote;
+mod retry_diagnostics;
+mod retry_page_recovery;
 mod tick;
 
 #[cfg(test)]

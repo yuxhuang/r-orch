@@ -116,6 +116,12 @@ async fn bounded_file_consumer_walks_limit_1000_on_four_adapters_with_retained_l
                 cursor.as_ref(),
                 limit,
                 CancellationToken::new(),
+                Arc::new(
+                    Arc::new(tokio::sync::Semaphore::new(10))
+                        .acquire_many_owned(10)
+                        .await
+                        .unwrap(),
+                ),
             )
             .await
             .unwrap();
