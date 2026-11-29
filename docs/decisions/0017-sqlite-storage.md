@@ -601,9 +601,11 @@ across a crash, lists that do not load everything, and a retried request that ru
     start identity is recorded in the run: an amendment of 2026-11-29 (the lead's decision, task tsk_tlBG6Jd, option A)
     gives the `Run` an optional `process_start`, a member of its authoritative detail beside `pid`, and `runs.local`
     derives the same member beside `pid`. The held producer supplies it as opaque text of 1 to 256 bytes without a control
-    character (the bound and the character rule are proposed here: the spec's open point 1 of "The start identity of a
-    process" has the format owner and the held-core owner agree on them before either freezes), and the storage keeps its
-    exact representation and validates it when it decodes it. A lease fences the
+    character (the bound and the character rule are proposed here and stay proposed: the format owner built them at `16c33a141`
+    and the held core's source applies the same predicate at `94e6adbf8`, a static comparison, but the rule is written in two
+    places and the owners' agreement is not recorded; the spec's open point 1 of "The start identity of a process"), and the
+    storage keeps its exact representation and validates it when it decodes it. The record is built and inactive at
+    `16c33a141`; the spec's *Status* in that subsection says what was run and what is still held. A lease fences the
     operation and can expire or disappear while the run survives, so a column of `leases` would lose the identity; a table
     keyed by run would copy the run's association and add a consistency check; the JSON projection that exists takes the
     member, so migration 004 is not edited. The second transaction records the pid and the identity together and a pid
@@ -893,9 +895,9 @@ across a crash, lists that do not load everything, and a retried request that ru
   no `Default`, so each literal of it that names every field needs the new member. `git grep -wF 'Run {' -- '*.rs'` at
   `bb11e1cfa` finds 129 lines in 52 files in eight crates and `xtask`, and 18 of them are such literals: one in
   `orch-domain`'s own test and 17 elsewhere (`orch-cli`, `orch-core`, `orch-engine`, `orch-peer`, `orch-tui` and `xtask`;
-  two of them production code in `orch-engine`); the spec's *Compatibility* gives the split. The format owner adds exactly
-  `process_start: None` to those 17 under the lead's bounded grant (task tsk_-Csmo1N), so the owners are not asked one by
-  one, and every other change in those files stays with them. A run
+  two of them production code in `orch-engine`); the spec's *Compatibility* gives the split. The format owner added exactly
+  `process_start: None` to those 17 (16 paths, built at `16c33a141`) under the lead's bounded grant (task tsk_-Csmo1N), so
+  the owners were not asked one by one, and every other change in those files stays with them. A run
   that records a pid and no identity (one from before the amendment, or an import) is ended at recovery without a signal,
   and a process of which no identity was ever recorded is neither stopped nor seen by the restore guard.
 - Files in the data directory can no longer be found by an id with `ls`: an event file (which exists only
