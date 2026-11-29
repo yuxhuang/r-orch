@@ -987,3 +987,36 @@ fn changed_header_count_precedes_tail_size_damage_on_every_read() {
         _ => panic!("changed count must win over tail size"),
     }
 }
+
+#[test]
+fn bounded_metadata_damage_is_public_corrupt_before_any_callback() {
+    for sql in [
+        "UPDATE blobs SET size=size+1",
+        "DELETE FROM blobs",
+        "DELETE FROM retry_blob_refs",
+        "INSERT INTO retry_blob_refs SELECT project_id,task_id,1,sha256,size FROM retry_blob_refs",
+    ] {
+        let mut rig = rig();
+        rig.put("p", &retry("t", 1, 1, &"a".repeat(70_000)));
+        rig.conn.execute(sql, []).unwrap();
+        let mut sink = Sink::default();
+        let result = super::super::retries::bounded_retry_page(
+            &rig.conn,
+            "p",
+            &rig.blobs,
+            None,
+            1,
+            &RetryStreamAdmission::new(80_000),
+            &mut sink,
+            &CancellationToken::new(),
+        );
+        assert!(
+            matches!(
+                result,
+                Err(BoundedRetryError::Public(RetryStreamError::Corrupt))
+            ),
+            "{sql}: {result:?}"
+        );
+        assert_eq!((sink.declared, sink.seen, sink.writes), (0, 0, 0));
+    }
+}

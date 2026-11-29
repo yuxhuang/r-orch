@@ -787,6 +787,14 @@ pub(in crate::sqlite) fn bounded_retry_page(
         cancel,
         crate::blob::MAX_BLOB_BYTES,
     )
+    .map_err(|error| match error {
+        // Stored-row damage is public corruption, not a backend failure. Keep
+        // native SQLite and object I/O errors on their existing SQL path.
+        BoundedRetryError::Sql(SqliteError::RetryMessageCorrupt(_)) => {
+            BoundedRetryError::Public(RetryStreamError::Corrupt)
+        }
+        other => other,
+    })
 }
 
 #[allow(
