@@ -2860,8 +2860,8 @@ T15/T19 clock handling in [#206](https://github.com/yuxhuang/r-orch/issues/206).
 ### R36 finish port (T12; ADR 0020 decision 12)
 
 The contract is the spec's "The finish operation on the port" and ADR 0020 decision 12 (the lead's decision of
-2026-11-29, with its rulings of gaps G-1 and G-2 and its decision on the write entry). This section is the order of work
-and who owns it. This text is a plan: no change of this section is evidence that anything is built, and no row records a
+2026-11-29, with its rulings of gaps G-1 and G-2, of the review's issues I3 to I5 and nit N5, and its decision on the
+write entry). This section is the order of work and who owns it. This text is a plan: no change of this section is evidence that anything is built, and no row records a
 result.
 
 **Order.**
@@ -2870,12 +2870,17 @@ result.
 2. *Rulings (done, 2026-11-29).* The lead ruled gap G-1 (the five token columns: the finish owns them, and Entity
    format v1 is amended in "Run observed token counts") and gap G-2 (a result summary is inline, at most 65,536 bytes,
    and longer is refused before any write), option A each, with no migration and no change of `orch-domain`. The
-   spec carries both rulings, and the exception that G-2 makes to R97 and R129 for result summaries.
+   spec carries both rulings, and the exception that G-2 makes to R97 and R129 for result summaries. The lead also
+   ruled the review's issues I3 (usage goes with a deleted run, the result stays), I4 (a replayed finish takes `error`,
+   `error_kind` and `Run.tokens` from the stored run), I5 (the five token deltas come from the finish's usage, once, by the
+   whole finish) and N5 (the id bound of a result), each with the boundary that the spec's "Rulings on the review's
+   issues I3, I4 and I5 and nit N5" states. Three points stay open for the lead (see **Open**).
 3. *Producer, one storage-port builder.* `orch_core::store::finish` (the two traits, the types, `InvalidFinish`), the
    memory fake, the file reference and the SQLite adapter, with the shared `finish_suite` registered three times and
    the adapter-only tests of the spec. The two rulings of step 2 are built with the rest: the native
-   persistence of the five token counts, the bound of 65,536 bytes on a summary, and the deletion rule of a run's result
-   and usage (case V14).
+   persistence of the five token counts, the bound of 65,536 bytes on a summary and on the ids of a result (row 5a, V12),
+   and the deletion rule of a run's usage and result (case V14: the usage goes with the run, the result stays and is read
+   by project and run id).
 3a. *Write entry (the lead's decision B of 2026-11-29).* The spec's "The daemon-owned write entry" is specified before
    any source. A separate builder implements it on the verified producer freeze: `Storage::write_daemon_owned` in
    `crates/orch-core/src/store.rs`, the memory fake (`store/fake.rs`), the file reference
@@ -2891,9 +2896,13 @@ result.
 `crates/orch-core/src/store/fake*`, `crates/orch-infra/src/storage/v2*`, `crates/orch-infra/src/sqlite/storage/`,
 a new `crates/orch-infra/src/sqlite/finish*`, `crates/orch-infra/src/sqlite/leases/mod.rs` (the visibility of the
 lineage read only), `crates/orch-engine/tests/storage_conformance.rs` and
-`crates/orch-engine/tests/storage_contract/`. No migration, no schema file and no change of `orch-domain`. Under the
+`crates/orch-engine/tests/storage_contract/`, and V14's test, `crates/orch-infra/tests/sqlite_storage_bridge.rs`. Run
+deletion on the memory fake and the file reference removes the usage entry and leaves the result; the SQLite `runs` row
+takes its usage columns with it and the `results` row stays, so the Run `delete` of SQLite needs no change. The result
+readers of the file reference and of SQLite stop asking whether the run exists. No migration, no schema file and no
+change of `orch-domain`. Under the
 ruled G-1 the producer also changes the Run read check and write list of
-`crates/orch-infra/src/sqlite/agent_team_run/mod.rs` for the five columns (and its Run `delete`, for the result row), and the
+`crates/orch-infra/src/sqlite/agent_team_run/mod.rs` for the five columns, and the
 permanent tests that pin them: for exactly those five columns, the regression
 `native_every_scalar_projection_and_invalid_utf8_are_checked_on_read` and the R142 physical regressions that still assert
 the former derivation. The Run codec and those regressions are a task of their own, and the producer integrates its
@@ -2901,9 +2910,10 @@ verified artifact before the parity freeze.
 
 **Verify.** Each selection must run a nonzero number of tests, with 0 failed and 0 ignored:
 
-- `cargo test -p orch-engine --test storage_conformance -- finish_v2` (14 cases on each of `memory_finish_v2`,
-  `file_finish_v2` and `sqlite_finish_v2`: 42; the first 13 are the producer's frozen matrix of 39, and V14, the deletion
-  of a run's result and usage, is the fourteenth);
+- `cargo test -p orch-engine --test storage_conformance -- finish_v2` (13 cases on each of `memory_finish_v2`,
+  `file_finish_v2` and `sqlite_finish_v2`: 39; V12 includes the ids of 65,536 and 65,537 bytes of row 5a);
+- `cargo test -p orch-infra --test sqlite_storage_bridge -- finish_run_deletion_reads_have_adapter_parity` (V14: one test
+  that drives the three adapters side by side, so it counts once);
 - `cargo test -p orch-engine --test storage_conformance -- daemon_write_v2` (3 cases on each of the three registrations
   of the write entry: 9) and `cargo test -p orch-infra --lib -- sqlite_daemon_write_` (the four SQLite tests), which
   belong to the entry's builder and not to the finish producer;
@@ -2925,17 +2935,25 @@ run's outcome is kept.
 
 | Task | Obligation |
 |---|---|
-| T12 (engine) | One daemon-owned `Lane::Entities` write per finish, through `Storage::write_daemon_owned` and never `write`; policy computed from reads of the same unit of work; the consumer's rule of ADR 0020 decision 12; one lease per run, never a second claim for an existing run; the remaining events or their gap written before the finish; `remove_workspace` only for a task whose id is an intent name; R36's three tests, R129 and R41's order; a summary bounded at a character boundary to 65,536 bytes before the spool record is built, no `FinishResult::Blob`, long failure text in `Run.error` and `Retry.error` (G-2); the outcome of a replayed finish built from the stored run, and the answers of "A spooled finish and its errors" for each permanent error; the five token deltas taken from the finish's usage (to be confirmed) |
+| T12 (engine) | One daemon-owned `Lane::Entities` write per finish, through `Storage::write_daemon_owned` and never `write`; policy computed from reads of the same unit of work; the consumer's rule of ADR 0020 decision 12; one lease per run, never a second claim for an existing run; the remaining events or their gap written before the finish; `remove_workspace` only for a task whose id is an intent name; R36's three tests, R129 and R41's order; a summary bounded at a character boundary to 65,536 bytes before the spool record is built, no `FinishResult::Blob`, long failure text in `Run.error` and `Retry.error` (G-2); the outcome of a replayed finish built from the stored run, and the answers of "A spooled finish and its errors" for each permanent error; the five token deltas taken from the finish's usage and applied once by the whole finish (I5), the outcome of a replayed finish built from the stored run and never rebuilt (I4), the spool file kept for an unknown commit outcome, and the open point on a permanently refused finish in a running daemon (below) |
 | T13 | Cancel, pause and permanent failure keep "run finished and lease released together", which the finish relies on; recovery closes a run of an earlier lineage by its own path, not through a caller's finish |
 | T20 | The usage that the collector hands to the finish (R86, R87), and its tests through `read_run_usage` |
 | T21 | The totals of `state.json` under the same nine names; no result row and no usage for an imported run, so the five observed token columns of an imported run are NULL and its `tokens_total` is the projection of its detail |
-| T22 | `orch db verify`: a result row names a run, the totals are not negative, a finished claimed run holds no lease; the five observed token counts are checked for range only and never against `Run.tokens` or a sum, and a total is not compared with the run rows |
-| T23 | A backup and an export carry `results`, the totals and the five observed token columns as they are, each independently; a restore ends every lease in the transaction that sets the new lineage, which is what makes a finish of the earlier lineage find no live lease |
+| T22 | `orch db verify`: a result row is not required to name a run (a deleted run's result stays, I3), the totals are not negative, a finished claimed run holds no lease; the five observed token counts are checked for range only and never against `Run.tokens` or a sum, and a total is not compared with the run rows |
+| T23 | A backup and an export carry `results` (rows that name no run included), the totals and the five observed token columns as they are, each independently; a restore ends every lease in the transaction that sets the new lineage, which is what makes a finish of the earlier lineage find no live lease |
 | 1.5 | Before any principal but the owner may finish a run, the lineage of a claim is made durable (gap G-3) |
 
-**Open.** G-1 and G-2 are ruled. Four points of the spec are derived and wait for confirmation by the lead with the
-owner of T12 or T21: the deletion rule of a run's result and usage, the source of the five token deltas, how a replayed
-finish gets `error`, `error_kind` and `Run.tokens`, and the bound on ids in row 5a. G-3 stays recorded for 1.5. The
-names of the nine totals (G-4), with the other names of this goal, and the name `write_daemon_owned`. Whether
-`runs.worker_id` is written for a claimed run: the spec's difference 6 says it holds the built-in local worker, and the
-allocation as built leaves it NULL; the finish does not read it.
+**Open.** G-1, G-2 and the review's I3, I4, I5 and N5 are ruled; their boundaries are in the spec. Three choices are not
+made, and the spec states what follows from the rulings already given for each:
+
+1. *Id reuse after a deletion.* A finish for a run id whose earlier run was deleted, and whose result stayed, stores no
+   second result, so the new run reads the earlier summary. Refusing such a finish, or replacing the row, are the
+   alternatives. A refusal adds an error, a place in the classification and a consumer answer; V14 gains a case under
+   whichever is chosen.
+2. *A permanently refused finish in a running daemon.* R41 acts at a start, so such a run keeps its status and its lease
+   until the next start. R129's removal list also lacks the file of this case and the file of `Refused(NotTheClaim)`.
+3. *The position of the id bound in row 5a.* Before rows 6 to 9 (as written) or at row 7 only.
+
+G-3 stays recorded for 1.5. The names of the nine totals (G-4), with the other names of this goal, and the name
+`write_daemon_owned`. Whether `runs.worker_id` is written for a claimed run: the spec's difference 6 says it holds the
+built-in local worker, and the allocation as built leaves it NULL; the finish does not read it.

@@ -21,7 +21,10 @@
   day on the finish's deadline) one method of `Storage`, the daemon-owned write entry; it changes no existing
   signature. It carries the lead's rulings of the two gaps of the stored formats that it first returned: gap G-1,
   which amends Entity format v1 for the five token columns of `runs`, and gap G-2, an inline result of at most 65,536
-  bytes, both option A and neither with a migration.
+  bytes, both option A and neither with a migration. It also carries the lead's rulings of the same day on four
+  points of the independent review: what a run's deletion takes (I3: the usage goes with the run, the result stays),
+  where a replayed finish gets its error and tokens (I4), where the five token totals come from (I5), and the bound on the
+  ids of a result (N5). Three choices stay open for the lead (below).
 - Scope of the decision: contracts, and the memory and file references that meet them. The change that carries this
   ADR implements decisions 1 to 4 in `orch-core`, the memory fake and the file reference and registers the shared
   tests on both (decision 6 names them). Nothing here is wired into the running daemon. When it was written no SQLite
@@ -471,6 +474,25 @@ not renumbered, so that this ADR, the spec, the plan, `docs/TRAITS-FROZEN.md`, `
       daemon is the only caller and must be closed before 1.5 admits another. **G-4, recorded:** the names of the nine
       totals in `counters` are a proposal that the importer must share; the spec says that the five token deltas come
       from the finish's observed usage and that no total of the derived `total` exists.
+    - *Rulings on the review's issues, with their boundaries.* The lead ruled four points on 2026-11-29, and each
+      ruling decides what it says and nothing beyond it; the spec's "Rulings on the review's issues I3, I4 and I5 and nit
+      N5" holds them in one table. **I3 (option A):** usage belongs to the `Run` row and goes with it; a stored result
+      belongs to the project and the run id and stays after the run's deletion, read by those two ids in a unit of work
+      and in a committed snapshot with no live `Run` required; a `Run` created under the same id afterwards reads seven
+      unknown usage fields and the original result. It changes no total, rotation, claim, retry, intent, schema,
+      migration or signature. **I4:** a replayed finish takes `error`, `error_kind` and `Run.tokens` from the run as
+      stored in the same unit of work, and takes them as absent where the run holds none; nothing is rebuilt, and the
+      spool's format stays R129's. **I5:** the five token deltas are the finish's own usage counts, applied once by the
+      whole finish, with unknown and zero kept apart; `Run.tokens.total` keeps its uses; the nine names stay G-4. **N5:**
+      the inclusive 65,536-byte bound applies to the ids that the result row stores (the run id, the claim's task id, the
+      stored task's goal id), only when a result is present, before any write, and nothing is cut.
+    - *Open for the lead.* (1) A finish for a run id whose earlier run was deleted, and whose result stayed, stores no
+      second result (first writer wins), so the new run reads the earlier summary; refusing such a finish before any write
+      or replacing the row are the alternatives, and the first needs a named error and a consumer answer. (2) A finish
+      that is permanently refused (`InvalidFinish`, `InvalidIntent`, `Unrepresentable`) in a running daemon leaves its run
+      unfinished with its lease until the next start, because R41 acts at a start, and R129's list of removals does not
+      yet state that the consumer removes this file (nor that of `Refused(NotTheClaim)`). (3) Whether the id bound is
+      checked before rows 6 to 9, as written, or at row 7 only.
     - *The write entry (option B of the deadline question).* `Storage` gains `write_daemon_owned(caller, lane, work)`, a
       required method that the three adapters implement. It is `write` without a request deadline: once the work is
       accepted, elapsed request time alone cannot withdraw or roll it back. The ordinary budgets, the lane order, the
@@ -592,6 +614,9 @@ not renumbered, so that this ADR, the spec, the plan, `docs/TRAITS-FROZEN.md`, `
   admits workers.
 - **Decide G-1 or G-2 in the first draft of this record.** Both amend a format that an earlier decision of the lead
   fixed, so the draft returned them; the lead ruled both option A on 2026-11-29 and this record carries the rulings.
+- **Remove a run's result with the run (I3, the rule of an earlier draft of this record).** It keeps `orch db verify`'s
+  "a result row names a run" true, and it contradicts decision 10 of the goal, which keeps results, and the reader that the
+  port offers, which the lead ruled must keep a result accessible after the run's deletion. Not taken.
 - **G-1 option B: an optional `usage` member in the `Run` detail, with the columns derived from it.** It changes the
   domain type and every consumer of `Run`, as `process_start` did, to avoid one independent record in a row. Not taken.
 - **G-1 option C: store all five token counts or none.** R86 requires a count that was not reported to be empty, so
@@ -711,14 +736,17 @@ not renumbered, so that this ADR, the spec, the plan, `docs/TRAITS-FROZEN.md`, `
   `runs` and of the totals in `counters`. A backup, an export and `orch db verify` must carry and check them (T22,
   T23), and the importer writes the same totals (T21) and leaves the five columns of an imported run NULL. Under G-1
   Entity format v1 no longer derives the five columns: `orch db verify`, the export and the import preserve each
-  independently and impose no sum with `Run.tokens`. An ordinary `delete` of a run removes its result and usage; a
-  total is never reduced by it.
+  independently and impose no sum with `Run.tokens`. An ordinary `delete` of a run removes its usage and leaves its
+  result, which stays readable by project and run id (I3), so `orch db verify` must not require that a result row names a
+  run and the backup and the export carry such rows; a total is never reduced by a delete.
 - A consumer has one rule that storage cannot enforce for it: a unit of work that calls `finish_run` returns the
   error of a failed finish or writes nothing else, and adds the writes of a permanent failure only after `Finished`.
   It claims one lease per run and never writes a finished run back to an unfinished status. It builds the outcome of a
-  replayed finish from the stored run where the spool record has no `error`, `error_kind` or `Run.tokens`, and it
-  removes a spooled finish that a permanent refusal of the request (`InvalidFinish`, `InvalidIntent`, `Unrepresentable`)
-  would fail at every start, leaving the run to recovery's own path (R41).
+  replayed finish from the stored run where the spool record has no `error`, `error_kind` or `Run.tokens` (and
+  rebuilds no error text that was never stored), and it removes a spooled finish that a permanent refusal of the request
+  (`InvalidFinish`, `InvalidIntent`, `Unrepresentable`) would fail at every start, leaving the run to recovery's own path
+  (R41). It keeps the file for an unknown outcome of a commit, where the writer's fence holds and the finish is repaired
+  from that file.
 - The contract gives up a durable record of which lineage claimed a finished run, and a result longer than 65,536
   bytes in 1.1 (G-2, option A), an exception to R97's promise that a text over 64 KiB is stored whole, recorded in R97
   and R129 for result summaries alone.

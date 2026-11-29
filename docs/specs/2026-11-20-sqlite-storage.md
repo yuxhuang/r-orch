@@ -3650,15 +3650,37 @@ This is the storage contract of R36's transaction, written on 2026-11-29 by the 
 of the question the T12 engine work raised: one typed, additive finish operation inside the existing unit of work).
 It is a contract and not a result: no adapter implements it when this text is written, no engine path calls it, and the
 daemon uses the file backend. The row "Finish a run (R36)" of the table above stays the summary; this subsection is its
-detail. R36, R129 and R132 are not changed by it.
+detail. R36 and R132 are not changed by it. R97 and R129 each carry one exception for result summaries (gap G-2, below).
 
 **Amendments of 2026-11-29 (the documentation carry).** After this contract was frozen, the lead ruled gap G-1 and
 gap G-2 (both option A) and decided the write entry (option B, "The daemon-owned write entry"), and two independent
 reviews read it (correctness, and owner and token authority). This text carries those rulings and the dispositions of
 the reviews. Apart from the one method that decision B adds to `Storage`, it changes no signature below, and it changes
-no outcome of rows 1 to 9 of the classification; it adds the check of row 5a, a deletion rule for a run's result and
-usage, the account of where the totals come from, the consumer's answers to the errors of a spooled finish, and the
-corrected case V2. The Entity format v1 amendment of gap G-1 is in that section, not here.
+no outcome of rows 1 to 9 of the classification; it adds the check of row 5a, the rule for a run's usage and result when
+the run is deleted, the account of where the totals come from, the consumer's answers to the errors of a spooled finish,
+and the corrected case V2. The Entity format v1 amendment of gap G-1 is in that section, not here.
+
+**Rulings on the review's issues I3, I4 and I5 and nit N5, and their boundaries (2026-11-29).** The independent
+correctness review raised these four points, and the lead ruled each. Each ruling decides what its row says and nothing
+beyond it. The sections named in the last column hold the full rule.
+
+| Point | What the ruling decides | What it leaves out | Where |
+|---|---|---|---|
+| I3: what a run's deletion takes (option A) | Usage belongs to the `Run` row and goes with it. A stored result belongs to the project and the run id: it stays after the run's deletion and is read by those two ids, in a unit of work and in a committed snapshot, with no live `Run` required. A `Run` created under the same id afterwards has seven unknown usage fields and reads the original result | Totals, rotation, claims, retries, intents, schema, migrations and signatures. What a later finish does when the id is reused is not ruled (open point 1 below) | "Deleting a run", V14 |
+| I4: the outcome of a replayed finish | The replay takes `error`, `error_kind` and `Run.tokens`, which the spool record does not hold, from the run as stored in the same unit of work, and takes them as absent where the run holds none | Rebuilding error text that no write ever stored. The spool's format, which stays R129's. What ends a run in a live daemon after a permanently refused finish (open point 2 below) | "A spooled finish and its errors (R129)" |
+| I5: the source of the five token totals | The five deltas are the five counts of the same finish's `usage`, applied once, by the whole finish (row 7), with an unknown count kept unknown and a reported zero kept as zero. `Run.tokens.total` keeps feeding the run's `tokens_total` and the agent's `tokens_used` | The names of the nine totals, which stay G-4 and belong to the importer (T21). Any total of a derived `total` | "Where the totals come from" |
+| N5: the bound on ids | The inclusive bound of 65,536 UTF-8 bytes applies to the ids that the result row stores (the run id, the claim's task id and the stored task's goal id), and only when a result is present. It is checked before any write and nothing is cut | Every other id (the agent's, the retry's, the lineage) and a finish with no result. The narrower reading of open point 3 below | Row 5a, V12 |
+
+**Open points left by the 2026-11-29 rulings.** Each is a choice that this text does not make. It states the behaviour
+that follows from the rulings already given and names what changes if the lead chooses otherwise.
+
+1. *Id reuse after a deletion.* A finish whose run id was used by a deleted run, whose result stayed, stores no second
+   result (step 3, first writer wins), so the new run reads the earlier summary. The alternatives are to refuse such a
+   finish before any write or to replace the retained row. See "Deleting a run".
+2. *A permanently refused finish in a live daemon.* The consumer removes the spool file, and R41 ends the run only at
+   the next start. See "A spooled finish and its errors (R129)".
+3. *Whether row 5a also refuses a finish that stores no result.* As written, a stale or release-only finish that carries
+   a result and an id over the bound is refused, though it would store nothing. See row 5a.
 
 **What was read first.** The facts below were read from the source and probed on the shipped SQL files (`schema.sql`
 and migrations 002 to 007, applied in order to an empty database with SQLite 3.46.0, without the migration hooks).
@@ -3689,15 +3711,19 @@ pub trait FinishWrite {
     /// precedes the first write (the arithmetic of step 8 does not); a returned error, a failed
     /// step and every `Refused` leave the unit exactly as it was.
     fn finish_run(&mut self, finish: &RunFinish, now_ms: i64) -> Result<FinishOutcome>;
-    /// `None` when the project has no such run.
+    /// `None` when the project has no such run, so also after the run's deletion.
     fn get_run_usage(&self, run: &str) -> Result<Option<RunUsage>>;
+    /// Read by project and run id alone: no live `Run` is required. `None` only when the project
+    /// holds no stored result under that id.
     fn get_run_result(&self, run: &str) -> Result<Option<RunResult>>;
     fn get_totals(&self) -> Result<ProjectTotals>;
 }
 
 #[async_trait]
 pub trait FinishRead: Send + Sync {
+    /// As `get_run_usage`, from a snapshot's committed state.
     async fn read_run_usage(&self, run: &str) -> Result<Option<RunUsage>>;
+    /// As `get_run_result`, from a snapshot's committed state.
     async fn read_run_result(&self, run: &str) -> Result<Option<RunResult>>;
     async fn read_totals(&self) -> Result<ProjectTotals>;
 }
@@ -3773,7 +3799,8 @@ InvalidFinish(String),
 
 `finish::FinishOutcome` is a different type from `intents::FinishOutcome`, which also has a variant `Finished`: an implementor imports one of them by its module path or under an alias. The port's signatures were frozen, so the name stays. Every type derives `Debug`, `Clone` and `PartialEq`. The three reads answer from the unit's own writes and from a
 snapshot's committed state, like every other pair of the port. `get_run_usage` of a run that exists and has no usage is
-`Some` with seven unknown fields. `now_ms` is the caller's `Clock::now_ms()`; the port reads no clock.
+`Some` with seven unknown fields, and of a run that does not exist is `None`. `get_run_result` looks up the project's
+result by run id and never asks whether the run exists ("Deleting a run"). `now_ms` is the caller's `Clock::now_ms()`; the port reads no clock.
 
 **Authority.** The dispatcher still decides who may ask (R52), and its matrix row for lease-bound calls is unchanged.
 The operation adds three checks of its own, each made before any other read of the run:
@@ -3850,11 +3877,26 @@ Two checks of the request need the claim. They are row 5a: made after row 5 and 
 to 9, whatever those rows would answer. (1) When `remove_workspace` is set and the claim's task is not an intent name
 (1 to 128 bytes of `A-Z a-z 0-9 . _ -`, not `.` or `..`), the answer is `InvalidIntent`. An id that no intent can name
 would otherwise fail every delivery of the finish, so the consumer sets the flag only for a task whose id is an intent
-name. (2) When a `result` is present and the run's id, the claim's task id or the stored task's goal id is over
-65,536 UTF-8 bytes, the answer is `Unrepresentable`: `results` holds ids as plain text and has no indirect form, so a
-run or a task with such an id cannot be given a result row in 1.1, and nothing is digested or cut into it. A finish with
-no result is not affected, since the run's own row has the indirect form of its identity. The check protects `results`
-whatever made the id; this text does not claim that the engine can or cannot make one that long.
+name. (2) When a `result` is present and the run's id, the claim's task id or the stored task's goal id (the three ids
+that the `results` row stores: its `run_id`, `task_id` and `goal_id`) is over 65,536 UTF-8 bytes, the answer is
+`Unrepresentable`: `results` holds ids as plain text and has no indirect form, so a run or a task with such an id cannot
+be given a result row in 1.1, and nothing is digested or cut into it (the lead's ruling N5). The bound is the same
+inclusive 65,536 bytes as the text bounds above: an id of 65,536 bytes is accepted and one of 65,537 is refused. No other
+id is checked by this rule, neither the agent's, the retry's nor the lineage, and a finish with no result is not
+affected, since the run's own row has the indirect form of its identity. The check protects `results` whatever made
+the id.
+
+*Whether the check is reachable.* At the port it is. `allocate_claimed_run` takes the run, and so its id and its
+task's id, as given, and the `leases` table has no length check on either, so a caller of the port can allocate and
+finish a run whose id or task id is over the bound; case V12 does so on every adapter. The engine's own generator cannot
+make one: its ids are a prefix, `_` and seven characters (`IdGenerator`).
+
+*Open (the lead).* Row 5a is made before rows 6 to 9, as the check of (1) always was, so a stale-epoch or release-only
+finish that carries a result and an id over the bound is also refused `Unrepresentable`, although such a finish stores
+no result. Reading the ruling's "only to ids actually required for a result" narrowly, the check would belong to row 7
+alone, for a finish that is about to store a result, and the stale finish would answer `RunOnly`. The text keeps the
+earlier order, which is simpler and already holds for (1); if the lead chooses the narrow reading, only the position of
+the check changes, and V12 gains a stale-epoch case that expects `RunOnly`.
 
 **The whole finish (row 7).** It is applied to a run that is not finished, and it finishes that run in the same
 step, so it is applied at most once to a run however many leases the run is given. A run that is already finished
@@ -3922,14 +3964,48 @@ that it removes. Neither argument depends on how many leases a run was given.
 that the consumer can append what the collector still holds, or record the gap, in the event lane while the lease is
 live: after step 7 an append or a gap for this run is `StaleEpoch`. That order is the consumer's.
 
-**Deleting a run.** (Derived and to be confirmed by the lead: the contract was silent, and the independent review found
-that SQLite would leave an orphan row.) The usage and the result of a run belong to the run. An ordinary `delete` of a
-`Run` removes, in the same operation, the run's result row (the `results` row on SQLite; the result entry on the two
-references) and, on the references, its usage entry; on SQLite the usage columns go with the `runs` row. A delete that
-fails changes nothing of this. Totals are cumulative, as 1.0's `StateStats` are, and a delete subtracts nothing from
-them. Nothing else removes a result: pruning removes raw run output and never a result (decision 10 of the goal), and
-the run's lease, retry row and intents are not the delete's. So a result row always names a run, which is what `orch db
-verify` checks (T22). The adapters change only their delete of a `Run`; no signature changes. Case V14 shows it.
+**Deleting a run (ruled by the lead on 2026-11-29: option A of the review's issue I3).** Usage belongs to the `Run` row.
+A stored result belongs to the project and the run id: decision 10 of the goal keeps results (they are never pruned),
+and the reader that the port offers keeps a result readable after the run is deleted. G-1 governs the observations of a
+newly created row.
+
+| State in the caller's project | Usage read | Result read |
+|---|---|---|
+| A `Run` was deleted successfully after a finish stored a summary for it | `None` | `Some` of the original summary |
+| An ordinary `Run` is created under that same id | `Some` with all seven fields unknown | `Some` of the original summary |
+
+A lookup of a run that has no stored result is `None`, and a result of another project is never visible (every lookup is
+in `Caller.project`). Both pairs follow the table: the getters of a unit of work (`get_run_usage`, `get_run_result`) and
+the readers of a committed snapshot (`read_run_usage`, `read_run_result`). Project isolation, the handling of a transaction
+error and rollback are as for every other read and write of the port.
+
+- *What the deletion takes.* An ordinary `delete` of a `Run` (with the run's revision; a stale one is `StaleRevision` and
+  changes nothing) removes the run's usage in the same operation. On SQLite the seven usage columns are columns of the
+  `runs` row and go with it. On the memory fake and the file reference the run's usage entry is removed within the same
+  successful deletion, so that none of the three adapters shows the usage of a run that is gone, and none shows the old
+  usage under a re-created id. A delete that fails changes nothing.
+- *What it leaves.* The `results` row on SQLite and the result entry on the two references. Nothing else removes a
+  result in 1.1: pruning removes raw run output and never a result. The deletion also leaves every total, the run's
+  lease, its retry row and its intents. Totals are cumulative, as 1.0's `StateStats` are, and a delete subtracts nothing.
+- *No live `Run` is required to read a result.* `get_run_result` and `read_run_result` look the result up by project and
+  run id and do not ask whether the run exists, on any adapter. `get_run_usage` and `read_run_usage` keep the opposite
+  rule: `None` when the project has no such run.
+- *A result row may name no run.* So `orch db verify` (T22) must not require that a `results` row names a live run. The
+  export and the backup carry the rows as they are (T23); the import writes none (T21).
+- *The adapters change only their delete of a `Run`, and the two result readers.* No signature changes; no schema,
+  migration, domain type, claim, rotation, retry or intent changes. Case V14 shows the rule.
+
+*A run id used again after a deletion.* The port does not forbid creating a `Run` under the id of a deleted one, and
+the table above says what such a row reads before any finish. The rule for a later finish follows from rows the lead has
+already ruled: a finish of the new run is the whole finish of row 7, whose step 3 keeps a result that the id already
+has (first writer wins). So the finish commits and answers `Finished`, every other step applies and the totals add, and
+the stored result stays the earlier summary: the new run reads the earlier run's summary, and on SQLite the earlier
+row's task, goal and time with it. Nothing replaces a retained result. The consumer never meets this: the engine's run ids are random (`IdGenerator`), and
+the 1.0 `RunStore` has no way to delete a run. **Open (the lead):** whether a finish that finds a result already stored
+for a different life of its run id should instead be refused before any write, or should replace the row. A refusal needs
+a named error, its own place in the classification, and the consumer's answer for it ("A spooled finish and its errors
+(R129)"); a replacement contradicts the retention that this ruling keeps. The text keeps first-writer-wins, and the
+test that fixes it is conditional on the choice (V14).
 
 **Field mapping.** The two gaps that this table first marked as held, G-1 and G-2, are ruled; the rulings follow the table.
 
@@ -3950,16 +4026,28 @@ The usage, result and totals entries of the file reference are new members of it
 default so that an existing document still loads, as `allocations` was added. The file reference is a test reference
 (R17), and its layout is not a product format.
 
-**Where the totals come from.** (Derived and to be confirmed with the owners of T12 and T21: the contract named the nine
-totals and did not say what feeds them.) The five token members of `TotalsDelta` are the counts of the same finish's
-`usage`, member for member, and are `None` where the usage is unknown. The 1.0 record `Run.tokens`, which has no unknown,
-never feeds them: it feeds the run's detail and `tokens_total`, and, as in 1.0, the agent's `tokens_used` (the engine adds
-`Run.tokens.total` to the stored value in the `agent.next` it passes). A token total is therefore `None` until some
-finish reports that count, and 1.0's totals arrive under the same names with the importer (T21). No `total:tokens_total`
-counter exists: 1.0 recomputes `StateStats.total_tokens.total` as input plus output plus reasoning (cache counts
-excluded), and a reader that wants that figure computes it from the stored counts in the same way. `orch db verify`
-(T22) does not compare a total with a sum over the run rows: an imported run holds no usage, and the totals include
-1.0's history.
+**Where the totals come from (ruled by the lead on 2026-11-29: the review's issue I5).** The five token members of
+`TotalsDelta` are the counts of the same finish's `usage`, member for member, and are `None` where that usage is unknown.
+The boundaries of the ruling:
+
+- *Once, by the whole finish.* The deltas are added by step 8 of the whole finish (row 7) and by no other answer. A
+  stale-epoch finish (`RunOnly`) and a release-only finish (`ReleasedOnly`) may fill unknown usage fields of the run's
+  row and add nothing to any total. So a total is not the sum of the usage that the run rows hold, and a replay adds
+  nothing.
+- *Unknown and zero stay apart, per run and in the totals.* A `None` delta creates no row and changes none. A reported
+  zero adds 0 and creates the row, so a token total reads `None` until some finish reports that count and `Some` from
+  then on.
+- *`Run.tokens` is another record and keeps its uses.* The 1.0 record `Run.tokens`, which has no unknown, never feeds
+  the five totals: it feeds the run's detail and `tokens_total` (the existing projection, unchanged by the ruling) and, as
+  in 1.0, the agent's `tokens_used` (the engine adds `Run.tokens.total` to the stored value in the `agent.next` it
+  passes). The two records may differ and no rule makes one imply the other.
+- *Storage applies the delta it is given.* The engine builds it from `usage`; storage does not compare it with `usage`,
+  which is a consumer rule that storage cannot enforce, as the ADR lists.
+- *Names stay a proposal (G-4).* 1.0's totals arrive under the same nine names with the importer (T21), which owns the
+  naming. No `total:tokens_total` counter exists: 1.0 recomputes `StateStats.total_tokens.total` as input plus output
+  plus reasoning (cache counts excluded), and a reader that wants that figure computes it from the stored counts in the
+  same way. `orch db verify` (T22) does not compare a total with a sum over the run rows: an imported run holds no usage,
+  and the totals include 1.0's history.
 
 **Rulings and recorded gaps.** G-1 and G-2 were returned to the lead with option A recommended; the lead ruled both A on
 2026-11-29. Neither needs a migration, and the signatures above held under every option.
@@ -4075,9 +4163,13 @@ result and total of the project. The write entry has a suite of its own, below t
 | `finish_keeps_unknown_usage_distinct_from_zero` | V9: each of the seven fields as unknown, as zero or empty where that is a value, and as a value; equal after a read and after a reopen. The five token counts with a mix of NULL, 0 and nonzero values also survive an ordinary update of the run, one that changes `Run.tokens` included, and a `move_to_end` (gap G-1). A blank `model` is stored as given and is not filled by a later finish |
 | `finish_retry_is_first_wins_and_needs_a_retrying_task` | V10 |
 | `finish_totals_add_once_and_keep_unreported_tokens_absent` | V11: two finishes, a replay between them, a counter at its ceiling |
-| `finish_refuses_a_malformed_request_before_any_write` | V12: each malformed shape, the workspace intent for a task id of 129 bytes and for one with a byte outside the intent alphabet (row 5a), a result for a run id of 65,537 bytes (only where the allocation admits an id that long), and each over-long text. A summary of 65,536 bytes is accepted and one of 65,537 is refused; so is a summary of 65,535 bytes followed by a three-byte character, which is never cut (gap G-2). Every refusal leaves every table as it was |
+| `finish_refuses_a_malformed_request_before_any_write` | V12: each malformed shape, the workspace intent for a task id of 129 bytes and for one with a byte outside the intent alphabet (row 5a), a result for a run id and, separately, for a claim's task id of 65,537 bytes, which the allocation admits on every adapter (row 5a; the same ids of 65,536 bytes store the result, and with no result 65,537 is accepted), and each over-long text. A summary of 65,536 bytes is accepted and one of 65,537 is refused; so is a summary of 65,535 bytes followed by a three-byte character, which is never cut (gap G-2). Every refusal leaves every table as it was |
 | `finish_done_and_review_and_failed_tasks_are_stored_as_given` | V13: each next status; a task or an agent that no longer exists |
-| `delete_of_a_finished_run_takes_its_result_and_usage_and_no_total` | V14: after a finish with a result, an ordinary `delete` of the run leaves no result and no usage (`read_run_result` and `read_run_usage` answer `None`, and on SQLite no `results` row remains), every total as the finish left it and the lease, retry row and intents as they were; a delete that fails leaves the result and usage |
+| `finish_run_deletion_reads_have_adapter_parity` | V14, on the three adapters side by side (see the note below the table): after a finish with a result and usage, a delete with a stale revision is `StaleRevision` and changes nothing; the delete with the run's revision leaves, in the same unit of work and then in a committed snapshot, usage `None`, the result `Some` of the original summary and every total as the finish left it; the same result read in another project is `None`; an ordinary `Run` created under the same id then reads usage `Some` with seven unknown fields and the original result, in both ways; a reopen of the file reference and of SQLite reads the same. On SQLite the `results` row remains. The lease, retry row and intents are as they were. If the lead keeps first-writer-wins for an id used again ("Deleting a run"), it also allocates that id again, finishes it with another summary and reads the first one |
+
+V14 is not a case of `finish_suite`. It is one test of `crates/orch-infra/tests/sqlite_storage_bridge.rs`, which builds the
+memory fake, the file reference and SQLite in one body and drives each through the public port. So `finish_suite` keeps its
+13 cases (39 registrations), and the selection `-- finish_v2` runs those.
 
 SQLite alone, in `orch-infra`: `sqlite_finish_writes_its_native_columns_and_result_row` (the mapping above, column by
 column, and `tasks.landing_state`), `sqlite_finish_refusal_leaves_every_table_identical` (every row of every table,
@@ -4116,34 +4208,49 @@ of `unsafe_commit_failure_is_rolled_back_and_never_replays_callback`, through th
 reaches the entry and never `write` (a storage double that records which one it was called through). These tests change
 neither the ordinary entry's deadline nor the bounded admission.
 
-**A spooled finish and its errors (R129).** The spool record carries `project`, `run`, `lineage`, `epoch`, `status`,
-`finished_at`, an inline `result`, the `usage` and the last event number. It carries no `error`, no `error_kind` and no
-`Run.tokens`, which `RunOutcome` needs. (Derived and to be confirmed with the owner of T12; the spool's format is
-unchanged by this contract, and a record that carried them would be a change for R129's owner.) When the consumer builds
-the outcome of a replayed finish it takes those three from the run as stored in the same unit of work, so a replay does
-not erase what an earlier write kept; where nothing is stored they are absent. A finish that the unit answers with an
-error is judged as follows:
+**A spooled finish and its errors (R129; ruled by the lead on 2026-11-29: the review's issue I4).** The spool record
+carries `project`, `run`, `lineage`, `epoch`, `status`, `finished_at`, an inline `result`, the `usage` and the last event
+number. It carries no `error`, no `error_kind` and no `Run.tokens`, which `RunOutcome` needs, and its format is R129's
+and is not changed by this contract (a record that carried them would be a change for R129's owner). The ruling decides
+where those three come from. When the consumer builds the outcome of a replayed finish it takes them from the run as
+stored in the same unit of work, so a replay does not erase what an earlier write kept, and where the run holds none they
+are absent: no error, no error kind, no `Run.tokens`. The boundary is that nothing is rebuilt. If the original finish never
+committed, no spool record and no write ever held its error text, so the replayed finish ends the run with the spooled
+status and without that text, and the contract supplies no message or kind in its place. A finish that the unit answers
+with an error is judged as follows:
 
 | Answer | What the consumer does |
 |---|---|
-| `Err(InvalidFinish)`, `Err(InvalidIntent)`, `Err(Unrepresentable)` | Permanent: the same record fails at every delivery, because each names a defect of what the consumer built. It removes the spool file, counts it as R129 counts a damaged one and reports the defect. The run is then left to recovery's own path (R41), which ends it as one whose process is gone, so a doomed file is not retried at every start and the run is not left without an end |
+| `Err(InvalidFinish)`, `Err(InvalidIntent)`, `Err(Unrepresentable)` | Permanent, and a known outcome: the callback returned the error before any write and the unit rolled back. The same record fails at every delivery, because each names a defect of what the consumer built. It removes the spool file, counts it as R129 counts a damaged one and reports the defect. At a start the run is then judged by R41's own path, which ends it as one whose process is gone, so a doomed file is not retried at every start. In a running daemon see "Checked against R129 and R41" below |
 | `Refused(NotSupervisor)` | A defect of the wiring: the error propagates, the file stays and no other write is made in that unit |
 | `Refused(EarlierLineage)`, `Refused(UnknownRun)`, `Refused(NotTheClaim)` | The file is removed and counted |
 | `RunOnly`, `ReleasedOnly`, `Finished` | The file is removed after the commit |
+| An outcome of the commit that is not known (R128) | The file stays: it is the record from which the finish is repaired. The writer's fence holds, so the consumed callback is not replayed, and the producer reconciles the outcome against the database before it submits again. The next delivery is judged by this table on what the database then shows (a finish that did commit answers `RunOnly { Nothing }` and the file is removed) |
 | Any other error (`Backend`, `StaleRevision`, `CounterExhausted`) | The file stays and the error is reported; none is retried more often than R128's intervals |
+
+The first row is reached only by the callback's own return, never by a failed or unknown commit, which belong to the two
+rows that keep the file.
+
+*Checked against R129 and R41.* R129 removes a file after its commit and, at a start, one that names no unfinished run,
+carries another lineage or fails its check. The removal of a file for `Refused(NotTheClaim)` or for a permanent error is an
+addition to that list that R129's row does not state; this contract does not edit that row, and its owner adds the two
+cases when the consumer lands (open point 2). R41 judges a run at every start, after it applies the run's spooled finish,
+so a permanent refusal found at a start leaves the run to that judgement. In a daemon that is already running, R41 does
+not act until the next start: a run whose finish is permanently refused keeps its unfinished status and its lease until
+then. What should end such a run at once (the consumer's own failure path, an operator action, or waiting for a restart) is
+not decided here and is open point 2.
 
 **What this does not establish.** The engine's R36 tests (`transactions::finish_run_is_all_or_nothing`,
 `::finish_with_a_stale_epoch_changes_only_the_run`, `::finish_with_an_earlier_lineage_changes_no_row`) stay the
 consumer's and are not replaced by the suite above. The consumer also owns everything outside the transaction: the
 collector's flush or gap before the release, the verification of a blob before it is named, the spool's write, retry
-and removal (R129), recovery before admission, and what it does with each answer (the spooled finish of a `Refused(EarlierLineage)`,
-`Refused(UnknownRun)` or `Refused(NotTheClaim)` is removed and counted, that of a `RunOnly` or a `ReleasedOnly` is
-removed, and a
-`Refused(NotSupervisor)` is a defect of the wiring). It must return the error of a failed
-finish, or perform no other write in that unit of work, so that a refusal leaves no row changed. It owes two tests of its
-own beside R36's three: that the finish is submitted through the daemon-owned write entry, and that it bounds a summary
-at a character boundary to 65,536 bytes before it builds the spool record, so that `FinishResult::Blob` is never produced
-in 1.1. A storage test, this
+and removal (R129), recovery before admission, and what it does with each answer (the table of "A spooled finish and its
+errors (R129)"). It must return the error of a failed finish, or perform no other write in that unit of work, so that a
+refusal leaves no row changed. It owes four tests of its own beside R36's three: that the finish is submitted through the
+daemon-owned write entry; that it bounds a summary at a character boundary to 65,536 bytes before it builds the spool
+record, so that `FinishResult::Blob` is never produced in 1.1; that the outcome of a replayed finish takes `error`,
+`error_kind` and `Run.tokens` from the stored run, present and absent, and from nothing else; and that the spool file is
+removed for each permanent error and kept for an unknown outcome of the commit. A storage test, this
 text and a task's status are not the consumer's acceptance, and every first-use and activation hold of T12 and T24
 stays.
 
