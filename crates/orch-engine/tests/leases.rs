@@ -16,6 +16,32 @@ use orch_infra::{
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
+// Concrete file creation belongs to the composition fixture, outside services.
+fn anonymous_retry_files(
+    directory: &ConfinedDir,
+    attempts: usize,
+) -> orch_core::store::retries::stream::Result<[Option<std::fs::File>; 10]> {
+    use orch_core::store::retries::stream::RetryStreamError;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
+    let backend = |error| {
+        RetryStreamError::Store(orch_core::store::StoreError::Backend(
+            orch_core::Error::other(format!("retry diagnostic spool: {error}")),
+        ))
+    };
+    let mut files = std::array::from_fn(|_| None);
+    for slot in files.iter_mut().take(attempts) {
+        let number = NEXT_FILE
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .map_err(|_| RetryStreamError::Resource)?;
+        let name = format!("retry-read-{}-{number}", std::process::id());
+        let file = directory.create_file(&name).map_err(backend)?;
+        directory.remove_file(&name).map_err(backend)?;
+        *slot = Some(file);
+    }
+    Ok(files)
+}
+
 fn caller() -> Caller {
     Caller {
         project: "synthetic".into(),
@@ -83,9 +109,10 @@ async fn bounded_file_consumer_walks_limit_1000_on_four_adapters_with_retained_l
         let mut total = 0;
         let mut pages = 0;
         loop {
+            let spool = directory.clone();
             let (page, output, effective) = retry_diagnostics::read_retry_diagnostics(
                 view.as_ref(),
-                directory.clone(),
+                move |count| anonymous_retry_files(&spool, count),
                 cursor.as_ref(),
                 limit,
                 CancellationToken::new(),

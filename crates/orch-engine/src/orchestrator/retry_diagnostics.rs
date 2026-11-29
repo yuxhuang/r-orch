@@ -10,14 +10,10 @@ use orch_core::{
         retries::{RetryCursor, check_limit, stream::*},
     },
 };
-use orch_infra::data_dir::confined::ConfinedDir;
 use std::{
     fs::File,
     io::{Seek, Write},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -25,7 +21,6 @@ use super::retry_page_recovery::recover_retry_page;
 
 // 1000,500,250,125,62,31,15,7,3,1: the frozen maximum takes ten attempts.
 const MAX_ATTEMPTS: usize = 10;
-static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
 
 fn backend(error: impl std::fmt::Display) -> RetryStreamError {
     StoreError::Backend(Error::other(format!("retry diagnostic spool: {error}"))).into()
@@ -104,30 +99,13 @@ impl RetryTextSink for Sink {
     }
 }
 
-fn anonymous_files(
-    directory: &ConfinedDir,
-    attempts: usize,
-) -> Result<[Option<File>; MAX_ATTEMPTS]> {
-    let mut files = std::array::from_fn(|_| None);
-    for slot in files.iter_mut().take(attempts) {
-        let number = NEXT_FILE
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-            .map_err(|_| RetryStreamError::Resource)?;
-        // Only daemon-generated names enter this descriptor-confined directory.
-        let name = format!("retry-read-{}-{number}", std::process::id());
-        let file = directory.create_file(&name).map_err(backend)?;
-        // Unlink BEFORE any diagnostic is written. Aborted futures and workers
-        // can retain descriptors, but no name can expose provisional bytes.
-        directory.remove_file(&name).map_err(backend)?;
-        *slot = Some(file);
-    }
-    Ok(files)
-}
-
 /// Read a verified page without retaining diagnostic payload in memory.
 ///
-/// The caller supplies a daemon-owned confined scratch directory, never an id
-/// or stored path. At most ten anonymous descriptors exist per in-flight call.
+/// The caller supplies a factory for the requested number of anonymous file
+/// handles. Trusted composition acquires private confined scratch and admission
+/// before queuing this call; neither ids nor stored paths select its files.
+/// The factory returns exactly the requested number of usable anonymous
+/// handles; at most ten descriptors exist per in-flight call.
 /// File creation and final rewind run on blocking tasks; synchronous callbacks
 /// write directly on the adapter's blocking worker with backpressure. Failed
 /// attempts close their owners before reuse. If a worker outlives cancellation,
@@ -135,23 +113,30 @@ fn anonymous_files(
 ///
 /// The returned file contains ONLY the successful page, including its framing;
 /// it escapes only after final adapter verification and cancellation checks.
+/// Framing is a 28-byte little-endian header (u64 task byte length, u32 attempt,
+/// i64 deadline, u64 diagnostic byte length), followed by task bytes and the
+/// diagnostic. Records are concatenated without padding.
 /// `after` is borrowed and never advanced here. The caller must keep the returned
 /// effective limit for later pages, and publish or act only on successful output.
 /// This is transient scratch, not the durable R129 finish spool.
-pub(super) async fn read_retry_diagnostics<R: RetryTextRead + ?Sized>(
+pub(super) async fn read_retry_diagnostics<R, F>(
     snapshot: &R,
-    directory: Arc<ConfinedDir>,
+    fresh: F,
     after: Option<&RetryCursor>,
     limit: usize,
     cancellation: CancellationToken,
-) -> Result<(RetryTextPage, File, usize)> {
+) -> Result<(RetryTextPage, File, usize)>
+where
+    R: RetryTextRead + ?Sized,
+    F: FnOnce(usize) -> Result<[Option<File>; MAX_ATTEMPTS]> + Send + 'static,
+{
     check_limit(limit)?;
     if let Some(after) = after {
         after.validate()?;
     }
     check_cancel(&cancellation)?;
     let attempts = usize::BITS as usize - limit.leading_zeros() as usize;
-    let mut files = tokio::task::spawn_blocking(move || anonymous_files(&directory, attempts))
+    let mut files = tokio::task::spawn_blocking(move || fresh(attempts))
         .await
         .map_err(backend)??
         .into_iter()
@@ -176,14 +161,14 @@ pub(super) async fn read_retry_diagnostics<R: RetryTextRead + ?Sized>(
             ))
         })
         .await?;
-    let expected = page.clone();
+    let expected = (page.rows, page.bytes);
     let file = tokio::task::spawn_blocking(move || {
         let mutex = Arc::try_unwrap(output).map_err(|_| RetryStreamError::Resource)?;
         let mut output = mutex.into_inner().unwrap_or_else(|e| e.into_inner());
         if output.failed
             || output.remaining != 0
-            || output.rows != expected.rows
-            || output.bytes != expected.bytes
+            || output.rows != expected.0
+            || output.bytes != expected.1
         {
             return Err(RetryStreamError::Corrupt);
         }
@@ -201,9 +186,52 @@ mod tests {
     use super::*;
     use async_trait::async_trait;
     use orch_core::store::{StoreError, retries::RetryCursor};
-    use orch_infra::data_dir::confined::ConfinedDir;
     use std::sync::{Arc, Mutex};
     use tokio_util::sync::CancellationToken;
+
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
+
+    fn anonymous_files(
+        directory: &std::path::Path,
+        attempts: usize,
+    ) -> Result<[Option<File>; MAX_ATTEMPTS]> {
+        let mut files = std::array::from_fn(|_| None);
+        for slot in files.iter_mut().take(attempts) {
+            let number = NEXT_FILE
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                .map_err(|_| RetryStreamError::Resource)?;
+            let path = directory.join(format!("retry-read-{}-{number}", std::process::id()));
+            let mut options = std::fs::OpenOptions::new();
+            options.create_new(true).read(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let file = options.open(&path).map_err(backend)?;
+            std::fs::remove_file(path).map_err(backend)?;
+            *slot = Some(file);
+        }
+        Ok(files)
+    }
+
+    async fn read_retry_diagnostics<R: RetryTextRead + ?Sized>(
+        snapshot: &R,
+        directory: Arc<std::path::PathBuf>,
+        after: Option<&RetryCursor>,
+        limit: usize,
+        token: CancellationToken,
+    ) -> Result<(RetryTextPage, File, usize)> {
+        super::read_retry_diagnostics(
+            snapshot,
+            move |count| anonymous_files(&directory, count),
+            after,
+            limit,
+            token,
+        )
+        .await
+    }
 
     #[derive(Clone, Copy)]
     enum Fault {
@@ -212,6 +240,14 @@ mod tests {
         Backend,
         Corrupt,
         Cancelled,
+        UntilOne,
+        AlwaysResource,
+        Short,
+        WrongRows,
+        WrongBytes,
+        Swallowed,
+        MidRow,
+        Window,
     }
     struct Reader {
         fault: Fault,
@@ -237,13 +273,39 @@ mod tests {
                     task: "synthetic",
                     attempt: 2,
                     due_at: 8,
-                    bytes: 3,
+                    bytes: match self.fault {
+                        Fault::Short | Fault::MidRow => 6,
+                        Fault::Window => 65_537,
+                        _ => 3,
+                    },
                 },
                 &admission,
             )?;
-            sink.write(b"abc", &admission)?;
+            match self.fault {
+                Fault::Swallowed => {
+                    let _ = sink.write(b"abcd", &admission);
+                    sink.write(b"abc", &admission)?;
+                }
+                Fault::Window => sink.write(&vec![b'x'; 65_537], &admission)?,
+                Fault::MidRow => {
+                    sink.write(b"abc", &admission)?;
+                    sink.begin(
+                        RetryTextRow {
+                            task: "second",
+                            attempt: 1,
+                            due_at: 9,
+                            bytes: 3,
+                        },
+                        &admission,
+                    )?;
+                    sink.write(b"abc", &admission)?;
+                }
+                _ => sink.write(b"abc", &admission)?,
+            }
             match self.fault {
                 Fault::Resource if limit > 125 => return Err(RetryStreamError::Resource),
+                Fault::UntilOne if limit > 1 => return Err(RetryStreamError::Resource),
+                Fault::AlwaysResource => return Err(RetryStreamError::Resource),
                 Fault::Backend => {
                     return Err(StoreError::Backend(orch_core::Error::other(
                         "synthetic backend detail",
@@ -258,8 +320,17 @@ mod tests {
                 _ => {}
             }
             Ok(RetryTextPage {
-                rows: 1,
-                bytes: 3,
+                rows: match self.fault {
+                    Fault::WrongRows | Fault::MidRow => 2,
+                    _ => 1,
+                },
+                bytes: match self.fault {
+                    Fault::WrongBytes => 4,
+                    Fault::Short => 6,
+                    Fault::MidRow => 9,
+                    Fault::Window => 65_537,
+                    _ => 3,
+                },
                 next: Some(RetryCursor {
                     due_at: 8,
                     task: "synthetic".into(),
@@ -273,9 +344,9 @@ mod tests {
             task: "committed".into(),
         }
     }
-    fn fixture() -> (tempfile::TempDir, Arc<ConfinedDir>) {
+    fn fixture() -> (tempfile::TempDir, Arc<std::path::PathBuf>) {
         let tmp = tempfile::tempdir().unwrap();
-        let dir = Arc::new(ConfinedDir::open(tmp.path()).unwrap());
+        let dir = Arc::new(tmp.path().to_owned());
         (tmp, dir)
     }
     #[tokio::test]
@@ -437,13 +508,184 @@ mod tests {
             _ = reader.started.notified() => {},
             result = &mut pending => panic!("unexpected early completion: {:?}", result.err()),
         }
+        #[cfg(target_os = "linux")]
+        assert_eq!(spool_descriptors(tmp.path()), 10);
         drop(pending);
+        #[cfg(target_os = "linux")]
+        assert_eq!(spool_descriptors(tmp.path()), 1);
         assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
         *reader.release.0.lock().unwrap() = true;
         reader.release.1.notify_one();
         tokio::time::timeout(std::time::Duration::from_secs(5), reader.ended.notified())
             .await
             .unwrap();
+        #[cfg(target_os = "linux")]
+        assert_eq!(spool_descriptors(tmp.path()), 0);
         assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+    }
+    #[cfg(target_os = "linux")]
+    fn spool_descriptors(root: &std::path::Path) -> usize {
+        std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+            .filter(|path| {
+                path.parent() == Some(root)
+                    && path
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with("retry-read-")
+            })
+            .count()
+    }
+
+    #[tokio::test]
+    async fn consuming_call_reaches_one_and_all_resource_is_terminal_without_leaks() {
+        for initial in [1usize, 2, 3, 1000] {
+            for fault in [Fault::UntilOne, Fault::AlwaysResource] {
+                let (tmp, dir) = fixture();
+                let depth = usize::BITS as usize - initial.leading_zeros() as usize;
+                let reader = Reader {
+                    fault,
+                    calls: Mutex::new(vec![]),
+                    max_calls: depth,
+                };
+                let result = read_retry_diagnostics(
+                    &reader,
+                    dir,
+                    Some(&cursor()),
+                    initial,
+                    CancellationToken::new(),
+                )
+                .await;
+                if matches!(fault, Fault::UntilOne) {
+                    let (_, file, effective) = result.unwrap();
+                    assert_eq!(effective, 1);
+                    #[cfg(target_os = "linux")]
+                    {
+                        use std::os::unix::fs::MetadataExt;
+                        assert_eq!(file.metadata().unwrap().nlink(), 0);
+                        assert_eq!(spool_descriptors(tmp.path()), 1);
+                    }
+                    drop(file);
+                } else {
+                    assert!(matches!(result, Err(RetryStreamError::Resource)));
+                }
+                let mut expected = vec![];
+                let mut limit = initial;
+                loop {
+                    expected.push((Some(cursor()), limit));
+                    if limit == 1 {
+                        break;
+                    }
+                    limit /= 2;
+                }
+                assert_eq!(*reader.calls.lock().unwrap(), expected);
+                #[cfg(target_os = "linux")]
+                assert_eq!(spool_descriptors(tmp.path()), 0);
+                assert!(std::fs::read_dir(tmp.path()).unwrap().next().is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn consuming_call_refuses_short_mismatched_or_swallowed_callback_output() {
+        for fault in [
+            Fault::Short,
+            Fault::WrongRows,
+            Fault::WrongBytes,
+            Fault::Swallowed,
+            Fault::MidRow,
+            Fault::Window,
+        ] {
+            let (tmp, dir) = fixture();
+            let reader = Reader {
+                fault,
+                calls: Mutex::new(vec![]),
+                max_calls: 1,
+            };
+            let result = read_retry_diagnostics(
+                &reader,
+                dir,
+                Some(&cursor()),
+                1000,
+                CancellationToken::new(),
+            )
+            .await;
+            assert!(matches!(result, Err(RetryStreamError::Corrupt)));
+            assert_eq!(*reader.calls.lock().unwrap(), vec![(Some(cursor()), 1000)]);
+            #[cfg(target_os = "linux")]
+            assert_eq!(spool_descriptors(tmp.path()), 0);
+        }
+    }
+
+    fn direct_sink(file: File, token: CancellationToken) -> Sink {
+        Sink {
+            output: Arc::new(Mutex::new(Output {
+                file,
+                remaining: 0,
+                rows: 0,
+                bytes: 0,
+                failed: false,
+            })),
+            cancellation: token,
+        }
+    }
+
+    #[test]
+    fn spool_write_error_stays_backend_and_latches_failure() {
+        let (tmp, _) = fixture();
+        let path = tmp.path().join("synthetic");
+        std::fs::write(&path, b"").unwrap();
+        // A synthetic read-only descriptor makes write fail on every uid;
+        // no chmod assumptions, process limits or special devices are used.
+        let mut sink = direct_sink(File::open(path).unwrap(), CancellationToken::new());
+        let admission = RetryStreamAdmission::new(64);
+        let result = sink.begin(
+            RetryTextRow {
+                task: "synthetic",
+                attempt: 1,
+                due_at: 0,
+                bytes: 3,
+            },
+            &admission,
+        );
+        assert!(matches!(
+            result,
+            Err(RetryStreamError::Store(StoreError::Backend(_)))
+        ));
+        assert!(matches!(
+            sink.write(b"", &admission),
+            Err(RetryStreamError::Corrupt)
+        ));
+    }
+
+    #[test]
+    fn sink_refuses_callbacks_after_cancellation() {
+        let (_tmp, dir) = fixture();
+        let mut files = anonymous_files(&dir, 1).unwrap();
+        let token = CancellationToken::new();
+        let mut sink = direct_sink(files[0].take().unwrap(), token.clone());
+        let admission = RetryStreamAdmission::new(64);
+        sink.begin(
+            RetryTextRow {
+                task: "synthetic",
+                attempt: 1,
+                due_at: 0,
+                bytes: 3,
+            },
+            &admission,
+        )
+        .unwrap();
+        let before = sink.output.lock().unwrap().file.metadata().unwrap().len();
+        token.cancel();
+        assert!(matches!(
+            sink.write(b"abc", &admission),
+            Err(RetryStreamError::Cancelled)
+        ));
+        assert_eq!(
+            sink.output.lock().unwrap().file.metadata().unwrap().len(),
+            before
+        );
     }
 }
