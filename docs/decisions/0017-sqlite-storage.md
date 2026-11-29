@@ -1027,7 +1027,7 @@ across a crash, lists that do not load everything, and a retried request that ru
   root and the prefix is not exempt (spec open point H8). Shared mode is not affected. Whether the prefix may be trusted as
   the project root is trusted is a decision for the owner.
 - A failed or interrupted fill can cost the contents of a non-empty same-user substitute at the workspace path (residual 6,
-  accepted by the owner on 2026-11-29 on escalation 14). Nothing in 1.1 prevents, detects or undoes it. The creation and fill
-  of a new directory by Git is not held on that account. The integration hold on the workspace implementation, with all its
+  accepted by the owner on 2026-11-29 on escalation 14). Nothing in 1.1 prevents, undoes or detects it before it happens; the post-command
+  checks can detect it after the event. The creation and fill of a new directory by Git is not held on that account. The integration hold on the workspace implementation, with all its
   release evidence, and every process, first-use, qualification, activation and publication gate stand as before, and the
   owner's acceptance of the residual is not release evidence.

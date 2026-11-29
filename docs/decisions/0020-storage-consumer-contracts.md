@@ -334,7 +334,7 @@ reference conformance reconciliation (#196) landed and #130 closed:
      conservative: SQLite's charge of eight times the encoded document plus the task key plus 4,096 bytes is kept, as are the
      64 MiB shared counter, the 65,536-byte window and the whole text. The reviewer's probe showed what that costs: 1,000
      synthetic inline rows of 65,536 bytes are served on the file reference and refused with `Resource` on SQLite at limits
-     128, 200 and 1,000, while limit 126 succeeds (127 was not probed; the producer's proof below measured limit 125 served). The reviewer's alternative, a charge close to the decoded
+     128, 200 and 1,000, while limit 126 succeeds (127 was not probed; the producer's proof below observed limit 125 served at `e05b4d0a7` on Linux). The reviewer's alternative, a charge close to the decoded
      footprint, is not adopted here: this follow-up retains the conservative admission, and the controller's acceptance of that choice is still pending. The review's other
      option, a stated recovery for a refused page, is what this bullet records. The contract is therefore the consumer's, and the port does not retry. A `Resource`, and only a `Resource`, permits a call
      again with `floor(limit / 2)` on the same snapshot and the unchanged cursor, with a fresh provisional sink each time.
@@ -343,13 +343,15 @@ reference conformance reconciliation (#196) landed and #130 closed:
      `1 + floor(log2(limit))` attempts, 10 for 1,000), and is returned as `Resource`. Every other error, `Cancelled`
      included, propagates at once. The full statement is the spec's "Recovering from `Resource`" under "Bounded read of a
      retry's text". Its proof is two tests of the public matrix `retry_stream.rs`, each on the four
-     registrations (the plan's "Bounded retry text read"; 12 passed, 0 failed in the producer's run). The first,
+     registrations (the plan's "Bounded retry text read"; 12 passed, 0 failed on Linux at `e05b4d0a7`, in the producer's run and again in the independent review). The first,
      `all_adapters_limit_1000_large_inline_bounded_resource_recovery`, seeds 1,001 inline rows of 65,536 bytes (the extra
      row forces a cursor even where 1,000 is admitted) and shows a successful full traversal by bounded reduction: the memory
      fake, its disk-backed form and the file reference serve limit 1,000, and SQLite refuses 1,000, 500 and 250 and then serves
-     limit 125, which is measured. It does not require one attempt to succeed at 1,000 on any adapter. The second,
+     limit 125. That sequence is an observation at `e05b4d0a7` on Linux, printed by the test and not asserted by it, so a safe
+     admission improvement may change it without failing the test. The test does not require one attempt to succeed at
+     1,000 on any adapter. The second,
      `all_adapters_resource_recovery_discards_provisional_page_and_stops_at_one`, injects a sink `Resource` after bytes have
-     been delivered, replays 8 then 4 from the unchanged cursor, shows a terminal `Resource` at limit 1 after 1,000, 500, 250,
+     been delivered (which proves recovery on every adapter whatever it admits), replays 8 then 4 from the unchanged cursor, shows a terminal `Resource` at limit 1 after 1,000, 500, 250,
      125, 62, 31, 15, 7, 3, 1 on all four, and then reads healthily at limit 1 from the same cursor and snapshot. Both loops
      are the tests' own and stand for the consumer. No production code implements the policy and no consumer exists, so this
      records a contract and its producer proof and releases nothing; the consumer's own implementation and proof, and the

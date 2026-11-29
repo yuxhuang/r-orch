@@ -728,7 +728,7 @@ pub trait BlobStore: Send + Sync {
   the existing retirement rules still apply (expiry, a panic of the read operation, a fresh fatal or native SQL error, and
   a disk fault, below), and a later call on a retired snapshot fails with `Store(Backend)`. The signatures above do not
   change. The producer's public matrix shows the policy on a test-side loop on all four registrations
-  (`all_adapters_limit_1000_large_inline_bounded_resource_recovery`: 1,001 inline rows, SQLite serves a page of 125;
+  (`all_adapters_limit_1000_large_inline_bounded_resource_recovery`: 1,001 inline rows; at `e05b4d0a7` on Linux SQLite was observed to serve a page of 125, which the test does not assert;
   `all_adapters_resource_recovery_discards_provisional_page_and_stops_at_one`: a sink `Resource` after bytes, 8 then 4, and
   a terminal `Resource` at limit 1 after 1,000 down to 1). No production consumer implements the policy yet, and the
   consumer's own proof and the controller's acceptance are owed.
