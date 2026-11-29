@@ -601,7 +601,9 @@ across a crash, lists that do not load everything, and a retried request that ru
     start identity is recorded in the run: an amendment of 2026-11-29 (the lead's decision, task tsk_tlBG6Jd, option A)
     gives the `Run` an optional `process_start`, a member of its authoritative detail beside `pid`, and `runs.local`
     derives the same member beside `pid`. The held producer supplies it as opaque text of 1 to 256 bytes without a control
-    character, and the storage keeps its exact representation and validates it when it decodes it. A lease fences the
+    character (the bound and the character rule are proposed here: the spec's open point 1 of "The start identity of a
+    process" has the format owner and the held-core owner agree on them before either freezes), and the storage keeps its
+    exact representation and validates it when it decodes it. A lease fences the
     operation and can expire or disappear while the run survives, so a column of `leases` would lose the identity; a table
     keyed by run would copy the run's association and add a consistency check; the JSON projection that exists takes the
     member, so migration 004 is not edited. The second transaction records the pid and the identity together and a pid
@@ -609,7 +611,9 @@ across a crash, lists that do not load everything, and a retried request that ru
     stored-data error. An identity that is absent (a run from before the amendment, or an import) is unknown, is
     preserved as absent through every round trip, and is never made up from a pid, a clock or a later observation. R41,
     R96, R100 and `process.stop` treat a pid as the recorded child, or signal it, only with a verified matching identity
-    and the run or lease authority that each requires; a pid with no identity is not alive and is never signalled. The
+    and the run or lease authority that each requires; a pid with no identity is not alive and is never signalled (the
+    spec states this as the reading of "a verified matching identity" that the lifecycle owner confirms, open reading 3
+    of "The start identity of a process"). The
     import keeps R105 and R119: values from a source are data, and a 1.0 directory has no identity to import. The
     mechanism is the producer's, under `unsafe_code = "forbid"`. The core port and its double, the producer in `orch-infra`, and the
     engine's consumer have separate owners, as decision 29's slices do. The decision releases the contract work only and
@@ -878,10 +882,20 @@ across a crash, lists that do not load everything, and a retried request that ru
   than that bound before it kills it; the RUNBOOK must say so, and no default of any service manager is
   relied on here. A checkpoint that keeps failing, a backlog that stays, and corruption seen by
   any connection are shown by `orch status` and `orch doctor` and are not attention items.
-- `orch-peer` is touched at the places decision 18 names, which the owner approved, and nowhere else.
+- `orch-peer` is touched at the places decision 18 names, which the owner approved, and at one more place, which is not
+  production code: the test module of `crates/orch-peer/src/worker.rs` builds a domain `Run` with every field named
+  (`terminal`, line 1865 at `bb11e1cfa`), and gains `process_start: None` (the next consequence). Nothing else of the
+  crate changes: no source, wire message or peer file, and no behaviour, so goal decision 15 is kept. That one edit is the
+  lead's bounded grant for the run format, not the owner's approval of decision 18; the owner is asked only if the owner
+  reads goal decision 15 as forbidding even a test initializer.
 - The `Run` type of `orch-domain` and the Run detail format gain one optional member, `process_start` (decision 30). Every
-  existing detail, `local` object and 1.0 file stays valid and byte-identical, and migration 004 is not edited. Struct
-  literals of `Run` across the crates need the new field, and each owner is asked before the format owner freezes. A run
+  existing detail, `local` object and 1.0 file stays valid and byte-identical, and migration 004 is not edited. `Run` has
+  no `Default`, so each literal of it that names every field needs the new member. `git grep -wF 'Run {' -- '*.rs'` at
+  `bb11e1cfa` finds 129 lines in 52 files in eight crates and `xtask`, and 18 of them are such literals: one in
+  `orch-domain`'s own test and 17 elsewhere (`orch-cli`, `orch-core`, `orch-engine`, `orch-peer`, `orch-tui` and `xtask`;
+  two of them production code in `orch-engine`); the spec's *Compatibility* gives the split. The format owner adds exactly
+  `process_start: None` to those 17 under the lead's bounded grant (task tsk_-Csmo1N), so the owners are not asked one by
+  one, and every other change in those files stays with them. A run
   that records a pid and no identity (one from before the amendment, or an import) is ended at recovery without a signal,
   and a process of which no identity was ever recorded is neither stopped nor seen by the restore guard.
 - Files in the data directory can no longer be found by an id with `ls`: an event file (which exists only

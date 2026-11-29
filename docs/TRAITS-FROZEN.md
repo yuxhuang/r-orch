@@ -1179,7 +1179,9 @@ below until the T12 process slice lands, and that slice may change a spelling on
 pub struct ProcessIdentity { pub pid: u32, pub start: ProcessStart }
 pub struct ProcessStart(/* opaque text; Clone, Debug, Eq, Hash */);
 impl ProcessStart { pub fn as_str(&self) -> &str; pub fn from_recorded(text: &str) -> Result<Self>; }
-// The text is 1 to 256 UTF-8 bytes with no control character (U+0000..U+001F, U+007F..U+009F). `from_recorded` refuses any
+// The text is 1 to 256 UTF-8 bytes with no control character (U+0000..U+001F, U+007F..U+009F). The bound and the character
+// rule are proposed, not yet agreed: the spec's open point 1 of "The start identity of a process" has the format owner and
+// the held-core owner confirm them before either freezes. `from_recorded` refuses any
 // other text and keeps a valid one unchanged: no trim, no case fold, no normalisation. `as_str` returns what it holds. The
 // producer builds a `ProcessStart` through the same rule, and the Run record stores the text exactly (rule 11).
 

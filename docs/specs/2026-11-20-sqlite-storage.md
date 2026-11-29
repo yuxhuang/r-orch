@@ -342,12 +342,20 @@ The revision that carries this paragraph records the lead's decision of 2026-11-
 tsk_tlBG6Jd, option A). It decides it: a `Run` gains an optional `process_start`, next to `pid` in the run's detail, and
 `runs.local` derives the same member beside `pid`. It adds the subsection "The start identity of a process" to "Held
 process start"; amends R41, R96, R100, R105, R142 and R146 and the `process.start` and `process.stop` rows of
-"Transactions and intents"; and changes the "Run local" bullet, the Run row of the field order and the projection
-table of "Entity format v1 (SQLite)". It adds no table, no column and no migration, and it does not edit migration
+"Transactions and intents"; changes difference 3 of "Schema for 1.1", the "Run" column note, the field order of the
+Run, its rule for `null`, the "Run local" bullet and open item 2 of "Entity format v1 (SQLite)", and the import bullet
+"Nothing outside the database" of "Import rules". It adds no table, no column and no migration, and it does not edit migration
 004. It changes no code and no stored data, and it releases nothing: no first-use or acceptance hold of T12 moves, and
 nothing that the amendment names is built (the format owner is task tsk_LZpVyfa, the lifecycle task tsk_FR3Fb2w).
 Five readings that the decision does not spell out are listed as open in the subsection ("The start identity of a
 process", "Open"). No independent review had read this revision when it was written.
+
+A later correction of the same day (the fact check of task tsk_TNMq5TK, finding M1) replaces the census of `Run` struct
+literals in that subsection's *Compatibility* with an exact search and its split, names the one `orch-peer` test literal
+and the lead's bounded grant that covers it, and adds a row for it to "orch-peer". It also carries three minor findings of
+that check: the proposed status of the 256-byte rule and of "a pid with no identity is not alive" now shows in ADR 0017
+and the frozen-trait file, and the import bullet "Nothing outside the database" says what leads to a signal. It changes no
+code, no stored data and no requirement.
 
 ## Source
 
@@ -5565,10 +5573,35 @@ row names. No other path signals a process.
 - A 1.0 `state.json` running entry holds a pid and no identity (F15). The import still closes it as R69 says and R119 still
   asks only whether the pid or its group exists.
 - Every SQLite run row and `local` object written before the amendment stays valid and byte-identical.
-- Adding a field to the domain `Run` is an edit at every place that builds one with a struct literal. A search for `Run {`
-  at `bb11e1cfa` finds 88 matches in 37 files, most of them tests, in seven crates and `xtask`; not every match builds the
-  domain `Run`, so the exact set is the format owner's to establish. The format owner's scope holds almost none of them,
-  so each owner is asked before the change is frozen.
+- Adding a member to the domain `Run` is an edit at every place that builds one with a struct literal that has no `..`
+  base, because `Run` has no `Default` and a literal names every field, an `Option` included. The search is
+  `git grep -wF 'Run {' -- '*.rs'` at `bb11e1cfa`: it finds 129 lines in 52 files, in eight crates (`orch-cli`,
+  `orch-core`, `orch-daemon`, `orch-domain`, `orch-engine`, `orch-infra`, `orch-peer` and `orch-tui`) and `xtask`. Most of
+  those lines need no edit. Read line by line (a reading, not a search; the compiler is the arbiter), 3 are definitions (the
+  domain `Run`, and `xtask`'s own unrelated `Run` with its `impl`), 23 are signatures that return a `Run`, 10 are not a
+  struct (a format string, a comparison with an enum variant `Run`, and the `Run` variant of `xtask`'s command-line enum),
+  and 75 use `..`, as a struct-update base or in a pattern, and compile unchanged. For example,
+  `crates/orch-daemon/tests/daemon_engine.rs:669` is `..make_run()` over a value decoded from JSON. The other 18 name every
+  field and need the new one: one is in `orch-domain`'s own test (`run.rs`, the format owner's scope), and 17 are in 16
+  files of five other crates and `xtask`: `orch-cli` 4, `orch-core` 1 (`test_support/factories.rs`, which the library
+  compiles), `orch-engine` 5, `orch-peer` 1, `orch-tui` 5 and `xtask` 1 (the fixture generator). Two of the `orch-engine`
+  sites are production code (`RunService::create` and the v2 claim, `claim_v2/mod.rs`); the other 15 are tests, test support
+  or the generator. A run that either of those two creates is `preparing` and has no process yet, so its value is `None`.
+- **Who edits them.** The format owner (task tsk_LZpVyfa) adds exactly `process_start: None` to each of those 17 literals,
+  under the lead's bounded grant for that task (option B, task tsk_-Csmo1N, 2026-11-29): any workspace crate and `xtask`,
+  an existing literal that needs a value to compile, no change to a value that a literal already names (an identity-bearing
+  one included) and none to a `..` base. The grant covers nothing else: runtime capture, transaction logic, process
+  control, the import and the activation stay with their owners, so the owners are not asked file by file.
+- **`orch-peer`.** One of the 17 is in `orch-peer`: `terminal`, a helper of the test module of
+  `crates/orch-peer/src/worker.rs` (the module starts at line 1663 and the literal is at line 1865 at `bb11e1cfa`). It is the
+  only place in the crate that builds a `Run`, and no other line of the crate names the type except its `use`. The edit
+  adds `process_start: None` to a test fixture. It changes no production source, no wire message, no peer file and no
+  behaviour, and a `Run` whose member is `None` serialises as before, so the peer still works beside a 1.1 daemon and
+  goal decision 15 is not engaged: nothing breaks, so there is nothing for the owner to approve under it. It is still an
+  edit outside the places that decision 18 names, and ADR 0017 says so. No construction leaves that literal compiling
+  without an edit (a member of `Run` must be named in every literal, and the way to keep it off `Run` is the separate
+  table that the decision rejected). If the owner reads decision 15 more strictly, the question goes back to the lead as a
+  question about the decision and not about this edit.
 
 *Proof.* The four cases that the decision names each have a named test in a requirement's cell (names proposed; none exists
 yet, and a check that did not run is not a pass): a **reused pid** in R146 (`a_reused_pid_is_not_a_live_run`,
@@ -5700,8 +5733,9 @@ The new operations are in no MCP allowlist.
   and no intent, signals no process, looks one up only to ask whether its pid or its process group exists (R119), and removes no workspace. A recorded pid, a run's
   `process_start` (an export file's; a 1.0 directory has none and the import never makes one), a run's
   `workspace_path`, a task's stored workspace and a project directory path are stored as text (the pid, the start
-  identity and the workspace path also in `runs.local`) or left out. Nothing reads them in order to act: only a lease
-  leads to a signal, and only a task id to a workspace.
+  identity and the workspace path also in `runs.local`) or left out. Nothing reads them in order to act: a signal is
+  sent only for a `process.stop` intent, which is written only for the run of a lease ("Transactions and intents"), and an
+  import writes no lease and no intent; only a task id leads to a workspace.
 - Order: `position` follows each `_index.json`. An entity on disk that its index does not list is appended in
   id order and reported; an index entry with no file is reported and skipped. The index gives membership and
   order and nothing else (R122): an entity's content is its own file's, which 1.0 writes first (F16), and an
@@ -6614,9 +6648,12 @@ What breaks, exactly (B15), at `fb6a1e1`:
 | `crates/orch-peer/src/worker.rs` (near line 868) and its other calls on `engine.tasks`, `engine.agents`, `engine.messages`, `engine.state` | Use the 1.0 store traits. | Unchanged source: `orch-engine` keeps a facade with those shapes over port v2 for `orch-peer` alone, removed with it in 2.0. |
 | `orch-peer`'s tests that write index and state files | Arrange 1.0 files by hand. | Rewritten to arrange through the facade. |
 | `remotes.yml`, `remotes/`, `peer-id` | orch-peer's own files under `.orchestry/`. | Unchanged, and therefore not in the database, a backup or an export. |
+| `crates/orch-peer/src/worker.rs`, `terminal` in the test module (line 1865 at `bb11e1cfa`) | Builds a domain `Run` with every field named. | Gains `process_start: None`, the new optional member of `Run` (ADR 0017 decision 30). A test fixture only: no production source, wire message or peer file changes ("The start identity of a process", *Compatibility*). |
 
 The peer wire protocol does not change, so a 1.0 peer and a 1.1 daemon are expected to interoperate; R89's
-recorded check proves it. The owner approved the first two rows (AP1); the check on a second host is still due.
+recorded check proves it. The owner approved the first two rows (AP1); the check on a second host is still due. The row
+for `terminal` is not one of those two: it is the lead's bounded grant for the run format (task tsk_-Csmo1N), one
+initializer in a test, and it needs the owner's approval only if the owner reads decision 15 as forbidding it.
 
 ## Non-goals
 
