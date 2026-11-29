@@ -53,7 +53,9 @@ use orch_core::store::events::{
     AppendResult, EventGap, EventRead, EventWrite, PruneResult, SequencedEvent,
 };
 use orch_core::store::intents::{FinishOutcome, Intent, IntentPayload, IntentRead, IntentWrite};
-use orch_core::store::leases::{ClaimOutcome, Lease, LeaseRead, LeaseWrite, NewLease};
+use orch_core::store::leases::{
+    ClaimOutcome, ClaimedRunOutcome, Lease, LeaseRead, LeaseWrite, NewLease,
+};
 use orch_core::store::request_keys::{KeyCheck, RequestKeyWrite, RequestScope};
 use orch_core::store::retries::{Retry, RetryCursor, RetryPage, RetryRead, RetryWrite};
 use orch_core::store::{
@@ -65,7 +67,7 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use events::Events;
 use intents::Intents;
-use leases::{By, Leases};
+use leases::{Allocations, By, Leases};
 use order::{Key, check_sort, key, matches};
 use request_keys::RequestKeys;
 use retries::Retries;
@@ -86,6 +88,7 @@ struct Project {
     events: Events,
     intents: Intents,
     leases: Leases,
+    allocations: Allocations,
     request_keys: RequestKeys,
     retries: Retries,
 }
@@ -102,6 +105,8 @@ struct Document {
     intents: Intents,
     #[serde(default)]
     leases: Leases,
+    #[serde(default)]
+    allocations: Allocations,
     #[serde(default)]
     request_keys: RequestKeys,
     #[serde(default)]
@@ -245,6 +250,7 @@ fn load(dir: &Path, scope: &str) -> Result<Project> {
         events: document.events,
         intents: document.intents,
         leases: document.leases,
+        allocations: document.allocations,
         request_keys: document.request_keys,
         retries: document.retries,
     };
@@ -272,6 +278,10 @@ fn load(dir: &Path, scope: &str) -> Result<Project> {
             return Err(corrupt(&path, format!("{kind:?} {id} appears twice")));
         }
     }
+    project
+        .allocations
+        .validate(&project.rows, &project.leases)
+        .map_err(|detail| corrupt(&path, detail))?;
     Ok(project)
 }
 
@@ -290,6 +300,7 @@ fn persist(dir: &Path, project: &Project) -> Result<()> {
         events: project.events.clone(),
         intents: project.intents.clone(),
         leases: project.leases.clone(),
+        allocations: project.allocations.clone(),
         request_keys: project.request_keys.clone(),
         retries: project.retries.clone(),
     };
@@ -550,6 +561,9 @@ impl UnitOfWork for Session {
 
     fn update(&mut self, entity: Entity, expected: Revision) -> Result<Record> {
         let old = self.current(entity.kind(), entity.id(), expected)?;
+        if let Entity::Run(run) = &entity {
+            self.project.allocations.check_identity(run)?;
+        }
         entity.validate_storage_input()?;
         let revision = old.revision.next()?;
         Ok(self.put(Record {
@@ -562,6 +576,9 @@ impl UnitOfWork for Session {
     fn delete(&mut self, kind: EntityKind, id: &str, expected: Revision) -> Result<()> {
         self.current(kind, id, expected)?;
         self.project.rows.remove(&(kind, id.to_owned()));
+        if kind == EntityKind::Run {
+            self.project.allocations.remove(id);
+        }
         self.dirty = true;
         Ok(())
     }
@@ -592,6 +609,44 @@ impl LeaseRead for Session {
 }
 
 impl LeaseWrite for Session {
+    fn allocate_claimed_run(
+        &mut self,
+        run: orch_domain::Run,
+        now_ms: i64,
+    ) -> Result<ClaimedRunOutcome> {
+        let saved = self.project.clone();
+        let was_dirty = self.dirty;
+        let result = (|| {
+            self.project
+                .allocations
+                .validate(&self.project.rows, &self.project.leases)
+                .map_err(|detail| StoreError::Backend(Error::other(detail)))?;
+            let new = NewLease {
+                task: run.task_id.clone(),
+                agent: run.agent_id.clone(),
+                run: run.id.clone(),
+            };
+            let lease = match self.claim_lease(&new, now_ms)? {
+                ClaimOutcome::Held(lease) => return Ok(ClaimedRunOutcome::Held(lease)),
+                ClaimOutcome::Granted(lease) => lease,
+            };
+            self.project.leases.check(
+                &self.caller,
+                &self.lineage,
+                By::Task(&new.task),
+                &lease.lineage,
+                lease.epoch,
+            )?;
+            let record = self.create(Entity::Run(Box::new(run.clone())))?;
+            self.project.allocations.bind(&run, &lease)?;
+            Ok(ClaimedRunOutcome::Granted { lease, record })
+        })();
+        if result.is_err() {
+            self.project = saved;
+            self.dirty = was_dirty;
+        }
+        result
+    }
     fn claim_lease(&mut self, new: &NewLease, now_ms: i64) -> Result<ClaimOutcome> {
         let outcome = self.project.leases.claim(&self.lineage, new, now_ms)?;
         self.dirty |= matches!(outcome, ClaimOutcome::Granted(_));
@@ -1031,5 +1086,311 @@ mod permanent_input_tests {
         };
         assert!(matches!(error, StoreError::Backend(_)));
         assert_eq!(std::fs::read(root).unwrap(), b"synthetic canary");
+    }
+}
+
+#[cfg(test)]
+mod claimed_run_tests {
+    use super::*;
+    use orch_core::store::{StorageExt, leases::ClaimedRunOutcome};
+    use serde_json::{Value, json};
+
+    fn caller() -> Caller {
+        Caller {
+            project: "p".into(),
+            principal: orch_core::store::Principal::Owner {
+                identity: "synthetic".into(),
+            },
+        }
+    }
+    fn run(id: &str) -> orch_domain::Run {
+        serde_json::from_value(json!({"id":id,"task_id":"t","agent_id":"a","attempt":10,"status":"running","started_at":"opaque","workspace_path":"synthetic","prompt":""})).unwrap()
+    }
+    async fn allocate(storage: &FileStorage, run: orch_domain::Run) -> (Lease, Record) {
+        match storage
+            .transaction(caller(), Lane::Claims, move |u| {
+                u.allocate_claimed_run(run, 0)
+            })
+            .await
+            .unwrap()
+        {
+            ClaimedRunOutcome::Granted { lease, record } => (lease, record),
+            ClaimedRunOutcome::Held(_) => panic!("held"),
+        }
+    }
+    async fn release(storage: &FileStorage, lease: &Lease) {
+        let lease = lease.clone();
+        storage
+            .transaction(caller(), Lane::Claims, move |u| {
+                u.release_lease(&lease.task, &lease.lineage, lease.epoch)
+            })
+            .await
+            .unwrap();
+    }
+    fn document(storage: &FileStorage) -> Value {
+        serde_json::from_slice(&std::fs::read(storage.project_dir("p").join(DOCUMENT)).unwrap())
+            .unwrap()
+    }
+    fn replace(storage: &FileStorage, value: &Value) {
+        std::fs::write(
+            storage.project_dir("p").join(DOCUMENT),
+            serde_json::to_vec(value).unwrap(),
+        )
+        .unwrap();
+    }
+    async fn imported(storage: &FileStorage) {
+        storage
+            .transaction(caller(), Lane::Claims, |u| {
+                for number in 1..=4 {
+                    let run = run(&format!("imported-{number}"));
+                    u.create(Entity::Run(Box::new(run.clone())))?;
+                    let ClaimOutcome::Granted(lease) = u.claim_lease(
+                        &NewLease {
+                            task: "t".into(),
+                            agent: "a".into(),
+                            run: run.id,
+                        },
+                        0,
+                    )?
+                    else {
+                        panic!("held")
+                    };
+                    u.release_lease("t", &lease.lineage, lease.epoch)?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let mut value = document(storage);
+        let mut bindings = serde_json::Map::new();
+        for (number, counted, attempt) in [
+            (1, true, Some(1)),
+            (2, true, Some(2)),
+            (3, false, None),
+            (4, true, Some(5)),
+        ] {
+            bindings.insert(format!("imported-{number}"),json!({"task":"t","agent":"a","run_no":number,"counted":counted,"epoch":number,"attempt_no":attempt}));
+        }
+        value["allocations"] =
+            json!({"watermarks":{"t":{"run_no":4,"attempt_no":5}},"bindings":bindings});
+        replace(storage, &value);
+    }
+
+    #[tokio::test]
+    async fn claimed_run_tuple_and_counters_follow_the_grant() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = FileStorage::new(root.path());
+        let (lease, record) = allocate(&storage, run("first")).await;
+        assert_eq!(record.entity, Entity::Run(Box::new(run("first"))));
+        let value = document(&storage);
+        assert_eq!(
+            value["allocations"]["bindings"]["first"],
+            json!({"task":"t","agent":"a","run_no":1,"counted":true,"epoch":1,"attempt_no":1})
+        );
+        release(&storage, &lease).await;
+        storage
+            .transaction(caller(), Lane::Entities, |u| {
+                u.delete(EntityKind::Run, "first", Revision::ONE)
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            document(&storage)["allocations"]["watermarks"]["t"],
+            json!({"run_no":1,"attempt_no":1})
+        );
+        assert_eq!(document(&storage)["allocations"]["bindings"], json!({}));
+        allocate(&storage, run("second")).await;
+        assert_eq!(
+            document(&storage)["allocations"]["bindings"]["second"]["run_no"],
+            2
+        );
+        let mut other = run("other");
+        other.task_id = "other".into();
+        other.agent_id = "other".into();
+        allocate(&storage, other).await;
+        assert_eq!(
+            document(&storage)["allocations"]["watermarks"]["other"],
+            json!({"run_no":1,"attempt_no":1})
+        );
+    }
+
+    #[tokio::test]
+    async fn claimed_run_bootstrap_seeds_the_counters_from_the_largest_imported_values() {
+        for (retained, expected) in [(false, (5, 6)), (true, (11, 13))] {
+            let root = tempfile::tempdir().unwrap();
+            let storage = FileStorage::new(root.path());
+            imported(&storage).await;
+            if retained {
+                let mut value = document(&storage);
+                value["allocations"]["watermarks"]["t"] = json!({"run_no":10,"attempt_no":12});
+                replace(&storage, &value);
+            }
+            let (lease, record) = allocate(&storage, run("next")).await;
+            assert_eq!((lease.epoch, record.position), (5, 5));
+            assert_eq!(record.entity, Entity::Run(Box::new(run("next"))));
+            let value = document(&storage);
+            assert_eq!(
+                value["allocations"]["bindings"]["next"],
+                json!({"task":"t","agent":"a","run_no":expected.0,"counted":true,"epoch":5,"attempt_no":expected.1})
+            );
+            assert_eq!(
+                value["allocations"]["bindings"]["imported-3"]["attempt_no"],
+                Value::Null
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn claimed_run_an_exhausted_counter_restores_everything() {
+        for kind in ["run_no", "attempt_no"] {
+            let root = tempfile::tempdir().unwrap();
+            let storage = FileStorage::new(root.path());
+            imported(&storage).await;
+            let mut value = document(&storage);
+            value["allocations"]["watermarks"]["t"][kind] = json!(i64::MAX);
+            replace(&storage, &value);
+            let before = std::fs::read(storage.project_dir("p").join(DOCUMENT)).unwrap();
+            storage
+                .transaction(caller(), Lane::Claims, |u| {
+                    assert!(matches!(
+                        u.allocate_claimed_run(run("refused"), 0),
+                        Err(StoreError::CounterExhausted)
+                    ));
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                std::fs::read(storage.project_dir("p").join(DOCUMENT)).unwrap(),
+                before
+            );
+            let original = document(&storage);
+            assert_eq!(original, value);
+        }
+    }
+
+    #[tokio::test]
+    async fn claimed_run_damaged_allocation_state_is_refused_and_never_repaired() {
+        for damage in 0..13 {
+            let root = tempfile::tempdir().unwrap();
+            let storage = FileStorage::new(root.path());
+            imported(&storage).await;
+            let mut value = document(&storage);
+            match damage {
+                0 => {
+                    value["allocations"]["watermarks"] = json!({});
+                }
+                1 => value["allocations"]["watermarks"]["t"]["run_no"] = json!(-1),
+                2 => value["allocations"]["watermarks"]["t"]["run_no"] = json!(3),
+                3 => value["allocations"]["watermarks"]["t"]["attempt_no"] = json!(4),
+                4 => value["allocations"]["bindings"]["imported-1"]["task"] = json!("other"),
+                5 => value["allocations"]["bindings"]["imported-1"]["agent"] = json!("other"),
+                6 => {
+                    value["allocations"]["bindings"]["ghost"] =
+                        value["allocations"]["bindings"]["imported-1"].clone();
+                }
+                7 => value["allocations"]["bindings"]["imported-2"]["run_no"] = json!(1),
+                8 => value["allocations"]["bindings"]["imported-2"]["attempt_no"] = json!(1),
+                9 => value["allocations"]["bindings"]["imported-2"]["epoch"] = json!(1),
+                10 => value["allocations"]["bindings"]["imported-2"]["counted"] = json!(false),
+                11 => {
+                    value["allocations"]["bindings"]["imported-3"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("attempt_no");
+                }
+                _ => value["allocations"]["bindings"]["imported-2"]["epoch"] = json!(10),
+            }
+            replace(&storage, &value);
+            let path = storage.project_dir("p").join(DOCUMENT);
+            let before = std::fs::read(&path).unwrap();
+            let result = storage
+                .transaction(caller(), Lane::Claims, |u| {
+                    u.allocate_claimed_run(run("refused"), 0)
+                })
+                .await;
+            assert!(
+                matches!(result, Err(StoreError::Backend(_))),
+                "damage {damage}"
+            );
+            assert_eq!(std::fs::read(path).unwrap(), before);
+        }
+    }
+
+    #[tokio::test]
+    async fn file_claimed_run_legacy_document_reads_as_unclaimed() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = FileStorage::new(root.path());
+        storage
+            .transaction(caller(), Lane::Entities, |u| {
+                u.create(Entity::Run(Box::new(run("old"))))
+            })
+            .await
+            .unwrap();
+        let mut value = document(&storage);
+        value.as_object_mut().unwrap().remove("allocations");
+        replace(&storage, &value);
+        let storage = FileStorage::new(root.path());
+        storage
+            .transaction(caller(), Lane::Entities, |u| {
+                let mut run = run("old");
+                run.agent_id = "other".into();
+                u.update(Entity::Run(Box::new(run)), Revision::ONE)
+            })
+            .await
+            .unwrap();
+        allocate(&storage, run("first")).await;
+        assert_eq!(
+            document(&storage)["allocations"]["watermarks"]["t"],
+            json!({"run_no":1,"attempt_no":1})
+        );
+    }
+
+    #[tokio::test]
+    async fn file_claimed_run_guard_and_counters_survive_release_and_reopen() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = FileStorage::new(root.path());
+        let (lease, mut record) = allocate(&storage, run("bound")).await;
+        for released in [false, true] {
+            if released {
+                release(&storage, &lease).await;
+            }
+            let reopened = FileStorage::new(root.path());
+            for field in ["task", "agent"] {
+                let mut changed = run("bound");
+                if field == "task" {
+                    changed.task_id = "other".into();
+                } else {
+                    changed.agent_id = "other".into();
+                }
+                let expected = record.clone();
+                reopened
+                    .transaction(caller(), Lane::Entities, move |u| {
+                        let error = u
+                            .update(Entity::Run(Box::new(changed)), expected.revision)
+                            .unwrap_err();
+                        assert!(matches!(error, StoreError::Unrepresentable));
+                        assert_eq!(error.to_string(), "input cannot be represented by storage");
+                        assert_eq!(format!("{error:?}"), "Unrepresentable");
+                        assert_eq!(u.get(EntityKind::Run, "bound")?.unwrap(), expected);
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+            }
+            let revision = record.revision;
+            record = reopened
+                .transaction(caller(), Lane::Entities, move |u| {
+                    u.update(Entity::Run(Box::new(run("bound"))), revision)
+                })
+                .await
+                .unwrap();
+        }
+        let (next, _) = allocate(&FileStorage::new(root.path()), run("next")).await;
+        assert_eq!(next.epoch, 2);
+        assert_eq!(
+            document(&storage)["allocations"]["watermarks"]["t"],
+            json!({"run_no":2,"attempt_no":2})
+        );
     }
 }

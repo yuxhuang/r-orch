@@ -26,6 +26,24 @@ struct Project {
     request_keys: request_keys::fake::KeyState,
     retries: retries::fake::RetryState,
     positions: BTreeMap<EntityKind, u64>,
+    allocations: BTreeMap<String, AllocationCounters>,
+    bindings: BTreeMap<String, RunBinding>,
+}
+
+#[derive(Clone, Default)]
+struct AllocationCounters {
+    run_no: u64,
+    attempt_no: u64,
+}
+
+#[derive(Clone)]
+struct RunBinding {
+    task: String,
+    agent: String,
+    run_no: u64,
+    counted: bool,
+    epoch: u64,
+    attempt_no: Option<u64>,
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -153,6 +171,45 @@ impl FakeStorage {
 }
 
 impl View {
+    fn validate_allocations(&self) -> Result<()> {
+        let damaged =
+            || StoreError::Backend(crate::Error::other("invalid claimed Run allocation state"));
+        let mut numbers = std::collections::BTreeSet::new();
+        let mut attempts = std::collections::BTreeSet::new();
+        let mut epochs = std::collections::BTreeSet::new();
+        for marks in self.project.allocations.values() {
+            if marks.run_no > i64::MAX as u64 || marks.attempt_no > i64::MAX as u64 {
+                return Err(damaged());
+            }
+        }
+        for (id, binding) in &self.project.bindings {
+            let Some(Record {
+                entity: Entity::Run(run),
+                ..
+            }) = self.project.rows.get(&(EntityKind::Run, id.clone()))
+            else {
+                return Err(damaged());
+            };
+            let Some(marks) = self.project.allocations.get(&binding.task) else {
+                return Err(damaged());
+            };
+            if run.task_id != binding.task
+                || run.agent_id != binding.agent
+                || binding.run_no > marks.run_no
+                || binding.counted != binding.attempt_no.is_some()
+                || binding.attempt_no.is_some_and(|n| n > marks.attempt_no)
+                || !numbers.insert((&binding.task, binding.run_no))
+                || !epochs.insert((&binding.task, binding.epoch))
+                || binding
+                    .attempt_no
+                    .is_some_and(|n| !attempts.insert((&binding.task, n)))
+            {
+                return Err(damaged());
+            }
+        }
+        Ok(())
+    }
+
     fn get_row(&self, kind: EntityKind, id: &str) -> Option<Record> {
         self.project.rows.get(&(kind, id.into())).cloned()
     }
@@ -319,6 +376,12 @@ impl UnitOfWork for View {
 
     fn update(&mut self, entity: Entity, expected: Revision) -> Result<Record> {
         let old = self.checked(entity.kind(), entity.id(), expected)?;
+        if let Entity::Run(run) = &entity
+            && let Some(binding) = self.project.bindings.get(&run.id)
+            && (binding.task != run.task_id || binding.agent != run.agent_id)
+        {
+            return Err(StoreError::Unrepresentable);
+        }
         entity.validate_storage_input()?;
         let revision = old.revision.next()?;
         Ok(self.store_row(Record {
@@ -331,6 +394,9 @@ impl UnitOfWork for View {
     fn delete(&mut self, kind: EntityKind, id: &str, expected: Revision) -> Result<()> {
         self.checked(kind, id, expected)?;
         self.project.rows.remove(&(kind, id.into()));
+        if kind == EntityKind::Run {
+            self.project.bindings.remove(id);
+        }
         Ok(())
     }
 
@@ -478,6 +544,77 @@ impl leases::LeaseRead for View {
 }
 
 impl leases::LeaseWrite for View {
+    fn allocate_claimed_run(
+        &mut self,
+        run: orch_domain::Run,
+        now_ms: i64,
+    ) -> Result<leases::ClaimedRunOutcome> {
+        let saved = self.project.clone();
+        let result = (|| {
+            self.validate_allocations()?;
+            let new = leases::NewLease {
+                task: run.task_id.clone(),
+                agent: run.agent_id.clone(),
+                run: run.id.clone(),
+            };
+            let lease = match self.project.leases.claim(&self.lineage, &new, now_ms)? {
+                leases::ClaimOutcome::Held(lease) => {
+                    return Ok(leases::ClaimedRunOutcome::Held(lease));
+                }
+                leases::ClaimOutcome::Granted(lease) => lease,
+            };
+            self.project.leases.check(
+                &self.caller,
+                &self.lineage,
+                leases::fake::By::Task(&new.task),
+                &lease.lineage,
+                lease.epoch,
+            )?;
+            if self
+                .project
+                .bindings
+                .values()
+                .any(|binding| binding.task == new.task && binding.epoch >= lease.epoch)
+            {
+                return Err(StoreError::Backend(crate::Error::other(
+                    "invalid claimed Run epoch counter",
+                )));
+            }
+            let counters = self
+                .project
+                .allocations
+                .get(&new.task)
+                .cloned()
+                .unwrap_or_default();
+            let next = |last: u64| {
+                last.checked_add(1)
+                    .filter(|n| *n <= i64::MAX as u64)
+                    .ok_or(StoreError::CounterExhausted)
+            };
+            let run_no = next(counters.run_no)?;
+            let attempt_no = next(counters.attempt_no)?;
+            let record = self.create(Entity::Run(Box::new(run)))?;
+            self.project
+                .allocations
+                .insert(new.task.clone(), AllocationCounters { run_no, attempt_no });
+            self.project.bindings.insert(
+                new.run,
+                RunBinding {
+                    task: new.task,
+                    agent: new.agent,
+                    run_no,
+                    counted: true,
+                    epoch: lease.epoch,
+                    attempt_no: Some(attempt_no),
+                },
+            );
+            Ok(leases::ClaimedRunOutcome::Granted { lease, record })
+        })();
+        if result.is_err() {
+            self.project = saved;
+        }
+        result
+    }
     fn claim_lease(&mut self, new: &leases::NewLease, now_ms: i64) -> Result<leases::ClaimOutcome> {
         self.project.leases.claim(&self.lineage, new, now_ms)
     }
@@ -890,5 +1027,258 @@ mod permanent_input_tests {
                 .unwrap()
                 .is_none()
         );
+    }
+}
+
+#[cfg(test)]
+mod claimed_run_tests {
+    use super::*;
+    use crate::store::leases::{ClaimOutcome, ClaimedRunOutcome, LeaseWrite, NewLease};
+
+    fn view() -> View {
+        View {
+            caller: Caller {
+                project: "p".into(),
+                principal: Principal::Owner {
+                    identity: "synthetic".into(),
+                },
+            },
+            lineage: "synthetic".into(),
+            project: Project::default(),
+            bookmarks: Arc::default(),
+        }
+    }
+    fn run(id: &str) -> orch_domain::Run {
+        orch_domain::Run {
+            id: id.into(),
+            task_id: "t".into(),
+            agent_id: "a".into(),
+            attempt: 10,
+            ..crate::test_support::make_run()
+        }
+    }
+    fn allocate(view: &mut View, run: orch_domain::Run) -> (leases::Lease, Record) {
+        match view.allocate_claimed_run(run, 0).unwrap() {
+            ClaimedRunOutcome::Granted { lease, record } => (lease, record),
+            ClaimedRunOutcome::Held(_) => panic!("held"),
+        }
+    }
+    fn imported() -> View {
+        let mut view = view();
+        for (number, counted, attempt) in [
+            (1, true, Some(1)),
+            (2, true, Some(2)),
+            (3, false, None),
+            (4, true, Some(5)),
+        ] {
+            let run = run(&format!("imported-{number}"));
+            view.create(Entity::Run(Box::new(run.clone()))).unwrap();
+            let ClaimOutcome::Granted(lease) = view
+                .claim_lease(
+                    &NewLease {
+                        task: "t".into(),
+                        agent: "a".into(),
+                        run: run.id.clone(),
+                    },
+                    0,
+                )
+                .unwrap()
+            else {
+                panic!("held")
+            };
+            view.release_lease("t", &lease.lineage, lease.epoch)
+                .unwrap();
+            view.project.bindings.insert(
+                run.id,
+                RunBinding {
+                    task: "t".into(),
+                    agent: "a".into(),
+                    run_no: number,
+                    counted,
+                    epoch: number,
+                    attempt_no: attempt,
+                },
+            );
+        }
+        view.project.allocations.insert(
+            "t".into(),
+            AllocationCounters {
+                run_no: 4,
+                attempt_no: 5,
+            },
+        );
+        view
+    }
+
+    #[test]
+    fn claimed_run_tuple_and_counters_follow_the_grant() {
+        let mut view = view();
+        let (lease, record) = allocate(&mut view, run("first"));
+        let binding = &view.project.bindings["first"];
+        assert_eq!(
+            (
+                binding.run_no,
+                binding.counted,
+                binding.epoch,
+                binding.attempt_no
+            ),
+            (1, true, 1, Some(1))
+        );
+        assert_eq!(record.entity, Entity::Run(Box::new(run("first"))));
+        for released in [false, true] {
+            if released {
+                view.release_lease("t", &lease.lineage, lease.epoch)
+                    .unwrap();
+            }
+            let before = view.project.rows[&(EntityKind::Run, "first".into())].clone();
+            for task in [true, false] {
+                let mut changed = run("first");
+                if task {
+                    changed.task_id = "other".into();
+                } else {
+                    changed.agent_id = "other".into();
+                }
+                let error = view
+                    .update(Entity::Run(Box::new(changed)), before.revision)
+                    .unwrap_err();
+                assert!(matches!(error, StoreError::Unrepresentable));
+                assert_eq!(format!("{error:?}"), "Unrepresentable");
+                assert_eq!(error.to_string(), "input cannot be represented by storage");
+                assert_eq!(
+                    view.project.rows[&(EntityKind::Run, "first".into())],
+                    before
+                );
+            }
+            view.update(Entity::Run(Box::new(run("first"))), before.revision)
+                .unwrap();
+        }
+        allocate(&mut view, run("second"));
+        assert_eq!(
+            (
+                view.project.allocations["t"].run_no,
+                view.project.allocations["t"].attempt_no
+            ),
+            (2, 2)
+        );
+        let mut other = run("other");
+        other.task_id = "other".into();
+        other.agent_id = "other".into();
+        allocate(&mut view, other);
+        assert_eq!(
+            (
+                view.project.allocations["other"].run_no,
+                view.project.allocations["other"].attempt_no
+            ),
+            (1, 1)
+        );
+    }
+
+    #[test]
+    fn claimed_run_bootstrap_seeds_the_counters_from_the_largest_imported_values() {
+        for (retained, expected) in [(false, (5, 6)), (true, (11, 13))] {
+            let mut view = imported();
+            if retained {
+                view.project.allocations.insert(
+                    "t".into(),
+                    AllocationCounters {
+                        run_no: 10,
+                        attempt_no: 12,
+                    },
+                );
+            }
+            let (lease, record) = allocate(&mut view, run("next"));
+            let binding = &view.project.bindings["next"];
+            assert_eq!(
+                (binding.run_no, binding.attempt_no),
+                (expected.0, Some(expected.1))
+            );
+            assert_eq!(lease.epoch, 5);
+            assert_eq!(record.entity, Entity::Run(Box::new(run("next"))));
+            let uncounted = &view.project.bindings["imported-3"];
+            assert_eq!((uncounted.counted, uncounted.attempt_no), (false, None));
+        }
+    }
+
+    #[test]
+    fn claimed_run_an_exhausted_counter_restores_everything() {
+        for run_counter in [true, false] {
+            let mut view = view();
+            let marks = AllocationCounters {
+                run_no: if run_counter { i64::MAX as u64 } else { 0 },
+                attempt_no: if run_counter { 0 } else { i64::MAX as u64 },
+            };
+            view.project.allocations.insert("t".into(), marks.clone());
+            assert!(matches!(
+                view.allocate_claimed_run(run("refused"), 0),
+                Err(StoreError::CounterExhausted)
+            ));
+            assert!(view.project.rows.is_empty());
+            assert!(view.project.bindings.is_empty());
+            assert!(view.get_lease("t").unwrap().is_none());
+            assert_eq!(
+                (
+                    view.project.allocations["t"].run_no,
+                    view.project.allocations["t"].attempt_no
+                ),
+                (marks.run_no, marks.attempt_no)
+            );
+            view.project.allocations.clear();
+            let (lease, record) = allocate(&mut view, run("next"));
+            assert_eq!((lease.epoch, record.position), (1, 1));
+        }
+    }
+
+    #[test]
+    fn claimed_run_damaged_allocation_state_is_refused_and_never_repaired() {
+        for damage in 0..10 {
+            let mut view = imported();
+            match damage {
+                0 => {
+                    view.project.allocations.clear();
+                }
+                1 => view.project.allocations.get_mut("t").unwrap().run_no = 3,
+                2 => view.project.allocations.get_mut("t").unwrap().attempt_no = 4,
+                3 => view.project.bindings.get_mut("imported-1").unwrap().agent = "other".into(),
+                4 => {
+                    view.project
+                        .rows
+                        .remove(&(EntityKind::Run, "imported-1".into()));
+                }
+                5 => view.project.bindings.get_mut("imported-2").unwrap().run_no = 1,
+                6 => view.project.bindings.get_mut("imported-2").unwrap().epoch = 1,
+                7 => {
+                    view.project
+                        .bindings
+                        .get_mut("imported-2")
+                        .unwrap()
+                        .attempt_no = Some(1)
+                }
+                8 => view.project.bindings.get_mut("imported-2").unwrap().counted = false,
+                _ => view.project.allocations.get_mut("t").unwrap().run_no = u64::MAX,
+            }
+            let before: Vec<_> = view
+                .project
+                .allocations
+                .iter()
+                .map(|(task, m)| (task.clone(), m.run_no, m.attempt_no))
+                .collect();
+            let rows = view.project.rows.clone();
+            assert!(
+                matches!(
+                    view.allocate_claimed_run(run("refused"), 0),
+                    Err(StoreError::Backend(_))
+                ),
+                "damage {damage}"
+            );
+            assert_eq!(view.project.rows, rows);
+            let after: Vec<_> = view
+                .project
+                .allocations
+                .iter()
+                .map(|(task, m)| (task.clone(), m.run_no, m.attempt_no))
+                .collect();
+            assert_eq!(before, after);
+            assert!(view.get_lease("t").unwrap().is_none());
+        }
     }
 }

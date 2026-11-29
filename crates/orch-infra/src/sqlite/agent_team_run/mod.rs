@@ -522,6 +522,497 @@ mod tests {
         conn
     }
 
+    fn allocation_caller() -> orch_core::store::Caller {
+        orch_core::store::Caller {
+            project: "p".into(),
+            principal: orch_core::store::Principal::Owner {
+                identity: "synthetic".into(),
+            },
+        }
+    }
+
+    #[test]
+    fn claimed_run_tuple_and_counters_follow_the_grant() {
+        use orch_core::store::leases::ClaimedRunOutcome;
+        let (_temp, data) = crate::sqlite::test_data();
+        let disk = DiskBlobStore::open(data.root()).unwrap();
+        let mut conn = native_conn();
+        let tx = conn.transaction().unwrap();
+        tx.execute(
+            "UPDATE daemon_config SET value='synthetic' WHERE key='lineage'",
+            [],
+        )
+        .unwrap();
+        let mut sql = NativeSql::new(&tx, &disk, "p", 123);
+        let original = run();
+        let ClaimedRunOutcome::Granted { lease, record } = sql
+            .allocate_claimed_run(&allocation_caller(), original.clone(), 0)
+            .unwrap()
+        else {
+            panic!("held")
+        };
+        assert_eq!(record.entity, Entity::Run(Box::new(original)));
+        assert_eq!(record.revision, Revision::ONE);
+        assert_eq!(record.position, 1);
+        assert_eq!(lease.epoch, 1);
+        let tuple: (i64, i64, i64, i64, i64) = tx
+            .query_row(
+                "SELECT run_no,counted,epoch,attempt_no,attempt FROM runs WHERE id='r'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(tuple, (1, 1, 1, 1, 10));
+        let mut changed = run();
+        changed.agent_id = "another".into();
+        assert!(matches!(
+            sql.update(Entity::Run(Box::new(changed)), Revision::ONE),
+            Err(NativeError::ClaimedIdentity)
+        ));
+        let counters: Vec<i64> = tx
+            .prepare("SELECT value FROM counters WHERE name LIKE 'claimed_run:%' ORDER BY name")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(counters, vec![1, 1]);
+    }
+
+    #[test]
+    fn claimed_run_caught_late_failure_restores_lease_tuple_references_and_counters() {
+        use orch_core::store::leases::ClaimedRunOutcome;
+        let (_temp, data) = crate::sqlite::test_data();
+        let disk = DiskBlobStore::open(data.root()).unwrap();
+        let mut conn = native_conn();
+        let tx = conn.transaction().unwrap();
+        tx.execute(
+            "UPDATE daemon_config SET value='synthetic' WHERE key='lineage'",
+            [],
+        )
+        .unwrap();
+        tx.execute_batch("CREATE TEMP TRIGGER fail_binding BEFORE UPDATE OF run_no ON runs BEGIN SELECT RAISE(ABORT,'synthetic late bind failure'); END").unwrap();
+        let mut sql = NativeSql::new(&tx, &disk, "p", 123);
+        let mut large = run();
+        large.prompt = "x".repeat(65537);
+        assert!(
+            sql.allocate_claimed_run(&allocation_caller(), large, 0)
+                .is_err()
+        );
+        for table in [
+            "leases",
+            "task_epochs",
+            "counters",
+            "runs",
+            "entity_details",
+            "entity_blob_refs",
+        ] {
+            let count: i64 = tx
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(count, 0, "{table} changed after caught failure");
+        }
+        tx.execute_batch("DROP TRIGGER fail_binding").unwrap();
+        let ClaimedRunOutcome::Granted { lease, record } = sql
+            .allocate_claimed_run(&allocation_caller(), run(), 0)
+            .unwrap()
+        else {
+            panic!("held")
+        };
+        assert_eq!((lease.epoch, record.position), (1, 1));
+        tx.commit().unwrap();
+        assert_eq!(
+            conn.query_row("SELECT run_no FROM runs", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+    }
+
+    fn imported_allocation(sql: &mut NativeSql<'_, '_>, retained: bool) {
+        sql.tx
+            .execute(
+                "UPDATE daemon_config SET value='synthetic' WHERE key='lineage'",
+                [],
+            )
+            .unwrap();
+        for (number, counted, attempt) in [
+            (1, 1, Some(1)),
+            (2, 1, Some(2)),
+            (3, 0, None),
+            (4, 1, Some(5)),
+        ] {
+            let mut run = run();
+            run.id = format!("imported-{number}");
+            sql.create(Entity::Run(Box::new(run.clone()))).unwrap();
+            sql.tx
+                .execute(
+                    "UPDATE runs SET run_no=?2,counted=?3,epoch=?2,attempt_no=?4 WHERE id=?1",
+                    params![run.id, number, counted, attempt],
+                )
+                .unwrap();
+        }
+        sql.tx
+            .execute(
+                "INSERT INTO task_epochs(project_id,task_id,next_epoch) VALUES('p','t',5)",
+                [],
+            )
+            .unwrap();
+        for (kind, number) in [
+            ("run_no", if retained { 10 } else { 4 }),
+            ("attempt_no", if retained { 12 } else { 5 }),
+        ] {
+            sql.tx
+                .execute(
+                    "INSERT INTO counters(project_id,name,value) VALUES('p',?1,?2)",
+                    params![NativeSql::allocation_key("t", kind), number],
+                )
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn claimed_run_bootstrap_seeds_the_counters_from_the_largest_imported_values() {
+        use orch_core::store::leases::ClaimedRunOutcome;
+        for (retained, expected) in [(false, (5, 6)), (true, (11, 13))] {
+            let (_temp, data) = crate::sqlite::test_data();
+            let disk = DiskBlobStore::open(data.root()).unwrap();
+            let mut conn = native_conn();
+            let tx = conn.transaction().unwrap();
+            let mut sql = NativeSql::new(&tx, &disk, "p", 123);
+            imported_allocation(&mut sql, retained);
+            let ClaimedRunOutcome::Granted { lease, record } = sql
+                .allocate_claimed_run(&allocation_caller(), run(), 0)
+                .unwrap()
+            else {
+                panic!("held")
+            };
+            assert_eq!((lease.epoch, record.position), (5, 5));
+            let tuple: (i64, i64, i64, i64, i64) = tx
+                .query_row(
+                    "SELECT run_no,counted,epoch,attempt_no,attempt FROM runs WHERE id='r'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .unwrap();
+            assert_eq!(tuple, (expected.0, 1, 5, expected.1, 10));
+            let original: Vec<(i64,i64,Option<i64>)> = tx.prepare("SELECT run_no,counted,attempt_no FROM runs WHERE id LIKE 'imported-%' ORDER BY position").unwrap().query_map([],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+            assert_eq!(
+                original,
+                vec![
+                    (1, 1, Some(1)),
+                    (2, 1, Some(2)),
+                    (3, 0, None),
+                    (4, 1, Some(5))
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn claimed_run_an_exhausted_counter_restores_everything() {
+        for kind in ["run_no", "attempt_no"] {
+            let (_temp, data) = crate::sqlite::test_data();
+            let disk = DiskBlobStore::open(data.root()).unwrap();
+            let mut conn = native_conn();
+            let tx = conn.transaction().unwrap();
+            let mut sql = NativeSql::new(&tx, &disk, "p", 123);
+            tx.execute(
+                "INSERT INTO counters(project_id,name,value) VALUES('p',?1,?2)",
+                params![NativeSql::allocation_key("t", kind), i64::MAX],
+            )
+            .unwrap();
+            assert!(matches!(
+                sql.allocate_claimed_run(&allocation_caller(), run(), 0),
+                Err(super::super::SqliteError::Store(
+                    StoreError::CounterExhausted
+                ))
+            ));
+            for table in [
+                "runs",
+                "entity_details",
+                "entity_blob_refs",
+                "leases",
+                "task_epochs",
+            ] {
+                assert_eq!(
+                    tx.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r
+                        .get::<_, i64>(0))
+                        .unwrap(),
+                    0,
+                    "{table}"
+                );
+            }
+            assert_eq!(
+                tx.query_row("SELECT value FROM counters", [], |r| r.get::<_, i64>(0))
+                    .unwrap(),
+                i64::MAX
+            );
+        }
+    }
+
+    #[test]
+    fn claimed_run_damaged_allocation_state_is_refused_and_never_repaired() {
+        for kind in ["run_no", "attempt_no"] {
+            for damage in [None, Some(-1), Some(0)] {
+                let (_temp, data) = crate::sqlite::test_data();
+                let disk = DiskBlobStore::open(data.root()).unwrap();
+                let mut conn = native_conn();
+                let tx = conn.transaction().unwrap();
+                let mut sql = NativeSql::new(&tx, &disk, "p", 123);
+                imported_allocation(&mut sql, false);
+                let name = NativeSql::allocation_key("t", kind);
+                match damage {
+                    None => {
+                        tx.execute("DELETE FROM counters WHERE name=?1", [&name])
+                            .unwrap();
+                    }
+                    Some(n) => {
+                        tx.execute(
+                            "UPDATE counters SET value=?2 WHERE name=?1",
+                            params![name, n],
+                        )
+                        .unwrap();
+                    }
+                }
+                assert!(
+                    matches!(
+                        sql.allocate_claimed_run(&allocation_caller(), run(), 0),
+                        Err(super::super::SqliteError::EntityCorrupt { .. })
+                    ),
+                    "{kind} {damage:?}"
+                );
+                let after: Option<i64> = tx
+                    .query_row("SELECT value FROM counters WHERE name=?1", [name], |r| {
+                        r.get(0)
+                    })
+                    .optional()
+                    .unwrap();
+                assert_eq!(after, damage);
+                assert_eq!(
+                    tx.query_row("SELECT COUNT(*) FROM runs", [], |r| r.get::<_, i64>(0))
+                        .unwrap(),
+                    4
+                );
+                assert_eq!(
+                    tx.query_row("SELECT COUNT(*) FROM leases", [], |r| r.get::<_, i64>(0))
+                        .unwrap(),
+                    0
+                );
+                assert_eq!(
+                    tx.query_row("SELECT next_epoch FROM task_epochs", [], |r| r
+                        .get::<_, i64>(0))
+                        .unwrap(),
+                    5
+                );
+                assert_eq!(
+                    tx.query_row(
+                        "SELECT value FROM counters WHERE name='position:run'",
+                        [],
+                        |r| r.get::<_, i64>(0)
+                    )
+                    .unwrap(),
+                    4
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn claimed_run_counter_keys_keep_full_literal_and_indirect_identities_separate() {
+        let oversized = "x".repeat(65537);
+        let literal = BlobHash::of(oversized.as_bytes()).to_string();
+        assert_ne!(
+            NativeSql::allocation_key(&oversized, "run_no"),
+            NativeSql::allocation_key(&literal, "run_no")
+        );
+        let (_temp, data) = crate::sqlite::test_data();
+        let disk = DiskBlobStore::open(data.root()).unwrap();
+        let mut conn = native_conn();
+        let tx = conn.transaction().unwrap();
+        let mut sql = NativeSql::new(&tx, &disk, "p", 123);
+        for (i, task) in [
+            oversized,
+            literal,
+            "position:run".into(),
+            "claimed_run:run_no:0:74".into(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut run = run();
+            run.id = format!("run-{i}");
+            run.task_id = task;
+            run.agent_id = format!("agent-{i}");
+            sql.allocate_claimed_run(&allocation_caller(), run, 0)
+                .unwrap();
+        }
+        let numbers: Vec<(i64, i64)> = tx
+            .prepare("SELECT run_no,attempt_no FROM runs ORDER BY position")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(numbers, vec![(1, 1); 4]);
+    }
+
+    async fn public_claimed_identity_checks(
+        storage: &crate::sqlite::SqliteStorage,
+        record: Record,
+    ) -> Record {
+        use orch_core::store::StorageExt;
+        for field in ["task", "agent"] {
+            let mut changed = run();
+            if field == "task" {
+                changed.task_id = "other".into();
+            } else {
+                changed.agent_id = "other".into();
+            }
+            let expected = record.clone();
+            storage
+                .transaction(
+                    allocation_caller(),
+                    orch_core::store::Lane::Entities,
+                    move |u| {
+                        let error = u
+                            .update(Entity::Run(Box::new(changed)), expected.revision)
+                            .unwrap_err();
+                        assert!(matches!(error, StoreError::Unrepresentable));
+                        assert_eq!(error.to_string(), "input cannot be represented by storage");
+                        assert_eq!(format!("{error:?}"), "Unrepresentable");
+                        assert_eq!(u.get(EntityKind::Run, "r")?.unwrap(), expected);
+                        Ok(())
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        storage
+            .transaction(
+                allocation_caller(),
+                orch_core::store::Lane::Entities,
+                move |u| u.update(Entity::Run(Box::new(run())), record.revision),
+            )
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn sqlite_claimed_run_guard_and_counters_survive_release_and_reopen() {
+        use crate::sqlite::{SqliteStorage, StorageOptions};
+        use orch_core::store::{StorageExt, leases::ClaimedRunOutcome};
+        let (_temp, data) = crate::sqlite::test_data();
+        let data = std::sync::Arc::new(data);
+        let mut storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+        let ClaimedRunOutcome::Granted { lease, mut record } = storage
+            .transaction(allocation_caller(), orch_core::store::Lane::Claims, |u| {
+                u.allocate_claimed_run(run(), 0)
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("held")
+        };
+        for phase in 0..4 {
+            if phase == 1 || phase == 3 {
+                storage.close().await.unwrap();
+                storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+            }
+            if phase == 2 {
+                let lease = lease.clone();
+                storage
+                    .transaction(
+                        allocation_caller(),
+                        orch_core::store::Lane::Claims,
+                        move |u| u.release_lease("t", &lease.lineage, lease.epoch),
+                    )
+                    .await
+                    .unwrap();
+            }
+            record = public_claimed_identity_checks(&storage, record).await;
+        }
+        storage
+            .transaction(
+                allocation_caller(),
+                orch_core::store::Lane::Entities,
+                move |u| u.delete(EntityKind::Run, "r", record.revision),
+            )
+            .await
+            .unwrap();
+        storage.close().await.unwrap();
+        let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+        let ClaimedRunOutcome::Granted { lease, record } = storage
+            .transaction(allocation_caller(), orch_core::store::Lane::Claims, |u| {
+                u.allocate_claimed_run(run(), 0)
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("held")
+        };
+        assert_eq!((lease.epoch, record.position), (2, 2));
+        let mut conn = crate::sqlite::open_connection(
+            &data,
+            crate::sqlite::ConnectionRole::Writer,
+            crate::sqlite::Synchronous::Normal,
+        )
+        .unwrap();
+        let tx = conn.transaction().unwrap();
+        let tuple: (i64, i64) = tx
+            .query_row("SELECT run_no,attempt_no FROM runs WHERE id='r'", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(tuple, (2, 2));
+        tx.rollback().unwrap();
+        drop(conn);
+        storage.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sqlite_claimed_run_pristine_database_issues_one_and_one() {
+        use orch_core::store::{StorageExt, leases::ClaimedRunOutcome};
+        let (_temp, data) = crate::sqlite::test_data();
+        let data = std::sync::Arc::new(data);
+        let storage = crate::sqlite::SqliteStorage::open(
+            data.clone(),
+            crate::sqlite::StorageOptions::default(),
+        )
+        .unwrap();
+        let ClaimedRunOutcome::Granted { lease, record } = storage
+            .transaction(allocation_caller(), orch_core::store::Lane::Claims, |u| {
+                u.allocate_claimed_run(run(), 0)
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("held")
+        };
+        assert_eq!((lease.epoch, record.position), (1, 1));
+        let mut conn = crate::sqlite::open_connection(
+            &data,
+            crate::sqlite::ConnectionRole::Writer,
+            crate::sqlite::Synchronous::Normal,
+        )
+        .unwrap();
+        let tx = conn.transaction().unwrap();
+        assert_eq!(
+            tx.query_row("SELECT run_no FROM runs WHERE id='r'", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            tx.query_row("SELECT attempt_no FROM runs WHERE id='r'", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        tx.rollback().unwrap();
+        drop(conn);
+        storage.close().await.unwrap();
+    }
+
     #[test]
     fn native_time_projection_is_bounded_below_by_year_zero() {
         let int = |v: &str| match time(v) {
@@ -3425,6 +3916,146 @@ impl<'a, 'conn> NativeSql<'a, 'conn> {
         }
         .map_err(|e| format_error(family, entity.id(), e, true))
     }
+    /// Claim, create and bind share this savepoint even if the caller catches
+    /// the error. The native create has its own nested entity savepoint.
+    pub(super) fn allocate_claimed_run(
+        &mut self,
+        caller: &orch_core::store::Caller,
+        run: Run,
+        now_ms: i64,
+    ) -> crate::sqlite::Result<orch_core::store::leases::ClaimedRunOutcome> {
+        use super::entity_router::native;
+        use orch_core::store::leases::{ClaimOutcome, ClaimedRunOutcome, NewLease};
+        self.ensure_committable().map_err(native)?;
+        self.tx.execute_batch("SAVEPOINT claimed_run_allocation")?;
+        let result = (|| {
+            let new = NewLease {
+                task: run.task_id.clone(),
+                agent: run.agent_id.clone(),
+                run: run.id.clone(),
+            };
+            let lease = match super::leases::claim_lease(self.tx, caller, &new, now_ms)? {
+                ClaimOutcome::Held(lease) => return Ok(ClaimedRunOutcome::Held(lease)),
+                ClaimOutcome::Granted(lease) => lease,
+            };
+            super::leases::check(self.tx, caller, &lease, &lease.lineage, lease.epoch)?;
+            let record = self
+                .create(Entity::Run(Box::new(run.clone())))
+                .map_err(native)?;
+            self.bind_claim(&run, &lease).map_err(native)?;
+            Ok(ClaimedRunOutcome::Granted { lease, record })
+        })()
+        .and_then(|value| {
+            self.tx.execute_batch("RELEASE claimed_run_allocation")?;
+            Ok(value)
+        });
+        match result {
+            Ok(value) => Ok(value),
+            Err(operation) => match self
+                .tx
+                .execute_batch("ROLLBACK TO claimed_run_allocation; RELEASE claimed_run_allocation")
+            {
+                Ok(()) => Err(operation),
+                Err(cleanup) => {
+                    self.poisoned = true;
+                    crate::sqlite::writer::contain::cleanup_failed(operation, cleanup)
+                }
+            },
+        }
+    }
+
+    // Full UTF-8 bytes, rather than a digest alone, make these namespaces
+    // injective even for literal digest-looking ids and indirect task ids.
+    fn allocation_key(task: &str, kind: &str) -> String {
+        let bytes: String = task.bytes().map(|b| format!("{b:02x}")).collect();
+        format!("claimed_run:{kind}:{}:{bytes}", key(task).0)
+    }
+
+    fn bind_claim(&self, run: &Run, lease: &orch_core::store::leases::Lease) -> NativeResult<()> {
+        let (form, task) = key(&run.task_id);
+        let tuples = self.rows("SELECT run_no,counted,epoch,attempt_no FROM runs WHERE project_id=?1 AND task_id_form=?2 AND task_id=?3", &[
+            SqlValue::Text(self.project.into()), SqlValue::Integer(form), SqlValue::Text(task)
+        ])?;
+        let (mut highest_run, mut highest_attempt, mut highest_epoch) = (0, 0, 0);
+        let mut history = false;
+        for tuple in tuples {
+            match tuple.as_slice() {
+                [
+                    SqlValue::Null,
+                    SqlValue::Null,
+                    SqlValue::Null,
+                    SqlValue::Null,
+                ] => (),
+                [
+                    SqlValue::Integer(number),
+                    SqlValue::Integer(counted),
+                    SqlValue::Integer(epoch),
+                    attempt,
+                ] if *number >= 0
+                    && *epoch >= 0
+                    && ((*counted == 0 && *attempt == SqlValue::Null)
+                        || (*counted == 1
+                            && matches!(attempt, SqlValue::Integer(n) if *n >= 0))) =>
+                {
+                    history = true;
+                    highest_run = highest_run.max(*number);
+                    highest_epoch = highest_epoch.max(*epoch);
+                    if let SqlValue::Integer(n) = attempt {
+                        highest_attempt = highest_attempt.max(*n);
+                    }
+                }
+                _ => {
+                    return Err(native_corrupt(
+                        Family::Run,
+                        &run.id,
+                        "claim tuple",
+                        "allocation",
+                    ));
+                }
+            }
+        }
+        if history && integer(lease.epoch)? <= highest_epoch {
+            return Err(native_corrupt(
+                Family::Run,
+                &run.id,
+                "epoch counter",
+                "allocation",
+            ));
+        }
+        let next = |kind, highest| -> NativeResult<(String, i64)> {
+            let name = Self::allocation_key(&run.task_id, kind);
+            let last: Option<i64> = self
+                .tx
+                .query_row(
+                    "SELECT value FROM counters WHERE project_id=?1 AND name=?2",
+                    params![self.project, name],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if last.is_some_and(|n| n < 0 || n < highest) || (last.is_none() && history) {
+                return Err(native_corrupt(
+                    Family::Run,
+                    &run.id,
+                    "allocation counter",
+                    "counter",
+                ));
+            }
+            let number = last
+                .unwrap_or(0)
+                .checked_add(1)
+                .ok_or(StoreError::CounterExhausted)?;
+            Ok((name, number))
+        };
+        let (run_key, run_no) = next("run_no", highest_run)?;
+        let (attempt_key, attempt_no) = next("attempt_no", highest_attempt)?;
+        for (name, number) in [(run_key, run_no), (attempt_key, attempt_no)] {
+            self.tx.execute("INSERT INTO counters(project_id,name,value) VALUES(?1,?2,?3) ON CONFLICT(project_id,name) DO UPDATE SET value=excluded.value", params![self.project,name,number])?;
+        }
+        let (form, id) = key(&run.id);
+        self.tx.execute("UPDATE runs SET run_no=?4,counted=1,epoch=?5,attempt_no=?6 WHERE project_id=?1 AND id_form=?2 AND id=?3", params![self.project,form,id,run_no,integer(lease.epoch)?,attempt_no])?;
+        Ok(())
+    }
+
     pub(super) fn create(&mut self, entity: Entity) -> NativeResult<Record> {
         self.ensure_committable()?;
         let family = Family::of(&entity)?;
