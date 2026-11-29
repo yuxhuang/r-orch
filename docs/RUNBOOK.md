@@ -29,7 +29,7 @@ If you are looking for *what r-orch is* and how to build it, start at the [READM
 | Every command fails after a crash or power loss | [state.json recovery](#statejson-parse-failure) |
 | `.state.json.*.tmp` files piling up | [Temp-file litter](#state-file-temp-litter) |
 | `serve:started` logged but the daemon is not up | [serve:started ordering](#servestarted-precedes-the-batch-check) |
-| Planning an upgrade that migrates a SQLite database, or a sweep, backup or export that names a damaged retry diagnostic (specified, not built) | [Retry diagnostics and the pre-upgrade backup](#retry-diagnostics-and-the-pre-upgrade-backup) |
+| Planning an upgrade that migrates a SQLite database, or a sweep, backup or export that names a damaged retry diagnostic (the migration is built; the commands are specified, not built) | [Retry diagnostics and the pre-upgrade backup](#retry-diagnostics-and-the-pre-upgrade-backup) |
 | Need to see what r-orch is doing internally | [Debugging](#debugging) |
 | Agent processes still running after a cancel | [Stray agent subprocesses](#stray-agent-subprocesses-after-a-cancel) |
 | An agent has run for hours and nothing stopped it | [`timeout_ms` is not a timeout](#timeout_ms-is-not-a-timeout) |
@@ -433,10 +433,13 @@ listeners remains deferred.
 
 ## Retry diagnostics and the pre-upgrade backup
 
-**Status: specified, not built.** The running daemon uses the 1.0 file backend, SQLite is inactive, and none of the
-commands or messages below exists at `main` `55cc79e06`. This entry states what an operator must know before a SQLite
-database is activated and a numbered migration changes it (issue 546; the spec's "Retry diagnostic format v2 (SQLite,
-issue 546)", ADR 0020 decision 11). Do not read it as a procedure you can run today.
+**Status: the migration is built; the commands are specified, not built.** The retry format and its migration, number
+007, exist in code at `ecea67ca0`; an independent review and hosted CI had not run on that head when this was written.
+The running daemon uses the 1.0 file backend and SQLite is inactive, so no database in use has been migrated by it. None
+of the commands or messages below (`orch db backup`, `verify` and `restore`, the sweep, and the refusals of a backup or
+an export) exists at `main` `aa7cb89c1`. This entry states what an operator must know before a SQLite database is
+activated and the migration changes it (issue 546; the spec's "Retry diagnostic format v2 (SQLite, issue 546)", ADR 0020
+decision 11). Do not read it as a procedure you can run today.
 
 ### Purpose
 

@@ -463,7 +463,7 @@ impl Entity { pub fn validate_storage_input(&self) -> Result<()>; }        // Er
   message. **The mapping is wider than the reference adapters' checks:** it covers every native `Unrepresentable`,
   which also arises for entity encodings of the other families, for a message outside the schema's bounds on write, for
   a retry diagnostic whose stored document is over its bound (issue 546; the format of "Approved for issue 546" below
-  removes that cause once it is built), for cursor shapes, and for the identity of a
+  removed that cause on SQLite at `ecea67ca0`), for cursor shapes, and for the identity of a
   claimed Run (held, below). Parity of the three adapters is stated and tested for the Task and Context rules above and
   for nothing else.
 - **Faults and damaged data stay distinct.** A fault of the backend is `Backend(orch_core::Error)`: an I/O failure of
@@ -594,6 +594,10 @@ impl RetryStreamUtf8 { pub fn feed(&mut self, bytes: &[u8]) -> Result<()>; pub f
 pub fn verify_retry_objects<'a, B: BlobStore + ?Sized>(store: &B, whole: &str,
         objects: impl Iterator<Item = (&'a str, u64)> + Clone, expected: u64, window: &mut [u8],
         cancel: &CancellationToken, consume: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()>;
+// built for issue 546 (see "Approved for issue 546" below): the same check over a fallible pull cursor
+pub fn verify_retry_object_stream<B: BlobStore + ?Sized>(store: &B, whole: &str,
+        next: &mut dyn FnMut() -> Result<Option<(B::Hash, u64)>>, expected: u64, window: &mut [u8],
+        cancel: &CancellationToken, consume: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()>;
 
 // store (ReadSnapshot gains one supertrait; the order below is the declaration order)
 pub trait ReadSnapshot: retries::stream::RetryTextRead + AttentionRead + EventRead + IntentRead + LeaseRead
@@ -693,12 +697,15 @@ Implemented by: `orch_core::store::fake::FakeStorage` (the logical form and the 
 type. No production caller exists; the plan's "Bounded retry text read" records what evidence exists and what releases
 the first read.
 
-#### Approved for issue 546 (ADR 0020 decision 11): not built
+#### Approved for issue 546 (ADR 0020 decision 11): built at `ecea67ca0`
 
-**Status: approved by the lead on 2026-11-29 and not built.** This subsection records a signature that does not exist
-at `main` `55cc79e06`; nothing above it lists the function, `verify_retry_objects` keeps its signature below, and the
-subsection becomes a record of a landed function only when the function lands and its text is read from the frozen head.
-Until then this is the contract that the builder implements, not a statement about the code.
+**Status: approved by the lead on 2026-11-29 and built at `ecea67ca0`** (tree `554b6a026`, on `main` `aa7cb89c1`).
+The signature below is read from that head (`crates/orch-core/src/store/retries/stream.rs`, a `pub fn` of the public
+module `orch_core::store::retries::stream`); at `main` `55cc79e06` the function did not exist. `verify_retry_objects`
+keeps its signature and is now a wrapper over it. Its tests are the 14 of `stream/pull_tests.rs`, and the SQLite
+adapter's use of it is carried by `sqlite_cursor_interrupt_is_latched_as_native_sql_after_pull_verification` (plan,
+"Where each vector is carried"). No independent review and no hosted CI had run on the head when this was written, and
+the daemon does not use the SQLite adapter that calls the function.
 
 ```rust
 // orch_core::store::retries::stream: additive; no existing item changes
