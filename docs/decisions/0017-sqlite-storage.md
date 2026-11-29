@@ -597,9 +597,21 @@ across a crash, lists that do not load everything, and a retried request that ru
     copy of the channel. After a restart nothing holds release authority: recovery takes a recorded process to be alive
     only when its pid is observed with its recorded start identity, and never replays an earlier generation's start. The
     decision refines decision 29's open point 1: `ExecuteParams`, `SpawnOptions` and the adapters do not change, and how an
-    adapter's command line reaches the held start is left open (the spec's open point 1 of "Held process start"). It
-    leaves open where the start identity is recorded, because no run record has a place for it. The mechanism is the
-    producer's, under `unsafe_code = "forbid"`. The core port and its double, the producer in `orch-infra`, and the
+    adapter's command line reaches the held start is left open (the spec's open point 1 of "Held process start"). The
+    start identity is recorded in the run: an amendment of 2026-11-29 (the lead's decision, task tsk_tlBG6Jd, option A)
+    gives the `Run` an optional `process_start`, a member of its authoritative detail beside `pid`, and `runs.local`
+    derives the same member beside `pid`. The held producer supplies it as opaque text of 1 to 256 bytes without a control
+    character, and the storage keeps its exact representation and validates it when it decodes it. A lease fences the
+    operation and can expire or disappear while the run survives, so a column of `leases` would lose the identity; a table
+    keyed by run would copy the run's association and add a consistency check; the JSON projection that exists takes the
+    member, so migration 004 is not edited. The second transaction records the pid and the identity together and a pid
+    never goes in without one: a token without a pid is refused, and a detail and a projection that disagree are a
+    stored-data error. An identity that is absent (a run from before the amendment, or an import) is unknown, is
+    preserved as absent through every round trip, and is never made up from a pid, a clock or a later observation. R41,
+    R96, R100 and `process.stop` treat a pid as the recorded child, or signal it, only with a verified matching identity
+    and the run or lease authority that each requires; a pid with no identity is not alive and is never signalled. The
+    import keeps R105 and R119: values from a source are data, and a 1.0 directory has no identity to import. The
+    mechanism is the producer's, under `unsafe_code = "forbid"`. The core port and its double, the producer in `orch-infra`, and the
     engine's consumer have separate owners, as decision 29's slices do. The decision releases the contract work only and
     moves no first-use or acceptance hold of T12; the file daemon launches as before until T24.
 
@@ -822,6 +834,14 @@ across a crash, lists that do not load everything, and a retried request that ru
 - **Check the name again just before the spawn and enter by path.** The check and the entry are two lookups of a name, and
   an entry swapped between them is entered. Rejected for a held directory whose identity is checked at the handoff and
   that the child's working directory is taken from.
+- **Record the start identity in a column of `leases` (decision 30).** A lease fences an operation and can expire or be
+  released while the run survives, and the stop of a cancelled run runs after its lease is released; the identity would be
+  gone when `process.stop` needs it. Rejected: the run is the record that outlives the lease.
+- **Record it in a new table keyed by run (decision 30).** It repeats the run's association and adds a consistency check
+  between two records of one process, and it is a migration. Rejected: the existing `runs.local` projection takes the member.
+- **Fall back to the pid alone when no identity is reported (decision 30).** A pid is reused; the guarantee of R41, R96 and
+  R100 is that a recorded process is the one that was started. Rejected: a start that cannot report an identity creates no
+  child, and a run with a pid and no identity is not alive.
 
 ## Consequences
 
@@ -859,6 +879,11 @@ across a crash, lists that do not load everything, and a retried request that ru
   relied on here. A checkpoint that keeps failing, a backlog that stays, and corruption seen by
   any connection are shown by `orch status` and `orch doctor` and are not attention items.
 - `orch-peer` is touched at the places decision 18 names, which the owner approved, and nowhere else.
+- The `Run` type of `orch-domain` and the Run detail format gain one optional member, `process_start` (decision 30). Every
+  existing detail, `local` object and 1.0 file stays valid and byte-identical, and migration 004 is not edited. Struct
+  literals of `Run` across the crates need the new field, and each owner is asked before the format owner freezes. A run
+  that records a pid and no identity (one from before the amendment, or an import) is ended at recovery without a signal,
+  and a process of which no identity was ever recorded is neither stopped nor seen by the restore guard.
 - Files in the data directory can no longer be found by an id with `ls`: an event file (which exists only
   with the fallback, not built in release 1.1) and a project record
   are named by hashes, which the storage reference (`docs/storage.md`) must explain how to compute. A copy

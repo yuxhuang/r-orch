@@ -1179,6 +1179,9 @@ below until the T12 process slice lands, and that slice may change a spelling on
 pub struct ProcessIdentity { pub pid: u32, pub start: ProcessStart }
 pub struct ProcessStart(/* opaque text; Clone, Debug, Eq, Hash */);
 impl ProcessStart { pub fn as_str(&self) -> &str; pub fn from_recorded(text: &str) -> Result<Self>; }
+// The text is 1 to 256 UTF-8 bytes with no control character (U+0000..U+001F, U+007F..U+009F). `from_recorded` refuses any
+// other text and keeps a valid one unchanged: no trim, no case fold, no normalisation. `as_str` returns what it holds. The
+// producer builds a `ProcessStart` through the same rule, and the Run record stores the text exactly (rule 11).
 
 /// Where the held child's working directory comes from.
 pub enum HeldEntry<'a> {
@@ -1271,11 +1274,21 @@ process from a later one that reuses it; R41, R100 and `process.stop` ask for th
    signals the process group of `identity.pid` only when `observe` still reports `identity.start` for that pid; a pid under
    another start is `Replaced` and is not touched; the grace and the kill follow `kill_with_grace`. On Linux the start
    identity is built from what the kernel reports for the process (its start tick in `/proc/<pid>/stat` and the boot
-   identity); the exact text is the implementation's, and a value of one boot is never equal to one of another.
+   identity); the exact text is the implementation's, within the bounds of `ProcessStart` above, and a value of one boot is
+   never equal to one of another. The identity that the engine records is the one its own held child reported; what `observe` returns later is compared with a record and never recorded, and no identity is made from a pid or a clock.
 10. **The doubles.** `orch_core::test_support` gets a held process double that applies rules 1, 3, 4, 7 and 8 in memory:
     it refuses an unadmitted reservation and a directory whose recheck fails, creates no child for either, shows its
     agent's marker only after the one release, and kills nothing it did not create. A double that releases without a
     prior hold would let an engine test pass without the order.
+11. **Recording.** The engine records a child's identity in the run it started, and nowhere else: the `Run` of the
+    storage port has an optional `process_start` (`Option<String>`, in `orch-domain`, because `orch-core` depends on it and
+    not the reverse) next to `pid`, and the SQLite detail and `runs.local` carry the same member (spec, "The start identity
+    of a process"; ADR 0017 decision 30). The text that the producer's `ProcessStart` holds is the text that is stored and
+    the text that `from_recorded` reads back, byte for byte. A run's pid is committed together with its identity and never
+    without it, a stored identity without a pid is refused, and a run that records a pid and no identity has an unknown
+    identity: `observe` can never match it, `stop_identified` is not called for it, and nothing writes one for it later.
+    No existing trait signature of this surface changes for this rule: the `Run` field is a data change of `orch-domain`
+    and the storage format, owned by the migration 004 slice.
 
 **What it costs.** One more `Arc<dyn …>` in the engine's dependencies for the T12 lifecycle, a second process port and
 fake to keep in step with the first until T24 removes the v1 launch from the daemon, and a trusted executable in the
