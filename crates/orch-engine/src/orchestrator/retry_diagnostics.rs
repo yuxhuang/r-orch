@@ -179,10 +179,6 @@ impl RetryTextSink for Sink {
 /// `after` is borrowed and never advanced here. The caller must keep the returned
 /// effective limit for later pages, and publish or act only on successful output.
 /// This is transient scratch, not the durable R129 finish spool.
-#[allow(
-    dead_code,
-    reason = "inactive T12 entry point awaits integrated first-use acceptance"
-)]
 pub(super) async fn read_retry_diagnostics<R, F>(
     snapshot: &R,
     fresh: F,
