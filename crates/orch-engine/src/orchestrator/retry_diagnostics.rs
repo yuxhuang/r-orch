@@ -104,8 +104,15 @@ impl RetryTextSink for Sink {
 /// The caller supplies a factory for the requested number of anonymous file
 /// handles. Trusted composition acquires private confined scratch and admission
 /// before queuing this call; neither ids nor stored paths select its files.
-/// The factory returns exactly the requested number of usable anonymous
-/// handles; at most ten descriptors exist per in-flight call.
+/// The factory returns exactly the requested number of distinct handles in the
+/// leading slots, with every remaining slot empty. Each file must be created
+/// exclusively, mode 0600, open for read and write, initially empty and at offset
+/// zero, and unlinked before the factory returns (before any payload is written).
+/// Handles must not alias each other or a previously used output. These are
+/// trusted composition postconditions, not properties inferred from a page's
+/// counts. At most ten descriptors exist per in-flight call. Composition must
+/// retain admission while either a detached worker or a returned file owns any
+/// of these descriptors, including after caller cancellation and shutdown.
 /// File creation and final rewind run on blocking tasks; synchronous callbacks
 /// write directly on the adapter's blocking worker with backpressure. Failed
 /// attempts close their owners before reuse. If a worker outlives cancellation,

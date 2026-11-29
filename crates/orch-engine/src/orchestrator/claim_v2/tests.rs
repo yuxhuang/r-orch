@@ -1,9 +1,11 @@
 use super::*;
 use orch_core::store::fake::FakeStorage;
+use orch_core::store::leases::{ClaimOutcome, NewLease};
 use orch_core::store::retries::Retry;
 use orch_domain::{AgentStatus, Task};
 use orch_infra::storage::v2::FileStorage;
 
+mod identity;
 mod sqlite;
 
 fn caller() -> Caller {
@@ -1802,6 +1804,35 @@ async fn project_and_caller(storage: &dyn Storage) {
     // The port carries authority, while the dispatcher authorizes operations.
     // Identical IDs in another project must not observe or claim this lease.
     seed_for(storage, other.clone()).await;
+    let other_before = storage.read(other.clone()).await.unwrap();
+    let task_before = other_before
+        .get(EntityKind::Task, "task-selected")
+        .await
+        .unwrap();
+    drop(other_before);
+    // Allocation checks the principal's tuple against the newly granted lease.
+    // The synthetic stale task principal above cannot create an owned Run.
+    assert!(matches!(
+        claim(storage, other.clone(), request()).await,
+        Err(StoreError::StaleEpoch)
+    ));
+    let view = storage.read(other.clone()).await.unwrap();
+    assert_eq!(
+        view.get(EntityKind::Task, "task-selected").await.unwrap(),
+        task_before
+    );
+    assert!(
+        view.get(EntityKind::Run, "run-selected")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(view.read_leases().await.unwrap().is_empty());
+    drop(view);
+    let other = Caller {
+        project: other.project,
+        principal: caller().principal,
+    };
     let ClaimResult::Reserved { lease, .. } = claim(storage, other, request()).await.unwrap()
     else {
         panic!("other project claim")

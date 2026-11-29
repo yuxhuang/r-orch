@@ -20,7 +20,7 @@
 //! or a durable intent to start work. No production dispatcher calls it.
 
 use orch_core::clock::iso_from_epoch_ms;
-use orch_core::store::leases::{ClaimOutcome, Lease, NewLease};
+use orch_core::store::leases::{ClaimedRunOutcome, Lease};
 use orch_core::store::{
     Caller, Entity, EntityKind, Lane, Record, Result, Revision, Storage, StorageExt, StoreError,
     UnitOfWork,
@@ -209,36 +209,32 @@ fn reserve(unit: &mut dyn UnitOfWork, request: ClaimRequest, mode: Mode) -> Resu
         Mode::ExplicitRerun => 0,
     };
     let attempt = spent.checked_add(1).ok_or(StoreError::CounterExhausted)?;
-    let lease = match unit.claim_lease(
-        &NewLease {
-            task: request.task_id.clone(),
-            agent: request.agent_id.clone(),
-            run: request.run_id.clone(),
+    let now = iso_from_epoch_ms(request.now_ms);
+    let allocation = unit.allocate_claimed_run(
+        Run {
+            id: request.run_id,
+            task_id: request.task_id.clone(),
+            agent_id: request.agent_id.clone(),
+            attempt,
+            status: RunStatus::Preparing,
+            started_at: now.clone(),
+            finished_at: None,
+            workspace_path: String::new(),
+            prompt: String::new(),
+            pid: None,
+            error: None,
+            error_kind: None,
+            tokens: None,
         },
         request.now_ms,
-    )? {
-        ClaimOutcome::Granted(lease) => lease,
-        ClaimOutcome::Held(lease) => return Ok(ClaimResult::Refused(Refusal::Held(lease))),
+    )?;
+    let (lease, run) = match allocation {
+        ClaimedRunOutcome::Granted { lease, record } => (lease, record),
+        ClaimedRunOutcome::Held(lease) => return Ok(ClaimResult::Refused(Refusal::Held(lease))),
     };
     if mode == Mode::DueRetry {
         unit.delete_retry(&request.task_id)?;
     }
-    let now = iso_from_epoch_ms(request.now_ms);
-    let run = unit.create(Entity::Run(Box::new(Run {
-        id: request.run_id,
-        task_id: request.task_id,
-        agent_id: request.agent_id.clone(),
-        attempt,
-        status: RunStatus::Preparing,
-        started_at: now.clone(),
-        finished_at: None,
-        workspace_path: String::new(),
-        prompt: String::new(),
-        pid: None,
-        error: None,
-        error_kind: None,
-        tokens: None,
-    })))?;
     task_data.status = TaskStatus::InProgress;
     task_data.assignee = Some(request.agent_id);
     task_data.attempts = attempt;
