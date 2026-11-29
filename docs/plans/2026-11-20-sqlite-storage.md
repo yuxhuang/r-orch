@@ -1884,8 +1884,8 @@ does not edit it. A change to a central registry (a module list, a crate-graph r
 |---|---|---|---|
 | W0, contract | the spec, this plan, ADR 0017 and `docs/TRAITS-FROZEN.md` | this text, signed by a fact check | none |
 | W1, core | `crates/orch-core/src/workspace.rs`, `crates/orch-core/src/test_support/workspace.rs` | `TaskWorkspaceManager`, `LocalWorkspace`, `WorkspaceDirectory`, the double that applies R145 (1) to (3) in memory, its tests and the `compile_fail` doctest; `orch-core` stays independent of `orch-infra` | W0 |
-| W2, helper | `crates/orch-infra/src/data_dir/confined.rs` only | a narrow, descriptor-relative comparison of an exact child with the entry at its name (device and inode) and the owned handle's handoff, built on the existing confinement primitives; raw descriptor details stay private | W0 |
-| W3, workspace | `crates/orch-infra/src/workspace/**` only | `TaskWorkspaceManager` for `GitWorkspaceManager`: prepare, reuse, read, merge and cleanup checks of R145 (1) to (3), on the frozen W1 and W2 | W1, W2 |
+| W2, helper | `crates/orch-infra/src/data_dir/confined.rs` only | a narrow, descriptor-relative comparison of an exact child with the entry at its name (device and inode) and the owned handle's handoff, built on the existing confinement primitives; raw descriptor details stay private. Owed since the owner's disposition of 2026-11-29 (the next subsection): the claim inside the exclusive private create, `remove_contents`, `remove_empty_child` and the mount-refusing open, with the corrected guarantees of the spec's WO8 | W0 |
+| W3, workspace | `crates/orch-infra/src/workspace/**` only | `TaskWorkspaceManager` for `GitWorkspaceManager`: prepare, reuse, read, merge and cleanup checks of R145 (1) to (3), on the frozen W1 and W2, and the claim, fill and removal obligations WO1 to WO13 of the spec's "Claiming, filling and removing a task's directory"; the creation and fill of a new directory by Git is held (H1) | W1, W2 |
 | W4, runtime | the existing engine and process scope of T12 | the real task id and recorded branch at each call; the handle from preparation to the held process; restart and completion | W3's verified candidate; open point 2 of the spec (open point 1 is decided: R146 and the section below) |
 
 Order: W0, then W1 and W2 in parallel, then W3, then W4. Work that does not need an input continues on its own inputs. A
@@ -1898,8 +1898,8 @@ are not edited by W1 to W3.
 | Slice | Focused commands to name in the receipt | Notes |
 |---|---|---|
 | W1 | `cargo test -p orch-core workspace` and the doctest | the double refuses a foreign branch and records nothing |
-| W2 | the helper's module tests in `orch-infra` | an entry swapped after the listing is judged by its descriptor; the existing `confined_dir` tests stay green |
-| W3 | `cargo test -p orch-infra workspace` | synthetic Linux repositories only; loose and packed refs; independent tasks A and B; a changed title; a restart with no state; no-follow and device/inode mismatch; exclusive creation; name loss; an injected folding listing; canary bytes and metadata after every refusal; native folding reported separately from the injected path, and a skipped path never counted as a pass |
+| W2 | the helper's module tests in `orch-infra` | an entry swapped after the listing is judged by its descriptor; the existing `confined_dir` tests stay green; the helper's share of the spec's WV1 to WV4, WV12 to WV14, WV20, WV25 and WV26 |
+| W3 | `cargo test -p orch-infra workspace` | synthetic Linux repositories only; loose and packed refs; independent tasks A and B; a changed title; a restart with no state; no-follow and device/inode mismatch; exclusive creation; name loss; an injected folding listing; canary bytes and metadata after every refusal; native folding reported separately from the injected path, and a skipped path never counted as a pass; the vectors WV1 to WV30 of the spec's "Claiming, filling and removing a task's directory", with a real-Git run of a fill reported and not counted as a pass until H1 is released |
 | W4 | `cargo test -p orch-engine --test workspace_ownership` and the existing `transactions`, `intents` and `leases` targets | each caller's id is bound independently of the stored branch; the entry is refused when the directory is replaced between preparation and spawn, and the child never runs; the handle is closed on success, refusal, cancellation and failure to spawn; shared and remote runs keep their controls |
 
 Each code PR runs the development `fast` gate and records its reds as well as its greens. Each draft PR has one independent
@@ -1910,6 +1910,59 @@ and matching issue closures, as AGENTS.md says. The file daemon stays active unt
 **What this does not move.** It releases the contract work only. The first-use and acceptance holds of T12 keep their
 release events (issues 441, 134 and 110, R101 and R129, T24 and the lifecycle router), and the engine on port v2 stays
 inactive. The spec's open points are decided by the lead, not by a slice: open point 1 is decided (the held-process port below); W4 cannot start its completion path until point 2 is.
+
+### T12 workspace claim, fill and removal (R145 (2) and (7), owner's option A)
+
+The contract is the spec's "Claiming, filling and removing a task's directory", [ADR 0017](../decisions/0017-sqlite-storage.md)
+decision 31 and `docs/TRAITS-FROZEN.md` Amendment 4 rules 7 to 9, written on the documentation that already carries the held-process
+contract (R146) and the process-start amendment, and on the frozen partial composition `5738d7a3d` (not on `main`). It is the owner's
+disposition of 2026-11-29 on escalation 13 (option A, "amend the rule"), corrected by an independent security challenge.
+No code changes with this documentation, and it supersedes the producer design (task tsk_hlNhG0p) wherever they differ.
+
+**What it changes in the slices above.** W2 owes the helper's new operations (the claim inside the exclusive private create,
+`remove_contents`, `remove_empty_child`, the mount-refusing open of WO7) under the confinement owner or the successor that the
+lead assigns, in `confined.rs` only. W3 implements WO1 to WO13 on the accepted helper, in `workspace/**` only, and uses
+none of `git worktree prune`, `git worktree remove`, `git branch -D`, `remove_dir_all`, `create_dir_all` or `metadata` on its T12 path. W1 (core), the
+held-process chain P1 to P3 and F, and W4 keep their scopes and are asked for nothing: no core signature, process port,
+schema or wire changes (WO14). A change that one of them turns out to need goes through its owner after the freeze.
+
+**Order.** The contract is accepted before any implementation is routed (a frozen-contract review, then the lead's
+acceptance). Then W2, then W3. Within W3, reuse, entry, diff, merge, the branch operations and the removal are not held; the
+creation and fill of a new directory by Git is held until H1 is released, and no receipt may claim its acceptance before.
+
+**What the owner ruled and what is still open.**
+
+| Item | State |
+|---|---|
+| The claim of the empty directory observed after the call's own successful `mkdirat` | Decided by the owner (2026-11-29) |
+| The five residuals (substitution at the claim, Git writes during a replacement, removal of a substituted empty directory, cleanup through a held descendant that moved outside the workspace, Git ref deletion) | Accepted for 1.1 only; each reassessed at 2.0 |
+| Git's own recursive cleanup of a failed initialization (H1) | **Held.** No disposition covers it. Released by an owner disposition that accepts it as a sixth residual, approves a mechanism that excludes it, or restricts creation and fill to shared mode and the reuse of a verified checkout |
+| An empty directory that the call did not create (H2) | Refused and preserved; extending the claim is the owner's |
+| A `.git` link file at the project root (H3), Git's reftable backend (H4) | Refused in worktree mode on the T12 port; a compatibility limitation |
+| The intent performer's handling of a `workspace.remove` that keeps being refused (H5) | Open; T13's |
+| The argument form that attaches a surviving branch (H6); `openat2` on the qualified kernels (H7) | Open; W3's and W2's owners |
+
+**What the release of the integration hold still needs.** Nothing is waived. The evidence is the binding decision's list,
+mapped below; each row is a record in the receipt of the implementation that asks for the release.
+
+| Required evidence | Where the contract asks for it |
+|---|---|
+| Exact accepted implementation SHA and tree, a verified bundle or patch and its base, the composition with `5738d7a3d`, the mandatory port artifacts, the partial receipt | The receipt of the implementation; none is supplied by this documentation |
+| Positive initialization, publication and cleanup | WV2, WV8, WV30 |
+| Deterministic synthetic Linux refusal checks at each ownership transition: same-mode substitution, name loss, foreign task, restart, partial failure | WV1, WV4 (substitution and name loss at the claim), WV13 to WV15 (at the removal), WV11 (foreign task), WV8 to WV10 (restart), WV16 (partial failure) |
+| Outside sentinel bytes and metadata | Every refusal row; WV12 asserts the changed link count and change time of a hard-linked sentinel |
+| The owned ref and worktree state | WV7, WV16 to WV18, WV23, WV24 |
+| Native and injected coverage, reported separately | The three paths of R118 and the labels of the vectors (WV20 native only where a mount can be made) |
+| Shared and remote controls; the 1.0 manager's tests | WV19 |
+| The guard registrations, and the development fast gate with earlier reds retained | The receipt of the implementation |
+| Limitations and dispositions | The five residuals, H1 to H7 and "What stays refused" in the spec |
+
+**Reviews.** One independent code review of the implementation, and a path and process security review because it touches file
+paths and process spawning, with the five residuals as their stated exceptions and H1 as an open hold. A new head restarts
+review and CI.
+
+**Owed at 2.0.** When workers are separate processes, each of the five residuals is reassessed; the reassessment belongs to the
+2.0 planning and is carried here and in the consequences of ADR 0017 until an issue carries it.
 
 ### T12 held process and directory entry (R146)
 
@@ -2184,6 +2237,7 @@ result, and the earlier discriminator and the broader control of #480 stand as r
 | T8 and T10, retry diagnostic format (issue 546) | Built at `ecea67ca0` (tree `554b6a026`) on `main` `aa7cb89c1`: the lead's rulings of 2026-11-29 (ADR 0020 decision 11, the spec's "Retry diagnostic format v2 (SQLite, issue 546)", the plan's section of that name, `docs/TRAITS-FROZEN.md`, the RUNBOOK and the README upgrade note) and the code that builds them: migration 007, the v2 header and readers, the write path, `check_named_complete`, `named_objects_page` and the pull verifier. The recorded runs are on the production-identical input `387545905` (focused 100/0, `retry_stream` 12/0, `permanent_input` 66/0, development fast 7,187 run, 0 failed); no vector, mutant or fast run on `ecea67ca0`, no hosted CI and no independent review is claimed. The consumers are not built. Issue 546 stays open until the implementation is qualified; T24 activation waits for a verified commit of `main` that contains the migration (LD1) |
 | T8 and T10, permanent input refusal (issue 441) | Contract written by this documentation (ADR 0020 decision 8, the spec's "Permanent input refusal (issue 441)", `docs/TRAITS-FROZEN.md`, the plan's section of that name) for a code candidate whose head is `deb18c4cb` (five commits on `7800f65a7`; draft PR pending). Linux, read from that head: the public matrix `permanent_input` passed 66 of 66 (provisional until the final freeze), the private unit tests and the fixture selections of the plan's section passed with the counts it gives. Pending: development `fast` on the completed head, the independent code and static security delta reviews, the hosted Linux `check` and `test` on the actual merge, and the lead's recommendation. The identity of a claimed Run is held with T12 and issue 441 stays open. Nothing is wired into the daemon, no consumer is released, and no acceptance of T12's first use follows |
 | T12, workspace ownership port and process entry (R145) | Contract written by this documentation (ADR 0017 decision 29, the spec's R145 and "Workspace port and process entry", `docs/TRAITS-FROZEN.md` Amendment 4, the plan's subsection of that name), from `main` at `aa7cb89c1`. Nothing is built: no `orch-core` name, no helper, no test of R145 exists. The slices W1 to W4 are separate tasks with separate paths; of the spec's three open points, point 1 is decided by the held-process contract (next row) and points 2 and 3 are not. No first-use or acceptance hold moves |
+| T12, workspace claim, fill and removal (R145 (2) and (7)) | Contract written by this documentation (ADR 0017 decision 31, the spec's "Claiming, filling and removing a task's directory", `docs/TRAITS-FROZEN.md` Amendment 4 rules 7 to 9, the plan's subsection of that name) on the held-process and process-start documentation, from the owner's disposition of 2026-11-29 (escalation 13, option A) and the independent security challenge of the producer design. Nothing is built: the helper's new operations, the workspace implementation and every vector WV1 to WV30 are owed. Git's own recursive cleanup of a failed initialization is held (H1); the integration hold and all release evidence, and every process, first-use, qualification and activation gate, stand |
 | T12, held process and directory entry (R146) | Contract written by this documentation (ADR 0017 decision 30, the spec's R146 and "Held process start", `docs/TRAITS-FROZEN.md` Amendment 5, the plan's subsection of that name), from `main` at `aa7cb89c1` with the workspace contract of the row above. Nothing is built: no `orch-core` name of Amendment 5, no producer, no consumer, no `Run.process_start` and no test of R146 exists. The slices P1 to P3 and F are separate tasks with separate paths. One point is open: how an adapter's command line reaches the held start. Where the start identity is recorded is decided (the lead, 2026-11-29: an optional `process_start` of the Run detail, derived into `runs.local`; slice F, with five readings listed as open in the spec's "The start identity of a process"). No first-use or acceptance hold moves |
 | T2 to T27, except T4 and T4b | pending, as this table stood before 2026-11-21; this revision brings no other row up to date |
 
@@ -2387,7 +2441,7 @@ PR 323, PR 324 and PR 326 as the way the work lands, this note supersedes the la
   device-and-inode and canary checks on the Linux filesystem the test uses, and the real folding branch wherever
   that filesystem folds case. Each test says which paths it ran and which it did not and why. No folding
   filesystem is required or provisioned (the spec's record K). At the time of this revision none of the R118 tests
-  exists, so every path is pending implementation in T12 and T13.
+  exists, so every path is pending implementation in T12 and T13. The claim, fill and removal vectors WV1 to WV30 of the spec's "Claiming, filling and removing a task's directory" are tested by T12 (W2 and W3) in the same way, each with its canary, and each says which of its paths ran.
 - Hostile input (spec R109 to R116): the vectors of the spec's "Import bounds" are tested as written, each
   limit at its value and at one over. T21 owns the documents of a 1.0 source and T23 the export files. Every
   entry runs in a child process and must end with its stated refusal within 30 s and 512 MiB resident, with

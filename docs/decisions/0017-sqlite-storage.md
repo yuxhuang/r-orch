@@ -16,7 +16,7 @@
   check of decision 16 stays for Linux (an isolated, authorized Linux host; spec R42, issue 110) and is
   pending.
 - Decisions 1 to 6 and 14 restate decisions the owner already took in the goal and are binding. Decisions 7 to 13
-  and 15 to 30 are the design and stay proposed until the owner's approval gate. The numbers in decision 9 are
+  and 15 to 31 are the design and stay proposed until the owner's approval gate. The numbers in decision 9 are
   the owner's to rule (the spec's AP13); no record shows that the owner set them.
 - The owner's answers (2026-11-20 and 2026-11-21): every point of the spec is answered as recommended,
   except AP13, which is answered in its direction; the spec's "Owner's answers" has a row for every id and
@@ -566,8 +566,9 @@ across a crash, lists that do not load everything, and a retried request that ru
     fallback slug, and the branch is acted on only when the repository's own listing of `refs/heads/` holds it, loose or
     packed, and then by the checked ref or the object it resolved to. A directory is one component below `workspaces/`,
     opened without following a link, listed from its held parent under exactly the id's bytes, the same device and inode as
-    the entry at that name, created exclusively and checked again; a failed check removes only a directory that is provably
-    the one just made and empty. A reused checkout is judged by its own branch, after a title change too. The directory is
+    the entry at that name, created exclusively and checked again; a failed check removes only the empty directory that this
+    call's own exclusive create made and observed (decision 31 of 2026-11-29 replaces the earlier phrase "provably the one
+    just made", which no available primitive can satisfy, and states what the observation does not show). A reused checkout is judged by its own branch, after a title change too. The directory is
     held by a process-local handle from the preparation to the creation of the process, which is entered by that hold after
     the check is repeated; the handle is never stored or serialised, and after a restart the engine prepares again from the
     trusted task. The old port, `PrepareResult` and its bytes, shared mode, remote agents, the file daemon and orch-peer's
@@ -614,6 +615,35 @@ across a crash, lists that do not load everything, and a retried request that ru
     mechanism is the producer's, under `unsafe_code = "forbid"`. The core port and its double, the producer in `orch-infra`, and the
     engine's consumer have separate owners, as decision 29's slices do. The decision releases the contract work only and
     moves no first-use or acceptance hold of T12; the file daemon launches as before until T24.
+
+31. **Release 1.1 claims the empty directory that it observes after its own successful create, and accepts five same-user
+    residuals.** Added 2026-11-29 by the owner's disposition of the workspace-ownership escalation (option A, "amend the
+    rule"). Decision 29 and the spec's R118 and R145 (2) let the daemon remove only a directory that is "provably the one
+    just made". The producer design (task tsk_hlNhG0p) found that no primitive in the reviewed set can show it: `mkdirat`
+    returns a status and no descriptor, so the open that follows supplies a handle to the object that it observed, and a
+    same-user substitute with the same name, type, owner and mode is indistinguishable from the directory that `mkdirat`
+    made. The owner ruled that for 1.1 the daemon may claim the empty workspace directory observed on open after its own
+    successful `mkdirat`, and accepted five same-user residuals: substitution at the claim, Git writes during a
+    replacement, removal of a substituted empty directory, recursive cleanup that goes on through a held descendant that
+    has moved outside the workspace, and Git ref deletion. Each is reassessed at 2.0, when workers are separate
+    processes. The independent security challenge (task tsk_QE-_0KC) accepted the actor assumption with narrower wording
+    (a process with effective access to the namespaces in question, not every process of the same user id), accepted the
+    primitive limits for the reviewed set only, and required corrections that this decision adopts. The claim is made only
+    by the operation whose own `mkdirat` succeeded: an empty directory that this call did not create, however it came to be
+    empty, is refused and preserved, because the ruling does not cover it. A removal begins with a read-only preflight that
+    refuses an invalid relationship between the caller, the task and the recorded branch before anything is changed, and
+    then runs contents, name, administrative entry and branch in that order, each phase only if the one before succeeded,
+    with the administrative entry taken from the verified checkout's own two-way link and never inferred from a name. It
+    does not resume after a partial failure: the proof that it destroys cannot be rebuilt, so a repeat refuses and
+    preserves what remains. Descents refuse to cross a mount, failing closed, by `openat2` with `RESOLVE_NO_XDEV` where the
+    helper's owner can use it. Foreign-task state, uncertain ownership, partial failure and ordinary mistakes keep the
+    refusal and preservation of the binding decisions everywhere outside the five residuals. One effect has no owner
+    disposition and is held: Git's own recursive removal, by pathname, of what `git worktree add` and `git clone` made when
+    they fail or are interrupted. The creation and fill of a new directory by Git is held until the owner accepts that
+    as a sixth residual, approves a mechanism that excludes it, or restricts 1.1's creation and fill to shared mode and
+    the reuse of a verified checkout. The decision changes no core signature, no process port, no schema and no wire, moves no first-use,
+    qualification, activation or integration hold, and does not choose the isolation design of the owner's option C. The
+    spec's "Claiming, filling and removing a task's directory" is the contract and holds the vectors.
 
 ## Alternatives considered
 
@@ -842,6 +872,31 @@ across a crash, lists that do not load everything, and a retried request that ru
 - **Fall back to the pid alone when no identity is reported (decision 30).** A pid is reused; the guarantee of R41, R96 and
   R100 is that a recorded process is the one that was started. Rejected: a start that cannot report an identity creates no
   child, and a run with a pid and no identity is not alive.
+- **Keep "provably the one just made" and ship a partial milestone (the owner's option B for decision 31).** Creation, fill
+  and removal stay held; no new directory could be claimed, so worktree and isolated preparation could not start on the T12
+  port and T24 could activate only shared mode. Not chosen by the owner. A narrower form of it, shared mode and the reuse
+  of a verified checkout only, is one way to answer the held effect of decision 31.
+- **Change who the acting process is, so that the namespace is exclusive (the owner's option C).** A real boundary, but it
+  needs privilege or `unsafe` code and new dependencies and changes how every agent runs; it is the worker model of 1.5,
+  not 1.1. Not decided by decision 31.
+- **Claim any empty directory found at the name, including one left by a failure or found after a restart (the producer
+  design's D2).** It reads the owner's ruling, which covers the directory observed after the call's own successful
+  `mkdirat`, as covering every empty directory, and would claim or remove an ordinary misplaced empty directory of another
+  task. Rejected by the challenge; whether to extend the claim is the owner's (spec open point H2).
+- **A staging directory published by `renameat2(RENAME_NOREPLACE)`.** Not more private against a process of the same
+  user, the rename's source is a name so it can publish a substitute, and Git records the path it was given.
+- **A marker file written into the new directory before Git fills it.** `git worktree add` and `git clone` refuse a
+  directory that holds entries, and writing it changes an object that is not yet claimed.
+- **Fill the directory without Git.** It would bind the fill, at the cost of an archive reader and an index writer: a new
+  dependency or a hand-made parser of untrusted input.
+- **Attest the created inode through a file-event or file-handle interface.** It needs `unsafe` code or a new dependency,
+  both outside the grant, depends on the kernel version and the filesystem, and does nothing for removal, Git or the ref.
+- **`git worktree remove` after the daemon removed the directory.** Git checks the path again by name and deletes the
+  tree that answers it; the loss is not bounded to one empty directory.
+- **Leave an empty directory for each task instead of removing the name.** It avoids the third residual, leaves one
+  directory per task for ever and contradicts `workspace.remove`. It stays available as a stricter variant.
+- **Compare the device number to keep the removal out of a mounted tree.** A bind mount of the same filesystem has the
+  same device number, so contents could be traversed before the final unlink fails.
 
 ## Consequences
 
@@ -926,3 +981,16 @@ across a crash, lists that do not load everything, and a retried request that ru
   only after a further amendment of those types, which no slice owns yet (spec "Workspace port and process entry", open
   point 1). The review criteria that run at completion need the same entry, and the port has no read-only open for them
   (open point 2).
+- Decision 31 accepts five same-user residuals for 1.1 only (substitution at the claim, Git writes during a replacement,
+  removal of a substituted empty directory, cleanup through a held descendant that moved outside the workspace, Git ref
+  deletion). Nothing in 1.1 closes any of them, and each is reassessed at 2.0 when workers are separate processes. The
+  confinement helper gains two removal operations, a claim inside the exclusive create and a mount-refusing open; the
+  workspace implementation uses no `remove_dir_all`, `git worktree remove`, `git worktree prune` or `git branch -D`.
+- A task whose attempt leaves an empty or partly filled directory fails with `workspace` at every later start, and its
+  cleanup refuses the same directory, until a person looks at it and removes it; nothing resumes a removal whose proof it
+  destroyed, and a stale administrative entry is removed by a person with `git worktree prune`. What the intent performer
+  does with an intent that keeps being refused is open (spec open point H5). In worktree mode, a project whose `.git` is a
+  link file, or whose refs are not stored as files, gets `workspace` on the T12 port where 1.0 worked.
+- The creation and fill of a new directory by Git stays held until the owner rules on Git's own recursive removal of a
+  failed initialization (spec open point H1). The integration hold on the workspace implementation, with all its release
+  evidence, and every process, first-use, qualification and activation gate stand as before.

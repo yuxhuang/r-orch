@@ -24,6 +24,11 @@ against it. Changing anything here needs an explicit amendment — it breaks
 > change: no method, no bound, no serialised byte. It is recorded before its code — see
 > [Amendment 4](#amendment-4--a-task-aware-workspace-port-beside-workspacemanager-t12) below.
 >
+> **Amendment 4 is revised (2026-11-29, ADR 0017 decision 31)** by the owner's disposition of the workspace-ownership
+> escalation: the signatures below do not change, and rules 7 to 9 state what the implementors of the port may claim,
+> remove and must refuse. The claim is the observation of the empty directory that the call's own exclusive create made;
+> five same-user residuals are accepted for 1.1 and reassessed at 2.0.
+>
 > **Amendment 5 adds a companion held-process port**, `HeldProcessManager`, beside `ProcessManager`, which does not
 > change: no method, no field of `SpawnOptions`, no bound. It is recorded before its code — see
 > [Amendment 5](#amendment-5--a-held-process-port-beside-processmanager-t12) below.
@@ -1091,8 +1096,9 @@ seven-bound diff must pass is what shows that nothing on `main` is such code. Th
 
 ### Amendment 4 — a task-aware workspace port beside `WorkspaceManager` (T12)
 
-Decided in [ADR 0017](decisions/0017-sqlite-storage.md) decision 29; the obligations and tests are the storage spec's
-R145 and its "Workspace port and process entry". **Recorded before its code:** `orch-core` has none of the names below
+Decided in [ADR 0017](decisions/0017-sqlite-storage.md) decision 29 and, for rules 7 to 9, decision 31; the obligations
+and tests are the storage spec's R145, its "Workspace port and process entry" and its "Claiming, filling and removing a
+task's directory". **Recorded before its code:** `orch-core` has none of the names below
 until the T12 core slice lands, and that slice may change a spelling only by amending this entry in the same PR.
 
 ```rust
@@ -1158,6 +1164,26 @@ that is spawned in the directory later.
    title. `cleanup_for_task` deletes a branch only when `recorded_branch` is `Some` and passes rule 1.
 6. The test double of the companion, in `orch_core::test_support`, applies rules 1 to 3 in memory and records no merge,
    listing or cleanup for a refused call. A double that accepts any pair would let an engine test pass without the check.
+
+7. **Claim.** `prepare_for_task` claims a directory only through an exclusive create made in that same call: the empty,
+   private directory that it observes on open after its own successful `mkdirat`. The open supplies a handle to the object
+   observed and cannot show that the `mkdirat` created that inode; the `check` that `WorkspaceDirectory::new` receives is
+   an observation of the exact name and the device and inode at that moment, not provenance. An empty directory that the
+   call did not create, one left by a failure or a crash included, and every directory that cannot be verified as this
+   task's checkout, is `Err` (kind `workspace`) and untouched, from `prepare_for_task` and from `cleanup_for_task`.
+8. **Removal.** `cleanup_for_task` runs a read-only preflight that refuses an invalid relationship between the task, the
+   recorded branch and the caller before any change. It then runs contents, name, administrative entry and branch, in that
+   order, each only after the one before succeeded. It runs no `git worktree prune`, `git worktree remove` or `git branch
+   -D`, deletes a branch only by Git's compare-and-delete on the full ref and the object id that the listing returned, and
+   does not resume a removal after a partial failure: a state it cannot verify is `Err` (kind `workspace`) with what remains
+   preserved. `Ok(())` means that the call removed what was the task's, or found nothing at the task's exact name and no
+   listed recorded branch, or left an entry that is another name's alone. A partial completion is `Err`; the port has no
+   other channel for it, and none is added.
+9. **Accepted residuals and holds.** For release 1.1 only, five same-user residuals are accepted: substitution at the claim,
+   Git writes during a replacement, removal of a substituted empty directory, cleanup through a held descendant that moved
+   outside the workspace, and Git ref deletion; each is reassessed at 2.0. The implementors' guarantees are those of the
+   spec's "Claiming, filling and removing a task's directory", which also holds one effect (Git's own recursive cleanup of a
+   failed initialization, H1) outside every acceptance. No type, method, bound or error kind above changes.
 
 **What it costs.** One more `Arc<dyn …>` in the engine's dependencies for the T12 lifecycle, a second set of fakes, and two
 traits to keep in step until T24 removes the v1 port from the daemon.
