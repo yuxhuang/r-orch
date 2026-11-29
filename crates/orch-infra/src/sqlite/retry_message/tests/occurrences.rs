@@ -8,6 +8,27 @@ fn caught_occurrence_insert_failure_restores_old_value_while_outer_work_commits(
     let before = rig.stored("p", "t");
     let registrations = rig.registrations("p");
     let named = rig.reader("p").named_objects().unwrap();
+    let snapshot = |conn: &Connection| {
+        [
+            "SELECT project_id,task_id,attempt,due_at,error FROM retry_queue ORDER BY project_id,task_id",
+            "SELECT project_id,task_id,ordinal,sha256,size FROM retry_blob_refs ORDER BY project_id,task_id,ordinal",
+            "SELECT project_id,sha256,size,storage_location,created_at,unreferenced_since FROM blobs ORDER BY project_id,sha256",
+        ]
+        .map(|sql| {
+            let mut statement = conn.prepare(sql).unwrap();
+            let columns = statement.column_count();
+            statement
+                .query_map([], |row| {
+                    (0..columns)
+                        .map(|column| row.get::<_, rusqlite::types::Value>(column))
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        })
+    };
+    let rows_before = snapshot(&rig.conn);
     rig.conn.execute_batch("CREATE TRIGGER refuse_ref BEFORE INSERT ON retry_blob_refs WHEN NEW.ordinal=1 BEGIN SELECT RAISE(ABORT,'occurrence refused'); END;").unwrap();
     let who = caller("p");
     let tx = rig.conn.transaction().unwrap();
@@ -27,6 +48,7 @@ fn caught_occurrence_insert_failure_restores_old_value_while_outer_work_commits(
     )
     .unwrap();
     tx.commit().unwrap();
+    assert_eq!(snapshot(&rig.conn), rows_before);
     assert_eq!(rig.stored("p", "t"), before);
     assert_eq!(rig.registrations("p"), registrations);
     assert_eq!(rig.reader("p").named_objects().unwrap(), named);

@@ -678,15 +678,22 @@ async fn valid_objects_still_require_the_whole_hash_and_utf8_to_verify() {
                 .unwrap();
             let mut doc: serde_json::Value = serde_json::from_str(&encoded).unwrap();
             if defect == 0 {
-                doc["blob"]["sha256"] = BlobHash::of(b"different whole value").to_string().into();
+                doc["refs"]["sha256"] = BlobHash::of(b"different whole value").to_string().into();
             } else {
                 let disk = DiskBlobStore::open(&ConfinedDir::open(&rig.objects).unwrap()).unwrap();
                 let mut invalid = vec![b'x'; 65_537];
                 invalid[0] = 0xff;
                 let hash = disk.put(&invalid).unwrap().to_string();
                 conn.execute("INSERT INTO blobs(project_id,sha256,size,storage_location,created_at) VALUES('p',?1,65537,'disk',0)",[&hash]).unwrap();
-                doc["blob"]["sha256"] = hash.clone().into();
-                doc["blob"]["chunks"][0]["sha256"] = hash.into();
+                doc["refs"]["sha256"] = hash.clone().into();
+                assert_eq!(
+                    conn.execute(
+                        "UPDATE retry_blob_refs SET sha256=?1 WHERE project_id='p' AND task_id='a' AND ordinal=0",
+                        [&hash],
+                    )
+                    .unwrap(),
+                    1
+                );
             }
             conn.execute(
                 "UPDATE retry_queue SET error=?1 WHERE task_id='a'",
