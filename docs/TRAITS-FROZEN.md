@@ -1275,8 +1275,9 @@ pub struct ProcessIdentity { pub pid: u32, pub start: ProcessStart }
 pub struct ProcessStart(/* opaque text; Clone, Debug, Eq, Hash */);
 impl ProcessStart { pub fn as_str(&self) -> &str; pub fn from_recorded(text: &str) -> Result<Self>; }
 // The text is 1 to 256 UTF-8 bytes with no control character (U+0000..U+001F, U+007F..U+009F). The bound and the character
-// rule are proposed, not yet agreed: the spec's open point 1 of "The start identity of a process" has the format owner and
-// the held-core owner confirm them before either freezes. `from_recorded` refuses any
+// rule are proposed, and stay so: the Run format applies them at `16c33a141` and the held core's source at `94e6adbf8` has
+// the same predicate (a static comparison, not an integrated run), but they are written in two places and the owners' agreement
+// is not recorded (the spec's open point 1 of "The start identity of a process"). `from_recorded` refuses any
 // other text and keeps a valid one unchanged: no trim, no case fold, no normalisation. `as_str` returns what it holds. The
 // producer builds a `ProcessStart` through the same rule, and the Run record stores the text exactly (rule 11).
 
@@ -1385,7 +1386,8 @@ process from a later one that reuses it; R96, R100 and `process.stop` ask for th
     without it, a stored identity without a pid is refused, and a run that records a pid and no identity has an unknown
     identity: `observe` can never match it, `stop_identified` is not called for it, and nothing writes one for it later.
     No existing trait signature of this surface changes for this rule: the `Run` field is a data change of `orch-domain`
-    and the storage format, owned by the migration 004 slice.
+    and the storage format, owned by the migration 004 slice. That `Run` side is built and inactive at `16c33a141`; nothing
+    records an identity in it yet, and `ProcessStart` is not in the source tree at `16c33a141`.
 
 **What it costs.** One more `Arc<dyn …>` in the engine's dependencies for the T12 lifecycle, a second process port and
 fake to keep in step with the first until T24 removes the v1 launch from the daemon, and a trusted executable in the
