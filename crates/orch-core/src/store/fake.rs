@@ -580,6 +580,7 @@ impl leases::LeaseWrite for View {
                     "invalid claimed Run epoch counter",
                 )));
             }
+            let record = self.create(Entity::Run(Box::new(run)))?;
             let counters = self
                 .project
                 .allocations
@@ -593,7 +594,6 @@ impl leases::LeaseWrite for View {
             };
             let run_no = next(counters.run_no)?;
             let attempt_no = next(counters.attempt_no)?;
-            let record = self.create(Entity::Run(Box::new(run)))?;
             self.project
                 .allocations
                 .insert(new.task.clone(), AllocationCounters { run_no, attempt_no });
@@ -1208,11 +1208,18 @@ mod claimed_run_tests {
                 attempt_no: if run_counter { 0 } else { i64::MAX as u64 },
             };
             view.project.allocations.insert("t".into(), marks.clone());
+            view.create(Entity::Run(Box::new(run("duplicate"))))
+                .unwrap();
+            let original = view.project.rows.clone();
+            assert!(matches!(
+                view.allocate_claimed_run(run("duplicate"), 0),
+                Err(StoreError::AlreadyExists { .. })
+            ));
             assert!(matches!(
                 view.allocate_claimed_run(run("refused"), 0),
                 Err(StoreError::CounterExhausted)
             ));
-            assert!(view.project.rows.is_empty());
+            assert_eq!(view.project.rows, original);
             assert!(view.project.bindings.is_empty());
             assert!(view.get_lease("t").unwrap().is_none());
             assert_eq!(
@@ -1224,7 +1231,7 @@ mod claimed_run_tests {
             );
             view.project.allocations.clear();
             let (lease, record) = allocate(&mut view, run("next"));
-            assert_eq!((lease.epoch, record.position), (1, 1));
+            assert_eq!((lease.epoch, record.position), (1, 2));
         }
     }
 
