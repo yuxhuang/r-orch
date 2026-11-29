@@ -498,7 +498,9 @@ not renumbered, so that this ADR, the spec, the plan, `docs/TRAITS-FROZEN.md`, `
       passes; one function for R41's judgement of a run and the live closure (U-5) is code that nobody has written; the
       builder verifies, and does not assume, that a lost wait for the writer's receipt happens only at a runtime shutdown
       (U-6) and that at most one retained episode is open at a time (U-7); what `leases.expire` does to an unrenewed lease
-      is the maintenance job's (O-5); the usage of a run that the closure ends is T20's to cover or to disclose (O-3). G-3
+      is the maintenance job's (O-5); the rows that two closure answers leave (a lease that names a finished run, and a task in
+      progress that no run and no lease names) have no builder yet: T15, T13 with R41 and T22 own what ends and reports them;
+      the usage of a run that the closure ends is T20's to cover or to disclose (O-3). G-3
       stays owner-only and G-4 belongs to the importer.
     - *The write entry and the fence of an unknown commit (E with O-4, ruled 2026-11-29).* `Storage` gains
       `write_daemon_owned(caller, lane, work, evidence)`, a required method that the three adapters implement, where
@@ -512,7 +514,9 @@ not renumbered, so that this ADR, the spec, the plan, `docs/TRAITS-FROZEN.md`, `
       another write, a result without a retry code included, and the registration grants no backoff, retry code,
       `SQLITE_IOERR` count or rebuild right. Every ask is interruptible at a failure and a shutdown. A lost join or a panic
       of the entry's own task while the writer lives cannot clear the hold: the writer fails closed. The entry never
-      rebuilds the callback, which is consumed at most once. A failed writer admits no new write. The ordinary budgets, the
+      rebuilds the callback, which is consumed at most once. A failed writer admits no new write. At the port every failed-writer,
+      overloaded, closed-writer and other adapter answer is a `StoreError::Backend` with a message, and the contract adds no
+      variant: the consumer handles every `Err(Backend)` by one rule, and reads no text. The ordinary budgets, the
       lane order, the bounded queue (a full queue still refuses before admission), the caller's authority and the
       transaction's rollback are unchanged. On SQLite it is the retained write with no deadline followed by that settlement;
       the memory fake and the file reference use their ordinary transactional path and never ask the evidence. The R36
@@ -521,16 +525,26 @@ not renumbered, so that this ADR, the spec, the plan, `docs/TRAITS-FROZEN.md`, `
     - *A permanently refused finish in a running daemon (O-2, O-6, O-7, O-8, O-9).* The supervisor closes the run by one
       more unit through the same entry, with its own evidence: R41's cancellation of that one run (the run and the task
       `cancelled`, the task's retry row removed, the agent idle), without an automatic retry, and the spool file is removed
-      only after that unit commits. R41's judgement of one run and the closure are one function. The unit confirms the
-      ended process, the authoritative task and agent and the token inside the transaction. A newer claim protects its
-      task, agent and lease; a task mismatch authorizes no change of a related row; for a missing run only a lease that
-      the trusted supervisor handle identifies positively is released. `Refused(EarlierLineage)` gets no closure: it is
-      discarded and counted only when the run is stored finished and no lease names it (the footprint of a restore's
-      closure), and otherwise the file stays, no row changes, and an operator or R41 recovery is reported, with no claim
-      that a live daemon converges on it and no retry as an ordinary finish. The usage, result, totals and rotation of a
-      closed run are lost and no value is made up for it. A finish that awaits resubmission after a storage error holds
-      claims back. `CounterExhausted` keeps the file and is reported once for the project. R129's row distinguishes the
-      closure, the known no-op, the retry and the terminal removal.
+      only after that unit commits. R41's judgement of one run and the closure are one function. That the process has ended
+      is a precondition of building the unit, since a transaction cannot observe a process; inside the transaction the unit
+      binds the trusted handle's identities to the stored run, task, agent and lease. A newer claim protects its task, agent
+      and lease; a task mismatch authorizes no change of a related row; for a missing run only a lease that the trusted
+      supervisor handle identifies positively is released. The task, its retry row and the agent are written only when the
+      stored task is in progress and the stored agent's current task names it, all three together, so a task that lease
+      expiry or an operator requeued, and one that was deleted or reassigned, keeps its rows. `Refused(EarlierLineage)`
+      gets no closure, and a valid file of that answer takes precedence over every removal at a start, whether the token is
+      the stale one of a replaced state or a current one against a lease of another lineage, and whether or not the run is
+      finished: it is discarded and counted only when the run is stored finished and no lease names it (the footprint of a
+      restore's closure), and otherwise the file stays, no row changes, and an operator or R41 recovery is reported, with no
+      claim that a live daemon converges on it and no retry as an ordinary finish. A file that fails its check is a
+      different thing and is removed at a start. The usage, result, totals and rotation of a closed run are lost and no value
+      is made up for it. Every `Err(Backend)` and `StaleRevision` of a submission is one logical finish's retry, paced at
+      R128's intervals and bounded by one budget that the consumer owns across the fresh submissions (60 s from the first
+      retry answer, not restarted by a submission); a finish that waits within its budget holds claims back, and its parking
+      when the budget is spent ends the hold. `CounterExhausted` parks the file, is reported for the project and holds no
+      claim. R129's row distinguishes the closure, the known no-op, the retry, the parked file and the terminal removal.
+      Two closure answers leave rows that the closure does not end (a lease that names a finished run, and a task in progress
+      that no run and no lease names); T15, T13 with R41, and T22 own what ends and what reports them.
     - *Prerequisite.* The claimed-run allocation of decision 10 (PR #573). The finish reads the claim that allocation
       writes, so the producer's base contains it.
     - *What it releases.* Nothing. The engine's finish and replay need a verified producer commit with its parity
@@ -697,7 +711,23 @@ not renumbered, so that this ADR, the spec, the plan, `docs/TRAITS-FROZEN.md`, `
   and an automatic write on damaged lease data is the wrong default; R36 and R132 say a refused call changes no row.
   Rejected: the file is discarded only on proof of the restore's footprint, and otherwise kept and reported.
 - **Treat `CounterExhausted` as permanent and close the run.** The ceiling is project-wide, so every later finish would be
-  discarded one by one. Rejected: the file stays and the error is reported once for the project.
+  discarded one by one. Rejected: the file is parked and the error is reported for the project.
+- **Hold claims for as long as a file is parked, and retry `CounterExhausted` at R128's intervals.** A ceiling is permanent,
+  so the hold would never end and dispatch for the project would stop with only a report. Rejected: only a finish that waits
+  within its budget holds claims, and a parked file holds none.
+- **A typed `storage_unavailable` signal at the port.** It would let the consumer separate a failed writer from any other
+  `Backend`. It needs a `StoreError` variant, which changes a frozen trait, and it is not needed: a failed writer refuses a
+  fresh callback before it runs, so one rule is safe for every `Err(Backend)`. Rejected; classifying by error text is
+  forbidden.
+- **A writer-owned budget across submissions.** The writer would carry the episode of a logical finish through its fresh
+  callbacks. It needs an identity of a logical operation in the entry, which is a port change. Rejected for the consumer's
+  budget, which needs none; the writer's 60 s bound stays per submission.
+- **Terminal removal before classification at a start.** A file that names no unfinished run would be removed first. A
+  finished run with a damaged lease would then lose the repair record and the obligation. Rejected: a valid file is
+  classified first, and only an invalid file is removed before that.
+- **A closure that writes the task and the agent whatever their state.** 1.0's recovery cancelled only an in-progress task,
+  and a closure with no such test would cancel a task that lease expiry or an operator had requeued. Rejected: the closure
+  writes them only under the stored ownership test.
 
 ## Consequences
 
@@ -808,9 +838,11 @@ not renumbered, so that this ADR, the spec, the plan, `docs/TRAITS-FROZEN.md`, `
   rebuilds no error text that was never stored). It submits each finish through the write entry with an evidence that it
   authors against the producer's finish, in which "no effect" covers the whole unit, cascades included. For a finish that
   the request permanently refuses, or that answers `UnknownRun` or `NotTheClaim`, it closes the run by one more unit
-  through the same entry and removes the file only after that unit commits; for `EarlierLineage` it removes the file only
-  on proof of the restore's footprint, and otherwise keeps it with no row changed; it keeps the file for a retry and
-  holds claims back while a finish awaits resubmission. It never loops on a damaged state as an ordinary finish.
+  through the same entry and removes the file only after that unit commits, writing the run's task and agent only when the
+  stored task is in progress and the agent's current task names it; for `EarlierLineage` it removes the file only
+  on proof of the restore's footprint, before and above any generic removal at a start, and otherwise keeps it with no row
+  changed; it handles every `Err(Backend)` alike, keeps the file for a paced retry inside one budget that it owns, and holds
+  claims back only while a finish waits within that budget. It never loops on a damaged state as an ordinary finish.
 - The contract gives up a durable record of which lineage claimed a finished run, and a result longer than 65,536
   bytes in 1.1 (G-2, option A), an exception to R97's promise that a text over 64 KiB is stored whole, recorded in R97
   and R129 for result summaries alone. It also gives up the result, usage, totals and rotation of a run that the closure
