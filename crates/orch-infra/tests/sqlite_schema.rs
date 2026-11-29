@@ -23,6 +23,7 @@ const TABLES: &[&str] = &[
     "projects",
     "request_keys",
     "results",
+    "retry_blob_refs",
     "retry_queue",
     "run_event_gaps",
     "run_events",

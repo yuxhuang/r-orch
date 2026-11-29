@@ -1370,16 +1370,16 @@ fn five_steps() -> [&'static str; 5] {
 }
 
 #[test]
-fn message_registry_reaches_six_and_repeats_without_changes() {
+fn registry_reaches_seven_and_repeats_without_changes() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = data(&tmp);
     let mut conn = open_connection(&dir, ConnectionRole::Writer, Synchronous::Normal).unwrap();
     migrate(&dir, &mut conn).unwrap();
-    assert_eq!(orch_infra::sqlite::migrations::SCHEMA_VERSION, 6);
+    assert_eq!(orch_infra::sqlite::migrations::SCHEMA_VERSION, 7);
     assert_eq!(
         conn.query_row::<i64, _, _>("PRAGMA user_version", [], |r| r.get(0))
             .unwrap(),
-        6
+        7
     );
     let history = |conn: &rusqlite::Connection| -> Vec<(i64, i64)> {
         conn.prepare("SELECT version,applied_at FROM schema_migrations ORDER BY version")
@@ -1392,7 +1392,7 @@ fn message_registry_reaches_six_and_repeats_without_changes() {
     let before = history(&conn);
     assert_eq!(
         before.iter().map(|r| r.0).collect::<Vec<_>>(),
-        [1, 2, 3, 4, 5, 6]
+        [1, 2, 3, 4, 5, 6, 7]
     );
     migrate(&dir, &mut conn).unwrap();
     assert_eq!(history(&conn), before);
@@ -1573,7 +1573,10 @@ fn message_upgrade_copies_all_sibling_authority_and_references_and_keeps_checked
         conn.query_row("SELECT group_concat(sql) FROM (SELECT sql FROM sqlite_schema WHERE name NOT IN ('entity_details','entity_blob_refs','entity_blob_refs_by_hash','messages','messages_pending') AND name NOT LIKE 'sqlite_autoindex_%' ORDER BY name)", [], |r|r.get(0)).unwrap()
     };
     let schema = untouched(&conn);
-    migrate(&dir, &mut conn).unwrap();
+    // Keep this historical 006 snapshot test independent of later migrations.
+    let mut steps = five_steps().to_vec();
+    steps.push(orch_infra::sqlite::migrations::MESSAGE_FORMAT);
+    apply_migrations(&dir, &mut conn, &steps, plenty()).unwrap();
     assert_eq!(objects.get(&object).unwrap(), bytes);
     assert_eq!(untouched(&conn), schema);
     for (i, table) in tables[..tables.len() - 1].iter().enumerate() {
@@ -1606,7 +1609,7 @@ fn message_upgrade_copies_all_sibling_authority_and_references_and_keeps_checked
     for (i, table) in tables.iter().enumerate() {
         assert_eq!(rows(&copy, table), before[i], "copy {table}");
     }
-    migrate(&dir, &mut conn).unwrap();
+    apply_migrations(&dir, &mut conn, &steps, plenty()).unwrap();
     assert_eq!(
         std::fs::read_dir(tmp.path().join("data/backups"))
             .unwrap()
