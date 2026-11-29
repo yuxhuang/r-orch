@@ -350,6 +350,11 @@ reference conformance reconciliation (#196) landed and #130 closed:
      [#512](https://github.com/yuxhuang/r-orch/issues/512)), and the controller has accepted the `Resource` recovery
      policy in the consumer's own code and proof (the producer's public proof is named under *Recovering from `Resource`*). The other #449 items keep their own triggers.
 
+Decision 10 is reserved for the lease allocation of a claimed Run (issue
+[#441](https://github.com/yuxhuang/r-orch/issues/441)), which this record does not carry. The number 11 below is kept,
+not renumbered, so that this ADR, the spec, the plan, `docs/TRAITS-FROZEN.md`, `docs/ARCHITECTURE.md` and
+`docs/RUNBOOK.md` cite the same decision whether or not that decision has landed.
+
 11. **A retry diagnostic keeps its chunk list in rows, not in its document (issue 546).** These are the lead's rulings of
     2026-11-29, taken after an independent data review and a red-team review of the design, and the lead's adjudication of
     their findings the same day. Decision 3 promised that a retry owns its whole `error` text and decision 4 that size
