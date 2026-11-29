@@ -501,7 +501,10 @@ not renumbered, so that this ADR, the spec, the plan, `docs/TRAITS-FROZEN.md`, `
       is the maintenance job's (O-5); the rows that the closure leaves in three states (a lease that names a finished run; a task in
       progress that no run and no lease names after an absent run; and the same after a run that was not owned, which a
       start inherits) have no builder yet: T15, T13 with R41 and T22 own what ends and reports them, T13 owns proving the
-      recovery and whether a remote run reaches the function, and no ownership of a remote run is assumed;
+      recovery and whether a remote run reaches the function, and no ownership of a remote run is assumed; 1.0's per-tick
+      rule for such a task (`reconcile_orphaned_tasks`: `failed`, no ownership test) and the order in which the agent names
+      a task relative to R35's transaction (a restart that finds a `preparing` run) are open, T13 with T14 and T12's
+      builder to settle and prove;
       the usage of a run that the closure ends is T20's to cover or to disclose (O-3). G-3
       stays owner-only and G-4 belongs to the importer.
     - *The write entry and the fence of an unknown commit (E with O-4, ruled 2026-11-29).* `Storage` gains
@@ -542,12 +545,13 @@ not renumbered, so that this ADR, the spec, the plan, `docs/TRAITS-FROZEN.md`, `
       different thing and is removed at a start. The usage, result, totals and rotation of a closed run are lost and no value
       is made up for it. Every `Err(Backend)` and `StaleRevision` of a submission is one logical finish's retry, paced at
       R128's intervals and bounded by one budget that the consumer owns across the fresh submissions (60 s from the first
-      retry answer, not restarted by a submission); a finish that waits within its budget holds claims back, and its parking
-      when the budget is spent ends the hold. `CounterExhausted` parks the file, is reported for the project and holds no
+      retry answer, not restarted by a submission); a finish that waits within its budget holds claims back until its disposition or its parking,
+      admits no submission at or after the end of the budget, and keeps the hold through the settlement of a submission that
+      was admitted before that end. `CounterExhausted` parks the file, is reported for the project and holds no
       claim. R129's row distinguishes the closure, the known no-op, the retry, the parked file and the terminal removal.
       Three states leave rows that the closure does not end (a lease that names a finished run; a task in progress that no run
       and no lease names, after an absent run; and the same after a run that was not owned); T15, T13 with R41 (a start
-      included), and T22 own what ends and what reports them.
+      included) and with T14 (the tick), and T22 own what ends and what reports them.
     - *Prerequisite.* The claimed-run allocation of decision 10 (PR #573). The finish reads the claim that allocation
       writes, so the producer's base contains it.
     - *What it releases.* Nothing. The engine's finish and replay need a verified producer commit with its parity
@@ -862,5 +866,10 @@ not renumbered, so that this ADR, the spec, the plan, `docs/TRAITS-FROZEN.md`, `
 - The ownership test narrows the closure and R41 against 1.0. A run that is not owned while its task is still in progress
   (the agent missing, cleared or reassigned) is ended, and its task stays in progress with no run and no lease naming it,
   as does the task after an absent run; a start inherits this because R41's judgement and the closure are one function.
-  T13 with R41 owns what ends that state and proving it, and T22 whether `orch db verify` reports it. Whether a remote run
+  T13 with R41 owns what ends that state and proving it, and T22 whether `orch db verify` reports it. 1.0 also ended it on
+  a tick (`reconcile_orphaned_tasks` wrote `failed`, with no ownership test, and sent a `remote-ctl:` task to the mirror
+  quarantine path); whether 1.1 keeps a tick rule, its status and its ownership test are T13's with T14's to settle and
+  prove, and this decision grants no sweep authority. A stop while a run is `preparing` and its agent does not yet name the
+  task is the same state if `Agent.current_task` is written after R35's commit and an owned run, cancelled as in 1.0, if it
+  is written inside it; which order holds is undecided and T13 pins and proves it. Whether a remote run
   reaches the function is unverified, and no ownership of a remote run is assumed.

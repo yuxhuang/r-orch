@@ -533,7 +533,7 @@ holds them.
 | R38 | Pausing a goal shall be one transaction with the cancellations it implies, and no claim for a task it cancelled shall commit after it. | H | must | `transactions::pause_goal_is_atomic_with_dispatch` (claims and pause raced 1,000 times); both |
 | R39 | A permanent failure shall be one transaction with its whole cascade. | H | must | `transactions::permanent_failure_and_its_cascade_are_one_transaction`, `::a_cascade_over_1000_rows_is_still_one_transaction`; both |
 | R40 | Leases and the retry table shall replace `state.json`; a retry shall never be dropped for lack of room. (AP10) | H | must | `crates/orch-engine/tests/leases.rs::running_and_claimed_are_leases`, `crates/orch-engine/tests/retries.rs::the_101st_retry_is_kept`; both |
-| R41 | At every start the daemon shall take a new generation and treat every lease of an earlier generation as 1.0's startup recovery treats a running entry (`docs/internal/orchestration.md`, "Startup recovery"): a run whose recorded process is gone is ended and its task handled as 1.0 handles it; a run whose recorded process is alive keeps its lease until the process exits; a run still `preparing` is ended. An unfinished run that holds no lease (an export carries none, R105) shall be ended, and its task handled, as a run whose process is gone, without reading its recorded pid. Before it judges a run it shall apply that run's spooled finish (R129), by R36's rule for lineage and epoch. The closure of a run whose finish is permanently refused in a running daemon ("A spooled finish and its errors") and this judgement of one run shall be one function, which writes the run's task and its agent only in a transaction that reads the task stored in progress and the agent whose current task names it, and writes nothing of either otherwise ("A spooled finish and its errors"). For a run that is not owned that is a deliberate narrowing of 1.0, which cancelled a non-terminal task by its running entry and tested no ownership, and it can leave a task in progress that no run and no lease names (item 7 of "What stays open"). It shall never start a process for an intent of an earlier generation. | H, G9; security review S2 | must | `leases::recovery_matches_1_0_for_dead_alive_and_preparing_runs` (parity with 1.0 for a run that is owned and for no other run: for a run that is not owned this function writes less than 1.0 did, and C13 of "Tests the consumer owes" asserts what it writes and what it preserves), `::an_unfinished_run_without_a_lease_is_ended_without_a_signal`, `::a_spooled_finish_is_applied_before_recovery_judges_the_run`, `intents::a_start_intent_of_an_earlier_generation_is_not_performed`; both |
+| R41 | At every start the daemon shall take a new generation and treat every lease of an earlier generation as 1.0's startup recovery treats a running entry (`docs/internal/orchestration.md`, "Startup recovery"): a run whose recorded process is gone is ended and its task handled as 1.0 handles it; a run whose recorded process is alive keeps its lease until the process exits; a run still `preparing` is ended. An unfinished run that holds no lease (an export carries none, R105) shall be ended, and its task handled, as a run whose process is gone, without reading its recorded pid. Before it judges a run it shall apply that run's spooled finish (R129), by R36's rule for lineage and epoch. The closure of a run whose finish is permanently refused in a running daemon ("A spooled finish and its errors") and this judgement of one run shall be one function, which writes the run's task and its agent only in a transaction that reads the task stored in progress and the agent whose current task names it, and writes nothing of either otherwise ("A spooled finish and its errors"). For a run that is not owned that is a deliberate narrowing of 1.0, which cancelled a non-terminal task by its running entry and tested no ownership, and it can leave a task in progress that no run and no lease names (item 7 of "What stays open"), for example after a stop while a run was still `preparing` and its agent did not yet name the task (item 10). It shall never start a process for an intent of an earlier generation. | H, G9; security review S2 | must | `leases::recovery_matches_1_0_for_dead_alive_and_preparing_runs` (parity with 1.0 for a run that is owned and for no other run: for a run that is not owned this function writes less than 1.0 did, and C13 of "Tests the consumer owes" asserts what it writes and what it preserves), `::an_unfinished_run_without_a_lease_is_ended_without_a_signal`, `::a_spooled_finish_is_applied_before_recovery_judges_the_run`, `intents::a_start_intent_of_an_earlier_generation_is_not_performed`; both |
 | R42 | A lease shall not be taken from a live local run because the machine was suspended: after a resume the daemon shall renew the leases of processes it still supervises before it expires any. (F10; AP12, which the owner answered as recommended) | E | must | `leases::a_clock_jump_does_not_expire_a_supervised_run` (clock seam; the clock is injected, so it proves renewal ordering only); Linux. And a recorded check on Linux: a supervised run in flight through a real suspend and resume of an isolated Linux host that the owner has authorized, noting which clock the product reads (issue 110; D6). That check is pending: nothing has been recorded and no host has been suspended. The check that this row once held on an isolated macOS machine is withdrawn by record K; a physical macOS observation is deferred to the After 2.0 milestone (issue 178) |
 | R43 | The 1.1 maintenance jobs in "Maintenance jobs" shall run from one timer with a due time per job, stored so that a restart neither skips a due job nor runs every job at once. (O5) | H, O5 | must | `crates/orch-engine/tests/maintenance.rs::each_job_runs_when_due`, `::due_times_survive_a_restart`; both |
 | R44 | The daemon shall start with dispatch as it was when it last stopped, and off after an import, a restore or a start that applied a migration; `--dispatch on\|off` shall override; the start shall print the state and its reason. (O4) | O4 | must | `crates/orch-daemon/tests/daemon_dispatch.rs::dispatch_resumes_as_it_was`, `::dispatch_is_off_after_import_restore_and_migration`; both |
@@ -3621,7 +3621,7 @@ tests: neither is one in PR #578.
 
 | Operation | Lane | In the one transaction | Intents written with it |
 |---|---|---|---|
-| Start a run (R35) | Claims | Check the disk floor flag and the run cap; `claim_lease`; next epoch; insert the run as `preparing`; task to `in_progress`, attempts; delete its retry row; request key. | `process.start` |
+| Start a run (R35) | Claims | Check the disk floor flag and the run cap; `claim_lease`; next epoch; insert the run as `preparing`; task to `in_progress`, attempts; delete its retry row; request key. `Agent.current_task` is not written here: when it is written is open (item 10 of "What stays open", and "How run and lease converge"). | `process.start` |
 | Finish a run (R36) | Entities | Lineage and epoch check: an earlier lineage is refused and changes no row; a stale epoch of this lineage changes this run's row only. Then run outcome, usage, model, adapter version; result row; task to `review`, `done` with `landing_state = 'skipped'`, `retrying` with a retry row, or `failed`; release the lease; agent totals and `move_to_end`; counters. | `workspace.remove` when 1.0 would remove it |
 | Cancel a task (R37) | Entities | Task to `cancelled`; run to `cancelled`; release the lease; delete its retry row; request key. | `process.stop`, `workspace.remove` |
 | Pause a goal (R38) | Entities | Goal to `paused`; cancel the tasks 1.0's pause cancels, each as above. | `process.stop` per cancelled run |
@@ -3630,7 +3630,7 @@ tests: neither is one in PR #578.
 
 | Intent kind | Performed | After a restart |
 |---|---|---|
-| `process.start` | Prepare the workspace as R118 says, store the prompt blob, create the agent process held, commit the run as `running` with its pid and start time in a second transaction, then release the process (R96). | Never repeated. Startup recovery handles the run as R41 says: `preparing` is ended; `running` is kept while its process lives. |
+| `process.start` | Prepare the workspace as R118 says, store the prompt blob, create the agent process held, commit the run as `running` with its pid and start time in a second transaction, then release the process (R96). | Never repeated. Startup recovery handles the run as R41 says: `preparing` is ended, and its task is cancelled and its agent idled only when the stored agent names the task (the ownership test of R36), which depends on when `Agent.current_task` is written and is open (item 10 of "What stays open"); `running` is kept while its process lives. |
 | `process.stop` | Stop the process group named in the run's `local` data, checked against its start time. | Repeated until the process is gone or was never this run's. |
 | `workspace.remove` | Remove the task's workspace, once R118 has shown the directory to be that task's. | Repeated; a missing workspace is success, and so is a directory that is another name's, which is left as it is. |
 | `blob.delete` | Delete a blob file after its `blobs` row is gone. | Repeated; a missing file is success. |
@@ -3690,7 +3690,15 @@ progress) is named for T13, T15 and T22 and the shared start, with whether a rem
 unverified for T13; and R41's parity claim with 1.0 is limited to the owned case, with ADR 0020 corrected on what 1.0
 cancelled. The parked `CounterExhausted` condition is read from the existing health surfaces and not renewed by a timer,
 the second `Events` token of S12 and the start of the retry record at the first answer (C14) are made explicit, and no
-end-to-end time is promised for the claim hold. It changes no outcome of rows 1 to 9 of
+end-to-end time is promised for the claim hold. The returned text was then read again, and the lead ruled three
+corrections that this text carries: the stranded state is compared with 1.0's per-tick `reconcile_orphaned_tasks` as well
+as with its start-time sweep, and whether 1.1 keeps a tick rule, its status and its ownership test are T13's with T14's to
+settle and prove, with no sweep authority granted; a restart that finds a `preparing` run whose agent does not yet name the
+task is an explicit case of C13 (i), and when `Agent.current_task` is written relative to R35's transaction is stated as
+undecided, with both consequences and T13's proof obligation (item 10), and no atomicity inferred from 1.0's dispatch; and
+the claim hold of C11 is aligned with "Claims", with a submission admitted before the budget ends and settled after it
+added to C14. The not-owned list before the closure table now names a task that is not in progress, and the parked
+condition leaves `orch doctor`'s exit status with R129's owner. It changes no outcome of rows 1 to 9 of
 the classification, no signature, no schema, no migration and no domain type. It is a contract: nothing is built, no test
 exists, and nothing here releases a hold.
 
@@ -3738,7 +3746,10 @@ fact that nothing has yet verified, a duty that belongs to another owner, or a r
    answer" pins the exact rows. What ends them is not built: T15 for a lease that nothing renews (item 4), and T13 with
    R41 for a task and an agent that no run and no lease names, which a start inherits because R41's judgement and the
    closure are one function (U-5). T13 owns proving that recovery. `orch db verify` reports the first of them (T22);
-   whether it reports the second and the third is T22's to specify. No existing path is asserted.
+   whether it reports the second and the third is T22's to specify. 1.0 also ended such a task on a tick
+   (`reconcile_orphaned_tasks`, `failed`, no ownership test); whether 1.1 keeps a tick rule, with which status and
+   ownership test, is T13's with T14's to settle and prove, and a start's part is T13's (item 10 is the open order for a
+   `preparing` run that a start finds). No existing 1.1 path is asserted.
 8. *A spent retry budget in a live daemon.* A finish whose budget is spent stays parked until a start applies it, and
    nothing in this text submits it sooner. That is the rule and not a choice left to anyone; a slower retry by the
    maintenance job would be a ruling of its own. Likewise, the budget is the consumer's because the port carries no
@@ -3756,6 +3767,14 @@ fact that nothing has yet verified, a duty that belongs to another owner, or a r
    write that run's record and nothing of the task or the agent. This text assumes nothing about who owns a remote run
    and gives the function no authority to recover one. Whether a remote run reaches it at all, and what owns the run and
    its task if it does, is unverified and is T13's to establish with the peer facade (R120).
+10. *When the agent names the task, relative to R35's transaction (I2).* R35 inserts the run `preparing`, takes the lease
+   and puts the task in progress, and the transaction list does not write `Agent.current_task`; no binding text says when
+   1.1 does. The two orders and what each leaves after a stop before `process.start` has committed the run as `running`
+   are written in "How run and lease converge, answer by answer" ("A restart that finds a `preparing` run"): with the agent
+   named inside R35's transaction a start finds the run owned and cancels the task, as 1.0's dead-entry recovery did; with
+   the agent written afterwards the same stop leaves the task stranded. 1.0's dispatch is not a source (its recovery never
+   read the agent). Unresolved; T13, with the builder of R35 and `process.start` (T12), pins the order and proves it
+   (C13 (i)); until then no atomicity is assumed.
 
 **What was read first.** The facts below were read from the source and probed on the shipped SQL files (`schema.sql`
 and migrations 002 to 007, applied in order to an empty database with SQLite 3.46.0, without the migration hooks).
@@ -4635,17 +4654,22 @@ nothing restarts it implicitly:
 finish of the project meets it. The file is parked at the first answer and no running daemon submits it again. The
 condition is reported for the project, once and not per run, and stays present in the places where R129 reports an
 unspooled finish (`daemon.status`, `orch status` and `orch doctor`) for as long as any file is parked for it. A poll of those
-places reads it; no timer renews it, and this text adds no surface, command, exit code or interval. The consumer does not cancel each run for it and does not drop a run's totals. A parked file holds no claim:
+places reads it; no timer renews it, and this text adds no surface, command or interval. R129 attaches exit 1 of `orch doctor`
+to the count of unspooled finishes; whether a parked `CounterExhausted` file also moves that exit status is R129's and
+T22's to decide and is not decided here, and C10 asserts presence only. The consumer does not cancel each run for it and does not drop a run's totals. A parked file holds no claim:
 what holds claims is the wait below, and nothing else that this section names.
 
 *Claims.* While a finish is WAITING, that is, it has had a retry answer, its budget is not spent and it has reached neither
 its next submission's answer nor a disposition, the engine grants no claim (R128: "no claim shall be granted while it
 lasts"), beside the gate that R129 already requires for an unspooled finish. The hold is an actual bounded wait for the
-ordinary resubmission: it ends at the first of the finish's disposition, its parking for any reason and the end of its
-budget, so it lasts for the budget and, at its end, for the settlement of the one submission that was already admitted. That
-submission runs under the writer's own bounds (R128) and may itself wait while an unknown commit is settled, so this text
-promises no end-to-end time: it promises only that no submission begins at or after the end of the budget, and that the
-hold ends when the last admitted submission answers. The hold queues nothing (a full queue still refuses before the
+ordinary resubmission: it ends at the finish's disposition or its parking for any reason. The end of the budget forbids a
+new admission, so it lasts for the budget and, if a submission was admitted before that end and has not answered, through
+the settlement of that submission, to its answer. That submission runs under the writer's own bounds (R128) and may itself
+wait while an unknown commit is settled, so this text promises no end-to-end time: it promises only that no submission is
+admitted at or after the end of the budget, and that the hold ends when the last admitted submission answers, by a
+disposition, or by the parking that a retry answer after the budget requires. A submission admitted at 59 s that settles
+at 61 s therefore holds claims to 61 s, and the failed writer's refusals and the all-lane settlement fence (the settlement
+of an unknown commit holds every lane) stand throughout; the consumer sets neither. The hold queues nothing (a full queue still refuses before the
 callback). Each waiting finish, the number of submissions so far and the time left in its budget are reported in the places
 where R129 reports unspooled finishes. A parked file, whatever its reason, holds no claim by itself. A failed writer is
 independent of all of this: it grants no claim whatever the consumer holds (R128), it refuses every submission before the
@@ -4677,8 +4701,8 @@ can.
 
 **The task, its retry row and the agent are written only when `owned` holds, and then all three together.** A task that is
 missing or requeued (`todo` or `retrying`, with its attempts and retry row as they are) or that a newer claim holds, an
-agent that is missing or whose current task is another or none, or a task in progress that the agent does not name, is not
-owned, and none of the three is written: a retry row is preserved, and a newer claim's task, agent and lease stay as they
+agent that is missing or whose current task is another or none, a task in progress that the agent does not name, or a task
+that is not in progress at all (`done`, `failed`, `cancelled` or `review`), is not owned, and none of the three is written: a retry row is preserved, and a newer claim's task, agent and lease stay as they
 are. The reads and the writes are one transaction on the single writer, so no other writer can come between the test and
 the closure.
 
@@ -4727,15 +4751,44 @@ agent and its lease: it can only be seen as `mine` false, and as not `owned` by 
   already); the task in progress, with its attempts and retry row as they were; and the agent as it was (absent, idle, or
   busy with another task). No run and no lease names the task: it is stranded, with no live run. A start does not find it
   either: R41's judgement is keyed on an unfinished run or a lease, neither exists afterwards, and R41 is this same
-  function (U-5), which writes a task only under the same test. That is narrower than 1.0. 1.0's dead-entry recovery
-  cancelled the task named by a dead running entry whatever its status, so long as it was not already terminal, and
-  tested no ownership (`orchestrator/recovery.rs`, `force_task_cancelled`). Only 1.0's sweep for an in-progress task that
-  no entry names is conditioned on `in_progress`, and it ran only when the start had found a dead entry (the same file,
-  after `state.claimed.clear()`; `docs/internal/orchestration.md`, "Startup recovery"). Whether R41 carries a sweep of that
-  kind, and what else ends this state, is for T13 to specify and to prove: this contract adds no recovery authority and
-  asserts no existing path. `orch db verify` is silent about the state today: T22's invariants do not name it, and whether
-  it reports a task in progress that no run and no lease names is T22's to specify. Whether a remote run can be in this
-  state is item 9 of "What stays open".
+  function (U-5), which writes a task only under the same test. That is narrower than 1.0, which had two comparators that
+  differ in when they run. *At a start*, 1.0's dead-entry recovery cancelled the task named by a dead running entry
+  whatever its status, so long as it was not already terminal, and tested no ownership (`orchestrator/recovery.rs`,
+  `force_task_cancelled`); only its sweep for an in-progress task that no entry names is conditioned on `in_progress`, and
+  it ran only when the start had found a dead entry (the same file, after `state.claimed.clear()`;
+  `docs/internal/orchestration.md`, "Startup recovery"). *On a tick*, 1.0 also ran `reconcile_orphaned_tasks`
+  (`orchestrator/tick.rs`, called at line 280 and defined at line 445): it takes every task that is `in_progress` and that
+  the running map does not name, with no dead entry needed and no ownership test, writes a local one `failed` (the state
+  machine's transition, else a forced write) and emits `TaskOrphaned`, and sends a task labelled `remote-ctl:` to the
+  worker-mirror quarantine path instead (`quarantine_worker_mirror`, `orchestrator/recovery.rs`). The daemon's tick reaches
+  it through `reconcile` (`orchestrator/daemon.rs`, line 157); the narrower maintenance pass `reconcile_dead_local_runs`
+  does not sweep orphans (its own comment, `orchestrator/tick.rs`). So in 1.0 a task in this state was not permanent
+  while ticks ran: it ended `failed`, not `cancelled`, at the next tick that reconciled. Neither comparator is R41's: R41
+  is a start's judgement of an unfinished run or a lease, and once the closure has ended the run neither exists. Whether
+  1.1 keeps a tick-time rule for a task in progress that no run and no lease names, which status it writes (1.0: `failed`;
+  the closure: `cancelled`) and under which ownership test (1.0: none) is for T13 with T14 to settle and to prove; T13
+  also owns what a start does. This contract adds no sweep or recovery authority to the closure, to R41 or to a tick, and
+  asserts no 1.1 path that ends the state. `orch db verify` is silent about the state today: T22's invariants do not name
+  it, and whether it reports a task in progress that no run and no lease names is T22's to specify. Whether a remote run
+  can be in this state is item 9 of "What stays open".
+- **A restart that finds a `preparing` run whose agent does not yet name the task (I2).** R35's transaction inserts the run
+  as `preparing`, takes the lease and sets the task in progress; it does not list a write of `Agent.current_task`
+  ("Transactions and intents"), and nothing in this spec, the plan or ADR 0020 says when 1.1 writes it relative to that
+  commit or to `process.start`, which prepares the workspace, stores the prompt and commits the run as `running` in a
+  second transaction (R96). 1.0's order is not a source for it: 1.0 inserts the running entry at `dispatch.rs:664`, and
+  writes the agent's current task at line 716, after the workspace is prepared and before the spawn, but its recovery was
+  keyed on the entry and never read the agent. The case: the daemon stops after R35 commits and before the agent names the
+  task, so the store holds a run `preparing`, a lease of an earlier generation that names that run, its agent and its
+  task, the task in progress, and an agent that is idle, has no current task, or names another task. At a start R41 ends a
+  `preparing` run and handles its task as 1.0 does, through the same function as the closure, and the outcome depends on
+  an order that is not decided: (1) if the agent names the task from R35's own transaction, `owned` is true, and the run is
+  ended, the task `cancelled` (its retry row was removed by R35) and the agent idled, which is what 1.0's dead-entry
+  recovery wrote; (2) if the agent is written later, a stop inside that window leaves `owned` false, and the run is ended,
+  the lease released and the task in progress with the agent as it was: the stranded state above, where 1.0 cancelled the
+  task by its entry. The workspace is prepared inside that window, so (2) is not an exotic race if it is the order. This
+  text does not choose, and infers no atomicity from 1.0's dispatch: T13, with the builder of R35 and `process.start`
+  (T12), must pin where `Agent.current_task` is written relative to R35's commit, state the consequence of the order they
+  pin, and prove it by the start case of C13 (i). It is item 10 of "What stays open".
 - **A race with a newer claim** cannot interleave: the closure is one transaction on the single writer and judges `mine`
   and `owned` inside it. If the newer claim committed first, `mine` is false and only the old run's record changes. If the
   closure committed first, the task's status is already final and its lease is gone.
@@ -4800,10 +4853,10 @@ scripted `Storage` double for the answers that no adapter produces on demand and
 | C8 the closure's own commit is unknown | Settled by its evidence; the file is removed only after `Ok` |
 | C9 the entry is the only write path | The double records that neither the finish nor the closure went through `write` |
 | C10 `CounterExhausted` | The file is parked at the first answer and is not submitted again by the running daemon; the condition is present once for the project, not once per run, in `daemon.status`, `orch status` and `orch doctor` for as long as the file is parked, and is gone once a start has applied or removed every such file; no run is cancelled and no total is dropped; with other tasks waiting, a claim for them is granted: the parked file holds none |
-| C11 claims held back | While a finish is WAITING within its budget, no claim is granted, the waiting finish, its submission count and the time left are reported, and the queue is not filled. The hold ends at the first of the finish's disposition, its parking and the end of its budget, and claims resume while the file stays parked. Crossed with other waiting work: tasks that are waiting for an agent are refused only while a finish waits; a parked `EarlierLineage` file, a parked `CounterExhausted` file and a spent-budget file each alone hold no claim; and with the writer failed by a planted cause the writer's own refusal of claims and its admission latch stand with or without any file, the consumer neither sets nor clears them, and each submission is refused before its callback runs |
+| C11 claims held back | While a finish is WAITING within its budget, no claim is granted, the waiting finish, its submission count and the time left are reported, and the queue is not filled. The hold ends at the finish's disposition or its parking; the end of the budget stops any new submission, and a submission already admitted before it keeps the hold until it answers (a later `Backend` then parks the file), so a submission admitted at 59 s that settles at 61 s holds claims to 61 s and none is admitted at 60 s or later; claims resume while the file stays parked. Crossed with other waiting work: tasks that are waiting for an agent are refused only while a finish waits; a parked `EarlierLineage` file, a parked `CounterExhausted` file and a spent-budget file each alone hold no claim; and with the writer failed by a planted cause the writer's own refusal of claims and its admission latch stand with or without any file, the consumer neither sets nor clears them, and each submission is refused before its callback runs |
 | C12 the `Backend` rows, on the real adapter's mapping and its admission boundary | On a real `Storage` of SQLite (a writer failed by a planted cause, a full queue answered `overloaded`, a closed writer, a refused admission), and on a scripted double only for the answers that no adapter produces on demand: every `Err(Backend)` is handled by the one rule. The file stays, the next submission is a fresh callback no sooner than the interval and inside the budget, and on the failed writer the callback of each submission ran zero times (counted) while the writer's health reports the failure. The same cases with the error messages exchanged, and with a message that no adapter produces, behave identically: no consumer branch reads text. At a start the file is applied before R41 judges the run |
-| C13 the closure's ownership test | An unfinished run, with the closure submitted in each state below, **the lease lost** (absent, or a newer run's): (a) the task requeued as `todo`, and as `retrying` with a retry row and changed attempts; (b) the task deleted; (c) the agent deleted; (d) the agent reassigned (its current task names another task, or none) while the task is in progress; (e) the task claimed again by a newer run with its own lease; (f) **no lease and a task that is not in progress**: `done`, `failed` and `cancelled` (terminal), and separately `review`. And **the run's own lease still `mine`** (the same task, run, agent, lineage and epoch): (g) the agent reassigned as in (d), and separately deleted as in (c); (h) the task moved to `done` meanwhile, and separately `failed`, `cancelled`, `review`, `todo`, and `retrying` with a retry row. In every state the closure commits, rows are read before and after, and the task, its retry row, the agent, the newer run and the newer lease are identical. Only this run's record changed (the run ended `cancelled`), and a lease that was `mine` is released and one that was absent is still absent. In (c) and (d) with no lease and the task in progress, and in (g) with the task in progress, the test asserts the stranded state exactly (the run ended, no lease, the task in progress as it was, the agent as it was) and asserts no recovery of it. The positive case, a task in progress that the agent names, ends the run, cancels the task, removes the retry row, idles the agent and, for a lease that is `mine`, releases it. The same states are run at a start through R41's judgement, which is one function with the closure (U-5), on a stored unfinished run of an earlier generation, with the lease present and absent |
-| C14 the finish's retry budget | A `Backend` for every submission, on a scripted double and on a real adapter at its admission boundary, with an injected monotonic clock. The waits are 50 ms doubling to 2 s counted over the finish; the 60 s runs from the first retry answer and no submission, no retry answer and no other finish's commit restarts it; at the bound the file is parked and reported, the claim hold ends and nothing is submitted live; a first submission whose answer is held (in the double, blocked; on the real adapter, behind an unknown commit's settlement) for longer than the first interval starts the record at its answer and not at its start, so the first wait is 50 ms and the 60 s end 60 s after that answer; a `StaleRevision` counts in the same record; a `Backend` that an unknown commit settled `false` is counted like any other and gains no extra attempt; an `Ok` or a closure ends the record; a restart applies the file with a fresh record |
+| C13 the closure's ownership test | An unfinished run, with the closure submitted in each state below, **the lease lost** (absent, or a newer run's): (a) the task requeued as `todo`, and as `retrying` with a retry row and changed attempts; (b) the task deleted; (c) the agent deleted; (d) the agent reassigned (its current task names another task, or none) while the task is in progress; (e) the task claimed again by a newer run with its own lease; (f) **no lease and a task that is not in progress**: `done`, `failed` and `cancelled` (terminal), and separately `review`. And **the run's own lease still `mine`** (the same task, run, agent, lineage and epoch): (g) the agent reassigned as in (d), and separately deleted as in (c); (h) the task moved to `done` meanwhile, and separately `failed`, `cancelled`, `review`, `todo`, and `retrying` with a retry row. In every state the closure commits, rows are read before and after, and the task, its retry row, the agent, the newer run and the newer lease are identical. Only this run's record changed (the run ended `cancelled`), and a lease that was `mine` is released and one that was absent is still absent. In (c) and (d) with no lease and the task in progress, and in (g) with the task in progress, the test asserts the stranded state exactly (the run ended, no lease, the task in progress as it was, the agent as it was) and asserts no recovery of it. The positive case, a task in progress that the agent names, ends the run, cancels the task, removes the retry row, idles the agent and, for a lease that is `mine`, releases it. The same states are run at a start through R41's judgement, which is one function with the closure (U-5), on a stored unfinished run of an earlier generation, with the lease present and absent (what `mine` means for a lease of an earlier generation at a start is T13's to define, with the start's token). And (i) **the run still `preparing`**, with a lease that names the run, its agent and its task, the task in progress, and the agent idle with no current task, and separately naming another task: a start through R41 ends the run and releases the lease; the vector asserts the outcome of whichever order T13 has pinned for `Agent.current_task` (item 10 of "What stays open"): if the agent is named in R35's transaction, the task `cancelled`, the retry row absent and the agent idle, and for the agent that names another task the stranded state; if the agent is written later, the task stays in progress with the agent as it was, and the test says so. The vector fails if the order is not pinned, and it asserts no atomicity that the transaction does not provide |
+| C14 the finish's retry budget | A `Backend` for every submission, on a scripted double and on a real adapter at its admission boundary, with an injected monotonic clock. The waits are 50 ms doubling to 2 s counted over the finish; the 60 s runs from the first retry answer and no submission, no retry answer and no other finish's commit restarts it; at the bound the file is parked and reported, the claim hold ends and nothing is submitted live; a first submission whose answer is held (in the double, blocked; on the real adapter, behind an unknown commit's settlement) for longer than the first interval starts the record at its answer and not at its start, so the first wait is 50 ms and the 60 s end 60 s after that answer; a submission admitted before the budget ends (at 59 s) whose answer comes after it (at 61 s, in the double blocked, on the real adapter behind an unknown commit's settlement) holds the claim hold through its settlement and no new submission is admitted at or after 60 s: its answer `Ok` ends the record, or a retry answer parks the file and ends the hold, and in both the writer's own refusals stand, the failed writer still refuses every submission before its callback and the all-lane settlement fence still forbids any claim write while the commit is unknown; a `StaleRevision` counts in the same record; a `Backend` that an unknown commit settled `false` is counted like any other and gains no extra attempt; an `Ok` or a closure ends the record; a restart applies the file with a fresh record |
 
 Beyond those, the consumer still owes four tests of its own beside R36's three: that the finish is submitted through the
 daemon-owned write entry, with its evidence; that it bounds a summary at a character boundary to 65,536 bytes before it
