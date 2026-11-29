@@ -533,7 +533,7 @@ holds them.
 | R38 | Pausing a goal shall be one transaction with the cancellations it implies, and no claim for a task it cancelled shall commit after it. | H | must | `transactions::pause_goal_is_atomic_with_dispatch` (claims and pause raced 1,000 times); both |
 | R39 | A permanent failure shall be one transaction with its whole cascade. | H | must | `transactions::permanent_failure_and_its_cascade_are_one_transaction`, `::a_cascade_over_1000_rows_is_still_one_transaction`; both |
 | R40 | Leases and the retry table shall replace `state.json`; a retry shall never be dropped for lack of room. (AP10) | H | must | `crates/orch-engine/tests/leases.rs::running_and_claimed_are_leases`, `crates/orch-engine/tests/retries.rs::the_101st_retry_is_kept`; both |
-| R41 | At every start the daemon shall take a new generation and treat every lease of an earlier generation as 1.0's startup recovery treats a running entry (`docs/internal/orchestration.md`, "Startup recovery"): a run whose recorded process is gone is ended and its task handled as 1.0 handles it; a run whose recorded process is alive keeps its lease until the process exits; a run still `preparing` is ended. An unfinished run that holds no lease (an export carries none, R105) shall be ended, and its task handled, as a run whose process is gone, without reading its recorded pid. Before it judges a run it shall apply that run's spooled finish (R129), by R36's rule for lineage and epoch. It shall never start a process for an intent of an earlier generation. | H, G9; security review S2 | must | `leases::recovery_matches_1_0_for_dead_alive_and_preparing_runs`, `::an_unfinished_run_without_a_lease_is_ended_without_a_signal`, `::a_spooled_finish_is_applied_before_recovery_judges_the_run`, `intents::a_start_intent_of_an_earlier_generation_is_not_performed`; both |
+| R41 | At every start the daemon shall take a new generation and treat every lease of an earlier generation as 1.0's startup recovery treats a running entry (`docs/internal/orchestration.md`, "Startup recovery"): a run whose recorded process is gone is ended and its task handled as 1.0 handles it; a run whose recorded process is alive keeps its lease until the process exits; a run still `preparing` is ended. An unfinished run that holds no lease (an export carries none, R105) shall be ended, and its task handled, as a run whose process is gone, without reading its recorded pid. Before it judges a run it shall apply that run's spooled finish (R129), by R36's rule for lineage and epoch. The closure of a run whose finish is permanently refused in a running daemon ("A spooled finish and its errors") and this judgement of one run shall be one function. It shall never start a process for an intent of an earlier generation. | H, G9; security review S2 | must | `leases::recovery_matches_1_0_for_dead_alive_and_preparing_runs`, `::an_unfinished_run_without_a_lease_is_ended_without_a_signal`, `::a_spooled_finish_is_applied_before_recovery_judges_the_run`, `intents::a_start_intent_of_an_earlier_generation_is_not_performed`; both |
 | R42 | A lease shall not be taken from a live local run because the machine was suspended: after a resume the daemon shall renew the leases of processes it still supervises before it expires any. (F10; AP12, which the owner answered as recommended) | E | must | `leases::a_clock_jump_does_not_expire_a_supervised_run` (clock seam; the clock is injected, so it proves renewal ordering only); Linux. And a recorded check on Linux: a supervised run in flight through a real suspend and resume of an isolated Linux host that the owner has authorized, noting which clock the product reads (issue 110; D6). That check is pending: nothing has been recorded and no host has been suspended. The check that this row once held on an isolated macOS machine is withdrawn by record K; a physical macOS observation is deferred to the After 2.0 milestone (issue 178) |
 | R43 | The 1.1 maintenance jobs in "Maintenance jobs" shall run from one timer with a due time per job, stored so that a restart neither skips a due job nor runs every job at once. (O5) | H, O5 | must | `crates/orch-engine/tests/maintenance.rs::each_job_runs_when_due`, `::due_times_survive_a_restart`; both |
 | R44 | The daemon shall start with dispatch as it was when it last stopped, and off after an import, a restore or a start that applied a migration; `--dispatch on\|off` shall override; the start shall print the state and its reason. (O4) | O4 | must | `crates/orch-daemon/tests/daemon_dispatch.rs::dispatch_resumes_as_it_was`, `::dispatch_is_off_after_import_restore_and_migration`; both |
@@ -620,8 +620,8 @@ holds them.
 | R125 | A stop after an import is recorded as finished and before `.orch-project` is written shall be repaired by running the same `orch import` command again: where the data directory holds a finished import of this project directory and the pointer is absent, the command shall write the pointer (R107), change nothing else and say so, where R68 would otherwise refuse a second project. The dry run shall report that state. | Red team I6 | must | `import::a_stop_before_the_pointer_is_repaired_by_running_again` (a 1.0 directory and an export file), `::the_dry_run_reports_a_finished_import_without_its_pointer`; both |
 | R126 | The writer's connection shall run with automatic checkpointing off (`wal_autocheckpoint = 0`): no commit of the writer shall run a checkpoint. The `wal.checkpoint` job shall run passive checkpoints on a connection of its own, outside the writer task and outside the lanes, when 5 minutes have passed since its last completed checkpoint or when the log's backlog reaches 64 MiB, which it shall look at once a second at least. The backlog is a logical measure: the frames written to the write-ahead log and not yet copied into the database, times the page size, within one generation of the log (a log that starts again after a complete checkpoint counts from nothing). It shall be kept from SQLite's own counts, the writer's commit callback and each checkpoint's result; the result is exact and resets it, and where a change of generation cannot be told the larger backlog shall be assumed. It shall never be the length of the `-wal` file, which SQLite does not shorten after a checkpoint, and no checkpoint shall be run to learn it. `writer_commit_seconds` shall record the time of each commit apart from `writer_txn_seconds`; `wal_bytes` shall be the backlog and `wal_file_bytes` the file's length, shown apart, and no rule shall act on the file's length. Each checkpoint's start, duration, result and frame counts shall be recorded. Every connection that can write, the checkpoint connection included, shall set `fullfsync = ON` and `checkpoint_fullfsync = ON` and read both back; "Writer lanes" says what they mean on each platform, and they change nothing in `synchronous`. The sync settings are a proposal under AP13. The owner's ruling on that proposal is deferred with the measurement (record I of "Owner's answers"), and in 1.1 the settings are built as this requirement states them. | Red team W1 and its residual W1-R2 (a trigger on the file's length latches: the file keeps its size after every frame has been checkpointed); AP13 | must | `crates/orch-infra/tests/sqlite_connection.rs::every_writing_connection_reads_back_its_sync_settings` (the writer and the checkpoint connection read back `fullfsync` 1, `checkpoint_fullfsync` 1 and `wal_autocheckpoint` 0; the file `sqlite_settings.rs` that this cell named does not exist); `sqlite::read_pool::tests::active::actual_checkpoint_backlog_and_age_are_both_required_and_a_long_file_is_not_backlog` (the nearest to `the_backlog_is_zero_after_a_complete_checkpoint_while_the_file_keeps_its_length`, and about R127's 256 MiB: the backlog of one passive call is read from its own frame counts, it is zero after a call that copies every frame, and the `-wal` file is then still longer than 256 MiB). Not written (issue 430): `the_writer_never_checkpoints_in_a_commit` (only the setting is read back; no test shows that a commit runs no checkpoint), `checkpoints_run_on_their_own_connection` (`ActiveReads::checkpoint` opens a connection of role `Checkpoint`; no test is written for that placement), `a_backlog_of_64_mib_starts_a_checkpoint` (no `wal.checkpoint` job exists: T15), and `crates/orch-daemon/tests/ops_metrics.rs::commit_time_is_recorded_apart` and `::backlog_and_file_length_are_reported_apart` (the file does not exist, and the metrics `writer_commit_seconds`, `wal_bytes` and `wal_file_bytes` are not in the source); both |
 | R127 | While the log's backlog (R126's measure, not the file's length) is over 256 MiB, a read transaction of the pool that has been open for more than 30 s shall be interrupted with the typed error `snapshot_expired`, so that a checkpoint can copy the frames it holds back; a read under either limit shall be left alone, and so shall every read while the backlog is under the limit, however long the file. `orch db status` shall show the backlog, the file's length and the age of the oldest read. Both numbers are proposals that no measurement backs yet. R127 does not govern a snapshot handle that has no call in flight: that is released by its own rule, at any backlog ("Reader snapshots on SQLite"), and its release is no evidence for R127. | Red team W1, W1-R2 | should | `crates/orch-infra/tests/sqlite_pool.rs::a_long_read_is_interrupted_when_the_backlog_is_over_its_ceiling`, `::a_read_under_either_limit_is_left_alone`, `::a_long_file_with_no_backlog_interrupts_no_read`; both |
-| R128 | The writer shall handle a transaction that fails for a reason outside its own logic by the classes of "Writer lanes". A retryable failure (`SQLITE_BUSY` or `SQLITE_LOCKED` past the busy timeout, `SQLITE_FULL`, a first `SQLITE_IOERR`) shall be tried again after 50 ms, doubling to at most 2 s, and never dropped; no claim shall be granted while it lasts. What is tried again depends on where the failure happened (record P). A failure of `BEGIN IMMEDIATE` keeps the admitted request, with its original deadline; its callback has not run. A failure of `COMMIT` is tried again on the same transaction only where SQLite documents that retry as safe and the transaction is still active, and is otherwise rolled back. The callback of an admitted request is invoked at most once and is never replayed by the writer. After a rollback that is confirmed, only a producer that holds the original logical operation rebuilds the work, as a new request; where the outcome of a commit is unknown, the producer reconciles it against the database before it submits again, and the connection being outside a transaction establishes no outcome by itself. A storage fault inside a callback's own body is not retried by the writer: it is classified under R140 and the request ends with that outcome after its cleanup. One retry episode counts for a logical request across its attempts and the producer's submissions, with its deadline and the suppression of claims. As built (the source at `53136a969`, not a ruling of the owner), the suppression holds every lane and not only lane 1: while an episode is open the worker takes no queued job of `Claims`, `Entities`, `Events` or `Maintenance` except that operation's own next submission, so a request of another lane waits, and one whose deadline has passed when the worker reaches it is answered `overloaded` and never runs ("Writer lanes", "While one logical operation is retained"). A request answered `overloaded` at its deadline shall be withdrawn, shall receive exactly that one terminal answer and shall never be committed afterwards; work of the daemon that has no deadline stays owned and is not withdrawn. `SQLITE_CORRUPT`, `SQLITE_NOTADB`, a second `SQLITE_IOERR` in a row, one transaction retried for 60 s without committing, and an explicit rollback of the writer's top-level transaction that fails while the connection is still inside a transaction shall fail the writer, the last by a cause of its own. A rollback that returns an error but leaves the connection outside a transaction is not that cause: its result is classified as any other result. A request that would be answered `TransactionAborted` shall be answered `storage_unavailable` when the writer has failed. A writer with nothing to commit is idle, and shall never fail for that. A failed writer shall refuse every mutation with the typed error `storage_unavailable`, grant no claim, keep supervising its runs and spooling their finishes (R129), and be reported by `daemon.status`, `orch status` and `orch doctor` (exit 1) from memory, since the attention queue needs the writer; only a restart shall end that state. (AP18; records L and P) | Red team W3 and its residual W3-R1 (read to the letter, "60 s without a commit" failed an idle daemon); the resilience review of PR 249 (C2) and the owner's rulings of 2026-11-24 for the failed rollback and of 2026-11-27 for what is retried (record P) | must | Library tests of `orch-infra` by module path and integration tests by file under `crates/orch-infra/tests/`. Existing at `53136a969`: `sqlite::writer::tests::a_withdrawn_request_is_never_committed`, `sqlite::writer::tests::a_failed_top_level_rollback_that_leaves_the_transaction_open_fails_the_writer`, `sqlite::writer::tests::a_rollback_error_that_leaves_the_connection_outside_a_transaction_is_not_that_cause`, `sqlite_writer_policy.rs::a_latched_writer_answers_storage_unavailable_before_transaction_aborted`, and the vectors WP1 to WP11 of the plan's "Writer retry policy", whose tests the plan's table "As built at `2a7cb83e4`" names (the source landed in #412 as `53136a969`; WP9 is not built). Of the four names that this row listed until 2026-11-27, `a_full_disk_is_retried_and_then_fails_the_writer` exists since PR #443, as `sqlite::events::tests::producer::a_full_disk_is_retried_and_then_fails_the_writer` (a real event producer on a real `Storage`, not under `sqlite::writer::tests`, with the result injected at every `COMMIT`), and `a_busy_database_is_retried_and_nothing_is_dropped`, `a_corrupt_database_fails_the_writer_at_once` and `an_idle_writer_never_fails` are proposals that no test bears; `sqlite_writer` is no test target; "R128's tests" under "When a transaction fails" maps each to the tests that exist and says what is missing. Not written: `crates/orch-daemon/tests/daemon_storage_failure.rs::a_failed_writer_refuses_mutations_and_is_reported` (the file does not exist, and nothing wires the writer to the daemon; the failed rollback is one of the causes it will plant); the waiting of `Entities`, `Events` and `Maintenance` requests behind an open episode is shown, since PR #443, by `sqlite::storage::retained::tests::every_nonclaim_lane_waits_for_retirement_and_keeps_its_original_deadline` for an expired deadline and for no deadline (issue 429) and, since PR #455, for a finite deadline of 3,600 s that is still in the future (issue 445); no test advances a clock across the original deadline; both |
-| R129 | Before a run's finish (status, result, usage, last event number, and the lineage and epoch of the run's lease) is queued for the writer, the daemon shall write it, synced, to `spool/finish/<name>` in the data directory, and shall remove the file after the commit. The name is the finish file name of "Filesystem names", computed from the project id and the run id with the label `orch-finish-file-v1`, and R101 holds for it whatever the two ids contain; the file is created and reached as R102 says and is at most 128 KiB, a result over 64 KiB being stored as a blob first (R97; in 1.1 no result is over 65,536 bytes, gap G-2 of "The finish operation on the port"). When the write or its sync fails, the finish is not safe and the daemon shall not act as if it were: it shall keep the finish in memory, try the spool again at the intervals of R128, hand the finish to the writer all the same (a commit ends the need for the file), grant no claim while any finish is unspooled, and report the number of unspooled finishes in `daemon.status`, `orch status` and `orch doctor` (exit 1). `orch daemon stop` shall still stop; it shall name each run whose finish is neither spooled nor committed and say that the stop loses that result. That is the one loss this requirement allows while a daemon runs, and R41 then ends the run as one whose process is gone. At a start, recovery shall apply every spooled finish whose run is unfinished before it judges that run (R41), by R36's rule for lineage and epoch, so that the run is finished and not cancelled. A file that names no unfinished run, carries another lineage or fails its check shall be removed and counted. A backup and an export hold no spool. (AP18) | Red team W3 and its residual W3-R1 (the spool write can fail, most likely when the disk is full and the writer is retrying for the same reason); R86 | must | `crates/orch-engine/tests/leases.rs::a_spooled_finish_survives_a_stop_before_its_commit`, `::a_spooled_finish_is_applied_before_recovery_judges_the_run`, `::a_stray_or_damaged_spool_file_is_removed_and_counted`, `::a_finish_that_cannot_be_spooled_is_kept_reported_and_committed_when_the_writer_recovers` (the spool directory refuses writes; no claim is granted meanwhile), `crates/orch-daemon/tests/daemon_storage_failure.rs::stop_names_a_finish_that_is_neither_spooled_nor_committed`, `crates/orch-infra/tests/fs_names.rs::finish_file_name_vector`, `::the_finish_file_name_is_the_whole_hash_for_any_run_id` (every finish-file row of the vectors of "Filesystem names", as a name), `crates/orch-engine/tests/leases.rs::a_finish_is_spooled_and_removed_under_its_hash_name_for_any_run_id` and `::recovery_reaches_a_spooled_finish_under_its_hash_name_for_any_run_id` (the same rows through the daemon's own operations, in a data directory made for the test: for a running run stored under each row's ids, the finish path writes exactly `spool/finish/<the row's name>` and removes it after the commit, and a start that finds that file applies it and removes it; a test passes the ids and computes a name only to compare; each asserts that nothing else was created below the data directory, that nothing was created, changed or removed outside it, and that a canary outside it keeps its bytes and metadata); both |
+| R128 | The writer shall handle a transaction that fails for a reason outside its own logic by the classes of "Writer lanes". A retryable failure (`SQLITE_BUSY` or `SQLITE_LOCKED` past the busy timeout, `SQLITE_FULL`, a first `SQLITE_IOERR`) shall be tried again after 50 ms, doubling to at most 2 s, and never dropped; no claim shall be granted while it lasts. What is tried again depends on where the failure happened (record P). A failure of `BEGIN IMMEDIATE` keeps the admitted request, with its original deadline; its callback has not run. A failure of `COMMIT` is tried again on the same transaction only where SQLite documents that retry as safe and the transaction is still active, and is otherwise rolled back. The callback of an admitted request is invoked at most once and is never replayed by the writer. After a rollback that is confirmed, only a producer that holds the original logical operation rebuilds the work, as a new request; where the outcome of a commit is unknown, the producer reconciles it against the database before it submits again, and the connection being outside a transaction establishes no outcome by itself. For a daemon-owned write the adapter reconciles it itself, as the original caller and with every lane held, through the caller's commit evidence before the call returns, and the writer registers every unknown outcome, a result without a retry code included ("The daemon-owned write entry"). A storage fault inside a callback's own body is not retried by the writer: it is classified under R140 and the request ends with that outcome after its cleanup. One retry episode counts for a logical request across its attempts and the producer's submissions, with its deadline and the suppression of claims. As built (the source at `53136a969`, not a ruling of the owner), the suppression holds every lane and not only lane 1: while an episode is open the worker takes no queued job of `Claims`, `Entities`, `Events` or `Maintenance` except that operation's own next submission, so a request of another lane waits, and one whose deadline has passed when the worker reaches it is answered `overloaded` and never runs ("Writer lanes", "While one logical operation is retained"). A request answered `overloaded` at its deadline shall be withdrawn, shall receive exactly that one terminal answer and shall never be committed afterwards; work of the daemon that has no deadline stays owned and is not withdrawn. `SQLITE_CORRUPT`, `SQLITE_NOTADB`, a second `SQLITE_IOERR` in a row, one transaction retried for 60 s without committing, and an explicit rollback of the writer's top-level transaction that fails while the connection is still inside a transaction shall fail the writer, the last by a cause of its own. A rollback that returns an error but leaves the connection outside a transaction is not that cause: its result is classified as any other result. A request that would be answered `TransactionAborted` shall be answered `storage_unavailable` when the writer has failed. A writer with nothing to commit is idle, and shall never fail for that. A failed writer shall refuse every mutation with the typed error `storage_unavailable`, grant no claim, keep supervising its runs and spooling their finishes (R129), and be reported by `daemon.status`, `orch status` and `orch doctor` (exit 1) from memory, since the attention queue needs the writer; only a restart shall end that state. (AP18; records L and P) | Red team W3 and its residual W3-R1 (read to the letter, "60 s without a commit" failed an idle daemon); the resilience review of PR 249 (C2) and the owner's rulings of 2026-11-24 for the failed rollback and of 2026-11-27 for what is retried (record P) | must | Library tests of `orch-infra` by module path and integration tests by file under `crates/orch-infra/tests/`. Existing at `53136a969`: `sqlite::writer::tests::a_withdrawn_request_is_never_committed`, `sqlite::writer::tests::a_failed_top_level_rollback_that_leaves_the_transaction_open_fails_the_writer`, `sqlite::writer::tests::a_rollback_error_that_leaves_the_connection_outside_a_transaction_is_not_that_cause`, `sqlite_writer_policy.rs::a_latched_writer_answers_storage_unavailable_before_transaction_aborted`, and the vectors WP1 to WP11 of the plan's "Writer retry policy", whose tests the plan's table "As built at `2a7cb83e4`" names (the source landed in #412 as `53136a969`; WP9 is not built). Of the four names that this row listed until 2026-11-27, `a_full_disk_is_retried_and_then_fails_the_writer` exists since PR #443, as `sqlite::events::tests::producer::a_full_disk_is_retried_and_then_fails_the_writer` (a real event producer on a real `Storage`, not under `sqlite::writer::tests`, with the result injected at every `COMMIT`), and `a_busy_database_is_retried_and_nothing_is_dropped`, `a_corrupt_database_fails_the_writer_at_once` and `an_idle_writer_never_fails` are proposals that no test bears; `sqlite_writer` is no test target; "R128's tests" under "When a transaction fails" maps each to the tests that exist and says what is missing. Not written: `crates/orch-daemon/tests/daemon_storage_failure.rs::a_failed_writer_refuses_mutations_and_is_reported` (the file does not exist, and nothing wires the writer to the daemon; the failed rollback is one of the causes it will plant); the waiting of `Entities`, `Events` and `Maintenance` requests behind an open episode is shown, since PR #443, by `sqlite::storage::retained::tests::every_nonclaim_lane_waits_for_retirement_and_keeps_its_original_deadline` for an expired deadline and for no deadline (issue 429) and, since PR #455, for a finite deadline of 3,600 s that is still in the future (issue 445); no test advances a clock across the original deadline; both |
+| R129 | Before a run's finish (status, result, usage, last event number, and the lineage and epoch of the run's lease) is queued for the writer, the daemon shall write it, synced, to `spool/finish/<name>` in the data directory, and shall remove the file after the commit. The name is the finish file name of "Filesystem names", computed from the project id and the run id with the label `orch-finish-file-v1`, and R101 holds for it whatever the two ids contain; the file is created and reached as R102 says and is at most 128 KiB, a result over 64 KiB being stored as a blob first (R97; in 1.1 no result is over 65,536 bytes, gap G-2 of "The finish operation on the port"). When the write or its sync fails, the finish is not safe and the daemon shall not act as if it were: it shall keep the finish in memory, try the spool again at the intervals of R128, hand the finish to the writer all the same (a commit ends the need for the file), grant no claim while any finish is unspooled, and report the number of unspooled finishes in `daemon.status`, `orch status` and `orch doctor` (exit 1). `orch daemon stop` shall still stop; it shall name each run whose finish is neither spooled nor committed and say that the stop loses that result. That is the one loss this requirement allows while a daemon runs, and R41 then ends the run as one whose process is gone. At a start, recovery shall apply every spooled finish whose run is unfinished before it judges that run (R41), by R36's rule for lineage and epoch, so that the run is finished and not cancelled. A file that names no unfinished run or fails its check shall be removed and counted (terminal removal). A file of another lineage shall be removed and counted only when its run is stored finished and no lease names it, which is the footprint of a restore's closure (R100); otherwise it stays, no row is changed, and the obligation is reported, and R41 judges the run at that start. In a running daemon a file shall be removed only after its own commit or a known no-op, or after the closure unit that ended its run has committed ("A spooled finish and its errors"); it stays for a retry, and for a refusal that cannot be proven a restore's. A backup and an export hold no spool. (AP18) | Red team W3 and its residual W3-R1 (the spool write can fail, most likely when the disk is full and the writer is retrying for the same reason); R86 | must | `crates/orch-engine/tests/leases.rs::a_spooled_finish_survives_a_stop_before_its_commit`, `::a_spooled_finish_is_applied_before_recovery_judges_the_run`, `::a_stray_or_damaged_spool_file_is_removed_and_counted`, `::a_finish_that_cannot_be_spooled_is_kept_reported_and_committed_when_the_writer_recovers` (the spool directory refuses writes; no claim is granted meanwhile), `crates/orch-daemon/tests/daemon_storage_failure.rs::stop_names_a_finish_that_is_neither_spooled_nor_committed`, `crates/orch-infra/tests/fs_names.rs::finish_file_name_vector`, `::the_finish_file_name_is_the_whole_hash_for_any_run_id` (every finish-file row of the vectors of "Filesystem names", as a name), `crates/orch-engine/tests/leases.rs::a_finish_is_spooled_and_removed_under_its_hash_name_for_any_run_id` and `::recovery_reaches_a_spooled_finish_under_its_hash_name_for_any_run_id` (the same rows through the daemon's own operations, in a data directory made for the test: for a running run stored under each row's ids, the finish path writes exactly `spool/finish/<the row's name>` and removes it after the commit, and a start that finds that file applies it and removes it; a test passes the ids and computes a name only to compare; each asserts that nothing else was created below the data directory, that nothing was created, changed or removed outside it, and that a canary outside it keeps its bytes and metadata), and, for the dispositions of a spooled finish, the consumer's cases C1 to C12 of "Tests the consumer owes" (obligations, not yet written); both |
 | R130 | `orch db query` shall use a connection opened read-only for that command alone, never the writer and never a pooled connection, with an authorizer that denies by default from prepare to the last row: it allows reading the listed columns of the diagnostic views through those views and calling the functions listed in "`orch db` commands", and nothing else. The statement shall be at most 16 KiB; the result at most 100,000 rows and 16 MiB; the run at most 5 s, stopped by the progress handler; and the connection's run-time limits shall be: a string or blob 1 MiB, expression depth 64, compound selects 8, function arguments 8, a `LIKE` pattern 1,000 bytes, attached databases 0. | Security review S3; ADR 0017 decision 19 (`hooks`, `limits`) | must | `db_query::a_function_outside_the_list_is_refused`, `::stops_at_its_statement_row_byte_and_time_limits`, `::each_run_time_limit_is_set_on_the_connection`, `::the_query_connection_is_not_the_writer_or_the_pool`; both |
 | R131 | In 1.1 an attention item shall hold no text from an agent or any other source outside the daemon: its title and body are fixed text for its kind plus values the daemon derived (sizes, counts, ids checked as ids). The remedy shown for an item shall be fixed text chosen by its kind, with the subject id checked again when it is shown. A later kind that quotes outside text shall store it apart from the daemon's own fields, bounded, with its author's kind, id and run, shall show it escaped and marked as quoted, and shall build any action from a closed set and a checked subject id, never from stored text. | Security review S5 | must | `crates/orch-engine/tests/attention.rs::items_hold_only_text_the_daemon_derived` (task titles, agent names and run output holding `$(touch canary); --yes`, control bytes and a forged instruction), `crates/orch-cli/tests/attention.rs::the_remedy_is_fixed_text_for_the_kind`; both |
 | R132 | Every lease-bound operation (renew, release, event append, finish) shall carry the lineage and the epoch of its lease, and shall be refused as stale unless both equal the lease's. A call refused for an earlier lineage shall change no row of any table (R36 says so for a finish; a renew, a release and an append store nothing either). After a restore a caller that holds a lease of the earlier lineage shall be refused each of them, across a restart of the daemon too. | Security review S6 and the re-review's condition C1; AP11; G9 as amended | must | `crates/orch-engine/tests/leases.rs::an_earlier_lineage_is_refused_renew_release_events_and_finish`, `::a_call_refused_for_an_earlier_lineage_changes_no_row` (each of the four calls, after a restore onto an empty directory and after a restart: every row of every table is identical before and after), `restore_fencing::an_earlier_lineage_is_refused_after_a_restart`, the bare filter `caller_selects_the_project_and_keeps_the_principal` (a task principal's lineage and epoch come back unchanged from `Storage::read` and `Storage::write`; the 4 entity references, 3 until #385 registered `sqlite_v2`; this is the caller part only); both |
@@ -3656,31 +3656,58 @@ detail. R36 and R132 are not changed by it. R97 and R129 each carry one exceptio
 gap G-2 (both option A) and decided the write entry (option B, "The daemon-owned write entry"), and two independent
 reviews read it (correctness, and owner and token authority). This text carries those rulings and the dispositions of
 the reviews. Apart from the one method that decision B adds to `Storage`, it changes no signature below, and it changes
-no outcome of rows 1 to 9 of the classification; it adds the check of row 5a, the rule for a run's usage and result when
+no outcome of rows 1 to 9 of the classification; it adds the check of row 5a and the id check of row 7, the rule for a run's usage and result when
 the run is deleted, the account of where the totals come from, the consumer's answers to the errors of a spooled finish,
 and the corrected case V2. The Entity format v1 amendment of gap G-1 is in that section, not here.
 
-**Rulings on the review's issues I3, I4 and I5 and nit N5, and their boundaries (2026-11-29).** The independent
-correctness review raised these four points, and the lead ruled each. Each ruling decides what its row says and nothing
-beyond it. The sections named in the last column hold the full rule.
+**Amendments of 2026-11-29 (the fence correction).** Two independent reviews of the text above found that the entry as
+first signed, `write_daemon_owned(caller, lane, work) -> Result<()>`, cannot keep decision B's promise that an unknown
+commit stays fenced, and that nothing ended a permanently refused finish in a running daemon. A design of the fence was
+read against the source, and the lead ruled on it: the entry gains one parameter, a commit evidence, so that the
+adapter settles an unknown commit as the original caller, with every lane held, before it returns; the writer registers
+every unknown outcome; and a permanently refused run is closed in the live daemon by one more unit through the same
+entry. This text carries those rulings and the review dispositions that came with them: the narrower check of N5 (the id
+bound belongs to a finish that stores a result), first writer wins for a result (V14, unconditional), the import of a 1.0
+directory against the import of an export, the consumer's states, its closure and its table of removals. It changes no
+outcome of rows 1 to 9 of the classification, and it adds no schema, migration or domain type. It is a contract: no
+adapter implements the evidence, the writer change or the consumer, and nothing here releases a hold.
+
+**Rulings on the review's issues I3, I4 and I5 and nit N5, and on the fence design, and their boundaries (2026-11-29).**
+The independent correctness review raised the first four points, and the lead ruled each; the last two rows are the
+lead's ruling on the design of the unknown-commit fence. Each ruling decides what its row says and nothing beyond it.
+The sections named in the last column hold the full rule.
 
 | Point | What the ruling decides | What it leaves out | Where |
 |---|---|---|---|
-| I3: what a run's deletion takes (option A) | Usage belongs to the `Run` row and goes with it. A stored result belongs to the project and the run id: it stays after the run's deletion and is read by those two ids, in a unit of work and in a committed snapshot, with no live `Run` required. A `Run` created under the same id afterwards has seven unknown usage fields and reads the original result | Totals, rotation, claims, retries, intents, schema, migrations and signatures. What a later finish does when the id is reused is not ruled (open point 1 below) | "Deleting a run", V14 |
-| I4: the outcome of a replayed finish | The replay takes `error`, `error_kind` and `Run.tokens`, which the spool record does not hold, from the run as stored in the same unit of work, and takes them as absent where the run holds none | Rebuilding error text that no write ever stored. The spool's format, which stays R129's. What ends a run in a live daemon after a permanently refused finish (open point 2 below) | "A spooled finish and its errors (R129)" |
+| I3: what a run's deletion takes (option A) | Usage belongs to the `Run` row and goes with it. A stored result belongs to the project and the run id: it stays after the run's deletion and is read by those two ids, in a unit of work and in a committed snapshot, with no live `Run` required. A `Run` created under the same id afterwards has seven unknown usage fields and reads the original result, and a later finish under that id keeps the first result (first writer wins, pinned unconditionally in V14) | Totals, rotation, claims, retries, intents, schema, migrations and signatures. It does not make a run id reusable by the engine: the engine's ids are unique for the life of the project, and the port-level re-creation that V14 exercises widens no engine rule | "Deleting a run", V14 |
+| I4: the outcome of a replayed finish | The replay takes `error`, `error_kind` and `Run.tokens`, which the spool record does not hold, from the run as stored in the same unit of work, and takes them as absent where the run holds none | Rebuilding error text that no write ever stored. The spool's format, which stays R129's. The import of an export against the import of a 1.0 directory (see "Deleting a run") | "A spooled finish and its errors (R129)" |
 | I5: the source of the five token totals | The five deltas are the five counts of the same finish's `usage`, applied once, by the whole finish (row 7), with an unknown count kept unknown and a reported zero kept as zero. `Run.tokens.total` keeps feeding the run's `tokens_total` and the agent's `tokens_used` | The names of the nine totals, which stay G-4 and belong to the importer (T21). Any total of a derived `total` | "Where the totals come from" |
-| N5: the bound on ids | The inclusive bound of 65,536 UTF-8 bytes applies to the ids that the result row stores (the run id, the claim's task id and the stored task's goal id), and only when a result is present. It is checked before any write and nothing is cut | Every other id (the agent's, the retry's, the lineage) and a finish with no result. The narrower reading of open point 3 below | Row 5a, V12 |
+| N5: the bound on ids (narrowed) | The inclusive bound of 65,536 UTF-8 bytes applies to the ids that the result row stores (the run id, the claim's task id and the stored task's goal id), only when a whole finish (row 7) is about to store a result. It is checked before any write and nothing is cut. The intent-name check of `remove_workspace` stays where it was, at row 5a | A stale-epoch finish, a release-only finish and a finish with no result: they store no result and are not checked, whatever they carry. Every other id (the agent's, the retry's, the lineage) | Row 7, V12 |
+| The fence of an unknown commit (E with O-4) | `write_daemon_owned` gains one parameter, an `Arc<dyn CommitEvidence>`, and keeps `Result<()>` with a strict meaning: it never returns while a commit is unknown and the writer is live. The adapter owns the settlement, through the caller's cancellation, as the original caller and with every lane held. The writer registers every unknown outcome before it replies or admits another write, a codeless one included; the registration grants no backoff, retry code, `SQLITE_IOERR` count or rebuild right | The ordinary `write`, the lane budgets, the lane order, authority, the bounded queue and the callback's single use. A typed unknown error (R1) and a token held by the caller (T), which ADR 0020 rejects | "The daemon-owned write entry" |
+| A permanently refused finish in a running daemon (O-2, O-6, O-7, O-8, O-9) | The supervisor closes the run by one more unit through the same entry, with its own evidence: R41's cancellation of one run, without an automatic retry, and the file is removed only after that unit commits. A newer claim protects its task, agent and lease. `Refused(EarlierLineage)` gets no closure: it is discarded only on proof of the restore's footprint and otherwise kept, with no row changed and the obligation reported. A finish that awaits resubmission after a storage error holds claims back. `CounterExhausted` keeps the file and is reported once for the project | Whether anything else ends a lease that nothing renews (T15). The usage, result, totals and rotation of a closed run, which are lost (T20 owns the missing coverage). G-3 (owner-only) and G-4 (T21) | "A spooled finish and its errors (R129)" |
 
-**Open points left by the 2026-11-29 rulings.** Each is a choice that this text does not make. It states the behaviour
-that follows from the rulings already given and names what changes if the lead chooses otherwise.
+**What stays open after the 2026-11-29 rulings.** None of these is a choice that this text leaves to anyone: each is a
+fact that nothing has yet verified, or a duty that belongs to another owner. The two choices that this list once held
+(an id used again after a deletion, and where the id bound sits in the classification) are ruled and are in the rows above.
 
-1. *Id reuse after a deletion.* A finish whose run id was used by a deleted run, whose result stayed, stores no second
-   result (step 3, first writer wins), so the new run reads the earlier summary. The alternatives are to refuse such a
-   finish before any write or to replace the retained row. See "Deleting a run".
-2. *A permanently refused finish in a live daemon.* The consumer removes the spool file, and R41 ends the run only at
-   the next start. See "A spooled finish and its errors (R129)".
-3. *Whether row 5a also refuses a finish that stores no result.* As written, a stale or release-only finish that carries
-   a result and an id over the bound is refused, though it would store nothing. See row 5a.
+1. *The evidence against the producer (U-1).* The table of "The finish's commit evidence" was written against the
+   frozen source of the producer by reading it, not by running anything. Until the consumer's case C1 passes it is a
+   reading.
+2. *One judgement of a run (U-5).* That R41's judgement of one run and the live closure can be one function is a
+   statement about code that the consumer and recovery have not written. They are owed to share it ("A spooled finish
+   and its errors (R129)").
+3. *Two properties of the writer (U-6, U-7).* That a lost wait for the writer's receipt happens only when the runtime
+   shuts down, and that at most one retained episode is open at a time, are read from the source and not tested.
+   The builder verifies both (S12 and S16 below) before the entry is trusted, and this text does not rely on either
+   as a fact.
+4. *The expiry of a lease that nothing renews (O-5).* What `leases.expire` does to such a lease, its run and its task is
+   the maintenance job's (T15). This contract asserts no cleanup by it.
+5. *Usage, result, totals and rotation of a closed run (O-3).* A run that the closure ends keeps its usage unknown and
+   adds nothing to any total; R86's obligation to record usage for every outcome is met for it only if T20 records
+   whatever usage, model and agent CLI version are available to the collector by a path of its own. That coverage does
+   not exist and is T20's to provide or to disclose to the owner.
+6. *G-3 and G-4.* G-3 stays owner-only (the lineage of a released claim is not durable) and G-4 (the names of the nine
+   totals) belongs to the importer (T21).
 
 **What was read first.** The facts below were read from the source and probed on the shipped SQL files (`schema.sql`
 and migrations 002 to 007, applied in order to an empty database with SQLite 3.46.0, without the migration hooks).
@@ -3839,9 +3866,9 @@ The request supplies the run id, the token, and the values to store. A task id o
 | 3 | The project has no run of that id | `Refused(UnknownRun)` |
 | 4 | `finish.lineage` is not the current lineage | `Refused(EarlierLineage)` |
 | 5 | The run has no claim: no allocation made it | `Refused(NotTheClaim)` |
-| 5a | The request needs the claim to be judged and fails it (the two checks after the malformed paragraph): `remove_workspace` for a task id that is not an intent name, or a `result` for an id that cannot be stored | `Err(InvalidIntent)` or `Err(Unrepresentable)` |
+| 5a | `remove_workspace` is set and the claim's task id is not an intent name (the first check after the malformed paragraph) | `Err(InvalidIntent)` |
 | 6 | The claim's task has a lease that names this run, for any agent, under a lineage other than the current one | `Refused(EarlierLineage)` |
-| 7 | The claim's task has a lease that names this run for the claim's agent under the current lineage, and `finish.epoch` is that lease's epoch | **current**: the whole finish, once (below) |
+| 7 | The claim's task has a lease that names this run for the claim's agent under the current lineage, and `finish.epoch` is that lease's epoch | **current**: the whole finish, once (below); `Err(Unrepresentable)` before any write when a result is to be stored for an id over the bound (the second check after the malformed paragraph) |
 | 8 | Otherwise, `finish.epoch` is the claim's epoch | **stale epoch**: this run only |
 | 9 | Otherwise | `Refused(NotTheClaim)` |
 
@@ -3873,35 +3900,38 @@ or `usage.adapter_version` over 65,536 UTF-8 bytes, and a `result.summary` over 
 inline UTF-8 of at most 65,536 bytes, never a blob), are `Unrepresentable` on all three adapters. The bound is counted
 in bytes, 65,536 is accepted, and nothing is cut: a summary of 65,535 bytes followed by a three-byte character is refused whole. These are defects of the caller, not states of the data.
 
-Two checks of the request need the claim. They are row 5a: made after row 5 and before any write, and so before rows 6
-to 9, whatever those rows would answer. (1) When `remove_workspace` is set and the claim's task is not an intent name
-(1 to 128 bytes of `A-Z a-z 0-9 . _ -`, not `.` or `..`), the answer is `InvalidIntent`. An id that no intent can name
-would otherwise fail every delivery of the finish, so the consumer sets the flag only for a task whose id is an intent
-name. (2) When a `result` is present and the run's id, the claim's task id or the stored task's goal id (the three ids
-that the `results` row stores: its `run_id`, `task_id` and `goal_id`) is over 65,536 UTF-8 bytes, the answer is
-`Unrepresentable`: `results` holds ids as plain text and has no indirect form, so a run or a task with such an id cannot
-be given a result row in 1.1, and nothing is digested or cut into it (the lead's ruling N5). The bound is the same
-inclusive 65,536 bytes as the text bounds above: an id of 65,536 bytes is accepted and one of 65,537 is refused. No other
-id is checked by this rule, neither the agent's, the retry's nor the lineage, and a finish with no result is not
-affected, since the run's own row has the indirect form of its identity. The check protects `results` whatever made
-the id.
+One check of the request needs the claim and precedes rows 6 to 9: row 5a. When `remove_workspace` is set and the claim's
+task is not an intent name (1 to 128 bytes of `A-Z a-z 0-9 . _ -`, not `.` or `..`), the answer is `InvalidIntent`. An id
+that no intent can name would otherwise fail every delivery of the finish, so the consumer sets the flag only for a task
+whose id is an intent name. It is made after row 5 and before any write, as it always was.
+
+A second check belongs to row 7 and to nothing else (the lead's ruling N5, narrowed on 2026-11-29). When a whole finish
+is about to store a result, that is, row 7 applies to an unfinished run and `result` is present, and the run's id, the
+claim's task id or the stored task's goal id (the three ids that the `results` row stores: its `run_id`, `task_id` and
+`goal_id`) is over 65,536 UTF-8 bytes, the answer is `Err(Unrepresentable)`, before any write: `results` holds ids as
+plain text and has no indirect form, so a run or a task with such an id cannot be given a result row in 1.1, and nothing
+is digested or cut into it. The bound is the same inclusive 65,536 bytes as the text bounds above: an id of 65,536 bytes
+is accepted and one of 65,537 is refused. No other id is checked by this rule, neither the agent's, the retry's nor the
+lineage. A finish that stores no result is not checked, whatever it carries: a finish with no `result`, a stale-epoch
+finish (row 8, `RunOnly`) and a release-only finish (row 7 on a finished run, `ReleasedOnly`) answer as the table says,
+so the passages on them below stay true as written. The check protects `results` whatever made the id.
+
+*The goal id leg cannot fire, and the leg stays.* A task's `goal_id` is bounded at 65,536 bytes by every create and
+update on all three adapters ("Task input" of "Storage port v2", and the scenario `oversized_goal_is_refused_without_mutation`
+of the public matrix `permanent_input.rs`), so no stored task holds a longer one, and V12 has no case for it. The rule names it so that it lists every id
+the row stores; the run id and the claim's task id are the two that a caller of the port can make too long, because
+`allocate_claimed_run` takes them as given.
 
 *Whether the check is reachable.* At the port it is. `allocate_claimed_run` takes the run, and so its id and its
 task's id, as given, and the `leases` table has no length check on either, so a caller of the port can allocate and
 finish a run whose id or task id is over the bound; case V12 does so on every adapter. The engine's own generator cannot
 make one: its ids are a prefix, `_` and seven characters (`IdGenerator`).
 
-*Open (the lead).* Row 5a is made before rows 6 to 9, as the check of (1) always was, so a stale-epoch or release-only
-finish that carries a result and an id over the bound is also refused `Unrepresentable`, although such a finish stores
-no result. Reading the ruling's "only to ids actually required for a result" narrowly, the check would belong to row 7
-alone, for a finish that is about to store a result, and the stale finish would answer `RunOnly`. The text keeps the
-earlier order, which is simpler and already holds for (1); if the lead chooses the narrow reading, only the position of
-the check changes, and V12 gains a stale-epoch case that expects `RunOnly`.
-
 **The whole finish (row 7).** It is applied to a run that is not finished, and it finishes that run in the same
 step, so it is applied at most once to a run however many leases the run is given. A run that is already finished
 when its lease matches is the *release-only* case after the list. After the classification and before the first
-write, the operation requires that `task` is present exactly when the claim's task exists, with `task.next.id` equal
+write, the operation checks the ids of a result (the second check above, which answers first when both it and a check
+below would fail) and requires that `task` is present exactly when the claim's task exists, with `task.next.id` equal
 to it and `expected` equal to its revision; and the same for `agent` (`StaleRevision`, or `InvalidFinish` for a
 presence or an identity that does not match). Then, as one step of the caller's transaction (a savepoint on SQLite, a
 copy of the project that replaces it on success in the references; each adapter builds it, the port has none):
@@ -3986,33 +4016,37 @@ error and rollback are as for every other read and write of the port.
   usage under a re-created id. A delete that fails changes nothing.
 - *What it leaves.* The `results` row on SQLite and the result entry on the two references. Nothing else removes a
   result in 1.1: pruning removes raw run output and never a result. The deletion also leaves every total, the run's
-  lease, its retry row and its intents. Totals are cumulative, as 1.0's `StateStats` are, and a delete subtracts nothing.
+  lease, its retry row and its intents. A live lease that names a deleted run is damage and is not touched by this rule:
+  `orch db verify` already reports a lease that names no run of its task, and a finish never leaves one, because a
+  finished run's lease is released. Totals are cumulative, as 1.0's `StateStats` are, and a delete subtracts nothing.
 - *No live `Run` is required to read a result.* `get_run_result` and `read_run_result` look the result up by project and
   run id and do not ask whether the run exists, on any adapter. `get_run_usage` and `read_run_usage` keep the opposite
   rule: `None` when the project has no such run.
-- *A result row may name no run.* So `orch db verify` (T22) must not require that a `results` row names a live run. The
-  export and the backup carry the rows as they are (T23); the import writes none (T21).
+- *A result row may name no run.* A retained result after a deletion is valid and is not damage: `orch db verify`
+  (T22) must not require that a `results` row names a live run, and reports none as corruption. The export and the
+  backup carry the rows as they are (T23). Two imports differ. The import of a 1.0 directory writes no result row,
+  because 1.0 kept none (T21). The import of an export file restores every exported result row, orphans included, and
+  reproduces every row and every hash (R80, R115, gate 4); R114 asks no run to exist for a row.
 - *The adapters change only their delete of a `Run`, and the two result readers.* No signature changes; no schema,
   migration, domain type, claim, rotation, retry or intent changes. Case V14 shows the rule.
 
-*A run id used again after a deletion.* The port does not forbid creating a `Run` under the id of a deleted one, and
-the table above says what such a row reads before any finish. The rule for a later finish follows from rows the lead has
-already ruled: a finish of the new run is the whole finish of row 7, whose step 3 keeps a result that the id already
-has (first writer wins). So the finish commits and answers `Finished`, every other step applies and the totals add, and
-the stored result stays the earlier summary: the new run reads the earlier run's summary, and on SQLite the earlier
-row's task, goal and time with it. Nothing replaces a retained result. The consumer never meets this: the engine's run ids are random (`IdGenerator`), and
-the 1.0 `RunStore` has no way to delete a run. **Open (the lead):** whether a finish that finds a result already stored
-for a different life of its run id should instead be refused before any write, or should replace the row. A refusal needs
-a named error, its own place in the classification, and the consumer's answer for it ("A spooled finish and its errors
-(R129)"); a replacement contradicts the retention that this ruling keeps. The text keeps first-writer-wins, and the
-test that fixes it is conditional on the choice (V14).
+*A run id used again after a deletion (ruled).* The port does not forbid creating a `Run` under the id of a deleted one,
+and the table above says what such a row reads before any finish. The rule for a later finish follows from rows the
+lead has ruled, and the lead accepted it on 2026-11-29: a finish of the new run is the whole finish of row 7, whose step 3
+keeps a result that the id already has (first writer wins). So the finish commits and answers `Finished`, every other
+step applies and the totals add once, and the stored result stays the earlier summary: the new run reads the earlier
+run's summary, and on SQLite the earlier row's task, goal and time with it. Nothing replaces a retained result, and no
+error is added for it. V14 pins this unconditionally, so that the three adapters cannot diverge. The engine never meets
+it: the engine's run ids are unique for the life of the project, it never creates a run under an id that was used, and
+the 1.0 `RunStore` has no way to delete a run. The port-level re-creation that V14 exercises is a storage observation and
+widens no engine rule: it does not make a run id reusable.
 
 **Field mapping.** The two gaps that this table first marked as held, G-1 and G-2, are ruled; the rulings follow the table.
 
 | Value | SQLite | File reference and memory fake |
 |---|---|---|
 | `outcome` (`status`, `finished_at`, `error`, `error_kind`, `tokens`) | The `Run` entity through its codec ("Entity format v1 (SQLite)"): the detail, the projections and the R97 form of a long `error`. Nothing new | the `Run` record |
-| `usage.model`, `usage.adapter_version` | `runs.model`, `runs.adapter_version`: NULL for unknown, else the text, at most 65,536 UTF-8 bytes (longer is `Unrepresentable`, F-10). The port stores the text it is given: a blank text is a known value and is never later filled, because the constructor of `RunUsage` turns blank text into unknown before the port sees it (F-10) | a per-run usage entry beside the run's binding |
+| `usage.model`, `usage.adapter_version` | `runs.model`, `runs.adapter_version`: NULL for unknown, else the text, at most 65,536 UTF-8 bytes (longer is `Unrepresentable`, F-10). The port stores the text it is given and never normalizes it: a blank text is a known value and is never later filled. The constructor of `RunUsage` already turns blank text into unknown (F-10), so a blank value reaches the port only if a caller built one by hand, and V9 tests the port and not the constructor | a per-run usage entry beside the run's binding |
 | `usage.tokens_input`, `tokens_output`, `tokens_reasoning`, `tokens_cache_read`, `tokens_cache_write` | `runs.tokens_input`, `tokens_output`, `tokens_reasoning`, `tokens_cache_read` and `tokens_cache_write`, written by the finish alone (gap G-1, option A; "Run observed token counts"): NULL for unknown, else the count, an `i64` that is never negative; a stored count is never replaced | the same per-run usage entry, each `null` when unknown |
 | `result.summary` | `results`: `run_id` the run, `task_id` the claim's task, `goal_id` the stored task's `goalId` or NULL, `summary` the text, `created_at` `now_ms`; `claimed_verdict`, `verdict`, `base_sha`, `head_sha`, `tests_passed` and `tests_failed` NULL in 1.1. At most 65,536 UTF-8 bytes (gap G-2, option A); a longer summary is `Unrepresentable` before any write, on every adapter | a per-run result entry |
 | `task.next` | The `Task` entity; `landing_state` by F-9 | the `Task` record; no landing field exists |
@@ -4089,8 +4123,9 @@ importer's "totals become counters" must use the same ones; "Where the totals co
 **Lane and deadline.** One daemon-owned write on `Lane::Entities` (the entry below), with no request deadline: a finish
 is the daemon's own work, and no elapsed request time withdraws it once it is accepted ("Lease adapter contracts").
 
-**The daemon-owned write entry** (the lead's decision of 2026-11-29, option B of the question on the finish's deadline;
-specified here before any source). Every name below is a proposal, like every name of this goal.
+**The daemon-owned write entry** (the lead's decision B of 2026-11-29 on the finish's deadline, and the lead's ruling of
+the same day on the fence of an unknown commit, "E with O-4"; specified here before any source). Every name below is a
+proposal, like every name of this goal.
 
 *Why the ordinary entry cannot serve.* `Storage` has one write, `write(caller, lane, work)`. On SQLite it gives every
 job a request deadline of its arrival plus its lane's budget, 200 ms for `Entities`, and that instant belongs to the
@@ -4101,48 +4136,228 @@ R128's rule that the daemon's work with no deadline "stays owned and is not with
 retained write from the engine would couple the engine to one adapter and leave the entry outside the shared
 conformance boundary (decision 3 of the goal). So `Storage` gains one additive method.
 
+*Why the entry as first signed cannot serve either.* The first signature was `write_daemon_owned(caller, lane, work) ->
+Result<()>`. Decision B requires that an unknown commit stays fenced and that the entry confers no right to replay a
+consumed callback. Through that signature three things fail together. (1) The disposition is hidden: an unknown commit,
+a confirmed rollback and a refusal at admission are the same `Backend` value, so the consumer cannot tell "reconcile"
+from "rebuild". (2) The fence ends at the return: `Storage::write` makes a retained token that is a temporary, so when
+the call returns the token is dropped, the writer's lanes are released and queued work of every lane runs before anyone
+has read the database. (3) Nothing can be reconciled before the consumer submits again, because the only thing it can
+do is deliver the work again, which is blind redelivery, and R128 forbids it ("the producer reconciles it against the
+database before it submits again"). No implementation behind that signature repairs this, because a generic entry
+cannot know what "this unit is durable" means: it has no evidence to read.
+
+*Observations (not verification).* Before the ruling, three exploratory runs were made in a separate copy of the source
+that the design was read against. They are recorded nowhere as tests. A real `COMMIT` that was reported as
+`SQLITE_IOERR` through the ordinary entry was answered with the generic backend error while its row was stored, and
+its lanes were free at once. A retained write whose real `COMMIT` was reported with a result that is not a retry code
+held no lane, and a claim write committed while the token was live and unsettled. The same with `SQLITE_IOERR` held
+every lane until a same-caller read reconciled it. These are the reason for the choice. They show nothing about the
+entry below, which no source implements, and nothing in this text rests on them: each behaviour that matters is an
+obligation of a test in "Tests the write entry owes" (S1 and S3 for these three), and S3 is written first and must be
+seen failing on the writer as it stood before the change that satisfies it.
+
+*The entry.* One additive method of `Storage`, taking one added parameter, and one added trait.
+
 ```rust
+// orch_core::store
+
+/// The durable identity of one unit of daemon-owned work, as its producer can read it back.
+#[async_trait]
+pub trait CommitEvidence: Send + Sync + 'static {
+    /// Asked only when the backend could not learn whether the unit's COMMIT took effect.
+    /// `snapshot` is committed state, opened for the entry's own `Caller` after that COMMIT ended and
+    /// while the backend runs no other write. `Ok(true)`: every write of the unit is there.
+    /// `Ok(false)`: none is. `Err`: not decided; the backend asks again with a new snapshot.
+    /// It only reads, by point reads of the unit's own rows. It is cancel-safe: the backend drops it
+    /// at a failure of the writer and at a shutdown. It answers the same however often it is asked.
+    async fn committed(&self, snapshot: &dyn ReadSnapshot) -> Result<bool>;
+}
+
 #[async_trait]
 pub trait Storage: Send + Sync {
     async fn read(&self, caller: Caller) -> Result<Box<dyn ReadSnapshot>>;                         // unchanged
     async fn write(&self, caller: Caller, lane: Lane, work: WriteWork) -> Result<()>;               // unchanged
-    /// Like `write`, for work of the daemon itself: no request deadline. Once accepted, elapsed
-    /// time alone never withdraws or rolls back the work. The callback runs at most once.
-    async fn write_daemon_owned(&self, caller: Caller, lane: Lane, work: WriteWork) -> Result<()>;
+    /// Like `write`, for work of the daemon itself: no request deadline. `Ok(())`: the unit is durably
+    /// committed, and `work` ran exactly once. `Err`: see the table of returns below. It does not return
+    /// while the outcome is unknown and the writer is live. `work` is consumed at most once and never rebuilt.
+    async fn write_daemon_owned(
+        &self,
+        caller: Caller,
+        lane: Lane,
+        work: WriteWork,                    // unchanged type: FnOnce, consumed at most once
+        evidence: Arc<dyn CommitEvidence>,  // the one addition
+    ) -> Result<()>;
 }
 ```
 
+The return type survives and its meaning is strict. This is what every rule below leans on:
+
+| Return | What it means | What the caller may do |
+|---|---|---|
+| `Ok(())` | A known commit: seen by the writer, or settled `true` by the evidence | Use what the callback staged as the answer and discard its input |
+| `Err` of the callback's own type | A known noncommit: the callback ran once and refused, and the unit rolled back | Judge the error by its type |
+| `Err(Backend)` other than the failed-writer answer in the next row | A known noncommit: refused at admission, rolled back, or settled `false` | Submit a fresh callback, no sooner than R128's interval |
+| `Err(storage_unavailable)`, or the answer of a closed writer | The writer has failed or closed and admits nothing more until a restart. The unit's own outcome may be unknown, because the failure came during its settlement | Keep the file, submit nothing that expects to commit, and let the start settle it |
+| The callback's panic, resumed in the caller | A known noncommit: `COMMIT` was never attempted | As the caller treats a panic of `write` |
+
+An `Err` while the unit may still commit has exactly two sources, both ending in a restart that settles the file: the
+writer's failure during a settlement (the fourth row), and the process stopping. In the second the runtime drops the
+task that waits for the writer's receipt while the job itself runs on the writer's own thread. The entry never aborts
+that wait and never treats a lost wait as an outcome. A lost join or a panic of the entry's own operation task while the
+writer is live is not the shutdown case, and it must not clear the hold: the registration of the unknown outcome stands,
+the entry fails the writer closed and answers `storage_unavailable`, and the task's end does not release the lanes (this
+differs from a dropped token of the ordinary entry, whose registration ends with its job). `execute_episode` returns
+success only after it has recorded `Committed`, so a success without a known commit cannot reach the entry; the builder
+asserts it and does not guess. That a lost wait happens only at a runtime shutdown is read from tokio's documented
+behaviour and the source, where nothing aborts the handle; it is not tested, so the builder verifies it (S16) before the
+entry is trusted.
+
 - *Required, not defaulted.* The method has no default body, so an adapter that does not implement it does not compile.
-  The memory fake, the file reference and SQLite implement it, and a test double that wraps a `Storage` forwards it.
-  `StorageExt::transaction` stays on `write`. The consumer wraps its callback as `transaction` does, with a one-shot
-  reply sent from inside the callback; a helper that does so is optional and adds no semantics.
+  The memory fake, the file reference and SQLite implement it, and a test double that wraps a `Storage` forwards it,
+  the evidence included (the inner store receives the same `Arc`). `StorageExt::transaction` stays on `write`. The
+  consumer wraps its callback as `transaction` does, with a one-shot reply sent from inside the callback; a helper that
+  does so is optional and adds no semantics.
 - *What it shares with `write`.* The same `Caller`, `Lane` and `WriteWork`; the same writer, the same lane order (R26),
   the same bounded queue and the same transaction boundary: one callback, one transaction, committed only if the
   callback returns `Ok`. Nothing about authorization changes. The entry authorizes nothing: the caller's principal
   reaches `finish_run`, which refuses every principal but the owner. It is not a protocol operation, and no client
   reaches it; only the daemon's own engine calls it.
-- *What differs: the deadline, and nothing else.* A job accepted through the entry is not answered `Overloaded` at 200 ms
-  while it is queued or waiting for `BEGIN IMMEDIATE`, and a transaction that has started is not rolled back at that
-  instant. It ends by one of five events: it commits; its callback returns an error, and it rolls back and returns that
-  error; a failure of R128's classes ends it as they say (a retryable failure is tried again, 50 ms doubling to 2 s, and a
-  transaction retried for 60 s without committing fails the writer; `SQLITE_CORRUPT`, `SQLITE_NOTADB` and the other fatal
-  causes fail it at once); the writer is closed or failed; or the process stops. The ordinary budgets of the other three
+- *What differs: the deadline, the fence and the strict return.* A job accepted through the entry is not answered
+  `Overloaded` at 200 ms while it is queued or waiting for `BEGIN IMMEDIATE`, and a transaction that has started is not
+  rolled back at that instant. It ends by one of these events: it commits; its callback returns an error, and it rolls
+  back and returns that error; a failure of R128's classes ends it as they say; the writer is closed or failed; or the
+  process stops. "A retryable failure is tried again" holds in place only: a failed `BEGIN IMMEDIATE` is tried again
+  (50 ms doubling to 2 s) with the callback not yet run, and a `COMMIT` is tried again only where SQLite documents that
+  as safe. A transaction that is confirmed rolled back returns its error and is not rebuilt: the entry holds one
+  `FnOnce` and never rebuilds it inside an episode, so it uses neither the executor's continuation slot nor a second
+  rebuilding producer (issue 448). A transaction retried for 60 s without committing fails the writer, and
+  `SQLITE_CORRUPT`, `SQLITE_NOTADB` and the other fatal causes fail it at once. The ordinary budgets of the other three
   lanes (50 ms, 1 s, 5 s) and of `Entities` for `write` are unchanged, and so is the lane order.
 - *Admission is still bounded.* A full writer queue refuses the call before admission, with the answer that `write`
-  gives, and the callback is never invoked. The consumer may then submit again with a fresh callback; its spooled finish
-  (R129) is what keeps the finish safe meanwhile.
-- *An unknown commit stays unknown.* Where the outcome of a `COMMIT` is not known, no elapsed time turns it into a
-  rollback or a commit, and the callback is not invoked a second time, by the entry or by the writer: the entry confers no
-  right to replay a consumed callback (R128). The consumer learns the outcome by reading the run in a snapshot, or by
-  delivering the spooled finish again, which the finish's own replay rules make harmless (a finished run answers
-  `RunOnly { Nothing }`).
+  gives, and neither the callback nor the evidence is invoked. The consumer may then submit again with a fresh callback;
+  its spooled finish (R129) is what keeps the finish safe meanwhile.
+- *The fence: owner and lifetime.* The owner is the adapter's operation, one per call. The engine never holds, sees or
+  releases a retained-write token, and none crosses the port. The fence is created when the call is admitted and ends at
+  exactly one of: a known commit; a known noncommit; a settlement by the evidence; the writer's failure; or the end of
+  the process. Elapsed time, a request deadline and the caller dropping its future never end it. On SQLite the
+  operation, the attempt and then its settlement, runs on a task of the adapter's own that the entry awaits, so a
+  dropped future loses the answer and nothing else, and a later submission queues behind the settlement and is judged on
+  settled state. This changes the ordinary entry's rule that a dropped token releases queued work, for this entry only.
+  The unit is not `Clone` and is not resubmittable. The consumer awaits the call to its end on a daemon-owned task, with
+  no timeout and no `select` around it.
+- *How SQLite settles an unknown commit, inside the entry.*
+
+  ```
+   admit ─refused─► Err(Backend): work dropped uninvoked, evidence never asked
+     │
+     ▼
+   run once ─► Committed ──────────────────────────────► Ok(())
+     │      ─► RolledBack (known) ─────────────────────► Err(the work's error, or Backend)
+     │      ─► the callback panicked ──────────────────► resumed in the caller (COMMIT never attempted)
+     ▼
+   Unknown ── registered on the writer thread; every lane held; the 60 s clock running
+     │  COMMIT never attempted? ──yes──► known noncommit ► Err                 (the guard)
+     │  loop: open a snapshot for the same Caller, ask the evidence             (each bounded, each interruptible)
+     │     Ok(true)  ─► known commit (the IOERR streak ends) ─► Ok(())
+     │     Ok(false) ─► known noncommit ───────────────────────► Err(Backend)
+     │     Err       ─► wait 50 ms doubling to 2 s, ask again with a new snapshot
+     ▼
+   writer failed (60 s without a known outcome, a second IOERR in a row, corruption)
+          ─► the evidence is asked once more, bounded (a failed writer still admits reads):
+             Ok(true) ─► Ok(())      Ok(false), Err or the bound ─► Err(storage_unavailable)
+             nothing is admitted until a restart
+  ```
+
+  The conditions, each a property that a test below pins:
+  - *The commit-attempt guard.* Before any ask the entry checks that `COMMIT` was attempted. If it was not, the outcome
+    is a known noncommit and the evidence is not asked. The generic `reconcile` of the retained write has no such guard
+    (only `reconcile_encoded` has, issue 465), so the entry supplies it.
+  - *A fresh snapshot of the same caller, read only.* Every ask opens a new snapshot with the `Caller` value that the
+    entry was given, so the evidence reads that project with that principal and nothing else, and it can write nothing.
+  - *Bounded reads.* A snapshot is admitted within 200 ms and released after 5 s without a call; a refused admission or an
+    expired snapshot is an `Err` of that try and the evidence is asked again. The evidence performs point reads of the
+    unit's own rows, never a list or a page.
+  - *R128's waits.* The interval between asks is 50 ms doubling to 2 s. The 60 s bound is the existing latch
+    (`RetryWithoutCommit`): an unknown commit that cannot be read back for a minute means that reads fail too, and the
+    writer fails closed as it already does for a transaction that cannot commit.
+  - *Termination.* Every ask, the admission of its snapshot and the evidence call alike, is raced against the writer's
+    failure and the process's shutdown, and is dropped when either happens. A stalled admission or a stalled evidence
+    therefore cannot keep the entry from returning, and cannot keep the latch from firing: the worker checks every registered episode every 50 ms on the
+    writer's own thread ("Writer lanes"), not on the operation. The last ask after a failure is bounded by a fixed constant that the
+    builder names and S6'' pins (a proposal: the 2 s ceiling of R128's intervals).
+  - *No rebuild.* A known noncommit with a retryable code is not rebuilt by the entry. It returns `Err`, the fence ends
+    and the consumer submits a new operation.
+  - *A failed writer admits no new write.* After the latch, a later call is refused before its callback runs, and the
+    reads of a failed writer stay admitted.
+  - *The read side is a dependency.* A read pool that stays saturated for a minute during an unknown commit fails the
+    writer, and the daemon then needs a restart. The event producer gives up after five tries and reports "unknown";
+    that was rejected for the finish, because it ends the fence by elapsed time.
+- *Every unknown commit holds every lane (a change to the writer).* The text of "Writer lanes" says that an unknown
+  outcome stays fenced until a reconciliation. As observed on the source head that the design was read against, that
+  holds only when the result carries one of the four retry codes (`BUSY`, `LOCKED`, `FULL`, `IOERR`): an unknown
+  outcome with another result, for example `SQLITE_ERROR` at `COMMIT`, registers no episode and holds no lane. This
+  contract requires the text's behaviour for every unknown outcome of this entry: when an attempt ends `Unknown`, the
+  writer registers the episode on its own thread before it replies, whether or not the result carried a retry code, and
+  admits no other write until the unit is settled, and the 60 s clock starts at the registration. The registration is a
+  registration and nothing else. It records no retry code, takes no backoff step, does not count toward the streak of
+  consecutive `SQLITE_IOERR`, and gives no rebuild right: after a settlement of `false` a codeless unknown still ends
+  the token as today. The failure state's existing door records all four of those, so it is not the door to use; the
+  change is a second, narrower door. It touches a landed component and the behaviour of the event producer for one rare
+  class of result, so it has its own owner and its own review. S3 is red before it and S13 pins the event producer's
+  answer after it.
+- *The memory fake and the file reference never ask the evidence.* They implement the entry as their ordinary
+  transactional write and drop the evidence unused: each knows its outcome while the runtime lives (the fake swaps a copy
+  under one lock, the file reference renames as its last step). A lost join of the file reference's blocking task is
+  answered `Backend`, which is the shutdown case above. D5 pins that the evidence is not asked when the outcome is known,
+  on all three adapters, so the parameter cannot hide behaviour on two of them.
 - *On SQLite* the entry is the retained write with no deadline (`retained_write` with `None`), one attempt, for the lane
-  that the caller names. *On the memory fake and the file reference*, which have no writer queue and no deadline, it is
-  their ordinary transactional write path, the same function that `write` calls, so that each applies the callback to a
-  copy and replaces its state only on success, as the references do for every write.
-- *The consumer depends on the core port alone.* The R36 finish passes `Lane::Entities` and its one callback through the
-  entry. It does not call `write` for the finish, and it does not name SQLite. No other caller of the engine changes by
-  this decision.
+  that the caller names, followed by the settlement above. *On the memory fake and the file reference*, which have no
+  writer queue and no deadline, it is their ordinary transactional write path, the same function that `write` calls, so
+  that each applies the callback to a copy and replaces its state only on success.
+- *The consumer depends on the core port alone.* The R36 finish and its closure pass `Lane::Entities`, one callback each
+  and their evidence through the entry. They do not call `write`, and they do not name SQLite. No other caller of the
+  engine changes by this decision.
+
+*Is the hold total?* The worker takes a continuation before it tests the hold, so the rebuild of another open episode
+could run during a settlement. A second open episode cannot exist beside this one: jobs run one at a time, a job is taken
+from the queue only while no episode is open, and a submission is a continuation only if its own episode is already
+open, which this entry never makes. So at most one episode is open, and the only continuation that can run is the open
+episode's own. That is an argument from the source and not a test (U-7). The registration of every unknown outcome is what
+makes it true for a codeless one. S12 pins it against a retained `Events` producer, and if the argument is wrong the
+evidence answers `Err` and the entry fails closed.
+
+**The finish's commit evidence.** The consumer builds one evidence per submission. The callback stores what it staged in
+a cell that the evidence shares, as its last step before it returns `Ok`: the `FinishOutcome` and the run's revision as
+the unit then reads it, after every write of the unit, so that a later write of the same unit to the run cannot make the
+staged revision stale. The evidence never reads the `results` row, because first writer wins and that row may be older
+than this run, and it never reads a total, a task or an agent.
+
+| Staged by the callback | What the unit changed | The evidence reads | `committed` is |
+|---|---|---|---|
+| `Finished` | the run (revision +1) and everything of the whole finish, plus the caller's cascade writes after it | the run, by `get(Run, id)` | `true` if its revision equals the staged one, `false` if it is lower |
+| `RunOnly` with `wrote` `Outcome` or `Usage` | the run (revision +1) and its usage | the same | the same |
+| `ReleasedOnly` with `wrote` `Outcome` or `Usage` | the run (revision +1), its usage and the release of the lease | the same | the same |
+| `ReleasedOnly` with `wrote` `Nothing` | the lease only; the run's record is untouched | the lease of the claim's task, by `read_lease(task)` | `true` if no lease has the released lease's identity, that is, the same task, run, agent, lineage and epoch; `false` if one has. A lease of another run, agent, lineage or epoch is not the released lease |
+| No effect: `RunOnly` with `Nothing`, or `Refused(_)`, **and** the callback staged no other write, a cascade included | nothing | nothing | `true`: no write can be lost |
+| The callback staged a write that no row above covers | | nothing | `Err`: undecidable, so the file stays |
+| Nothing staged: the callback returned an error or never ran | | nothing | `false`. The adapter's guard answers first, and the evidence is asked only if `COMMIT` was attempted, which it was not |
+
+- *"No effect" means the whole unit.* The no-write answer of the finish is not enough: the callback must also have staged
+  nothing else, the writes of a permanent failure's cascade included (the cascade is staged only after `Finished`, so it
+  can follow no other answer). A unit that stages anything beyond what its row covers records the undecidable case, and
+  an undecidable state keeps the repair record.
+- *A stored revision above the staged one, or an absent run, cannot happen while the hold is total.* The evidence answers
+  `Err` for both, so a broken hold fails closed (the writer latches after 60 s and the start settles the file) and never
+  guesses.
+- *One atomic row decides the whole unit,* because the unit is one transaction, the caller's cascade writes included.
+- *Read against the producer's frozen source.* On that source (a branch that is not merged, read and not run) every write
+  of a run goes through the ordinary `update`, which raises the revision by one, and the finish writes the run at most
+  once: at step 1 of a whole finish and of `RunOnly { Outcome }`, and for the usage fill of a `Usage` answer.
+  `ReleasedOnly { Nothing }` writes the lease and leaves the run's record untouched, `RunOnly { Nothing }` writes nothing
+  at all, and a `Refused` answer writes nothing. The table follows from those facts. It is a reading until C1 passes (item 1
+  of "What stays open after the 2026-11-29 rulings").
+
 
 **Tests the producer owes.** One shared suite, `finish_suite`, registered in
 `crates/orch-engine/tests/storage_conformance.rs` as `memory_finish_v2`, `file_finish_v2` and `sqlite_finish_v2`, so
@@ -4163,9 +4378,9 @@ result and total of the project. The write entry has a suite of its own, below t
 | `finish_keeps_unknown_usage_distinct_from_zero` | V9: each of the seven fields as unknown, as zero or empty where that is a value, and as a value; equal after a read and after a reopen. The five token counts with a mix of NULL, 0 and nonzero values also survive an ordinary update of the run, one that changes `Run.tokens` included, and a `move_to_end` (gap G-1). A blank `model` is stored as given and is not filled by a later finish |
 | `finish_retry_is_first_wins_and_needs_a_retrying_task` | V10 |
 | `finish_totals_add_once_and_keep_unreported_tokens_absent` | V11: two finishes, a replay between them, a counter at its ceiling |
-| `finish_refuses_a_malformed_request_before_any_write` | V12: each malformed shape, the workspace intent for a task id of 129 bytes and for one with a byte outside the intent alphabet (row 5a), a result for a run id and, separately, for a claim's task id of 65,537 bytes, which the allocation admits on every adapter (row 5a; the same ids of 65,536 bytes store the result, and with no result 65,537 is accepted), and each over-long text. A summary of 65,536 bytes is accepted and one of 65,537 is refused; so is a summary of 65,535 bytes followed by a three-byte character, which is never cut (gap G-2). Every refusal leaves every table as it was |
+| `finish_refuses_a_malformed_request_before_any_write` | V12: each malformed shape, the workspace intent for a task id of 129 bytes and for one with a byte outside the intent alphabet (row 5a), a result for a run id and, separately, for a claim's task id of 65,537 bytes, which the allocation admits on every adapter (row 7, `Unrepresentable` before any write; the same ids of 65,536 bytes store the result, and with no result 65,537 is accepted), the same two ids with a result on a stale-epoch finish (`RunOnly`, no result stored, as row 8 says) and on a release-only finish (`ReleasedOnly`, the lease released), and each over-long text. No case holds a goal id over the bound, which no stored task can have (row 7). A summary of 65,536 bytes is accepted and one of 65,537 is refused; so is a summary of 65,535 bytes followed by a three-byte character, which is never cut (gap G-2). Every refusal leaves every table as it was |
 | `finish_done_and_review_and_failed_tasks_are_stored_as_given` | V13: each next status; a task or an agent that no longer exists |
-| `finish_run_deletion_reads_have_adapter_parity` | V14, on the three adapters side by side (see the note below the table): after a finish with a result and usage, a delete with a stale revision is `StaleRevision` and changes nothing; the delete with the run's revision leaves, in the same unit of work and then in a committed snapshot, usage `None`, the result `Some` of the original summary and every total as the finish left it; the same result read in another project is `None`; an ordinary `Run` created under the same id then reads usage `Some` with seven unknown fields and the original result, in both ways; a reopen of the file reference and of SQLite reads the same. On SQLite the `results` row remains. The lease, retry row and intents are as they were. If the lead keeps first-writer-wins for an id used again ("Deleting a run"), it also allocates that id again, finishes it with another summary and reads the first one |
+| `finish_run_deletion_reads_have_adapter_parity` | V14, on the three adapters side by side (see the note below the table): after a finish with a result and usage, a delete with a stale revision is `StaleRevision` and changes nothing; the delete with the run's revision leaves, in the same unit of work and then in a committed snapshot, usage `None`, the result `Some` of the original summary and every total as the finish left it; the same result read in another project is `None`; an ordinary `Run` created under the same id then reads usage `Some` with seven unknown fields and the original result, in both ways; a reopen of the file reference and of SQLite reads the same. On SQLite the `results` row remains. The lease, retry row and intents are as they were. In a second sequence of the same test (finish, delete), it allocates that id again as a claimed run and finishes it with another summary: the finish answers `Finished`, the totals add once, the usage fields are the ones that this second finish filled, and both readers still return the first summary (first writer wins, unconditionally) |
 
 V14 is not a case of `finish_suite`. It is one test of `crates/orch-infra/tests/sqlite_storage_bridge.rs`, which builds the
 memory fake, the file reference and SQLite in one body and drives each through the public port. So `finish_suite` keeps its
@@ -4185,74 +4400,246 @@ through the port, so each adapter proves it on a store it damaged by hand: the S
 of another lineage, the second file test loads a document that holds one, and a private unit test of the memory fake,
 `store::fake::tests::finish_refuses_a_lease_of_another_lineage` (feature `test-support`), sets one.
 
-**Tests the write entry owes.** One shared suite, `daemon_write_suite`, registered in
-`crates/orch-engine/tests/storage_conformance.rs` as `memory_daemon_write_v2`, `file_daemon_write_v2` and
-`sqlite_daemon_write_v2`, through the public `Storage` entry:
+**Tests the write entry owes.** These are obligations. None of the tests below exists at this writing, and the
+observations above are not among them. The deterministic ones use barriers, injected results and injected deadlines, and
+no sleep is an oracle. One shared suite, `daemon_write_suite`, registered in `crates/orch-engine/tests/storage_conformance.rs`
+as `memory_daemon_write_v2`, `file_daemon_write_v2` and `sqlite_daemon_write_v2` (6 cases on 3 registrations: 18),
+through the public `Storage` entry:
 
 | Case | Shows |
 |---|---|
 | `daemon_write_commits_one_unit_and_runs_its_callback_once` | D1: the callback runs once, what it wrote is read back, and the entry returns `Ok` |
 | `daemon_write_error_rolls_back_and_is_returned` | D2: a callback that stages writes and returns an error leaves nothing, the error is the one returned, and the callback ran once |
 | `daemon_write_matches_write_for_the_same_work` | D3: the same work through `write` on one store and through the entry on a fresh one leaves equal observable state |
+| `daemon_write_keeps_its_caller_and_writes_its_project_only` | D4: `unit.caller()` equals the given `Caller`, a task principal's lineage and epoch included; with two projects, the rows are in the caller's project only and a snapshot of the other reads none |
+| `daemon_write_never_asks_evidence_for_a_known_outcome` | D5: after a commit and after a callback error a counting evidence was asked 0 times and the callback ran once |
+| `daemon_write_wrapper_forwards_the_evidence` | D6: a wrapping double forwards the evidence, and the inner store receives the same `Arc` |
 
-SQLite alone, in `orch-infra`, with a controlled writer clock or a barrier that holds the writer past 200 ms (the
-adapter has a test hook on the deadline of an ordinary write): `sqlite_daemon_write_outlives_the_ordinary_entities_budget` (the pair:
-while the writer is held, an ordinary `Entities` write queued behind the hold is answered `Overloaded` at 200 ms, its
-callback never runs and no row appears; a daemon-owned write queued the same way runs once after the release and
-commits), `sqlite_daemon_write_busy_commit_is_not_rolled_back_at_the_ordinary_deadline` (the retryable commit failure of
-`persistent_busy_commit_rolls_back_at_original_deadline_without_replay`, which then clears after 200 ms: the ordinary
-write is rolled back at its deadline, and the daemon-owned one commits once, its callback invoked once),
-`sqlite_daemon_write_never_replays_its_callback_after_an_unsafe_commit_failure` (the injected `SQLITE_FULL` at `COMMIT`
-of `unsafe_commit_failure_is_rolled_back_and_never_replays_callback`, through the entry: one callback call) and
-`sqlite_daemon_write_full_queue_refuses_before_the_callback_runs`. The engine's finish test shows that the finish
-reaches the entry and never `write` (a storage double that records which one it was called through). These tests change
-neither the ordinary entry's deadline nor the bounded admission.
+SQLite alone, in `orch-infra`, with the commit probe that really commits, or really rolls back with its hook evidence
+hidden (the shape of the existing `incomplete_unknown_receipt`), and an evidence that blocks on a barrier that the test
+releases. S9 and S10 keep the four SQLite tests that the earlier text named, and show that the ordinary entry's budgets,
+lane order and bounded admission are unchanged.
 
-**A spooled finish and its errors (R129; ruled by the lead on 2026-11-29: the review's issue I4).** The spool record
-carries `project`, `run`, `lineage`, `epoch`, `status`, `finished_at`, an inline `result`, the `usage` and the last event
-number. It carries no `error`, no `error_kind` and no `Run.tokens`, which `RunOutcome` needs, and its format is R129's
-and is not changed by this contract (a record that carried them would be a change for R129's owner). The ruling decides
-where those three come from. When the consumer builds the outcome of a replayed finish it takes them from the run as
-stored in the same unit of work, so a replay does not erase what an earlier write kept, and where the run holds none they
-are absent: no error, no error kind, no `Run.tokens`. The boundary is that nothing is rebuilt. If the original finish never
-committed, no spool record and no write ever held its error text, so the replayed finish ends the run with the spooled
-status and without that text, and the contract supplies no message or kind in its place. A finish that the unit answers
-with an error is judged as follows:
+| Case | Setup | Must hold |
+|---|---|---|
+| S1 `sqlite_daemon_write_unknown_commit_that_happened_is_settled_past_the_ordinary_deadline` | A real `COMMIT` reported as `SQLITE_IOERR`. While the evidence is blocked an ordinary `Entities` write (its deadline already past, by the existing admission hook) and a daemon-owned write are queued; the test sets a long `snapshot_idle` | While blocked: neither queued write has run or been answered, and the unknown unit is neither rolled back nor answered although the ordinary budget's instant has passed. After the release: `Ok(())`; callback 1; evidence 1; the row stored once; the ordinary write answered `overloaded` and its callback never run; the queued daemon write commits; no lane is held |
+| S2 `sqlite_daemon_write_unknown_commit_that_did_not_happen_returns_a_known_noncommit` | A real rollback, the evidence hidden, `SQLITE_IOERR` | The evidence is asked once and answers `false`; `Err(Backend)`; no row; a second call with a fresh callback commits; each callback ran once |
+| S3 `sqlite_daemon_write_unknown_commit_without_a_retry_code_holds_every_lane` | A real `COMMIT` reported as `SQLITE_ERROR` | A `Claims` write queued while the evidence is blocked does not run until the release. After a settlement of `false` no retry code is recorded, the `IOERR` streak is unchanged and the token grants no rebuild. **S3 is written first and run on the writer as it stood before the registration change: it fails there (the claim write commits while the token is unsettled), and it passes after the change** |
+| S4 `sqlite_daemon_write_never_asks_evidence_when_commit_was_not_attempted` | The callback fails and the rollback evidence is hidden | Evidence 0; `Err`; no row |
+| S5 `sqlite_daemon_write_asks_again_with_a_new_snapshot_after_a_failed_read` | The evidence errors twice, then answers `true` | Evidence 3 with three distinct snapshots; callback 1; lanes held throughout; `Ok(())` |
+| S6' `sqlite_daemon_write_a_writer_that_fails_while_unknown_returns_and_admits_nothing` | While the evidence is blocked the test latches the failure state, then the evidence errors | One more evidence call, then `Err` with `storage_unavailable`; a later call is refused before its callback |
+| S6'' `sqlite_daemon_write_a_failed_writer_still_settles_a_commit_that_happened` | A real `COMMIT`; the failure state is latched while the evidence is blocked; the evidence then answers `true` | `Ok(())`; the row is stored; a later call is refused before its callback. The last ask is bounded: an evidence that never answers makes the entry return `storage_unavailable` at that bound |
+| S7 `sqlite_daemon_write_a_dropped_caller_does_not_end_the_fence` | The entry's future is dropped while the evidence is blocked | The lanes are still held; after the release the row is durable and the lanes are free; evidence 1; callback 1; a fresh call then commits and reads the first row |
+| S8 `sqlite_daemon_write_evidence_reads_as_the_same_caller` | Two projects; a task principal | `snapshot.caller()` equals the entry's `Caller`; a row of the other project is absent in it |
+| S9 `sqlite_daemon_write_full_queue_refuses_before_the_callback_runs` (extended) | A full queue | Refused before the callback and before the evidence: both counts 0 |
+| S10 the 200 ms pair and the busy-commit pair (the existing `sqlite_daemon_write_outlives_the_ordinary_entities_budget` and `sqlite_daemon_write_busy_commit_is_not_rolled_back_at_the_ordinary_deadline`, with `sqlite_daemon_write_never_replays_its_callback_after_an_unsafe_commit_failure`) | As the earlier text described them | Unchanged: the ordinary `Entities` write is still answered `Overloaded` at 200 ms with its callback never run, the daemon-owned write commits once, and the `SQLITE_FULL` at `COMMIT` is rolled back with one callback call |
+| S11 `sqlite_daemon_write_the_second_unit_waits_for_the_first_settlement` | Two daemon-owned units; the first is unknown | The second runs only after the first settles; neither callback runs twice |
+| S12 `sqlite_daemon_write_no_retained_producer_writes_during_a_settlement` | A retained `Events` write is submitted while the evidence is blocked | It is queued, not a continuation, and commits only after the release; the run's stored revision at the evidence's read is the staged one. This is the test of U-7 |
+| S13 `sqlite_daemon_write_a_codeless_unknown_of_the_event_producer_is_answered_as_before` | The event producer meets a codeless unknown and reconciles it absent | The same answer as before the registration change (no rebuild), with every lane held meanwhile |
+| S14 `sqlite_daemon_write_a_panic_or_lost_join_while_the_writer_lives_keeps_the_hold` | The evidence panics while the unit is unknown; and, separately, the operation task's join is lost while the writer is live | Queued writes of every lane do not run; the registration is not cleared by the task's end; the writer is latched and the entry answers `storage_unavailable`; the callback ran once; no second callback |
+| S15 `sqlite_daemon_write_a_stalled_admission_or_evidence_is_interrupted_at_failure_and_shutdown` | A snapshot admission that is refused for every ask, and, separately, an evidence that never answers; then the writer's failure is injected, and, separately, a shutdown | In each of the four cases the entry returns (`storage_unavailable` at a failure; the stop at a shutdown) within a bound, and no task of the adapter remains |
+| S16 `sqlite_daemon_write_a_lost_wait_happens_only_at_runtime_shutdown` | The runtime is shut down while an unknown commit is being settled | No live caller observes a lost wait before the shutdown. The task that waits is dropped at the shutdown, the writer thread settles or ends with the process, and a reopened database is judged by the start's replay (the staged finish is applied or found applied). This is the test of U-6 |
 
-| Answer | What the consumer does |
-|---|---|
-| `Err(InvalidFinish)`, `Err(InvalidIntent)`, `Err(Unrepresentable)` | Permanent, and a known outcome: the callback returned the error before any write and the unit rolled back. The same record fails at every delivery, because each names a defect of what the consumer built. It removes the spool file, counts it as R129 counts a damaged one and reports the defect. At a start the run is then judged by R41's own path, which ends it as one whose process is gone, so a doomed file is not retried at every start. In a running daemon see "Checked against R129 and R41" below |
-| `Refused(NotSupervisor)` | A defect of the wiring: the error propagates, the file stays and no other write is made in that unit |
-| `Refused(EarlierLineage)`, `Refused(UnknownRun)`, `Refused(NotTheClaim)` | The file is removed and counted |
-| `RunOnly`, `ReleasedOnly`, `Finished` | The file is removed after the commit |
-| An outcome of the commit that is not known (R128) | The file stays: it is the record from which the finish is repaired. The writer's fence holds, so the consumed callback is not replayed, and the producer reconciles the outcome against the database before it submits again. The next delivery is judged by this table on what the database then shows (a finish that did commit answers `RunOnly { Nothing }` and the file is removed) |
-| Any other error (`Backend`, `StaleRevision`, `CounterExhausted`) | The file stays and the error is reported; none is retried more often than R128's intervals |
+The 60 s bound itself stays pinned at the policy level (`unknown_commit_remains_fenced_past_the_original_deadline`).
+Crossing it through the entry needs a clock seam in the worker loop that does not exist, and S6' covers the entry's
+behaviour once the latch is set. The engine's finish test shows that the finish and its closure reach the entry and never
+`write` (C9). These tests change neither the ordinary entry's deadline nor the bounded admission.
 
-The first row is reached only by the callback's own return, never by a failed or unknown commit, which belong to the two
-rows that keep the file.
+**A spooled finish and its errors (R129; the lead's rulings of 2026-11-29 on the review's issue I4 and on the fence
+design).** The spool record carries `project`, `run`, `lineage`, `epoch`, `status`, `finished_at`, an inline `result`, the
+`usage` and the last event number. It carries no `error`, no `error_kind` and no `Run.tokens`, which `RunOutcome` needs,
+and its format is R129's and is not changed by this contract (a record that carried them would be a change for R129's
+owner). The ruling on I4 decides where those three come from. When the consumer builds the outcome of a replayed finish
+it takes them from the run as stored in the same unit of work, so a replay does not erase what an earlier write kept, and
+where the run holds none they are absent: no error, no error kind, no `Run.tokens`. The boundary is that nothing is
+rebuilt. If the original finish never committed, no spool record and no write ever held its error text, so the replayed
+finish ends the run with the spooled status and without that text, and the contract supplies no message or kind in its
+place.
 
-*Checked against R129 and R41.* R129 removes a file after its commit and, at a start, one that names no unfinished run,
-carries another lineage or fails its check. The removal of a file for `Refused(NotTheClaim)` or for a permanent error is an
-addition to that list that R129's row does not state; this contract does not edit that row, and its owner adds the two
-cases when the consumer lands (open point 2). R41 judges a run at every start, after it applies the run's spooled finish,
-so a permanent refusal found at a start leaves the run to that judgement. In a daemon that is already running, R41 does
-not act until the next start: a run whose finish is permanently refused keeps its unfinished status and its lease until
-then. What should end such a run at once (the consumer's own failure path, an operator action, or waiting for a restart) is
-not decided here and is open point 2.
+*The consumer's states for one spooled finish.* A callback is built for each submission and invoked at most once, and no
+callback is ever delivered twice. Redelivery settles nothing in a live daemon: it follows a known noncommit only. An
+unknown commit is settled by the entry itself, before it returns, so the consumer's table has no row for it.
+
+```
+          spool written, synced (R129)
+                    │
+                    ▼
+        ┌──────► SPOOLED ──submit (a fresh callback and its evidence)──► SUBMITTED
+        │                                                                  │
+        │  Err(Backend | StaleRevision | CounterExhausted): a known        │
+        │  noncommit. Wait at least R128's interval, then submit again     │
+        └──────────────────────────────────────────────────────────────────┤
+        │  Err(storage_unavailable): the file stays, nothing is submitted  │
+        │  that expects to commit, the start settles it                    │
+                                                                           │
+   Ok, staged Finished | RunOnly | ReleasedOnly ─────────────► remove the file ──► DONE
+   Ok, staged Refused(EarlierLineage), restore footprint proven ──► remove the file, count ──► DONE   (no row changed)
+   Ok, staged Refused(EarlierLineage), not proven ──► PARKED: the file stays, no row changed, the obligation reported
+   Ok, staged Refused(UnknownRun | NotTheClaim) ─┐
+   Err(InvalidFinish | InvalidIntent |           ├─► CLOSING ──closure unit Ok──► remove the file, count, report ──► DONE
+       Unrepresentable) ─────────────────────────┘      │  ▲
+                                                         └──┘ Err: wait at least R128's interval, the file stays
+   Ok, staged Refused(NotSupervisor) ──► DEFECT: the file stays, the error propagates, no other write
+```
+
+The file is removed only on the arrows that end in `DONE`. Between `SUBMITTED` and the entry's return the consumer does
+nothing for this run.
+
+*What happens to each answer (replaces the earlier table).* The dispositions are four: **finish** (the file's own commit),
+**known no-op** (a refused or repeated finish whose unit changed nothing), **closure** (a unit that ended the run), and
+**retry**. A fifth, **terminal removal**, is the one R129 applies at a start to a file that has nothing left to do.
+
+| Answer | Disposition | The durable fact required before the file is removed |
+|---|---|---|
+| `Finished`, `RunOnly` with `Outcome` or `Usage`, `ReleasedOnly` | Finish: remove | The finish's own commit, known by the entry's `Ok` |
+| `RunOnly` with `Nothing` (a replay, found committed) | Known no-op: remove | The entry's `Ok`; the unit changed nothing |
+| `Refused(EarlierLineage)`, and the stored run is finished and no lease names it (the durable footprint of a restore's closure, R100) | Known no-op: remove and count | No row changed. The proof is read in the same unit as the refusal |
+| `Refused(EarlierLineage)`, otherwise: a lease of any lineage names the run, the run is unfinished, or the consumer cannot tell damage from a completed restore | Parked: the file stays | None. No row is changed, the file is kept, and an operator or R41 recovery is reported as owed (below). It is not tried again as an ordinary finish |
+| `Refused(UnknownRun)`, `Refused(NotTheClaim)`, `Err(InvalidFinish)`, `Err(InvalidIntent)`, `Err(Unrepresentable)` | Closure: remove, count, report | The closure unit's commit, known by the entry's `Ok` |
+| `Refused(NotSupervisor)` | Defect: the file stays | None: the error propagates and no other write is made in that unit |
+| `Err(Backend)`, `Err(StaleRevision)` | Retry: the file stays | A fresh callback no sooner than R128's interval |
+| `Err(CounterExhausted)` | Retry: the file stays | The same, and the error is reported once for the project (below) |
+| `Err(storage_unavailable)` | Retry after a restart: the file stays | The start settles it |
+| At a start: a file names no unfinished run or fails its check | Terminal removal: remove and count | R129 as written |
+
+The row of the earlier table for "an outcome of the commit that is not known" is gone: the entry never returns one while
+the writer is live. After the writer's failure it returns `storage_unavailable`, which keeps the file, and the start
+applies it as the next table says.
+
+*The two origins of `EarlierLineage`, and why neither is a closure.* The answer has two sources that the consumer must
+not merge. Row 4 (the token's lineage is not the current one) follows a restore, which needs the daemon stopped and
+which already closed the run (R100, R138): at a start it is the stale file of the replaced state, and in a daemon that has
+stayed up it is a defect of the supervisor's handle. Row 6 (the token is current, but a lease that names this run carries
+another lineage) is a damaged store that no specified path produces, and no restore closed anything. R36 and R132 say that a
+refused call changes no row, so there is no closure for either. The port offers no read of the current lineage when no
+lease remains (F-1), and the consumer does not need one: it reads, in the unit that was refused, whether the run is stored finished and whether a
+lease of the task still names it. A finished run with no lease is the footprint of R100's closure, so the file has nothing
+left to do and is discarded and counted. Anything else is not proven, and covers the damaged lease of row 6, a current
+token against a foreign-lineage lease, and any state in which damage cannot be told from a completed restore: no row is
+changed, the file is kept, and the daemon reports an operator or R41 recovery obligation. The contract does not claim that
+a live daemon converges on this state, and the consumer does not loop on it as an ordinary finish. The file is judged again
+at the next start, as R129 orders, and R41 judges the run at that start. Whether recovery also judges the file again after R41
+has ended the run, so that the file is removed at that same start, is T13's to specify; nothing here removes it
+before a proof.
+
+*Counters and claims.* `CounterExhausted` is permanent once a project's total is at its ceiling, and it is not one run's
+defect: every later finish of the project meets it. The file stays and the error is retried at R128's intervals; it is
+reported once, as a project-level condition and not once per run. The consumer does not cancel each run for it and does
+not drop a run's totals. While a finish awaits resubmission after a known noncommit or a refusal at admission, the engine
+grants no claim (R128: "no claim shall be granted while it lasts"), beside the gate that R129 already requires for an
+unspooled finish. The hold is bounded by the same resubmission: it ends when the finish reaches a disposition above, and it
+queues nothing (a full queue still refuses before the callback). Each held finish and its last storage error are reported
+in the places where R129 reports unspooled finishes.
+
+*The closure of a permanently refused run.* A finish exists only because the run's process has ended. A run whose finish is
+permanently refused is therefore, in R41's words, "a run whose recorded process is gone", and its supervisor knows it now.
+The closure is R41's judgement of that one run, applied live by the supervisor, and it is **one unit through the same
+entry**, with its own evidence (the run's staged revision, or the released lease, as for the finish). The spool file is the
+durable mark that the closure is owed: it is removed only after the closure commits. R41's judgement of one run and this
+closure are one function, used at a start and live (U-5). What the closure writes follows R41's cancellation, which 1.0 chose
+on purpose: the run is `cancelled` and its task is `cancelled`, with the task's retry row removed and the agent set idle, and
+no automatic retry, because a retry would repeat work that the agent may already have committed and a deterministic defect
+would loop. The closure's error text is the consumer's. A defect is counted and reported.
+
+The unit confirms three things inside the transaction before it writes anything: that the process has ended (the
+supervisor's handle says so, and the unit is built only after the process is reaped), the authoritative task and agent (the
+stored run names its task, `Run.task_id`, which is what R41 reads, and its agent, and the handle's task is only compared with
+that), and the token (the lease's lineage and epoch against the supervisor's). Let `mine` be: the lease of that task names
+this run, this agent, and this `(lineage, epoch)`.
+
+| Run in the store | `mine` | The closure writes | Why |
+|---|---|---|---|
+| unfinished | yes | The run ended (`cancelled`); the lease released with the token; the task `cancelled` with its retry row removed; the agent idle | The supervisor holds the fence: this is the whole judgement |
+| unfinished | no: the task's lease names another run, epoch or lineage | **This run's record only** | R36's stale rule. A newer claim owns the task, the agent and the lease |
+| unfinished | no: the task has no lease | The run ended and its task handled, as R41 judges "an unfinished run that holds no lease" | Nobody else owns the task, so leaving it would strand it until a restart |
+| finished | yes | The lease released, nothing else | As `ReleasedOnly` |
+| finished | no | Nothing | Another path already ended it |
+| absent | yes | The lease released | A lease naming no run is damage that `orch db verify` reports |
+| absent | no | Nothing | |
+
+Two further rules bound the table. A task mismatch (the stored run names another task than the supervisor's handle, or the
+run is absent) cannot authorize a change of a related row: the closure may then write this run's record, and for an absent
+run it releases only a lease that is positively identified as the handle's own (the same task, run, agent, lineage and epoch,
+all from the trusted supervisor handle), and no task, agent or other lease. And a newer claim protects its task, its agent
+and its lease: it can only be seen as `mine` false.
+
+*How run and lease converge, answer by answer.*
+- `Err(InvalidFinish | InvalidIntent | Unrepresentable)`: the callback refused before any write, so the run is unfinished
+  and the lease is the supervisor's (the first row), unless another path ended it meanwhile. With the narrow N5, the id
+  bound refuses only a whole finish, which is always the first row.
+- `Refused(NotTheClaim)`, row 5 (no allocation made the run): the closure needs no claim. It ends the run by the
+  ordinary update and releases the lease if it is `mine`; with no lease on the task it also handles the task.
+- `Refused(NotTheClaim)`, row 9 (the epoch matches neither the lease nor the claim): `mine` is false, and only the run's
+  record is ended. A lease that still names the run under another epoch is not the supervisor's to release. What ends a
+  lease that nothing renews once supervision ends is the maintenance job's (T15, O-5) or R41 at the next start, and this
+  contract does not assert that either has done it.
+- `Refused(UnknownRun)`: nothing to end; a lease that is `mine` is released.
+- **A race with a newer claim** cannot interleave: the closure is one transaction on the single writer and judges `mine`
+  inside it. If the newer claim committed first, `mine` is false and only the old run's record changes. If the closure
+  committed first, the task's status is already final and its lease is gone.
+- **A stop between the closure's commit and the file's removal:** at the start the file is refused again, removed and
+  counted, and R41 finds the run already ended. **A stop before the closure commits:** the same, and R41 ends the run by the
+  same function. The live path and the start path reach equal state.
+- **The closure's own commit is unknown:** the entry settles it by the closure's evidence, and the file is removed only after
+  `Ok`.
+
+What is lost is what R41 also loses for a run with no finish: the result, the usage, the project totals and the agent's
+rotation. A run that the closure ends keeps its usage unknown and adds to no total, and no value is made up for it (O-3). T20
+retains R86's obligation for every outcome, and any usage, model and agent CLI version that the collector learned
+independently of the finish is T20's to record by a path of its own; where that coverage is missing it is T20's to disclose
+to the owner (item 5 of "What stays open after the 2026-11-29 rulings").
+
+*When recovery itself fails.*
+
+| Failure | What happens | Where it ends |
+|---|---|---|
+| The evidence read fails (a refused snapshot, a reader error) | The entry asks again, the lanes held | A settlement, or the 60 s latch |
+| The evidence can never decide (a defect, or a broken hold) | The same | The latch: `storage_unavailable`, the file stays, the writer fails, it is reported, and a restart settles it |
+| The writer latches while the outcome is unknown | The evidence is asked once more, bounded. `true`: `Ok(())` and the file may go. Otherwise `storage_unavailable` | Live for `true`; otherwise a restart |
+| The caller's future is dropped | The operation still settles; the answer is lost; the file stays. A later submission queues behind the settlement and is judged on settled state | Live, or a restart |
+| The process stops or crashes at any point | The fence dies with the process; the file is on disk | **A start:** R129 applies the file before R41 judges the run and before any admission. Committed before the stop: `RunOnly { Nothing }`, file removed. Not committed: row 7, the whole finish, once |
+| A restore intervenes | The lineage changes and the replaced state's spool is set aside (R100) | `Refused(EarlierLineage)`, judged as above |
+
+A start is the one place where delivering the file again is the reconciliation, and it is sound there for two reasons that
+do not hold live: the earlier process's transaction is over (SQLite's recovery decided it atomically), and nothing else is
+admitted until recovery ends.
+
+*R129 and R41 as the text now has them.* R129's row carries the dispositions above in its own words (the lead's O-7), and
+R41's row says that the closure and the start's judgement of one run are one function. Both rows are in the requirements
+table, and their wording is checked against this subsection by the review of this change.
 
 **What this does not establish.** The engine's R36 tests (`transactions::finish_run_is_all_or_nothing`,
 `::finish_with_a_stale_epoch_changes_only_the_run`, `::finish_with_an_earlier_lineage_changes_no_row`) stay the
 consumer's and are not replaced by the suite above. The consumer also owns everything outside the transaction: the
-collector's flush or gap before the release, the verification of a blob before it is named, the spool's write, retry
-and removal (R129), recovery before admission, and what it does with each answer (the table of "A spooled finish and its
-errors (R129)"). It must return the error of a failed finish, or perform no other write in that unit of work, so that a
-refusal leaves no row changed. It owes four tests of its own beside R36's three: that the finish is submitted through the
-daemon-owned write entry; that it bounds a summary at a character boundary to 65,536 bytes before it builds the spool
-record, so that `FinishResult::Blob` is never produced in 1.1; that the outcome of a replayed finish takes `error`,
-`error_kind` and `Run.tokens` from the stored run, present and absent, and from nothing else; and that the spool file is
-removed for each permanent error and kept for an unknown outcome of the commit. A storage test, this
-text and a task's status are not the consumer's acceptance, and every first-use and activation hold of T12 and T24
-stays.
+collector's flush or gap before the release, the verification of a blob before it is named, the spool's write, retry and
+removal (R129), recovery before admission, and what it does with each answer (the table above). It must return the error
+of a failed finish, or perform no other write in that unit of work, so that a refusal leaves no row changed. It owes the
+tests below beside R36's three. A storage test, this text and a task's status are not the consumer's acceptance, and every
+first-use and activation hold of T12 and T24 stays.
+
+**Tests the consumer owes** (obligations; none exists at this writing). On the verified producer's real adapters, with a
+scripted `Storage` double for the answers that no adapter produces on demand and the memory fake for the rest:
+
+| Case | Must hold |
+|---|---|
+| C1 evidence table | For each staged disposition of "The finish's commit evidence", on the applied and on the unapplied state: the stated answer. A higher revision and an absent run are `Err`; a unit that staged a write the table does not cover is `Err`; `ReleasedOnly { Nothing }` is judged by the lease's identity, so a lease of another epoch of the same task does not make it `false` |
+| C2 unknown, settled committed | The staged `Finished` is the answer; the file is removed once; no second submission |
+| C3 known noncommit | The file stays; a fresh callback is submitted no sooner than the interval; two callbacks were built, each ran once; then the file is removed |
+| C4 a permanent error, live | For each of `InvalidFinish`, `InvalidIntent` and `Unrepresentable`: the file exists until the closure commits; then the run is `cancelled`, the lease gone, the task `cancelled` with no retry row and the agent idle; no restart |
+| C5 refusals, both origins of `EarlierLineage` | Row 5 and row 9 of `NotTheClaim`, `UnknownRun`, and an unfinished run whose task has no lease: the rows of the closure table. `EarlierLineage` from row 4 with a finished run and no lease naming it: every row of every table identical, the file removed and counted, no closure. `EarlierLineage` from row 6, and from row 4 with an unfinished run or a lease that names it: every row identical, the file kept, the obligation reported, no resubmission as an ordinary finish |
+| C6 a newer claim holds the task | Only the old run's record changes: the task, the agent, the newer run and its lease are identical |
+| C7 the closure fails, then a stop | The file stays through the failures; after a restart the final state equals C4's, by the same function |
+| C8 the closure's own commit is unknown | Settled by its evidence; the file is removed only after `Ok` |
+| C9 the entry is the only write path | The double records that neither the finish nor the closure went through `write` |
+| C10 `CounterExhausted` | The file stays, the error is reported once for the project and retried at the interval; no run is cancelled and no total is dropped |
+| C11 claims held back | While a finish awaits resubmission after a known noncommit, no claim is granted, the held finish and its error are reported, the queue is not filled, and the hold ends at the finish's disposition |
+| C12 the storage-error rows | `storage_unavailable` keeps the file and submits nothing that expects to commit; at a start the file is applied before R41 judges the run |
+
+Beyond those, the consumer still owes four tests of its own beside R36's three: that the finish is submitted through the
+daemon-owned write entry, with its evidence; that it bounds a summary at a character boundary to 65,536 bytes before it
+builds the spool record, so that `FinishResult::Blob` is never produced in 1.1; that the outcome of a replayed finish takes
+`error`, `error_kind` and `Run.tokens` from the stored run, present and absent, and from nothing else; and that the spool
+file is removed for each disposition above that removes it and kept for each that does not.
 
 ## Writer lanes
 
@@ -4437,7 +4824,10 @@ after three defects were found in it (the last bullet below lists them). What it
   is retired at that deadline: the claims and the queue are released without another submission, the next `attempt` is
   answered `overloaded`, and it no longer counts toward the sixty seconds. An `Unknown` outcome is never retired by its
   deadline: expiry alone does not assert a noncommit, the queue stays fenced until a reconciliation, and the sixty
-  seconds below still bounds it. An episode with no deadline is never retired by time but by the sixty seconds. Tests:
+  seconds below still bounds it. As observed on the source head that the daemon-owned entry's design was read against,
+  this holds for an `Unknown` outcome whose result carries a retry code only: one with another result (for example
+  `SQLITE_ERROR` at `COMMIT`) registers no episode and holds no lane. "The daemon-owned write entry" requires the
+  registration for every unknown outcome, and until that change is built this sentence is not true of the other results. An episode with no deadline is never retired by time but by the sixty seconds. Tests:
   `sqlite::writer::policy::tests::expired_known_noncommit_releases_claims_between_producer_submissions` (also: no failure
   is latched later and dropping the episode does not release twice),
   `unknown_commit_remains_fenced_past_the_original_deadline`.
@@ -5015,7 +5405,8 @@ the lower-case hex SHA-256 of `orch-finish-file-v1`, a zero byte, and the projec
 preceded by its length as eight big-endian bytes ("Filesystem names", whose run-id vectors are proved on
 this file's write, recovery and removal); for project `prj_test1` and run `run_test1` it is
 `7a402d9d06dbc9a9c1e288e8ee7d2636bdab972350a11cb513de22ca059a8ae6`. The file holds the lineage and epoch
-of the run's lease, and recovery applies it by R36's rule, so a file of an earlier lineage changes nothing.
+of the run's lease, and recovery applies it by R36's rule, so a file of an earlier lineage changes nothing. Such a file is
+removed only on the proof that "A spooled finish and its errors" states, and is otherwise kept.
 
 Two losses remain, and both are stated. A finish whose process ended while no daemon ran is lost, and R41
 ends that run as 1.0 does. And the spool write can itself fail, most likely on a full disk, when the writer
@@ -6680,7 +7071,7 @@ Unverified, and marked so where it is used:
 | Command | Daemon | Notes |
 |---|---|---|
 | `orch db status [--json]` | running | R72. Shows the log's backlog and the file's length apart (R126), and the age of the oldest read (R127). |
-| `orch db verify [--quick] [--blobs]` | running | `integrity_check` (or `quick_check`), `foreign_key_check`, and: every lease names a run of its task with the same epoch; every epoch is below its task's `next_epoch`, and every `task_epochs.next_epoch` is at least 1 (a claim refuses a smaller one as damage: "Lease adapter contracts"); no two rows of a table share a `position`; every `done` task has a landing state; every named blob has a `blobs` row; no two tasks of a project have one fold key, and the index that keeps it so is present (R117). |
+| `orch db verify [--quick] [--blobs]` | running | `integrity_check` (or `quick_check`), `foreign_key_check`, and: every lease names a run of its task with the same epoch; every epoch is below its task's `next_epoch`, and every `task_epochs.next_epoch` is at least 1 (a claim refuses a smaller one as damage: "Lease adapter contracts"); no two rows of a table share a `position`; every `done` task has a landing state; every named blob has a `blobs` row; no two tasks of a project have one fold key, and the index that keeps it so is present (R117). It reports no `results` row as damage for naming no run: a result outlives the deletion of its run ("The finish operation on the port", "Deleting a run"). |
 | `orch db query '<statement>' [--limit n] [--json]` | running | One statement over the diagnostic views below (R74, R130); 1,000 rows by default, 100,000 at most; 16 MiB; 5 s. |
 | `orch db backup` | running | Writes `backups/<UTC time>-g<generation>/`, created by the command, and takes no other destination (R75). The blob sweep waits while it runs. |
 | `orch db prune [--older-than <days>] [--dry-run]` | running | R79. |
