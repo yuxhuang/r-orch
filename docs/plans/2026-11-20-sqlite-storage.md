@@ -466,8 +466,9 @@ on the review-pin head):
 
 **Proof-wording correction on the review-pin head.** The independent code review of `d3d9bfae2` found no production
 defect and three guards that no test pinned: the SQLite epoch guard, the SQLite attempt watermark and the memory fake's
-epoch guard. The producer's commit `46d58de92` (tree `2e89016d`; production bytes equal to `d3d9bfae2`, three existing
-tests extended, names and counts unchanged) pins them. This overlay corrects the spec's proof wording to what the code
+epoch guard. The producer's commit `46d58de92` (tree `2e89016d`; production bytes equal to `d3d9bfae2`, two existing
+tests extended, the memory fake's and SQLite's damaged-state tests, the latter with two pins; names and counts
+unchanged) pins them. This overlay corrects the spec's proof wording to what the code
 does: the public `next_epoch` 1 control reaches the epoch guard but cannot show that the guard exists (without it the
 `runs_epoch` index refuses the same input with the same public answer), the two private pins and the memory fake's
 eleventh kind carry that proof, and a task that is held beside damaged state answers `Held` on SQLite and `Backend` on the
