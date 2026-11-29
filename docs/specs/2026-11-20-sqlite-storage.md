@@ -5482,7 +5482,7 @@ prune`, `git clone --local --no-hardlinks` with an `rsync -a` fallback, `git wor
 `remove_dir_all`). The descriptor calls are those of the `nix` crate at the locked 0.31.3 (registry checksum `cf20d2fd…`, equal
 to `Cargo.lock`). Git statements were read from the tagged source and documentation of Git v2.47.3, the version installed
 where this was written; statements about the Linux kernel rest on the manual pages that the challenge cites. Nothing was run
-or probed for this text. The statements about what a failing `git worktree add` leaves rest on the independent review's probe
+or probed by this text's author. The statements about what a failing `git worktree add` leaves rest on the independent review's probe
 (task tsk_w_yI3Z5, Git 2.47.3, a synthetic repository, a failing smudge filter) and on the source; each says which.
 
 **What the owner decided, and what that does not decide.** For release 1.1 the daemon may claim the empty workspace
@@ -5496,7 +5496,7 @@ scrutiny, and so did the actor definition and the available primitives (A1, A5, 
 Ordinary mistakes, foreign-task state, uncertain ownership and partial failure keep the binding refusal and preservation
 requirements everywhere outside the stated exceptions. The decision does not choose option C (a broader isolation design),
 does not move the integration hold on the implementation task or any of its release evidence, and does not change a
-process, first-use, qualification or activation gate. It authorizes neither a mechanism that excludes the sixth residual
+process, first-use, qualification, activation or publication gate. It authorizes neither a mechanism that excludes the sixth residual
 nor a restriction of release 1.1 to shared mode and the reuse of a verified checkout (options 2 and 3 of escalation 14), and
 a request for either is a new owner decision. It leaves the open points H2 to H8 at the end of this subsection undecided:
 among them the claim of an empty directory that this call did not create, a project whose `.git` is a link file, Git's ref
@@ -5766,10 +5766,12 @@ Consequences, each of which this subsection now states:
 
 - The preservation that this subsection promises (WO3, the "removes nothing further" of residuals 1 to 5, the vectors' "left
   in place") covers what the daemon itself does and never what Git's cleanup removes.
-- Creation and fill of a new directory by Git is not held on this account. Nothing in H1 stops an implementation from being
-  written, reviewed or accepted for it, and its vectors run real Git (WV30 to WV32).
-- The disposition releases nothing else. The integration hold on the workspace implementation, its release evidence, first
-  use, qualification, activation and publication stand as before.
+- Creation and fill of a new directory by Git is not held on this account: H1 is decided and holds nothing. That grants no
+  permission to implement it. Every independent hold on it still applies, and the vectors that cover it run real Git (WV30 to
+  WV32).
+- The disposition releases nothing. The independent holds are the acceptance of this contract before any implementation is
+  routed, the producer implementation that follows it, the integration hold on the workspace implementation (task
+  tsk_pv0yCfK) with all its release evidence, first use, qualification, activation and publication. Each stands as before.
 - Options 2 and 3 of the escalation, a mechanism that excludes the effect and a restriction of 1.1 to shared mode and the
   reuse of a verified checkout, are not authorized. A request for either is a new owner decision, and no implementation may
   assume them.
