@@ -780,7 +780,8 @@ followed by the end of the stream.
 ```rust
 pub enum Signal { Term, Kill, Int, Hup }
 pub enum StdioMode { Ignore, Pipe }              // Ignore is the default
-pub struct SpawnOptions { cwd: PathBuf, env: BTreeMap<String,String>, stdin: StdioMode }
+pub struct SpawnOptions { cwd: PathBuf, env: BTreeMap<String,String>, stdin: StdioMode,
+                          inherit_env: EnvInheritance }  // filter on the inherited environment
 pub struct ExitOutcome { code: Option<i32>, signal: Option<i32> }  // fn success()
 pub struct ExitSignal;                           // Clone; fn wait().await, fn try_get()
 pub struct ExitNotifier;                         // fn notify(ExitOutcome) — first call wins
@@ -811,7 +812,7 @@ a real implementation is a one-line change from the original shape.
 
 `spawn` starts the child at once and takes its working directory as a `PathBuf`. The held start that T12 needs, and the
 identity of a process that survives a restart, are a companion port,
-[Amendment 5](#amendment-5--a-held-process-port-beside-processmanager-t12); the five methods above stay as they are until
+[Amendment 5](#amendment-5--a-held-process-port-beside-processmanager-t12); the four methods above stay as they are until
 T24.
 
 ## 5. `orch_core::workspace`
@@ -1233,7 +1234,7 @@ changes with it. `orch-peer` does not use this port.
 no row names, on a workspace that recovery would hand to a second run (R96). A held child lets the engine commit first
 and release after. `SpawnOptions.cwd` is a `PathBuf`, which a name lookup resolves when the child starts; the handle of
 Amendment 4 is a descriptor, and only a port that takes it can enter the object that was checked. A pid alone cannot tell a
-process from a later one that reuses it; R41, R100 and `process.stop` ask for the start time as well.
+process from a later one that reuses it; R96, R100 and `process.stop` ask for the start time as well, and R41 as amended by R146 asks for the recorded start identity.
 
 **Rules.**
 
