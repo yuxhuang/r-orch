@@ -17,8 +17,11 @@
   Decision 11 changes the physical layout of decision 4's mapping on SQLite alone, and adds one additive verifier to
   the frozen surface of decision 9's stream.
 - Amended: decision 12 (2026-11-29) adds the finish operation of R36 to the port, as a contract that no adapter
-  implements yet. It adds two traits, two supertrait edges and one error variant, changes no existing signature, and
-  returns two gaps of the stored formats to the lead instead of deciding them.
+  implements yet. It adds two traits, two supertrait edges and one error variant, and (the lead's decision of the same
+  day on the finish's deadline) one method of `Storage`, the daemon-owned write entry; it changes no existing
+  signature. It carries the lead's rulings of the two gaps of the stored formats that it first returned: gap G-1,
+  which amends Entity format v1 for the five token columns of `runs`, and gap G-2, an inline result of at most 65,536
+  bytes, both option A and neither with a migration.
 - Scope of the decision: contracts, and the memory and file references that meet them. The change that carries this
   ADR implements decisions 1 to 4 in `orch-core`, the memory fake and the file reference and registers the shared
   tests on both (decision 6 names them). Nothing here is wired into the running daemon. When it was written no SQLite
@@ -428,8 +431,8 @@ not renumbered, so that this ADR, the spec, the plan, `docs/TRAITS-FROZEN.md`, `
     signatures and behaviour before the producer starts.
     - *The surface.* `orch_core::store::finish` adds `FinishWrite` (`finish_run`, `get_run_usage`, `get_run_result`,
       `get_totals`) as a supertrait of `UnitOfWork`, and `FinishRead` (the three reads) as a supertrait of
-      `ReadSnapshot`. `StoreError` gains `InvalidFinish(String)`. The engine submits one `Lane::Entities` write, and the
-      memory fake, the file reference and SQLite implement the same contract.
+      `ReadSnapshot`. `StoreError` gains `InvalidFinish(String)`. The engine submits one daemon-owned `Lane::Entities` write (the write
+      entry below), and the memory fake, the file reference and SQLite implement the same contract.
     - *Who decides what.* The engine decides policy inside the same unit of work and passes it as values: the run's
       outcome, the next `Task` and `Agent` with the revisions it read, the retry row, the totals to add, whether the
       workspace is removed. Storage decides the fence and applies the values. So the rule that a stale finish changes
@@ -454,14 +457,27 @@ not renumbered, so that this ADR, the spec, the plan, `docs/TRAITS-FROZEN.md`, `
       value of `FinishOutcome` beside `Finished`, `RunOnly` and `Refused`).
     - *Unknown is not zero.* Usage is `RunUsage`, whose seven fields are each absent when unknown. A token total has no
       stored value until a finish reports that count.
-    - *Gaps, returned and not decided here.* **G-1:** the five token columns of `runs` are all-or-nothing projections
-      of `Run.tokens` in Entity format v1 and a differing native value is read as corruption, so a nullable count has
-      no native home; the recommendation is to make the five columns the finish's own, with no migration. **G-2:**
-      `results` has no reference rows, so a summary over 65,536 bytes has no reachable native form; the recommendation
-      is an inline summary only in 1.1. **G-3:** the lineage of a released claim is not durable, which is sound while
-      the daemon is the only caller and must be closed before 1.5 admits another. **G-4:** the names of the nine totals
-      in `counters` are a proposal that the importer must share. The lead rules G-1 and G-2 before the producer builds
-      those two mappings; everything else can be built now.
+    - *Rulings and recorded gaps.* The first draft of this decision returned two gaps to the lead; the lead ruled both on
+      2026-11-29, option A each, and the spec carries the rulings. **G-1 (ruled A):** the five token columns of `runs`
+      were all-or-nothing projections of `Run.tokens` in Entity format v1, and a differing native value was read as
+      corruption, so a nullable count had no native home. Entity format v1 is amended: the finish owns the five columns,
+      each independently; a new run row starts with them NULL; an ordinary update and a move preserve them; a read
+      neither derives nor compares them; `tokens_total` stays the projection of `Run.tokens.total`; there is no
+      backfill, no migration and no change of the domain. **G-2 (ruled A):** a result summary is inline UTF-8 of at most
+      65,536 bytes in 1.1, refused as `Unrepresentable` before any write when longer, on every adapter; the engine
+      bounds it at a character boundary, emits no spooled blob result, and carries full failure text in `Run.error` and
+      `Retry.error` (R97). That is an exception to R97's whole-text promise for result summaries, stated in R97 and
+      R129. **G-3, recorded, not decided:** the lineage of a released claim is not durable, which is sound while the
+      daemon is the only caller and must be closed before 1.5 admits another. **G-4, recorded:** the names of the nine
+      totals in `counters` are a proposal that the importer must share; the spec says that the five token deltas come
+      from the finish's observed usage and that no total of the derived `total` exists.
+    - *The write entry (option B of the deadline question).* `Storage` gains `write_daemon_owned(caller, lane, work)`, a
+      required method that the three adapters implement. It is `write` without a request deadline: once the work is
+      accepted, elapsed request time alone cannot withdraw or roll it back. The ordinary budgets, the lane order, the
+      bounded queue (a full queue still refuses before admission), the caller's authority, the transaction's rollback, the
+      writer's failure classes and the fence on an unknown commit are unchanged, and the entry confers no right to replay
+      a consumed callback. On SQLite it is the retained write with no deadline; the memory fake and the file reference use
+      their ordinary transactional path. The R36 finish goes through it, and the engine depends on the core port alone.
     - *Prerequisite.* The claimed-run allocation of decision 10 (PR #573). The finish reads the claim that allocation
       writes, so the producer's base contains it.
     - *What it releases.* Nothing. The engine's finish and replay need a verified producer commit with its parity
@@ -574,7 +590,21 @@ not renumbered, so that this ADR, the spec, the plan, `docs/TRAITS-FROZEN.md`, `
 - **Add a lineage column to `runs`, or keep a released lease as a tombstone.** Either makes the claim's lineage
   durable, and either is a migration. Not needed while the daemon is the only caller (G-3); left for the release that
   admits workers.
-- **Decide G-1 or G-2 in this record.** Both amend a format that an earlier decision of the lead fixed. Returned.
+- **Decide G-1 or G-2 in the first draft of this record.** Both amend a format that an earlier decision of the lead
+  fixed, so the draft returned them; the lead ruled both option A on 2026-11-29 and this record carries the rulings.
+- **G-1 option B: an optional `usage` member in the `Run` detail, with the columns derived from it.** It changes the
+  domain type and every consumer of `Run`, as `process_start` did, to avoid one independent record in a row. Not taken.
+- **G-1 option C: store all five token counts or none.** R86 requires a count that was not reported to be empty, so
+  this needs the owner to amend R86. Not taken.
+- **G-2 option B: a `/result` locator in the Run format. G-2 option C: a reference table by migration.** Both give a long
+  result a native form at the price of a format change or a migration for a case 1.0 never produced (it cut a summary
+  to 2,000 characters). Not taken.
+- **Send the finish through `write` (option A of the deadline question).** On SQLite `write` gives every job its
+  arrival plus the lane's budget (200 ms for `Entities`) as a deadline for the whole retained episode, the commit and
+  its retries included, so a finish would be rolled back by elapsed request time after its callback ran once. The
+  decision would describe a behaviour the adapter cannot provide. Rejected.
+- **Let the engine call the SQLite adapter's retained write (option C).** It couples the engine to one adapter and
+  bypasses the shared conformance boundary that decision 3 of the goal requires. Rejected.
 - **Fence the whole finish on the epoch that the run's claim recorded.** The first draft did, and an independent
   review refuted it: R132 fences on the lease, and a standalone `claim_lease` can give an existing run a lease with a
   newer epoch, whose holder would have been refused and its finish discarded. Rejected: the lease is the fence, and
@@ -672,13 +702,26 @@ not renumbered, so that this ADR, the spec, the plan, `docs/TRAITS-FROZEN.md`, `
   private unit tests of `orch-core` and the file reference, and the migrated fixtures. This ADR records the names and
   counts that are expected, and a result is a receipt of the PR that carries the change.
 - Decision 12 adds a source obligation and no stored format of its own: every implementor of `UnitOfWork` and of
-  `ReadSnapshot` must implement the finish traits, and a consumer that matches `StoreError` without a wildcard must
-  handle `InvalidFinish`. `docs/TRAITS-FROZEN.md` records the signatures in the change that implements them.
-- The finish is the first writer of `results`, of `runs.model` and `runs.adapter_version`, and of the totals in
-  `counters`. A backup, an export and `orch db verify` must carry and check them (T22, T23), and the importer writes
-  the same totals (T21). Until G-1 is ruled, SQLite answers a run's five token counts as unknown.
+  `ReadSnapshot` must implement the finish traits, every implementor of `Storage` must implement
+  `write_daemon_owned` (a test double that wraps a `Storage` forwards it), and a consumer that matches `StoreError`
+  without a wildcard must handle `InvalidFinish`. Its ruling of G-1 changes how Entity format v1 reads and writes five
+  existing columns, with no schema change. `docs/TRAITS-FROZEN.md` records the signatures in the change that
+  implements them.
+- The finish is the first writer of `results`, of `runs.model` and `runs.adapter_version`, of the five token columns of
+  `runs` and of the totals in `counters`. A backup, an export and `orch db verify` must carry and check them (T22,
+  T23), and the importer writes the same totals (T21) and leaves the five columns of an imported run NULL. Under G-1
+  Entity format v1 no longer derives the five columns: `orch db verify`, the export and the import preserve each
+  independently and impose no sum with `Run.tokens`. An ordinary `delete` of a run removes its result and usage; a
+  total is never reduced by it.
 - A consumer has one rule that storage cannot enforce for it: a unit of work that calls `finish_run` returns the
   error of a failed finish or writes nothing else, and adds the writes of a permanent failure only after `Finished`.
-  It claims one lease per run and never writes a finished run back to an unfinished status.
+  It claims one lease per run and never writes a finished run back to an unfinished status. It builds the outcome of a
+  replayed finish from the stored run where the spool record has no `error`, `error_kind` or `Run.tokens`, and it
+  removes a spooled finish that a permanent refusal of the request (`InvalidFinish`, `InvalidIntent`, `Unrepresentable`)
+  would fail at every start, leaving the run to recovery's own path (R41).
 - The contract gives up a durable record of which lineage claimed a finished run, and a result longer than 65,536
-  bytes in 1.1 if the lead takes the recommendation for G-2.
+  bytes in 1.1 (G-2, option A), an exception to R97's promise that a text over 64 KiB is stored whole, recorded in R97
+  and R129 for result summaries alone.
+- The write entry gives the finish a write that no request deadline withdraws, and gives up nothing else: while it
+  runs, and while its retries last, it holds the writer as any retained operation does (R128), so a request of another
+  lane waits and may meet its own deadline.
