@@ -19,7 +19,9 @@ impl Orchestrator {
                 return true;
             }
             if tokio::time::Instant::now() >= deadline {
-                return false;
+                // The preceding alive sample may predate the deadline. Make
+                // one final probe after observing expiry before refusing.
+                return !self.deps().processes.is_alive(pid);
             }
         }
     }

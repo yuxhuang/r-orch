@@ -15,6 +15,8 @@ use super::harness::{Harness, LaunchProcesses, NOW_ISO, running_entry};
 struct ControlledProcesses {
     // None survives forever; Some(delay) dies that long after kill returns.
     exits: BTreeMap<u32, Option<Duration>>,
+    // Sample alive on the first poll, but return it after confirmation expires.
+    stale_alive_sample: Option<u32>,
     killed: Mutex<Vec<(u32, Instant)>>,
     checks: Mutex<Vec<(u32, Instant)>>,
 }
@@ -23,8 +25,24 @@ struct ControlledProcesses {
 impl ProcessManager for ControlledProcesses {
     fn is_alive(&self, pid: u32) -> bool {
         let now = Instant::now();
-        self.checks.lock().unwrap().push((pid, now));
+        let mut checks = self.checks.lock().unwrap();
+        checks.push((pid, now));
         let killed = self.killed.lock().unwrap();
+        if self.stale_alive_sample == Some(pid)
+            && let Some((_, at)) = killed.iter().find(|(p, _)| *p == pid)
+        {
+            let count = checks
+                .iter()
+                .filter(|(p, time)| *p == pid && time >= at)
+                .count();
+            // Check 1 precedes the helper's deadline; check 2 is its first poll.
+            // This synthetic child exits after that poll samples it alive.
+            let alive = count <= 2 || self.exits.get(&pid) == Some(&None);
+            if count == 2 {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            return alive;
+        }
         match (self.exits.get(&pid), killed.iter().find(|(p, _)| *p == pid)) {
             (Some(Some(delay)), Some((_, at))) => now < *at + *delay,
             _ => true,
@@ -90,6 +108,68 @@ fn fixture(processes: Arc<dyn ProcessManager>, runs: &[Run], adopted: bool) -> H
         h.runs.seed(run.clone());
     }
     h
+}
+
+async fn deadline_crossing_requires_a_fresh_probe(shutdown: bool, survives: bool) {
+    let processes = Arc::new(ControlledProcesses {
+        exits: [(41, if survives { None } else { Some(Duration::ZERO) })].into(),
+        stale_alive_sample: Some(41),
+        ..Default::default()
+    });
+    let run = run("run_crossing", 41);
+    let h = fixture(processes.clone(), std::slice::from_ref(&run), shutdown);
+    let result = if shutdown {
+        h.orchestrator.daemon_initialize().await.unwrap();
+        h.orchestrator.daemon_stop().await
+    } else {
+        h.orchestrator.daemon_initialize().await
+    };
+    assert_eq!(result.is_err(), survives, "{result:?}");
+    let killed = processes.killed.lock().unwrap();
+    assert_eq!(killed.len(), 1, "confirmation must not signal again");
+    let checks = processes.checks.lock().unwrap();
+    let after = checks
+        .iter()
+        .filter(|(pid, at)| *pid == 41 && *at >= killed[0].1)
+        .collect::<Vec<_>>();
+    assert_eq!(after.len(), 3, "exactly one fresh probe after expiry");
+    assert!(after[2].1 >= after[1].1 + Duration::from_secs(1));
+    assert_eq!(
+        h.runs.peek(&run.id).unwrap().status,
+        if survives {
+            RunStatus::Running
+        } else {
+            RunStatus::Cancelled
+        }
+    );
+    if shutdown {
+        assert_eq!(
+            h.persisted_state().running.contains_key(&run.task_id),
+            survives
+        );
+    } else if survives {
+        assert!(h.persisted_state().pid.is_none());
+    }
+}
+
+#[tokio::test]
+async fn startup_reprobes_when_an_alive_sample_crosses_the_deadline() {
+    deadline_crossing_requires_a_fresh_probe(false, false).await;
+}
+
+#[tokio::test]
+async fn shutdown_reprobes_when_an_alive_sample_crosses_the_deadline() {
+    deadline_crossing_requires_a_fresh_probe(true, false).await;
+}
+
+#[tokio::test]
+async fn startup_refuses_a_survivor_after_the_fresh_deadline_probe() {
+    deadline_crossing_requires_a_fresh_probe(false, true).await;
+}
+
+#[tokio::test]
+async fn shutdown_retains_a_survivor_after_the_fresh_deadline_probe() {
+    deadline_crossing_requires_a_fresh_probe(true, true).await;
 }
 
 #[tokio::test]
