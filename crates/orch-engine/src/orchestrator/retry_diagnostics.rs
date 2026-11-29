@@ -156,7 +156,8 @@ impl RetryTextSink for Sink {
 /// zero, and unlinked before the factory returns (before any payload is written).
 /// Handles must not alias each other or a previously used output. These are
 /// trusted composition postconditions, not properties inferred from a page's
-/// counts. At most ten descriptors exist per in-flight call. Composition must
+/// counts. At most ten spool descriptors exist per in-flight call; composition also
+/// accounts for transient factory verification handles. Composition must
 /// retain admission while either a detached worker or a returned file owns any
 /// of these descriptors, including after caller cancellation and shutdown.
 /// File creation and final rewind run on blocking tasks; synchronous callbacks
@@ -172,6 +173,10 @@ impl RetryTextSink for Sink {
 /// `after` is borrowed and never advanced here. The caller must keep the returned
 /// effective limit for later pages, and publish or act only on successful output.
 /// This is transient scratch, not the durable R129 finish spool.
+#[allow(
+    dead_code,
+    reason = "inactive T12 entry point awaits integrated first-use acceptance"
+)]
 pub(super) async fn read_retry_diagnostics<R, F>(
     snapshot: &R,
     fresh: F,

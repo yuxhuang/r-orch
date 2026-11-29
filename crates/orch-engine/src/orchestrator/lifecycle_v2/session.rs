@@ -10,6 +10,10 @@ use tokio_util::sync::CancellationToken;
 use super::super::retry_diagnostics::{VerifiedDiagnosticFile, read_retry_diagnostics};
 use crate::container::RetryDiagnosticScratch;
 
+#[allow(
+    dead_code,
+    reason = "verified page metadata is consumed when inactive T12 is activated"
+)]
 pub(super) struct DiagnosticPage {
     pub(super) rows: usize,
     pub(super) bytes: u64,
@@ -24,6 +28,10 @@ pub(super) struct DiagnosticSession<'a> {
     finished: bool,
 }
 
+#[allow(
+    dead_code,
+    reason = "inactive T12 session entry points await integrated first-use acceptance"
+)]
 impl<'a> DiagnosticSession<'a> {
     pub(super) fn new(
         scratch: Arc<RetryDiagnosticScratch>,
