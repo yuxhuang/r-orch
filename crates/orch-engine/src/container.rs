@@ -1717,3 +1717,284 @@ mod commit_store_tests {
         assert_eq!(records.lock().unwrap().len(), 4);
     }
 }
+
+/// Inactive T12 composition. Construct once per daemon and share every session's
+/// instance; the file-backed daemon deliberately does not construct this yet.
+#[allow(dead_code, reason = "T12 first-use and T24 activation remain held")]
+pub(crate) struct RetryDiagnosticScratch {
+    directory: orch_infra::data_dir::confined::ConfinedDir,
+    admission: Arc<tokio::sync::Semaphore>,
+    // Keep the trusted root and exclusive daemon lock alive with the factory.
+    _data: Arc<orch_infra::data_dir::DataDir>,
+    shutdown: tokio_util::sync::CancellationToken,
+}
+
+#[allow(dead_code, reason = "T12 first-use and T24 activation remain held")]
+impl RetryDiagnosticScratch {
+    // Includes remove_file's transient verification descriptor, but not the
+    // daemon's fixed directory/root handles. No payload limit or public setting.
+    const CAPACITY: usize = 64;
+
+    pub(crate) async fn new(
+        data: Arc<orch_infra::data_dir::DataDir>,
+    ) -> orch_core::store::retries::stream::Result<Arc<Self>> {
+        tokio::task::spawn_blocking(move || {
+            // DataDir acquires and checks these private directories. Descendants
+            // use descriptors exclusively; no task or stored path selects them.
+            let directory = data
+                .root()
+                .open_dir("blobs")
+                .and_then(|d| d.open_dir("tmp"))
+                .map_err(Self::backend)?;
+            Ok(Arc::new(Self {
+                directory,
+                admission: {
+                    // A second composition cannot create a second budget.
+                    static ADMISSION: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
+                        std::sync::OnceLock::new();
+                    ADMISSION
+                        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(Self::CAPACITY)))
+                        .clone()
+                },
+                _data: data,
+                shutdown: tokio_util::sync::CancellationToken::new(),
+            }))
+        })
+        .await
+        .map_err(Self::backend)?
+    }
+
+    fn backend(
+        error: impl std::fmt::Display,
+    ) -> orch_core::store::retries::stream::RetryStreamError {
+        orch_core::store::StoreError::Backend(Error::other(format!(
+            "retry diagnostic scratch: {error}"
+        )))
+        .into()
+    }
+
+    pub(crate) async fn reserve(
+        &self,
+        limit: usize,
+        cancellation: &tokio_util::sync::CancellationToken,
+    ) -> orch_core::store::retries::stream::Result<Arc<tokio::sync::OwnedSemaphorePermit>> {
+        use orch_core::store::retries::{check_limit, stream::RetryStreamError};
+        check_limit(limit)?;
+        let attempts = usize::BITS - limit.leading_zeros();
+        tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => Err(RetryStreamError::Cancelled),
+            _ = self.shutdown.cancelled() => Err(RetryStreamError::Cancelled),
+            permit = self.admission.clone().acquire_many_owned(attempts + 1) => {
+                Ok(Arc::new(permit.map_err(|_| RetryStreamError::Cancelled)?))
+            }
+        }
+    }
+
+    pub(crate) fn files(
+        &self,
+        attempts: usize,
+    ) -> orch_core::store::retries::stream::Result<[Option<std::fs::File>; 10]> {
+        use orch_core::store::retries::stream::RetryStreamError;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        if !(1..=10).contains(&attempts) {
+            return Err(RetryStreamError::Corrupt);
+        }
+        let mut files = std::array::from_fn(|_| None);
+        for slot in files.iter_mut().take(attempts) {
+            let next = NEXT
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                .map_err(|_| RetryStreamError::Resource)?;
+            let name = format!("retry-read-{}-{next}", std::process::id());
+            let file = self.directory.create_file(&name).map_err(Self::backend)?;
+            // Even a partial failure leaves at worst an empty scratch name;
+            // no callback can run before all files have been unlinked.
+            self.directory.remove_file(&name).map_err(Self::backend)?;
+            *slot = Some(file);
+        }
+        Ok(files)
+    }
+
+    pub(crate) fn shutdown(&self) {
+        // A later daemon generation still shares the bound. Stop only this
+        // factory's waiters; never poison the process-wide semaphore.
+        self.shutdown.cancel();
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod diagnostic_fixture {
+    use super::*;
+    use orch_core::store::Storage;
+    use orch_infra::data_dir::{DataDir, Holder, LockKind, confined::ConfinedDir};
+    use orch_infra::sqlite::{SqliteStorage, StorageOptions};
+
+    pub(crate) struct Fixture {
+        pub(crate) root: tempfile::TempDir,
+        pub(crate) scratch: Arc<RetryDiagnosticScratch>,
+        pub(crate) storage: Arc<dyn Storage>,
+        pub(crate) objects: PathBuf,
+        pub(crate) sqlite: Option<SqliteStorage>,
+    }
+
+    impl Fixture {
+        pub(crate) async fn new(kind: &str) -> Self {
+            let root = tempfile::tempdir().unwrap();
+            let data = Arc::new(
+                DataDir::acquire(
+                    &root.path().join("data"),
+                    &Holder {
+                        kind: LockKind::Daemon,
+                        pid: std::process::id(),
+                        started_at: "synthetic".into(),
+                        binary_version: "test".into(),
+                        executable: "/synthetic/orch".into(),
+                    },
+                )
+                .unwrap(),
+            );
+            let mut scratch = RetryDiagnosticScratch::new(data.clone()).await.unwrap();
+            // Each synthetic daemon has its own budget. The separate constructor
+            // test pins process-wide sharing without coupling parallel fixtures.
+            Arc::get_mut(&mut scratch).unwrap().admission = Arc::new(tokio::sync::Semaphore::new(
+                RetryDiagnosticScratch::CAPACITY,
+            ));
+            let mut sqlite = None;
+            let objects;
+            let storage: Arc<dyn Storage> = match kind {
+                "memory" => {
+                    objects = root.path().join("unused");
+                    Arc::new(orch_core::store::fake::FakeStorage::default())
+                }
+                "backed" => {
+                    objects = root.path().join("backed");
+                    let dir = ConfinedDir::create(&objects).unwrap();
+                    Arc::new(orch_core::store::fake::FakeStorage::with_retry_blob_store(
+                        orch_infra::blob::DiskBlobStore::open(&dir).unwrap(),
+                        orch_infra::blob::BlobHash::of,
+                        orch_infra::blob::MAX_BLOB_BYTES as usize,
+                    ))
+                }
+                "file" => {
+                    objects = root.path().join("file/p-70");
+                    Arc::new(orch_infra::storage::v2::FileStorage::new(
+                        root.path().join("file"),
+                    ))
+                }
+                "sqlite" => {
+                    objects = root.path().join("data");
+                    let sql = SqliteStorage::open(data, StorageOptions::default()).unwrap();
+                    sqlite = Some(sql.clone());
+                    Arc::new(sql)
+                }
+                _ => panic!("unknown fixture"),
+            };
+            Self {
+                root,
+                scratch,
+                storage,
+                objects,
+                sqlite,
+            }
+        }
+
+        pub(crate) fn object(&self, bytes: &[u8]) -> PathBuf {
+            let hash = orch_infra::blob::BlobHash::of(bytes).to_string();
+            self.objects
+                .join("blobs/sha256")
+                .join(&hash[..2])
+                .join(&hash[2..4])
+                .join(hash)
+        }
+    }
+
+    pub(crate) fn available(scratch: &RetryDiagnosticScratch) -> usize {
+        scratch.admission.available_permits()
+    }
+
+    #[tokio::test]
+    async fn independently_constructed_factories_share_the_daemon_bound() {
+        let fixture = Fixture::new("memory").await;
+        let first = RetryDiagnosticScratch::new(fixture.scratch._data.clone())
+            .await
+            .unwrap();
+        let second = RetryDiagnosticScratch::new(fixture.scratch._data.clone())
+            .await
+            .unwrap();
+        assert!(
+            Arc::ptr_eq(&first.admission, &second.admission),
+            "a second factory bypassed daemon admission"
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_is_local_and_a_later_factory_keeps_the_global_bound() {
+        let fixture = Fixture::new("memory").await;
+        let first = RetryDiagnosticScratch::new(fixture.scratch._data.clone())
+            .await
+            .unwrap();
+        let second = RetryDiagnosticScratch::new(fixture.scratch._data.clone())
+            .await
+            .unwrap();
+        first.shutdown();
+        assert!(matches!(
+            first
+                .reserve(1, &tokio_util::sync::CancellationToken::new())
+                .await,
+            Err(orch_core::store::retries::stream::RetryStreamError::Cancelled)
+        ));
+        let second_permit = second
+            .reserve(1, &tokio_util::sync::CancellationToken::new())
+            .await;
+        assert!(
+            second_permit.is_ok(),
+            "shutdown poisoned the daemon-wide bound"
+        );
+        drop(second_permit);
+        let later = RetryDiagnosticScratch::new(fixture.scratch._data.clone())
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&second.admission, &later.admission));
+        assert!(
+            later
+                .reserve(1, &tokio_util::sync::CancellationToken::new())
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn production_factory_pins_exclusive_anonymous_empty_readwrite_files() {
+        use std::io::{Read, Seek, Write};
+        use std::os::unix::fs::MetadataExt;
+        let fixture = Fixture::new("memory").await;
+        for count in [1, 2, 3, 10] {
+            let mut files = fixture.scratch.files(count).unwrap();
+            let mut identities = std::collections::HashSet::new();
+            for (index, slot) in files.iter_mut().enumerate() {
+                if index >= count {
+                    assert!(slot.is_none());
+                    continue;
+                }
+                let file = slot.as_mut().unwrap();
+                let stat = file.metadata().unwrap();
+                assert!(identities.insert((stat.dev(), stat.ino())));
+                assert_eq!(stat.len(), 0);
+                assert_eq!(stat.nlink(), 0);
+                assert_eq!(stat.mode() & 0o777, 0o600);
+                assert_eq!(file.stream_position().unwrap(), 0);
+                file.write_all(&[index as u8]).unwrap();
+                file.rewind().unwrap();
+                let mut value = [255];
+                file.read_exact(&mut value).unwrap();
+                assert_eq!(value, [index as u8]);
+            }
+            assert!(fixture.scratch.directory.list().unwrap().is_empty());
+            drop(files);
+        }
+        for count in [0, 11, usize::MAX] {
+            assert!(fixture.scratch.files(count).is_err());
+        }
+    }
+}
