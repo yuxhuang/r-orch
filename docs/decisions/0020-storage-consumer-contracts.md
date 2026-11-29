@@ -396,11 +396,15 @@ reference conformance reconciliation (#196) landed and #130 closed:
       `task_epochs.next_epoch` above every imported epoch. An export and an import of native state carry the actual
       counters, those of a task with no Run left too. A bootstrap needs the complete authoritative input: where history
       could have been deleted and its high-water mark cannot be established, the transition is refused. This decision adds
-      no public bootstrap operation. T21 wires the importer, and the producer's tests seed through synthetic fixtures.
+      no public bootstrap operation. T21 wires the importer, and the producer's tests seed through synthetic fixtures; the
+      refusal of an input whose history cannot be established is therefore T21's to build and prove, and the producer's
+      change does not prove it.
     - *Damage is not input.* During an allocation, a missing counter beside surviving claim history, a malformed
       binding, a negative counter, or a counter behind a surviving tuple is stored-data damage: the operation is refused
-      before it writes, with nothing changed, and it is never `Unrepresentable`. It never repairs a counter by taking the
-      maximum of the surviving rows, because a delete may have removed a number that was issued.
+      with nothing changed when it returns (an adapter may detect it after steps it takes inside the operation, and
+      restores them), and it is never `Unrepresentable`. The refusal is an ordinary one, in the class of a damaged
+      `task_epochs.next_epoch` or position counter: it fails that operation and latches nothing. It never repairs a
+      counter by taking the maximum of the surviving rows, because a delete may have removed a number that was issued.
     - *What stays held.* This decision supplies the guard and its proof on the port. It does not wire the daemon: the
       engine's `claim_v2` reservation still calls `claim_lease` and an ordinary `create`, and moving it to this
       operation is T12's. Production dispatch on a claimed Run and the closing of issue 441 wait for T12's integrated
@@ -411,6 +415,54 @@ reference conformance reconciliation (#196) landed and #130 closed:
       writer owns this ADR, the spec, the plan and the changelog fragment, and builders do not edit them. T12's engine
       owner owns the consumer, T21 the importer wiring, T22 the `orch db verify` rules and T23 the export, restore and
       round trip of the counters. The proof the producer owes is in the spec's table of R144.
+    - *As built (the sync of the producer's change; the spec's "Claimed Run allocation (issue 441)", "As built", and the
+      plan's section of that name have the evidence).* The operation is implemented on the three adapters as the bullets
+      above state. The physical state is: on SQLite, two rows of the project counter table for each task, named
+      `claimed_run:run_no:<form>:<hex>` and `claimed_run:attempt_no:<form>:<hex>`, where `<form>` is 0 for a task id of
+      at most 65,536 bytes and 1 for a longer one (the two forms of the `runs` key) and `<hex>` is the lowercase hex of
+      the id's full UTF-8 bytes; in the file reference, an `allocations` section of the document with `watermarks` by
+      task and `bindings` by Run; in the memory fake, the same two maps in its private state. The public proof is the
+      standalone target `crates/orch-engine/tests/claimed_run_allocation` (47 tests: 13 scenarios on each of the
+      three adapters and 8 reopen tests on the two persistent ones), with 15 tests of `orch-infra` and 4 of
+      `orch-core` that read each adapter's own state. The public ports cannot read a counter, a tuple or a binding, and
+      offer no per-step fault injection and no bootstrap, as this decision requires, so the counters are proved by
+      the adapters' own tests, a late failure is proved natively on SQLite (a trigger that fails the bind after the
+      lease, both counters and the Run were written), and the references prove the staged restore with a checked
+      overflow and a duplicate. The lead's damage-scope decision of 28 November 2026 settled the three points on which the
+      first build differed from this decision's text, and a fourth and a fifth were noted:
+      1. *A damaged counter is an ordinary backend failure on SQLite, as the bullet above requires.* The first build raised the
+         native `EntityCorrupt`, which the writer classifies as its fatal logical-corruption cause, so the allocation
+         and the next, unrelated operation answered `storage_unavailable`. The producer repaired it, and the lead
+         required it: a missing counter beside surviving claim history, a negative counter and a counter behind a
+         surviving tuple are now `CounterMissing`, `CounterNegative` and `CounterBehind`, and a granted epoch that is not
+         above a surviving tuple's is `LeaseCorrupt`. Each is an ordinary class: the operation answers `Backend` with the
+         message `SQLite storage operation failed` (the answer for a damaged `task_epochs.next_epoch` and a damaged
+         position counter), it is restored, the writer stays available, work of other tasks in the same callback commits,
+         and the next unrelated create succeeds. A malformed native claim tuple stays the fatal `EntityCorrupt` of R140,
+         and SQLite's native guard is unchanged. The memory fake and the file reference answer `Backend` and latch
+         nothing. The proof is the SQLite damaged-state test, which runs the six kinds and two epoch controls through a
+         real `SqliteStorage` (the first run of that regression failed, then passed).
+      2. *The scope of the damage check differs, accepted as built.* Counters belong to a task within a project. SQLite
+         checks the allocating task's rows, so a healthy sibling task allocates beside a damaged one. The memory fake
+         validates the whole project's allocation state when it allocates, and the file reference validates the project's
+         allocation section whenever its document loads, so the damage also refuses every other operation on that
+         document, as its validated-read contract requires. T22 and T23 may rely on SQLite's scope and must allow for the
+         file reference's wider refusal when they compare results.
+      3. *Which refusal wins for a duplicate Run beside damage differs, accepted as built.* The memory fake and the file
+         reference answer the damage, and SQLite answers `AlreadyExists`, because its native create runs before its
+         counters are bound. For a duplicate Run with sound state all three answer `AlreadyExists`, and the public matrix
+         proves it.
+      4. *"Nothing changed when the operation returns" is the observable, not the absence of temporary writes.* On SQLite
+         the lease and the Run are written inside the operation's savepoint before the counters are validated, and the
+         savepoint restores them. A caller sees unchanged state on return and after a rollback of the savepoint.
+      5. *The refusal of a bootstrap whose history cannot be established is T21's.* No operation of this change does it:
+         the port has no bootstrap API, and the tests seed synthetic fixtures. The public matrix has no per-step failure
+         case, as the decision requires no per-step fault injection; a caught duplicate and a caught clock overflow are
+         public on all three adapters, a late SQL failure is proved natively on SQLite and the staged exhaustion on the
+         references.
+      The memory fake's hidden marks after the last Run of a task is deleted are asserted (`(2, 2)`, then `(3, 3)` on the
+      next grant), and each field of a task principal (task, run, lineage, epoch) is refused with `StaleEpoch`, with
+      nothing allocated, on all three adapters.
 
 ## Alternatives considered
 
@@ -574,8 +626,9 @@ reference conformance reconciliation (#196) landed and #130 closed:
 - `LeaseWrite` gains a required method, so every implementer must supply it: the memory fake, the file reference and
   SQLite are the three on the base, and a test double that implements the trait must too. This is a change to a trait
   that `docs/TRAITS-FROZEN.md` records, so the change that implements decision 10 updates that file with the method
-  and `ClaimedRunOutcome`. `claim_lease`, `renew_lease`, `release_lease` and the reads keep their signatures and their
-  contracts, and an ordinary `create` of a Run still leaves the claim tuple absent.
+  and `ClaimedRunOutcome` (the change did: "Added for issue 441 (ADR 0020 decision 10)"). `claim_lease`,
+  `renew_lease`, `release_lease` and the reads keep their signatures and their contracts, and an ordinary `create` of a
+  Run still leaves the claim tuple absent.
 - The file reference's document gains an allocation section. It is serde-defaulted, so a document written before it
   reads as no claims with zero counters, and the section is validated on read like the rest of the document. No SQLite schema changes: the claim tuple columns, their
   `CHECK` and the three unique indexes exist, and the counters are rows of the project counter table.
