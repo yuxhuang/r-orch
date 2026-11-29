@@ -19,6 +19,19 @@ against it. Changing anything here needs an explicit amendment — it breaks
 > **Amendment 3 removes seven `Send` bounds** from the additive v2 write side: `UnitOfWork` and its six write
 > traits. Nothing else in `orch_core::store` moved — see
 > [Amendment 3](#amendment-3--the-unit-of-work-stays-on-the-writers-thread) below.
+>
+> **Amendment 4 adds a companion workspace port**, `TaskWorkspaceManager`, beside `WorkspaceManager`, which does not
+> change: no method, no bound, no serialised byte. It is recorded before its code — see
+> [Amendment 4](#amendment-4--a-task-aware-workspace-port-beside-workspacemanager-t12) below.
+>
+> **Amendment 4 is revised (2026-11-29, ADR 0017 decision 31)** by the owner's disposition of the workspace-ownership
+> escalation: the signatures below do not change, and rules 7 to 9 state what the implementors of the port may claim,
+> remove and must refuse. The claim is the observation of the empty directory that the call's own exclusive create made;
+> six same-user residuals are accepted for 1.1 and reassessed at 2.0.
+>
+> **Amendment 5 adds a companion held-process port**, `HeldProcessManager`, beside `ProcessManager`, which does not
+> change: no method, no field of `SpawnOptions`, no bound. It is recorded before its code — see
+> [Amendment 5](#amendment-5--a-held-process-port-beside-processmanager-t12) below.
 
 Everything returns `orch_core::Result<T>` = `Result<T, orch_core::Error>` unless
 stated otherwise. Every trait is `Send + Sync` and takes `&self`, never
@@ -466,10 +479,10 @@ impl Entity { pub fn validate_storage_input(&self) -> Result<()>; }        // Er
   was: a `SqliteError::Store` passes through, and any other native error becomes `StoreError::Backend` with a fixed
   message. **The mapping is wider than the reference adapters' checks:** it covers every native `Unrepresentable`,
   which also arises for entity encodings of the other families, for a message outside the schema's bounds on write, for
-  a retry diagnostic whose stored document is over its bound (issue 546), for cursor shapes, and for the identity of a
-  claimed Run (below, and "Added for issue 441 (ADR 0020 decision 10)"). Parity of the three adapters is stated and
-  tested for the Task and Context rules above and for the identity of a Run that `allocate_claimed_run` made, and for
-  nothing else.
+  a retry diagnostic whose stored document is over its bound (issue 546; the format of "Approved for issue 546" below
+  removed that cause on SQLite), for cursor shapes, and for the identity of a claimed Run (below, and "Added for issue
+  441 (ADR 0020 decision 10)"). Parity of the three adapters is stated and tested for the Task and Context rules above
+  and for the identity of a Run that `allocate_claimed_run` made, and for nothing else.
 - **Faults and damaged data stay distinct.** A fault of the backend is `Backend(orch_core::Error)`: an I/O failure of
   the file reference is `Backend(Error::Io)`, a statement failure on SQLite is `Backend` with the message `SQLite storage
   operation failed` and latches nothing, and a retry of the same call after the fault clears succeeds. Persisted data
@@ -660,6 +673,10 @@ impl RetryStreamUtf8 { pub fn feed(&mut self, bytes: &[u8]) -> Result<()>; pub f
 pub fn verify_retry_objects<'a, B: BlobStore + ?Sized>(store: &B, whole: &str,
         objects: impl Iterator<Item = (&'a str, u64)> + Clone, expected: u64, window: &mut [u8],
         cancel: &CancellationToken, consume: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()>;
+// built for issue 546 (see "Approved for issue 546" below): the same check over a fallible pull cursor
+pub fn verify_retry_object_stream<B: BlobStore + ?Sized>(store: &B, whole: &str,
+        next: &mut dyn FnMut() -> Result<Option<(B::Hash, u64)>>, expected: u64, window: &mut [u8],
+        cancel: &CancellationToken, consume: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()>;
 
 // store (ReadSnapshot gains one supertrait; the order below is the declaration order)
 pub trait ReadSnapshot: retries::stream::RetryTextRead + AttentionRead + EventRead + IntentRead + LeaseRead
@@ -711,7 +728,7 @@ pub trait BlobStore: Send + Sync {
   the existing retirement rules still apply (expiry, a panic of the read operation, a fresh fatal or native SQL error, and
   a disk fault, below), and a later call on a retired snapshot fails with `Store(Backend)`. The signatures above do not
   change. The producer's public matrix shows the policy on a test-side loop on all four registrations
-  (`all_adapters_limit_1000_large_inline_bounded_resource_recovery`: 1,001 inline rows, SQLite serves a page of 125;
+  (`all_adapters_limit_1000_large_inline_bounded_resource_recovery`: 1,001 inline rows; at `e05b4d0a7` on Linux SQLite was observed to serve a page of 125, which the test does not assert;
   `all_adapters_resource_recovery_discards_provisional_page_and_stops_at_one`: a sink `Resource` after bytes, 8 then 4, and
   a terminal `Resource` at limit 1 after 1,000 down to 1). No production consumer implements the policy yet, and the
   consumer's own proof and the controller's acceptance are owed.
@@ -751,12 +768,45 @@ it reads through that one.
   probe recorded in the plan's "Bounded retry text read", not by an assertion of that test.
 - **Compatibility.** The whole-value reads of `RetryRead` and `RetryWrite` keep their signatures, orders and errors. The
   trait does not change what is stored: a row is the version-1 document and the chunk mapping of ADR 0020 decision 4.
-  No format, schema or setting changes.
+  No format, schema or setting changes by this trait. (The physical layout of a retry's chunk list on SQLite is
+  decided apart, by ADR 0020 decision 11: see "Approved for issue 546".)
 
 Implemented by: `orch_core::store::fake::FakeStorage` (the logical form and the form with a retry blob store), the
 `orch_infra::storage::v2::FileStorage` reference and `orch_infra::sqlite::SqliteStorage`, each on its `ReadSnapshot`
 type. No production caller exists; the plan's "Bounded retry text read" records what evidence exists and what releases
 the first read.
+
+#### Approved for issue 546 (ADR 0020 decision 11): built by PR #578
+
+**Status: approved by the lead on 2026-11-29 and built by PR #578 (migration 007), on `main` `aa7cb89c1`.**
+The signature below is read from the PR's code (`crates/orch-core/src/store/retries/stream.rs`, a `pub fn` of the public
+module `orch_core::store::retries::stream`); at `main` `55cc79e06` the function did not exist. `verify_retry_objects`
+keeps its signature and is now a wrapper over it. Its tests are the 14 of `stream/pull_tests.rs`, and the SQLite
+adapter's use of it is carried by `sqlite_cursor_interrupt_is_latched_as_native_sql_after_pull_verification` (plan,
+"Where each vector is carried"). An independent code review passed with conditions on 2026-11-29, and hosted CI on the actual
+merge is required before landing. The daemon does not use the SQLite adapter that calls the function.
+
+```rust
+// orch_core::store::retries::stream: additive; no existing item changes
+pub fn verify_retry_object_stream<B: BlobStore + ?Sized>(
+    store: &B, whole: &str,
+    next: &mut dyn FnMut() -> Result<Option<(B::Hash, u64)>>,   // a fallible cursor: Ok(None) ends the list
+    expected: u64, window: &mut [u8], cancel: &CancellationToken,
+    consume: &mut dyn FnMut(&[u8]) -> Result<()>,
+) -> Result<()>;
+```
+
+- **Why.** `verify_retry_objects` takes `objects: impl Iterator<Item = (&'a str, u64)> + Clone`, which a database cursor
+  cannot satisfy without holding every hash in memory. That would bring a `Resource` that depends on the size of the
+  text back to the bounded read of the SQLite retry format (spec, "Retry diagnostic format v2 (SQLite, issue 546)").
+- **One verifier.** `verify_retry_objects` keeps its signature above and becomes a wrapper over the new function, so
+  there is one verification. Native cursor failures, cancellation, a sink's failure, the incremental UTF-8 check and the
+  check of the whole value's hash and length are preserved: success needs the last of them.
+- **The cursor.** `next` yields the objects in list order, one per occurrence with repeats included. The SQLite adapter's
+  `next` steps its row cursor; a statement failure is latched beside the disk observation that `ObservedRetryDisk` keeps
+  and is returned as the native error after the call, so the public error stays as decision 9 defines it.
+- **No other item changes.** No port trait, method, error variant, constant or admission rule is added or changed. The
+  memory fake and the file reference are untouched.
 
 ## 3. `orch_core::adapter`
 
@@ -801,7 +851,8 @@ followed by the end of the stream.
 ```rust
 pub enum Signal { Term, Kill, Int, Hup }
 pub enum StdioMode { Ignore, Pipe }              // Ignore is the default
-pub struct SpawnOptions { cwd: PathBuf, env: BTreeMap<String,String>, stdin: StdioMode }
+pub struct SpawnOptions { cwd: PathBuf, env: BTreeMap<String,String>, stdin: StdioMode,
+                          inherit_env: EnvInheritance }  // filter on the inherited environment
 pub struct ExitOutcome { code: Option<i32>, signal: Option<i32> }  // fn success()
 pub struct ExitSignal;                           // Clone; fn wait().await, fn try_get()
 pub struct ExitNotifier;                         // fn notify(ExitOutcome) — first call wins
@@ -830,6 +881,11 @@ a real implementation is a one-line change from the original shape.
 
 `spawn` does **not** handle cancellation — see the spec issue below.
 
+`spawn` starts the child at once and takes its working directory as a `PathBuf`. The held start that T12 needs, and the
+identity of a process that survives a restart, are a companion port,
+[Amendment 5](#amendment-5--a-held-process-port-beside-processmanager-t12); the four methods above stay as they are until
+T24.
+
 ## 5. `orch_core::workspace`
 
 ```rust
@@ -844,6 +900,10 @@ pub trait WorkspaceManager {
     async fn get_changed_files(&self, branch: &str) -> Result<Vec<String>>;
 }
 ```
+
+These five methods take a branch or a task id as text and know nothing of who is asking. They are the v1 port and stay
+as they are until the file daemon goes (T24). The task-aware companion that T12 uses is
+[Amendment 4](#amendment-4--a-task-aware-workspace-port-beside-workspacemanager-t12).
 
 ## 6. `orch_core::template`
 
@@ -1099,6 +1159,242 @@ them.
 **What changes for you.** Nothing at a call site that compiled before. Code that needs `UnitOfWork: Send` stops
 compiling and needs a design review, not the bound back. The workspace compile check that the PR carrying the
 seven-bound diff must pass is what shows that nothing on `main` is such code. That diff is the only source change.
+
+### Amendment 4 — a task-aware workspace port beside `WorkspaceManager` (T12)
+
+Decided in [ADR 0017](decisions/0017-sqlite-storage.md) decision 29 and, for rules 7 to 9, decision 31; the obligations
+and tests are the storage spec's R145, its "Workspace port and process entry" and its "Claiming, filling and removing a
+task's directory". **Recorded before its code:** `orch-core` has none of the names below
+until the T12 core slice lands, and that slice may change a spelling only by amending this entry in the same PR.
+
+```rust
+// added to orch_core::workspace; nothing existing changes
+pub enum LocalWorkspace {
+    /// A worktree or an isolated copy: the directory of one task.
+    TaskDirectory { display_path: String, branch: Option<String>, directory: WorkspaceDirectory },
+    /// Shared mode: the trusted project root. No ownership claim is made for it.
+    SharedRoot { project_root: PathBuf },
+}
+
+/// Process-local and owned. Not `Clone`, not `Serialize`, closes its descriptor on drop.
+pub struct WorkspaceDirectory { /* opaque to orch-core */ }
+impl WorkspaceDirectory {
+    pub fn new(file: File, check: impl Fn(&File) -> Result<()> + Send + Sync + 'static) -> Self; // made by infrastructure
+    pub fn recheck(&self) -> Result<()>;               // repeat the exact-name and device/inode check now
+    pub fn checked_file(&self) -> Result<&File>;       // recheck, then lend the held descriptor to the spawner (R145 (4))
+}
+
+pub trait TaskWorkspaceManager: Send + Sync {                       // no default method
+    async fn prepare_for_task(&self, &Task, &Agent, &OrchestratorConfig) -> Result<LocalWorkspace>;
+    async fn changed_files_for_task(&self, task_id: &str, recorded_branch: &str) -> Result<Vec<String>>;
+    async fn merge_back_for_task(&self, task_id: &str, recorded_branch: &str) -> Result<MergeResult>;
+    async fn cleanup_for_task(&self, task_id: &str, recorded_branch: Option<&str>) -> Result<()>;
+}
+```
+
+**Not changed.** `WorkspaceManager` keeps its five methods, gains no method, no supertrait and no blanket
+implementation. `PrepareResult` keeps its two fields and its bytes (`{"path":…}`, plus `"branch"` only when set);
+`MergeResult` and the five implementations of `WorkspaceManager` in the tree compile as they did: `GitWorkspaceManager`,
+`FakeWorkspaceManager`, `GatedWorkspace` (in two engine test files) and `HeldWorkspace`. `ProcessManager`,
+`SpawnOptions`, `ExecuteParams` and `Adapter` are not changed by this entry: how a held directory reaches a spawned child
+is [Amendment 5](#amendment-5--a-held-process-port-beside-processmanager-t12). `orch-peer`'s wire protocol and files are not
+touched. `validate` has no task-aware twin: the lexical containment check it makes is replaced, for a task's directory,
+by the checks below.
+
+**Why.** `merge_back(branch)` and `get_changed_files(branch)` receive a branch and nothing else. Both callers (the
+collect path in `orchestrator/collect.rs` and the daemon's completion in `orchestrator/daemon/completion.rs`) hold the task
+id and the proof's stored branch, and pass only the branch. A well-formed branch of task B and one of task A cannot be told
+apart there, and parsing the id out of the branch validates a value against itself. A cache filled by `prepare` cannot carry
+the id across a restart. `PrepareResult` is two strings, so nothing that was verified at prepare time reaches the process
+that is spawned in the directory later.
+
+**Rules.**
+
+1. The task id is an argument of its own, taken from the run or lease that the engine has bound to the call, never from the
+   branch, the proof, a stored path or a title. The engine refuses a recorded branch whose task segment is not that id before
+   it calls the port; the port refuses it again, because it cannot trust its caller. The whole branch is checked: `orchestry/<task id>/`,
+   then 1 to 40 characters of `a-z 0-9 -` or the id again (the fallback slug).
+2. No method of the companion has a default body. A forward to a `WorkspaceManager` method is written by the implementor,
+   after its own ownership checks, and is never inherited: a type that implements both traits shares nothing between
+   them by default.
+3. A refusal is `Err` (kind `workspace`), never `MergeResult::Conflict` and never an empty list, and it happens before any
+   diff, merge, branch deletion or spawn. Failures that are not refusals keep their v1 answers: a `git merge` that fails is
+   still a `Conflict` (and `merge --abort` runs only when git reported a conflict), and a `git diff` that fails is still an
+   empty list.
+4. `WorkspaceDirectory` is created by `prepare_for_task`, held by the engine until the held process exists (spec R96) and
+   dropped on success, refusal, cancellation and failure to spawn. Its descriptor stays in the daemon process: no child
+   inherits it, and no log, event or message carries it. It is never stored, sent, put in a prepare cache or kept
+   across a restart; the engine prepares again from the trusted task and every check is repeated. `display_path` and
+   `branch` are what the engine may store and show.
+5. `prepare_for_task` returns the branch that the reused checkout actually holds, not one derived from the task's current
+   title. `cleanup_for_task` deletes a branch only when `recorded_branch` is `Some` and passes rule 1.
+6. The test double of the companion, in `orch_core::test_support`, applies rules 1 to 3 in memory and records no merge,
+   listing or cleanup for a refused call. A double that accepts any pair would let an engine test pass without the check.
+
+7. **Claim.** `prepare_for_task` claims a directory only through an exclusive create made in that same call: the empty,
+   private directory that it observes on open after its own successful `mkdirat`. The open supplies a handle to the object
+   observed and cannot show that the `mkdirat` created that inode; the `check` that `WorkspaceDirectory::new` receives is
+   an observation of the exact name and the device and inode at that moment, not provenance. An empty directory that the
+   call did not create, one left by a failure or a crash included, and every directory that cannot be verified as this
+   task's checkout, is `Err` (kind `workspace`) and untouched, from `prepare_for_task` and from `cleanup_for_task`.
+8. **Removal.** `cleanup_for_task` runs a read-only preflight that refuses an invalid relationship between the task, the
+   recorded branch and the caller before any change. It then runs contents, name, administrative entry and branch, in that
+   order, each only after the one before succeeded. It runs no `git worktree prune`, `git worktree remove` or `git branch
+   -D`, deletes a branch only by Git's compare-and-delete on the full ref and the object id that the listing returned, and
+   does not resume a removal after a partial failure: a state it cannot verify is `Err` (kind `workspace`) with what remains
+   preserved. `Ok(())` means that the call removed what was the task's, or found nothing at the task's exact name and no
+   listed recorded branch, or left an entry that is another name's alone. A partial completion is `Err`; the port has no
+   other channel for it, and none is added.
+9. **Accepted residuals.** For release 1.1 only, six same-user residuals are accepted: substitution at the claim, Git
+   writes during a replacement, removal of a substituted empty directory, cleanup through a held descendant that moved
+   outside the workspace, Git ref deletion, and Git's own recursive removal, by pathname, of what a failed or interrupted
+   initialization made, which can remove the contents of a non-empty substitute at the workspace path; each is reassessed
+   at 2.0. The implementors' guarantees are those of the spec's "Claiming, filling and removing a task's directory", and
+   none of them promises that what Git's own cleanup removes is preserved. The creation and fill of a new directory by Git is
+   not held on that account. No type, method, bound or error kind above changes.
+
+**What it costs.** One more `Arc<dyn …>` in the engine's dependencies for the T12 lifecycle, a second set of fakes, and two
+traits to keep in step until T24 removes the v1 port from the daemon.
+
+**What changes for you.** Nothing at a call site of the v1 port; the file daemon keeps calling it unchanged until T24. A T12
+caller of `merge_back`, `get_changed_files` or `cleanup` on the v1 port is a defect: the T12 equivalents of the collect
+path and of daemon completion call the companion only.
+
+### Amendment 5 — a held-process port beside `ProcessManager` (T12)
+
+Decided in [ADR 0017](decisions/0017-sqlite-storage.md) decision 30; the obligations, the order of the steps and the tests
+are the storage spec's R146 and its "Held process start". **Recorded before its code:** `orch-core` has none of the names
+below until the T12 process slice lands, and that slice may change a spelling only by amending this entry in the same PR.
+
+```rust
+// added to orch_core::process; nothing existing changes
+/// Who a process is, as the kernel reports it: the pid and a token that tells this process from a later one with the
+/// same pid. Compared for equality only, never read as a time.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ProcessIdentity { pub pid: u32, pub start: ProcessStart }
+pub struct ProcessStart(/* opaque text; Clone, Debug, Eq, Hash */);
+impl ProcessStart { pub fn as_str(&self) -> &str; pub fn from_recorded(text: &str) -> Result<Self>; }
+// The text is 1 to 256 UTF-8 bytes with no control character (U+0000..U+001F, U+007F..U+009F). The bound and the character
+// rule are proposed, and stay so: the Run format applies them at `16c33a141` and the held core's source at `94e6adbf8` has
+// the same predicate (a static comparison, not an integrated run), but they are written in two places and the owners' agreement
+// is not recorded (the spec's open point 1 of "The start identity of a process"). `from_recorded` refuses any
+// other text and keeps a valid one unchanged: no trim, no case fold, no normalisation. `as_str` returns what it holds. The
+// producer builds a `ProcessStart` through the same rule, and the Run record stores the text exactly (rule 11).
+
+/// Where the held child's working directory comes from.
+pub enum HeldEntry<'a> {
+    /// A task's directory. The child's cwd is the object that handle holds, checked again at the handoff.
+    Directory(&'a WorkspaceDirectory),
+    /// Shared mode: the trusted project root, entered by path as `spawn` does. No ownership claim.
+    SharedRoot(&'a Path),
+}
+
+pub struct HeldSpawn<'a> {                    // `SpawnOptions` without `cwd`, plus the program
+    pub command: &'a str,
+    pub args: &'a [String],
+    pub entry: HeldEntry<'a>,
+    pub env: BTreeMap<String, String>,
+    pub stdin: StdioMode,
+    pub inherit_env: EnvInheritance,
+}
+
+/// One child that is created and cannot run its agent yet. Owned, not `Clone`, not `Serialize`.
+pub struct HeldChild { /* opaque to orch-core: a boxed owner that the implementation supplies */ }
+impl HeldChild {
+    pub fn new(owner: Box<dyn HeldOwner>) -> Self;       // for implementations and doubles
+    pub fn identity(&self) -> &ProcessIdentity;
+    pub fn try_exit(&self) -> Option<ExitOutcome>;       // the child ended while held
+    pub fn release(self) -> Result<SpawnedChild>;        // consumes; the agent starts; the ordinary supervisor owns the rest
+    pub async fn abort(self) -> Result<()>;              // consumes; Ok only once the child is gone and reaped
+}                                                        // Drop of an unreleased `HeldChild` aborts it and arranges the reap
+pub trait HeldOwner: Send { /* identity, try_exit, release(self: Box<Self>), abort(self: Box<Self>) */ }
+
+pub enum IdentifiedStop { NotRunning, Replaced, Stopped }   // Replaced: the pid is alive under another start; left alone
+
+#[async_trait]
+pub trait HeldProcessManager: Send + Sync {                  // no default method
+    async fn spawn_held(&self, admission: Box<dyn SpawnReservation>, request: HeldSpawn<'_>) -> Result<HeldChild>;
+    fn observe(&self, pid: u32) -> Result<Option<ProcessStart>>;      // None: no such process; no signal is sent
+    async fn stop_identified(&self, identity: &ProcessIdentity, grace: Duration) -> Result<IdentifiedStop>;
+}
+```
+
+**Not changed.** `ProcessManager` keeps its four methods, gains no method, no supertrait and no blanket implementation.
+`SpawnOptions` keeps its four fields (`cwd` stays a `PathBuf`), and `ExecuteParams`, `Adapter`, `SpawnedChild`, `ExitSignal`,
+`SpawnAdmission`, `SpawnReservation` and `FakeProcessManager` compile as they did. Every implementation of `ProcessManager`
+in the tree (`SystemProcessManager` and `SnapshotEnvProcessManager` in `orch-infra`, `FakeProcessManager` in `orch-core`,
+and the test doubles of the other crates) needs no edit. The eight adapters spawn as they did, through `ProcessManager::spawn`: **how an adapter's chosen
+command line reaches `spawn_held` is not decided by this entry** (spec "Held process start", open point 1) and no adapter
+changes with it. `orch-peer` does not use this port.
+
+**Why.** `spawn` returns a running child: a stop between the spawn and the commit of the run's pid leaves an agent that
+no row names, on a workspace that recovery would hand to a second run (R96). A held child lets the engine commit first
+and release after. `SpawnOptions.cwd` is a `PathBuf`, which a name lookup resolves when the child starts; the handle of
+Amendment 4 is a descriptor, and only a port that takes it can enter the object that was checked. A pid alone cannot tell a
+process from a later one that reuses it; R96, R100 and `process.stop` ask for the start time as well, and R41 as amended by R146 asks for the recorded start identity.
+
+**Rules.**
+
+1. **No default body, no forward.** A method of the companion that has no real implementation is not written to call
+   `ProcessManager::spawn`. A type that implements both traits shares nothing between them by default. No `SIGSTOP` after
+   a launch stands in for a held start: the executable that the agent is has not run when the child is returned.
+2. **The child is held, and it is the agent.** `spawn_held` returns, without waiting for the agent to start, one child
+   that leads its own process group as `spawn`'s children do (`Command::process_group(0)`), whose pid and start identity the kernel
+   reported. Trusted setup may run before the return. The selected executable, its dynamic loader and any hook of
+   either cannot run until `release`. The process that is released is the one that becomes the agent: the pid and the
+   start identity do not change at the release.
+3. **Admission.** `spawn_held` takes a reservation that the caller admitted (`try_admit` returned `true`) and consumes it.
+   Its charge, and every other launch resource, are taken before the child is created, stay charged while the child is
+   held, and are given back only when the child has been aborted and reaped or has passed, at `release`, to the ordinary
+   supervision that a spawned child has. Exhaustion fails closed and creates no child. A job that the implementation
+   submitted and that outlives the future that awaited it keeps the charge and the ownership of its child until the child
+   is reaped.
+4. **Entry.** `HeldEntry::Directory` is checked (`WorkspaceDirectory::checked_file`) before anything is created, and the
+   child's working directory is the object that the borrowed descriptor holds, installed from that descriptor: no
+   second path lookup, no display path, no `chdir` of the daemon. The call borrows the handle and keeps none of it: a
+   descriptor that the implementation duplicates is close-on-exec and is closed on every exit of the call and of any job it
+   submitted. A failed check is `Err` of kind `workspace` and creates no child. `HeldEntry::SharedRoot` is the one entry
+   by path, because shared mode makes no ownership claim.
+5. **Descriptors.** No descriptor of the daemon reaches the agent: not the directory handle, not the release channel, not a
+   database, lock or log descriptor. The release channel is private to the child and its owner.
+6. **Parent death and the channel.** A held child exits, without running the agent, when its parent process is gone or
+   when the release channel is lost before `release`. A second holder of the channel's write end (a process that
+   inherited a copy) must not keep it waiting: the exit does not rest on the channel closing alone.
+7. **One release, one ownership.** `release` and `abort` consume the `HeldChild`; neither can be called twice, and a second
+   release is a compile error, not a runtime refusal. If the child ended while held, `release` is `Err` and the agent
+   never ran. Whichever of the two takes the owner first decides; the caller keeps the owner in a place that only one
+   of them can empty (spec "Held process start", step 7). `release` returns the child's pipes and its `ExitSignal`:
+   nothing of the child's output is readable before it.
+8. **Reap.** Dropping an unreleased `HeldChild`, aborting it, a cancelled `spawn_held`, a refused commit and a failed setup
+   each end with the child killed (its group) and reaped, even when the task that owned it has gone. `abort` is `Ok` only
+   when that is done; a failure to confirm it is `Err`, and the drop path keeps trying.
+9. **Identity.** `observe` reports the start identity of a live process, or `None`, and never signals. `stop_identified`
+   signals the process group of `identity.pid` only when `observe` still reports `identity.start` for that pid; a pid under
+   another start is `Replaced` and is not touched; the grace and the kill follow `kill_with_grace`. On Linux the start
+   identity is built from what the kernel reports for the process (its start tick in `/proc/<pid>/stat` and the boot
+   identity); the exact text is the implementation's, within the bounds of `ProcessStart` above, and a value of one boot is
+   never equal to one of another. The identity that the engine records is the one its own held child reported; what `observe` returns later is compared with a record and never recorded, and no identity is made from a pid or a clock.
+10. **The doubles.** `orch_core::test_support` gets a held process double that applies rules 1, 3, 4, 7 and 8 in memory:
+    it refuses an unadmitted reservation and a directory whose recheck fails, creates no child for either, shows its
+    agent's marker only after the one release, and kills nothing it did not create. A double that releases without a
+    prior hold would let an engine test pass without the order.
+11. **Recording.** The engine records a child's identity in the run it started, and nowhere else: the `Run` of the
+    storage port has an optional `process_start` (`Option<String>`, in `orch-domain`, because `orch-core` depends on it and
+    not the reverse) next to `pid`, and the SQLite detail and `runs.local` carry the same member (spec, "The start identity
+    of a process"; ADR 0017 decision 30). The text that the producer's `ProcessStart` holds is the text that is stored and
+    the text that `from_recorded` reads back, byte for byte. A run's pid is committed together with its identity and never
+    without it, a stored identity without a pid is refused, and a run that records a pid and no identity has an unknown
+    identity: `observe` can never match it, `stop_identified` is not called for it, and nothing writes one for it later.
+    No existing trait signature of this surface changes for this rule: the `Run` field is a data change of `orch-domain`
+    and the storage format, owned by the migration 004 slice. That `Run` side is built and inactive at `16c33a141`; nothing
+    records an identity in it yet, and `ProcessStart` is not in the source tree at `16c33a141`.
+
+**What it costs.** One more `Arc<dyn …>` in the engine's dependencies for the T12 lifecycle, a second process port and
+fake to keep in step with the first until T24 removes the v1 launch from the daemon, and a trusted executable in the
+held start that the path and process security review reads (spec "Held process start", open point 3).
+
+**What changes for you.** Nothing at a call site of `ProcessManager`: the file daemon and the adapters spawn as they did.
+A T12 launch that calls `ProcessManager::spawn` for an agent, or commits a pid before the child is held, is a defect.
 
 ---
 
