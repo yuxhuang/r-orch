@@ -1285,7 +1285,7 @@ mod claimed_run_tests {
 
     #[test]
     fn claimed_run_damaged_allocation_state_is_refused_and_never_repaired() {
-        for damage in 0..10 {
+        for damage in 0..11 {
             let mut view = imported();
             match damage {
                 0 => {
@@ -1309,7 +1309,8 @@ mod claimed_run_tests {
                         .attempt_no = Some(1)
                 }
                 8 => view.project.bindings.get_mut("imported-2").unwrap().counted = false,
-                _ => view.project.allocations.get_mut("t").unwrap().run_no = u64::MAX,
+                9 => view.project.allocations.get_mut("t").unwrap().run_no = u64::MAX,
+                _ => view.project.bindings.get_mut("imported-4").unwrap().epoch = 10,
             }
             let before: Vec<_> = view
                 .project
@@ -1334,6 +1335,12 @@ mod claimed_run_tests {
                 .collect();
             assert_eq!(before, after);
             assert!(view.get_lease("t").unwrap().is_none());
+            if damage == 10 {
+                assert_eq!(view.project.bindings["imported-4"].epoch, 10);
+                view.project.bindings.get_mut("imported-4").unwrap().epoch = 4;
+                let (lease, record) = allocate(&mut view, run("after-damage"));
+                assert_eq!((lease.epoch, record.position), (5, 5));
+            }
         }
     }
 }

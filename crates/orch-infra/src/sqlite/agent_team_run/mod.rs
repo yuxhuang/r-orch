@@ -825,6 +825,80 @@ mod tests {
                 );
             }
         }
+        // Neither refusal can be supplied accidentally by a unique-index collision.
+        for (column, highest) in [("epoch", 10), ("attempt_no", 7)] {
+            let (_temp, data) = crate::sqlite::test_data();
+            let disk = DiskBlobStore::open(data.root()).unwrap();
+            let mut conn = native_conn();
+            let tx = conn.transaction().unwrap();
+            let mut sql = NativeSql::new(&tx, &disk, "p", 123);
+            imported_allocation(&mut sql, false);
+            tx.execute(
+                &format!("UPDATE runs SET {column}=?1 WHERE id='imported-4'"),
+                [highest],
+            )
+            .unwrap();
+            if column == "attempt_no" {
+                tx.execute(
+                    "UPDATE counters SET value=4 WHERE name=?1",
+                    [NativeSql::allocation_key("t", "attempt_no")],
+                )
+                .unwrap();
+            }
+            let error = sql
+                .allocate_claimed_run(&allocation_caller(), run(), 0)
+                .unwrap_err();
+            assert!(
+                match (&error, column) {
+                    (super::super::SqliteError::LeaseCorrupt(_), "epoch") => true,
+                    (
+                        super::super::SqliteError::CounterBehind { name, value, .. },
+                        "attempt_no",
+                    ) => *name == "attempt_no" && *value == 4,
+                    _ => false,
+                },
+                "{column}: {error:?}"
+            );
+            for (table, expected) in [("runs", 4), ("leases", 0)] {
+                assert_eq!(
+                    tx.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r
+                        .get::<_, i64>(0))
+                        .unwrap(),
+                    expected
+                );
+            }
+            assert_eq!(
+                tx.query_row("SELECT next_epoch FROM task_epochs", [], |r| r
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                5
+            );
+            assert_eq!(
+                tx.query_row(
+                    &format!("SELECT {column} FROM runs WHERE id='imported-4'"),
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+                highest
+            );
+            for (name, expected) in [
+                ("position:run".to_owned(), 4),
+                (NativeSql::allocation_key("t", "run_no"), 4),
+                (
+                    NativeSql::allocation_key("t", "attempt_no"),
+                    if column == "attempt_no" { 4 } else { 5 },
+                ),
+            ] {
+                assert_eq!(
+                    tx.query_row("SELECT value FROM counters WHERE name=?1", [name], |r| {
+                        r.get::<_, i64>(0)
+                    })
+                    .unwrap(),
+                    expected
+                );
+            }
+        }
         for kind in ["run_no", "attempt_no"] {
             for damage in [None, Some(-1), Some(0)] {
                 public_counter_damage_does_not_latch(kind, damage).await;
