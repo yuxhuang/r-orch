@@ -27,7 +27,7 @@ against it. Changing anything here needs an explicit amendment — it breaks
 > **Amendment 4 is revised (2026-11-29, ADR 0017 decision 31)** by the owner's disposition of the workspace-ownership
 > escalation: the signatures below do not change, and rules 7 to 9 state what the implementors of the port may claim,
 > remove and must refuse. The claim is the observation of the empty directory that the call's own exclusive create made;
-> five same-user residuals are accepted for 1.1 and reassessed at 2.0.
+> six same-user residuals are accepted for 1.1 and reassessed at 2.0.
 >
 > **Amendment 5 adds a companion held-process port**, `HeldProcessManager`, beside `ProcessManager`, which does not
 > change: no method, no field of `SpawnOptions`, no bound. It is recorded before its code — see
@@ -1179,11 +1179,13 @@ that is spawned in the directory later.
    preserved. `Ok(())` means that the call removed what was the task's, or found nothing at the task's exact name and no
    listed recorded branch, or left an entry that is another name's alone. A partial completion is `Err`; the port has no
    other channel for it, and none is added.
-9. **Accepted residuals and holds.** For release 1.1 only, five same-user residuals are accepted: substitution at the claim,
-   Git writes during a replacement, removal of a substituted empty directory, cleanup through a held descendant that moved
-   outside the workspace, and Git ref deletion; each is reassessed at 2.0. The implementors' guarantees are those of the
-   spec's "Claiming, filling and removing a task's directory", which also holds one effect (Git's own recursive cleanup of a
-   failed initialization, H1) outside every acceptance. No type, method, bound or error kind above changes.
+9. **Accepted residuals.** For release 1.1 only, six same-user residuals are accepted: substitution at the claim, Git
+   writes during a replacement, removal of a substituted empty directory, cleanup through a held descendant that moved
+   outside the workspace, Git ref deletion, and Git's own recursive removal, by pathname, of what a failed or interrupted
+   initialization made, which can remove the contents of a non-empty substitute at the workspace path; each is reassessed
+   at 2.0. The implementors' guarantees are those of the spec's "Claiming, filling and removing a task's directory", and
+   none of them promises that what Git's own cleanup removes is preserved. The creation and fill of a new directory by Git is
+   not held on that account. No type, method, bound or error kind above changes.
 
 **What it costs.** One more `Arc<dyn …>` in the engine's dependencies for the T12 lifecycle, a second set of fakes, and two
 traits to keep in step until T24 removes the v1 port from the daemon.
@@ -1206,7 +1208,9 @@ below until the T12 process slice lands, and that slice may change a spelling on
 pub struct ProcessIdentity { pub pid: u32, pub start: ProcessStart }
 pub struct ProcessStart(/* opaque text; Clone, Debug, Eq, Hash */);
 impl ProcessStart { pub fn as_str(&self) -> &str; pub fn from_recorded(text: &str) -> Result<Self>; }
-// The text is 1 to 256 UTF-8 bytes with no control character (U+0000..U+001F, U+007F..U+009F). `from_recorded` refuses any
+// The text is 1 to 256 UTF-8 bytes with no control character (U+0000..U+001F, U+007F..U+009F). The bound and the character
+// rule are proposed, not yet agreed: the spec's open point 1 of "The start identity of a process" has the format owner and
+// the held-core owner confirm them before either freezes. `from_recorded` refuses any
 // other text and keeps a valid one unchanged: no trim, no case fold, no normalisation. `as_str` returns what it holds. The
 // producer builds a `ProcessStart` through the same rule, and the Run record stores the text exactly (rule 11).
 
