@@ -16,7 +16,7 @@
   check of decision 16 stays for Linux (an isolated, authorized Linux host; spec R42, issue 110) and is
   pending.
 - Decisions 1 to 6 and 14 restate decisions the owner already took in the goal and are binding. Decisions 7 to 13
-  and 15 to 28 are the design and stay proposed until the owner's approval gate. The numbers in decision 9 are
+  and 15 to 31 are the design and stay proposed until the owner's approval gate. The numbers in decision 9 are
   the owner's to rule (the spec's AP13); no record shows that the owner set them.
 - The owner's answers (2026-11-20 and 2026-11-21): every point of the spec is answered as recommended,
   except AP13, which is answered in its direction; the spec's "Owner's answers" has a row for every id and
@@ -553,6 +553,109 @@ across a crash, lists that do not load everything, and a retried request that ru
     Positions are allocated per project and family, kept by an update, moved by `move_to_end` and never rewound by a
     delete. A second migration rebuilds the four tables and creates none.
 
+29. **The workspace port is task-aware, and a process enters the directory that was checked.** Added 2026-11-28 by the
+    lead's ruling on the T12 workspace port (option 1 of two; the owner's merge ratifies it). Decision 20 and the spec's
+    R106 and R118 require that a directory or a branch be shown to be one task's before it is reused, entered, merged
+    or removed. The 1.0 `WorkspaceManager` cannot show it: `merge_back(branch)` and `get_changed_files(branch)` receive a
+    branch and no task id, both callers hold the id and pass only the stored branch, and a well-formed branch of one task
+    cannot be told from the branch recorded for another. A prepare result is two strings, so what `prepare` verified is gone
+    when the process is spawned in the directory. A companion port, `TaskWorkspaceManager`, sits beside the old one and
+    changes none of it (`docs/TRAITS-FROZEN.md`, Amendment 4). Its merge, changed-files and cleanup take the task id and
+    the recorded branch as two arguments, the id coming from the run or lease the engine bound to the call and never from
+    the branch, the proof, a stored path or a title. The whole branch shape is checked against that id, including the id
+    fallback slug, and the branch is acted on only when the repository's own listing of `refs/heads/` holds it, loose or
+    packed, and then by the checked ref or the object it resolved to. A directory is one component below `workspaces/`,
+    opened without following a link, listed from its held parent under exactly the id's bytes, the same device and inode as
+    the entry at that name, created exclusively and checked again; a failed check removes only the empty directory that this
+    call's own exclusive create made and observed (decision 31 of 2026-11-29 replaces the earlier phrase "provably the one
+    just made", which no available primitive can satisfy, and states what the observation does not show). A reused checkout is judged by its own branch, after a title change too. The directory is
+    held by a process-local handle from the preparation to the creation of the process, which is entered by that hold after
+    the check is repeated; the handle is never stored or serialised, and after a restart the engine prepares again from the
+    trusted task. The old port, `PrepareResult` and its bytes, shared mode, remote agents, the file daemon and orch-peer's
+    protocol stay as they are until T24, and no method of the new port has a default body that reaches the old one.
+    The docs, the core trait and its doubles, the confined-directory helper, the workspace implementation and the engine's
+    process entry are five slices with five owners; mutually dependent changes land as one integration candidate. The
+    decision releases the contract work only and moves no first-use or acceptance hold of T12. Three points are open (the
+    spec's "Workspace port and process entry"): how a held directory reaches a child through `ExecuteParams` and
+    `SpawnOptions` (decided by decision 30), how the review criteria at completion obtain a handle, and what shared mode
+    carries.
+
+30. **A process is created held, its identity is committed, and only then is it released.** Added 2026-11-29 by the
+    lead's ruling on the T12 held process and directory entry (the owner's merge ratifies it). Decision 29 holds the checked
+    directory until the process exists; the spec's R96 asks that the run's pid and start time be committed before the agent
+    runs. `ProcessManager::spawn` does neither: it returns a child that already runs, and takes its working directory as a
+    `PathBuf` that is looked up when the child starts. A stop between the spawn and the commit leaves an agent that no row
+    names, on a workspace that recovery hands to a second run. A companion port, `HeldProcessManager`, sits beside
+    `ProcessManager` and changes none of it (`docs/TRAITS-FROZEN.md`, Amendment 5; the spec's R146 and "Held process
+    start"). It creates one child that leads its own process group and cannot run the agent's executable, its loader or
+    their hooks, reports the kernel's pid and start identity, and takes the checked directory by borrowing its handle, so
+    that the child's working directory is the object that was checked and not a name looked up again. The engine commits the
+    run as `running`, with the pid, the start identity and the prompt's blob reference, in a second transaction that checks
+    the run's expected revision and its lease; it then releases the child once, by consuming its owner, after a durable
+    receipt. A commit whose outcome is unknown keeps the child held and is decided by a reread through a fresh snapshot
+    that must match this transaction's result exactly; every other failure aborts the child and reaps it. A held child
+    exits without running the agent when its daemon is gone or its release channel is lost, even if another process holds a
+    copy of the channel. After a restart nothing holds release authority: recovery takes a recorded process to be alive
+    only when its pid is observed with its recorded start identity, and never replays an earlier generation's start. The
+    decision refines decision 29's open point 1: `ExecuteParams`, `SpawnOptions` and the adapters do not change, and how an
+    adapter's command line reaches the held start is left open (the spec's open point 1 of "Held process start"). The
+    start identity is recorded in the run: an amendment of 2026-11-29 (the lead's decision, task tsk_tlBG6Jd, option A)
+    gives the `Run` an optional `process_start`, a member of its authoritative detail beside `pid`, and `runs.local`
+    derives the same member beside `pid`. The held producer supplies it as opaque text of 1 to 256 bytes without a control
+    character (the bound and the character rule are proposed here: the spec's open point 1 of "The start identity of a
+    process" has the format owner and the held-core owner agree on them before either freezes), and the storage keeps its
+    exact representation and validates it when it decodes it. A lease fences the
+    operation and can expire or disappear while the run survives, so a column of `leases` would lose the identity; a table
+    keyed by run would copy the run's association and add a consistency check; the JSON projection that exists takes the
+    member, so migration 004 is not edited. The second transaction records the pid and the identity together and a pid
+    never goes in without one: a token without a pid is refused, and a detail and a projection that disagree are a
+    stored-data error. An identity that is absent (a run from before the amendment, or an import) is unknown, is
+    preserved as absent through every round trip, and is never made up from a pid, a clock or a later observation. R41,
+    R96, R100 and `process.stop` treat a pid as the recorded child, or signal it, only with a verified matching identity
+    and the run or lease authority that each requires; a pid with no identity is not alive and is never signalled (the
+    spec states this as the reading of "a verified matching identity" that the lifecycle owner confirms, open reading 3
+    of "The start identity of a process"). The
+    import keeps R105 and R119: values from a source are data, and a 1.0 directory has no identity to import. The
+    mechanism is the producer's, under `unsafe_code = "forbid"`. The core port and its double, the producer in `orch-infra`, and the
+    engine's consumer have separate owners, as decision 29's slices do. The decision releases the contract work only and
+    moves no first-use or acceptance hold of T12; the file daemon launches as before until T24.
+
+31. **Release 1.1 claims the empty directory that it observes after its own successful create, and accepts six same-user
+    residuals.** Added 2026-11-29 by the owner's disposition of the workspace-ownership escalation (option A, "amend the
+    rule"), and extended the same day by the owner's disposition of escalation 14 (option 1, "accept as sixth risk").
+    Decision 29 and the spec's R118 and R145 (2) let the daemon remove only a directory that is "provably the one
+    just made". The producer design (task tsk_hlNhG0p) found that no primitive in the reviewed set can show it: `mkdirat`
+    returns a status and no descriptor, so the open that follows supplies a handle to the object that it observed, and a
+    same-user substitute with the same name, type, owner and mode is indistinguishable from the directory that `mkdirat`
+    made. The owner ruled that for 1.1 the daemon may claim the empty workspace directory observed on open after its own
+    successful `mkdirat`, and accepted five same-user residuals: substitution at the claim, Git writes during a
+    replacement, removal of a substituted empty directory, recursive cleanup that goes on through a held descendant that
+    has moved outside the workspace, and Git ref deletion. Each is reassessed at 2.0, when workers are separate
+    processes. The independent security challenge (task tsk_QE-_0KC) accepted the actor assumption with narrower wording
+    (a process with effective access to the namespaces in question, not every process of the same user id), accepted the
+    primitive limits for the reviewed set only, and required corrections that this decision adopts. The claim is made only
+    by the operation whose own `mkdirat` succeeded: an empty directory that this call did not create, however it came to be
+    empty, is refused and preserved, because the ruling does not cover it. A removal begins with a read-only preflight that
+    refuses an invalid relationship between the caller, the task and the recorded branch before anything is changed, and
+    then runs contents, name, administrative entry and branch in that order, each phase only if the one before succeeded,
+    with the administrative entry taken from the verified checkout's own two-way link and never inferred from a name. It
+    does not resume after a partial failure: the proof that it destroys cannot be rebuilt, so a repeat refuses and
+    preserves what remains. Descents refuse to cross a mount, failing closed, by `openat2` with `RESOLVE_NO_XDEV` where the
+    helper's owner can use it. Foreign-task state, uncertain ownership, partial failure and ordinary mistakes keep the
+    refusal and preservation of the binding decisions everywhere outside the six residuals. The sixth residual is Git's own
+    recursive removal, by pathname, of what `git worktree add` and `git clone` made when they fail or are interrupted: the
+    independent review found that during a failed or interrupted initialization Git can recursively remove a non-empty
+    same-user substitute at the workspace path, and the contents are lost. The owner accepted it as the sixth named risk for
+    1.1 beside the five above and asked that it be reassessed at 2.0 with them. The owner authorized neither a mechanism
+    that excludes it nor a restriction of 1.1's creation and fill to shared mode and the reuse of a verified checkout, so
+    the creation and fill of a new directory by Git is not held on this account, and a request for either alternative is a
+    new owner decision. An ordinary failed fill leaves a missing name that is not a mismatch (in worktree mode Git removes
+    the directory and its own administrative directory and leaves the branch), and the failure path removes contents and
+    name only and never an administrative entry or a branch. The decision changes no core signature, no process port, no
+    schema and no wire, moves no first-use, qualification, activation, integration or publication hold, and does not choose
+    the isolation design of the owner's option C. The spec's "Claiming, filling and removing a task's directory" is the
+    contract and holds the vectors.
+
 ## Alternatives considered
 
 - **Keep files and add indexes, a journal and file locks.** Each 2.0 need (atomic claim, fencing, paging,
@@ -758,6 +861,53 @@ across a crash, lists that do not load everything, and a retried request that ru
   original bytes "including for indirect keys", and the decision for tasks has no such requirement.
 - **A digest as the order of an indirect text, or a truncated prefix.** A digest has no lexical order and a prefix
   cannot order two texts that share it. Rejected: the reference compares bytes.
+- **Take the owner out of the stored branch.** The id would be read from the value it is meant to validate, and the branch
+  of task B recorded for task A passes. Rejected for decision 29: the id must arrive as an argument of its own.
+- **A table from branch to task, filled by `prepare`.** It is gone after a restart, and a table that a later call trusts
+  becomes the authority it was meant to check. Rejected: after a restart the engine prepares again from the trusted task.
+- **Add the task id to the five `WorkspaceManager` methods.** One trait, but it changes five implementations and both
+  callers of the file daemon, which stays active until T24, in the same change as the new rule. Rejected for a companion
+  port that the T12 lifecycle alone uses.
+- **A default method on the new trait that forwards to the old one.** An unchecked path would sit behind a checked name.
+  Rejected: no method of the companion has a default body.
+- **A prepare-only first slice, with merge and entry later (the ruling's option 2).** A smaller first diff that leaves the
+  branch check of R106 and the entry without an owner and cannot close the slice's acceptance. Rejected.
+- **Check the name again just before the spawn and enter by path.** The check and the entry are two lookups of a name, and
+  an entry swapped between them is entered. Rejected for a held directory whose identity is checked at the handoff and
+  that the child's working directory is taken from.
+- **Record the start identity in a column of `leases` (decision 30).** A lease fences an operation and can expire or be
+  released while the run survives, and the stop of a cancelled run runs after its lease is released; the identity would be
+  gone when `process.stop` needs it. Rejected: the run is the record that outlives the lease.
+- **Record it in a new table keyed by run (decision 30).** It repeats the run's association and adds a consistency check
+  between two records of one process, and it is a migration. Rejected: the existing `runs.local` projection takes the member.
+- **Fall back to the pid alone when no identity is reported (decision 30).** A pid is reused; the guarantee of R41, R96 and
+  R100 is that a recorded process is the one that was started. Rejected: a start that cannot report an identity creates no
+  child, and a run with a pid and no identity is not alive.
+- **Keep "provably the one just made" and ship a partial milestone (the owner's option B for decision 31).** Creation, fill
+  and removal stay held; no new directory could be claimed, so worktree and isolated preparation could not start on the T12
+  port and T24 could activate only shared mode. Not chosen by the owner. A narrower form of it, shared mode and the reuse
+  of a verified checkout only, is one way to answer the held effect of decision 31.
+- **Change who the acting process is, so that the namespace is exclusive (the owner's option C).** A real boundary, but it
+  needs privilege or `unsafe` code and new dependencies and changes how every agent runs; it is the worker model of 1.5,
+  not 1.1. Not decided by decision 31.
+- **Claim any empty directory found at the name, including one left by a failure or found after a restart (the producer
+  design's D2).** It reads the owner's ruling, which covers the directory observed after the call's own successful
+  `mkdirat`, as covering every empty directory, and would claim or remove an ordinary misplaced empty directory of another
+  task. Rejected by the challenge; whether to extend the claim is the owner's (spec open point H2).
+- **A staging directory published by `renameat2(RENAME_NOREPLACE)`.** Not more private against a process of the same
+  user, the rename's source is a name so it can publish a substitute, and Git records the path it was given.
+- **A marker file written into the new directory before Git fills it.** `git worktree add` and `git clone` refuse a
+  directory that holds entries, and writing it changes an object that is not yet claimed.
+- **Fill the directory without Git.** It would bind the fill, at the cost of an archive reader and an index writer: a new
+  dependency or a hand-made parser of untrusted input.
+- **Attest the created inode through a file-event or file-handle interface.** It needs `unsafe` code or a new dependency,
+  both outside the grant, depends on the kernel version and the filesystem, and does nothing for removal, Git or the ref.
+- **`git worktree remove` after the daemon removed the directory.** Git checks the path again by name and deletes the
+  tree that answers it; the loss is not bounded to one empty directory.
+- **Leave an empty directory for each task instead of removing the name.** It avoids the third residual, leaves one
+  directory per task for ever and contradicts `workspace.remove`. It stays available as a stricter variant.
+- **Compare the device number to keep the removal out of a mounted tree.** A bind mount of the same filesystem has the
+  same device number, so contents could be traversed before the final unlink fails.
 
 ## Consequences
 
@@ -794,7 +944,22 @@ across a crash, lists that do not load everything, and a retried request that ru
   than that bound before it kills it; the RUNBOOK must say so, and no default of any service manager is
   relied on here. A checkpoint that keeps failing, a backlog that stays, and corruption seen by
   any connection are shown by `orch status` and `orch doctor` and are not attention items.
-- `orch-peer` is touched at the places decision 18 names, which the owner approved, and nowhere else.
+- `orch-peer` is touched at the places decision 18 names, which the owner approved, and at one more place, which is not
+  production code: the test module of `crates/orch-peer/src/worker.rs` builds a domain `Run` with every field named
+  (`terminal`, line 1865 at `bb11e1cfa`), and gains `process_start: None` (the next consequence). Nothing else of the
+  crate changes: no source, wire message or peer file, and no behaviour, so goal decision 15 is kept. That one edit is the
+  lead's bounded grant for the run format, not the owner's approval of decision 18; the owner is asked only if the owner
+  reads goal decision 15 as forbidding even a test initializer.
+- The `Run` type of `orch-domain` and the Run detail format gain one optional member, `process_start` (decision 30). Every
+  existing detail, `local` object and 1.0 file stays valid and byte-identical, and migration 004 is not edited. `Run` has
+  no `Default`, so each literal of it that names every field needs the new member. `git grep -wF 'Run {' -- '*.rs'` at
+  `bb11e1cfa` finds 129 lines in 52 files in eight crates and `xtask`, and 18 of them are such literals: one in
+  `orch-domain`'s own test and 17 elsewhere (`orch-cli`, `orch-core`, `orch-engine`, `orch-peer`, `orch-tui` and `xtask`;
+  two of them production code in `orch-engine`); the spec's *Compatibility* gives the split. The format owner adds exactly
+  `process_start: None` to those 17 under the lead's bounded grant (task tsk_-Csmo1N), so the owners are not asked one by
+  one, and every other change in those files stays with them. A run
+  that records a pid and no identity (one from before the amendment, or an import) is ended at recovery without a signal,
+  and a process of which no identity was ever recorded is neither stopped nor seen by the restore guard.
 - Files in the data directory can no longer be found by an id with `ls`: an event file (which exists only
   with the fallback, not built in release 1.1) and a project record
   are named by hashes, which the storage reference (`docs/storage.md`) must explain how to compute. A copy
@@ -831,3 +996,36 @@ across a crash, lists that do not load everything, and a retried request that ru
   format's, and the same strict reader. A rendered prompt is always an object on disk, so a run costs one object read
   to show its prompt and equal prompts cost one object. Everything that names an object (the sweep, `orch db verify`, a
   backup, an export and an import) reads `entity_blob_refs` as well as `task_blob_refs`, `task_attachments` and `runs`.
+- Two workspace traits exist until T24 removes the old one from the daemon, with two sets of doubles. The engine's T12
+  lifecycle holds a directory handle for the short span between a preparation and a spawn, and must close it on every exit.
+  The frozen `ExecuteParams` and `SpawnOptions` carry a path and no handle; decision 30 leaves them unchanged and takes the
+  handle through the companion held-process port, so a child is started in the held directory through that port, and how an
+  adapter's command line reaches the held start is still open (spec "Held process start", open point 1). The review criteria
+  that run at completion need the same entry, and the port has no read-only open for them (spec "Workspace port and process
+  entry", open point 2).
+- Decision 31 accepts six same-user residuals for 1.1 only (substitution at the claim, Git writes during a replacement,
+  removal of a substituted empty directory, cleanup through a held descendant that moved outside the workspace, Git ref
+  deletion, and Git's own recursive removal of what a failed or interrupted initialization made, which can remove the
+  contents of a non-empty substitute at the workspace path). Nothing in 1.1 closes any of them, and each is reassessed at 2.0
+  when workers are separate processes. The
+  confinement helper gains two removal operations, a claim inside the exclusive create and a mount-refusing open; the
+  workspace implementation uses no `remove_dir_all`, `git worktree remove`, `git worktree prune` or `git branch -D`.
+- A task whose attempt leaves an empty or partly filled directory fails with `workspace` at every later start, and its
+  cleanup refuses the same directory, until a person looks at it and removes it; nothing resumes a removal whose proof it
+  destroyed, and a stale administrative entry is removed by a person with `git worktree prune`. The removal fails closed in
+  more cases than that, and ordinary events reach them: a crash between the removal's third and fourth phases, a directory
+  removed by hand with its branch still listed, an agent that switches, renames or detaches its checkout's branch, and a
+  failed fill whose Git cleanup left the branch each leave `cleanup_for_task` answering `workspace` until a person acts. A
+  narrower rule that would remove a recorded branch when the directory and its administrative entry are both gone is not
+  adopted; it is put to the lead and the challenge's author. What the intent performer does with an intent that keeps being
+  refused is open (spec open point H5). In worktree mode, a project whose `.git` is a link file, or whose refs are not
+  stored as files, gets `workspace` on the T12 port where 1.0 worked.
+- A project whose `.orchestry` or `workspaces` directory is itself a mount point gets `workspace` from the T12 port in
+  worktree and isolated modes where 1.0 served it, because the mount-refusing open covers every descent below the project
+  root and the prefix is not exempt (spec open point H8). Shared mode is not affected. Whether the prefix may be trusted as
+  the project root is trusted is a decision for the owner.
+- A failed or interrupted fill can cost the contents of a non-empty same-user substitute at the workspace path (residual 6,
+  accepted by the owner on 2026-11-29 on escalation 14). Nothing in 1.1 prevents, detects or undoes it. The creation and fill
+  of a new directory by Git is not held on that account. The integration hold on the workspace implementation, with all its
+  release evidence, and every process, first-use, qualification, activation and publication gate stand as before, and the
+  owner's acceptance of the residual is not release evidence.
