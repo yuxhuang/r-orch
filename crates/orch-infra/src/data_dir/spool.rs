@@ -186,7 +186,8 @@ pub struct FinishSpool {
 #[derive(Debug, Default)]
 pub struct ReplayReport {
     pub committed: usize,
-    /// Damaged records plus the caller's absent/finished/old-lineage records.
+    /// Damaged records plus valid records the caller authorized for removal under
+    /// R129 and ADR0020 decision 12; see [`ReplayDisposition::Discard`].
     pub discarded: usize,
     /// Listing entries outside the hash grammar. Never opened or removed.
     pub unrecognized: Vec<OsString>,
@@ -196,7 +197,13 @@ pub struct ReplayReport {
 pub enum ReplayDisposition {
     /// R36 applied, or reconciliation proved that the finish already committed.
     Committed,
-    /// No unfinished run exists, or its lineage differs. No row was changed.
+    /// The callback established that R129 and ADR0020 decision 12 authorize
+    /// removal without changing any row. `EarlierLineage` alone never does:
+    /// it takes precedence over every terminal removal at startup, even for a
+    /// finished run. Discard it only after proving, in the same unit as the
+    /// refusal, that the run is stored finished and no lease names it (the
+    /// restore-closure footprint). Otherwise retain the file, report the
+    /// recovery obligation, change no rows and do not retry as an ordinary finish.
     Discard,
 }
 
