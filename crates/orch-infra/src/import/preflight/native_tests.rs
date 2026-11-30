@@ -273,3 +273,45 @@ async fn missing_indexed_file_and_unlisted_files_resume_with_dense_ranks() {
     drop(view);
     storage.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn teams_retain_every_filename_rank_and_recheck_hash_and_cancellation() {
+    let root = tempfile::tempdir().unwrap();
+    let teams = root.path().join(".orchestry/teams");
+    fs::create_dir_all(&teams).unwrap();
+    let mut ids: Vec<_> = (0..1002).rev().map(|i| format!("t{i:04}")).collect();
+    ids.extend(["a".into(), "a-b".into()]);
+    for id in &ids {
+        fs::write(teams.join(format!("{id}.yml")), format!("id: {id}\nname: original\nstatus: active\nmembers: []\ntask_pool: []\nlead_agent_id: absent\ncreated_at: opaque\nupdated_at: opaque\nconfig: {{auto_claim: false}}\n")).unwrap();
+    }
+    ids.sort_by_key(|id| format!("{id}.yml"));
+    let options = Options::default();
+    let cancel = options.cancel.clone();
+    let prepared = Arc::new(
+        prepare(root.path().to_owned(), options, Arc::new(SystemProbe))
+            .await
+            .unwrap(),
+    );
+    assert!(!prepared.report.refused());
+    let inventory = prepared.inventory();
+    for (index, id) in ids.iter().enumerate() {
+        assert_eq!(
+            inventory.get(&(EntityKind::Team, id.clone())).map(|v| v.1),
+            Some(Some(index as u64 + 1))
+        );
+        let row = load(prepared.clone(), index).await.unwrap();
+        assert_eq!(row.entity.id(), id);
+        assert!(matches!(row.entity, Entity::Team(ref t) if t.name == "original"));
+    }
+    let path = teams.join(format!("{}.yml", ids[0]));
+    let original = fs::read_to_string(&path).unwrap();
+    fs::write(&path, original.replace("original", "modified")).unwrap();
+    assert!(
+        matches!(load(prepared.clone(), 0).await, Err(PreflightError::Source(s)) if s == "entity changed since preflight")
+    );
+    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(matches!(
+        load(prepared, 1).await,
+        Err(PreflightError::Cancelled)
+    ));
+}

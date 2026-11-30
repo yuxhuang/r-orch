@@ -1,0 +1,1 @@
+The offline importer now retains native teams from checked YAML files in deterministic filename order, preserves their complete payloads including large descriptions, and refuses retained team source, payload or order drift before writing new rows on resume. Imports remain unfinished while the remaining source families are integrated.

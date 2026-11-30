@@ -641,7 +641,7 @@ impl Check<'_> {
             // a.json as a file name, but the entity id a precedes a-b.
             names.sort_by(|a, b| order_key(store, a).cmp(order_key(store, b)));
         }
-        for name in names {
+        for (file_position, name) in names.into_iter().enumerate() {
             self.cancelled()?;
             let path = relative(&[OsStr::new(store.dir()), name]);
             match classify(store, name) {
@@ -726,6 +726,18 @@ impl Check<'_> {
                             }
                             None => self.index_invalid_file(index, stem),
                         }
+                    } else if store == Store::Teams
+                        && let Some(value) = value
+                    {
+                        // Teams have no index. Keep the listing's filename-byte
+                        // order, including prefix pairs such as a-b.yml / a.yml.
+                        self.native.push(super::NativeSource {
+                            store: store.dir(),
+                            name: name.to_owned(),
+                            id: String::from_utf8(stem.to_vec()).expect("validated stem"),
+                            hash: value.1,
+                            position: file_position as u64,
+                        });
                     }
                 }
             }
