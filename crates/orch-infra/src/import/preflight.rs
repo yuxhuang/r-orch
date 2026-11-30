@@ -117,7 +117,7 @@ struct TemplateSource {
 }
 
 /// A check and its confined source, retained until all admitted work drains.
-/// Templates, config and the five indexed families are loadable one row at a time.
+/// Templates, config, teams and the five indexed families are loadable one row at a time.
 pub struct PreparedImport {
     pub report: Report,
     orch: crate::data_dir::confined::ConfinedDir,
@@ -239,7 +239,7 @@ impl PreparedImport {
         let file = dir
             .open_file(&input.name, FileAccess::Untrusted)
             .map_err(|_| PreflightError::Source("entity file changed".into()))?;
-        let yaml = matches!(input.store, "tasks" | "agents" | "goals");
+        let yaml = matches!(input.store, "tasks" | "agents" | "goals" | "teams");
         let limits = if yaml { Limits::YAML } else { Limits::JSON };
         let bytes = read_bounded(
             CancelableRead {
@@ -267,9 +267,12 @@ impl PreparedImport {
             "goals" => runtime
                 .block_on(decode_yaml(&bytes, limits))
                 .map(|v| Entity::Goal(Box::new(v))),
+            "teams" => runtime
+                .block_on(decode_yaml(&bytes, limits))
+                .map(|v| Entity::Team(Box::new(v))),
             "messages" => decode_json(&bytes, limits).map(|v| Entity::Message(Box::new(v))),
             "context" => decode_json(&bytes, limits).map(Entity::Context),
-            _ => unreachable!("indexed source family"),
+            _ => unreachable!("native source family"),
         }
         .map_err(|_| PreflightError::Source("entity no longer decodes".into()))?;
         if entity.id() != input.id {
@@ -446,9 +449,10 @@ fn native_kind(store: &str) -> orch_core::store::EntityKind {
         "tasks" => EntityKind::Task,
         "agents" => EntityKind::Agent,
         "goals" => EntityKind::Goal,
+        "teams" => EntityKind::Team,
         "messages" => EntityKind::Message,
         "context" => EntityKind::Context,
-        _ => unreachable!("indexed source family"),
+        _ => unreachable!("native source family"),
     }
 }
 

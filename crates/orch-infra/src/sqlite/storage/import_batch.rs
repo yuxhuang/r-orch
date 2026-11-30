@@ -124,6 +124,7 @@ impl Unit<'_, '_> {
                     "task" => EntityKind::Task,
                     "agent" => EntityKind::Agent,
                     "goal" => EntityKind::Goal,
+                    "team" => EntityKind::Team,
                     "message" => EntityKind::Message,
                     "context" => EntityKind::Context,
                     "config" => EntityKind::Config,
@@ -535,5 +536,106 @@ mod tests {
         drop(view);
         assert_eq!(manifest_count(&data), 1);
         storage.close().await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod team_tests {
+    use super::*;
+    use crate::data_dir::{DataDir, Holder, LockKind};
+    use crate::import::{ImportRow, preflight};
+    use crate::sqlite::{
+        ReadPool, Synchronous,
+        agent_team_run::{Family, NativeSql},
+    };
+    use orch_core::store::Principal;
+
+    #[tokio::test]
+    async fn prepared_team_large_description_survives_fresh_t11_read_only_native_reader() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let dir = source.join(".orchestry/teams");
+        std::fs::create_dir_all(&dir).unwrap();
+        let description = "é\nsynthetic ".repeat(7000);
+        assert!(description.len() > 65536);
+        let team: orch_domain::Team = serde_json::from_value(serde_json::json!({
+            "id":"t","name":"synthetic","description":description,
+            "status":"active","members":[],"task_pool":["absent","absent"],
+            "lead_agent_id":"absent","created_at":"opaque","updated_at":"opaque",
+            "config":{"auto_claim":false}
+        }))
+        .unwrap();
+        std::fs::write(dir.join("t.yml"), serde_yaml_ng::to_string(&team).unwrap()).unwrap();
+        let prepared = Arc::new(
+            preflight::prepare(
+                source.clone(),
+                preflight::Options::default(),
+                Arc::new(preflight::SystemProbe),
+            )
+            .await
+            .unwrap(),
+        );
+        assert!(!prepared.report.refused());
+        assert!(
+            prepared
+                .inventory()
+                .contains_key(&(EntityKind::Team, "t".into()))
+        );
+        let row: ImportRow = tokio::task::spawn_blocking(move || prepared.load_row(0))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.entity, Entity::Team(Box::new(team.clone())));
+        let data = Arc::new(
+            DataDir::acquire(
+                &root.path().join("destination"),
+                &Holder {
+                    kind: LockKind::Import,
+                    pid: std::process::id(),
+                    started_at: "synthetic".into(),
+                    binary_version: "test".into(),
+                    executable: "test".into(),
+                },
+            )
+            .unwrap(),
+        );
+        let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+        storage
+            .import_batch(
+                Caller {
+                    project: "synthetic".into(),
+                    principal: Principal::Owner {
+                        identity: "test".into(),
+                    },
+                },
+                ImportBatch {
+                    source: source.to_string_lossy().into_owned(),
+                    rows: vec![row],
+                },
+            )
+            .await
+            .unwrap()
+            .result
+            .unwrap();
+        storage.close().await.unwrap();
+        drop(storage);
+        // Fresh connections are opened read-only, with no writer or migration.
+        let pool = ReadPool::open(&data, Synchronous::Normal, 1).unwrap();
+        let disk = crate::blob::DiskBlobStore::open(data.root()).unwrap();
+        let record = pool
+            .read(
+                std::time::Instant::now() + std::time::Duration::from_secs(5),
+                |tx| {
+                    assert!(tx.execute("UPDATE teams SET status='paused'", []).is_err());
+                    NativeSql::new(tx, &disk, "synthetic", 0)
+                        .get(Family::Team, "t")
+                        .map_err(crate::sqlite::entity_router::native)
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.entity, Entity::Team(Box::new(team)));
+        assert_eq!(record.position, 1);
+        assert_eq!(record.revision, Revision::ONE);
     }
 }
