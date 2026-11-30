@@ -44,7 +44,7 @@ A single temporary file or temporary SQLite relation is permitted under these ap
 
 > Only a dated owner exception covering both R65 dry-run and R112 check may admit temporary local scratch, including scratch-only DDL, with existing dependencies. Use an OS-private, exclusively created handle outside source, destination and project, with mode 0600 and a trusted private directory if one is needed. Confine every spill, journal and sidecar to that boundary. Require demonstrable cleanup on success, failure, cancellation and abrupt death. Keep private values and paths out of diagnostics. Store only necessary planning data. Bound resident pages, buffers, descriptors, branch values, result batches and comparator working sets across the whole process. Account for scratch space and I/O failures before destination mutation in check. Discard scratch after use and rebuild from checked inputs on resume. Never trust it as provenance. Bind descriptors and derived records to original-byte hashes and recheck guarded source bytes during load. Preserve the existing schema, dependencies, AP15 source passes and R116 total linear source work. Demonstrate the algorithmic bound even for long common prefixes. Timings alone cannot establish it.
 
-R116 now permits at most 1 GiB (1024 MiB) peak resident memory for each import and dry run. The 30 s and linear source-work limits continue. The original 512 MiB measurement and both original findings remain historical evidence. The higher ceiling alone does not establish boundedness.
+R116 now permits at most 1 GiB (1024 MiB) peak resident memory for each import and dry run. The 30 s limit continues except for the narrow escalation 16 exception below; the linear source-work limit continues in every case. The original 512 MiB measurement and both original findings remain historical evidence. The higher ceiling alone does not establish boundedness.
 
 The operational ceiling is 1 GiB = 1024 MiB = 1,073,741,824 bytes; the exact quote's `1GB` is recorded
 above without changing its wording. This exception changes no source or destination schema, dependencies,
@@ -58,13 +58,33 @@ whole-process working-set bounds, and scratch space and I/O failure before desti
 also show discard and rebuild on resume, original-byte hash binding and guarded-byte rechecks at load,
 and preservation of the schema, dependencies and AP15 passes. R116 requires a total linear source-work
 argument that includes long common prefixes and comparator work, alongside per-process peak-resident
-memory and 30 s measurements. Timings alone and the higher ceiling prove neither boundedness nor linear
+memory and measurements against the applicable R116 time limit (30 s, or 60 s only for escalation 16).
+Timings alone and the higher ceiling prove neither boundedness nor linear
 work. This documentation records the requirements and supplies none of that implementation proof.
 
 The normative exception is in the spec's [Import bounds](../specs/2026-11-20-sqlite-storage.md#import-bounds)
 and its R65, R112 and R116 rows. T21 must provide the native Run planner proof above; T23 must use the
 amended R116 ceiling for export import and dry run. Existing as-built and historical evidence below
 retains its original scope and does not discharge these new consuming-freeze obligations.
+
+## Escalation 16: 48-key synthetic native Run fixture (2026-11-30)
+
+At approximately 16:50 UTC on 2026-11-30 the owner chose “Raise the limit to a number” and specified
+“60 s”. For release 1.1, each writing import and retained resume of the 48-key synthetic native Run
+fixture must finish successfully within 60 s. This exception applies only to those two modes on that
+fixture. Dry run and every other R116 case retain their prior criteria, including the 30 s limit.
+The 1 GiB (1024 MiB) peak-resident-memory cap, harness safety stops, total linear source work, AP15
+source passes, correctness, the escalation 15 scratch restrictions and independent review all continue
+to apply.
+
+Verification must measure elapsed time and peak resident memory for each process and establish successful
+complete import and retained resume. An exit 1 that retains supported rows but leaves the import unfinished
+is partial-stage evidence, even when its elapsed time is within 60 s; it cannot prove successful completion.
+Keep every original measurement and signed verdict, including the six failures under the original 30 s
+criterion and rejection of the counter-query candidate. Reassessing those six retained write/resume runs
+under 60 s gives six elapsed-time passes and zero safety kills; every run exited 1 with the import unfinished.
+Successful complete import and resume still require evidence. This amendment supplies no implementation
+or acceptance proof.
 
 ## Design
 
@@ -2659,7 +2679,10 @@ PR 323, PR 324 and PR 326 as the way the work lands, this note supersedes the la
   the source byte-identical and the destination as the spec says for that refusal. The product's own export
   must pass under the same limits that refuse the hostile ones. The escalation 15 section above also requires
   the scratch lifecycle and failure checks, whole-process bounds and a total linear source-work proof, including
-  long common prefixes and comparator work; neither measurements nor this plan supply that proof.
+  long common prefixes and comparator work; neither measurements nor this plan supply that proof. The
+  escalation 16 exception above requires successful complete write and retained resume within 60 s only on
+  its 48-key synthetic native Run fixture; dry run and every other case retain their prior criteria. Partial-stage
+  exit 1 cannot establish completion, and the original measurements and verdicts remain unchanged.
 - `./xtask/gate.sh full`: T18, T23 and T24 (security-relevant and process handling), and once for the goal in T27,
   on native Linux. Every PR: `fast` after each commit, the pre-PR check before opening, Linux CI
   green at the final head.
