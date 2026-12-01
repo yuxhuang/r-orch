@@ -59,6 +59,7 @@ pub(crate) struct LinkHub {
     queues: Mutex<BTreeMap<String, Queue>>,
     messages: Arc<dyn MessageStore>,
     changed: Notify,
+    authority: Mutex<crate::authority::Authority>,
 }
 impl LinkHub {
     pub(crate) fn new(messages: Arc<dyn MessageStore>) -> Self {
@@ -66,7 +67,23 @@ impl LinkHub {
             queues: Mutex::new(BTreeMap::new()),
             messages,
             changed: Notify::new(),
+            authority: Mutex::new(crate::authority::Authority::default()),
         }
+    }
+    pub(crate) fn install_peer_authority(
+        &self,
+        issuer: Box<dyn orch_core::store::leases::restart::PeerAuthority>,
+    ) -> Result<()> {
+        self.authority
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .install(issuer)
+    }
+    pub(crate) fn stop_authority(&self) {
+        self.authority
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stop();
     }
     fn queues(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Queue>> {
         self.queues.lock().unwrap_or_else(|e| e.into_inner())
@@ -88,6 +105,11 @@ impl LinkHub {
             hub: self,
             alias: alias.into(),
             wake: q.wake.clone(),
+            authority_generation: self
+                .authority
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .generation(alias),
         }
     }
     fn cancel_ack(&self, alias: &str, key: &str) {
@@ -122,6 +144,7 @@ impl LinkHub {
                     .map(|(key, e)| Frame::Attach {
                         exec_key: key.clone(),
                         after_seq: e.seq,
+                        authority_challenge: None,
                     })
                     .collect()
             })
@@ -144,6 +167,30 @@ impl LinkHub {
                 if e.attempted || e.terminal.is_some() {
                     return None;
                 }
+                if let Some(Frame::Submit {
+                    exec_key,
+                    execution_authority: Some(1),
+                    ..
+                }) = &e.submit
+                    && !self
+                        .authority
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .can_submit(alias, exec_key)
+                {
+                    return None;
+                }
+                // Native uncertainty is held even if this writer is interrupted before its write.
+                // Claim the attempt here so concurrent replacing sessions cannot clone it twice.
+                if matches!(
+                    &e.submit,
+                    Some(Frame::Submit {
+                        execution_authority: Some(1),
+                        ..
+                    })
+                ) {
+                    e.attempted = true;
+                }
                 e.submit.clone()
             })
             .collect()
@@ -162,6 +209,10 @@ impl LinkHub {
     }
 
     fn terminal(&self, alias: &str, key: &str, event: RemoteRunEvent) -> bool {
+        self.authority
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .revoke(alias, key);
         let mut guard = self.queues();
         let Some(q) = guard.get_mut(alias) else {
             return false;
@@ -289,39 +340,35 @@ impl LinkHub {
             .is_some_and(|e| e.attempted)
     }
     fn remove_alias(&self, alias: &str) {
+        self.authority
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .disconnect(alias);
         self.queues().remove(alias);
     }
 }
 
-struct Connected<'a> {
-    hub: &'a LinkHub,
-    alias: String,
-    wake: Arc<Notify>,
-}
-impl Drop for Connected<'_> {
-    fn drop(&mut self) {
-        if let Some(q) = self.hub.queues().get_mut(&self.alias) {
-            q.online = false;
-            // A submit that reached the socket may have been accepted, so the
-            // controller no longer knows what the worker is doing: that is
-            // `unknown` until a sync resolves it. A submit still queued here
-            // never left, so it stays `dispatched` and is written next time.
-            for e in q.executions.values_mut() {
-                if e.attempted && e.terminal.is_none() {
-                    LinkHub::report_phase(e, RemotePhaseUpdate::new(RemotePhase::Unknown));
-                }
-            }
-        }
-        self.hub.changed.notify_one();
-    }
-}
-
-#[async_trait]
-impl RemoteBridge for LinkHub {
-    fn submit(&self, request: RemoteSubmit) -> Result<RemoteExecuteHandle> {
+impl LinkHub {
+    fn submit_request(
+        &self,
+        request: RemoteSubmit,
+        authority: bool,
+    ) -> Result<RemoteExecuteHandle> {
         let (tx, rx) = mpsc::channel(1024);
         let mut queues = self.queues();
-        let queue = queues.entry(request.alias).or_default();
+        let alias = request.alias;
+        let queue = queues.entry(alias.clone()).or_default();
+        if !authority
+            && self
+                .authority
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .tracked(&alias, &request.exec_key)
+        {
+            return Err(Error::other(
+                "Original native peer execution cannot be resubmitted through the legacy bridge",
+            ));
+        }
         if queue.executions.contains_key(&request.exec_key) {
             return Err(Error::other("Execution stream already registered"));
         }
@@ -335,6 +382,7 @@ impl RemoteBridge for LinkHub {
             priority: request.priority,
             review_criteria: request.review_criteria,
             goal_id: request.goal_id,
+            execution_authority: authority.then_some(1),
         };
         if !crate::codec::fits(&submit) {
             // Return a terminal stream rather than Err: Err leaves a durable
@@ -348,6 +396,12 @@ impl RemoteBridge for LinkHub {
                     })
                 })),
             });
+        }
+        if authority {
+            self.authority
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .original_submit(&alias, &key)?;
         }
         queue.executions.insert(
             key,
@@ -369,12 +423,26 @@ impl RemoteBridge for LinkHub {
             })),
         })
     }
-    fn rehydrate(&self, alias: &str, exec_key: &str) -> Result<RemoteExecuteHandle> {
+}
+
+impl LinkHub {
+    fn rehydrate_request(
+        &self,
+        alias: &str,
+        exec_key: &str,
+        binding: Option<orch_core::store::leases::restart::ExecutionIdentity>,
+    ) -> Result<RemoteExecuteHandle> {
         let (tx, rx) = mpsc::channel(1024);
         let mut queues = self.queues();
         let queue = queues.entry(alias.into()).or_default();
         if queue.executions.contains_key(exec_key) {
             return Err(Error::other("Execution stream already registered"));
+        }
+        if let Some(binding) = binding {
+            self.authority
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .rehydrate(binding)?;
         }
         queue.executions.insert(
             exec_key.into(),
@@ -398,7 +466,55 @@ impl RemoteBridge for LinkHub {
             })),
         })
     }
+}
+
+struct Connected<'a> {
+    authority_generation: Option<u64>,
+    hub: &'a LinkHub,
+    alias: String,
+    wake: Arc<Notify>,
+}
+impl Drop for Connected<'_> {
+    fn drop(&mut self) {
+        if let Some(generation) = self.authority_generation
+            && !self
+                .hub
+                .authority
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .disconnect_if_current(&self.alias, generation)
+        {
+            return;
+        }
+        if let Some(q) = self.hub.queues().get_mut(&self.alias) {
+            q.online = false;
+            // A submit that reached the socket may have been accepted, so the
+            // controller no longer knows what the worker is doing: that is
+            // `unknown` until a sync resolves it. A submit still queued here
+            // never left, so it stays `dispatched` and is written next time.
+            for e in q.executions.values_mut() {
+                if e.attempted && e.terminal.is_none() {
+                    LinkHub::report_phase(e, RemotePhaseUpdate::new(RemotePhase::Unknown));
+                }
+            }
+        }
+        self.hub.changed.notify_one();
+    }
+}
+
+#[async_trait]
+impl RemoteBridge for LinkHub {
+    fn submit(&self, request: RemoteSubmit) -> Result<RemoteExecuteHandle> {
+        self.submit_request(request, false)
+    }
+    fn rehydrate(&self, alias: &str, exec_key: &str) -> Result<RemoteExecuteHandle> {
+        self.rehydrate_request(alias, exec_key, None)
+    }
     async fn cancel(&self, alias: &str, exec_key: &str) -> Result<()> {
+        self.authority
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .revoke(alias, exec_key);
         let mut queues = self.queues();
         let q = queues.entry(alias.into()).or_default();
         q.executions.remove(exec_key);
@@ -779,6 +895,11 @@ async fn session(
     let (reader, mut writer) = socket.into_split();
     let mut reader = BufReader::new(reader);
     let mut local = ctx.local_agents().await?;
+    let offered = hub
+        .authority
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .offered();
     ctx.write(
         &mut writer,
         &Frame::Hello {
@@ -788,6 +909,7 @@ async fn session(
             os: std::env::consts::OS.into(),
             agents: local.clone(),
             version: Some(crate::protocol::version()),
+            execution_authority: offered,
         },
     )
     .await
@@ -797,6 +919,7 @@ async fn session(
             .await
             .map_err(|_| Error::other("Peer handshake timed out"))?
             .map_err(net_error)?;
+    let negotiated;
     match welcome {
         Some(Frame::Welcome {
             proto,
@@ -805,6 +928,7 @@ async fn session(
             os,
             agents,
             version,
+            execution_authority,
         }) => {
             if proto != PROTOCOL {
                 return Err(Error::other("Peer protocol mismatch"));
@@ -819,6 +943,7 @@ async fn session(
                 return Err(Error::other("Invalid peer identity"));
             }
             validate_snapshot(&agents)?;
+            negotiated = offered == Some(1) && execution_authority == Some(1);
             status.instance_id = Some(instance_id);
             // Peer-supplied, and bound for a `remote status` line.
             status.peer_name = Some(metadata_text(&name, MAX_NAME_BYTES));
@@ -871,6 +996,19 @@ async fn session(
             }
         }
     }));
+    let authority_generation = hub
+        .authority
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .connect(
+            &config.alias,
+            &ctx.instance_id,
+            status
+                .instance_id
+                .as_deref()
+                .ok_or_else(|| Error::other("Peer identity missing"))?,
+            negotiated,
+        )?;
     let connected = hub.connected(&config.alias);
     let mut synced = false;
     let mut sync_fenced = false;
@@ -894,9 +1032,11 @@ async fn session(
                     if matches!(&frame, Frame::Pong) && !sync_fenced {
                         sync_fenced = true;
                         health.fenced_at = Some(Instant::now());
+                        let mut authority = hub.authority.lock().unwrap_or_else(|e| e.into_inner());
+                        if authority.generation(&config.alias) == Some(authority_generation) { authority.ready(&config.alias); }
                     }
                     status.last_seen = Some(ctx.engine.clock.now_iso());
-                    handle_frame(ctx, hub, config, status, frame, &mut writer, &mut synced).await?;
+                    handle_frame(ctx, hub, (config, authority_generation), status, frame, &mut writer, &mut synced).await?;
                 }
                 _ = async {
                     tokio::select! {
@@ -947,12 +1087,13 @@ async fn session(
 async fn handle_frame(
     ctx: &Context,
     hub: &LinkHub,
-    config: &RemoteConfig,
+    connection: (&RemoteConfig, u64),
     status: &mut RemoteStatus,
     frame: Frame,
     writer: &mut tokio::net::tcp::OwnedWriteHalf,
     synced: &mut bool,
 ) -> Result<()> {
+    let (config, authority_generation) = connection;
     match frame {
         Frame::Ping => ctx.write(writer, &Frame::Pong).await.map_err(net_error)?,
         Frame::Pong => {}
@@ -964,6 +1105,10 @@ async fn handle_frame(
         Frame::SyncState { mut items } => {
             *synced = true;
             for item in &mut items {
+                hub.authority
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .admit_response(&config.alias, authority_generation, item);
                 bound_item(item);
             }
             if let Some(q) = hub.queues().get(&config.alias) {
@@ -1069,6 +1214,10 @@ async fn handle_frame(
             reason,
             worker_task_id,
         } => {
+            hub.authority
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .revoke(&config.alias, &exec_key);
             let reason = crate::protocol::text(reason, MAX_REASON_BYTES);
             let worker_task_id = crate::protocol::text(worker_task_id, MAX_TASK_ID_BYTES);
             log_reason(config, &exec_key, &state, reason.as_deref());
@@ -1091,7 +1240,25 @@ async fn handle_frame(
         Frame::Submitted {
             exec_key,
             worker_task_id,
-        } => hub.phase_submitted(&config.alias, &exec_key, worker_task_id),
+            execution_session,
+        } => {
+            let attempted = hub.attempted(&config.alias, &exec_key);
+            {
+                let mut authority = hub.authority.lock().unwrap_or_else(|e| e.into_inner());
+                if authority.generation(&config.alias) != Some(authority_generation) {
+                    return Err(Error::other("Superseded peer link"));
+                }
+                authority.submitted(
+                    &config.alias,
+                    &exec_key,
+                    &worker_task_id,
+                    execution_session.as_deref(),
+                    attempted,
+                )?;
+            }
+            hub.changed.notify_waiters();
+            hub.phase_submitted(&config.alias, &exec_key, worker_task_id);
+        }
         Frame::Gap { .. } => {}
         Frame::Error { msg } => return Err(Error::other(peer_text(&msg))),
         _ => return Err(Error::other("Unexpected worker frame")),
@@ -1124,6 +1291,118 @@ fn net_error(error: std::io::Error) -> Error {
 /// operator output, so it gets the same bound as every other peer string.
 fn peer_text(text: &str) -> String {
     metadata_text(text, MAX_REASON_BYTES)
+}
+
+struct ObservationWait<'a> {
+    hub: &'a LinkHub,
+    alias: String,
+    key: String,
+    nonce: String,
+    armed: bool,
+}
+impl Drop for ObservationWait<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.hub
+                .authority
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .abandon(&self.alias, &self.key, &self.nonce);
+        }
+    }
+}
+
+#[async_trait]
+impl orch_core::remote::RemoteExecutionAuthority for LinkHub {
+    fn submit_original(&self, request: RemoteSubmit) -> Result<RemoteExecuteHandle> {
+        let alias = request.alias.clone();
+        let handle = self.submit_request(request, true)?;
+        if let Some(q) = self.queues().get(&alias) {
+            q.wake.notify_one();
+        }
+        Ok(handle)
+    }
+    fn original_binding(
+        &self,
+        alias: &str,
+        key: &str,
+    ) -> Result<orch_core::store::leases::restart::ExecutionIdentity> {
+        self.authority
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .binding(alias, key)
+    }
+    fn rehydrate_original(
+        &self,
+        binding: orch_core::store::leases::restart::ExecutionIdentity,
+    ) -> Result<RemoteExecuteHandle> {
+        use orch_core::store::leases::restart::ExecutionIdentity;
+        let ExecutionIdentity::PeerV2 {
+            alias,
+            execution_key,
+            ..
+        } = &binding
+        else {
+            return Err(Error::other("Original peer binding required"));
+        };
+        let (alias, key) = (alias.clone(), execution_key.clone());
+        self.rehydrate_request(&alias, &key, Some(binding))
+    }
+
+    async fn observe(
+        &self,
+        transition: orch_core::store::leases::restart::PeerTransition,
+    ) -> Result<()> {
+        use orch_core::store::leases::restart::ExecutionIdentity;
+        let ExecutionIdentity::PeerV2 {
+            alias,
+            execution_key,
+            ..
+        } = &transition.evidence
+        else {
+            return Err(Error::other("Original peer binding required"));
+        };
+        let (alias, key) = (alias.clone(), execution_key.clone());
+        let nonce = crate::protocol::nonce(&orch_infra::ids::NanoIdGenerator::new());
+        let mut wait = ObservationWait {
+            hub: self,
+            alias: alias.clone(),
+            key: key.clone(),
+            nonce: nonce.clone(),
+            armed: true,
+        };
+        let response = {
+            let mut queues = self.queues();
+            let q = queues
+                .get_mut(&alias)
+                .filter(|q| q.online)
+                .ok_or_else(|| Error::other("Peer authority link unavailable"))?;
+            if q.executions.get(&key).is_none_or(|e| e.terminal.is_some()) {
+                return Err(Error::other("Peer execution is terminal or unregistered"));
+            }
+            let (frame, response) = self
+                .authority
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .request(transition, nonce)?;
+            q.commands.retain(|f| !matches!(f, Frame::Attach { exec_key, authority_challenge: Some(_), .. } if exec_key == &key));
+            q.commands.push_back(frame);
+            q.wake.notify_one();
+            response
+        };
+        let result = tokio::time::timeout(Duration::from_secs(5), response)
+            .await
+            .map_err(|_| Error::other("Peer authority observation expired"))?
+            .map_err(|_| Error::other("Peer authority observation revoked"))?;
+        if result.is_ok() {
+            self.authority
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .accept_delivery(&alias, &key, &wait.nonce);
+            wait.armed = false;
+        }
+        result
+    }
 }
 
 #[cfg(test)]
@@ -1216,6 +1495,7 @@ mod tests {
                 os: "test".into(),
                 agents: vec![],
                 version: None,
+                execution_authority: None,
             },
         )
         .await
@@ -1476,6 +1756,7 @@ mod tests {
                     Some(Frame::Attach {
                         exec_key,
                         after_seq,
+                        ..
                     }) => {
                         assert_eq!((exec_key.as_str(), after_seq), ("run1", 0));
                         attached = true;
@@ -1917,5 +2198,19 @@ mod tests {
         hub.cancel("w1", "run1").await.unwrap();
         assert!(hub.active("w1").is_empty());
         assert!(matches!(&hub.commands("w1")[0],Frame::Cancel{exec_key} if exec_key=="run1"));
+    }
+    #[cfg(target_os = "linux")]
+    include!("link/authority_tests.rs");
+    include!("link/mixed_driver.rs");
+
+    #[tokio::test]
+    async fn missing_or_unknown_capability_keeps_legacy_and_refuses_authority() {
+        use orch_core::remote::RemoteExecutionAuthority;
+        let (_temp, ctx) = controller().await;
+        let hub = LinkHub::new(ctx.engine.messages.clone());
+        assert!(hub.submit_original(request()).is_err());
+        assert!(hub.original_binding("w1", "run1").is_err());
+        assert!(hub.submit(request()).is_ok());
+        assert_eq!(hub.submits("w1").len(), 1);
     }
 }

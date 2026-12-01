@@ -147,6 +147,7 @@ async fn fixture() -> (DaemonHarness, Peer) {
             .unwrap(),
     );
     peer.send(&Frame::Hello {
+        execution_authority: None,
         proto: PROTOCOL,
         instance_id: "controller".into(),
         name: "C1".into(),
@@ -275,10 +276,12 @@ async fn read_only_and_conditionally_write_free_bursts_stay_silent_then_real_and
     let mut control = Raw::session(&daemon, "cli", "normal").await;
     let frames = [
         Frame::Attach {
+            authority_challenge: None,
             exec_key: "absent".into(),
             after_seq: 0,
         },
         Frame::Attach {
+            authority_challenge: None,
             exec_key: "existing".into(),
             after_seq: 0,
         },
@@ -289,6 +292,7 @@ async fn read_only_and_conditionally_write_free_bursts_stay_silent_then_real_and
             exec_key: "existing".into(),
         },
         Frame::Submit {
+            execution_authority: None,
             exec_key: "invalid".into(),
             agent_id: "absent".into(),
             from: "lead".into(),
@@ -299,6 +303,7 @@ async fn read_only_and_conditionally_write_free_bursts_stay_silent_then_real_and
             goal_id: None,
         },
         Frame::Submit {
+            execution_authority: None,
             exec_key: "existing".into(),
             agent_id: "absent".into(),
             from: "lead".into(),
@@ -435,6 +440,7 @@ async fn worker_reads_announce_task_index_repairs_but_healthy_reads_stay_silent(
     let mut control = Raw::session(&daemon, "cli", "normal").await;
     let frames = [
         Frame::Attach {
+            authority_challenge: None,
             exec_key: "existing".into(),
             after_seq: 0,
         },
@@ -448,6 +454,7 @@ async fn worker_reads_announce_task_index_repairs_but_healthy_reads_stay_silent(
             exec_key: "existing".into(),
         },
         Frame::Submit {
+            execution_authority: None,
             exec_key: "existing".into(),
             agent_id: "absent".into(),
             from: "lead".into(),

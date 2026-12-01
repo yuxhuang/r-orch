@@ -51,6 +51,30 @@ pub fn valid_instance_id(instance_id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
+/// Correlated worker observation; strings alone never supply custody.
+pub(crate) fn nonce(ids: &dyn orch_core::ids::IdGenerator) -> String {
+    (0..6).map(|_| ids.generate("obs")).collect()
+}
+
+pub(crate) fn valid_nonce(value: &str) -> bool {
+    (32..=128).contains(&value.len())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+pub(crate) fn valid_session(value: &str) -> bool {
+    value
+        .split_once(':')
+        .is_some_and(|(worker, nonce)| valid_instance_id(worker) && valid_nonce(nonce))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionObservation {
+    pub session: String,
+    pub nonce: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncItem {
     pub exec_key: String,
@@ -66,6 +90,8 @@ pub struct SyncItem {
     /// command its owner has to run there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_observation: Option<ExecutionObservation>,
 }
 
 impl SyncItem {
@@ -76,6 +102,7 @@ impl SyncItem {
             outcome: None,
             reason: None,
             worker_task_id: None,
+            execution_observation: None,
         }
     }
 
@@ -97,6 +124,8 @@ pub enum Frame {
         agents: Vec<Agent>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         version: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        execution_authority: Option<u32>,
     },
     Welcome {
         proto: u32,
@@ -107,6 +136,8 @@ pub enum Frame {
         agents: Vec<Agent>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         version: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        execution_authority: Option<u32>,
     },
     Busy {
         controller: String,
@@ -136,10 +167,14 @@ pub enum Frame {
         review_criteria: Vec<ReviewCriterion>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         goal_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        execution_authority: Option<u32>,
     },
     Submitted {
         exec_key: String,
         worker_task_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        execution_session: Option<String>,
     },
     Rejected {
         exec_key: String,
@@ -153,6 +188,8 @@ pub enum Frame {
     Attach {
         exec_key: String,
         after_seq: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        authority_challenge: Option<ExecutionObservation>,
     },
     Gap {
         exec_key: String,
@@ -282,6 +319,7 @@ mod tests {
             os: "macos".into(),
             agents: vec![],
             version: Some(version()),
+            execution_authority: None,
         })
         else {
             panic!("hello expected")
@@ -304,6 +342,7 @@ mod tests {
             os: "linux".into(),
             agents: vec![],
             version: Some(version()),
+            execution_authority: None,
         })
         else {
             panic!("welcome expected")
@@ -412,6 +451,7 @@ mod tests {
                 os: "macos".into(),
                 agents: vec![agent.clone()],
                 version: Some(version()),
+                execution_authority: None,
             },
             Frame::Welcome {
                 proto: PROTOCOL,
@@ -420,6 +460,7 @@ mod tests {
                 os: "macos".into(),
                 agents: vec![agent.clone()],
                 version: Some(version()),
+                execution_authority: None,
             },
             Frame::Agents {
                 agents: vec![agent.clone()],
