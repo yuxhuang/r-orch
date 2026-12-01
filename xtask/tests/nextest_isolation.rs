@@ -104,6 +104,14 @@ const PORT_REUSE_HELPERS: &[&str] = &["free_loopback_port()"];
 /// stale and fails, so a deleted or fixed pattern cannot leave a lie behind.
 const LEDGER: &[(&str, Verdict)] = &[
     (
+        "crates/orch-cli/src/held_bootstrap.rs",
+        Verdict::Production(
+            "discard_inherited_descriptors at :200 enumerates only /proc/self/fd \
+             to close this bootstrap child's inherited descriptor copies before \
+             its monitor starts; it never enumerates other processes",
+        ),
+    ),
+    (
         "crates/orch-cli/src/serve/logger.rs",
         Verdict::Production("reads this process's own /proc/self/status for its log"),
     ),
@@ -194,6 +202,18 @@ const LEDGER: &[(&str, Verdict)] = &[
         ),
     ),
     (
+        "crates/orch-cli/tests/held_bootstrap.rs",
+        Verdict::Scoped(
+            "stat/env/cmdline/exe/task reads name child.id() from spawn/prove_image \
+             (:155,:422,:426,:553-562,:739,:982,:987). agent_fixture reads only \
+             its own pid/exe/fds (:509-511); read_stat has only those callers. \
+             running at :748 receives only the child and holder ids written by \
+             parent_fixture into its unique tempdir (:742,:774-780). The launched \
+             cat/readlink probes (:418,:445,:841,:854) read their own /proc/self \
+             state. No observation is a host-wide absence assertion",
+        ),
+    ),
+    (
         "crates/orch-cli/tests/remote_peers.rs",
         Verdict::AlonePass(
             "`port()` at :700 binds 127.0.0.1:0, takes the address and drops \
@@ -269,6 +289,23 @@ const LEDGER: &[(&str, Verdict)] = &[
     (
         "crates/orch-infra/src/process/gate/tests.rs",
         Verdict::PerProcess("SCENARIOS at :13 serialises mutations of process-global spawn hooks"),
+    ),
+    (
+        "crates/orch-infra/src/process/held.rs",
+        Verdict::Scoped(
+            "production /proc/self/fd paths (:294,:298) select this manager's \
+             pinned image/directory; cwd/start reads (:917,:960) name its spawned \
+             child or the explicit observe(pid) request, and :980 reads boot \
+             identity, not a process census. Test-only readiness reads (:336,:339) \
+             use that child.id(). Inline tests read env/cmdline/exe/fd/stat only \
+             for spawn_held identities (:1388-1396,:1483,:1918), and the :1750 \
+             absence check names the aborted held child's identity.pid. The \
+             Python agent at :1362-1369 reads only its own fds/stat/boot/exe; \
+             parent-loss ids come from child.id() via hooks and holder.id() in \
+             the fixture's private state.json. Descendant/canary observations \
+             name children of the fixture's own launched shell or held owners, \
+             never ambient processes",
+        ),
     ),
     (
         "crates/orch-infra/src/sqlite/storage/restart.rs",
