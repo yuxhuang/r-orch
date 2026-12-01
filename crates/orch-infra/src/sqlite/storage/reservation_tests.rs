@@ -1141,6 +1141,20 @@ async fn reservation_lookup_retains_original_after_renewal_close_and_reopen() {
         .await
         .unwrap();
     assert_ne!(renewed.expires_at, r.lease.expires_at);
+    assert_eq!(
+        storage
+            .read(owner())
+            .await
+            .unwrap()
+            .read_peer_discovery()
+            .await
+            .unwrap(),
+        vec![PeerDiscovery::Bound(RestartBinding {
+            lease: renewed.clone(),
+            session: s.sequence,
+            evidence: peer_v2(),
+        })]
+    );
     let snapshot = storage.read(owner()).await.unwrap();
     let original = snapshot
         .read_peer_reservation(&r.alias, &r.execution_key)
@@ -1284,5 +1298,84 @@ async fn reservation_missing_coverage_refuses_without_poisoning_local_work() {
             .len(),
         1
     );
+    storage.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn reservation_discovery_refuses_contradictory_attempt_without_writes() {
+    let (_temp, storage, s, r) = reserved().await;
+    let data = storage.owner.data.lock().unwrap().clone().unwrap();
+    let authority = storage.install_peer_authority(&data).unwrap();
+    let link = authority.link(&r.alias).unwrap();
+    link.challenge(peer_request(&s, &r.lease, PeerAction::Reserve))
+        .unwrap()
+        .confirm()
+        .unwrap();
+    let (cs, cr) = (s.clone(), r.clone());
+    storage
+        .transaction(owner(), Lane::Entities, move |u| {
+            u.bind_peer(&cs, &cr, &peer_v2())
+        })
+        .await
+        .unwrap();
+    let conn = rusqlite::Connection::open(data.database_path()).unwrap();
+    fn rows(conn: &rusqlite::Connection) -> Vec<Vec<rusqlite::types::Value>> {
+        let mut result = Vec::new();
+        for table in ["peer_reservations", "restart_bindings", "leases"] {
+            let mut statement = conn.prepare(&format!("SELECT * FROM {table}")).unwrap();
+            let columns = statement.column_count();
+            result.extend(
+                statement
+                    .query_map([], |row| {
+                        (0..columns)
+                            .map(|i| row.get(i))
+                            .collect::<rusqlite::Result<Vec<_>>>()
+                    })
+                    .unwrap()
+                    .map(|row| row.unwrap()),
+            );
+        }
+        result
+    }
+    for (agent, run, key) in [
+        (
+            "different-agent",
+            r.lease.run.as_str(),
+            r.execution_key.as_str(),
+        ),
+        (
+            r.lease.agent.as_str(),
+            "different-run",
+            r.execution_key.as_str(),
+        ),
+        ("different-agent", r.lease.run.as_str(), "different-key"),
+        (r.lease.agent.as_str(), "different-run", "different-key"),
+        ("different-agent", "different-run", "different-key"),
+    ] {
+        // Synthetic corruption: normal reservation ports cannot rewrite identity.
+        conn.execute(
+            "UPDATE peer_reservations SET agent_id=?1,run_id=?2,execution_key=?3",
+            rusqlite::params![agent, run, key],
+        )
+        .unwrap();
+        let before = rows(&conn);
+        assert!(
+            storage
+                .read(owner())
+                .await
+                .unwrap()
+                .read_peer_discovery()
+                .await
+                .is_err(),
+            "accepted contradictory agent={agent}, run={run}, key={key}"
+        );
+        assert!(
+            storage
+                .transaction(owner(), Lane::Entities, |u| u.peer_discovery())
+                .await
+                .is_err()
+        );
+        assert_eq!(rows(&conn), before, "discovery must not repair stored rows");
+    }
     storage.close().await.unwrap();
 }
