@@ -173,6 +173,16 @@ pub(crate) fn discovery(tx: &Transaction<'_>, caller: &Caller) -> Result<Vec<Pee
     let mut keys = BTreeMap::new();
     let mut result = Vec::new();
     for (r, state) in &reservations {
+        // Match the immutable attempt key before treating a retained row as
+        // historical. Expiry may differ after renewal; agent and run may not.
+        if let Some(live) = leases.iter().find(|l| {
+            l.task == r.lease.task && l.lineage == r.lease.lineage && l.epoch == r.lease.epoch
+        }) && !same_attempt(live, &r.lease)
+        {
+            return Err(LeaseError::Corrupt(
+                "peer reservation and live attempt differ".into(),
+            ));
+        }
         keys.insert((r.alias.clone(), r.execution_key.clone()), r.lease.clone());
         if state == "uncertain" {
             if !leases.contains(&r.lease) {
@@ -378,5 +388,31 @@ mod tests {
             ]
         );
         assert_eq!(tx.total_changes(), before);
+    }
+
+    #[test]
+    fn reservation_discovery_preserves_historical_epochs() {
+        let mut db = database();
+        let tx = db.transaction().unwrap();
+        let who = owner("p");
+        let session = restart::begin_session(&tx, None).unwrap();
+        let old = reservation(&tx, &who, &session, "task");
+        // Retain a bound association after its lease has been replaced.
+        retire(&tx, &who, &old, "bound").unwrap();
+        super::super::release_lease(
+            &tx,
+            &who,
+            &old.lease.task,
+            &old.lease.lineage,
+            old.lease.epoch,
+        )
+        .unwrap();
+        let next = grant(&tx, &who, new("task", "new-agent", "new-run"), 1);
+        assert_ne!(next.epoch, old.lease.epoch);
+        restart::reserve_binding(&tx, &who, &session, &next, &local()).unwrap();
+        let before = tx.total_changes();
+        assert!(discovery(&tx, &who).unwrap().is_empty());
+        assert_eq!(tx.total_changes(), before);
+        assert_eq!(stored(&tx, &who, &old).unwrap(), "bound");
     }
 }
