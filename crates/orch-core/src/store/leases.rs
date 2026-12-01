@@ -26,6 +26,8 @@
 use async_trait::async_trait;
 
 use super::Result;
+pub mod restart;
+use restart::{ExecutionIdentity, RestartBinding, RestartSession};
 
 #[cfg(feature = "test-support")]
 pub mod fake;
@@ -81,6 +83,48 @@ pub trait LeaseRead: Send + Sync {
 /// Operations share the enclosing unit of work, so a claim commits or rolls
 /// back with the run row and the task status the engine writes beside it.
 pub trait LeaseWrite {
+    /// One fresh incarnation per exclusive startup ownership. A failed startup
+    /// may require releasing ownership; never replay to obtain a second session.
+    fn begin_restart_session(&mut self) -> Result<RestartSession> {
+        Err(super::StoreError::StaleEpoch)
+    }
+    fn get_restart_session(&self) -> Result<Option<RestartSession>> {
+        Err(super::StoreError::StaleEpoch)
+    }
+    fn get_restart_binding(&self, _task: &str) -> Result<Option<RestartBinding>> {
+        Err(super::StoreError::StaleEpoch)
+    }
+    /// Bind the original supervised identity beside the run transition in this
+    /// transaction. Backend verifies current identity; runtime owns supervision.
+    fn reserve_restart_binding(
+        &mut self,
+        _session: &RestartSession,
+        _lease: &Lease,
+        _evidence: &ExecutionIdentity,
+    ) -> Result<()> {
+        Err(super::StoreError::StaleEpoch)
+    }
+    fn reattach_restart_binding(
+        &mut self,
+        _prior: &RestartSession,
+        _current: &RestartSession,
+        _lease: &Lease,
+        _evidence: &ExecutionIdentity,
+        _now_ms: i64,
+    ) -> Result<Lease> {
+        Err(super::StoreError::StaleEpoch)
+    }
+    /// Use this for bound supervised runs, including wake before expiry work.
+    fn renew_restart_binding(
+        &mut self,
+        _current: &RestartSession,
+        _lease: &Lease,
+        _evidence: &ExecutionIdentity,
+        _now_ms: i64,
+    ) -> Result<Lease> {
+        Err(super::StoreError::StaleEpoch)
+    }
+
     /// Claims the lease, allocates both durable task counters, and creates a
     /// bound Run as one operation. A caught error changes nothing; Held uses
     /// no epoch, counter or position. Ordinary claim/create remain unbound.

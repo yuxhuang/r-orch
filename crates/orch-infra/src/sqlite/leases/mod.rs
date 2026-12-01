@@ -266,3 +266,7 @@ mod executor_tests;
 
 #[cfg(test)]
 mod classifier_tests;
+
+pub(crate) mod restart;
+#[cfg(test)]
+mod restart_tests;

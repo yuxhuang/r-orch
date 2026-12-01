@@ -1,0 +1,132 @@
+//! Restart records are discovery data. Only a verifying backend can authorize
+//! their use. Defaults refuse rather than granting synthetic recovery authority.
+use super::Lease;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestartSession {
+    pub sequence: i64,
+    pub identity: String,
+    pub lineage: String,
+    pub previous: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", deny_unknown_fields)]
+pub enum ExecutionIdentity {
+    #[serde(rename = "local")]
+    Local {
+        boot_id: String,
+        pid: u32,
+        start_ticks: u64,
+    },
+    /// Legacy discovery only; never authorizes a native mutation.
+    #[serde(rename = "peer")]
+    Peer {
+        alias: String,
+        execution_key: String,
+        session: String,
+    },
+    /// Exact original negotiated Submit/Submitted binding, not custody proof.
+    #[serde(rename = "peer_v2")]
+    PeerV2 {
+        controller_id: String,
+        alias: String,
+        execution_key: String,
+        worker_task_id: String,
+        session: String,
+    },
+}
+
+impl ExecutionIdentity {
+    /// ADR 0026 identifier bounds, without normalization or truncation.
+    pub fn valid_peer_v2(&self) -> bool {
+        let id = |s: &str, max| {
+            !s.is_empty()
+                && s.len() <= max
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        };
+        match self {
+            Self::PeerV2 {
+                controller_id,
+                alias,
+                execution_key,
+                worker_task_id,
+                session,
+            } => {
+                let Some((worker, nonce)) = session.split_once(':') else {
+                    return false;
+                };
+                id(controller_id, 128)
+                    && alias.len() <= 1024
+                    && alias
+                        .as_bytes()
+                        .first()
+                        .is_some_and(u8::is_ascii_alphanumeric)
+                    && alias
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                    && id(worker_task_id, 64)
+                    && !execution_key.is_empty()
+                    && execution_key.len() <= 256
+                    && !execution_key.chars().any(char::is_control)
+                    && id(worker, 128)
+                    && (32..=128).contains(&nonce.len())
+                    && nonce
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            }
+            _ => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestartBinding {
+    pub lease: Lease,
+    pub session: i64,
+    pub evidence: ExecutionIdentity,
+}
+
+/// The exact native transition being observed outside the writer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerAction {
+    Reserve,
+    Reattach,
+    Renew,
+}
+
+/// Data alone cannot authorize this request. Only the installed trusted
+/// producer can confirm its private challenge after observing live custody.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerTransition {
+    pub project: String,
+    pub current: RestartSession,
+    pub prior: Option<RestartSession>,
+    pub lease: Lease,
+    pub evidence: ExecutionIdentity,
+    pub action: PeerAction,
+}
+
+/// Installed only through trusted held-storage-owner initialization. Clients
+/// cannot install or supply their own implementation to a native transition.
+pub trait PeerAuthority: Send + Sync {
+    fn link(&self, alias: &str) -> super::super::Result<Box<dyn PeerLink>>;
+}
+
+/// Transport owner invalidates on disconnect, replacement or custody loss.
+pub trait PeerLink: Send + Sync {
+    fn invalidate(&self);
+    fn invalidate_execution(&self, execution_key: &str);
+    /// Capture before sending Attach. Supersedes the same key's old challenge.
+    fn challenge(&self, request: PeerTransition) -> super::super::Result<Box<dyn PeerChallenge>>;
+}
+
+/// Only the trusted producer receives this opaque handle. Confirm after exact
+/// nonce/binding/current-link validation and independently observed live custody.
+/// Confirmation alone does not mutate storage; the matching fenced operation
+/// consumes it once and rechecks native state and the original deadline.
+pub trait PeerChallenge: Send {
+    fn confirm(self: Box<Self>) -> super::super::Result<()>;
+}

@@ -9,6 +9,9 @@ mod page_tests;
 mod ports;
 #[cfg(test)]
 mod prior_latch_tests;
+mod restart;
+#[cfg(test)]
+pub(in crate::sqlite) mod restart_tests;
 mod retained;
 #[cfg(test)]
 mod tests;
@@ -111,6 +114,9 @@ struct Shared {
     state: FailureState,
     disk: DiskBlobStore,
     retry_admission: orch_core::store::retries::stream::RetryStreamAdmission,
+    restart_owner: std::sync::Weak<DataDir>,
+    restart_session: Mutex<Option<orch_core::store::leases::restart::RestartSession>>,
+    peer_authority: Mutex<Option<Arc<Mutex<restart::PeerState>>>>,
     task_cursors: TaskCursors,
     cursors: NonTaskCursors,
     clock: Arc<dyn Clock>,
@@ -233,6 +239,9 @@ impl SqliteStorage {
                         disk: DiskBlobStore::open(data.root())
                             .map_err(SqliteError::EntityPublication)?,
                         retry_admission: Default::default(),
+                        restart_owner: Arc::downgrade(&data),
+                        restart_session: Mutex::new(None),
+                        peer_authority: Mutex::new(None),
                         state: state.clone(),
                         task_cursors: TaskCursors::new(&options.generation),
                         cursors: NonTaskCursors::new(options.generation),

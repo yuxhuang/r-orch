@@ -106,6 +106,8 @@ pub(in crate::sqlite) struct Unit<'a, 'conn> {
     pub(super) caller: &'a Caller,
     pub(super) shared: &'a Shared,
     pub(super) now: i64,
+    pub(super) restart_issued:
+        std::cell::RefCell<Option<orch_core::store::leases::restart::RestartSession>>,
 }
 impl<'a, 'conn> Unit<'a, 'conn> {
     pub(super) fn new(tx: &'a Transaction<'conn>, caller: &'a Caller, shared: &'a Shared) -> Self {
@@ -123,6 +125,7 @@ impl<'a, 'conn> Unit<'a, 'conn> {
             caller,
             shared,
             now,
+            restart_issued: Default::default(),
         }
     }
     pub(in crate::sqlite) fn append_encoded_events(

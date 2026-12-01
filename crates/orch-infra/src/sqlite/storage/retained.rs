@@ -83,15 +83,23 @@ impl RetainedWrite {
             store::Lane::Events => super::super::Lane::Events,
             store::Lane::Maintenance => super::super::Lane::Maintenance,
         };
+        let startup = Arc::new(Mutex::new(None));
+        let staged_startup = startup.clone();
+        let settled_shared = shared.clone();
         let receipt = match self.storage.owner.writer.submit_episode(
             lane,
             self.episode.clone(),
             move |tx| {
                 let mut unit = Unit::new(tx, &caller, &shared);
                 // A3 contains only arbitrary caller work, never adapter setup or completion.
-                super::super::writer::contain::contain(&shared.state, || {
+                let result = super::super::writer::contain::contain(&shared.state, || {
                     work(&mut unit).map_err(SqliteError::Store)
-                })?;
+                });
+                *staged_startup
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    unit.restart_issued.borrow_mut().take();
+                result?;
                 unit.ensure_committable()
             },
             || {},
@@ -108,7 +116,23 @@ impl RetainedWrite {
                 return port::<WriteAttempt>(Err(error));
             }
         };
-        self.pending = Some(tokio::task::spawn_blocking(move || receipt.wait()));
+        self.pending = Some(tokio::task::spawn_blocking(move || {
+            let result = receipt.wait();
+            // Activation follows a known successful COMMIT, even if the caller
+            // abandoned its future. Unknown outcomes never activate startup.
+            if result.is_ok()
+                && let Some(session) = startup
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+            {
+                *settled_shared
+                    .restart_session
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(session);
+            }
+            result
+        }));
         self.receive().await
     }
     pub(in crate::sqlite) async fn reconcile_encoded(

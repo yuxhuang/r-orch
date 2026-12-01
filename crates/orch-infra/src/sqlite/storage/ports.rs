@@ -165,7 +165,49 @@ impl LeaseRead for Snapshot {
         self.call(move |view| view.router.list_leases()).await
     }
 }
+use orch_core::store::leases::restart::{ExecutionIdentity, RestartBinding, RestartSession};
 impl LeaseWrite for Unit<'_, '_> {
+    fn begin_restart_session(&mut self) -> store::Result<RestartSession> {
+        super::restart::begin(self)
+    }
+    fn get_restart_session(&self) -> store::Result<Option<RestartSession>> {
+        port(self.ensure_committable())?;
+        if !matches!(self.caller.principal, store::Principal::Owner { .. }) {
+            return Err(StoreError::StaleEpoch);
+        }
+        self.observed(super::super::leases::restart::current_session(self.tx).map_err(Into::into))
+    }
+    fn get_restart_binding(&self, task: &str) -> store::Result<Option<RestartBinding>> {
+        super::restart::binding(self, task)
+    }
+    fn reserve_restart_binding(
+        &mut self,
+        session: &RestartSession,
+        lease: &Lease,
+        evidence: &ExecutionIdentity,
+    ) -> store::Result<()> {
+        super::restart::reserve(self, session, lease, evidence)
+    }
+    fn reattach_restart_binding(
+        &mut self,
+        prior: &RestartSession,
+        current: &RestartSession,
+        lease: &Lease,
+        evidence: &ExecutionIdentity,
+        now_ms: i64,
+    ) -> store::Result<Lease> {
+        super::restart::reattach(self, prior, current, lease, evidence, now_ms)
+    }
+    fn renew_restart_binding(
+        &mut self,
+        current: &RestartSession,
+        lease: &Lease,
+        evidence: &ExecutionIdentity,
+        now_ms: i64,
+    ) -> store::Result<Lease> {
+        super::restart::renew(self, current, lease, evidence, now_ms)
+    }
+
     fn allocate_claimed_run(
         &mut self,
         run: orch_domain::Run,

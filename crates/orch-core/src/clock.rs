@@ -393,3 +393,123 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod elapsed_tests {
+    use super::*;
+    #[test]
+    fn elapsed_regression_and_origin_change_are_terminal() {
+        let origin = ElapsedOrigin {
+            boot_id: "boot".into(),
+            session: "one".into(),
+        };
+        let mut guard = ElapsedGuard::new(origin.clone());
+        assert_eq!(
+            guard.observe(ElapsedSample {
+                origin: origin.clone(),
+                millis: 100
+            }),
+            Ok(0)
+        );
+        assert_eq!(
+            guard.observe(ElapsedSample {
+                origin: origin.clone(),
+                millis: 110
+            }),
+            Ok(10)
+        );
+        assert!(
+            guard
+                .observe(ElapsedSample {
+                    origin: origin.clone(),
+                    millis: 109
+                })
+                .is_err()
+        );
+        assert!(
+            guard
+                .observe(ElapsedSample {
+                    origin: origin.clone(),
+                    millis: 200
+                })
+                .is_err()
+        );
+        let next = ElapsedOrigin {
+            session: "two".into(),
+            ..origin.clone()
+        };
+        let mut fresh = ElapsedGuard::new(next.clone());
+        assert_eq!(
+            fresh.observe(ElapsedSample {
+                origin: next.clone(),
+                millis: 1
+            }),
+            Ok(0)
+        );
+        assert!(
+            fresh
+                .observe(ElapsedSample {
+                    origin: origin.clone(),
+                    millis: 300
+                })
+                .is_err()
+        );
+        assert!(
+            fresh
+                .observe(ElapsedSample {
+                    origin: next,
+                    millis: 400
+                })
+                .is_err()
+        );
+    }
+}
+
+/// Elapsed samples can only be compared within this boot and daemon session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ElapsedOrigin {
+    pub boot_id: String,
+    pub session: String,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ElapsedSample {
+    pub origin: ElapsedOrigin,
+    pub millis: u64,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ElapsedStopped;
+
+/// One observation lifetime. Regression, mismatched origin and invalid origin
+/// permanently stop it; subsequent forward samples cannot revive it.
+#[derive(Debug)]
+pub struct ElapsedGuard {
+    origin: ElapsedOrigin,
+    last: Option<u64>,
+    stopped: bool,
+}
+impl ElapsedGuard {
+    pub fn new(origin: ElapsedOrigin) -> Self {
+        let stopped = origin.boot_id.is_empty() || origin.session.is_empty();
+        Self {
+            origin,
+            last: None,
+            stopped,
+        }
+    }
+    pub fn observe(&mut self, sample: ElapsedSample) -> Result<u64, ElapsedStopped> {
+        if self.stopped
+            || self.origin != sample.origin
+            || self.last.is_some_and(|last| sample.millis < last)
+        {
+            self.stopped = true;
+            return Err(ElapsedStopped);
+        }
+        let delta = self.last.map_or(0, |last| sample.millis - last);
+        self.last = Some(sample.millis);
+        Ok(delta)
+    }
+    /// Observation I/O failure is terminal for the same lifetime too.
+    pub fn stop(&mut self) {
+        self.stopped = true;
+    }
+}
