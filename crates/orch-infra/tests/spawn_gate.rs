@@ -6,6 +6,17 @@ use std::path::{Path, PathBuf};
 // Counts are deliberate: adding a second construction to an allowed file fails.
 const EXCEPTIONS: &[(&str, usize, &str)] = &[
     (
+        "orch-cli/src/held_bootstrap.rs",
+        1,
+        "held child validates RELEASE before same-process CommandExt::exec",
+    ),
+    (
+        "orch-infra/src/process/held.rs",
+        2,
+        "cfg(test) /bin/sleep holds a duplicate descriptor in the fixture; \
+         /usr/bin/python3 runs the fixture supervisor that waits for adopted children",
+    ),
+    (
         "orch-cli/src/spawn_subscriber_tests.rs",
         1,
         "cfg(test) fresh-process production subscriber fixture",
@@ -337,6 +348,7 @@ fn daemon_linked_process_constructions_are_gated_or_explicitly_excluded() {
     assert_eq!(
         gated,
         BTreeMap::from([
+            ("orch-infra/src/process/held.rs".into(), 1),
             ("orch-infra/src/process/manager.rs".into(), 1),
             ("orch-infra/src/models/discovery.rs".into(), 1),
             ("orch-infra/src/storage/remote.rs".into(), 1),

@@ -15,6 +15,8 @@ pub mod context;
 pub mod doctor;
 pub mod document_input;
 pub mod editor;
+#[cfg(target_os = "linux")]
+mod held_bootstrap;
 pub mod logs;
 mod mcp;
 pub mod output;
@@ -45,8 +47,12 @@ use crate::tree::{
 
 /// The single entry point behind the `orch`, `orchestry` and `ao` binaries.
 pub fn run() -> ExitCode {
-    let env = EnvFlags::from_env();
     let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    #[cfg(target_os = "linux")]
+    if argv.len() == 2 && argv[1] == "--orch-held-bootstrap-v1" {
+        held_bootstrap::run();
+    }
+    let env = EnvFlags::from_env();
     let mut routing_argv = Vec::new();
     let mut skip_identity = false;
     let mut before_command = true;
