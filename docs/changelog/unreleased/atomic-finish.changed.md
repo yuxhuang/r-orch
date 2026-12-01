@@ -1,0 +1,1 @@
+Added an inactive atomic supervisor finish storage operation with shared native and reference adapter checks and results retained independently of run rows. The daemon continues using its existing file backend.

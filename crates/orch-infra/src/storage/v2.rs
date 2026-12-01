@@ -33,6 +33,9 @@
 
 mod attention;
 mod events;
+mod finish;
+#[cfg(test)]
+mod finish_tests;
 mod intents;
 mod leases;
 mod order;
@@ -81,6 +84,9 @@ const FIRST_LINEAGE: &str = "file-lineage-1";
 #[derive(Clone, Default)]
 struct Project {
     rows: BTreeMap<(EntityKind, String), Record>,
+    finish_usage: BTreeMap<String, finish::Usage>,
+    finish_results: BTreeMap<String, String>,
+    finish_totals: finish::Totals,
     /// The last position handed out per family. Never lowered, so a deletion
     /// does not free a position.
     counters: BTreeMap<EntityKind, u64>,
@@ -95,6 +101,12 @@ struct Project {
 
 #[derive(Serialize, Deserialize)]
 struct Document {
+    #[serde(default)]
+    finish_usage: BTreeMap<String, finish::Usage>,
+    #[serde(default)]
+    finish_results: BTreeMap<String, String>,
+    #[serde(default)]
+    finish_totals: finish::Totals,
     #[serde(default)]
     attention: attention::AttentionRows,
     counters: BTreeMap<EntityKind, u64>,
@@ -245,6 +257,9 @@ fn load(dir: &Path, scope: &str) -> Result<Project> {
     let document: Document = serde_json::from_slice(&bytes).map_err(|e| unparsable(&path, e))?;
     let mut project = Project {
         rows: BTreeMap::new(),
+        finish_usage: document.finish_usage,
+        finish_results: document.finish_results,
+        finish_totals: document.finish_totals,
         counters: document.counters,
         attention: document.attention,
         events: document.events,
@@ -290,6 +305,9 @@ fn load(dir: &Path, scope: &str) -> Result<Project> {
 fn persist(dir: &Path, project: &Project) -> Result<()> {
     std::fs::create_dir_all(dir).map_err(|e| io_error("cannot create", dir, e))?;
     let document = Document {
+        finish_usage: project.finish_usage.clone(),
+        finish_results: project.finish_results.clone(),
+        finish_totals: project.finish_totals.clone(),
         counters: project.counters.clone(),
         records: project
             .rows
@@ -578,6 +596,7 @@ impl UnitOfWork for Session {
         self.project.rows.remove(&(kind, id.to_owned()));
         if kind == EntityKind::Run {
             self.project.allocations.remove(id);
+            self.project.finish_usage.remove(id);
         }
         self.dirty = true;
         Ok(())

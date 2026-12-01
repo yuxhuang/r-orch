@@ -48,7 +48,7 @@ fn route(entity: Entity) -> RoutedEntity {
 pub(super) struct ReadView<'a, 'conn> {
     pub(super) router: EntityRead<'a, 'conn>,
     pub(super) tx: &'a Transaction<'conn>,
-    caller: &'a Caller,
+    pub(super) caller: &'a Caller,
     pub(super) shared: &'a Shared,
 }
 impl<'a, 'conn> ReadView<'a, 'conn> {
@@ -103,8 +103,8 @@ pub(in crate::sqlite) struct Unit<'a, 'conn> {
     pub(super) router: EntityWrite<'a, 'conn>,
     native: cctg::NativeSql<'a, 'conn>,
     pub(super) tx: &'a Transaction<'conn>,
-    caller: &'a Caller,
-    shared: &'a Shared,
+    pub(super) caller: &'a Caller,
+    pub(super) shared: &'a Shared,
     pub(super) now: i64,
 }
 impl<'a, 'conn> Unit<'a, 'conn> {

@@ -14,11 +14,16 @@ use tokio::sync::Mutex as AsyncMutex;
 use super::attention::*;
 use super::*;
 
+mod finish;
+
 type Rows = BTreeMap<(EntityKind, String), Record>;
 
 #[derive(Clone, Default)]
 struct Project {
     rows: Rows,
+    finish_usage: BTreeMap<String, crate::RunUsage>,
+    finish_results: BTreeMap<String, super::finish::RunResult>,
+    finish_totals: super::finish::ProjectTotals,
     attention: attention::fake::AttentionState,
     events: events::fake::EventState,
     intents: intents::fake::IntentState,
@@ -396,6 +401,7 @@ impl UnitOfWork for View {
         self.project.rows.remove(&(kind, id.into()));
         if kind == EntityKind::Run {
             self.project.bindings.remove(id);
+            self.project.finish_usage.remove(id);
         }
         Ok(())
     }
@@ -1344,3 +1350,7 @@ mod claimed_run_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "fake/finish_tests.rs"]
+mod finish_tests;

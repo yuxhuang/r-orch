@@ -215,6 +215,12 @@ struct Binding {
 }
 
 impl Allocations {
+    pub(super) fn finish_claim(&self, run: &str) -> Option<(String, String, u64)> {
+        self.bindings
+            .get(run)
+            .map(|binding| (binding.task.clone(), binding.agent.clone(), binding.epoch))
+    }
+
     pub(super) fn validate(
         &self,
         rows: &BTreeMap<(orch_core::store::EntityKind, String), orch_core::store::Record>,
