@@ -1,0 +1,1 @@
+Added an inactive native peer transport boundary with complete recovery discovery before dialing, retained recovery streams, correlated execution authority, and joined shutdown. The existing file daemon remains active; native runtime activation is still pending.

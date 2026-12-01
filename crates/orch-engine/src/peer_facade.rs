@@ -1,0 +1,62 @@
+//! State-owner boundary for the existing outbound peer transport.
+//!
+//! Implemented by the native runtime over its held SQLite owner, consumed by
+//! `orch-peer` through the existing crate direction. No peer protocol types or
+//! file-backed engine are needed here. Each async method is a complete state
+//! phase: implementations own transactions, authorization and known-commit
+//! classification; network waits occur after these methods return. Cancellation
+//! of an awaiting transport task must not discard retained write work or turn
+//! an unknown commit into permission to repeat an effect. Normal shutdown joins
+//! complete state phases; dropping transport revokes authority and aborts tasks.
+
+use async_trait::async_trait;
+use orch_core::{error::Result, remote::RemoteRecovery};
+use orch_domain::{Agent, Message, RemoteConfig, RemoteStatus};
+
+/// Complete startup discovery, never a partial page or a custody assertion.
+/// Errors in any row must fail the whole preparation. The owner must exclude
+/// concurrent dispatch until transport registration and stream custody succeed.
+pub struct PeerStartup {
+    pub instance_id: String,
+    pub name: String,
+    pub recovered: Vec<RemoteRecovery>,
+}
+
+/// Native services used by outbound links. Status and agent snapshots are
+/// display/discovery only; neither grants execution authority. Implementations
+/// must return only the public agent projection and validate local recipients.
+///
+/// The runtime supplies its own same-owner PeerAuthority to transport prepare.
+/// It commits reserve before submit_original, binds only the correlated original
+/// acknowledgement, and commits fenced finish/closure before ack_finished.
+/// Unknown and lost acknowledgements retain their durable reservation and must
+/// never cause resubmission. The runtime consumes every recovered event stream;
+/// discovery does not replace stream supervision or durable closure.
+#[async_trait]
+pub trait PeerFacade: Send + Sync {
+    /// Verify held ownership, reset stale publication and discover all durable
+    /// Bound/Uncertain executions before the first dial/Sync. No network I/O.
+    async fn prepare(&self) -> Result<PeerStartup>;
+    async fn remotes(&self) -> Result<Vec<RemoteConfig>>;
+    async fn local_agents(&self) -> Result<Vec<Agent>>;
+    async fn read_status(&self, alias: &str) -> Result<Option<RemoteStatus>>;
+    /// Publish only while the exact registration still exists. A removed or
+    /// replaced registration must never regain health from an old link.
+    async fn publish_status(&self, expected: &RemoteConfig, status: &RemoteStatus) -> Result<()>;
+    /// Revoke this link's display health promptly, including task abort/drop.
+    fn offline(&self, alias: &str);
+    fn now_ms(&self) -> i64;
+    fn report_error(&self, error: &str, context: &str);
+    /// Expire and return pending messages addressed to this alias.
+    async fn outbox(&self, alias: &str) -> Result<Vec<Message>>;
+    /// None: storage outcome is uncertain/retryable, so do not acknowledge.
+    /// Some(None): known committed. Some(Some(reason)): safe public refusal.
+    /// Never return a local path or internal error chain as the reason.
+    async fn ingest(&self, alias: &str, message: Message) -> Result<Option<Option<String>>>;
+    /// Idempotently mark delivered/rejected, checking the destination alias.
+    async fn acknowledge_message(&self, alias: &str, id: &str, reason: Option<&str>) -> Result<()>;
+    /// Idempotently commit the outgoing message; conflicting same-id bodies
+    /// must be refused. Delivery is polled outside the writer transaction.
+    async fn enqueue_message(&self, message: &Message) -> Result<()>;
+    async fn message_delivered(&self, id: &str) -> Result<bool>;
+}
