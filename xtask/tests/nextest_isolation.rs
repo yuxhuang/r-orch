@@ -251,6 +251,14 @@ const LEDGER: &[(&str, Verdict)] = &[
         ),
     ),
     (
+        "crates/orch-infra/src/clock.rs",
+        Verdict::Production(
+            "Linux identity reads name the requested PID, never scan the process table; \
+             boot UUID and uptime reads establish the elapsed-clock origin. Tests \
+             observe their own PID and monotonic samples, not host-wide process counts",
+        ),
+    ),
+    (
         "crates/orch-infra/src/process/gate/observation.rs",
         Verdict::PerProcess(
             "the REGISTRY the SERIAL at :315 serialises is a process-global \
@@ -261,6 +269,14 @@ const LEDGER: &[(&str, Verdict)] = &[
     (
         "crates/orch-infra/src/process/gate/tests.rs",
         Verdict::PerProcess("SCENARIOS at :13 serialises mutations of process-global spawn hooks"),
+    ),
+    (
+        "crates/orch-infra/src/sqlite/storage/restart.rs",
+        Verdict::PerProcess(
+            "STARTED is a process-local registry of weak DataDir ownership identities; \
+             each test owns its temporary data directory, dead weak entries are pruned, \
+             and nextest gives each test its own registry without shared host state",
+        ),
     ),
     (
         "crates/orch-infra/src/storage/fs_utils.rs",
