@@ -1,6 +1,6 @@
 //! A process manager that spawns nothing, but still drives a child's streams.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,9 +13,9 @@ use tokio::io::AsyncWrite;
 
 use crate::error::Result;
 use crate::process::{
-    ChildReader, ChildWriter, EnvInheritance, ExitOutcome, ExitSignal, HeldChild, HeldEntry,
-    HeldOwner, HeldProcessManager, HeldSpawn, IdentifiedStop, ProcessIdentity, ProcessManager,
-    ProcessStart, Signal, SpawnOptions, SpawnReservation, SpawnedChild, StdioMode,
+    ChildReader, ChildWriter, ExitOutcome, ExitSignal, HeldChild, HeldEntry, HeldOwner,
+    HeldProcessManager, HeldSpawn, IdentifiedStop, ProcessIdentity, ProcessManager, ProcessStart,
+    Signal, SpawnOptions, SpawnReservation, SpawnedChild, StdioMode,
 };
 use crate::test_support::recorder::Recorder;
 
