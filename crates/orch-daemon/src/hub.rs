@@ -639,6 +639,7 @@ mod tests {
         write_frame(
             peer.get_mut(),
             &Frame::Hello {
+                execution_authority: None,
                 proto: PROTOCOL,
                 instance_id: "controller_test".into(),
                 name: "controller".into(),

@@ -1,0 +1,522 @@
+fn authority_caller() -> orch_core::store::Caller {
+    orch_core::store::Caller {
+        project: "p".into(),
+        principal: orch_core::store::Principal::Owner {
+            identity: "synthetic".into(),
+        },
+    }
+}
+
+#[tokio::test]
+async fn fresh_observation_of_original_execution_allows_one_transition() {
+    use orch_core::{
+        remote::RemoteExecutionAuthority,
+        store::{
+            Entity, Lane, StorageExt,
+            leases::{ClaimOutcome, NewLease, restart::*},
+        },
+    };
+    use orch_infra::{
+        data_dir::{DataDir, Holder, LockKind},
+        sqlite::{SqliteStorage, StorageOptions},
+    };
+    let (temp, ctx) = controller().await;
+    let (worker_temp, mut worker_ctx) = controller().await;
+    worker_ctx.instance_id = "worker-original".into();
+    worker_ctx.name = "worker".into();
+    let gate = worker_temp.path().join("complete");
+    let launches = worker_temp.path().join("launches");
+    let agent = worker_ctx.engine.agent_service.create(orch_domain::CreateAgentInput {
+        name: "synthetic-worker".into(), adapter: "shell".into(), workspace_mode: Some(orch_domain::WorkspaceMode::Shared),
+        command: Some(format!("printf 'launched\\n' >> '{}'; while [ ! -f '{}' ]; do [ -d '{}' ] || exit 125; sleep 0.02; done; printf 'done\\n'", launches.display(), gate.display(), worker_temp.path().display())),
+        approval_policy: Some(orch_domain::ApprovalPolicy::Auto), ..Default::default()
+    }).await.unwrap();
+    let worker = crate::worker::Worker::new(worker_ctx.clone());
+    worker_ctx.engine.orchestrator.enable_daemon_mode();
+    worker_ctx
+        .engine
+        .orchestrator
+        .set_run_event_tap(worker.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = RemoteConfig {
+        alias: "w1".into(),
+        addr: listener.local_addr().unwrap().to_string(),
+        added_at: "now".into(),
+    };
+    let server = tokio::spawn(worker.listen(listener));
+    let data = Arc::new(
+        DataDir::acquire(
+            &temp.path().join("native"),
+            &Holder {
+                kind: LockKind::Daemon,
+                pid: std::process::id(),
+                started_at: "synthetic".into(),
+                binary_version: "test".into(),
+                executable: "synthetic".into(),
+            },
+        )
+        .unwrap(),
+    );
+    let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+    // Establish and commit the native unbound reservation before the original Submit.
+    let (session, lease) = storage
+        .transaction(authority_caller(), Lane::Entities, |u| {
+            let session = u.begin_restart_session()?;
+            let mut task = orch_core::test_support::make_task();
+            task.id = "t".into();
+            task.status = orch_domain::TaskStatus::InProgress;
+            let mut run = orch_core::test_support::make_run();
+            run.id = "r".into();
+            run.task_id = "t".into();
+            run.agent_id = "a".into();
+            run.status = orch_domain::RunStatus::Running;
+            u.create(Entity::Task(Box::new(task)))?;
+            u.create(Entity::Run(Box::new(run)))?;
+            let ClaimOutcome::Granted(lease) = u.claim_lease(
+                &NewLease {
+                    task: "t".into(),
+                    agent: "a".into(),
+                    run: "r".into(),
+                },
+                0,
+            )?
+            else {
+                panic!("held")
+            };
+            Ok((session, lease))
+        })
+        .await
+        .unwrap();
+    let hub = Arc::new(LinkHub::new(ctx.engine.messages.clone()));
+    hub.install_peer_authority(storage.install_peer_authority(&data).unwrap())
+        .unwrap();
+    let mut connection = spawn_session(ctx.clone(), hub.clone(), config.clone());
+    let mut submit = request();
+    submit.agent_id = agent.id.clone();
+    assert!(
+        storage
+            .transaction(authority_caller(), Lane::Entities, |u| u.get_lease("t"))
+            .await
+            .unwrap()
+            .is_some(),
+        "the fenced unbound reservation must commit before Submit"
+    );
+    let handle = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            match hub.submit_original(submit.clone()) {
+                Ok(h) => break h,
+                Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let binding = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Ok(b) = hub.original_binding("w1", "run1") {
+                break b;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut transition = PeerTransition {
+        project: "p".into(),
+        current: session,
+        prior: None,
+        lease,
+        evidence: binding.clone(),
+        action: PeerAction::Reserve,
+    };
+    assert!(
+        hub.observe(transition.clone()).await.is_err(),
+        "queued mirror has no owned stream"
+    );
+    worker_ctx
+        .engine
+        .orchestrator
+        .daemon_tick(true)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if hub.observe(transition.clone()).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    authority_apply(&storage, transition.clone()).await.unwrap();
+    assert!(
+        authority_apply(&storage, transition.clone()).await.is_err(),
+        "one observation cannot mutate twice"
+    );
+    transition.action = PeerAction::Renew;
+    let unchanged = authority_snapshot(&storage).await;
+    for case in [
+        "absent",
+        "nonce",
+        "session",
+        "mirror",
+        "queued",
+        "control_bytes",
+        "wrong_key",
+        "replay",
+    ] {
+        let nonce = crate::protocol::nonce(&orch_infra::ids::NanoIdGenerator::new());
+        let (frame, response) = hub
+            .authority
+            .lock()
+            .unwrap()
+            .request(transition.clone(), nonce)
+            .unwrap();
+        let Frame::Attach {
+            authority_challenge: Some(observation),
+            ..
+        } = frame
+        else {
+            panic!("Attach only")
+        };
+        let ExecutionIdentity::PeerV2 { worker_task_id, .. } = &binding else {
+            unreachable!()
+        };
+        let mut item = SyncItem {
+            worker_task_id: Some(worker_task_id.clone()),
+            execution_observation: Some(observation),
+            ..SyncItem::new("run1", "running")
+        };
+        match case {
+            "absent" => item.execution_observation = None,
+            "nonce" => item.execution_observation.as_mut().unwrap().nonce = "z".repeat(32),
+            "session" => item
+                .execution_observation
+                .as_mut()
+                .unwrap()
+                .session
+                .push('x'),
+            "mirror" => item.worker_task_id = Some("tsk_other".into()),
+            "queued" => item.state = "queued".into(),
+            "control_bytes" => item.worker_task_id.as_mut().unwrap().push('\n'),
+            "wrong_key" => item.exec_key = "different".into(),
+            "replay" => {
+                item.execution_observation.as_mut().unwrap().nonce =
+                    "previous_nonce_that_was_never_issued".into()
+            }
+            _ => unreachable!(),
+        }
+        hub.authority.lock().unwrap().response("w1", &item);
+        // An unrelated item cannot satisfy or consume the original challenge.
+        if case == "wrong_key" {
+            hub.authority.lock().unwrap().revoke("w1", "run1");
+        }
+        assert!(
+            response.await.map_or(true, |r| r.is_err()),
+            "accepted {case}"
+        );
+        assert!(
+            authority_apply(&storage, transition.clone()).await.is_err(),
+            "native accepted {case}"
+        );
+        assert_eq!(
+            authority_snapshot(&storage).await,
+            unchanged,
+            "changed native state {case}"
+        );
+    }
+    // Caller cancellation after delivery must also revoke a confirmed, unconsumed proof.
+    let nonce = crate::protocol::nonce(&orch_infra::ids::NanoIdGenerator::new());
+    let (frame, response) = hub
+        .authority
+        .lock()
+        .unwrap()
+        .request(transition.clone(), nonce.clone())
+        .unwrap();
+    let Frame::Attach {
+        authority_challenge,
+        ..
+    } = frame
+    else {
+        unreachable!()
+    };
+    let ExecutionIdentity::PeerV2 { worker_task_id, .. } = &binding else {
+        unreachable!()
+    };
+    let item = SyncItem {
+        worker_task_id: Some(worker_task_id.clone()),
+        execution_observation: authority_challenge,
+        ..SyncItem::new("run1", "running")
+    };
+    hub.authority.lock().unwrap().response("w1", &item);
+    drop(response);
+    hub.authority.lock().unwrap().abandon("w1", "run1", &nonce);
+    assert!(
+        authority_apply(&storage, transition.clone()).await.is_err(),
+        "dropped caller left native authority usable"
+    );
+    assert_eq!(authority_snapshot(&storage).await, unchanged);
+    let mut sibling = submit.clone();
+    sibling.exec_key = "run2".into();
+    let sibling_handle = hub.submit_original(sibling).unwrap();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while hub.original_binding("w1", "run2").is_err() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(hub.active("w1"), vec!["run1", "run2"]);
+    // Actual socket loss revokes confirmed native authority, keeps original stream and never resubmits.
+    hub.observe(transition.clone()).await.unwrap();
+    connection.0.abort();
+    let _ = (&mut connection.0).await;
+    assert!(authority_apply(&storage, transition.clone()).await.is_err());
+    assert!(hub.submits("w1").is_empty());
+    connection = spawn_session(ctx.clone(), hub.clone(), config.clone());
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if hub.observe(transition.clone()).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    transition.lease = authority_apply(&storage, transition.clone()).await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&launches).unwrap().lines().count(),
+        1
+    );
+    assert_eq!(hub.original_binding("w1", "run1").unwrap(), binding);
+    let worker_tasks = worker_ctx
+        .engine
+        .tasks
+        .list(&Default::default())
+        .await
+        .unwrap();
+    assert_eq!(worker_tasks.len(), 2);
+    assert!(
+        worker_tasks
+            .iter()
+            .all(|t| t.status != orch_domain::TaskStatus::Cancelled)
+    );
+    assert!(
+        hub.submit_original(submit.clone()).is_err(),
+        "attempted key cannot be submitted again"
+    );
+    // Reconstruct a new controller/provider from the actual durable binding. No Submit is available.
+    connection.0.abort();
+    let _ = (&mut connection.0).await;
+    storage.close().await.unwrap();
+    drop(hub);
+    drop(storage);
+    drop(data);
+    drop(handle);
+    drop(sibling_handle);
+    let data = Arc::new(
+        DataDir::acquire(
+            &temp.path().join("native"),
+            &Holder {
+                kind: LockKind::Daemon,
+                pid: std::process::id(),
+                started_at: "synthetic-restart".into(),
+                binary_version: "test".into(),
+                executable: "synthetic".into(),
+            },
+        )
+        .unwrap(),
+    );
+    let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+    let saved = storage
+        .transaction(authority_caller(), Lane::Entities, |u| {
+            u.get_restart_binding("t")
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.evidence, binding);
+    let hub = Arc::new(LinkHub::new(ctx.engine.messages.clone()));
+    hub.install_peer_authority(storage.install_peer_authority(&data).unwrap())
+        .unwrap();
+    let handle = hub.rehydrate_original(saved.evidence).unwrap();
+    let sibling_handle = hub.rehydrate("w1", "run2").unwrap();
+    let previous = transition.current.clone();
+    transition.current = storage
+        .transaction(authority_caller(), Lane::Entities, |u| {
+            u.begin_restart_session()
+        })
+        .await
+        .unwrap();
+    transition.prior = Some(previous);
+    transition.action = PeerAction::Reattach;
+    assert!(hub.submits("w1").is_empty());
+    connection = spawn_session(ctx.clone(), hub.clone(), config.clone());
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if hub.observe(transition.clone()).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    transition.lease = authority_apply(&storage, transition.clone()).await.unwrap();
+    assert!(authority_apply(&storage, transition.clone()).await.is_err());
+    assert_eq!(
+        std::fs::read_to_string(&launches).unwrap().lines().count(),
+        1
+    );
+    transition.action = PeerAction::Renew;
+    transition.prior = None;
+    // Replace the worker supervisor endpoint while the actual original child still runs.
+    // Reloaded labels, saved RunningEntry and a matching worker instance cannot recover custody.
+    hub.observe(transition.clone()).await.unwrap();
+    worker_ctx.stop.stop();
+    server.await.unwrap().unwrap();
+    connection.0.abort();
+    let _ = (&mut connection.0).await;
+    assert!(authority_apply(&storage, transition.clone()).await.is_err());
+    assert!(
+        !worker_ctx
+            .engine
+            .state
+            .read()
+            .await
+            .unwrap()
+            .running
+            .is_empty()
+    );
+    assert_eq!(
+        std::fs::read_to_string(&launches).unwrap().lines().count(),
+        1
+    );
+    worker_ctx.stop = crate::Shutdown::default();
+    let replacement = crate::worker::Worker::new(worker_ctx.clone());
+    worker_ctx
+        .engine
+        .orchestrator
+        .set_run_event_tap(replacement.clone());
+    let listener = tokio::net::TcpListener::bind(&config.addr).await.unwrap();
+    let server = tokio::spawn(replacement.listen(listener));
+    connection = spawn_session(ctx.clone(), hub.clone(), config);
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let nonce = crate::protocol::nonce(&orch_infra::ids::NanoIdGenerator::new());
+            let ready = hub
+                .authority
+                .lock()
+                .unwrap()
+                .request(transition.clone(), nonce.clone())
+                .is_ok();
+            if ready {
+                hub.authority.lock().unwrap().abandon("w1", "run1", &nonce);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        hub.observe(transition.clone()).await.is_err(),
+        "replacement worker invented original custody"
+    );
+    assert!(authority_apply(&storage, transition.clone()).await.is_err());
+    assert_eq!(
+        std::fs::read_to_string(&launches).unwrap().lines().count(),
+        1
+    );
+    // Terminal stream/guard loss revokes proof; no extra native transition occurs.
+    std::fs::write(&gate, "finish").unwrap();
+    worker_ctx.engine.orchestrator.wait_for_collectors().await;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if hub.queues().get("w1").unwrap().executions["run1"]
+                .terminal
+                .is_some()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(hub.observe(transition.clone()).await.is_err());
+    assert!(authority_apply(&storage, transition.clone()).await.is_err());
+    assert_eq!(
+        storage
+            .transaction(authority_caller(), Lane::Entities, |u| u.get_lease("t"))
+            .await
+            .unwrap(),
+        Some(transition.lease)
+    );
+    hub.ack_finished("w1", "run1").await.unwrap();
+    hub.cancel("w1", "run2").await.unwrap();
+    assert!(
+        hub.drain_cancellations(Duration::from_secs(5))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    drop(sibling_handle);
+    drop(handle);
+    connection.0.abort();
+    let _ = (&mut connection.0).await;
+    worker_ctx.stop.stop();
+    server.await.unwrap().unwrap();
+    storage.close().await.unwrap();
+}
+
+async fn authority_apply(
+    storage: &orch_infra::sqlite::SqliteStorage,
+    request: orch_core::store::leases::restart::PeerTransition,
+) -> orch_core::store::Result<orch_core::store::leases::Lease> {
+    use orch_core::store::{Lane, StorageExt, leases::restart::PeerAction};
+    storage
+        .transaction(authority_caller(), Lane::Entities, move |u| {
+            match request.action {
+                PeerAction::Reserve => {
+                    u.reserve_restart_binding(&request.current, &request.lease, &request.evidence)?;
+                    Ok(request.lease)
+                }
+                PeerAction::Renew => u.renew_restart_binding(
+                    &request.current,
+                    &request.lease,
+                    &request.evidence,
+                    2000,
+                ),
+                PeerAction::Reattach => u.reattach_restart_binding(
+                    request.prior.as_ref().unwrap(),
+                    &request.current,
+                    &request.lease,
+                    &request.evidence,
+                    1000,
+                ),
+            }
+        })
+        .await
+}
+async fn authority_snapshot(
+    storage: &orch_infra::sqlite::SqliteStorage,
+) -> (
+    Option<orch_core::store::leases::Lease>,
+    Option<orch_core::store::leases::restart::RestartBinding>,
+    Vec<orch_core::store::intents::Intent>,
+) {
+    use orch_core::store::{Lane, StorageExt};
+    storage
+        .transaction(authority_caller(), Lane::Entities, |u| {
+            Ok((
+                u.get_lease("t")?,
+                u.get_restart_binding("t")?,
+                u.list_pending_intents(0, 1000)?,
+            ))
+        })
+        .await
+        .unwrap()
+}

@@ -216,6 +216,7 @@ async fn linked_worker(daemon: &DaemonHarness) -> Peer {
         .await
         .expect("hello");
     peer.send(&Frame::Welcome {
+        execution_authority: None,
         proto: PROTOCOL,
         instance_id: "probe_peer".into(),
         name: "probe".into(),
@@ -370,6 +371,7 @@ async fn a_worker_outbox_tick_waits_for_the_held_operation() {
     let addr = listener_addr(&daemon).await;
     let mut peer = Peer::new(TcpStream::connect(&addr).await.unwrap());
     peer.send(&Frame::Hello {
+        execution_authority: None,
         proto: PROTOCOL,
         instance_id: "ctl_boundary".into(),
         name: "ctl".into(),
@@ -426,6 +428,7 @@ async fn stop_drains_peer_sessions_before_releasing_publication() {
         let addr = listener_addr(&daemon).await;
         let mut peer = Peer::new(TcpStream::connect(&addr).await.unwrap());
         peer.send(&Frame::Hello {
+            execution_authority: None,
             proto: PROTOCOL,
             instance_id: "old".into(),
             name: "old".into(),
@@ -521,6 +524,7 @@ async fn worker_heartbeats_take_the_permit_without_subscriber_events() {
             .unwrap(),
     );
     peer.send(&Frame::Hello {
+        execution_authority: None,
         proto: PROTOCOL,
         instance_id: "heartbeat-controller".into(),
         name: "ctl".into(),
