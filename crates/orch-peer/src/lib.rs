@@ -112,14 +112,6 @@ pub(crate) struct Context {
 }
 
 impl Context {
-    async fn write<W: tokio::io::AsyncWrite + Unpin>(
-        &self,
-        writer: &mut W,
-        frame: &Frame,
-    ) -> std::io::Result<()> {
-        self.stop.io(codec::write_frame(writer, frame)).await
-    }
-
     /// Run one complete peer state phase — read, validate and write — inside
     /// the project's operation boundary (design D2, spec R12), so it orders
     /// with RPC handlers, dispatch and every other writer and its commit is
