@@ -4,6 +4,13 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Whether opaque process-start text can be recorded without changing its bytes.
+/// This checks 1..=256 UTF-8 bytes and excludes Unicode control characters.
+/// It neither validates a live identity nor imposes SQLite's paired PID policy.
+pub fn is_valid_process_start(text: &str) -> bool {
+    !text.is_empty() && text.len() <= 256 && !text.chars().any(char::is_control)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RunStatus {
@@ -188,6 +195,23 @@ pub struct RunEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn process_start_accepts_bounded_utf8_bytes_without_unicode_controls() {
+        for valid in ["x", " Boot-é:42 ", &"x".repeat(256), &"é".repeat(128)] {
+            assert!(is_valid_process_start(valid));
+        }
+        for invalid in [
+            "",
+            "\0",
+            "boot\n42",
+            "\u{85}",
+            &"x".repeat(257),
+            &"é".repeat(129),
+        ] {
+            assert!(!is_valid_process_start(invalid));
+        }
+    }
 
     fn opts(
         reasoning: Option<u64>,

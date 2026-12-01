@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -324,6 +324,146 @@ pub trait ProcessManager: Send + Sync {
     fn spawn(&self, command: &str, args: &[String], opts: SpawnOptions) -> Result<SpawnedChild>;
 }
 
+/// Kernel-observed identity; unlike a PID, this distinguishes process reuse.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ProcessIdentity {
+    pub pid: u32,
+    pub start: ProcessStart,
+}
+
+/// Opaque process start token. Equality is meaningful; ordering and time are not.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ProcessStart(String);
+
+impl ProcessStart {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Read bounded opaque text without interpreting an infrastructure format.
+    /// Live identities must come from the kernel, never from this parser alone.
+    pub fn from_recorded(text: &str) -> Result<Self> {
+        if !orch_domain::run::is_valid_process_start(text) {
+            return Err(crate::Error::invalid_arguments(
+                "invalid process start token",
+            ));
+        }
+        Ok(Self(text.to_owned()))
+    }
+}
+
+/// Authority for the child's working directory, separate from display paths.
+pub enum HeldEntry<'a> {
+    Directory(&'a crate::workspace::WorkspaceDirectory),
+    SharedRoot(&'a Path),
+}
+
+/// Additive held launch request; the immediate port's options stay unchanged.
+pub struct HeldSpawn<'a> {
+    pub command: &'a str,
+    pub args: &'a [String],
+    pub entry: HeldEntry<'a>,
+    pub env: BTreeMap<String, String>,
+    pub stdin: StdioMode,
+    pub inherit_env: EnvInheritance,
+}
+
+/// One held child. Only a successful durable launch receipt authorizes release.
+///
+/// Dropping its owner aborts and arranges reap. No pipes are exposed while held.
+///
+/// ```compile_fail
+/// fn twice(child: orch_core::process::HeldChild) {
+///     child.release().unwrap();
+///     child.release().unwrap();
+/// }
+/// ```
+/// ```compile_fail
+/// async fn abort_then_release(child: orch_core::process::HeldChild) {
+///     child.abort().await.unwrap();
+///     child.release().unwrap();
+/// }
+/// ```
+/// ```compile_fail
+/// fn clone(child: orch_core::process::HeldChild) { child.clone(); }
+/// ```
+/// ```compile_fail
+/// fn persist(child: orch_core::process::HeldChild) { serde_json::to_string(&child).unwrap(); }
+/// ```
+pub struct HeldChild {
+    owner: Box<dyn HeldOwner>,
+}
+
+impl HeldChild {
+    pub fn new(owner: Box<dyn HeldOwner>) -> Self {
+        Self { owner }
+    }
+
+    pub fn identity(&self) -> &ProcessIdentity {
+        self.owner.identity()
+    }
+
+    pub fn try_exit(&self) -> Option<ExitOutcome> {
+        self.owner.try_exit()
+    }
+
+    pub fn release(self) -> Result<SpawnedChild> {
+        self.owner.release()
+    }
+
+    /// Success confirms the child is gone and reaped, not merely signalled.
+    pub async fn abort(self) -> Result<()> {
+        self.owner.abort().await
+    }
+}
+
+/// Infrastructure's owned child and cleanup responsibility.
+///
+/// Implementations must abort and arrange definite reap on Drop, including a
+/// failed release or a cancelled abort future. Keep admission charged until reap
+/// or transfer to ordinary supervision. `release` must fail if the child exited
+/// while held, and must never launch a replacement. This trait has no fallback
+/// to the immediate process port.
+#[async_trait]
+pub trait HeldOwner: Send {
+    fn identity(&self) -> &ProcessIdentity;
+    fn try_exit(&self) -> Option<ExitOutcome>;
+    fn release(self: Box<Self>) -> Result<SpawnedChild>;
+    async fn abort(self: Box<Self>) -> Result<()>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdentifiedStop {
+    NotRunning,
+    /// The PID belongs to another process; no signal was sent.
+    Replaced,
+    Stopped,
+}
+
+/// Held launch and identity-aware recovery, beside the unchanged immediate port.
+#[async_trait]
+pub trait HeldProcessManager: Send + Sync {
+    /// Consume admitted launch ownership. Cancellation must retain cleanup and
+    /// resource accounting even if preparation outlives its awaiting future.
+    /// Recheck a directory handle at handoff and install cwd from its descriptor;
+    /// never reopen a task path. No selected executable runs before release.
+    async fn spawn_held(
+        &self,
+        admission: Box<dyn SpawnReservation>,
+        request: HeldSpawn<'_>,
+    ) -> Result<HeldChild>;
+
+    /// Observe without signalling. Recording this token cannot grant release.
+    fn observe(&self, pid: u32) -> Result<Option<ProcessStart>>;
+
+    /// Signal only the matching process identity, then confirm exit and reap.
+    async fn stop_identified(
+        &self,
+        identity: &ProcessIdentity,
+        grace: Duration,
+    ) -> Result<IdentifiedStop>;
+}
+
 /// Yielding admission for a final local launch. Separate from the frozen
 /// process port, so assembly can inject it without changing process fakes.
 #[async_trait]
@@ -570,5 +710,146 @@ mod tests {
         });
         assert_eq!(signal.try_get().unwrap().code, Some(3));
         assert_eq!(signal.wait().await.code, Some(3));
+    }
+}
+
+/// Immutable correlation supplied by the runtime; never a custody proof.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustodyBinding {
+    pub project: String,
+    pub run: String,
+    pub nonce: String,
+}
+
+/// Discovery only. Its bytes do not authorize observation or signalling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryReference(String);
+impl RecoveryReference {
+    pub fn from_recorded(name: &str) -> Result<Self> {
+        if name.len() != 69
+            || !name.ends_with(".json")
+            || !name.as_bytes()[..64]
+                .iter()
+                .copied()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(crate::Error::invalid_arguments("invalid custody reference"));
+        }
+        Ok(Self(name.into()))
+    }
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Missing authority and incomplete evidence remain distinct from exit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CustodyRefusal {
+    Legacy,
+    Missing,
+    Inaccessible,
+    InvalidRecord,
+    BootMismatch,
+    IdentityMismatch,
+    Authentication,
+    StaleOwner,
+    AuthorityLost,
+    Expired,
+    IncompleteLineage,
+    UnresolvedWait,
+}
+
+/// Each positive value retains a live, authenticated authority implementation.
+/// No positive proof is serializable or constructible from a recorded PID.
+/// ```compile_fail
+/// fn forge(identity: orch_core::process::ProcessIdentity) {
+///     let _: Box<dyn orch_core::process::RecoveredCustody> = Box::new(identity);
+/// }
+/// ```
+/// ```compile_fail
+/// fn persist(proof: &dyn orch_core::process::TerminalClosure) {
+///     serde_json::to_string(proof).unwrap();
+/// }
+/// ```
+pub enum Recovery {
+    Continuing(Box<dyn RecoveredCustody>),
+    Terminal(Box<dyn TerminalClosure>),
+    Unavailable(CustodyRefusal),
+    Unproven(CustodyRefusal),
+}
+
+#[async_trait]
+pub trait RecoveredCustody: Send + Sync {
+    fn binding(&self) -> &CustodyBinding;
+    fn identity(&self) -> &ProcessIdentity;
+    async fn query(&self) -> Result<Recovery>;
+    async fn terminate(&self, grace: Duration) -> Result<Recovery>;
+}
+
+#[async_trait]
+pub trait TerminalClosure: Send + Sync {
+    fn binding(&self) -> &CustodyBinding;
+    fn identity(&self) -> &ProcessIdentity;
+    fn outcome(&self) -> ExitOutcome;
+    fn closure_id(&self) -> &str;
+    /// Runtime has already committed its own correlated settlement. No SQL here.
+    async fn acknowledge(
+        &self,
+        settlement: &str,
+    ) -> Result<std::result::Result<(), CustodyRefusal>>;
+}
+
+/// The recoverable port has an asynchronous release because authentication may
+/// wait for a bounded remote reply. The legacy HeldChild API stays synchronous.
+pub struct RecoverableHeldChild {
+    owner: Box<dyn RecoverableHeldOwner>,
+}
+impl RecoverableHeldChild {
+    pub fn new(owner: Box<dyn RecoverableHeldOwner>) -> Self {
+        Self { owner }
+    }
+    pub fn identity(&self) -> &ProcessIdentity {
+        self.owner.identity()
+    }
+    pub fn try_exit(&self) -> Option<ExitOutcome> {
+        self.owner.try_exit()
+    }
+    pub async fn release(self) -> Result<SpawnedChild> {
+        self.owner.release().await
+    }
+    pub async fn abort(self) -> Result<()> {
+        self.owner.abort().await
+    }
+}
+#[async_trait]
+pub trait RecoverableHeldOwner: Send {
+    fn identity(&self) -> &ProcessIdentity;
+    fn try_exit(&self) -> Option<ExitOutcome>;
+    async fn release(self: Box<Self>) -> Result<SpawnedChild>;
+    async fn abort(self: Box<Self>) -> Result<()>;
+}
+
+/// An additive inactive port. The implementation's owner is an opaque acquired
+/// lock, never a path, boolean assertion, or a deserialized capability.
+#[async_trait]
+pub trait RecoverableProcessManager: Send + Sync {
+    type Owner: Send + Sync;
+    async fn spawn_recoverable(
+        &self,
+        _admission: Box<dyn SpawnReservation>,
+        _request: HeldSpawn<'_>,
+        _binding: CustodyBinding,
+        _owner: &Self::Owner,
+    ) -> Result<(RecoverableHeldChild, RecoveryReference)> {
+        Err(crate::Error::other("recoverable launch unsupported"))
+    }
+    async fn recover(
+        &self,
+        _owner: &Self::Owner,
+        _binding: &CustodyBinding,
+        _identity: &ProcessIdentity,
+        _reference: &RecoveryReference,
+    ) -> Result<Recovery> {
+        Ok(Recovery::Unavailable(CustodyRefusal::Legacy))
     }
 }
