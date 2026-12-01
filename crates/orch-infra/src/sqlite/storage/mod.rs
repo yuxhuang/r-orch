@@ -9,6 +9,7 @@ mod page_tests;
 mod ports;
 #[cfg(test)]
 mod prior_latch_tests;
+mod reservation;
 mod restart;
 #[cfg(test)]
 pub(in crate::sqlite) mod restart_tests;

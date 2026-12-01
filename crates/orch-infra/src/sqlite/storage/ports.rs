@@ -152,6 +152,36 @@ impl IntentWrite for Unit<'_, '_> {
 use orch_core::store::leases::*;
 #[async_trait]
 impl LeaseRead for Snapshot {
+    async fn read_peer_reservation(
+        &self,
+        alias: &str,
+        execution_key: &str,
+    ) -> store::Result<Option<orch_core::store::leases::restart::PeerReservationRecord>> {
+        let alias = alias.to_owned();
+        let execution_key = execution_key.to_owned();
+        self.call(move |view| {
+            view.observed(
+                super::super::leases::reservation::lookup(
+                    view.tx,
+                    view.caller,
+                    &alias,
+                    &execution_key,
+                )
+                .map_err(Into::into),
+            )
+        })
+        .await
+    }
+    async fn read_peer_discovery(
+        &self,
+    ) -> store::Result<Vec<orch_core::store::leases::restart::PeerDiscovery>> {
+        self.call(move |view| {
+            let result = super::super::leases::reservation::discovery(view.tx, view.caller)
+                .map_err(Into::into);
+            view.observed(result)
+        })
+        .await
+    }
     async fn read_lease(&self, task: &str) -> store::Result<Option<Lease>> {
         let task = task.to_owned();
         self.call(move |view| view.router.get_lease(&task)).await
@@ -167,6 +197,50 @@ impl LeaseRead for Snapshot {
 }
 use orch_core::store::leases::restart::{ExecutionIdentity, RestartBinding, RestartSession};
 impl LeaseWrite for Unit<'_, '_> {
+    fn get_peer_reservation(
+        &self,
+        alias: &str,
+        execution_key: &str,
+    ) -> store::Result<Option<orch_core::store::leases::restart::PeerReservationRecord>> {
+        port(self.ensure_committable())?;
+        self.observed(
+            super::super::leases::reservation::lookup(self.tx, self.caller, alias, execution_key)
+                .map_err(Into::into),
+        )
+    }
+    fn peer_discovery(
+        &self,
+    ) -> store::Result<Vec<orch_core::store::leases::restart::PeerDiscovery>> {
+        port(self.ensure_committable())?;
+        self.observed(
+            super::super::leases::reservation::discovery(self.tx, self.caller).map_err(Into::into),
+        )
+    }
+    fn reserve_peer(
+        &mut self,
+        current: &RestartSession,
+        r: &orch_core::store::leases::restart::PeerReservation,
+    ) -> store::Result<orch_core::store::leases::restart::ReservationOutcome> {
+        super::reservation::reserve(self, current, r)
+    }
+    fn bind_peer(
+        &mut self,
+        current: &RestartSession,
+        r: &orch_core::store::leases::restart::PeerReservation,
+        evidence: &ExecutionIdentity,
+    ) -> store::Result<()> {
+        super::reservation::bind(self, current, r, evidence)
+    }
+    fn close_peer(
+        &mut self,
+        current: &RestartSession,
+        r: &orch_core::store::leases::restart::PeerReservation,
+        finish: &orch_core::store::finish::RunFinish,
+        now: i64,
+    ) -> store::Result<orch_core::store::leases::restart::ReservationClose> {
+        super::reservation::close(self, current, r, finish, now)
+    }
+
     fn begin_restart_session(&mut self) -> store::Result<RestartSession> {
         super::restart::begin(self)
     }

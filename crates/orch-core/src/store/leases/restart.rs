@@ -130,3 +130,74 @@ pub trait PeerLink: Send + Sync {
 pub trait PeerChallenge: Send {
     fn confirm(self: Box<Self>) -> super::super::Result<()>;
 }
+
+/// Original durable pre-ack association. Project scope comes from the caller.
+/// These values are discovery data and never grant custody or another Submit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerReservation {
+    pub lease: Lease,
+    pub session: i64,
+    pub controller_id: String,
+    pub alias: String,
+    pub execution_key: String,
+}
+impl PeerReservation {
+    /// Same original-route grammar as PeerV2, without constructing a worker
+    /// mirror/session that does not exist before acknowledgement.
+    pub fn valid(&self) -> bool {
+        !self.controller_id.is_empty()
+            && self.controller_id.len() <= 128
+            && self
+                .controller_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            && self.alias.len() <= 1024
+            && self
+                .alias
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphanumeric)
+            && self
+                .alias
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            && !self.execution_key.is_empty()
+            && self.execution_key.len() <= 256
+            && !self.execution_key.chars().any(char::is_control)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReservationOutcome {
+    /// Staged, not committed: only a known commit can permit the first Submit.
+    Created,
+    /// Existing association, including retired state. Never permits Submit.
+    Existing,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PeerDiscovery {
+    Bound(RestartBinding),
+    Uncertain(PeerReservation),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ReservationClose {
+    Settled(Box<super::super::finish::FinishOutcome>),
+    /// Durable terminal arbitration already won; no effects repeated.
+    AlreadyClosed,
+}
+
+/// Durable arbitration state, including tombstones excluded from active discovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerReservationState {
+    Uncertain,
+    Bound,
+    Closed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerReservationRecord {
+    pub reservation: PeerReservation,
+    pub state: PeerReservationState,
+}

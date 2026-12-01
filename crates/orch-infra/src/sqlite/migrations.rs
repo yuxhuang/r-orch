@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 
 mod retry_occurrences;
 
-pub const SCHEMA_VERSION: usize = 8;
+pub const SCHEMA_VERSION: usize = 9;
+pub const PEER_RESERVATIONS: &str = include_str!("migrations/009_peer_reservations.sql");
 pub const RESTART_SESSIONS: &str = include_str!("migrations/008_restart_sessions.sql");
 pub const RETRY_OCCURRENCES: &str = include_str!("migrations/007_retry_occurrences.sql");
 pub const MESSAGE_FORMAT: &str = include_str!("migrations/006_message_format.sql");
@@ -60,6 +61,7 @@ pub fn migrate(data: &DataDir, conn: &mut ConnectionHandle<'_>) -> Result<()> {
             MESSAGE_FORMAT,
             RETRY_OCCURRENCES,
             RESTART_SESSIONS,
+            PEER_RESERVATIONS,
         ],
         DiskSpace::read(data)?,
     )
@@ -939,3 +941,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "migrations/reservation_tests.rs"]
+mod reservation_tests;

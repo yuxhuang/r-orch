@@ -27,7 +27,10 @@ use async_trait::async_trait;
 
 use super::Result;
 pub mod restart;
-use restart::{ExecutionIdentity, RestartBinding, RestartSession};
+use restart::{
+    ExecutionIdentity, PeerDiscovery, PeerReservation, ReservationClose, ReservationOutcome,
+    RestartBinding, RestartSession,
+};
 
 #[cfg(feature = "test-support")]
 pub mod fake;
@@ -74,6 +77,19 @@ pub enum ClaimedRunOutcome {
 /// Leases as of the enclosing read snapshot.
 #[async_trait]
 pub trait LeaseRead: Send + Sync {
+    /// Original immutable association, including retired records for late
+    /// completion. Reading it grants no custody or Submit permission.
+    async fn read_peer_reservation(
+        &self,
+        _alias: &str,
+        _execution_key: &str,
+    ) -> Result<Option<restart::PeerReservationRecord>> {
+        Err(super::StoreError::StaleEpoch)
+    }
+    /// Entire validated project set in this snapshot, or refusal; never a prefix.
+    async fn read_peer_discovery(&self) -> Result<Vec<PeerDiscovery>> {
+        Err(super::StoreError::StaleEpoch)
+    }
     async fn read_lease(&self, task: &str) -> Result<Option<Lease>>;
     async fn read_agent_lease(&self, agent: &str) -> Result<Option<Lease>>;
     /// Ordered by task id. Bounded by the number of agents, so not paged.
@@ -83,6 +99,45 @@ pub trait LeaseRead: Send + Sync {
 /// Operations share the enclosing unit of work, so a claim commits or rolls
 /// back with the run row and the task status the engine writes beside it.
 pub trait LeaseWrite {
+    fn get_peer_reservation(
+        &self,
+        _alias: &str,
+        _execution_key: &str,
+    ) -> Result<Option<restart::PeerReservationRecord>> {
+        Err(super::StoreError::StaleEpoch)
+    }
+    fn peer_discovery(&self) -> Result<Vec<PeerDiscovery>> {
+        Err(super::StoreError::StaleEpoch)
+    }
+    /// Original association must be committed before the first Submit.
+    fn reserve_peer(
+        &mut self,
+        _current: &RestartSession,
+        _reservation: &PeerReservation,
+    ) -> Result<ReservationOutcome> {
+        Err(super::StoreError::StaleEpoch)
+    }
+    /// Requires the existing trusted current-link Reserve challenge. Matching
+    /// stored strings or discovery alone cannot install a complete binding.
+    fn bind_peer(
+        &mut self,
+        _current: &RestartSession,
+        _reservation: &PeerReservation,
+        _evidence: &ExecutionIdentity,
+    ) -> Result<()> {
+        Err(super::StoreError::StaleEpoch)
+    }
+    /// Compose with the existing owner-authorized supervisor finish path.
+    fn close_peer(
+        &mut self,
+        _current: &RestartSession,
+        _reservation: &PeerReservation,
+        _finish: &super::finish::RunFinish,
+        _now_ms: i64,
+    ) -> Result<ReservationClose> {
+        Err(super::StoreError::StaleEpoch)
+    }
+
     /// One fresh incarnation per exclusive startup ownership. A failed startup
     /// may require releasing ownership; never replay to obtain a second session.
     fn begin_restart_session(&mut self) -> Result<RestartSession> {

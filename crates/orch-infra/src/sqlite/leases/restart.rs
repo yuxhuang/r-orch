@@ -105,14 +105,14 @@ pub(crate) fn begin_session(tx: &Transaction<'_>, expected: Option<&Session>) ->
     })
 }
 
-fn active(tx: &Transaction<'_>, session: &Session) -> Result<()> {
+pub(super) fn active(tx: &Transaction<'_>, session: &Session) -> Result<()> {
     if current_session(tx)?.as_ref() != Some(session) || lineage(tx)? != session.lineage {
         return Err(StoreError::StaleEpoch.into());
     }
     Ok(())
 }
 
-fn exact_lease(tx: &Transaction<'_>, caller: &Caller, lease: &Lease) -> Result<()> {
+pub(super) fn exact_lease(tx: &Transaction<'_>, caller: &Caller, lease: &Lease) -> Result<()> {
     check(tx, caller, lease, &lease.lineage, lease.epoch)?;
     if get_lease(tx, caller, &lease.task)?.as_ref() != Some(lease) {
         return Err(StoreError::StaleEpoch.into());

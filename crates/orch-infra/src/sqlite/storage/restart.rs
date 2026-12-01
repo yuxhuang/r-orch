@@ -43,11 +43,7 @@ pub(super) fn begin(unit: &Unit<'_, '_>) -> store::Result<RestartSession> {
     Ok(session)
 }
 
-pub(super) fn active(
-    unit: &Unit<'_, '_>,
-    session: &RestartSession,
-    _evidence: &ExecutionIdentity,
-) -> store::Result<()> {
+pub(super) fn active(unit: &Unit<'_, '_>, session: &RestartSession) -> store::Result<()> {
     port(unit.ensure_committable())?;
     if !matches!(unit.caller.principal, store::Principal::Owner { .. })
         || (unit.restart_issued.borrow().as_ref() != Some(session)
@@ -86,6 +82,17 @@ pub(super) fn reserve(
     lease: &Lease,
     evidence: &ExecutionIdentity,
 ) -> store::Result<()> {
+    // Reservations must be promoted atomically through bind_peer, never by
+    // inserting a complete binding alongside still-active uncertainty.
+    let reservations = unit.observed(
+        super::super::leases::reservation::rows(unit.tx, unit.caller).map_err(Into::into),
+    )?;
+    for (r, _) in reservations {
+        let key_matches = matches!(evidence, ExecutionIdentity::PeerV2 { alias, execution_key, .. } | ExecutionIdentity::Peer { alias, execution_key, .. } if alias == &r.alias && execution_key == &r.execution_key);
+        if super::super::leases::reservation::same_attempt(&r.lease, lease) || key_matches {
+            return Err(StoreError::StaleEpoch);
+        }
+    }
     verified(
         unit,
         session,
@@ -454,7 +461,7 @@ impl SqliteStorage {
 // No external callback runs on this boundary. The mutex linearizes revocation
 // against proof consumption and the SQL transition; every attempted consumption
 // burns its proof, even if SQL/commit later refuses or has an unknown outcome.
-fn verified<T>(
+pub(super) fn verified<T>(
     unit: &Unit<'_, '_>,
     current: &RestartSession,
     prior: Option<&RestartSession>,
@@ -463,7 +470,7 @@ fn verified<T>(
     action: PeerAction,
     operation: impl FnOnce() -> store::Result<T>,
 ) -> store::Result<T> {
-    active(unit, current, evidence)?;
+    active(unit, current)?;
     if !matches!(evidence, ExecutionIdentity::PeerV2 { .. }) {
         crate::clock::verify_execution(evidence).map_err(|_| StoreError::StaleEpoch)?;
         return operation();

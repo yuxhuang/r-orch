@@ -338,6 +338,39 @@ pub(in crate::sqlite) fn authority_child(path: &std::path::Path, rollback: bool)
                     panic!()
                 };
                 u.reserve_restart_binding(&session, &exited_lease, &exited_identity)?;
+                // Share the already audited self-test child and its private
+                // environment; no new process construction or exclusion.
+                let mut task = orch_core::test_support::make_task();
+                task.id = "uncertain-task".into();
+                task.status = orch_domain::TaskStatus::InProgress;
+                let mut run = orch_core::test_support::make_run();
+                run.id = "uncertain-run".into();
+                run.task_id = task.id.clone();
+                run.agent_id = "uncertain-agent".into();
+                run.status = orch_domain::RunStatus::Running;
+                u.create(Entity::Task(Box::new(task)))?;
+                u.create(Entity::Run(Box::new(run)))?;
+                let ClaimOutcome::Granted(uncertain) = u.claim_lease(
+                    &NewLease {
+                        task: "uncertain-task".into(),
+                        agent: "uncertain-agent".into(),
+                        run: "uncertain-run".into(),
+                    },
+                    0,
+                )?
+                else {
+                    panic!("held")
+                };
+                u.reserve_peer(
+                    &session,
+                    &PeerReservation {
+                        lease: uncertain,
+                        session: session.sequence,
+                        controller_id: "controller".into(),
+                        alias: "uncertain".into(),
+                        execution_key: "uncertain-key".into(),
+                    },
+                )?;
                 if rollback {
                     std::process::exit(0);
                 }
@@ -367,6 +400,11 @@ pub(in crate::sqlite) fn authority_parent(path: &std::path::Path, rollback: bool
                     assert!(u.get_restart_session()?.is_none());
                     assert!(u.get_restart_binding("t")?.is_none());
                     assert!(u.get_lease("t")?.is_none());
+                    assert!(
+                        u.get_peer_reservation("uncertain", "uncertain-key")?
+                            .is_none()
+                    );
+                    assert!(u.peer_discovery()?.is_empty());
                     Ok(())
                 })
                 .await
@@ -377,6 +415,19 @@ pub(in crate::sqlite) fn authority_parent(path: &std::path::Path, rollback: bool
             let prior = prior.unwrap();
             storage
                 .transaction(owner(), Lane::Entities, move |u| {
+                    let uncertain = u
+                        .get_peer_reservation("uncertain", "uncertain-key")?
+                        .unwrap();
+                    assert_eq!(uncertain.state, PeerReservationState::Uncertain);
+                    assert_eq!(uncertain.reservation.session, prior.sequence);
+                    assert_eq!(
+                        u.peer_discovery()?,
+                        vec![PeerDiscovery::Uncertain(uncertain.reservation.clone())]
+                    );
+                    assert!(matches!(
+                        u.reserve_peer(&current, &uncertain.reservation),
+                        Err(StoreError::StaleEpoch)
+                    ));
                     let binding = u.get_restart_binding("t")?.unwrap();
                     assert_eq!(binding.evidence, identity);
                     let exited = u.get_restart_binding("exited")?.unwrap();
@@ -1461,3 +1512,6 @@ fn open(data: Arc<DataDir>, mut options: StorageOptions) -> Result<(SqliteStorag
     }));
     Ok((SqliteStorage::open(data, options)?, CommitControl(pending)))
 }
+
+#[path = "reservation_tests.rs"]
+mod reservation_tests;
