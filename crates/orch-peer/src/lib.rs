@@ -12,6 +12,10 @@
 mod authority;
 pub mod codec;
 mod link;
+mod native;
+mod transport;
+
+pub use native::NativePeerRuntime;
 pub mod protocol;
 mod worker;
 

@@ -4,6 +4,7 @@ use crate::{
     AbortOnDrop, Context,
     codec::read_frame,
     protocol::{Frame, PROTOCOL},
+    transport::LinkContext,
 };
 use async_trait::async_trait;
 use futures::stream;
@@ -55,9 +56,18 @@ struct Queue {
     wake: Arc<Notify>,
 }
 
+enum HubMessages {
+    Legacy(Arc<dyn MessageStore>),
+    Native(Arc<dyn orch_engine::peer_facade::PeerFacade>),
+}
+
 pub(crate) struct LinkHub {
     queues: Mutex<BTreeMap<String, Queue>>,
-    messages: Arc<dyn MessageStore>,
+    messages: HubMessages,
+    stopped: std::sync::atomic::AtomicBool,
+    // Startup-sized no-resubmit tombstones outlive stream delivery and alias
+    // removal. Retire them only with the runtime, never on Unknown.
+    native_uncertain: Mutex<BTreeSet<(String, String)>>,
     changed: Notify,
     authority: Mutex<crate::authority::Authority>,
 }
@@ -65,9 +75,61 @@ impl LinkHub {
     pub(crate) fn new(messages: Arc<dyn MessageStore>) -> Self {
         Self {
             queues: Mutex::new(BTreeMap::new()),
-            messages,
+            messages: HubMessages::Legacy(messages),
+            stopped: Default::default(),
+            native_uncertain: Default::default(),
             changed: Notify::new(),
             authority: Mutex::new(crate::authority::Authority::default()),
+        }
+    }
+    pub(crate) fn native(owner: Arc<dyn orch_engine::peer_facade::PeerFacade>) -> Self {
+        Self {
+            queues: Default::default(),
+            messages: HubMessages::Native(owner),
+            stopped: Default::default(),
+            native_uncertain: Default::default(),
+            changed: Notify::new(),
+            authority: Default::default(),
+        }
+    }
+    pub(crate) fn stop_native(&self) {
+        self.stopped
+            .store(true, std::sync::atomic::Ordering::Release);
+        // Serialize the end of admission with synchronous stream registration.
+        let _queues = self.queues();
+        self.stop_authority();
+    }
+    pub(crate) fn rehydrate_uncertain(
+        &self,
+        alias: &str,
+        key: &str,
+    ) -> Result<RemoteExecuteHandle> {
+        let handle = self.rehydrate_request(alias, key, None)?;
+        self.native_uncertain
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((alias.into(), key.into()));
+        Ok(handle)
+    }
+    fn refuse_uncertain(&self, alias: &str, key: &str) -> Result<()> {
+        if self
+            .native_uncertain
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&(alias.into(), key.into()))
+        {
+            Err(Error::other(
+                "Uncertain native peer execution cannot be resubmitted or re-registered",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+    fn admit(&self) -> Result<()> {
+        if self.stopped.load(std::sync::atomic::Ordering::Acquire) {
+            Err(Error::other("Peer runtime stopping"))
+        } else {
+            Ok(())
         }
     }
     pub(crate) fn install_peer_authority(
@@ -354,8 +416,11 @@ impl LinkHub {
         request: RemoteSubmit,
         authority: bool,
     ) -> Result<RemoteExecuteHandle> {
+        self.admit()?;
         let (tx, rx) = mpsc::channel(1024);
         let mut queues = self.queues();
+        self.admit()?;
+        self.refuse_uncertain(&request.alias, &request.exec_key)?;
         let alias = request.alias;
         let queue = queues.entry(alias.clone()).or_default();
         if !authority
@@ -432,8 +497,11 @@ impl LinkHub {
         exec_key: &str,
         binding: Option<orch_core::store::leases::restart::ExecutionIdentity>,
     ) -> Result<RemoteExecuteHandle> {
+        self.admit()?;
         let (tx, rx) = mpsc::channel(1024);
         let mut queues = self.queues();
+        self.admit()?;
+        self.refuse_uncertain(alias, exec_key)?;
         let queue = queues.entry(alias.into()).or_default();
         if queue.executions.contains_key(exec_key) {
             return Err(Error::other("Execution stream already registered"));
@@ -567,6 +635,7 @@ impl RemoteBridge for LinkHub {
         Ok(())
     }
     async fn send_msg(&self, peer: &str, message: &Message) -> Result<()> {
+        self.admit()?;
         if !message
             .to_agent_id
             .as_deref()
@@ -577,17 +646,25 @@ impl RemoteBridge for LinkHub {
             ));
         }
         // The file outbox is the durable queue, shared with ordinary CLI sends.
-        if self.messages.get(&message.id).await?.is_none() {
-            self.messages.save(message).await?;
+        match &self.messages {
+            HubMessages::Legacy(messages) => {
+                if messages.get(&message.id).await?.is_none() {
+                    messages.save(message).await?;
+                }
+            }
+            HubMessages::Native(owner) => owner.enqueue_message(message).await?,
         }
         let wait = async {
             loop {
-                if self
-                    .messages
-                    .get(&message.id)
-                    .await?
-                    .is_some_and(|m| m.status == MessageStatus::Delivered)
-                {
+                self.admit()?;
+                let delivered = match &self.messages {
+                    HubMessages::Legacy(messages) => messages
+                        .get(&message.id)
+                        .await?
+                        .is_some_and(|m| m.status == MessageStatus::Delivered),
+                    HubMessages::Native(owner) => owner.message_delivered(&message.id).await?,
+                };
+                if delivered {
                     return Ok(());
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -657,6 +734,10 @@ impl SessionHealth {
 struct Links(BTreeMap<String, (RemoteConfig, crate::Shutdown, AbortOnDrop)>);
 
 pub(crate) async fn manage(ctx: Context, hub: Arc<LinkHub>) {
+    manage_owner(ctx.into(), hub).await;
+}
+
+pub(crate) async fn manage_owner(ctx: LinkContext, hub: Arc<LinkHub>) {
     let mut links = Links(BTreeMap::new());
     // Per alias: when its link task may be respawned, and how long the next
     // wait is. A link that panics on every attempt must not spin at 4 Hz.
@@ -668,7 +749,7 @@ pub(crate) async fn manage(ctx: Context, hub: Arc<LinkHub>) {
             () = ctx.stop.cancelled() => break,
             _ = tick.tick() => {}
         }
-        let configs = match ctx.ordered(false, ctx.store.list()).await {
+        let configs = match ctx.configs().await {
             Ok(configs) => configs,
             Err(error) => {
                 tracing::error!(%error,"Read peer registry");
@@ -713,21 +794,18 @@ pub(crate) async fn manage(ctx: Context, hub: Arc<LinkHub>) {
                 due.0 = Instant::now() + due.1.next().max(RESPAWN_FLOOR);
                 let error = format!("Peer link task for {} stopped unexpectedly", config.alias);
                 tracing::error!(alias = %config.alias, "{error}; restarting");
-                ctx.engine
-                    .events
-                    .emit(orch_domain::OrchestratorEvent::OrchestratorError {
-                        error,
-                        context: format!(
-                            "Peer {}; restarting the link. Dispatch to it was unavailable meanwhile",
-                            config.alias
-                        ),
-                        fatal: false,
-                    });
+                ctx.error(
+                    error,
+                    format!(
+                        "Peer {}; restarting the link. Dispatch to it was unavailable meanwhile",
+                        config.alias
+                    ),
+                );
             }
             if stopped || !links.0.contains_key(&config.alias) {
                 let alias = config.alias.clone();
                 let mut link_ctx = ctx.clone();
-                link_ctx.stop = crate::Shutdown::default();
+                link_ctx.fork_link();
                 let stop = link_ctx.stop.clone();
                 let task = tokio::spawn(run_link(link_ctx, hub.clone(), config.clone()));
                 links.0.insert(alias, (config, stop, AbortOnDrop(task)));
@@ -752,12 +830,16 @@ async fn blocked() -> bool {
     }
 }
 
-async fn run_link(mut ctx: Context, hub: Arc<LinkHub>, config: RemoteConfig) {
-    // No other runtime task may keep this link's health lease alive after it
-    // is aborted, panics, or is replaced by registry reconciliation.
-    ctx.store = orch_infra::storage::remote::FileRemoteStore::new(ctx.engine.paths.clone());
+async fn run_link(ctx: LinkContext, hub: Arc<LinkHub>, config: RemoteConfig) {
+    struct Offline<'a>(&'a LinkContext, &'a str);
+    impl Drop for Offline<'_> {
+        fn drop(&mut self) {
+            self.0.offline(self.1);
+        }
+    }
+    let _offline = Offline(&ctx, &config.alias);
     let mut status = ctx
-        .ordered(false, ctx.store.read_status(&config.alias))
+        .read_status(&config.alias)
         .await
         .ok()
         .flatten()
@@ -806,7 +888,7 @@ async fn run_link(mut ctx: Context, hub: Arc<LinkHub>, config: RemoteConfig) {
         let mut health = SessionHealth::default();
         let result = session(&ctx, &hub, &config, &mut status, &mut health).await;
         status.online = false;
-        ctx.store.mark_link_offline(&config.alias);
+        ctx.offline(&config.alias);
         if ctx.stop.is_stopping() {
             return;
         }
@@ -826,16 +908,13 @@ async fn run_link(mut ctx: Context, hub: Arc<LinkHub>, config: RemoteConfig) {
             });
         if !repeat {
             reported = Some((error.clone(), Instant::now()));
-            ctx.engine
-                .events
-                .emit(orch_domain::OrchestratorEvent::OrchestratorError {
-                    error,
-                    context: format!(
-                        "Peer {} disconnected; dispatch unavailable, reconnecting",
-                        config.alias
-                    ),
-                    fatal: false,
-                });
+            ctx.error(
+                error,
+                format!(
+                    "Peer {} disconnected; dispatch unavailable, reconnecting",
+                    config.alias
+                ),
+            );
         }
         if health.healthy() {
             backoff = Backoff::default();
@@ -848,7 +927,7 @@ async fn run_link(mut ctx: Context, hub: Arc<LinkHub>, config: RemoteConfig) {
             LinkState::Backoff
         };
         status.next_retry_at = Some(orch_core::clock::iso_from_epoch_ms(
-            ctx.engine.clock.now_ms() + delay.as_millis() as i64,
+            ctx.now_ms() + delay.as_millis() as i64,
         ));
         persist_status(&ctx, &config, &status).await;
         tracing::debug!(alias=%config.alias,error=?status.last_error,?delay,healthy=health.healthy(),attempts=status.attempts,"Peer reconnect pending");
@@ -859,26 +938,14 @@ async fn run_link(mut ctx: Context, hub: Arc<LinkHub>, config: RemoteConfig) {
     }
 }
 
-async fn persist_status(ctx: &Context, config: &RemoteConfig, status: &RemoteStatus) {
-    // Only while `config` is still the alias's registration: a removal, or a
-    // re-add with another address, revokes this link's publication and its
-    // health, and the revocation is ordered against the command by the
-    // registry lock. Revocation is expected; only real failures are reported.
-    // The publication is a project write like any other (design D2).
-    let published = ctx
-        .ordered(true, ctx.store.publish_registered_status(config, status))
-        .await;
-    if let Err(error) = published {
-        ctx.engine.events.emit(orch_domain::OrchestratorEvent::OrchestratorError {
-            error: error.to_string(),
-            context: format!("Write peer status for {}; remote dispatch unavailable. Check permissions and free space in {}", status.alias, ctx.engine.paths.remotes_dir().display()),
-            fatal: false,
-        });
+async fn persist_status(ctx: &LinkContext, config: &RemoteConfig, status: &RemoteStatus) {
+    if let Err(error) = ctx.publish_status(config, status).await {
+        ctx.status_error(&status.alias, &error);
     }
 }
 
 async fn session(
-    ctx: &Context,
+    ctx: &LinkContext,
     hub: &Arc<LinkHub>,
     config: &RemoteConfig,
     status: &mut RemoteStatus,
@@ -984,7 +1051,7 @@ async fn session(
     status.link_state = LinkState::Online;
     status.next_retry_at = None;
     status.last_error = None;
-    status.last_seen = Some(ctx.engine.clock.now_iso());
+    status.last_seen = Some(ctx.now_iso());
     persist_status(ctx, config, status).await;
     let (tx, mut frames) = mpsc::channel(128);
     let mut reader_task = AbortOnDrop(tokio::spawn(async move {
@@ -1035,7 +1102,7 @@ async fn session(
                         let mut authority = hub.authority.lock().unwrap_or_else(|e| e.into_inner());
                         if authority.generation(&config.alias) == Some(authority_generation) { authority.ready(&config.alias); }
                     }
-                    status.last_seen = Some(ctx.engine.clock.now_iso());
+                    status.last_seen = Some(ctx.now_iso());
                     handle_frame(ctx, hub, (config, authority_generation), status, frame, &mut writer, &mut synced).await?;
                 }
                 _ = async {
@@ -1085,7 +1152,7 @@ async fn session(
     result
 }
 async fn handle_frame(
-    ctx: &Context,
+    ctx: &LinkContext,
     hub: &LinkHub,
     connection: (&RemoteConfig, u64),
     status: &mut RemoteStatus,
@@ -1154,12 +1221,7 @@ async fn handle_frame(
                     }
                     "queued" | "running" => {
                         log_reason(config, &item.exec_key, &item.state, item.reason.as_deref());
-                        hub.hint(
-                            &config.alias,
-                            &item.exec_key,
-                            &item.state,
-                            ctx.engine.clock.now_iso(),
-                        );
+                        hub.hint(&config.alias, &item.exec_key, &item.state, ctx.now_iso());
                         if let Some(phase) = LinkHub::phase_of(&item.state) {
                             hub.phase(
                                 &config.alias,
@@ -1221,7 +1283,7 @@ async fn handle_frame(
             let reason = crate::protocol::text(reason, MAX_REASON_BYTES);
             let worker_task_id = crate::protocol::text(worker_task_id, MAX_TASK_ID_BYTES);
             log_reason(config, &exec_key, &state, reason.as_deref());
-            hub.hint(&config.alias, &exec_key, &state, ctx.engine.clock.now_iso());
+            hub.hint(&config.alias, &exec_key, &state, ctx.now_iso());
             if let Some(phase) = LinkHub::phase_of(&state) {
                 hub.phase(
                     &config.alias,
@@ -1471,7 +1533,7 @@ mod tests {
                 attempts: 0,
             };
             let _ = session(
-                &ctx,
+                &ctx.into(),
                 &hub,
                 &config,
                 &mut status,
@@ -1603,7 +1665,7 @@ mod tests {
                 attempts: 1,
             };
             let result = session(
-                &session_ctx,
+                &session_ctx.into(),
                 &hub,
                 &session_config,
                 &mut status,
@@ -1674,10 +1736,10 @@ mod tests {
             attempts: 1,
         };
         let snapshot = ctx.engine.paths.remotes_dir().join("w1.json");
-        persist_status(&ctx, &config, &status).await;
+        persist_status(&ctx.clone().into(), &config, &status).await;
         assert!(snapshot.exists() && health_is_live(&ctx, "w1"));
         ctx.store.remove("w1").await.unwrap();
-        persist_status(&ctx, &config, &status).await;
+        persist_status(&ctx.clone().into(), &config, &status).await;
         assert!(!snapshot.exists(), "a removed link recreated its snapshot");
         assert!(
             !health_is_live(&ctx, "w1"),
@@ -1688,7 +1750,7 @@ mod tests {
             ..config.clone()
         };
         ctx.store.add(replacement.clone()).await.unwrap();
-        persist_status(&ctx, &config, &status).await;
+        persist_status(&ctx.clone().into(), &config, &status).await;
         assert!(
             !snapshot.exists(),
             "a link for the old address published into the new registration"
@@ -1702,7 +1764,7 @@ mod tests {
                 "a revoked publication is expected, not an error: {event:?}"
             );
         }
-        persist_status(&ctx, &replacement, &status).await;
+        persist_status(&ctx.clone().into(), &replacement, &status).await;
         assert!(snapshot.exists() && health_is_live(&ctx, "w1"));
     }
 
