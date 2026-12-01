@@ -1,0 +1,1 @@
+Native SQLite run storage now keeps observed input, output, reasoning and cache token counts independent of legacy token detail: new runs leave these observations unknown, and ordinary updates, reordering and reads preserve stored observations, including zero. Legacy total-token consistency checks remain enforced.

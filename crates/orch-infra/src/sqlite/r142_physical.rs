@@ -257,7 +257,7 @@ fn equal_agent_and_team_names_on_distinct_ids_coexist() {
     );
 }
 
-// #252: each token column independently crosses the signed boundary and MAX.
+// #252: every detail token crosses the signed boundary and MAX; only total is projected.
 #[test]
 fn u64_max_and_the_signed_neighbors_round_trip_and_project_null_above_i64_max() {
     let mut f = Fixture::new();
@@ -295,7 +295,12 @@ fn u64_max_and_the_signed_neighbors_round_trip_and_project_null_above_i64_max() 
                         |r| r.get(0),
                     )
                     .unwrap();
-                assert_eq!(actual, i64::try_from(n).ok(), "{field}={value}, {other}");
+                let expected = if other == "total" {
+                    i64::try_from(n).ok()
+                } else {
+                    None
+                };
+                assert_eq!(actual, expected, "{field}={value}, {other}");
             }
         }
     }
@@ -802,7 +807,7 @@ fn projection_drift_in_each_column_and_member_row_is_a_stored_data_error() {
             EntityKind::Run,
             "runs",
             "r",
-            "task_id agent_id status attempt started_at_text started_at finished_at error_kind prompt_sha256 tokens_input tokens_output tokens_reasoning tokens_cache_read tokens_cache_write tokens_total local",
+            "task_id agent_id status attempt started_at_text started_at finished_at error_kind prompt_sha256 tokens_total local",
         ),
     ] {
         for column in columns.split_whitespace() {

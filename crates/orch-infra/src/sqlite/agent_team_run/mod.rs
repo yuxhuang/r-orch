@@ -508,6 +508,7 @@ mod tests {
     // grow separately in this bounded leaf.
     include!("tests.rs");
     include!("key_tests.rs");
+    include!("usage_tests.rs");
 
     fn native_conn() -> rusqlite::Connection {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
@@ -2581,15 +2582,19 @@ mod tests {
             r.tokens=serde_json::from_value(json!({"input":i64::MAX,"output":i64::MAX as u64+1,"reasoning":u64::MAX,"cache_read":0,"cache_write":u64::MAX,"total":99})).ok();
             let saved = sql.create(Entity::Run(Box::new(r.clone()))).unwrap();
             assert_eq!(sql.get(Family::Run, &r.id).unwrap(), Some(saved));
-            let actual:(String,i64,Option<i64>,Option<i64>,i64,Option<i64>,i64)=tx.query_row("SELECT local,tokens_input,tokens_output,tokens_reasoning,tokens_cache_read,tokens_cache_write,tokens_total FROM runs WHERE id=?1",[&r.id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?))).unwrap();
-            assert!(actual.0.len() <= 65536);
-            let local: Value = serde_json::from_str(&actual.0).unwrap();
+            let (local_json, total): (String, i64) = tx
+                .query_row(
+                    "SELECT local,tokens_total FROM runs WHERE id=?1",
+                    [&r.id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert!(local_json.len() <= 65536);
+            let local: Value = serde_json::from_str(&local_json).unwrap();
             assert_eq!(local["pid"], u32::MAX);
             assert_eq!(local.get("workspace_path").is_some(), i == 0);
-            assert_eq!(
-                (actual.1, actual.2, actual.3, actual.4, actual.5, actual.6),
-                (i64::MAX, None, None, 0, None, 99)
-            );
+            assert_eq!(usage_observations(&tx, &r.id), [None; 5]);
+            assert_eq!(total, 99);
         }
     }
 
@@ -3081,7 +3086,7 @@ mod tests {
                 Family::Run,
                 "r",
                 "runs",
-                "status attempt started_at finished_at error_kind prompt_sha256 tokens_input tokens_output tokens_reasoning tokens_cache_read tokens_cache_write tokens_total local",
+                "status attempt started_at finished_at error_kind prompt_sha256 tokens_total local",
             ),
         ] {
             for column in columns.split_whitespace() {
@@ -3302,11 +3307,6 @@ impl Family {
                 "finished_at",
                 "error_kind",
                 "prompt_sha256",
-                "tokens_input",
-                "tokens_output",
-                "tokens_reasoning",
-                "tokens_cache_read",
-                "tokens_cache_write",
                 "tokens_total",
                 "local",
             ],
@@ -3465,16 +3465,14 @@ fn projections(entity: &Entity) -> NativeResult<Vec<SqlValue>> {
                 nullable_text(error_kind.as_ref().and_then(Value::as_str)),
                 SqlValue::Text(BlobHash::of(r.prompt.as_bytes()).to_string()),
             ]);
-            for value in [
-                r.tokens.as_ref().map(|v| v.input),
-                r.tokens.as_ref().map(|v| v.output),
-                r.tokens.as_ref().map(|v| v.reasoning),
-                r.tokens.as_ref().map(|v| v.cache_read),
-                r.tokens.as_ref().map(|v| v.cache_write),
-                r.tokens.as_ref().map(|v| v.total),
-            ] {
-                values.push(value.map(unsigned).unwrap_or(SqlValue::Null));
-            }
+            // The five observed counts belong to finish, independently of Run.tokens.
+            // Only the legacy total remains a detail projection.
+            values.push(
+                r.tokens
+                    .as_ref()
+                    .map(|v| unsigned(v.total))
+                    .unwrap_or(SqlValue::Null),
+            );
             values.push(SqlValue::Text(local(r)?));
         }
         _ => return Err(NativeError::Encoding),
