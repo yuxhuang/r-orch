@@ -180,6 +180,96 @@ unchanged. Historical reds and verdicts, live-copy restrictions, publication and
 force. Escalation 20 is separate. This amendment records requirements and supplies no implementation or
 acceptance proof.
 
+## Escalation 21: source observation and destination admission (2026-12-01)
+
+At 17:33 UTC on 2026-12-01, answering X-2, the owner selected:
+
+> Accept 8-point hashing (Recommended)
+
+**X-2 — source observation.** Amend the signed observation point for `state.json` to the eight
+boundaries below. Hash its bytes at those boundaries; between them check root, directory and file
+identity and size, including before and after loading each intervening state group. The eight boundaries
+are:
+
+1. The source check that authenticates and decodes the state bytes.
+2. The first source recheck before destination creation.
+3. The second source recheck before destination creation.
+4. After the first full state validation.
+5. Before the first state step of this invocation.
+6. The state-loop iteration that observes completion, after the last state step.
+7. Before the project record at completion.
+8. After that project record at completion.
+
+These are the eight points of the reviewed design's sections 7.5 and 10.2, not eight extra source passes.
+There are at most eight byte observations, seven when the state loop runs once. Per-step byte observation
+is not required. Continue to derive writes only from the authenticated immutable state plan; later source
+checks compare against its authenticated version and must not supply changed bytes to that plan.
+
+**Accepted residual and refusal.** A persistent in-place, same-inode, same-size rewrite may permit
+further authenticated-prefix commits into the unpublished destination before the next boundary hash
+refuses with exit 1. Identity and size checks do not establish byte equality. Completion and pointer
+publication must be refused. Resume against changed bytes must refuse; restoring the authenticated
+bytes must permit resume. Verify the destination checkpoint at refusal, including permitted prior
+progress; do not claim that earlier valid commits are undone. This expressly qualifies the earlier
+signed observation/refusal wording, including escalation 19's statement that it authorizes no change to
+signed refusal points. It changes neither the requirement to authenticate imported bytes nor any other
+signed refusal or source-protection rule.
+
+Answering X-1, the owner selected:
+
+> Refuse cross-schema (Recommended)
+
+**X-1 — complete pre-writer admission.** Before opening the writer, refuse every incompatible
+destination, including a cross-schema resume. Admit only a verified matching schema or a genuinely
+uninitialised destination proven free of populated migration inputs. Apply that predicate before every
+early return, including the branch where `daemon_config` is absent: absence of that table alone is not
+proof that every migration input is empty. Cross-schema resume is unsupported. No pre-migration database
+copy or populated-table sorter is authorised. Determine the migration number on the actual base; a
+number selected against a predecessor is not authority to reuse an occupied number. Include first-use
+index construction in work, RSS and scratch accounting as escalation 19 requires.
+
+**Q2 remains narrow.** Escalation 18 permits ordinary SQLite housekeeping only for the completion and
+retained-prefix baseline reads of the import's own locked destination database. For either read, every
+table and row must remain logically identical, and refusal must preserve the retained prefix. Only that
+database's `-shm` and `-wal` have the stated housekeeping permission. It supplies no migration backup,
+sorter or extra snapshot scratch permission, no source write, and no weaker source check. The escalation
+15 scratch terms and all other R65/R112 protections remain in force. Do not apply Q2 to a different
+database or file without the owner's decision.
+
+**Design and implementation remain held.** The two owner rulings settle contract choices; they do not
+approve the design, start implementation or establish acceptance. Require an immutable revised design
+with the complete pre-writer predicate, the signed-text amendments and independent disposition of both
+C2/X-2 and C4/X-1 blocks before the controller can route a scoped implementation. Independently review
+the exact documentation head. Apply OD-1 to importer-reachable shared codecs as well as importer-owned
+structures (X-3): expected-linear hashing alone does not prove the literal bound. Preserve signed
+diagnostic ordering, including simultaneous faults, and settle it together with the actual-base migration
+number (X-4). Do not infer diagnostic equivalence merely from unchanged call sites.
+
+C1 and C3 are resolved at design level only, with successor proof still owed: inspect every shared
+create/update and strict hydrator, prove each unit's permitted write set and retained-prefix induction,
+and bind the ledger to one fixed writer connection incarnation. On replacement invalidate the ledger
+and restart cold; a reset counter alone does not prove a mismatch. Preserve ordered, exactly-once receipt
+consumption, refusal after uncertain outcomes, cold validation and atomic finish. C4's inventory-query
+argument remains conditional on bundled-build statement plans, counters and file effects; it is not a
+measured no-scratch result.
+
+**Existing qualification and holds.** Keep escalation 19's catalogue, allocation, whole-work and
+simultaneous per-phase RSS proof obligations, including ordinary nonempty retained attachments and
+overlapping state/Task/Run data. The checked metadata charge and expected allocation estimates do not
+prove the unconditional 1 GiB whole-process RSS bound. Preserve the million-entry cap, constant source
+passes, literal linear orch work with only SQLite's internal B-tree exception, and metadata equality,
+over-budget and overflow admission/refusal checks.
+
+Qualify one immutable successor commit/tree and verified bundle: independent code and static security
+delta reviews, independent Q3 disposition, all 18 signed scored cases under the existing 30/60-second
+rules, and Q2 baseline/completion logical equality and refusal. Earlier Q1's 18/18 and Q2 option 1 qualify
+only their predecessor, not the revised design or successor. Route evidence through the existing
+acceptance chain. S1-Q3, S1, downstream acceptance, consumer, activation, live-copy and publication holds
+remain; actual-merge Linux CI, required review and merge rules still apply. Escalation 20 is unaffected.
+Preserve historical exits 137/130, capture refusal, fast 7227/1/14, corrected fast exit 3, observer errors
+and the unscored seed's missing counters, together with all earlier measurements and signed verdicts.
+This amendment supplies no implementation, measurement or acceptance proof and grants no new exception.
+
 ## Design
 
 **Shape of the work: change the port first, the backend second, the default last.**
