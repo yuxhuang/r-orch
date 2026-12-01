@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 
 mod retry_occurrences;
 
-pub const SCHEMA_VERSION: usize = 7;
+pub const SCHEMA_VERSION: usize = 8;
+pub const RESTART_SESSIONS: &str = include_str!("migrations/008_restart_sessions.sql");
 pub const RETRY_OCCURRENCES: &str = include_str!("migrations/007_retry_occurrences.sql");
 pub const MESSAGE_FORMAT: &str = include_str!("migrations/006_message_format.sql");
 pub const CONTEXT_CONFIG_TEMPLATE_GOAL: &str =
@@ -58,6 +59,7 @@ pub fn migrate(data: &DataDir, conn: &mut ConnectionHandle<'_>) -> Result<()> {
             CONTEXT_CONFIG_TEMPLATE_GOAL,
             MESSAGE_FORMAT,
             RETRY_OCCURRENCES,
+            RESTART_SESSIONS,
         ],
         DiskSpace::read(data)?,
     )
@@ -506,6 +508,70 @@ fn retain_two(data: &DataDir) -> Result<()> {
 mod tests {
     use super::*;
     use crate::sqlite::{Class, FatalCause, Role, classify, open_connection, test_data};
+
+    #[test]
+    fn restart_session_migration_is_additive_and_reopens() {
+        let (_tmp, data) = test_data();
+        let mut conn = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal).unwrap();
+        migrate(&data, &mut conn).unwrap();
+        drop(conn);
+        let conn = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal).unwrap();
+        let count: i64 = conn.query_row("SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('restart_sessions','restart_head','restart_bindings')", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 3, "restart persistence tables must survive reopen");
+    }
+
+    #[test]
+    fn restart_session_upgrade_preserves_v7_rows_and_rolls_back_late_ledger_failure() {
+        let (_tmp, data) = test_data();
+        let mut conn = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal).unwrap();
+        let steps = [
+            INITIAL_SCHEMA,
+            ATTENTION_FACTS,
+            TASK_FORMAT,
+            AGENT_TEAM_RUN,
+            CONTEXT_CONFIG_TEMPLATE_GOAL,
+            MESSAGE_FORMAT,
+            RETRY_OCCURRENCES,
+            RESTART_SESSIONS,
+        ];
+        apply_migrations(&data, &mut conn, &steps[..7], plenty()).unwrap();
+        conn.execute(
+            "INSERT INTO projects VALUES('p','p','synthetic','active',0,1)",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch("CREATE TRIGGER refuse_restart_ledger BEFORE INSERT ON schema_migrations WHEN NEW.version=8 BEGIN SELECT RAISE(ABORT,'synthetic_restart_ledger_failure'); END;").unwrap();
+        let error = apply_migrations(&data, &mut conn, &steps, plenty()).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("synthetic_restart_ledger_failure"),
+            "{error:?}"
+        );
+        drop(conn);
+        let mut conn = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal).unwrap();
+        let state: (i64,i64,i64) = conn.query_row("SELECT (SELECT user_version FROM pragma_user_version),(SELECT count(*) FROM schema_migrations),(SELECT count(*) FROM sqlite_schema WHERE name IN ('restart_sessions','restart_head','restart_bindings'))", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        assert_eq!(state, (7, 7, 0));
+        conn.execute_batch("DROP TRIGGER refuse_restart_ledger")
+            .unwrap();
+        apply_migrations(&data, &mut conn, &steps, plenty()).unwrap();
+        assert_eq!(
+            conn.query_row::<String, _, _>("SELECT name FROM projects WHERE id='p'", [], |r| r
+                .get(0))
+                .unwrap(),
+            "synthetic"
+        );
+        assert_eq!(
+            conn.query_row::<i64, _, _>("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap(),
+            8
+        );
+        assert_eq!(
+            conn.query_row::<i64, _, _>("SELECT count(*) FROM restart_bindings", [], |r| r.get(0))
+                .unwrap(),
+            0
+        );
+    }
 
     fn plenty() -> DiskSpace {
         DiskSpace {

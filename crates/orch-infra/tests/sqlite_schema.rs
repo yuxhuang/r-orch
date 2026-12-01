@@ -22,6 +22,9 @@ const TABLES: &[&str] = &[
     "project_sources",
     "projects",
     "request_keys",
+    "restart_bindings",
+    "restart_head",
+    "restart_sessions",
     "results",
     "retry_blob_refs",
     "retry_queue",
@@ -119,6 +122,8 @@ fn every_project_table_carries_project_id() {
             "daemon_config",
             "identities",
             "identity_tokens",
+            "restart_head",
+            "restart_sessions",
             "schema_migrations",
         ]
         .contains(t)

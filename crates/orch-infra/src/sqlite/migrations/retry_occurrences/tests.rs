@@ -404,7 +404,7 @@ fn shipped_runner_converts_and_predecessor_list_refuses_newer_schema() {
     assert!(matches!(
         apply_migrations(&data, &mut conn, &six(), plenty()),
         Err(SqliteError::NewerSchema {
-            database: 7,
+            database: migrations::SCHEMA_VERSION,
             binary: 6
         })
     ));

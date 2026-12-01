@@ -48,7 +48,7 @@ fn route(entity: Entity) -> RoutedEntity {
 pub(super) struct ReadView<'a, 'conn> {
     pub(super) router: EntityRead<'a, 'conn>,
     pub(super) tx: &'a Transaction<'conn>,
-    caller: &'a Caller,
+    pub(super) caller: &'a Caller,
     pub(super) shared: &'a Shared,
 }
 impl<'a, 'conn> ReadView<'a, 'conn> {
@@ -103,9 +103,11 @@ pub(in crate::sqlite) struct Unit<'a, 'conn> {
     pub(super) router: EntityWrite<'a, 'conn>,
     native: cctg::NativeSql<'a, 'conn>,
     pub(super) tx: &'a Transaction<'conn>,
-    caller: &'a Caller,
-    shared: &'a Shared,
+    pub(super) caller: &'a Caller,
+    pub(super) shared: &'a Shared,
     pub(super) now: i64,
+    pub(super) restart_issued:
+        std::cell::RefCell<Option<orch_core::store::leases::restart::RestartSession>>,
 }
 impl<'a, 'conn> Unit<'a, 'conn> {
     pub(super) fn new(tx: &'a Transaction<'conn>, caller: &'a Caller, shared: &'a Shared) -> Self {
@@ -123,6 +125,7 @@ impl<'a, 'conn> Unit<'a, 'conn> {
             caller,
             shared,
             now,
+            restart_issued: Default::default(),
         }
     }
     pub(in crate::sqlite) fn append_encoded_events(
