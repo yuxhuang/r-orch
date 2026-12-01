@@ -471,18 +471,416 @@ impl Worker {
     }
 
     pub(crate) async fn listen(self: Arc<Self>, listener: TcpListener) -> Result<()> {
+        Arc::new(Listener::legacy(self)).listen(listener).await
+    }
+
+    #[cfg(test)]
+    async fn connection(self: &Arc<Self>, socket: TcpStream, addr: &str) -> Result<()> {
+        Listener::legacy(self.clone())
+            .connection(socket, addr)
+            .await
+    }
+}
+
+// The listener, framing, admission bound, Sync-first rule and takeover ordering
+// are shared. Only state phases differ; the native branch never constructs or
+// consults the legacy worker, file indexes, or file execution state.
+pub(crate) struct Listener {
+    ctx: crate::transport::LinkContext,
+    backend: ListenerBackend,
+}
+
+enum ListenerBackend {
+    Legacy(Arc<Worker>),
+    Native {
+        owner: Arc<dyn orch_engine::peer_facade::PeerWorker>,
+        admission: orch_engine::peer_facade::PeerWorkerAdmission,
+        current_admission: std::sync::Mutex<Option<orch_engine::peer_facade::PeerWorkerAdmission>>,
+        cleanup_errors: std::sync::Mutex<Vec<orch_engine::peer_facade::PeerWorkerCleanupFailure>>,
+        metadata: orch_infra::storage::remote::FileRemoteStore,
+        status: crate::native::NativeListenerStatus,
+        session: Box<tokio::sync::Mutex<SessionSlot>>,
+        events: broadcast::Sender<(String, Frame)>,
+    },
+}
+
+impl Listener {
+    fn legacy(worker: Arc<Worker>) -> Self {
+        Self {
+            ctx: worker.ctx.clone().into(),
+            backend: ListenerBackend::Legacy(worker),
+        }
+    }
+
+    pub(crate) fn native(
+        ctx: crate::transport::LinkContext,
+        owner: Arc<dyn orch_engine::peer_facade::PeerWorker>,
+        admission: orch_engine::peer_facade::PeerWorkerAdmission,
+        metadata: orch_infra::storage::remote::FileRemoteStore,
+        status: crate::native::NativeListenerStatus,
+    ) -> Self {
+        Self {
+            ctx,
+            backend: ListenerBackend::Native {
+                owner,
+                admission,
+                current_admission: std::sync::Mutex::new(None),
+                cleanup_errors: std::sync::Mutex::new(vec![]),
+                metadata,
+                status,
+                session: Box::new(tokio::sync::Mutex::new(SessionSlot::default())),
+                events: broadcast::channel(RING_CAPACITY).0,
+            },
+        }
+    }
+    fn ctx(&self) -> &crate::transport::LinkContext {
+        &self.ctx
+    }
+    fn session(&self) -> &tokio::sync::Mutex<SessionSlot> {
+        match &self.backend {
+            ListenerBackend::Legacy(w) => &w.session,
+            ListenerBackend::Native { session, .. } => session,
+        }
+    }
+    fn events(&self) -> &broadcast::Sender<(String, Frame)> {
+        match &self.backend {
+            ListenerBackend::Legacy(w) => &w.events,
+            ListenerBackend::Native { events, .. } => events,
+        }
+    }
+    fn controller(&self, id: &str, name: &str) -> orch_engine::peer_facade::PeerController {
+        orch_engine::peer_facade::PeerController {
+            instance_id: id.into(),
+            name: name.into(),
+            admission: match &self.backend {
+                ListenerBackend::Native {
+                    current_admission, ..
+                } => current_admission
+                    .lock()
+                    .expect("native listener state lock poisoned")
+                    .as_ref()
+                    .expect("admitted session")
+                    .clone(),
+                ListenerBackend::Legacy(_) => unreachable!(),
+            },
+        }
+    }
+    pub(crate) fn take_cleanup_errors(
+        &self,
+    ) -> Vec<orch_engine::peer_facade::PeerWorkerCleanupFailure> {
+        match &self.backend {
+            ListenerBackend::Native { cleanup_errors, .. } => std::mem::take(
+                &mut *cleanup_errors
+                    .lock()
+                    .expect("native listener state lock poisoned"),
+            ),
+            ListenerBackend::Legacy(_) => vec![],
+        }
+    }
+    async fn configs(&self) -> Result<Vec<orch_domain::RemoteConfig>> {
+        match &self.backend {
+            ListenerBackend::Legacy(w) => w.ctx.ordered(false, w.ctx.store.list()).await,
+            ListenerBackend::Native { metadata, .. } => metadata.list().await,
+        }
+    }
+    async fn initialize(&self, addr: &str) -> Result<()> {
+        match &self.backend {
+            ListenerBackend::Legacy(w) => {
+                w.ctx
+                    .ordered(true, async {
+                        for task in w.list_tasks().await? {
+                            w.register(&task);
+                        }
+                        w.listener_status(addr, None).await
+                    })
+                    .await
+            }
+            ListenerBackend::Native { .. } => self.listener_status(addr, None).await,
+        }
+    }
+    async fn listener_status(&self, addr: &str, name: Option<&str>) -> Result<()> {
+        match &self.backend {
+            ListenerBackend::Legacy(w) => w.listener_status(addr, name).await,
+            ListenerBackend::Native { status, .. } => status.publish(addr, name).await,
+        }
+    }
+    async fn admit(
+        &self,
+        addr: &str,
+        id: &str,
+        name: &str,
+        agents: Vec<orch_domain::Agent>,
+        version: Option<String>,
+    ) -> Result<()> {
+        let inbound = InboundStatus {
+            controller_name: name.into(),
+            instance_id: id.into(),
+            connected_since: self.ctx.now_iso(),
+            agents,
+            controller_version: crate::protocol::text(version, crate::protocol::MAX_VERSION_BYTES),
+        };
+        match &self.backend {
+            ListenerBackend::Legacy(w) => {
+                w.ctx
+                    .ordered(true, async {
+                        w.ctx.store.write_inbound(&inbound).await?;
+                        w.listener_status(addr, Some(name)).await?;
+                        if let Err(error) = w.record_controller(id).await {
+                            w.session_fault("record controller", &error);
+                        }
+                        w.ctx
+                            .engine
+                            .orchestrator
+                            .set_inbound_controller(Some(id.into()));
+                        Ok(())
+                    })
+                    .await
+            }
+            ListenerBackend::Native {
+                owner,
+                metadata,
+                admission,
+                current_admission,
+                ..
+            } => {
+                metadata.write_inbound(&inbound).await?;
+                self.listener_status(addr, Some(name)).await?;
+                let capability = admission.session();
+                let controller = orch_engine::peer_facade::PeerController {
+                    instance_id: id.into(),
+                    name: name.into(),
+                    admission: capability.clone(),
+                };
+                if let Err(error) = owner.connected(&controller).await {
+                    capability.revoke();
+                    return Err(error);
+                }
+                if let Some(previous) = current_admission
+                    .lock()
+                    .expect("native listener state lock poisoned")
+                    .replace(capability)
+                {
+                    previous.revoke();
+                }
+                Ok(())
+            }
+        }
+    }
+    async fn depart(&self, addr: &str, id: &str, name: &str) -> Result<()> {
+        match &self.backend {
+            ListenerBackend::Legacy(w) => {
+                w.ctx
+                    .ordered(true, async {
+                        w.ctx.engine.orchestrator.set_inbound_controller(None);
+                        w.listener_status(addr, None).await
+                    })
+                    .await
+            }
+            ListenerBackend::Native {
+                owner,
+                current_admission,
+                cleanup_errors,
+                ..
+            } => {
+                let controller = self.controller(id, name);
+                controller.admission.revoke();
+                // Preserve both typed failures, independently of metadata success.
+                if let Err(error) = owner.disconnected(&controller).await {
+                    cleanup_errors
+                        .lock()
+                        .expect("native listener state lock poisoned")
+                        .push(error.into());
+                }
+                if let Err(error) = self.listener_status(addr, None).await {
+                    cleanup_errors
+                        .lock()
+                        .expect("native listener state lock poisoned")
+                        .push(error.into());
+                }
+                current_admission
+                    .lock()
+                    .expect("native listener state lock poisoned")
+                    .take();
+                Ok(())
+            }
+        }
+    }
+    fn session_fault(&self, operation: &'static str, error: &Error) {
+        match &self.backend {
+            ListenerBackend::Legacy(w) => w.session_fault(operation, error),
+            ListenerBackend::Native { .. } => self
+                .ctx
+                .error(error.to_string(), format!("Peer worker {operation}")),
+        }
+    }
+    async fn session_ended(&self, id: &str, name: &str, generation: u64, error: &Error) {
+        match &self.backend {
+            ListenerBackend::Legacy(w) => w.session_ended(id, name, generation, error).await,
+            ListenerBackend::Native { .. } => self.session_fault("session end", error),
+        }
+    }
+    async fn collect_orphan_mirrors(&self) -> Result<usize> {
+        match &self.backend {
+            ListenerBackend::Legacy(w) => w.collect_orphan_mirrors().await,
+            // Native orphan policy and durable bookkeeping belong to the owner.
+            ListenerBackend::Native { .. } => Ok(0),
+        }
+    }
+    async fn retry_cancels(&self, id: &str, name: &str) -> Vec<Frame> {
+        match &self.backend {
+            ListenerBackend::Legacy(w) => w.retry_cancels(id, name).await,
+            // Native updates includes retained cancellation work.
+            ListenerBackend::Native { .. } => vec![],
+        }
+    }
+    async fn updates(
+        &self,
+        id: &str,
+        name: &str,
+        sent: &mut HashMap<String, String>,
+    ) -> Vec<Frame> {
+        match &self.backend {
+            ListenerBackend::Legacy(w) => w.updates(id, sent).await,
+            ListenerBackend::Native { owner, .. } => {
+                match owner.updates(&self.controller(id, name)).await {
+                    Ok(replies) => replies.into_iter().map(native_reply).collect(),
+                    Err(error) => {
+                        self.session_fault("updates", &error);
+                        vec![]
+                    }
+                }
+            }
+        }
+    }
+    async fn handle_ordered(&self, id: &str, name: &str, frame: Frame) -> Result<Vec<Frame>> {
+        use orch_engine::peer_facade::{PeerObservation, PeerWorkerRequest as Request};
+        if let ListenerBackend::Legacy(w) = &self.backend {
+            return w.handle_ordered(id, name, frame).await;
+        }
+        let ListenerBackend::Native {
+            owner, metadata, ..
+        } = &self.backend
+        else {
+            unreachable!()
+        };
+        let syncing = matches!(&frame, Frame::Sync { .. });
+        let request = match frame {
+            Frame::Sync { active } => {
+                if active.iter().any(|key| !valid_exec_key(key)) {
+                    return Err(Error::invalid_arguments("Invalid execution key"));
+                }
+                Request::Sync { active }
+            }
+            Frame::Submit {
+                exec_key,
+                agent_id,
+                from,
+                prompt,
+                title,
+                priority,
+                review_criteria,
+                goal_id,
+                execution_authority,
+            } => {
+                if !valid_exec_key(&exec_key)
+                    || agent_id.contains('@')
+                    || !(1..=4).contains(&priority)
+                {
+                    return Ok(vec![Frame::Rejected {
+                        exec_key,
+                        reason: "invalid submission".into(),
+                    }]);
+                }
+                Request::Submit {
+                    exec_key,
+                    agent_id,
+                    from,
+                    prompt,
+                    title,
+                    priority,
+                    review_criteria,
+                    goal_id,
+                    execution_authority: execution_authority == Some(1),
+                }
+            }
+            Frame::Attach {
+                exec_key,
+                after_seq,
+                authority_challenge,
+            } => {
+                if !valid_exec_key(&exec_key) {
+                    return Err(Error::invalid_arguments("Invalid execution key"));
+                }
+                let challenge = authority_challenge
+                    .filter(|c| {
+                        crate::protocol::valid_session(&c.session)
+                            && crate::protocol::valid_nonce(&c.nonce)
+                    })
+                    .map(|c| PeerObservation {
+                        session: c.session,
+                        nonce: c.nonce,
+                    });
+                Request::Attach {
+                    exec_key,
+                    after_seq,
+                    challenge,
+                }
+            }
+            Frame::Cancel { exec_key } => {
+                if !valid_exec_key(&exec_key) {
+                    return Err(Error::invalid_arguments("Invalid execution key"));
+                }
+                Request::Cancel { exec_key }
+            }
+            Frame::FinishedAck { exec_key } => {
+                if !valid_exec_key(&exec_key) {
+                    return Err(Error::invalid_arguments("Invalid execution key"));
+                }
+                Request::FinishedAck { exec_key }
+            }
+            Frame::Agents { agents } => {
+                validate_snapshot(&agents)?;
+                if let Some(mut inbound) = metadata.read_inbound().await? {
+                    inbound.agents = agents;
+                    metadata.write_inbound(&inbound).await?;
+                }
+                return Ok(vec![]);
+            }
+            frame @ Frame::Msg { .. } => {
+                return Ok(self.ctx.ingest(name, &frame).await?.into_iter().collect());
+            }
+            Frame::MsgAck { id, reason } => {
+                self.ctx.msg_ack(name, &id, reason.as_deref()).await?;
+                return Ok(vec![]);
+            }
+            Frame::Ping => return Ok(vec![Frame::Pong]),
+            Frame::Pong => return Ok(vec![]),
+            _ => return Err(Error::other("unexpected controller frame")),
+        };
+        // Errors deliberately produce no positive or negative execution ack:
+        // commit may be unknown. The owner keeps the original key reserved.
+        let mut replies: Vec<_> = owner
+            .handle(&self.controller(id, name), request)
+            .await?
+            .into_iter()
+            .map(native_reply)
+            .collect();
+        if syncing
+            && !replies
+                .iter()
+                .any(|frame| matches!(frame, Frame::SyncState { .. }))
+        {
+            replies.insert(0, Frame::SyncState { items: vec![] });
+        }
+        Ok(replies)
+    }
+
+    pub(crate) async fn listen(self: Arc<Self>, listener: TcpListener) -> Result<()> {
         let addr = listener
             .local_addr()
             .map_err(|e| Error::other(format!("peer listener: {e}")))?
             .to_string();
-        self.ctx
-            .ordered(true, async {
-                for task in self.list_tasks().await? {
-                    self.register(&task);
-                }
-                self.listener_status(&addr, None).await
-            })
-            .await?;
+        self.initialize(&addr).await?;
         let mut sessions = JoinSet::new();
         let mut accept_after = Instant::now();
         let mut accept_backoff = ACCEPT_RETRY_MIN;
@@ -494,10 +892,10 @@ impl Worker {
         loop {
             tokio::select! {
                 biased;
-                () = self.ctx.stop.cancelled() => break,
+                () = self.ctx().stop.cancelled() => break,
                 // Reap completed tasks before accepting more, including under
                 // a constant stream of short-lived connections.
-                Some(_) = sessions.join_next(), if !sessions.is_empty() => {}
+                Some(result) = sessions.join_next(), if !sessions.is_empty() => self.session_joined(result),
                 _ = orphan_gc.tick() => {
                     match self.collect_orphan_mirrors().await {
                         Ok(0) => {}
@@ -519,11 +917,8 @@ impl Worker {
                             // must not drop the listener or active controller.
                             let retry_ms = accept_backoff.as_millis();
                             tracing::warn!(%error, retry_ms, "Peer accept failed; retrying");
-                            self.ctx.engine.events.emit(orch_domain::OrchestratorEvent::OrchestratorError {
-                                error: format!("peer accept: {error}"),
-                                context: format!("Peer listener {addr}; retrying in {retry_ms} ms. Check available file descriptors and memory"),
-                                fatal: false,
-                            });
+                            self.ctx().error(format!("peer accept: {error}"),
+                                format!("Peer listener {addr}; retrying in {retry_ms} ms"));
                             accept_after = Instant::now() + accept_backoff;
                             accept_backoff = (accept_backoff * 2).min(ACCEPT_RETRY_MAX);
                             continue;
@@ -542,8 +937,22 @@ impl Worker {
         drop(listener);
         // Every session observes the same stop signal between state phases.
         // JoinSet::drop would only abort them and abandon blocking fs work.
-        while sessions.join_next().await.is_some() {}
+        while let Some(result) = sessions.join_next().await {
+            self.session_joined(result);
+        }
         Ok(())
+    }
+
+    fn session_joined(&self, result: std::result::Result<(), tokio::task::JoinError>) {
+        if let Err(error) = result {
+            match &self.backend {
+                ListenerBackend::Native { cleanup_errors, .. } => cleanup_errors
+                    .lock()
+                    .expect("native listener state lock poisoned")
+                    .push(error.into()),
+                ListenerBackend::Legacy(_) => {}
+            }
+        }
     }
 
     async fn connection(&self, socket: TcpStream, addr: &str) -> Result<()> {
@@ -552,7 +961,7 @@ impl Worker {
             .map_err(|e| Error::other(format!("peer socket: {e}")))?;
         let (read, mut write) = socket.into_split();
         let mut read = BufReader::new(read);
-        let hello = timeout(DEAD_AFTER, self.ctx.stop.io(read_frame(&mut read)))
+        let hello = timeout(DEAD_AFTER, self.ctx().stop.io(read_frame(&mut read)))
             .await
             .map_err(|_| Error::other("peer handshake timed out"))?
             .map_err(|e| Error::other(format!("peer hello: {e}")))?;
@@ -598,25 +1007,24 @@ impl Worker {
             return Ok(());
         }
         if self
-            .ctx
-            .ordered(false, self.ctx.store.list())
+            .configs()
             .await?
             .iter()
             .any(|config| config.alias == name)
         {
             let error = "Inbound controller name collides with a configured outbound alias";
             tracing::warn!("{error}; rejecting peer hello");
-            self.ctx.engine.events.emit(orch_domain::OrchestratorEvent::OrchestratorError {
-                error: error.into(),
-                context: "Peer admission rejected; choose a controller name distinct from outbound aliases".into(),
-                fatal: false,
-            });
+            self.ctx().error(
+                error.into(),
+                "Peer admission rejected; choose a controller name distinct from outbound aliases"
+                    .into(),
+            );
             self.write(&mut write, &Frame::Error { msg: error.into() })
                 .await?;
             return Ok(());
         }
         let (generation, mut cancelled) = {
-            let mut slot = self.session.lock().await;
+            let mut slot = self.session().lock().await;
             if let Some(current) = &slot.controller
                 && current.instance_id != instance_id
             {
@@ -627,47 +1035,19 @@ impl Worker {
             }
             // Admission's records are one ordered phase (design D2), taken
             // under the session lock like every other session phase.
-            self.ctx
-                .ordered(true, async {
-                    self.ctx
-                        .store
-                        .write_inbound(&InboundStatus {
-                            controller_name: name.clone(),
-                            instance_id: instance_id.clone(),
-                            connected_since: self.ctx.engine.clock.now_iso(),
-                            agents,
-                            controller_version: crate::protocol::text(
-                                version,
-                                crate::protocol::MAX_VERSION_BYTES,
-                            ),
-                        })
-                        .await?;
-                    self.listener_status(addr, Some(&name)).await?;
-                    // Seen now: the orphan sweep dates a controller's absence
-                    // from the last time it was admitted here.
-                    if let Err(error) = self.record_controller(&instance_id).await {
-                        self.session_fault("record controller", &error);
-                    }
-                    // Mirrors belong to the controller that submitted them,
-                    // and only this session can be told that one started.
-                    self.ctx
-                        .engine
-                        .orchestrator
-                        .set_inbound_controller(Some(instance_id.clone()));
-                    Ok::<(), Error>(())
-                })
+            self.admit(addr, &instance_id, &name, agents, version)
                 .await?;
             slot.claim(&instance_id, &name)
                 .expect("admission checked while holding session lock")
         };
         let result = async {
-            let mut agents = self.ctx.local_agents().await?;
+            let mut agents = self.ctx().local_agents().await?;
             self.write(
                 &mut write,
                 &Frame::Welcome {
                     proto: PROTOCOL,
-                    instance_id: self.ctx.instance_id.clone(),
-                    name: self.ctx.name.clone(),
+                    instance_id: self.ctx().instance_id.clone(),
+                    name: self.ctx().name.clone(),
                     os: std::env::consts::OS.into(),
                     agents: agents.clone(),
                     version: Some(crate::protocol::version()),
@@ -693,7 +1073,7 @@ impl Worker {
                     }
                 }
             }));
-            let mut events = self.events.subscribe();
+            let mut events = self.events().subscribe();
             let mut ticker = tokio::time::interval(Duration::from_secs(1));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut last_frame = Instant::now();
@@ -704,7 +1084,7 @@ impl Worker {
                 loop {
                     tokio::select! {
                         biased;
-                        () = self.ctx.stop.cancelled() => return Ok(()),
+                        () = self.ctx().stop.cancelled() => return Ok(()),
                         _ = cancelled.changed() => return Ok(()),
                         frame = frames.recv() => {
                             let Some(frame) = frame else {
@@ -734,7 +1114,7 @@ impl Worker {
                                 return Ok(());
                             }
                             let replies = {
-                                let slot = self.session.lock().await;
+                                let slot = self.session().lock().await;
                                 if !slot.is_current(generation) {
                                     return Ok(());
                                 }
@@ -770,7 +1150,7 @@ impl Worker {
                             }
                             // Everything below reads this instance's own records.
                             // A fault there skips the tick, never the session.
-                            match self.ctx.local_agents().await {
+                            match self.ctx().local_agents().await {
                                 Ok(snapshot) if snapshot != agents => {
                                     self.write(
                                         &mut write,
@@ -785,16 +1165,16 @@ impl Worker {
                                 Err(error) => self.session_fault("read local agents", &error),
                             }
                             let updates = {
-                                let slot = self.session.lock().await;
+                                let slot = self.session().lock().await;
                                 if !slot.is_current(generation) {
                                     return Ok(());
                                 }
-                                self.updates(&instance_id, &mut sent).await
+                                self.updates(&instance_id, &name, &mut sent).await
                             };
                             for frame in updates {
                                 self.write(&mut write, &frame).await?;
                             }
-                            match self.ctx.outbox(&name).await {
+                            match self.ctx().outbox(&name).await {
                                 Ok(frames) => {
                                     for frame in frames {
                                         self.write(&mut write, &frame).await?;
@@ -817,20 +1197,15 @@ impl Worker {
         }
         .await;
         if let Err(error) = &result
-            && !self.ctx.stop.is_stopping()
+            && !self.ctx().stop.is_stopping()
         {
             self.session_ended(&instance_id, &name, generation, error)
                 .await;
         }
-        let mut slot = self.session.lock().await;
+        let mut slot = self.session().lock().await;
         if slot.is_current(generation) {
             slot.controller = None;
-            self.ctx
-                .ordered(true, async {
-                    self.ctx.engine.orchestrator.set_inbound_controller(None);
-                    self.listener_status(addr, None).await
-                })
-                .await?;
+            self.depart(addr, &instance_id, &name).await?;
         }
         result
     }
@@ -840,12 +1215,67 @@ impl Worker {
         write: &mut W,
         frame: &Frame,
     ) -> Result<()> {
-        timeout(DEAD_AFTER, self.ctx.write(write, frame))
+        timeout(DEAD_AFTER, self.ctx().write(write, frame))
             .await
             .map_err(|_| Error::other("peer write timed out"))?
             .map_err(|e| Error::other(format!("peer write: {e}")))
     }
+}
 
+fn native_reply(reply: orch_engine::peer_facade::PeerWorkerReply) -> Frame {
+    use orch_engine::peer_facade::PeerWorkerReply as Reply;
+    match reply {
+        Reply::Submitted {
+            exec_key,
+            worker_task_id,
+            execution_session,
+        } => Frame::Submitted {
+            exec_key,
+            worker_task_id,
+            execution_session,
+        },
+        Reply::Refused { exec_key, reason } => Frame::Rejected {
+            exec_key,
+            reason: orch_infra::storage::remote::metadata_text(
+                &reason,
+                crate::protocol::MAX_REASON_BYTES,
+            ),
+        },
+        Reply::State {
+            exec_key,
+            state,
+            reason,
+            worker_task_id,
+            observation,
+        } => Frame::SyncState {
+            items: vec![SyncItem {
+                exec_key,
+                state,
+                reason,
+                worker_task_id,
+                execution_observation: observation.map(|o| crate::protocol::ExecutionObservation {
+                    session: o.session,
+                    nonce: o.nonce,
+                }),
+                outcome: None,
+            }],
+        },
+        Reply::Event {
+            exec_key,
+            seq,
+            event,
+        } => Frame::Event {
+            exec_key,
+            seq,
+            event,
+        },
+        Reply::Gap { exec_key } => Frame::Gap { exec_key },
+        Reply::Finished { exec_key, outcome } => Frame::Finished { exec_key, outcome },
+        Reply::CancelAck { exec_key } => Frame::CancelAck { exec_key },
+    }
+}
+
+impl Worker {
     async fn list_tasks(&self) -> Result<Vec<Task>> {
         self.ctx
             .ordered(false, async {

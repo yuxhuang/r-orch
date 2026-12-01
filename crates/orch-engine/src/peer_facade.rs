@@ -60,3 +60,10 @@ pub trait PeerFacade: Send + Sync {
     async fn enqueue_message(&self, message: &Message) -> Result<()>;
     async fn message_delivered(&self, id: &str) -> Result<bool>;
 }
+
+#[path = "peer_facade_worker.rs"]
+mod worker;
+pub use worker::{
+    PeerController, PeerObservation, PeerWorker, PeerWorkerAdmission, PeerWorkerCleanup,
+    PeerWorkerCleanupFailure, PeerWorkerReply, PeerWorkerRequest,
+};

@@ -308,6 +308,16 @@ const LEDGER: &[(&str, Verdict)] = &[
         ),
     ),
     (
+        "crates/orch-peer/src/native.rs",
+        Verdict::Production(
+            "STATUS_OWNERS at :278 guards native listener metadata ownership by \
+             canonical status path within this process, not a host-wide observation. \
+             Its unit test owns a fresh tempdir, and native_worker fixtures use \
+             separate temp roots for _listener.json and bind directly to port 0; \
+             nextest gives each test its own registry without shared fixture paths",
+        ),
+    ),
+    (
         "xtask/src/gate/contention.rs",
         Verdict::Production(
             "the gate's own contention sampler: it is the code under test, and \
