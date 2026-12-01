@@ -126,8 +126,8 @@ At about 16:10 UTC on 2026-12-01 the owner selected OD-1 option 2:
 
 > Linear in orch code only
 
-R116 requires a constant number of source-byte passes and literally linear total work in orch's own
-importer and data structures, including comparator work and long common prefixes. Growing-prefix rescans
+R116 requires a constant number of source-byte passes and total work literally linear in the source's
+size in bytes in orch's own importer and data structures, including comparator work and long common prefixes. Growing-prefix rescans
 are forbidden. Only SQLite's internal B-tree costs are exempt; a linear count of ordered operations in
 orch code does not suffice if their total work is superlinear. Replace entry-sized comparison sorts and
 ordered catalogue structures while preserving exact identity, ordering, duplicate detection and resume
