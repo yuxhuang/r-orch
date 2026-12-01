@@ -1,6 +1,6 @@
 //! A process manager that spawns nothing, but still drives a child's streams.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,8 +13,9 @@ use tokio::io::AsyncWrite;
 
 use crate::error::Result;
 use crate::process::{
-    ChildReader, ChildWriter, ExitOutcome, ExitSignal, ProcessManager, Signal, SpawnOptions,
-    SpawnedChild, StdioMode,
+    ChildReader, ChildWriter, EnvInheritance, ExitOutcome, ExitSignal, HeldChild, HeldEntry,
+    HeldOwner, HeldProcessManager, HeldSpawn, IdentifiedStop, ProcessIdentity, ProcessManager,
+    ProcessStart, Signal, SpawnOptions, SpawnReservation, SpawnedChild, StdioMode,
 };
 use crate::test_support::recorder::Recorder;
 
@@ -273,6 +274,303 @@ impl ProcessManager for FakeProcessManager {
 }
 
 /// Stands in for a child's stdin by appending to a shared buffer.
+/// Deterministic held child producer. It never creates or signals an OS process.
+/// Access through `test_support::process`; the v1 fake remains unchanged.
+#[derive(Clone, Default)]
+pub struct FakeHeldProcessManager {
+    state: Arc<Mutex<FakeHeldProcesses>>,
+    stdout: Vec<u8>,
+    stdin: Arc<Mutex<Vec<u8>>>,
+    capacity: Option<usize>,
+    prepare_barrier: Option<Arc<tokio::sync::Notify>>,
+}
+
+#[derive(Default)]
+struct FakeHeldProcesses {
+    children: HashMap<u32, FakeHeldRecord>,
+    observed: HashMap<u32, ProcessStart>,
+    markers: Vec<ProcessIdentity>,
+    created: usize,
+    released: usize,
+    aborted: usize,
+    reaped: usize,
+}
+
+struct FakeHeldRecord {
+    identity: ProcessIdentity,
+    exit: Option<ExitOutcome>,
+}
+
+impl FakeHeldProcessManager {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_stdout(mut self, bytes: impl Into<Vec<u8>>) -> Self {
+        self.stdout = bytes.into();
+        self
+    }
+
+    /// Maximum outstanding holds, independent of the injected admission charge.
+    pub fn with_capacity(mut self, capacity: usize) -> Self {
+        self.capacity = Some(capacity);
+        self
+    }
+
+    /// Pause after creating the owned hold, to exercise cancellation of prepare.
+    pub fn with_prepare_barrier(mut self, barrier: Arc<tokio::sync::Notify>) -> Self {
+        self.prepare_barrier = Some(barrier);
+        self
+    }
+
+    /// Created, released, aborted, reaped. A synthetic released agent exits at once.
+    pub fn counts(&self) -> (usize, usize, usize, usize) {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (state.created, state.released, state.aborted, state.reaped)
+    }
+
+    pub fn markers(&self) -> Vec<ProcessIdentity> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .markers
+            .clone()
+    }
+
+    pub fn stdin_bytes(&self) -> Vec<u8> {
+        self.stdin.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Script disappearance or PID reuse. This does not grant ownership of it.
+    pub fn set_observed(&self, pid: u32, start: Option<ProcessStart>) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match start {
+            Some(start) => {
+                state.observed.insert(pid, start);
+            }
+            None => {
+                state.observed.remove(&pid);
+            }
+        }
+    }
+
+    /// End a synthetic held child before release, with no agent marker.
+    pub fn exit_held(&self, identity: &ProcessIdentity, exit: ExitOutcome) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .finish(identity, exit, false);
+    }
+}
+
+impl FakeHeldProcesses {
+    fn finish(&mut self, identity: &ProcessIdentity, exit: ExitOutcome, aborted: bool) {
+        let Some(record) = self.children.get_mut(&identity.pid) else {
+            return;
+        };
+        if record.identity != *identity || record.exit.is_some() {
+            return;
+        }
+        record.exit = Some(exit);
+        self.reaped += 1;
+        self.aborted += usize::from(aborted);
+        // A later process under the same PID is never ours to remove.
+        if self.observed.get(&identity.pid) == Some(&identity.start) {
+            self.observed.remove(&identity.pid);
+        }
+    }
+}
+
+struct FakeHeldOwner {
+    identity: ProcessIdentity,
+    manager: FakeHeldProcessManager,
+    _admission: Box<dyn SpawnReservation>,
+    stdin: StdioMode,
+}
+
+impl Drop for FakeHeldOwner {
+    fn drop(&mut self) {
+        self.manager
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .finish(
+                &self.identity,
+                ExitOutcome {
+                    code: None,
+                    signal: Some(9),
+                },
+                true,
+            );
+    }
+}
+
+#[async_trait]
+impl HeldOwner for FakeHeldOwner {
+    fn identity(&self) -> &ProcessIdentity {
+        &self.identity
+    }
+
+    fn try_exit(&self) -> Option<ExitOutcome> {
+        self.manager
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .children
+            .get(&self.identity.pid)
+            .and_then(|record| record.exit)
+    }
+
+    fn release(self: Box<Self>) -> Result<SpawnedChild> {
+        {
+            let mut state = self.manager.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state
+                .children
+                .get(&self.identity.pid)
+                .is_none_or(|record| record.exit.is_some())
+                || state.observed.get(&self.identity.pid) != Some(&self.identity.start)
+            {
+                return Err(crate::Error::other(
+                    "synthetic held child is no longer live",
+                ));
+            }
+            state.markers.push(self.identity.clone());
+            state.released += 1;
+            state.finish(
+                &self.identity,
+                ExitOutcome {
+                    code: Some(0),
+                    signal: None,
+                },
+                false,
+            );
+        }
+        Ok(SpawnedChild {
+            pid: self.identity.pid,
+            stdout: Some(Box::new(io::Cursor::new(self.manager.stdout.clone()))),
+            stderr: Some(Box::new(io::Cursor::new(Vec::<u8>::new()))),
+            stdin: match self.stdin {
+                StdioMode::Ignore => None,
+                StdioMode::Pipe => Some(Box::new(CaptureWriter(Arc::clone(&self.manager.stdin)))),
+            },
+            exit: ExitSignal::resolved(ExitOutcome {
+                code: Some(0),
+                signal: None,
+            }),
+        })
+    }
+
+    async fn abort(self: Box<Self>) -> Result<()> {
+        // Drop synchronously removes and reaps this purely in-memory child.
+        drop(self);
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl HeldProcessManager for FakeHeldProcessManager {
+    async fn spawn_held(
+        &self,
+        mut admission: Box<dyn SpawnReservation>,
+        request: HeldSpawn<'_>,
+    ) -> Result<HeldChild> {
+        // Existing admission implementations retain an already granted charge.
+        if !admission.try_admit() {
+            return Err(crate::Error::other("synthetic launch admission refused"));
+        }
+        if let HeldEntry::Directory(directory) = request.entry {
+            directory.checked_file()?;
+        }
+        let identity = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let outstanding = state
+                .children
+                .values()
+                .filter(|record| record.exit.is_none())
+                .count();
+            if self
+                .capacity
+                .is_some_and(|capacity| outstanding >= capacity)
+            {
+                return Err(crate::Error::other("synthetic launch capacity exhausted"));
+            }
+            let sequence = u32::try_from(state.created)
+                .ok()
+                .and_then(|n| FAKE_PID.checked_add(n))
+                .ok_or_else(|| crate::Error::other("synthetic process identities exhausted"))?;
+            let identity = ProcessIdentity {
+                pid: sequence,
+                start: ProcessStart::from_recorded(&format!("synthetic:{sequence}"))?,
+            };
+            // Scripted foreign identities are never adopted or replaced.
+            if state.observed.contains_key(&identity.pid) {
+                return Err(crate::Error::other("synthetic PID already observed"));
+            }
+            state.created += 1;
+            state.observed.insert(identity.pid, identity.start.clone());
+            state.children.insert(
+                identity.pid,
+                FakeHeldRecord {
+                    identity: identity.clone(),
+                    exit: None,
+                },
+            );
+            identity
+        };
+        let child = HeldChild::new(Box::new(FakeHeldOwner {
+            identity,
+            manager: self.clone(),
+            _admission: admission,
+            stdin: request.stdin,
+        }));
+        if let Some(barrier) = &self.prepare_barrier {
+            barrier.notified().await;
+        }
+        Ok(child)
+    }
+
+    fn observe(&self, pid: u32) -> Result<Option<ProcessStart>> {
+        Ok(self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .observed
+            .get(&pid)
+            .cloned())
+    }
+
+    async fn stop_identified(
+        &self,
+        identity: &ProcessIdentity,
+        _grace: Duration,
+    ) -> Result<IdentifiedStop> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match state.observed.get(&identity.pid) {
+            None => Ok(IdentifiedStop::NotRunning),
+            Some(start) if start != &identity.start => Ok(IdentifiedStop::Replaced),
+            Some(_) => {
+                if !state
+                    .children
+                    .get(&identity.pid)
+                    .is_some_and(|record| record.identity == *identity && record.exit.is_none())
+                {
+                    return Err(crate::Error::other("synthetic process is not owned"));
+                }
+                state.finish(
+                    identity,
+                    ExitOutcome {
+                        code: None,
+                        signal: Some(9),
+                    },
+                    true,
+                );
+                Ok(IdentifiedStop::Stopped)
+            }
+        }
+    }
+}
+
+/// Stands in for a child's stdin by appending to a shared buffer.
 #[derive(Debug)]
 struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
 
@@ -461,5 +759,402 @@ mod tests {
         assert!(pm.is_alive(1));
         pm.kill_with_grace(1, Duration::from_secs(1)).await;
         assert!(!pm.is_alive(1));
+    }
+}
+
+#[cfg(test)]
+mod held_tests {
+    use super::*;
+    use crate::process::{
+        HeldEntry, HeldProcessManager, HeldSpawn, NoopSpawnAdmission, SpawnAdmission,
+    };
+    use std::path::Path;
+
+    fn request() -> HeldSpawn<'static> {
+        HeldSpawn {
+            command: "synthetic-agent",
+            args: &[],
+            entry: HeldEntry::SharedRoot(Path::new(".")),
+            env: Default::default(),
+            stdin: StdioMode::Pipe,
+            inherit_env: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn held_release_is_the_only_agent_marker_and_preserves_identity_and_pipes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let pm = FakeHeldProcessManager::new().with_stdout("output");
+        let held = pm
+            .spawn_held(NoopSpawnAdmission.reserve().await, request())
+            .await
+            .unwrap();
+        let identity = held.identity().clone();
+        assert_eq!(
+            pm.observe(identity.pid).unwrap(),
+            Some(identity.start.clone())
+        );
+        assert_eq!(held.try_exit(), None);
+        assert!(pm.markers().is_empty());
+        assert_eq!(pm.counts(), (1, 0, 0, 0));
+        let mut child = held.release().unwrap();
+        assert_eq!(child.pid, identity.pid);
+        assert_eq!(pm.markers(), vec![identity]);
+        let mut out = String::new();
+        child
+            .stdout
+            .as_mut()
+            .unwrap()
+            .read_to_string(&mut out)
+            .await
+            .unwrap();
+        assert_eq!(out, "output");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(b"prompt")
+            .await
+            .unwrap();
+        assert_eq!(pm.stdin_bytes(), b"prompt");
+        assert!(child.exit.wait().await.success());
+        assert_eq!(pm.counts(), (1, 1, 0, 1));
+    }
+
+    #[tokio::test]
+    async fn held_abort_and_drop_reap_without_agent_execution() {
+        let pm = FakeHeldProcessManager::new();
+        let held = pm
+            .spawn_held(NoopSpawnAdmission.reserve().await, request())
+            .await
+            .unwrap();
+        held.abort().await.unwrap();
+        let held = pm
+            .spawn_held(NoopSpawnAdmission.reserve().await, request())
+            .await
+            .unwrap();
+        drop(held);
+        assert!(pm.markers().is_empty());
+        assert_eq!(pm.counts(), (2, 0, 2, 2));
+    }
+    struct Admission {
+        allowed: bool,
+        drops: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl Drop for Admission {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    impl SpawnReservation for Admission {
+        fn try_admit(&mut self) -> bool {
+            self.allowed
+        }
+        fn enter(self: Box<Self>) -> Box<dyn crate::process::SpawnScope> {
+            panic!(
+                "held preparation must retain the reservation, not enter the immediate spawn scope"
+            )
+        }
+    }
+    fn admission(
+        allowed: bool,
+        drops: &Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Box<dyn SpawnReservation> {
+        Box::new(Admission {
+            allowed,
+            drops: Arc::clone(drops),
+        })
+    }
+
+    #[tokio::test]
+    async fn held_refuses_admission_directory_and_capacity_before_creating_a_child() {
+        let drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let pm = FakeHeldProcessManager::new().with_capacity(1);
+        assert!(
+            pm.spawn_held(admission(false, &drops), request())
+                .await
+                .is_err()
+        );
+        assert_eq!(pm.counts(), (0, 0, 0, 0));
+        let temp = tempfile::tempdir().unwrap();
+        let directory = crate::workspace::WorkspaceDirectory::new(
+            std::fs::File::open(temp.path()).unwrap(),
+            |_| {
+                Err(orch_domain::DomainError::Workspace {
+                    message: "directory replaced".into(),
+                    hint: None,
+                }
+                .into())
+            },
+        );
+        let mut refused = request();
+        refused.entry = HeldEntry::Directory(&directory);
+        assert!(
+            pm.spawn_held(admission(true, &drops), refused)
+                .await
+                .is_err()
+        );
+        assert_eq!(pm.counts(), (0, 0, 0, 0));
+        let held = pm
+            .spawn_held(admission(true, &drops), request())
+            .await
+            .unwrap();
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
+        assert!(
+            pm.spawn_held(admission(true, &drops), request())
+                .await
+                .is_err()
+        );
+        assert_eq!(pm.counts(), (1, 0, 0, 0));
+        assert_eq!(drops.load(Ordering::SeqCst), 3);
+        held.abort().await.unwrap();
+        assert_eq!(drops.load(Ordering::SeqCst), 4);
+        let held = pm
+            .spawn_held(admission(true, &drops), request())
+            .await
+            .unwrap();
+        held.release().unwrap();
+        assert_eq!(drops.load(Ordering::SeqCst), 5);
+    }
+
+    #[tokio::test]
+    async fn held_directory_is_rechecked_at_handoff_and_not_retained() {
+        let temp = tempfile::tempdir().unwrap();
+        let checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let captured = Arc::clone(&checks);
+        let directory = crate::workspace::WorkspaceDirectory::new(
+            std::fs::File::open(temp.path()).unwrap(),
+            move |_| {
+                captured.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        );
+        let pm = FakeHeldProcessManager::new();
+        let mut input = request();
+        input.entry = HeldEntry::Directory(&directory);
+        let held = pm
+            .spawn_held(NoopSpawnAdmission.reserve().await, input)
+            .await
+            .unwrap();
+        assert_eq!(checks.load(Ordering::SeqCst), 1);
+        drop(directory);
+        assert_eq!(Arc::strong_count(&checks), 1);
+        held.abort().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn held_prepare_cancellation_reaps_and_retains_admission_until_cleanup() {
+        let drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let pm = FakeHeldProcessManager::new()
+            .with_prepare_barrier(Arc::new(tokio::sync::Notify::new()));
+        let worker = pm.clone();
+        let permit = admission(true, &drops);
+        let task = tokio::spawn(async move { worker.spawn_held(permit, request()).await });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while pm.counts().0 == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        assert!(pm.markers().is_empty());
+        task.abort();
+        assert!(task.await.is_err());
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(pm.counts(), (1, 0, 1, 1));
+        assert!(pm.markers().is_empty());
+    }
+
+    #[tokio::test]
+    async fn held_identity_stop_refuses_reused_and_foreign_pids() {
+        let pm = FakeHeldProcessManager::new();
+        let held = pm
+            .spawn_held(NoopSpawnAdmission.reserve().await, request())
+            .await
+            .unwrap();
+        let original = held.identity().clone();
+        let replacement = ProcessStart::from_recorded("another-boot:1").unwrap();
+        pm.set_observed(original.pid, Some(replacement.clone()));
+        assert_eq!(
+            pm.stop_identified(&original, Duration::ZERO).await.unwrap(),
+            IdentifiedStop::Replaced
+        );
+        assert!(held.release().is_err());
+        assert_eq!(pm.observe(original.pid).unwrap(), Some(replacement.clone()));
+        assert_eq!(pm.counts(), (1, 0, 1, 1));
+        let foreign = ProcessIdentity {
+            pid: original.pid,
+            start: replacement,
+        };
+        assert!(pm.stop_identified(&foreign, Duration::ZERO).await.is_err());
+        assert!(pm.observe(foreign.pid).unwrap().is_some());
+        assert!(pm.markers().is_empty());
+    }
+
+    #[tokio::test]
+    async fn held_exit_and_identified_stop_prevent_release_without_double_reap() {
+        let pm: Arc<dyn HeldProcessManager> = Arc::new(FakeHeldProcessManager::new());
+        let held = pm
+            .spawn_held(NoopSpawnAdmission.reserve().await, request())
+            .await
+            .unwrap();
+        let identity = held.identity().clone();
+        assert_eq!(
+            pm.stop_identified(&identity, Duration::ZERO).await.unwrap(),
+            IdentifiedStop::Stopped
+        );
+        assert!(held.try_exit().is_some());
+        assert!(held.release().is_err());
+        assert_eq!(
+            pm.stop_identified(&identity, Duration::ZERO).await.unwrap(),
+            IdentifiedStop::NotRunning
+        );
+        let pm = FakeHeldProcessManager::new();
+        let held = pm
+            .spawn_held(NoopSpawnAdmission.reserve().await, request())
+            .await
+            .unwrap();
+        let exit = ExitOutcome {
+            code: Some(7),
+            signal: None,
+        };
+        pm.exit_held(held.identity(), exit);
+        assert_eq!(held.try_exit(), Some(exit));
+        assert!(held.release().is_err());
+        assert_eq!(pm.counts(), (1, 0, 0, 1));
+        assert!(pm.markers().is_empty());
+    }
+
+    #[test]
+    fn held_start_tokens_are_bounded_opaque_equality_values() {
+        let token = ProcessStart::from_recorded("boot:123").unwrap();
+        assert_eq!(token.as_str(), "boot:123");
+        assert_eq!(token, token.clone());
+        assert_ne!(
+            token,
+            ProcessStart::from_recorded("other-boot:123").unwrap()
+        );
+        for bad in ["", "\0", "boot\n123", &"x".repeat(257)] {
+            assert!(ProcessStart::from_recorded(bad).is_err());
+        }
+    }
+    struct PendingAbortOwner {
+        identity: ProcessIdentity,
+        drops: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl Drop for PendingAbortOwner {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    #[async_trait]
+    impl HeldOwner for PendingAbortOwner {
+        fn identity(&self) -> &ProcessIdentity {
+            &self.identity
+        }
+        fn try_exit(&self) -> Option<ExitOutcome> {
+            None
+        }
+        fn release(self: Box<Self>) -> Result<SpawnedChild> {
+            Err(crate::Error::other("injected handoff failure"))
+        }
+        async fn abort(self: Box<Self>) -> Result<()> {
+            std::future::pending::<()>().await;
+            drop(self);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn held_owner_drop_survives_cancelled_abort_and_failed_release() {
+        let drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let owner = || {
+            HeldChild::new(Box::new(PendingAbortOwner {
+                identity: ProcessIdentity {
+                    pid: 1,
+                    start: ProcessStart::from_recorded("synthetic:1").unwrap(),
+                },
+                drops: Arc::clone(&drops),
+            }))
+        };
+        let mut abort = Box::pin(owner().abort());
+        assert!(futures::poll!(abort.as_mut()).is_pending());
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        drop(abort);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert!(owner().release().is_err());
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn held_contention_keeps_only_one_charge_and_creates_only_one_child() {
+        let pm = FakeHeldProcessManager::new().with_capacity(1);
+        let drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut attempts = tokio::task::JoinSet::new();
+        for _ in 0..8 {
+            let worker = pm.clone();
+            let permit = admission(true, &drops);
+            attempts.spawn(async move { worker.spawn_held(permit, request()).await });
+        }
+        let mut held = Vec::new();
+        let mut refused = 0;
+        while let Some(attempt) = attempts.join_next().await {
+            match attempt.unwrap() {
+                Ok(child) => held.push(child),
+                Err(_) => refused += 1,
+            }
+        }
+        assert_eq!(held.len(), 1);
+        assert_eq!(refused, 7);
+        assert_eq!(drops.load(Ordering::SeqCst), 7);
+        assert_eq!(pm.counts(), (1, 0, 0, 0));
+        drop(held);
+        assert_eq!(drops.load(Ordering::SeqCst), 8);
+        assert_eq!(pm.counts(), (1, 0, 1, 1));
+    }
+}
+
+// The legacy double deliberately grants no continuing custody or closure.
+#[async_trait]
+impl crate::process::RecoverableProcessManager for FakeHeldProcessManager {
+    type Owner = ();
+}
+
+#[cfg(test)]
+mod custody_tests {
+    use super::*;
+    use crate::process::{
+        CustodyBinding, CustodyRefusal, RecoverableProcessManager, Recovery, RecoveryReference,
+    };
+    #[tokio::test]
+    async fn custody_defaults_refuse_legacy_without_spawning_or_signalling() {
+        let manager = FakeHeldProcessManager::new();
+        let binding = CustodyBinding {
+            project: "project_test".into(),
+            run: "run_test".into(),
+            nonce: "a".repeat(64),
+        };
+        let identity = ProcessIdentity {
+            pid: FAKE_PID,
+            start: ProcessStart::from_recorded("synthetic:1").unwrap(),
+        };
+        let reference =
+            RecoveryReference::from_recorded(&format!("{}.json", binding.nonce)).unwrap();
+        assert!(matches!(
+            manager
+                .recover(&(), &binding, &identity, &reference)
+                .await
+                .unwrap(),
+            Recovery::Unavailable(CustodyRefusal::Legacy)
+        ));
+        assert_eq!(manager.counts(), (0, 0, 0, 0));
+        for bad in [
+            "../record.json".to_owned(),
+            format!("{}.json", "é".repeat(32)),
+            format!("{}.json", "g".repeat(64)),
+        ] {
+            assert!(RecoveryReference::from_recorded(&bad).is_err());
+        }
     }
 }
