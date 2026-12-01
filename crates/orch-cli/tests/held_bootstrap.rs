@@ -578,12 +578,21 @@ fn aliases_links_and_exec_wrapper_preserve_identity() {
     use std::os::unix::fs::PermissionsExt;
     for (i, bin) in BINS.into_iter().enumerate() {
         prove_image(bin);
-        let dir = tempfile::tempdir().unwrap();
+        // A hard link must share the executable's filesystem, even when the
+        // runner's temporary directory is a separate mount. Keep the real inode.
+        let dir = tempfile::tempdir_in(std::path::Path::new(bin).parent().unwrap()).unwrap();
         let link = dir.path().join(format!("alias-{i}"));
         std::os::unix::fs::symlink(bin, &link).unwrap();
         prove_image(link.to_str().unwrap());
         let hard = dir.path().join("hard");
         std::fs::hard_link(bin, &hard).unwrap();
+        use std::os::unix::fs::MetadataExt;
+        let original = std::fs::metadata(bin).unwrap();
+        let linked = std::fs::metadata(&hard).unwrap();
+        assert_eq!(
+            (linked.dev(), linked.ino()),
+            (original.dev(), original.ino())
+        );
         prove_image(hard.to_str().unwrap());
         let wrapper = dir.path().join("wrapper");
         std::fs::write(
@@ -837,27 +846,43 @@ fn regular_file_and_socket_are_not_private_control_pipes() {
 }
 #[test]
 fn signal_state_matches_immediate_exec() {
-    let immediate = Command::new("/bin/cat")
-        .arg("/proc/self/status")
-        .env_clear()
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .output()
-        .unwrap();
-    assert!(immediate.status.success());
-    let mut child = spawn(BINS[0]);
-    hello(&mut child);
-    send(
-        &mut child,
-        &launch(b"/bin/cat", &[b"/proc/self/status"], &[], false),
-    );
-    held(&mut child, 1, 0);
-    let bytes = release(&child);
-    send(&mut child, &bytes);
-    let (out, err) = finish(&mut child, 0);
-    assert!(err.is_empty());
+    fn command(program: &str, args: &[&str], configured: bool) -> Command {
+        // Start both paths from the same initialized libc threading runtime.
+        // First pthread creation takes ownership of libc-reserved signals (for
+        // example SIGSETXID); comparing bare cat with a threaded bootstrap
+        // otherwise depends on the runner's inherited internal dispositions.
+        // Python also ignores SIGPIPE at startup; undo that runtime change to
+        // match an ordinary Rust Command child. No observed signal is filtered.
+        let mut command = Command::new("/usr/bin/python3");
+        command
+            .args([
+                "-c",
+                r#"import os,signal,sys,threading
+signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+thread = threading.Thread(target=lambda: None)
+thread.start()
+thread.join()
+if sys.argv[1] == 'configured':
+    signal.signal(signal.SIGUSR1, signal.SIG_IGN)
+    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGUSR2})
+os.execve(sys.argv[2], sys.argv[2:], {})
+"#,
+                if configured {
+                    "configured"
+                } else {
+                    "inherited"
+                },
+                program,
+            ])
+            .args(args)
+            .env_clear()
+            .current_dir("/")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0);
+        command
+    }
     fn signals(bytes: &[u8]) -> Vec<&str> {
         std::str::from_utf8(bytes)
             .unwrap()
@@ -869,8 +894,46 @@ fn signal_state_matches_immediate_exec() {
             })
             .collect()
     }
-    assert_eq!(signals(&out), signals(&immediate.stdout));
+    for configured in [false, true] {
+        let immediate = command("/bin/cat", &["/proc/self/status"], configured)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(immediate.status.success());
+        let mut child = command(BINS[0], &["--orch-held-bootstrap-v1"], configured)
+            .spawn()
+            .unwrap();
+        hello(&mut child);
+        send(
+            &mut child,
+            &launch(b"/bin/cat", &[b"/proc/self/status"], &[], false),
+        );
+        held(&mut child, 1, 0);
+        let bytes = release(&child);
+        send(&mut child, &bytes);
+        let (out, err) = finish(&mut child, 0);
+        assert!(err.is_empty());
+        let actual = signals(&out);
+        assert_eq!(actual.len(), 3);
+        assert_eq!(actual, signals(&immediate.stdout));
+        if configured {
+            let mask = |name: &str| {
+                u64::from_str_radix(
+                    actual
+                        .iter()
+                        .find_map(|line| line.strip_prefix(name))
+                        .unwrap()
+                        .trim(),
+                    16,
+                )
+                .unwrap()
+            };
+            assert_ne!(mask("SigIgn:") & (1 << (nix::libc::SIGUSR1 - 1)), 0);
+            assert_ne!(mask("SigBlk:") & (1 << (nix::libc::SIGUSR2 - 1)), 0);
+        }
+    }
 }
+
 #[test]
 fn setup_and_partial_release_deadlines_exit_without_authorizing() {
     let mut setup = spawn(BINS[0]);
