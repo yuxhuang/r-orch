@@ -740,3 +740,171 @@ async fn a_real_corrupt_statement_of_each_pooled_read_latches_the_public_storage
         env.close().await;
     }
 }
+
+#[tokio::test]
+async fn finish_run_deletion_reads_have_adapter_parity() {
+    use orch_core::RunUsage;
+    use orch_core::store::fake::FakeStorage;
+    use orch_core::store::finish::{
+        FinishOutcome, ProjectTotals, RunFinish, RunOutcome, RunResult, TotalsDelta,
+    };
+    use orch_core::store::leases::ClaimedRunOutcome;
+    use orch_domain::RunStatus;
+    use orch_infra::storage::v2::FileStorage;
+
+    let env = Env::new();
+    let file = tempfile::tempdir().unwrap();
+    let adapters: Vec<Box<dyn Storage>> = vec![
+        Box::new(FakeStorage::default()),
+        Box::new(FileStorage::new(file.path())),
+        Box::new(env.storage.clone()),
+    ];
+    let expected_result = Some(RunResult {
+        summary: "retained".into(),
+    });
+    let expected_usage = Some(RunUsage {
+        model: Some("observed".into()),
+        ..Default::default()
+    });
+    let expected_totals = ProjectTotals {
+        runs: 1,
+        ..Default::default()
+    };
+    for storage in &adapters {
+        let record = storage
+            .transaction(owner(), Lane::Entities, |u| {
+                let run = orch_core::test_support::make_run();
+                let ClaimedRunOutcome::Granted { lease, .. } =
+                    u.allocate_claimed_run(run.clone(), 0)?
+                else {
+                    panic!("held")
+                };
+                assert!(matches!(
+                    u.finish_run(
+                        &RunFinish {
+                            run: run.id.clone(),
+                            lineage: lease.lineage,
+                            epoch: lease.epoch,
+                            outcome: RunOutcome {
+                                status: RunStatus::Succeeded,
+                                finished_at: "2026-01-01T00:00:00.000Z".into(),
+                                error: None,
+                                error_kind: None,
+                                tokens: None
+                            },
+                            usage: RunUsage {
+                                model: Some("observed".into()),
+                                ..Default::default()
+                            },
+                            result: Some(RunResult {
+                                summary: "retained".into()
+                            }),
+                            task: None,
+                            agent: None,
+                            retry: None,
+                            totals: TotalsDelta {
+                                runs: 1,
+                                ..Default::default()
+                            },
+                            remove_workspace: false,
+                        },
+                        1
+                    )?,
+                    FinishOutcome::Finished(_)
+                ));
+                Ok(u.get(EntityKind::Run, &run.id)?.unwrap())
+            })
+            .await
+            .unwrap();
+        let id = record.entity.id().to_owned();
+        let deleted = record.clone();
+        let known = expected_usage.clone();
+        let result = expected_result.clone();
+        let totals = expected_totals.clone();
+        storage
+            .transaction(owner(), Lane::Entities, move |u| {
+                assert!(matches!(
+                    u.delete(EntityKind::Run, deleted.entity.id(), Revision::ONE),
+                    Err(StoreError::StaleRevision { .. })
+                ));
+                assert_eq!(u.get_run_usage(deleted.entity.id())?, known);
+                u.delete(EntityKind::Run, deleted.entity.id(), deleted.revision)?;
+                assert_eq!(u.get_run_usage(deleted.entity.id())?, None);
+                assert_eq!(u.get_run_result(deleted.entity.id())?, result);
+                assert_eq!(u.get_totals()?, totals);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let snapshot = storage.read(owner()).await.unwrap();
+        assert_eq!(snapshot.read_run_usage(&id).await.unwrap(), None);
+        assert_eq!(
+            snapshot.read_run_result(&id).await.unwrap(),
+            expected_result
+        );
+        assert_eq!(snapshot.read_totals().await.unwrap(), expected_totals);
+        let mut other = owner();
+        other.project = "other".into();
+        assert_eq!(
+            storage
+                .read(other)
+                .await
+                .unwrap()
+                .read_run_result(&id)
+                .await
+                .unwrap(),
+            None
+        );
+        drop(snapshot);
+        let expected = expected_result.clone();
+        let created = storage
+            .transaction(owner(), Lane::Entities, move |u| {
+                let mut run = orch_core::test_support::make_run();
+                run.id = id;
+                let created = u.create(Entity::Run(Box::new(run)))?;
+                assert_eq!(
+                    u.get_run_usage(created.entity.id())?,
+                    Some(RunUsage::default())
+                );
+                assert_eq!(u.get_run_result(created.entity.id())?, expected);
+                Ok(created)
+            })
+            .await
+            .unwrap();
+        let snapshot = storage.read(owner()).await.unwrap();
+        assert_eq!(
+            snapshot.read_run_usage(created.entity.id()).await.unwrap(),
+            Some(RunUsage::default())
+        );
+        assert_eq!(
+            snapshot.read_run_result(created.entity.id()).await.unwrap(),
+            expected_result
+        );
+        drop(snapshot);
+        storage
+            .transaction(owner(), Lane::Entities, move |u| {
+                u.delete(EntityKind::Run, created.entity.id(), created.revision)
+            })
+            .await
+            .unwrap();
+    }
+    drop(adapters);
+    env.storage.close().await.unwrap();
+    let reopened = SqliteStorage::open(env.data.clone(), StorageOptions::default()).unwrap();
+    for storage in [
+        &FileStorage::new(file.path()) as &dyn Storage,
+        &reopened as &dyn Storage,
+    ] {
+        let snapshot = storage.read(owner()).await.unwrap();
+        assert_eq!(snapshot.read_run_usage("run_test1").await.unwrap(), None);
+        assert_eq!(
+            snapshot.read_run_result("run_test1").await.unwrap(),
+            expected_result
+        );
+        assert_eq!(snapshot.read_totals().await.unwrap(), expected_totals);
+    }
+    reopened.close().await.unwrap();
+}
+
+#[path = "../../orch-engine/tests/storage_contract/finish_v2.rs"]
+mod finish_v2;

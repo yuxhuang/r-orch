@@ -16,6 +16,7 @@ pub mod entity;
 pub mod events;
 #[cfg(feature = "test-support")]
 pub mod fake;
+pub mod finish;
 pub mod intents;
 pub mod leases;
 pub mod page;
@@ -25,7 +26,7 @@ pub mod retries;
 pub use entity::{ConfigEntry, Entity, EntityKind, Record, Revision, TemplateEntry};
 pub use page::{Cursor, Filter, Page, PageRequest, Sort};
 
-/// The authority and project carried by both storage entry points.
+/// The authority and project carried by every storage entry point.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Caller {
     pub principal: Principal,
@@ -95,6 +96,8 @@ pub enum StoreError {
     InvalidCursor,
     #[error("stale lease lineage or epoch")]
     StaleEpoch,
+    #[error("invalid finish: {0}")]
+    InvalidFinish(String),
     #[error("invalid events: {0}")]
     InvalidEvents(String),
     #[error("invalid intent: {0}")]
@@ -126,7 +129,8 @@ pub type Result<T> = std::result::Result<T, StoreError>;
 /// All reads share one committed state, including repeated page reads.
 #[async_trait]
 pub trait ReadSnapshot:
-    retries::stream::RetryTextRead
+    finish::FinishRead
+    + retries::stream::RetryTextRead
     + attention::AttentionRead
     + events::EventRead
     + intents::IntentRead
@@ -175,7 +179,8 @@ pub trait ReadSnapshot:
 /// });
 /// ```
 pub trait UnitOfWork:
-    attention::AttentionWrite
+    finish::FinishWrite
+    + attention::AttentionWrite
     + events::EventWrite
     + intents::IntentWrite
     + leases::LeaseWrite

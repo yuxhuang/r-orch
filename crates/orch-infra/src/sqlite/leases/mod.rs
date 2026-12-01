@@ -99,7 +99,7 @@ pub(crate) fn list_leases(tx: &Transaction<'_>, caller: &Caller) -> Result<Vec<L
         .collect::<rusqlite::Result<_>>()?)
 }
 
-fn lineage(tx: &Transaction<'_>) -> Result<String> {
+pub(super) fn lineage(tx: &Transaction<'_>) -> Result<String> {
     tx.query_row(
         "SELECT value FROM daemon_config WHERE key='lineage'",
         [],
