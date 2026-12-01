@@ -9,6 +9,7 @@
     clippy::print_stderr
 )]
 
+mod authority;
 pub mod codec;
 mod link;
 pub mod protocol;
@@ -345,6 +346,7 @@ impl Drop for AbortOnDrop {
 /// containers never creates a runtime or opens any sockets.
 pub struct PeerRuntime {
     engine: Arc<FullEngine>,
+    hub: Arc<link::LinkHub>,
     tasks: Vec<AbortOnDrop>,
     listener_status: std::path::PathBuf,
     stop: Shutdown,
@@ -363,6 +365,24 @@ impl PeerRuntime {
     /// Call `start_listener` only after watch startup succeeds: accepting a flood
     /// earlier can exhaust descriptors during startup's fallible filesystem work.
     pub async fn prepare(engine: Arc<FullEngine>) -> Result<Self> {
+        Ok(Self::prepare_inner(engine, None, vec![]).await?.0)
+    }
+
+    /// Register the whole durable active set before dialing. Held-owner native
+    /// assembly receives the corresponding streams and performs native settlement.
+    pub async fn prepare_native(
+        engine: Arc<FullEngine>,
+        issuer: Box<dyn orch_core::store::leases::restart::PeerAuthority>,
+        recovered: Vec<orch_core::remote::RemoteRecovery>,
+    ) -> Result<(Self, Vec<orch_core::remote::RemoteExecuteHandle>)> {
+        Self::prepare_inner(engine, Some(issuer), recovered).await
+    }
+
+    async fn prepare_inner(
+        engine: Arc<FullEngine>,
+        issuer: Option<Box<dyn orch_core::store::leases::restart::PeerAuthority>>,
+        recovered: Vec<orch_core::remote::RemoteRecovery>,
+    ) -> Result<(Self, Vec<orch_core::remote::RemoteExecuteHandle>)> {
         // A daemon owns the project through its own locks, not watch mode.
         if !engine.orchestrator.is_owner() && !engine.orchestrator.is_daemon_mode() {
             return Err(Error::invalid_arguments(
@@ -410,6 +430,9 @@ impl PeerRuntime {
             None
         };
         let hub = Arc::new(link::LinkHub::new(engine.messages.clone()));
+        if let Some(issuer) = issuer {
+            hub.install_peer_authority(issuer)?;
+        }
         let worker = worker::Worker::new(ctx.clone());
         engine.orchestrator.set_remote_bridge(hub.clone());
         engine.orchestrator.set_run_event_tap(worker.clone());
@@ -417,27 +440,57 @@ impl PeerRuntime {
         // re-register is missing from the first `Sync`, and the worker reads
         // a live mirror absent from that list as an orphan and cancels it.
         engine.orchestrator.rehydrate_remote_runs().await?;
+        let mut recovery_streams = Vec::with_capacity(recovered.len());
+        for recovery in recovered {
+            use orch_core::remote::{RemoteBridge, RemoteExecutionAuthority, RemoteRecovery};
+            let stream = match recovery {
+                RemoteRecovery::Bound(binding) => hub.rehydrate_original(binding)?,
+                RemoteRecovery::Uncertain { alias, exec_key } => {
+                    orch_infra::storage::remote::validate_alias(&alias)?;
+                    if exec_key.is_empty()
+                        || exec_key.len() > 256
+                        || exec_key.chars().any(char::is_control)
+                    {
+                        return Err(Error::invalid_arguments(
+                            "Invalid uncertain peer execution key",
+                        ));
+                    }
+                    hub.rehydrate(&alias, &exec_key)?
+                }
+            };
+            recovery_streams.push(stream);
+        }
         let tasks = vec![
             AbortOnDrop(tokio::spawn(expire_messages(
                 engine.messages.clone(),
                 engine.events.clone(),
                 stop.clone(),
             ))),
-            AbortOnDrop(tokio::spawn(link::manage(ctx, hub))),
+            AbortOnDrop(tokio::spawn(link::manage(ctx, hub.clone()))),
         ];
-        Ok(Self {
-            listener_status: engine.paths.remotes_dir().join("_listener.json"),
-            engine,
-            tasks,
-            stop,
-            listener: listener.map(|listener| (worker, listener)),
-        })
+        Ok((
+            Self {
+                hub,
+                listener_status: engine.paths.remotes_dir().join("_listener.json"),
+                engine,
+                tasks,
+                stop,
+                listener: listener.map(|listener| (worker, listener)),
+            },
+            recovery_streams,
+        ))
+    }
+
+    /// Native opt-in submit, original binding discovery and current-link observation.
+    pub fn execution_authority(&self) -> Arc<dyn orch_core::remote::RemoteExecutionAuthority> {
+        self.hub.clone()
     }
 
     /// Quiesce every peer writer before the owner releases its project locks.
     /// No task is aborted here: dropping a filesystem future could leave an
     /// already-started blocking rename running after the final cleanup.
     pub async fn shutdown(mut self) {
+        self.hub.stop_authority();
         self.stop.stop();
         self.listener.take();
         for task in &mut self.tasks {
@@ -542,6 +595,7 @@ fn clear_listener_status(path: &std::path::Path) {
 
 impl Drop for PeerRuntime {
     fn drop(&mut self) {
+        self.hub.stop_authority();
         self.stop.stop();
         self.tasks.clear();
         clear_listener_status(&self.listener_status);
@@ -630,6 +684,7 @@ mod tests {
                 os: "test".into(),
                 agents: vec![],
                 version: None,
+                execution_authority: None,
             },
         )
         .await
@@ -1089,5 +1144,133 @@ mod tests {
         );
         assert_eq!(boundary.current_commit_seq(), seq + 1);
         assert_eq!(records.lock().unwrap()[0].source, CommitSource::Expiry);
+    }
+    #[tokio::test]
+    async fn native_recovery_registers_full_set_before_first_sync() {
+        use orch_core::remote::RemoteRecovery;
+        use orch_core::store::leases::restart::{ExecutionIdentity, PeerAuthority, PeerLink};
+        use tokio::io::BufReader;
+        struct RefusingIssuer;
+        impl PeerAuthority for RefusingIssuer {
+            fn link(&self, _: &str) -> orch_core::store::Result<Box<dyn PeerLink>> {
+                Err(orch_core::store::StoreError::StaleEpoch)
+            }
+        }
+        let (_temp, ctx) = metadata_context().await;
+        ctx.engine.orchestrator.enable_daemon_mode();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        ctx.store
+            .add(orch_domain::RemoteConfig {
+                alias: "w1".into(),
+                addr: listener.local_addr().unwrap().to_string(),
+                added_at: "now".into(),
+            })
+            .await
+            .unwrap();
+        let bound = ExecutionIdentity::PeerV2 {
+            controller_id: ctx.store.peer_id().await.unwrap(),
+            alias: "w1".into(),
+            execution_key: "original".into(),
+            worker_task_id: "tsk_mirror".into(),
+            session: format!("worker:{}", "n".repeat(32)),
+        };
+        let (runtime, handles) = PeerRuntime::prepare_native(
+            ctx.engine.clone(),
+            Box::new(RefusingIssuer),
+            vec![
+                RemoteRecovery::Bound(bound),
+                RemoteRecovery::Uncertain {
+                    alias: "w1".into(),
+                    exec_key: "uncertain".into(),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(handles.len(), 2);
+        let (socket, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut socket = BufReader::new(socket);
+        assert!(matches!(
+            codec::read_frame(&mut socket).await.unwrap(),
+            Some(Frame::Hello {
+                execution_authority: Some(1),
+                ..
+            })
+        ));
+        codec::write_frame(
+            socket.get_mut(),
+            &Frame::Welcome {
+                proto: 1,
+                instance_id: "worker".into(),
+                name: "W".into(),
+                os: "linux".into(),
+                agents: vec![],
+                version: None,
+                execution_authority: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(codec::read_frame(&mut socket).await.unwrap(), Some(Frame::Sync { active }) if active == ["original", "uncertain"])
+        );
+        assert!(matches!(
+            codec::read_frame(&mut socket).await.unwrap(),
+            Some(Frame::Ping)
+        ));
+        assert!(
+            runtime
+                .execution_authority()
+                .submit_original(orch_core::remote::RemoteSubmit {
+                    alias: "w1".into(),
+                    exec_key: "original".into(),
+                    agent_id: "a".into(),
+                    from: "a".into(),
+                    prompt: "p".into(),
+                    title: "t".into(),
+                    priority: 1,
+                    review_criteria: vec![],
+                    goal_id: None
+                })
+                .is_err()
+        );
+        runtime.shutdown().await;
+        drop(handles);
+    }
+    #[tokio::test]
+    async fn native_runtime_drop_revokes_issuer_even_if_authority_handle_survives() {
+        use orch_core::store::leases::restart::{PeerAuthority, PeerLink};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct Issuer(Arc<AtomicBool>);
+        impl PeerAuthority for Issuer {
+            fn link(&self, _: &str) -> orch_core::store::Result<Box<dyn PeerLink>> {
+                Err(orch_core::store::StoreError::StaleEpoch)
+            }
+        }
+        impl Drop for Issuer {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let (_temp, ctx) = metadata_context().await;
+        ctx.engine.orchestrator.enable_daemon_mode();
+        let revoked = Arc::new(AtomicBool::new(false));
+        let (runtime, _) = PeerRuntime::prepare_native(
+            ctx.engine.clone(),
+            Box::new(Issuer(revoked.clone())),
+            vec![],
+        )
+        .await
+        .unwrap();
+        let authority = runtime.execution_authority();
+        drop(runtime);
+        assert!(
+            revoked.load(Ordering::SeqCst),
+            "an external discovery handle kept the trusted issuer alive after runtime loss"
+        );
+        assert!(authority.original_binding("w1", "key").is_err());
     }
 }

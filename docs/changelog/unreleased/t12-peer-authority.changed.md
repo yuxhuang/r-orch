@@ -1,0 +1,1 @@
+Added inactive peer execution authority with original-submit correlation, negotiated one-use observations, and complete recovery registration before dialing. Local collectors now hold supervision only while consuming their owned stream. The file daemon keeps its existing peer entry point; native assembly and activation remain separate.

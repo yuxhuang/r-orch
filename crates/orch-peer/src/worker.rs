@@ -102,6 +102,47 @@ struct TapState {
     /// task id -> (execution key, controller instance id).
     tasks: HashMap<String, (String, String)>,
     rings: HashMap<String, EventRing>,
+    reservations: HashMap<String, Reservation>,
+}
+
+struct Reservation {
+    session: String,
+    run: Option<String>,
+    live: bool,
+    revoked: bool,
+}
+
+struct Supervision {
+    tap: Arc<Mutex<TapState>>,
+    task: String,
+    run: String,
+    events: broadcast::Sender<(String, Frame)>,
+}
+
+impl orch_core::remote::RunSupervision for Supervision {}
+
+impl Drop for Supervision {
+    fn drop(&mut self) {
+        let mut tap = self.tap.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(reservation) = tap.reservations.get_mut(&self.task)
+            && reservation.run.as_deref() == Some(&self.run)
+        {
+            reservation.live = false;
+            reservation.revoked = true;
+            if let Some((key, controller)) = tap.tasks.get(&self.task) {
+                // Revocation carries no positive observation. Legacy peers already accept SyncState.
+                let _ = self.events.send((
+                    controller.clone(),
+                    Frame::SyncState {
+                        items: vec![
+                            SyncItem::new(key, "running")
+                                .with_reason("execution supervision unavailable"),
+                        ],
+                    },
+                ));
+            }
+        }
+    }
 }
 
 struct Controller {
@@ -191,7 +232,7 @@ struct Faults {
 
 pub(crate) struct Worker {
     ctx: Context,
-    tap: Mutex<TapState>,
+    tap: Arc<Mutex<TapState>>,
     events: broadcast::Sender<(String, Frame)>,
     /// Serializes takeover and protocol mutations, so the replaced session
     /// cannot mutate a mirror after the new controller's sync.
@@ -206,7 +247,7 @@ impl Worker {
         let (events, _) = broadcast::channel(RING_CAPACITY);
         Arc::new(Self {
             ctx,
-            tap: Mutex::new(TapState::default()),
+            tap: Arc::new(Mutex::new(TapState::default())),
             events,
             session: tokio::sync::Mutex::new(SessionSlot::default()),
             faults: Mutex::new(Faults::default()),
@@ -521,6 +562,7 @@ impl Worker {
             name,
             agents,
             version,
+            execution_authority,
             ..
         }) = hello
         else {
@@ -629,6 +671,7 @@ impl Worker {
                     os: std::env::consts::OS.into(),
                     agents: agents.clone(),
                     version: Some(crate::protocol::version()),
+                    execution_authority: (execution_authority == Some(1)).then_some(1),
                 },
             )
             .await?;
@@ -667,11 +710,18 @@ impl Worker {
                             let Some(frame) = frame else {
                                 return Ok(());
                             };
-                            let Some(frame) = frame
+                            let Some(mut frame) = frame
                                 .map_err(|e| Error::other(format!("peer frame: {e}")))?
                             else {
                                 return Ok(());
                             };
+                            if execution_authority != Some(1) {
+                                match &mut frame {
+                                    Frame::Submit { execution_authority, .. } => *execution_authority = None,
+                                    Frame::Attach { authority_challenge, .. } => *authority_challenge = None,
+                                    _ => {}
+                                }
+                            }
                             last_frame = Instant::now();
                             if !synced && !matches!(&frame, Frame::Sync { .. }) {
                                 self.write(
@@ -1027,6 +1077,7 @@ impl Worker {
                 priority,
                 review_criteria,
                 goal_id,
+                execution_authority,
             } => {
                 // Creates Tasks through the tracked save after validation.
                 // The initial list also declares a possible index repair.
@@ -1056,6 +1107,9 @@ impl Worker {
                     return Ok(vec![Frame::Submitted {
                         exec_key,
                         worker_task_id: task.id.clone(),
+                        execution_session: (execution_authority == Some(1))
+                            .then(|| label(task, "remote-session:").map(str::to_owned))
+                            .flatten(),
                     }]);
                 }
                 let agent = if agent_id.contains('@') {
@@ -1072,7 +1126,8 @@ impl Worker {
                         }
                     }
                 };
-                if exec_key.is_empty()
+                if (execution_authority == Some(1) && exec_key.chars().any(char::is_control))
+                    || exec_key.is_empty()
                     || exec_key.len() > 256
                     || from.is_empty()
                     || from.contains('@')
@@ -1091,6 +1146,16 @@ impl Worker {
                     format!("exec:{exec_key}"),
                     format!("remote-from:{from}"),
                 ];
+                let execution_session = (execution_authority == Some(1)).then(|| {
+                    format!(
+                        "{}:{}",
+                        self.ctx.instance_id,
+                        crate::protocol::nonce(self.ctx.engine.ids.as_ref())
+                    )
+                });
+                if let Some(session) = &execution_session {
+                    labels.push(format!("remote-session:{session}"));
+                }
                 // Security F4: a peer must not make a `suggest`/`manual` agent
                 // run unattended. The mirror waits, reported as queued, until
                 // this instance's owner runs `orch task approve`.
@@ -1113,6 +1178,21 @@ impl Worker {
                 match self.ctx.engine.task_service.create(input).await {
                     Ok(task) => {
                         self.register(&task);
+                        if let Some(session) = &execution_session {
+                            self.tap
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .reservations
+                                .insert(
+                                    task.id.clone(),
+                                    Reservation {
+                                        session: session.clone(),
+                                        run: None,
+                                        live: false,
+                                        revoked: false,
+                                    },
+                                );
+                        }
                         if held {
                             tracing::info!(task_id = %task.id, "Remote task awaits approval: orch task approve");
                         }
@@ -1121,6 +1201,7 @@ impl Worker {
                             Frame::Submitted {
                                 exec_key: exec_key.clone(),
                                 worker_task_id: worker_task_id.clone(),
+                                execution_session: execution_session.clone(),
                             },
                             Frame::State {
                                 exec_key,
@@ -1216,6 +1297,7 @@ impl Worker {
             Frame::Attach {
                 exec_key,
                 after_seq,
+                authority_challenge,
             } => {
                 // Ring replay writes no store; mirrors declares an index
                 // repair only when the Tasks index cannot be read.
@@ -1241,7 +1323,31 @@ impl Worker {
                         }));
                     }
                 }
-                replay.push(Frame::Gap { exec_key });
+                replay.push(Frame::Gap {
+                    exec_key: exec_key.clone(),
+                });
+                if let Some(challenge) = authority_challenge {
+                    let task = mirrors
+                        .iter()
+                        .find(|t| label(t, "exec:") == Some(exec_key.as_str()));
+                    let mut item = self.item(&exec_key, task).await;
+                    if let Some(task) = task {
+                        // The project boundary excludes terminal writes; the tap mutex excludes guard loss.
+                        let tap = self.tap.lock().unwrap_or_else(|e| e.into_inner());
+                        if !task.awaits_approval()
+                            && !terminal(task.status)
+                            && crate::protocol::valid_session(&challenge.session)
+                            && crate::protocol::valid_nonce(&challenge.nonce)
+                            && tap.reservations.get(&task.id).is_some_and(|r| {
+                                r.live && !r.revoked && r.session == challenge.session
+                            })
+                        {
+                            item.state = "running".into();
+                            item.execution_observation = Some(challenge);
+                        }
+                    }
+                    replay.push(Frame::SyncState { items: vec![item] });
+                }
                 Ok(replay)
             }
             Frame::Agents { agents } => {
@@ -1325,6 +1431,16 @@ impl Worker {
     /// incident was a mirror cancelled at startup with no feedback and no log
     /// line, which took an evening to attribute.
     async fn cancel_mirror(&self, task: &Task, reason: String) -> Result<()> {
+        if let Some(r) = self
+            .tap
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reservations
+            .get_mut(&task.id)
+        {
+            r.revoked = true;
+            r.live = false;
+        }
         tracing::info!(
             task_id = %task.id,
             exec_key = label(task, "exec:").unwrap_or_default(),
@@ -1530,6 +1646,26 @@ fn fault_kind(error: &Error) -> &'static str {
 }
 
 impl RunEventTap for Worker {
+    fn supervise(
+        &self,
+        task_id: &str,
+        run_id: &str,
+    ) -> Option<Box<dyn orch_core::remote::RunSupervision>> {
+        let mut tap = self.tap.lock().unwrap_or_else(|e| e.into_inner());
+        let reservation = tap.reservations.get_mut(task_id)?;
+        if reservation.revoked || reservation.run.is_some() {
+            return None;
+        }
+        reservation.run = Some(run_id.into());
+        reservation.live = true;
+        Some(Box::new(Supervision {
+            tap: self.tap.clone(),
+            task: task_id.into(),
+            run: run_id.into(),
+            events: self.events.clone(),
+        }))
+    }
+
     fn record(&self, task_id: &str, _run_id: &str, event: &AgentEvent) {
         let mut tap = self.tap.lock().expect("worker event ring poisoned");
         let Some((key, controller)) = tap.tasks.get(task_id).cloned() else {
@@ -1837,6 +1973,7 @@ mod tests {
             priority: 2,
             review_criteria: vec![],
             goal_id: None,
+            execution_authority: None,
         }
     }
 
@@ -1970,6 +2107,7 @@ mod tests {
                 os: "test".into(),
                 agents: vec![],
                 version: None,
+                execution_authority: None,
             },
         )
         .await
@@ -2035,6 +2173,7 @@ mod tests {
                 os: "test".into(),
                 agents: vec![],
                 version: None,
+                execution_authority: None,
             },
         )
         .await
@@ -2079,6 +2218,7 @@ mod tests {
                     os: "test".into(),
                     agents: vec![],
                     version: None,
+                    execution_authority: None,
                 },
             )
             .await
@@ -2575,6 +2715,7 @@ mod tests {
                 Frame::Attach {
                     exec_key: "key".into(),
                     after_seq: 1,
+                    authority_challenge: None,
                 },
             )
             .await
@@ -2590,6 +2731,7 @@ mod tests {
                 Frame::Attach {
                     exec_key: "key".into(),
                     after_seq: 0,
+                    authority_challenge: None,
                 },
             )
             .await
@@ -2696,4 +2838,247 @@ mod tests {
 
     include!("worker_hardening_tests.rs");
     include!("worker_env_tests.rs");
+    #[tokio::test]
+    async fn submit_binds_original_worker_session_before_native_release() {
+        let (_temp, worker, agent) = fixture().await;
+        let mut request = submit("authority-key", &agent);
+        if let Frame::Submit {
+            execution_authority,
+            ..
+        } = &mut request
+        {
+            *execution_authority = Some(1);
+        }
+        let first = worker
+            .handle("controller", "C", request.clone())
+            .await
+            .unwrap();
+        let Frame::Submitted {
+            execution_session: Some(session),
+            worker_task_id,
+            ..
+        } = &first[0]
+        else {
+            panic!("opted-in submit must name its immutable original session")
+        };
+        assert!(session.starts_with("worker-instance:"));
+        let duplicate = worker
+            .handle("controller", "C", request.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(&first[0]).unwrap(),
+            serde_json::to_value(&duplicate[0]).unwrap()
+        );
+        assert_eq!(worker.mirrors("controller").await.unwrap().len(), 1);
+        assert!(matches!(
+            worker.handle("different", "D", request).await.unwrap()[0],
+            Frame::Rejected { .. }
+        ));
+        assert_eq!(
+            worker.mirrors("controller").await.unwrap()[0].id,
+            *worker_task_id
+        );
+    }
+
+    #[tokio::test]
+    async fn running_mirror_without_owned_collector_supplies_no_evidence() {
+        use crate::protocol::ExecutionObservation;
+        let (_temp, worker, agent) = fixture().await;
+        let mut config = worker.ctx.engine.agents.get(&agent).await.unwrap().unwrap();
+        config.config.approval_policy = Some(ApprovalPolicy::Auto);
+        worker.ctx.engine.agents.save(&config).await.unwrap();
+        let mut request = submit("custody", &agent);
+        if let Frame::Submit {
+            execution_authority,
+            ..
+        } = &mut request
+        {
+            *execution_authority = Some(1);
+        }
+        let replies = worker.handle("controller", "C", request).await.unwrap();
+        let Frame::Submitted {
+            worker_task_id,
+            execution_session: Some(session),
+            ..
+        } = &replies[0]
+        else {
+            panic!("session")
+        };
+        let attach = Frame::Attach {
+            exec_key: "custody".into(),
+            after_seq: 0,
+            authority_challenge: Some(ExecutionObservation {
+                session: session.clone(),
+                nonce: "a".repeat(32),
+            }),
+        };
+        let positive = |frames: &[Frame]| {
+            frames.iter().any(|f| matches!(f, Frame::SyncState { items } if items.iter().any(|i| i.execution_observation.is_some())))
+        };
+        assert!(!positive(
+            &worker
+                .handle("controller", "C", attach.clone())
+                .await
+                .unwrap()
+        ));
+        // A real owned-stream hook is the only way to create custody. Saved state is deliberately absent here.
+        let guard = worker
+            .supervise(worker_task_id, "run_original")
+            .expect("original live collector");
+        let frames = worker
+            .handle("controller", "C", attach.clone())
+            .await
+            .unwrap();
+        assert!(positive(&frames));
+        assert!(!positive(
+            &worker.handle("other", "D", attach.clone()).await.unwrap()
+        ));
+        drop(guard);
+        assert!(!positive(
+            &worker
+                .handle("controller", "C", attach.clone())
+                .await
+                .unwrap()
+        ));
+        assert!(
+            worker
+                .supervise(worker_task_id, "run_replacement")
+                .is_none()
+        );
+        let restarted = Worker::new(worker.ctx.clone());
+        for task in restarted.mirrors("controller").await.unwrap() {
+            restarted.register(&task);
+        }
+        assert!(
+            restarted
+                .supervise(worker_task_id, "run_replacement")
+                .is_none()
+        );
+        assert!(!positive(
+            &restarted.handle("controller", "C", attach).await.unwrap()
+        ));
+    }
+    #[tokio::test]
+    async fn both_sides_must_negotiate_and_approval_never_supplies_custody() {
+        for offered in [None, Some(2), Some(1)] {
+            let test = TestListener::start().await;
+            let mut agent = test
+                .worker
+                .ctx
+                .engine
+                .agents
+                .get(&test.agent)
+                .await
+                .unwrap()
+                .unwrap();
+            agent.config.approval_policy = Some(ApprovalPolicy::Suggest);
+            test.worker.ctx.engine.agents.save(&agent).await.unwrap();
+            let socket = TcpStream::connect(test.addr).await.unwrap();
+            let mut socket = BufReader::new(socket);
+            write_frame(
+                socket.get_mut(),
+                &Frame::Hello {
+                    proto: PROTOCOL,
+                    instance_id: "controller".into(),
+                    name: "C".into(),
+                    os: "linux".into(),
+                    agents: vec![],
+                    version: None,
+                    execution_authority: offered,
+                },
+            )
+            .await
+            .unwrap();
+            assert!(
+                matches!(read_frame(&mut socket).await.unwrap(), Some(Frame::Welcome { execution_authority, .. }) if execution_authority == (offered == Some(1)).then_some(1))
+            );
+            assert!(matches!(
+                read_frame(&mut socket).await.unwrap(),
+                Some(Frame::Agents { .. })
+            ));
+            write_frame(socket.get_mut(), &Frame::Sync { active: vec![] })
+                .await
+                .unwrap();
+            assert!(matches!(
+                read_frame(&mut socket).await.unwrap(),
+                Some(Frame::SyncState { .. })
+            ));
+            let mut request = submit("key", &test.agent);
+            if let Frame::Submit {
+                execution_authority,
+                ..
+            } = &mut request
+            {
+                *execution_authority = Some(1);
+            }
+            write_frame(socket.get_mut(), &request).await.unwrap();
+            let Some(Frame::Submitted {
+                execution_session,
+                worker_task_id,
+                ..
+            }) = read_frame(&mut socket).await.unwrap()
+            else {
+                panic!("Submitted")
+            };
+            assert_eq!(execution_session.is_some(), offered == Some(1));
+            assert!(matches!(
+                read_frame(&mut socket).await.unwrap(),
+                Some(Frame::State { .. })
+            ));
+            write_frame(
+                socket.get_mut(),
+                &Frame::Attach {
+                    exec_key: "key".into(),
+                    after_seq: 0,
+                    authority_challenge: Some(crate::protocol::ExecutionObservation {
+                        session: execution_session
+                            .unwrap_or_else(|| format!("worker-instance:{}", "n".repeat(32))),
+                        nonce: "n".repeat(32),
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+            write_frame(socket.get_mut(), &Frame::Ping).await.unwrap();
+            let mut saw_gap = false;
+            let mut saw_item = false;
+            loop {
+                match timeout(Duration::from_secs(5), read_frame(&mut socket))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap()
+                {
+                    Frame::Pong => break,
+                    Frame::Gap { .. } => saw_gap = true,
+                    Frame::SyncState { items } => {
+                        for item in items {
+                            assert!(item.execution_observation.is_none());
+                            if item.worker_task_id.as_deref() == Some(&worker_task_id) {
+                                saw_item = true;
+                            }
+                        }
+                    }
+                    Frame::Ping => write_frame(socket.get_mut(), &Frame::Pong).await.unwrap(),
+                    _ => {}
+                }
+            }
+            assert!(saw_gap);
+            if offered == Some(1) {
+                assert!(saw_item);
+            }
+            assert!(
+                test.worker
+                    .ctx
+                    .engine
+                    .tasks
+                    .get(&worker_task_id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .awaits_approval()
+            );
+        }
+    }
 }

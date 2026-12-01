@@ -36,6 +36,7 @@ impl TestListener {
                 os: "test".into(),
                 agents: vec![],
                 version: None,
+                execution_authority: None,
             },
         )
         .await
@@ -365,6 +366,7 @@ async fn oversized_event_live_and_replay_keep_session_open_for_next_frame() {
         &Frame::Attach {
             exec_key: "key".into(),
             after_seq: 0,
+            authority_challenge: None,
         },
     )
     .await
@@ -546,6 +548,7 @@ async fn a_hostile_controller_identity_is_refused_and_the_map_is_bounded() {
                 os: "test".into(),
                 agents: vec![],
                 version: None,
+                execution_authority: None,
             },
         )
         .await
@@ -570,6 +573,7 @@ async fn a_hostile_controller_identity_is_refused_and_the_map_is_bounded() {
                 os: "test".into(),
                 agents: vec![],
                 version: None,
+                execution_authority: None,
             },
         )
         .await
@@ -1085,10 +1089,12 @@ async fn write_free_frame_categories_do_not_commit() {
         Frame::Attach {
             exec_key: "absent".into(),
             after_seq: 0,
+            authority_challenge: None,
         },
         Frame::Attach {
             exec_key: "existing".into(),
             after_seq: 0,
+            authority_challenge: None,
         },
         Frame::FinishedAck {
             exec_key: "absent".into(),
@@ -1267,6 +1273,7 @@ async fn attach_replays_events_without_a_commit() {
             Frame::Attach {
                 exec_key: "replay".into(),
                 after_seq: 0,
+                authority_challenge: None,
             },
         )
         .await
@@ -1344,6 +1351,7 @@ async fn failed_task_index_repair_is_declared() {
             Frame::Attach {
                 exec_key: "existing".into(),
                 after_seq: 0,
+                authority_challenge: None,
             },
         )
         .await

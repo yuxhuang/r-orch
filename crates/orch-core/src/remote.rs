@@ -166,6 +166,58 @@ impl RemoteBridge for NoopRemoteBridge {
 
 /// In-process worker tap, before JSONL/TUI truncation. Implementations must
 /// enqueue promptly; they must not perform network I/O in this callback.
+/// A collector-owned lifetime, revoked by Drop even on cancellation or panic.
+/// Implementations keep discovery state separate from this live custody record.
+/// This is not a lease or a capability that a controller can persist or renew.
+pub trait RunSupervision: Send {}
+
 pub trait RunEventTap: Send + Sync {
+    /// Called by the local collector only while it owns the actual execution's
+    /// event stream. Retain the returned guard through stream consumption, then
+    /// drop it before terminal settlement (and on every early exit). Never call
+    /// this from a saved RunningEntry, a PID probe or a remote event collector.
+    /// Default taps supply no supervision evidence.
+    fn supervise(&self, _task_id: &str, _run_id: &str) -> Option<Box<dyn RunSupervision>> {
+        None
+    }
+
     fn record(&self, task_id: &str, run_id: &str, event: &AgentEvent);
+}
+
+/// Complete startup discovery supplied before any outbound Sync. Uncertain
+/// attempts keep their key active without granting an original binding.
+pub enum RemoteRecovery {
+    Bound(crate::store::leases::restart::ExecutionIdentity),
+    Uncertain { alias: String, exec_key: String },
+}
+
+/// Native continuity is separate from legacy stream discovery. Runtime persists
+/// the correlated original binding before any authority-bearing lease mutation.
+#[async_trait]
+pub trait RemoteExecutionAuthority: Send + Sync {
+    /// The caller commits its fenced unbound reservation before enqueueing.
+    /// A lost acknowledgement keeps that reservation held; never resubmit it.
+    fn submit_original(&self, _request: RemoteSubmit) -> Result<RemoteExecuteHandle> {
+        Err(Error::other("Peer execution authority unavailable"))
+    }
+    fn original_binding(
+        &self,
+        _alias: &str,
+        _key: &str,
+    ) -> Result<crate::store::leases::restart::ExecutionIdentity> {
+        Err(Error::other("Original peer binding unavailable"))
+    }
+    fn rehydrate_original(
+        &self,
+        _binding: crate::store::leases::restart::ExecutionIdentity,
+    ) -> Result<RemoteExecuteHandle> {
+        Err(Error::other("Peer execution authority unavailable"))
+    }
+    /// Observe outside the writer; confirmation is consumed by the exact native transition.
+    async fn observe(
+        &self,
+        _transition: crate::store::leases::restart::PeerTransition,
+    ) -> Result<()> {
+        Err(Error::other("Peer execution authority unavailable"))
+    }
 }

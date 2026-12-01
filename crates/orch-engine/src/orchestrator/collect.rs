@@ -171,6 +171,15 @@ impl Orchestrator {
         agent_id: &str,
         seed: Option<UsageSeed>,
     ) -> Result<()> {
+        // Only this local collector owns the successful execution's stream.
+        // The guard also revokes custody if this future is dropped or unwinds.
+        let tap = self
+            .inner
+            .event_tap
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let supervision = tap.and_then(|tap| tap.supervise(task_id, run_id));
         let mut collected = Collected {
             usage: seed.map(|seed| ObservedUsage {
                 adapter: seed.adapter,
@@ -197,10 +206,13 @@ impl Orchestrator {
                 .record_event(&mut collected, event, run_id, task_id, agent_id)
                 .await
             {
+                drop(supervision);
                 self.publish_usage(run_id, collected.usage.take());
                 return Err(err);
             }
         }
+        // No supervision evidence may survive into terminal settlement.
+        drop(supervision);
         self.publish_usage(run_id, collected.usage.take());
 
         // Release the cached JSONL append handle for this run either way.
