@@ -120,6 +120,66 @@ for every run. Partial-stage exit 1 is not success. Retain the original measurem
 This amendment provides no implementation or measurement proof. Independent code and security review,
 S1 acceptance, all downstream acceptance holds and all publication holds remain in force.
 
+## Escalation 19: importer work and metadata admission (2026-12-01)
+
+At about 16:10 UTC on 2026-12-01 the owner selected OD-1 option 2:
+
+> Linear in orch code only
+
+R116 requires a constant number of source-byte passes and literally linear total work in orch's own
+importer and data structures, including comparator work and long common prefixes. Growing-prefix rescans
+are forbidden. Only SQLite's internal B-tree costs are exempt; a linear count of ordered operations in
+orch code does not suffice if their total work is superlinear. Replace entry-sized comparison sorts and
+ordered catalogue structures while preserving exact identity, ordering, duplicate detection and resume
+behavior. This qualification governs the earlier linear-work wording, including the escalation 15 quote;
+it grants no additional AP15 source passes.
+
+The owner selected OD-2 option 1:
+
+> Add metadata budget (Recommended)
+
+Keep the unconditional 1 GiB (1,073,741,824 bytes) whole-process peak RSS ceiling and the source listing's
+1,000,000-entry limit. In preflight, charge `704 + 6 × name bytes` for each listing entry, counting each
+entry once and summing across all listings. The aggregate metadata budget is 640 MiB (671,088,640 bytes).
+Accumulate the charge incrementally with checked arithmetic before allocating over-budget catalogue
+state. Overflow or a charge above the budget must cause exit 2 before any write. Equality fits this budget,
+subject to every other limit. The charge is an admission rule, not proof of actual memory use: approval
+requires evidence that it covers actual allocations and separate accounting for simultaneous nonmetadata
+RSS. The 1 GiB ceiling is not conditional on the charge's estimate being accurate.
+
+**Indexed design and design gate.** Use nonunique `(project_id, position)` indexes and separate minimum
+and maximum queries. Confirm the migration number on the actual base; include first-use index construction
+in work, RSS and scratch accounting. The first design is blocked and may not be implemented. Before a
+scoped implementation is routed, independently review the exact documentation head and the immutable
+revised design, and resolve the following design objections with controller checks of dispositions,
+contract text and authority:
+
+- **C1:** field-level retained-prefix induction for each state group and Task stage, defining the pre-unit
+  comparison and permitted prior progress.
+- **C2:** authenticated source dataflow and signed observation/refusal points, including same-size content
+  drift.
+- **C3:** ordered commit receipt consumption, cold validation after uncertain outcomes and atomic finish.
+- **C4:** exact query, key-order, snapshot and scratch reasoning for inventory and index construction.
+
+The architect must repair or justify each point; an independent challenger must revisit the immutable
+revision. Escalate any required change to signed behavior. A final equality check alone cannot establish
+retained-prefix refusal behavior, and this amendment authorizes no change to signed refusal points.
+
+**Qualification on one successor.** Freeze the eventual private successor's commit, tree and verified
+bundle. Verify actual catalogue allocation coverage across names, capacities, growth and phase overlap.
+Bound total per-phase RSS, including allocator, SQLite and thread costs as well as simultaneous nonmetadata
+allocations. Count byte passes and importer structure work across all phases, including restart. Exercise
+boundary/refusal cases, ordinary retained attachments, overlapping state/Task/Run data and first migration.
+A small timing sample establishes neither work nor memory bounds.
+
+Require independent code and static security delta reviews, all 18 signed scored cases under the existing
+30/60-second rules, escalation 18's Q2 baseline/completion logical equality and refusal checks, and an
+independent Q3 disposition on that same successor. Route results through the existing acceptance chain.
+The escalation 15 scratch terms, escalation 16 timing exception and escalation 18 housekeeping scope remain
+unchanged. Historical reds and verdicts, live-copy restrictions, publication and consumer holds remain in
+force. Escalation 20 is separate. This amendment records requirements and supplies no implementation or
+acceptance proof.
+
 ## Design
 
 **Shape of the work: change the port first, the backend second, the default last.**
@@ -246,7 +306,7 @@ separate slices. The v1 runtime stays active.
 | T19 | Attention queue with its two kinds; the disk floor | R81 to R85, R131 | `crates/orch-engine/src/attention*`, `crates/orch-engine/src/disk_floor*`, `crates/orch-cli/` | T15, T17 | `cargo test -p orch-engine --test attention --test disk_floor`; `cargo test -p orch-cli --test attention` | 18 |
 | T20 | Usage for every run, with the model and the agent CLI version | R86, R87 | `crates/orch-engine/src/orchestrator/`, `crates/orch-infra/src/adapters/` | T12 | `cargo test -p orch-engine --test usage` | 19 |
 | T21a | The seeded fixture generator split out of T21 as a preparatory slice: `cargo xtask fixture-gen` scripts the real 1.0 file backend in a private temporary directory from a fixed seed, with a deterministic clock and ids; `--check` compares exact file sets and bytes with the checked-in `fixtures/storage/generated/` and changes nothing. One small scenario is checked in; large corpora for R66 and the importer's results stay in T21 | R90 | `xtask/src/fixture_gen*`, `xtask/src/main.rs`, `xtask/Cargo.toml`, `xtask/src/crate_graph.rs`, `xtask/tests/fixture_gen.rs`, `fixtures/storage/generated/` | T2 | `cargo xtask fixture-gen --check`; `cargo test -p xtask --test fixture_gen` | 20 (first slice) |
-| T21 | `orch import` from a 1.0 directory: dry run, bounds, resume; the source read by listing through the confined-directory module, the id rule, and nothing done outside the database except the native Run planning scratch permitted by "Escalation 15: native Run planning and R116 (2026-11-30)" and the destination-read housekeeping of "Escalation 18: locked destination reads (2026-12-01)"; the seeded fixture generator's further scenarios (T21a owns `xtask/src/fixture_gen.rs` and its first scenario; T21 extends it) and the hand-written hostile-source corpus (links, special files, traversal-shaped ids and names, a live canary process, a canary child left in the process group of a leader that has gone, two task ids that differ only in case, and a workspace with a canary under another spelling of a task's id). The check, before the first destination write, that no two task ids of the source have one fold key and that no name listed in `workspaces/` folds onto a task's id without being it; `workspaces/` is listed for its names alone. The source-budget pass of the spec's "Import bounds": every document measured for bytes, depth, nodes, aliases, expansion and tags before anything is built from it, on 1.0's own guarded reader (`orch_core::definition_yaml`) where that already holds the limit; event lines read as a bounded stream; the check of the whole source before the first destination write, subject to the escalation 15 scratch terms and proof obligations; and the hostile-document corpus (the review's depth and alias documents, merge-key bombs, tags, each limit and one over), run in a child process under a time and a memory ceiling. The six cases of `config.yml` and the classes of an `_index.json` that the spec's "Import rules" tabulate, with the statements of what 1.0 did with a refused file and the vectors C-V1 to C-V14 and X-V1 to X-V14 as tests; neither path gets a caller before the owner has merged the contract text that carries them ("T21 config and index contract") | R64 to R70, R90, R99, R103 to R105, R109 to R112, R116 (a 1.0 source), R117 (a 1.0 source), R119, R121 (the record), R122, R123, R125, R97 (imported text over 64 KiB) | `crates/orch-infra/src/import/`, `crates/orch-cli/src/commands/import*`, `xtask/src/fixture_gen.rs`, `fixtures/storage/`, `crates/orch-infra/tests/source_budget.rs`, `crates/orch-cli/tests/import_hostile.rs` | T10, T11, T2 | `cargo test -p orch-cli --test import --test import_hostile`; `cargo test -p orch-infra --test source_budget`; `cargo xtask fixture-gen --check` | 20 |
+| T21 | `orch import` from a 1.0 directory: dry run, bounds, resume; the source read by listing through the confined-directory module, the id rule, and nothing done outside the database except the native Run planning scratch permitted by "Escalation 15: native Run planning and R116 (2026-11-30)" and the destination-read housekeeping of "Escalation 18: locked destination reads (2026-12-01)"; the seeded fixture generator's further scenarios (T21a owns `xtask/src/fixture_gen.rs` and its first scenario; T21 extends it) and the hand-written hostile-source corpus (links, special files, traversal-shaped ids and names, a live canary process, a canary child left in the process group of a leader that has gone, two task ids that differ only in case, and a workspace with a canary under another spelling of a task's id). The check, before the first destination write, that no two task ids of the source have one fold key and that no name listed in `workspaces/` folds onto a task's id without being it; `workspaces/` is listed for its names alone. The catalogue rewrite and qualification of "Escalation 19: importer work and metadata admission (2026-12-01)", including its preflight metadata charge and unchanged million-entry and RSS limits. The source-budget pass of the spec's "Import bounds": every document measured for bytes, depth, nodes, aliases, expansion and tags before anything is built from it, on 1.0's own guarded reader (`orch_core::definition_yaml`) where that already holds the limit; event lines read as a bounded stream; the check of the whole source before the first destination write, subject to the escalation 15 scratch terms and proof obligations; and the hostile-document corpus (the review's depth and alias documents, merge-key bombs, tags, each limit and one over), run in a child process under a time and a memory ceiling. The six cases of `config.yml` and the classes of an `_index.json` that the spec's "Import rules" tabulate, with the statements of what 1.0 did with a refused file and the vectors C-V1 to C-V14 and X-V1 to X-V14 as tests; neither path gets a caller before the owner has merged the contract text that carries them ("T21 config and index contract") | R64 to R70, R90, R99, R103 to R105, R109 to R112, R116 (a 1.0 source), R117 (a 1.0 source), R119, R121 (the record), R122, R123, R125, R97 (imported text over 64 KiB) | `crates/orch-infra/src/import/`, `crates/orch-cli/src/commands/import*`, `xtask/src/fixture_gen.rs`, `fixtures/storage/`, `crates/orch-infra/tests/source_budget.rs`, `crates/orch-cli/tests/import_hostile.rs` | T10, T11, T2 | `cargo test -p orch-cli --test import --test import_hostile`; `cargo test -p orch-infra --test source_budget`; `cargo xtask fixture-gen --check` | 20 |
 | T22 | `orch db` with the daemon running: status, verify (including that every `task_epochs.next_epoch` is at least 1), query, prune | R72 to R74, R79, R121 (status), R130 | `crates/orch-daemon/src/ops/`, `crates/orch-cli/src/commands/db*` | T10, T16, T17 | `cargo test -p orch-cli --test db_commands` | 21 |
 | T23 | Backup, restore, vacuum, export, and import from an export file; a backup is written and read through the confined-directory module, its manifest's names are checked against the layout and never opened, and an export's names, ids and paths are stored as data. Before an export's database is published and before a restore changes anything, the check of the spec's R117: no two task ids of one fold key, no directory in the project's `workspaces/` that the tasks brought may not own, and a backup's database refused when it lacks the index. The export format of the spec's "Import bounds" (blob bytes in chunks, a manifest, tables only) and its hostile reader: the header checked before SQLite opens the file, a read-only immutable connection with the schema untrusted, triggers, views and extensions off, run-time limits, a heap limit, an authorizer and a progress handler, `quick_check` first, the schema compared and never adopted, rows copied by fixed statements into a database built by the product's own migrations under a scratch name and published by a rename; and the hostile-export corpus, made by altering the bytes of an export the product wrote, run in a child process under the same ceilings. A restore replaces the state as the spec's R138 says: the whole state staged under a scratch name with its new lineage and generation and its leases ended, a synced marker, renames in a fixed order, `--continue` and `--abandon`, a refusal to start anything while the marker exists, and a check of free space that counts the backup; tested by stopping a child at every step | R75 to R80, R100, R108, R101 and R102 (backups), R105 and R107 (export), R113 to R115, R116 (an export), R67 (no resume for an export), R117 (an export, a restore), R124 (restoring the copy), R125 (an export), R132 (a restore), R133 (the confirmation), R138 | `crates/orch-infra/src/sqlite/backup*`, `crates/orch-infra/src/import/export*`, `crates/orch-cli/src/commands/db*`, `crates/orch-cli/tests/export_hostile.rs` (the `limits` and `hooks` features of `rusqlite` that this task uses are on since T9, ADR 0017 decision 19) | T21, T22 | `cargo test -p orch-cli --test db_backup_restore --test db_export_import --test export_hostile --test restore_fencing --test db_offline`; `./xtask/gate.sh full` (security-relevant) | 22 |
 
@@ -2709,10 +2769,10 @@ PR 323, PR 324 and PR 326 as the way the work lands, this note supersedes the la
   exists, so every path is pending implementation in T12 and T13. The claim, fill and removal vectors WV1 to WV32 of the spec's "Claiming, filling and removing a task's directory" are tested by T12 (W2 and W3) in the same way, each with its canary, and each says which of its paths ran.
 - Hostile input (spec R109 to R116): the vectors of the spec's "Import bounds" are tested as written, each
   limit at its value and at one over. T21 owns the documents of a 1.0 source and T23 the export files. Every
-  entry runs in a child process and must end with its stated refusal within 30 s and at most 1 GiB (1024 MiB) peak resident memory (R116, amended 2026-11-30), with
+  entry runs in a child process and must end with its stated refusal within 30 s and at most 1 GiB (1024 MiB) peak resident memory (R116, amended through 2026-12-01), with
   the source byte-identical and the destination as the spec says for that refusal. The product's own export
   must pass under the same limits that refuse the hostile ones. The escalation 15 section above also requires
-  the scratch lifecycle and failure checks, whole-process bounds and a total linear source-work proof, including
+  the scratch lifecycle and failure checks, whole-process bounds and a linear importer-work proof as qualified by escalation 19, including
   long common prefixes and comparator work; neither measurements nor this plan supply that proof. The
   escalation 16 exception above requires successful complete write and retained resume within 60 s only on
   its 48-key synthetic native Run fixture; dry run and every other case retain their prior criteria. Partial-stage
