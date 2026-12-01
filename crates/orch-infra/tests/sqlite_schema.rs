@@ -18,6 +18,7 @@ const TABLES: &[&str] = &[
     "intents",
     "leases",
     "messages",
+    "peer_reservations",
     "project_config",
     "project_sources",
     "projects",
