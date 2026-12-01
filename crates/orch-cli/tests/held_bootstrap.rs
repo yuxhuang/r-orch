@@ -704,7 +704,7 @@ fn poisoned_config_is_never_read_or_written_by_exact_dispatch() {
 #[test]
 #[allow(
     clippy::zombie_processes,
-    reason = "This fixture parent is killed externally to test orphan exit; the outer test kills the duplicate holder"
+    reason = "This fixture parent is killed externally to test orphan exit; the disposable subreaper waits for every adopted child"
 )]
 fn parent_fixture() {
     use std::os::fd::AsFd;
@@ -748,51 +748,88 @@ fn parent_fixture() {
         std::fs::read_dir(format!("/proc/{}/task", child.id()))
             .is_ok_and(|entries| entries.count() >= 2)
     });
-    std::fs::write(dir.join("pids"), format!("{} {}", child.id(), holder.id())).unwrap();
+    std::fs::write(
+        dir.join("pids.tmp"),
+        format!("{} {}", child.id(), holder.id()),
+    )
+    .unwrap();
+    std::fs::rename(dir.join("pids.tmp"), dir.join("pids")).unwrap();
     loop {
         std::thread::sleep(Duration::from_secs(1));
     }
 }
-fn running(pid: u32) -> bool {
-    std::fs::read_to_string(format!("/proc/{pid}/stat"))
-        .is_ok_and(|s| !s.rsplit_once(") ").unwrap().1.starts_with('Z'))
-}
 #[test]
 fn parent_loss_with_duplicate_writer_exits_during_setup_ready_and_held() {
-    use nix::sys::signal::{Signal, kill};
-    use nix::unistd::Pid;
-    for phase in ["setup", "ready", "held"] {
-        let dir = tempfile::tempdir().unwrap();
-        let mut parent = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "parent_fixture", "--nocapture"])
-            .env_clear()
-            .env("HELD_PARENT_DIR", dir.path())
-            .env("HELD_PHASE", phase)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        until(|| dir.path().join("pids").exists());
-        let pids = std::fs::read_to_string(dir.path().join("pids")).unwrap();
-        let pids: Vec<u32> = pids
-            .split_whitespace()
-            .map(|s| s.parse().unwrap())
-            .collect();
-        parent.kill().unwrap();
-        parent.wait().unwrap();
-        let end = Instant::now() + Duration::from_secs(2);
-        while running(pids[0]) && Instant::now() < end {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let exited = !running(pids[0]);
-        let holder_alive = running(pids[1]);
-        let _ = kill(Pid::from_raw(pids[0] as i32), Signal::SIGKILL);
-        let _ = kill(Pid::from_raw(pids[1] as i32), Signal::SIGKILL);
-        assert!(exited, "bootstrap survived parent loss at {phase}");
-        assert!(holder_alive);
-        assert!(!dir.path().join("forbidden-marker").exists());
-    }
+    let dir = tempfile::tempdir().unwrap();
+    // Keep adoption and wait ownership local to a disposable supervisor, never
+    // change the multithreaded test runner's child-reaping policy.
+    let script = r#"import ctypes,os,signal,subprocess,sys,time
+assert ctypes.CDLL(None,use_errno=True).prctl(36,1,0,0,0)==0
+exe,base=sys.argv[1:]
+children_path=f'/proc/self/task/{os.getpid()}/children'
+for phase in ['setup','ready','held']:
+ path=os.path.join(base,phase);os.mkdir(path)
+ env=dict(HELD_PARENT_DIR=path,HELD_PHASE=phase)
+ parent=subprocess.Popen([exe,'--exact','parent_fixture','--nocapture'],env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+ try:
+  end=time.monotonic()+8
+  while not os.path.exists(os.path.join(path,'pids')):
+   assert time.monotonic()<end, ('fixture setup timed out',phase,parent.poll())
+   time.sleep(.005)
+  with open(os.path.join(path,'pids')) as record:
+   child,holder=map(int,record.read().split())
+  parent.kill();parent.wait(timeout=3)
+  # WNOWAIT observes exit without relinquishing the adopted child's identity.
+  # A non-child raises ECHILD rather than allowing a numeric-PID observation.
+  end=time.monotonic()+2
+  while True:
+   status=os.waitid(os.P_PID,child,os.WEXITED|os.WNOHANG|os.WNOWAIT)
+   if status is not None or time.monotonic()>=end: break
+   time.sleep(.005)
+  assert status is not None, ('bootstrap survived parent loss',phase)
+  assert status.si_code==os.CLD_EXITED and status.si_status in [22,23], (phase,status)
+  assert os.waitid(os.P_PID,holder,os.WEXITED|os.WNOHANG|os.WNOWAIT) is None, ('duplicate writer exited',phase)
+  assert not os.path.exists(os.path.join(path,'forbidden-marker')), phase
+  print(phase,'bootstrap_exited','holder_alive','no_marker',flush=True)
+ finally:
+  # Even setup failure can leave descendants before the PID file is published.
+  # Stop/reap the parent first, then enumerate only this supervisor's children.
+  if parent.poll() is None: parent.kill()
+  parent.wait(timeout=3)
+  with open(children_path) as children:
+   adopted=list(map(int,children.read().split()))
+  for pid in adopted:
+   # waitpid both proves ownership and decides whether signaling is necessary.
+   # No process observation or signal is issued after a successful reap.
+   waited,_=os.waitpid(pid,os.WNOHANG)
+   if waited==0:
+    os.kill(pid,signal.SIGKILL)
+    waited,_=os.waitpid(pid,0)
+   assert waited==pid
+  with open(children_path) as children:
+   assert not children.read().strip(), 'unreaped fixture children'
+"#;
+    let output = Command::new("/usr/bin/python3")
+        .arg("-c")
+        .arg(script)
+        .arg(std::env::current_exe().unwrap())
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .filter(|line| line.ends_with("bootstrap_exited holder_alive no_marker"))
+            .count(),
+        3
+    );
 }
 
 #[test]
