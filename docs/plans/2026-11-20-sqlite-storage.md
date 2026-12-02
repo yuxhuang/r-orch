@@ -44,17 +44,17 @@ A single temporary file or temporary SQLite relation is permitted under these ap
 
 > Only a dated owner exception covering both R65 dry-run and R112 check may admit temporary local scratch, including scratch-only DDL, with existing dependencies. Use an OS-private, exclusively created handle outside source, destination and project, with mode 0600 and a trusted private directory if one is needed. Confine every spill, journal and sidecar to that boundary. Require demonstrable cleanup on success, failure, cancellation and abrupt death. Keep private values and paths out of diagnostics. Store only necessary planning data. Bound resident pages, buffers, descriptors, branch values, result batches and comparator working sets across the whole process. Account for scratch space and I/O failures before destination mutation in check. Discard scratch after use and rebuild from checked inputs on resume. Never trust it as provenance. Bind descriptors and derived records to original-byte hashes and recheck guarded source bytes during load. Preserve the existing schema, dependencies, AP15 source passes and R116 total linear source work. Demonstrate the algorithmic bound even for long common prefixes. Timings alone cannot establish it.
 
-R116 now permits at most 1 GiB (1024 MiB) peak resident memory for each import and dry run. The 30 s limit continues except for the narrow escalation 16 exception below; the linear source-work limit continues in every case. The original 512 MiB measurement and both original findings remain historical evidence. The higher ceiling alone does not establish boundedness.
+Escalation 15 originally set a fixed 1 GiB (1024 MiB) peak-resident-memory ceiling. Escalation 26 below supersedes that fixed ceiling for import, dry run and resume with a selected limit and measured Linux qualification. The 30 s limit continues except for the narrow escalation 16 exception below; the linear source-work limit continues in every case. The original 512 MiB measurement and both original findings remain historical evidence. The higher ceiling alone does not establish boundedness.
 
-The operational ceiling is 1 GiB = 1024 MiB = 1,073,741,824 bytes; the exact quote's `1GB` is recorded
+The default selected ceiling is 1 GiB = 1024 MiB = 1,073,741,824 bytes under escalation 26; the exact quote's `1GB` is recorded
 above without changing its wording. This exception changes no source or destination schema, dependencies,
 AP15 source passes, or other contract.
 
-**Requirements, not implementation proof.** Acceptance requires the new consuming freeze, resource proof,
-and independent code and security dispositions. For both the dry run and the writing check, verification
+**Requirements, not implementation proof.** Acceptance requires the new consuming freeze, enforcement/measurement coverage,
+and independent code and security dispositions under escalation 26. For both the dry run and the writing check, verification
 must cover every scratch term above: exclusive creation and permissions, confinement of spills and sidecars,
 cleanup on success, failure, cancellation and abrupt death, diagnostic privacy, necessary data only,
-whole-process working-set bounds, and scratch space and I/O failure before destination mutation. It must
+whole-process working-set coverage under escalation 26, and scratch space and I/O failure before destination mutation. It must
 also show discard and rebuild on resume, original-byte hash binding and guarded-byte rechecks at load,
 and preservation of the schema, dependencies and AP15 passes. R116 requires a total linear source-work
 argument that includes long common prefixes and comparator work, alongside per-process peak-resident
@@ -73,7 +73,7 @@ At approximately 16:50 UTC on 2026-11-30 the owner chose “Raise the limit to a
 “60 s”. For release 1.1, each writing import and retained resume of the 48-key synthetic native Run
 fixture must finish successfully within 60 s. This exception applies only to those two modes on that
 fixture. Dry run and every other R116 case retain their prior criteria, including the 30 s limit.
-The 1 GiB (1024 MiB) peak-resident-memory cap, harness safety stops, total linear source work, AP15
+The selected-memory enforcement and default-limit measurements of escalation 26, harness safety stops, total linear source work, AP15
 source passes, correctness, the escalation 15 scratch restrictions and independent review all continue
 to apply.
 
@@ -111,7 +111,7 @@ retained prefix. Verify the source and every other file remain unchanged, confin
 and no forbidden mechanism or extra snapshot scratch is introduced. Do not substitute byte equality of
 the authorized sidecars for logical equality of the database.
 
-S1 still requires total linear work and at most 1 GiB (1024 MiB) peak RSS per run. Run all 18 release
+S1 still requires total linear work; escalation 26 governs memory enforcement and measured default-limit peak RSS. Run all 18 release
 cases on the same corrected freeze: three repetitions for each of two fixture families, each across dry
 run, fresh write and retained resume (3 × 2 × 3). Every run must succeed within 30 s, except the signed
 full-ID 48-key fixture's fresh write and retained resume, which have 60 s under escalation 16. Verify a
@@ -138,14 +138,14 @@ The owner selected OD-2 option 1:
 
 > Add metadata budget (Recommended)
 
-Keep the unconditional 1 GiB (1,073,741,824 bytes) whole-process peak RSS ceiling and the source listing's
+Apply escalation 26's selected-memory enforcement and measured Linux qualification; keep the source listing's
 1,000,000-entry limit. In preflight, charge `704 + 6 × name bytes` for each listing entry, counting each
 entry once and summing across all listings. The aggregate metadata budget is 640 MiB (671,088,640 bytes).
 Accumulate the charge incrementally with checked arithmetic before allocating over-budget catalogue
 state. Overflow or a charge above the budget must cause exit 2 before any write. Equality fits this budget,
 subject to every other limit. The charge is an admission rule, not proof of actual memory use: approval
 requires evidence that it covers actual allocations and separate accounting for simultaneous nonmetadata
-RSS. The 1 GiB ceiling is not conditional on the charge's estimate being accurate.
+RSS under escalation 26. The charge alone does not establish compliance with the selected limit.
 
 **Indexed design and design gate.** Use nonunique `(project_id, position)` indexes and separate minimum
 and maximum queries. Confirm the migration number on the actual base; include first-use index construction
@@ -167,8 +167,8 @@ retained-prefix refusal behavior, and this amendment authorizes no change to sig
 
 **Qualification on one successor.** Freeze the eventual private successor's commit, tree and verified
 bundle. Verify actual catalogue allocation coverage across names, capacities, growth and phase overlap.
-Bound total per-phase RSS, including allocator, SQLite and thread costs as well as simultaneous nonmetadata
-allocations. Count byte passes and importer structure work across all phases, including restart. Exercise
+Account for total per-phase memory, including allocator, SQLite and thread costs as well as simultaneous nonmetadata
+allocations, through escalation 26 enforcement and measured Linux qualification. Count byte passes and importer structure work across all phases, including restart. Exercise
 boundary/refusal cases, ordinary retained attachments, overlapping state/Task/Run data and first migration.
 A small timing sample establishes neither work nor memory bounds.
 
@@ -254,9 +254,9 @@ argument remains conditional on bundled-build statement plans, counters and file
 measured no-scratch result.
 
 **Existing qualification and holds.** Keep escalation 19's catalogue, allocation, whole-work and
-simultaneous per-phase RSS proof obligations, including ordinary nonempty retained attachments and
+simultaneous per-phase memory coverage obligations under escalation 26, including ordinary nonempty retained attachments and
 overlapping state/Task/Run data. The checked metadata charge and expected allocation estimates do not
-prove the unconditional 1 GiB whole-process RSS bound. Preserve the million-entry cap, constant source
+establish escalation 26's selected-limit enforcement or measured default-limit RSS qualification. Preserve the million-entry cap, constant source
 passes, literal linear orch work with only SQLite's internal B-tree exception, and metadata equality,
 over-budget and overflow admission/refusal checks.
 
@@ -269,6 +269,113 @@ remain; actual-merge Linux CI, required review and merge rules still apply. Esca
 Preserve historical exits 137/130, capture refusal, fast 7227/1/14, corrected fast exit 3, observer errors
 and the unscored seed's missing counters, together with all earlier measurements and signed verdicts.
 This amendment supplies no implementation, measurement or acceptance proof and grants no new exception.
+
+## Escalation 26: owner-set import memory ceiling (2026-12-02)
+
+At 12:02 UTC on 2026-12-02 the owner answered the launch-coverage and host-library questions (MD-1
+and MD-2) with these exact words:
+
+> Instead of a hard coded limit, allow user to set an upper limit in argument and default to 1GB
+
+The owner's verification choice was:
+
+> Enforce + test (Recommended)
+
+Neither an escalation-26 option nor an earlier allocator proof was adopted. MD-1 and MD-2 are closed by
+this ruling. The following argument spelling, range and refusal details are the team's proposed contract,
+subject to independent review of this documentation head; this section records no implemented CLI or
+successful qualification. It supersedes the fixed, unconditional 1 GiB wording of escalations 15, 19 and
+25 and their verification obligations only for memory enforcement and its evidence. Historical measurements,
+failed attempts and blocked signed reviews remain evidence of their original heads and criteria.
+
+**Argument and units.** `orch import --memory-limit-bytes <BYTES>` selects the same process-wide budget
+for import, `--dry-run` and `--resume`. Omission selects 1,073,741,824 bytes (1 GiB = 1024 MiB); the owner's
+`1GB` is retained verbatim above. Accept only one nonempty ASCII decimal integer in the inclusive range
+1 through 9,223,372,036,854,775,807 bytes. Leading zeroes are allowed; signs, whitespace, fractions,
+exponents, separators, unit suffixes, zero, repeated occurrences and out-of-range values are invalid.
+Parse and convert with checked arithmetic, including conversions to platform sizes and SQLite's signed
+limit type. An unrepresentable value is invalid, never truncated, wrapped, saturated or treated as unlimited.
+An invalid argument exits 2 before destination access or planning scratch. Help must state units, range,
+default and refusal behavior. Reports must identify the selected byte limit and the limiting rule without
+exposing private input contents or unescaped paths.
+
+**Enforcement in safe orch code.** Apply the selected limit before the relevant allocation or SQLite work:
+SQLite's built-in heap limit, pre-open log admission, and checked listing metadata admission must share
+one budget with orch's live buffers, catalogue capacities, planner state and concurrent phase costs. A
+per-component cap of the entire selected amount is insufficient. Install applicable SQLite limits before
+recovery, schema/statistics loading or statements can consume their budgets. Preserve admission of both
+ordinary 4,063-frame completed replay and 4,216-frame interrupted resume at the default; a blanket log or
+database-size refusal that rejects them does not qualify. Include both locked completion and retained-prefix
+baseline reads, first-use index construction, load, finish, cleanup and failure paths. Do not substitute
+post-allocation RSS sampling, an external kill, or a timeout for orch's own enforcement.
+
+The existing 1,000,000-entry cap, `704 + 6 × name bytes` charge, 671,088,640-byte metadata maximum and
+all document/cell/input limits remain independent limits. A larger selection does not raise them. A smaller
+selection must tighten the available metadata/log/SQLite budgets after accounting for simultaneous work;
+never allocate to the fixed metadata maximum when the selected budget cannot accommodate it. Check every
+sum, product, subtraction and conversion; equality at an individual admission limit fits only when all
+other limits and shared-budget accounting fit. A syntactically valid but unachievable selection, including
+a limit too small for fixed working costs, is a resource refusal, never permission to exceed or silently
+raise the selected value. No minimum feasible value or successful import is promised for every valid value.
+
+**Write boundaries and retries.** Before any destination table or row write, inability to admit required
+work exits 2 under R112: source unchanged, no destination table/row changes, and a retained prefix
+logically identical. Only escalation-15 planning scratch and escalation-18 locked-read housekeeping retain
+their existing permissions; they do not authorize any new file write. After the first destination write,
+resource exhaustion exits 1 cleanly: roll back the active transaction, retain only complete durable units,
+leave the import unfinished, publish no pointer and keep daemon startup refused. The durable prefix must
+remain available to `--resume`, with no partially stored document and no source change. Failure reporting
+and cleanup must fit the remaining budget. An external OOM kill is not a passing enforcement outcome.
+Export import retains R115's all-or-nothing publication and no-resume rule; discard unpublished staging
+on failure rather than treating it as a resumable 1.0 prefix.
+
+Dry run uses the same selected budget and enforcement, with no destination row/table writes and only the
+existing scratch/housekeeping exceptions. Resume rechecks admission before any new write, discards and
+rebuilds planning scratch from authenticated inputs, and preserves the prefix if the new selection is too
+small. The limit is an invocation resource choice, not source identity or provenance: it may change on
+resume. Omission on resume uses the default, not a remembered prior value. Raising it does not bypass
+source authentication, schema admission, diagnostic ordering, source passes or any other refusal.
+
+**Linux qualification, not a universal launch proof.** Retire the universal pre-main/startup and per-glibc
+paper-proof requirements. Do not claim a bound on foreign code before orch controls execution or on every
+host library build. On one frozen implementation, measure the existing 18-case release matrix on the
+supported Linux image at the default: three repetitions × two fixture families × dry run, fresh write and
+retained resume. Record image identity, commit/tree, argument/default, peak whole-process RSS in bytes,
+elapsed time, exit status and successful completion for each run. Require RSS at most 1,073,741,824 bytes
+and the existing 30 s limit, except successful writing import and retained resume of the signed 48-key
+fixture have 60 s under escalation 16. Verify a nonempty unfinished prefix before every resume. Include
+successful ordinary 4,063-frame replay and 4,216-frame resume at the default. Partial-stage exit 1 proves
+neither ordinary completion nor the scored matrix. Keep the hostile-source/export cases and large-project/
+large-export measurements required by R116; no fixture or timing obligation is waived.
+
+Add lower-limit tests on that same freeze for dry run, fresh import, replay and resume: an unachievable
+pre-write limit exits 2 without logical mutation; controlled exhaustion after the write boundary exits 1
+with rollback and a durable prefix, and a subsequent adequate-limit resume completes. Exercise log admission,
+SQLite heap refusal and metadata admission separately, including checked overflow and equality/one-over
+boundaries; verify source protection, retained-prefix equality, Q2 reader logical identity and bounded
+error/cleanup paths. Cover malformed arguments, range endpoints and repeated options, omitted/default
+selection and a changed selection on resume. Record actual limits and results; these are required tests,
+not results supplied by this amendment. Review allocation/phase coverage to assess enforcement; metadata
+estimates alone and the former 0/12 proof ledger are not passing test evidence.
+
+**Safety and holds.** Escalation 17's safe built-in direction, escalation 18's narrow sidecar permission,
+escalation 25's safe built-in heap/log/read protections and the 01:33 safety decision remain binding:
+no unsafe code, custom VFS, FFI or lint relaxation; no extra snapshot scratch, source write or broader
+sidecar permission. Preserve escalation 21's eight-point hashing and complete pre-writer destination
+admission, and literal linear orch work with only SQLite's internal B-tree costs exempt. The owner ruling
+supplies no implementation, measured result, independent review or consumer/publication acceptance.
+Require the reviewed contract, scoped implementation, independent code/security dispositions and measured
+results before qualification. All other acceptance and publication holds remain; any policy beyond this
+ruling returns to the supervisor.
+
+**Delivery order for this amendment.** Freeze this docs-only proposal for independent correctness and
+importer-security review first; keep it draft until dispositions. T21 then owns argument parsing and the
+shared selected budget through dry run, native writing import, replay and resume. T23 consumes the same
+argument/budget for export import, retaining atomic publication and no resume. Implement against the
+reviewed contract; freeze the implementation before independent code/security dispositions and the
+supported-Linux default matrix plus lower-limit checks. Pass those exact-head artifacts through the
+existing acceptance chain before releasing any consumer or publication hold. This plan grants no product
+edit or new policy beyond the owner ruling.
 
 ## Design
 
@@ -396,7 +503,7 @@ separate slices. The v1 runtime stays active.
 | T19 | Attention queue with its two kinds; the disk floor | R81 to R85, R131 | `crates/orch-engine/src/attention*`, `crates/orch-engine/src/disk_floor*`, `crates/orch-cli/` | T15, T17 | `cargo test -p orch-engine --test attention --test disk_floor`; `cargo test -p orch-cli --test attention` | 18 |
 | T20 | Usage for every run, with the model and the agent CLI version | R86, R87 | `crates/orch-engine/src/orchestrator/`, `crates/orch-infra/src/adapters/` | T12 | `cargo test -p orch-engine --test usage` | 19 |
 | T21a | The seeded fixture generator split out of T21 as a preparatory slice: `cargo xtask fixture-gen` scripts the real 1.0 file backend in a private temporary directory from a fixed seed, with a deterministic clock and ids; `--check` compares exact file sets and bytes with the checked-in `fixtures/storage/generated/` and changes nothing. One small scenario is checked in; large corpora for R66 and the importer's results stay in T21 | R90 | `xtask/src/fixture_gen*`, `xtask/src/main.rs`, `xtask/Cargo.toml`, `xtask/src/crate_graph.rs`, `xtask/tests/fixture_gen.rs`, `fixtures/storage/generated/` | T2 | `cargo xtask fixture-gen --check`; `cargo test -p xtask --test fixture_gen` | 20 (first slice) |
-| T21 | `orch import` from a 1.0 directory: dry run, bounds, resume; the source read by listing through the confined-directory module, the id rule, and nothing done outside the database except the native Run planning scratch permitted by "Escalation 15: native Run planning and R116 (2026-11-30)" and the destination-read housekeeping of "Escalation 18: locked destination reads (2026-12-01)"; the seeded fixture generator's further scenarios (T21a owns `xtask/src/fixture_gen.rs` and its first scenario; T21 extends it) and the hand-written hostile-source corpus (links, special files, traversal-shaped ids and names, a live canary process, a canary child left in the process group of a leader that has gone, two task ids that differ only in case, and a workspace with a canary under another spelling of a task's id). The check, before the first destination write, that no two task ids of the source have one fold key and that no name listed in `workspaces/` folds onto a task's id without being it; `workspaces/` is listed for its names alone. The catalogue rewrite and qualification of "Escalation 19: importer work and metadata admission (2026-12-01)", including its preflight metadata charge and unchanged million-entry and RSS limits. The source-budget pass of the spec's "Import bounds": every document measured for bytes, depth, nodes, aliases, expansion and tags before anything is built from it, on 1.0's own guarded reader (`orch_core::definition_yaml`) where that already holds the limit; event lines read as a bounded stream; the check of the whole source before the first destination write, subject to the escalation 15 scratch terms and proof obligations; and the hostile-document corpus (the review's depth and alias documents, merge-key bombs, tags, each limit and one over), run in a child process under a time and a memory ceiling. The six cases of `config.yml` and the classes of an `_index.json` that the spec's "Import rules" tabulate, with the statements of what 1.0 did with a refused file and the vectors C-V1 to C-V14 and X-V1 to X-V14 as tests; neither path gets a caller before the owner has merged the contract text that carries them ("T21 config and index contract") | R64 to R70, R90, R99, R103 to R105, R109 to R112, R116 (a 1.0 source), R117 (a 1.0 source), R119, R121 (the record), R122, R123, R125, R97 (imported text over 64 KiB) | `crates/orch-infra/src/import/`, `crates/orch-cli/src/commands/import*`, `xtask/src/fixture_gen.rs`, `fixtures/storage/`, `crates/orch-infra/tests/source_budget.rs`, `crates/orch-cli/tests/import_hostile.rs` | T10, T11, T2 | `cargo test -p orch-cli --test import --test import_hostile`; `cargo test -p orch-infra --test source_budget`; `cargo xtask fixture-gen --check` | 20 |
+| T21 | `orch import` from a 1.0 directory: dry run, bounds, resume; escalation 26 selected-memory argument, checked parsing, shared-budget enforcement and lower-limit/default Linux tests; the source read by listing through the confined-directory module, the id rule, and nothing done outside the database except the native Run planning scratch permitted by "Escalation 15: native Run planning and R116 (2026-11-30)" and the destination-read housekeeping of "Escalation 18: locked destination reads (2026-12-01)"; the seeded fixture generator's further scenarios (T21a owns `xtask/src/fixture_gen.rs` and its first scenario; T21 extends it) and the hand-written hostile-source corpus (links, special files, traversal-shaped ids and names, a live canary process, a canary child left in the process group of a leader that has gone, two task ids that differ only in case, and a workspace with a canary under another spelling of a task's id). The check, before the first destination write, that no two task ids of the source have one fold key and that no name listed in `workspaces/` folds onto a task's id without being it; `workspaces/` is listed for its names alone. The catalogue rewrite and qualification of "Escalation 19: importer work and metadata admission (2026-12-01)", including its preflight metadata charge and unchanged million-entry limit, with memory governed by escalation 26. The source-budget pass of the spec's "Import bounds": every document measured for bytes, depth, nodes, aliases, expansion and tags before anything is built from it, on 1.0's own guarded reader (`orch_core::definition_yaml`) where that already holds the limit; event lines read as a bounded stream; the check of the whole source before the first destination write, subject to the escalation 15 scratch terms and proof obligations; and the hostile-document corpus (the review's depth and alias documents, merge-key bombs, tags, each limit and one over), run in a child process under a time and a memory ceiling. The six cases of `config.yml` and the classes of an `_index.json` that the spec's "Import rules" tabulate, with the statements of what 1.0 did with a refused file and the vectors C-V1 to C-V14 and X-V1 to X-V14 as tests; neither path gets a caller before the owner has merged the contract text that carries them ("T21 config and index contract") | R64 to R70, R90, R99, R103 to R105, R109 to R112, R116 (a 1.0 source), R117 (a 1.0 source), R119, R121 (the record), R122, R123, R125, R97 (imported text over 64 KiB) | `crates/orch-infra/src/import/`, `crates/orch-cli/src/commands/import*`, `xtask/src/fixture_gen.rs`, `fixtures/storage/`, `crates/orch-infra/tests/source_budget.rs`, `crates/orch-cli/tests/import_hostile.rs` | T10, T11, T2 | `cargo test -p orch-cli --test import --test import_hostile`; `cargo test -p orch-infra --test source_budget`; `cargo xtask fixture-gen --check` | 20 |
 | T22 | `orch db` with the daemon running: status, verify (including that every `task_epochs.next_epoch` is at least 1), query, prune | R72 to R74, R79, R121 (status), R130 | `crates/orch-daemon/src/ops/`, `crates/orch-cli/src/commands/db*` | T10, T16, T17 | `cargo test -p orch-cli --test db_commands` | 21 |
 | T23 | Backup, restore, vacuum, export, and import from an export file; a backup is written and read through the confined-directory module, its manifest's names are checked against the layout and never opened, and an export's names, ids and paths are stored as data. Before an export's database is published and before a restore changes anything, the check of the spec's R117: no two task ids of one fold key, no directory in the project's `workspaces/` that the tasks brought may not own, and a backup's database refused when it lacks the index. The export format of the spec's "Import bounds" (blob bytes in chunks, a manifest, tables only) and its hostile reader: the header checked before SQLite opens the file, a read-only immutable connection with the schema untrusted, triggers, views and extensions off, run-time limits, a heap limit, an authorizer and a progress handler, `quick_check` first, the schema compared and never adopted, rows copied by fixed statements into a database built by the product's own migrations under a scratch name and published by a rename; and the hostile-export corpus, made by altering the bytes of an export the product wrote, run in a child process under the same ceilings. A restore replaces the state as the spec's R138 says: the whole state staged under a scratch name with its new lineage and generation and its leases ended, a synced marker, renames in a fixed order, `--continue` and `--abandon`, a refusal to start anything while the marker exists, and a check of free space that counts the backup; tested by stopping a child at every step | R75 to R80, R100, R108, R101 and R102 (backups), R105 and R107 (export), R113 to R115, R116 (an export), R67 (no resume for an export), R117 (an export, a restore), R124 (restoring the copy), R125 (an export), R132 (a restore), R133 (the confirmation), R138 | `crates/orch-infra/src/sqlite/backup*`, `crates/orch-infra/src/import/export*`, `crates/orch-cli/src/commands/db*`, `crates/orch-cli/tests/export_hostile.rs` (the `limits` and `hooks` features of `rusqlite` that this task uses are on since T9, ADR 0017 decision 19) | T21, T22 | `cargo test -p orch-cli --test db_backup_restore --test db_export_import --test export_hostile --test restore_fencing --test db_offline`; `./xtask/gate.sh full` (security-relevant) | 22 |
 
@@ -2859,10 +2966,10 @@ PR 323, PR 324 and PR 326 as the way the work lands, this note supersedes the la
   exists, so every path is pending implementation in T12 and T13. The claim, fill and removal vectors WV1 to WV32 of the spec's "Claiming, filling and removing a task's directory" are tested by T12 (W2 and W3) in the same way, each with its canary, and each says which of its paths ran.
 - Hostile input (spec R109 to R116): the vectors of the spec's "Import bounds" are tested as written, each
   limit at its value and at one over. T21 owns the documents of a 1.0 source and T23 the export files. Every
-  entry runs in a child process and must end with its stated refusal within 30 s and at most 1 GiB (1024 MiB) peak resident memory (R116, amended through 2026-12-01), with
+  entry runs in a child process and must end with its stated refusal within 30 s and with measured peak RSS at most the default 1 GiB under escalation 26 (R116, amended through 2026-12-02), with
   the source byte-identical and the destination as the spec says for that refusal. The product's own export
   must pass under the same limits that refuse the hostile ones. The escalation 15 section above also requires
-  the scratch lifecycle and failure checks, whole-process bounds and a linear importer-work proof as qualified by escalation 19, including
+  the scratch lifecycle and failure checks, escalation 26 enforcement/measurement coverage and a linear importer-work proof as qualified by escalation 19, including
   long common prefixes and comparator work; neither measurements nor this plan supply that proof. The
   escalation 16 exception above requires successful complete write and retained resume within 60 s only on
   its 48-key synthetic native Run fixture; dry run and every other case retain their prior criteria. Partial-stage
