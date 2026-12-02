@@ -288,6 +288,10 @@ successful qualification. It supersedes the fixed, unconditional 1 GiB wording o
 25 and their verification obligations only for memory enforcement and its evidence. Historical measurements,
 failed attempts and blocked signed reviews remain evidence of their original heads and criteria.
 
+The CLI/JSON and verification decision is recorded in
+[ADR 0026](../decisions/0026-owner-selected-import-memory.md); prior ADRs remain in force except for
+the specific memory terms amended here.
+
 **Argument and units.** `orch import --memory-limit-bytes <BYTES>` selects the same process-wide budget
 for import, `--dry-run` and `--resume`. Omission selects 1,073,741,824 bytes (1 GiB = 1024 MiB); the owner's
 `1GB` is retained verbatim above. Accept only one nonempty ASCII decimal integer in the inclusive range
@@ -299,10 +303,38 @@ An invalid argument exits 2 before destination access or planning scratch. Help 
 default and refusal behavior. Reports must identify the selected byte limit and the limiting rule without
 exposing private input contents or unescaped paths.
 
+**Memory-refusal JSON.** Use the stable `rule` value `memory_budget` for refusal of the selected
+shared budget, in dry run, native import/resume and export import, including before any source item exists.
+`limit` is the selected byte count as a JSON integer. `observed` is a decimal byte-count string (matching
+the report's existing string field): the checked total of simultaneously live/reserved charges and the
+additional charge that could not be admitted, including reporting/cleanup reserves. It measures required
+accounted bytes, not document size or sampled RSS. When checked arithmetic overflows or a SQLite heap
+refusal supplies no trustworthy requested byte count, `observed` is JSON `null`; do not fabricate a number,
+wrap it or label the selected limit as observed usage. Include `mechanism`, one of `fixed`, `log`,
+`sqlite_heap`, `metadata`, or `orch` (other orch buffers/planner costs), and `phase`, either `pre_write`
+or `post_write`, relative to the first destination table/row write of this invocation. `path` is the
+escaped, bounded project-relative source path only when one item is implicated; otherwise it is the
+empty string, including fixed costs before any source item, aggregate metadata or process-wide heap
+refusal. The empty string is a process-level sentinel, never an absolute path or an invented filename.
+For an export this resource rule also overrides the ordinary task-id path convention when no task is
+implicated. Existing source/schema checks and their diagnostic ordering are unchanged.
+
+Reserve bounded reporting/cleanup capacity before admitting work; stream diagnostics without collecting
+an unbounded list or rereading input. Keep the existing first-1,000/count-of-rest bound, escape and bound
+any source path, and use only the fixed fields above and bounded static detail for this resource error.
+Never copy document contents, SQL, private absolute paths or arbitrary library error text into it. Retain
+capacity for the terminal memory diagnostic even when earlier findings fill the list (count an omitted
+entry in the remainder). Reporting and cleanup share the selected budget; they cannot allocate another
+full budget on failure. Emit the same resource fields before writes (exit 2, including dry run) and after
+writes (exit 1 after rollback); a post-write stop is not a successful dry-run refusal or completion.
+The following write-boundary rules still govern native durable prefixes and export staging cleanup.
+
 **Enforcement in safe orch code.** Apply the selected limit before the relevant allocation or SQLite work:
 SQLite's built-in heap limit, pre-open log admission, and checked listing metadata admission must share
 one budget with orch's live buffers, catalogue capacities, planner state and concurrent phase costs. A
-per-component cap of the entire selected amount is insufficient. Install applicable SQLite limits before
+per-component cap of the entire selected amount is insufficient. Export SQLite heap is capped by both
+268,435,456 bytes and the remaining shared budget, as the export table specifies; a zero remainder
+refuses rather than installing an unlimited sentinel. Install applicable SQLite limits before
 recovery, schema/statistics loading or statements can consume their budgets. Preserve admission of both
 ordinary 4,063-frame completed replay and 4,216-frame interrupted resume at the default; a blanket log or
 database-size refusal that rejects them does not qualify. Include both locked completion and retained-prefix
@@ -353,8 +385,11 @@ pre-write limit exits 2 without logical mutation; controlled exhaustion after th
 with rollback and a durable prefix, and a subsequent adequate-limit resume completes. Exercise log admission,
 SQLite heap refusal and metadata admission separately, including checked overflow and equality/one-over
 boundaries; verify source protection, retained-prefix equality, Q2 reader logical identity and bounded
-error/cleanup paths. Cover malformed arguments, range endpoints and repeated options, omitted/default
-selection and a changed selection on resume. Record actual limits and results; these are required tests,
+error/cleanup paths. Assert `memory_budget`, selected `limit`, byte-string/null `observed`, the
+exact `mechanism` and `phase`, and the source path or empty sentinel. Include fixed-cost refusal before
+any source item, aggregate metadata, opaque heap failure, checked overflow and a full diagnostic list;
+check escaping, bounded private output and matching exit/write behavior. Cover malformed arguments,
+range endpoints and repeated options, omitted/default selection and a changed selection on resume. Record actual limits and results; these are required tests,
 not results supplied by this amendment. Review allocation/phase coverage to assess enforcement; metadata
 estimates alone and the former 0/12 proof ledger are not passing test evidence.
 
