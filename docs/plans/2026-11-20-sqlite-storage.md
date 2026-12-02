@@ -412,6 +412,103 @@ supported-Linux default matrix plus lower-limit checks. Pass those exact-head ar
 existing acceptance chain before releasing any consumer or publication hold. This plan grants no product
 edit or new policy beyond the owner ruling.
 
+## Escalation 29: destination blob observation during recovery (2026-12-02)
+
+At 15:51 UTC on 2026-12-02, answering escalation 29, the owner selected verbatim:
+
+> 1: Check at fixed points (Recommended)
+
+This ruling covers destination blob-backed entity payloads and retry errors during R116 recovery.
+It answers the observation-timing choice only. It qualifies the earlier signed destination refusal
+schedule, including escalation 19's no-change wording, only for these external destination-file
+observations. It leaves the accepted input domain and literal linear-work requirement for the isolated
+import path intact; no quadratic-work exception is granted.
+
+**Destination observation schedule.** Observe these bytes at:
+
+| Point | Required destination observation |
+|---|---|
+| W0 | First full validation of state. |
+| W1 | First state check after intervening work. If no work intervened after W0, no extra W1 scan is required. |
+| W2 | The state-loop check that observes completion, after the last state step; always cold. |
+| W3 | The final completion transaction; always cold. |
+
+Any invalidation requires cold validation before reuse. This is the destination schedule; it neither
+replaces nor adds passes to X-2's eight source-byte observations. A counter that observes SQLite writes
+cannot authenticate an external blob file. Keep owner/path/marker checks, one writer-connection
+incarnation, a pinned immutable plan, adjacent job numbering, in-transaction SQLite data-version and
+total-change checks, charged offsets and the 1,000-change transaction bound. Take the witness before
+work and install it only after confirmed commit. Intervening jobs, overflow, replacement, rollback
+and uncertain receipts invalidate reuse; completion stays cold. Do not infer correctness from a reset
+counter on a replacement connection.
+
+**Accepted residuals and failure boundaries.** Persistent destination damage may permit more groups,
+retries and state totals to commit before detection than the previous repeated observations allowed.
+W2 refusal prevents subsequent event, attachment and project-record work on that invocation. If damage
+occurs later, event and attachment writes and a project record may already exist when W3 refuses the
+completion transaction. The failure path drains storage and drops handles without retracting the
+record. The unfinished destination can remain discoverable through that record where applicable;
+this invocation publishes no project pointer. Do not claim that prior commits or the record are undone.
+A transient change restored between observations may escape detection. First full validation on resume
+still rejects persistent damage. Raw database/WAL damage outside SQLite locking has cache-dependent
+visibility even under the old schedule; this ruling supplies no stronger raw-file detection guarantee.
+
+**Independent conditions and scope.** The owner choice is not native admission or a ledger/codec
+implementation approval. Either independent correctness or security block can prevent native admission.
+Preserve the signed D15 conditions: committed recovery consumes the verified stored handle; proof bytes
+follow stored order even when maps compare equal; retain AC3/4/7/9/12, serializer/normalization equivalence,
+the batch catalogue, import-call reachability and differential vectors. Parser scratch, typed shells,
+transient growth and all simultaneously live allocations still need defensible bounds (S1). Guard
+ownership through return, move, clone, errors and destruction (S2), import-only emission using the
+ordinary encoder and the retained 1 GiB plain-open import budget/latch (S3), and equal presence,
+cardinality, uniqueness, values and exhaustion (S4) remain obligations. Budget refusal may precede
+later corruption; no new diagnostic-order equivalence is inferred.
+
+Require the full transitive read/write and clock-predicate induction (VC-1/2), plan/constructor and
+replacement coverage (VC-3/4), pinned runtime choices and eventual P-1/L40 evidence. Enumerate every
+dependency. Explicitly check any own-write affecting an earlier predicate and recalculate work; a shadow
+oracle alone is insufficient. Cold checks filter in original plan order, including interleaved
+owner-constructed plans; offsets may serve counts and current-group access without narrowing inputs.
+
+Count the entire invocation: nested native old-row verification, Task original/final hydration and both
+encodings, retries, serialization, key bytes and facade/source operations in L1–L4. A bounded cold-walk
+count assumes adjacent jobs in an isolated import. Unlimited invalidations can force repeated cold
+scans; fail-to-cold establishes no uniform linear-work bound for that case. B retains deterministic,
+charged StatePlan lookup and preflight costs (LD-3); A consumes the proved interface. Byte-identical
+streamed state-digest accounting remains with the existing allocation line (LD-4). C/Q3 retains X-2's
+eight-point schedule and facade comparisons (LD-5). Whole-import linearity remains unproved.
+
+The owner's two-hour proof limit stands; this amendment commissions no new experiment or proof
+campaign. Escalation 28 still reserves the typed Agent and RunEvent hash exceptions: no staged exception,
+entry cap, new refusal or test-based work waiver is authorized here. The two facade comparisons and
+repeated preflight construction still require individual dispositions. Preserve the existing source
+limits, X-2 source authentication/refusal rules, escalation 26 memory contract, historical failures
+and cancellations, and the separate full-A gates: actual affirmative native and six-family decisions
+and independently verified exact allocation admission explicitly naming full A. Option C admitted only
+the original allocation owner on its named tree for remaining in-scope allocations; the directory repair
+remains held. B/C require lead-verified positive A; D requires actual positive A/B/C and applied cleanup;
+qualification requires D's verified executable. RSS, replay/recovery, Team staging, T23, live-copy,
+acceptance and publication keep their gates. This documentation supplies no implementation or
+qualification result and releases no hold.
+
+**Required verification on one frozen successor (Linux).** These are obligations, not completed tests.
+Record the exact commit/tree, observation trace and destination checkpoint for each case:
+
+| Check | Evidence required |
+|---|---|
+| E29-1: schedule and invalidation | Trace W0, conditional W1, unconditional cold W2/W3; exercise intervening jobs, overflow, writer replacement, rollback and uncertain receipts, showing cold validation before reuse and installation only after confirmed commit. |
+| E29-2: persistent damage before W2 | Separately alter/remove a committed entity payload and a retry-error blob after an observation. Record permitted additional group/retry/state-total commits and exit 1 at the next applicable observation; verify no subsequent event, attachment or project-record work on that invocation after W2 refuses. |
+| E29-3: persistent damage after W2 | Exercise entity and retry-error blobs before W3; verify W3 refusal, unfinished state, drained storage and dropped handles, no project pointer, and the actual event/attachment rows and project record already present. Verify that cleanup does not retract the record and that discoverability through it is reported where applicable. |
+| E29-4: transient damage and resume | Demonstrate the accepted missed observation when bytes are restored between checks; separately show that persistent damage is rejected at resume's first full validation. Record the prefix rather than claim rollback of earlier commits. |
+| E29-5: independent proof and work | Close VC-1–4 and the retained codec/allocation conditions independently, retain P-1/L40 and differential evidence, and account for L1–L4 over the whole isolated invocation. Include original/interleaved plan order and simultaneous-fault refusal ordering. Keep repeated-invalidation costs explicit; do not substitute timing or a shadow oracle for induction. |
+
+Review the exact frozen documentation head independently for correctness and security. The controller
+must resolve both verdicts and dispositions before native adjudication; either block prevents admission.
+The two-hour proof limit and separate full-A/qualification gates above still apply. Existing R116
+30/60-second limits, escalation 26 selected-memory enforcement and default-limit Linux RSS matrix,
+escalation 18 Q2 logical-equality/refusal checks and independent Q3 disposition remain due; these new
+checks neither replace nor pass them.
+
 ## Design
 
 **Shape of the work: change the port first, the backend second, the default last.**
@@ -538,7 +635,7 @@ separate slices. The v1 runtime stays active.
 | T19 | Attention queue with its two kinds; the disk floor | R81 to R85, R131 | `crates/orch-engine/src/attention*`, `crates/orch-engine/src/disk_floor*`, `crates/orch-cli/` | T15, T17 | `cargo test -p orch-engine --test attention --test disk_floor`; `cargo test -p orch-cli --test attention` | 18 |
 | T20 | Usage for every run, with the model and the agent CLI version | R86, R87 | `crates/orch-engine/src/orchestrator/`, `crates/orch-infra/src/adapters/` | T12 | `cargo test -p orch-engine --test usage` | 19 |
 | T21a | The seeded fixture generator split out of T21 as a preparatory slice: `cargo xtask fixture-gen` scripts the real 1.0 file backend in a private temporary directory from a fixed seed, with a deterministic clock and ids; `--check` compares exact file sets and bytes with the checked-in `fixtures/storage/generated/` and changes nothing. One small scenario is checked in; large corpora for R66 and the importer's results stay in T21 | R90 | `xtask/src/fixture_gen*`, `xtask/src/main.rs`, `xtask/Cargo.toml`, `xtask/src/crate_graph.rs`, `xtask/tests/fixture_gen.rs`, `fixtures/storage/generated/` | T2 | `cargo xtask fixture-gen --check`; `cargo test -p xtask --test fixture_gen` | 20 (first slice) |
-| T21 | `orch import` from a 1.0 directory: dry run, bounds, resume; escalation 26 selected-memory argument, checked parsing, shared-budget enforcement and lower-limit/default Linux tests; the source read by listing through the confined-directory module, the id rule, and nothing done outside the database except the native Run planning scratch permitted by "Escalation 15: native Run planning and R116 (2026-11-30)" and the destination-read housekeeping of "Escalation 18: locked destination reads (2026-12-01)"; the seeded fixture generator's further scenarios (T21a owns `xtask/src/fixture_gen.rs` and its first scenario; T21 extends it) and the hand-written hostile-source corpus (links, special files, traversal-shaped ids and names, a live canary process, a canary child left in the process group of a leader that has gone, two task ids that differ only in case, and a workspace with a canary under another spelling of a task's id). The check, before the first destination write, that no two task ids of the source have one fold key and that no name listed in `workspaces/` folds onto a task's id without being it; `workspaces/` is listed for its names alone. The catalogue rewrite and qualification of "Escalation 19: importer work and metadata admission (2026-12-01)", including its preflight metadata charge and unchanged million-entry limit, with memory governed by escalation 26. The source-budget pass of the spec's "Import bounds": every document measured for bytes, depth, nodes, aliases, expansion and tags before anything is built from it, on 1.0's own guarded reader (`orch_core::definition_yaml`) where that already holds the limit; event lines read as a bounded stream; the check of the whole source before the first destination write, subject to the escalation 15 scratch terms and proof obligations; and the hostile-document corpus (the review's depth and alias documents, merge-key bombs, tags, each limit and one over), run in a child process under a time and a memory ceiling. The six cases of `config.yml` and the classes of an `_index.json` that the spec's "Import rules" tabulate, with the statements of what 1.0 did with a refused file and the vectors C-V1 to C-V14 and X-V1 to X-V14 as tests; neither path gets a caller before the owner has merged the contract text that carries them ("T21 config and index contract") | R64 to R70, R90, R99, R103 to R105, R109 to R112, R116 (a 1.0 source), R117 (a 1.0 source), R119, R121 (the record), R122, R123, R125, R97 (imported text over 64 KiB) | `crates/orch-infra/src/import/`, `crates/orch-cli/src/commands/import*`, `xtask/src/fixture_gen.rs`, `fixtures/storage/`, `crates/orch-infra/tests/source_budget.rs`, `crates/orch-cli/tests/import_hostile.rs` | T10, T11, T2 | `cargo test -p orch-cli --test import --test import_hostile`; `cargo test -p orch-infra --test source_budget`; `cargo xtask fixture-gen --check` | 20 |
+| T21 | `orch import` from a 1.0 directory: dry run, bounds, resume; escalation 26 selected-memory argument, checked parsing, shared-budget enforcement and lower-limit/default Linux tests; escalation 29 destination observations, accepted residuals and E29-1–5 verification without releasing native/full-A holds; the source read by listing through the confined-directory module, the id rule, and nothing done outside the database except the native Run planning scratch permitted by "Escalation 15: native Run planning and R116 (2026-11-30)" and the destination-read housekeeping of "Escalation 18: locked destination reads (2026-12-01)"; the seeded fixture generator's further scenarios (T21a owns `xtask/src/fixture_gen.rs` and its first scenario; T21 extends it) and the hand-written hostile-source corpus (links, special files, traversal-shaped ids and names, a live canary process, a canary child left in the process group of a leader that has gone, two task ids that differ only in case, and a workspace with a canary under another spelling of a task's id). The check, before the first destination write, that no two task ids of the source have one fold key and that no name listed in `workspaces/` folds onto a task's id without being it; `workspaces/` is listed for its names alone. The catalogue rewrite and qualification of "Escalation 19: importer work and metadata admission (2026-12-01)", including its preflight metadata charge and unchanged million-entry limit, with memory governed by escalation 26. The source-budget pass of the spec's "Import bounds": every document measured for bytes, depth, nodes, aliases, expansion and tags before anything is built from it, on 1.0's own guarded reader (`orch_core::definition_yaml`) where that already holds the limit; event lines read as a bounded stream; the check of the whole source before the first destination write, subject to the escalation 15 scratch terms and proof obligations; and the hostile-document corpus (the review's depth and alias documents, merge-key bombs, tags, each limit and one over), run in a child process under a time and a memory ceiling. The six cases of `config.yml` and the classes of an `_index.json` that the spec's "Import rules" tabulate, with the statements of what 1.0 did with a refused file and the vectors C-V1 to C-V14 and X-V1 to X-V14 as tests; neither path gets a caller before the owner has merged the contract text that carries them ("T21 config and index contract") | R64 to R70, R90, R99, R103 to R105, R109 to R112, R116 (a 1.0 source), R117 (a 1.0 source), R119, R121 (the record), R122, R123, R125, R97 (imported text over 64 KiB) | `crates/orch-infra/src/import/`, `crates/orch-cli/src/commands/import*`, `xtask/src/fixture_gen.rs`, `fixtures/storage/`, `crates/orch-infra/tests/source_budget.rs`, `crates/orch-cli/tests/import_hostile.rs` | T10, T11, T2 | `cargo test -p orch-cli --test import --test import_hostile`; `cargo test -p orch-infra --test source_budget`; `cargo xtask fixture-gen --check` | 20 |
 | T22 | `orch db` with the daemon running: status, verify (including that every `task_epochs.next_epoch` is at least 1), query, prune | R72 to R74, R79, R121 (status), R130 | `crates/orch-daemon/src/ops/`, `crates/orch-cli/src/commands/db*` | T10, T16, T17 | `cargo test -p orch-cli --test db_commands` | 21 |
 | T23 | Backup, restore, vacuum, export, and import from an export file; a backup is written and read through the confined-directory module, its manifest's names are checked against the layout and never opened, and an export's names, ids and paths are stored as data. Before an export's database is published and before a restore changes anything, the check of the spec's R117: no two task ids of one fold key, no directory in the project's `workspaces/` that the tasks brought may not own, and a backup's database refused when it lacks the index. The export format of the spec's "Import bounds" (blob bytes in chunks, a manifest, tables only) and its hostile reader: the header checked before SQLite opens the file, a read-only immutable connection with the schema untrusted, triggers, views and extensions off, run-time limits, a heap limit, an authorizer and a progress handler, `quick_check` first, the schema compared and never adopted, rows copied by fixed statements into a database built by the product's own migrations under a scratch name and published by a rename; and the hostile-export corpus, made by altering the bytes of an export the product wrote, run in a child process under the same ceilings. A restore replaces the state as the spec's R138 says: the whole state staged under a scratch name with its new lineage and generation and its leases ended, a synced marker, renames in a fixed order, `--continue` and `--abandon`, a refusal to start anything while the marker exists, and a check of free space that counts the backup; tested by stopping a child at every step | R75 to R80, R100, R108, R101 and R102 (backups), R105 and R107 (export), R113 to R115, R116 (an export), R67 (no resume for an export), R117 (an export, a restore), R124 (restoring the copy), R125 (an export), R132 (a restore), R133 (the confirmation), R138 | `crates/orch-infra/src/sqlite/backup*`, `crates/orch-infra/src/import/export*`, `crates/orch-cli/src/commands/db*`, `crates/orch-cli/tests/export_hostile.rs` (the `limits` and `hooks` features of `rusqlite` that this task uses are on since T9, ADR 0017 decision 19) | T21, T22 | `cargo test -p orch-cli --test db_backup_restore --test db_export_import --test export_hostile --test restore_fencing --test db_offline`; `./xtask/gate.sh full` (security-relevant) | 22 |
 
