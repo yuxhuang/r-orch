@@ -8971,6 +8971,145 @@ What these rules do not do: they do not make SQLite's own reading of a hostile f
 has proved. The settings above are the ones SQLite documents for a file from elsewhere, and the library's
 C code is trusted to keep to them.
 
+### Signed importer decisions through 3 December 2026
+
+These decisions amend R112 and R116 for Task staging, attachment imports and SQL work across native
+recovery and the six-family importer. They record policy and required qualification, not an implemented
+optimization or a passing gate. They do not replace the separate destination-recovery observation schedule.
+
+**Fixed attachment checks.** On 2 December the owner selected:
+
+> A1: Check at fixed points (Recommended)
+
+Check the Task declaration at the first attachment in a consecutive run, after invalidation and at
+completion. Reuse between checks requires a confirmed read for the same key and a valid adjacency and
+SQLite witness. If Task payload bytes change behind SQLite, later attachments may commit before
+completion refuses. Those commits survive; the invocation publishes no pointer on refusal. A cold
+resume checks persistent damage. Another fault can be reported first. Restoring the bytes, including by
+publishing an attachment with identical bytes and hash, may let completion succeed without reporting
+that earlier damage. These are accepted outcomes, not permission to omit a fixed check.
+
+Under owner delegation, the supervisor retained every Task staging check and kept staging held. Preserve
+whole-plan, staging, seal and registration checks, including immediate encoding or ordinal refusal when
+a direct caller supplies a different Task under the same byte key, even if seal never runs. Staging needs
+a design satisfying both that refusal behavior and literal linear work, or a separate owner decision.
+
+Under the same delegation, count every SQL table row or index entry visited across native recovery and
+all six families, including both Task and Task-manifest staging counts, position minima/maxima, retries,
+resume and invalidation. Only the existing exemption for SQLite's internal B-tree seek descent applies.
+A query returning one aggregate value may still scan a growing table. A position index alone proves
+neither bounded counts nor combined minimum/maximum work. No named scan exemption was selected. Closure
+requires the actual queries, plans and call counts and a literal whole-invocation work argument.
+
+**Attachment reuse and terminal state.** These qualifications govern the proposed retained entry; they
+are requirements for a future admitted implementation. An invocation boundary performs no slot operation.
+Completion clears the entry as its closure's first action, before statements, reservations or reads,
+on success and refusal alike. A completion submitted but never executed clears nothing. Store a new
+entry unconfirmed as the attachment closure's last action; only matching confirmation after an
+`Ok` and committed receipt makes it usable. Confirmation or discard of an old token cannot revive or
+erase a replacement. Invalidation, abandonment and return do not release a retained payload's charge;
+destroy the payload before releasing its reservation.
+
+Classify the terminal state from the final effective slot actions and witness events, in their actual
+execution order. Completion leaves an empty terminal slot only while no later effective operation
+replaces that result. A subsequent successful attachment can take the empty slot, perform a cold read,
+store, commit and confirm a new entry. At return that replacement may be eligible for warm reuse.
+An entry invalidated after its attachment execution stays cold unless a later attachment replaces it;
+a late confirmation does not repair its witness. A confirmed terminal entry with a live witness can
+serve the next adjacent fresh same-key execution only when all reuse predicates pass. An empty or
+unconfirmed entry cannot.
+
+A terminal clear guarantees only that the immediate next fresh decision is cold, absent intervening
+replacement. Healthy same-key jobs can then be cold followed by warm; it is incorrect to require every
+later job in that invocation to be cold. A persistently failing Task still refuses at its first full
+read if reached; earlier phases or other faults can refuse first. Actual facade endpoints, project-record
+writes, retained storage on resume and intervening writer jobs require their own trace evidence.
+
+Count executions separately from submissions. For one common reporting window let `x(s)` be the number
+of executions of submission `s`, and `P = {s | x(s) >= 1}`. Then executions are `sum_s x(s)` and
+re-executions are `sum_(s in P) (x(s) - 1) = sum_s x(s) - |P|`. A never-executed submission contributes
+zero to both. Mark one initial execution only if an attachment actually executes. Record every execution,
+including nonfresh and repeated executions, and charge every actual cold Task read. Merely counting
+reruns, or observing none in a finite run, does not prove that a closure can never execute twice.
+
+The general read-work account is the sum of actual cold-read costs. A product of cold-read count and
+Task size is diagnostic, not a literal linear-work proof. A conditional at-most-one-read-per-Task claim
+requires every isolation, ordering, witness, await, no-re-execution and stop-on-refusal premise on the
+actual trace. Initial slot contents remain unrestricted. Keep all invalidation and overlapping-call
+cases in the general account; no policy acceptance establishes these premises.
+
+**Additional accepted observation outcomes.** On 2 December the owner accepted the project-record,
+access-only and raw-page observation cases. On 3 December the owner separately accepted SQLite Task-read
+errors and omitted Memory refusal. Their exact scopes are:
+
+| Case | Accepted outcome and retained boundary |
+|---|---|
+| Durable project record | After a warm attachment that a fresh Task read would have refused, the facade may write the project record. Later completion refusal leaves that record and earlier attachment commits durable, with no invocation pointer. Actual content, discovery and resume behavior still require evidence; no added pre-record Task read is authorized. |
+| Access-only fault | With unchanged bytes and SQL, access or I/O failure on the Task read may surface only at a later cold observation, after more attachment writes, or another error may surface first. If access returns before completion, silent success and pointer publication are permitted. A warm job can still fail on its own I/O, SQL, reservation or earlier check. |
+| Cursor and raw-page damage | Cursor traversal replacing repeated aggregates may delay or miss raw database/WAL damage introduced outside SQLite locking. This acceptance covers the proposed cursor form. Compare on-path and off-path damage and actual reporting or non-observation against the baseline. A separate indexed-seek form still awaits express off-path-damage disposition with its forward-migration decision. No work exemption, schema change or implementation admission follows. |
+| SQLite Task-read error | With unchanged bytes and SQL, omitting the read may delay a database/WAL I/O or resource error until the next cold read. The warm job's own SQL can fail first with another error. If the fault clears before observation, completion may succeed and publish the pointer silently. A fresh read refuses only if attempted during the fault. Accept the durable attachment prefix and possible project record; withhold the pointer on completion refusal. Changed page contents are excluded from this particular acceptance. |
+| Omitted Memory refusal | Relative to the signed cold design, a competing reservation may leave too little budget for the next Task read. A warm job skips that read and reservation and may commit. Persistent shortage can latch Memory at the next applicable fixed check; recovery before observation may permit silent completion and pointer publication. Accept the durable attachment prefix and possible project record; withhold the pointer on completion refusal. Every actual allocation still needs advance reservation within budget. |
+
+Distinguish intended calls, attempted calls and actual closure executions. If a caller returns immediately
+after successful call `i`, there is no refusal from an unattempted `i+1`. Compare the cold baseline and
+warm design on the same intended schedule, recording where each actually stops. A baseline refuses only
+if it actually reads during the fault. Persistent faults and faults restored before the next cold
+observation are separate qualification cases. Access restoration is distinct from restoring changed bytes.
+
+These decisions answer only their named observation questions. Cold first/read-after-invalidation and
+completion checks, byte-damage/restoration cases, source authentication, refusal ordering, work and
+memory accounting remain. They authorize no additional facade check, refusal, reduced input limit or
+work exemption. Full completion reads, their call counts and first-refusal order must be evidenced.
+
+**JSON interpretation at import.** On 3 December the owner selected:
+
+> A: Treat as ordinary data (Recommended)
+
+At import boundaries, `$serde_json::private::RawValue` is an ordinary JSON object key. Its value follows
+the same rules as any other member value. A string stays a string through decoding even if its text
+looks like JSON; do not recursively reparse it as a raw token. Use one bounded interpretation for
+imported state and production run-event data. The owner accepts that rare historical documents using
+this key may yield different values or a different accept/refuse decision than Rust 1.0. Existing schema
+validation, input limits, duplicate-key handling and refusal ordering otherwise apply.
+
+The owner's subsequent scope choice was:
+
+> 2: Import-only
+
+Stored-event payload loading and event decoding retain their current behavior. This ruling does not
+extend ordinary-member semantics to stored-event readback. Qualification remains blocked pending
+resolution of value fidelity across import and readback. A proposal for an additional import-time refusal
+remains unresolved; it authorizes no refusal, normalization or readback change. Linked-feature and layout
+evidence retain their separate gates.
+
+**Qualification obligations (Linux; future checks, no results asserted).**
+
+| Check | Required evidence |
+|---|---|
+| Attachment terminal state and execution accounting | Compare terminal completion with completion followed by a new store/commit/confirmation; immediate cold then healthy warm jobs; stale tokens; rollback, abandonment, unknown receipts and overlapping calls. Record submission and run ordinals, keys, execution kinds, terminal slot/witness events and actual cold reads. Include zero executions and repeated executions. Preserve live-versus-charged, last-use and exact/one-short budget checks. |
+| Fault windows and durable effects | Compare persistent and recovered access/SQL faults, stop-before-next-call versus attempted-next-call, actual first errors, durable attachment objects/rows/checkpoints, project record and pointer. Retain byte-damage, restoration and identical-object cases. Report actual facade/resume endpoints rather than infer them from direct-caller schedules. |
+| Persistent memory shortage | Commit a cold first job, then grow a competing reservation until the next same-key cold Task read cannot reserve. The cold comparator latches Memory, rolls back that unit and retains earlier commits. The warm job can commit; with shortage persisting, its next applicable fixed cold check latches Memory. Check durable prefix, any already-committed project record, no pointer on completion refusal, live allocation within charge and charges within budget. |
+| Recovered memory shortage | Repeat the shortage case, releasing the competing reservation before the next cold observation. With no other fault, warm completion may publish the pointer without observing Memory. Check output, pointer and advance reservations; retain the cold comparator's earlier refusal. |
+| SQL work and cursor observation | Count every visited row/index entry, both staging counts, all query invocations, retries/resume/invalidation and first-use construction. Retain comparisons of on-path/off-path raw damage for cursor and indexed-seek proposals, recording delayed or missed detection. Neither timings nor accepted observation changes close the linear-work requirement. |
+| Import interpretation | Independently review corrected state and production event import on one exact frozen source, including literal member/string semantics, existing validation and resource bounds. Retain the unresolved readback qualification gate and separate linked-feature/layout gates. |
+
+Before attachment implementation, require the policy choice, independent review and affirmative
+adjudication of the exact amended design, remaining completion/facade evidence, one named owner with
+separate generic-primitive and attachment admissions, admitted field/hook and call scopes, and evidence
+for every whole-invocation premise. A separately accepted slice making no work claim closes no work
+obligation. Build prerequisites alone satisfy none of these gates. Do not add a dormant type, field or
+hook before its scope is admitted; generic helpers need their own admitted consumer or wait.
+
+Native, six-family and integrated allocation evidence remain separate. Preserve selected-result
+last-error-owner custody, including simultaneous operation/rollback errors, ordered same-owner
+composition, audited overlaps and independent evidence on the combined tree. Helper positives or byte
+equality alone prove no full composition. A fresh integrated admission requires compatible affirmative
+evidence from all three tracks on the actual successor. Verified integrated admission precedes dependent
+slices; qualification needs their verified executable, its bound plan, independent review and explicit
+execution admission. Existing staging, replay/recovery, live-copy, backup/restore, acceptance and
+publication holds remain. These documentary decisions supply no implementation, runtime result or
+permission to merge; only the owner merges.
+
 ### Vectors
 
 Each row must end as it says. A refused row also leaves the source byte-identical and the destination as
