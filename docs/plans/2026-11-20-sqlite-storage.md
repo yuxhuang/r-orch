@@ -568,6 +568,57 @@ adapter the daemon builds and nothing else.
 
 The lasting choices are in ADR 0017. Limits and numbers live in the spec and in the tests it names.
 
+## Signed importer decisions through 3 December 2026
+
+The spec's [signed importer decisions](../specs/2026-11-20-sqlite-storage.md#signed-importer-decisions-through-3-december-2026)
+amend T21 / R112 / R116. Apply them to every dependent implementation and qualification step. These are
+requirements for future work; no implementation or runtime pass is supplied here. The separate
+destination-recovery observation schedule retains its own scope.
+
+The owner chose “A1: Check at fixed points (Recommended)”: check the Task declaration at the first
+attachment in a consecutive run, after invalidation and at completion. The supervisor, under delegation,
+kept every Task staging check and staging held, and retained counting of every visited SQL row/index
+entry across native recovery and all six families. There is no growing-prefix scan exemption. Staging
+still needs both immediate direct-caller refusal and literal linear work; actual query plans and call
+counts, including both staging counts, retries/resume/invalidation, remain due.
+
+The owner accepted later or missed observation in the spec's exact project-record, unchanged-byte access,
+cursor raw-page, SQLite Task-read-error and omitted-Memory cases. Those cases include further durable
+attachment commits, a possible durable project record, another first error, and silent completion with
+pointer publication after a transient fault clears. Completion refusal withholds the invocation pointer.
+Every actual allocation still needs advance reservation within budget. Keep all fixed cold checks,
+source authentication, refusal-order and work/accounting obligations. The cursor acceptance is no
+work exemption; the separate indexed-seek form still awaits express off-path-damage disposition with
+its forward-migration decision.
+
+The owner chose “A: Treat as ordinary data (Recommended)” for `$serde_json::private::RawValue` at import,
+then limited scope with “2: Import-only”. Use ordinary JSON member/value semantics for state and
+production run-event import, preserving strings as strings. The owner accepts the narrow difference
+from Rust 1.0 values or accept/refuse decisions. Other validation, input limits, duplicate-key handling
+and refusal ordering remain. Stored-event payload loading and event decoding retain their behavior.
+Qualification remains blocked pending resolution of import/readback value fidelity. The proposed extra
+import-time refusal is unresolved and supplies no implementation authority.
+
+| Ordered work / gate | Required result before advancing |
+|---|---|
+| Freeze the amended contract | Independently review correctness and importer security on the exact spec/plan head; disposition findings before affirmative lead adjudication. Observation acceptance alone grants no implementation scope. |
+| Establish the admitted attachment trace | Separately admit exact source, owner, paths and outputs for facade call/await/retry behavior, writer execution, witnesses, completion reads and their call counts/first-refusal order, project-record writes and actual resume. Distinguish intended calls, attempted calls, submissions and actual executions. Unverified trace premises stay open. |
+| Admit implementation scopes | All six attachment conditions remain: policy, reviewed/adjudicated amended design, remaining completion/facade evidence, one owner and separate generic-primitive/attachment admissions, field/hook and call admissions, and whole-invocation premise evidence (or a separately accepted slice making no work claim). Generic helpers require an admitted consumer or wait. Admit type before field/hooks before calls; no dormant item or build prerequisite substitutes for a gate. |
+| Verify entry lifetime and execution accounting | Apply the spec's terminal-event rule, matching token operations, commit confirmation and destruction-before-charge-release. Test terminal clear versus later replacement; immediate cold then healthy warm jobs; late tokens, rollback, abandonment, unknown receipts and overlap. Record every execution, initial slot state and actual cold-read cost; derive reruns only over executed submissions in one common window. Observed zero reruns proves no universal no-re-execution premise. |
+| Verify fixed observations and durable effects | Preserve byte-damage/restoration/identical-object vectors and add the accepted unchanged-byte access and SQL cases. Separate persistent and recovered faults, unattempted next call from attempted next call, and actual first error. Inspect committed attachments, project record and pointer. No terminal clear promises every subsequent healthy job is cold. Actual resume must be shown, not inferred from a direct-caller schedule. |
+| Verify persistent shortage | After a cold first commit, reserve competing budget so the next same-key cold Task read cannot reserve. Compare the cold Memory refusal/rollback/prefix with a warm commit followed by Memory at the next applicable fixed cold check while shortage persists. Verify any durable project record, withheld pointer on completion refusal, live allocation within charge and charges within budget. |
+| Verify recovered shortage | Repeat, releasing the competing reservation before the next cold observation. With no other fault, warm completion may succeed and publish its pointer without observing Memory. Retain the cold comparator's earlier refusal; check output and advance reservations. |
+| Close literal SQL work | Establish the bounded design using actual queries/plans/call counts and all-phase accounting. Include visited table rows/index entries, both staging counts, retries/resume/invalidation and first-use construction. Retain cursor/indexed-seek on-path/off-path raw-damage comparisons and report delayed or missed detection. Products and timings are diagnostics, not a linear-work pass. |
+| Freeze the import-only JSON correction | Independently review corrected state and production event import on the same exact source for member/value semantics, existing validation and resource bounds. Preserve the readback hold and unresolved refusal proposal. Linked-feature and layout evidence require separate affirmative checks. |
+| Join native, six-family and allocation evidence | Follow actual corrective successors; require compatible affirmative evidence on one combined source/tree, selected-result last-error-owner custody including paired operation/rollback errors, ordered same-owner composition and audited overlaps. Isolated helper positives or byte equality do not establish full composition. Obtain fresh integrated admission before dependent slices. |
+| Admit and execute qualification | Consume the verified executable, exact candidate-bound plan, independent review and explicit execution admission. The unresolved readback gate blocks qualification. Keep all staging, replay/recovery, live-copy, backup/restore, acceptance and publication holds and earlier failures/cancellations on record. |
+
+The spec's Linux qualification table defines the required checks and outcomes, not results. Policy
+answers discharge only their named observation holds. No new refusal, facade check, reduced limit, work
+exemption, schema change, ordinary storage change or wider shared-file admission follows. Keep this
+contract PR draft through review dispositions and required Linux CI. The goal remains active and
+independent admitted work continues. Only the owner merges.
+
 ## Tasks
 
 A task that grows past about 5,000 changed lines (normally a PR stays under about 4,000) is split in its own PR series
