@@ -33,6 +33,87 @@ on Linux only (spec R88 and R136).
 - `docs/TRAITS-FROZEN.md` §2 freezes the ten 1.0 storage traits. ADR 0017 is the amendment that replaces them.
 - orch 2.0 (workers, fenced leases, landing) stands on this storage; the spec keeps the columns it needs.
 
+## Escalations 40–42: owner rulings (2026-12-04 UTC)
+
+The owner selected the following four answers. These are contract amendments; this record supplies no
+implementation, qualification or execution proof. Private evidence and admission records remain outside the repository.
+
+### E40: layout collection only
+
+> Authorise layout collection (Recommended)
+
+Privately collect only the compiler, target, features, linked implementation and types in section 6 of the
+authorized proof v2, on its authorized frozen source and linked implementation. Verified receipts on that
+same pin release only the matching layout terms. Symbolic terms remain unresolved without those receipts.
+This permits no candidate execution, workload or new release-link collection. Candidate execution needs
+its own signed plan.
+
+### E41: settlement marker and separate producer acknowledgement proof
+
+> 1: Marker + producer proof (Recommended)
+
+Draft the private inactive Linux contract for one additive SQLite marker atomic with the correlated whole
+finish, an opaque SQLite receipt and a typed runtime acknowledgement adapter. Separately specify and
+review bounded, authenticated durable producer acknowledgement evidence, published before cleanup and
+queryable after restart. Both proofs bind the identical attempt, original process, nonce, closure and
+settlement. Producer retention and cleanup must be signed before code. This authorizes contract drafting
+only; it does not authorize implementation or a generic port change.
+
+Private SQL markers have no backfill and no TTL. Retain them after acknowledgement and run deletion,
+and include their history in database backups. **Portable export/import excludes authority markers. All
+portable artifacts exclude private runtime and producer files. Restored old-lineage history confers no
+authority.** The backup's database history and portable project data therefore have different scopes.
+
+This is the explicit exception to R80 and gate G4: export/import must reproduce every portable project
+row and blob hash; it must not transport or recreate these authority markers. T21, T23 and T24 must account
+for the exception before making compatibility claims. Verification must distinguish marker history retained
+in database backup, marker exclusion from portable export/import, exclusion of private runtime/producer
+files from every portable artifact, and absence of authority from restored old-lineage history. These are
+requirements for the consuming implementation, not tests reported as passed here.
+
+Preserve the subsequent evidence gates: freeze spec/plan/ADR before implementation; admit the concrete SQL
+seam on verified source; pair real SQLite with the real authenticated terminal closure for known Finished,
+committed-unknown and rolled-back-unknown outcomes. Check original local process, session, lease/epoch,
+revisions, payload and stable closure/settlement identifiers. Withhold acknowledgement on an unknown
+outcome until an authoritative read matches this transaction; serialize pending writes; prove exactly one
+finish on replay and retained custody on mismatch. SQL commit proof and producer acknowledgement need
+separate evidence, including both sides of a lost reply. A missing producer record never proves receipt.
+The runtime owner must prove the scoped production adapter on the actual admitted composition; independent
+code/security dispositions, guards and clean same-head fast evidence must bind that frozen composition.
+Neither the SQL/real-closure proof nor the scoped runtime proof waits for FULL completion. Re-anchoring
+requires matched durable proofs, a real closure and qualified corrected input; it does not release other
+consumer gates, historical cancellations, AP14 restore authority or activation/publication holds.
+
+### E42 R-2: repeated YAML anchor names
+
+> 1: Refuse repeated anchors (Recommended)
+
+At both YAML reader boundaries, refuse a repeated anchor name within one document before value
+construction. This covers the import reader and the shared reader used by import, storage, configuration
+and authored definitions. Preserve unique anchors, ordinary aliases and merges; reset name tracking at
+each document boundary. Bound the diagnostic and include name tracking in total work and memory accounting.
+This is a newly authorized legacy refusal: a document previously accepted with a repeated anchor name is
+now refused. The import's refusal must identify the rule with a bounded diagnostic and state the legacy
+acceptance difference; this amendment does not grant extra input budgets or source passes.
+
+The corrected freeze needs focused evidence at both boundaries for repeated-name refusal before value
+construction, document-local tracking, preserved unique-anchor/alias/merge behavior, bounded diagnostics
+and name-tracking work and memory. The shared-reader consumers must be included in the scope.
+
+### E42 F-7: state acceptance unchanged
+
+> Keep acceptance (Recommended)
+
+Preserve current state acceptance without a new pre-allocation refusal. Escalation 26's runtime memory
+limit continues to apply; the architect tightens the paper bound. The conservative bound is not a measured
+peak, and the YAML ruling supplies no state-acceptance change or proof of memory compliance.
+
+Before commissioning B, require a new frozen pin, independent code and security delta reviews, explicit
+F-2 agreement for accepted inputs, successor linkage and a complete envelope. E40's matching layout
+receipts release only their terms. Candidate execution still needs separate signed admission. E39 AP8
+offline copy remains awaiting owner authority. No evidence, admission, activation or publication hold is
+discharged by this documentation.
+
 ## Escalation 15: native Run planning and R116 (2026-11-30)
 
 The owner's decision of 2026-11-30, approximately 14:15 UTC, records the exact quote:
@@ -788,7 +869,7 @@ separate slices. The v1 runtime stays active.
 | T21a | The seeded fixture generator split out of T21 as a preparatory slice: `cargo xtask fixture-gen` scripts the real 1.0 file backend in a private temporary directory from a fixed seed, with a deterministic clock and ids; `--check` compares exact file sets and bytes with the checked-in `fixtures/storage/generated/` and changes nothing. One small scenario is checked in; large corpora for R66 and the importer's results stay in T21 | R90 | `xtask/src/fixture_gen*`, `xtask/src/main.rs`, `xtask/Cargo.toml`, `xtask/src/crate_graph.rs`, `xtask/tests/fixture_gen.rs`, `fixtures/storage/generated/` | T2 | `cargo xtask fixture-gen --check`; `cargo test -p xtask --test fixture_gen` | 20 (first slice) |
 | T21 | `orch import` from a 1.0 directory: dry run, bounds, resume; escalation 26 selected-memory argument, checked parsing, shared-budget enforcement and lower-limit/default Linux tests; escalation 29 destination observations, accepted residuals and E29-1–5 verification without releasing native/full-A holds; the source read by listing through the confined-directory module, the id rule, and nothing done outside the database except the native Run planning scratch permitted by "Escalation 15: native Run planning and R116 (2026-11-30)" and the destination-read housekeeping of "Escalation 18: locked destination reads (2026-12-01)"; the seeded fixture generator's further scenarios (T21a owns `xtask/src/fixture_gen.rs` and its first scenario; T21 extends it) and the hand-written hostile-source corpus (links, special files, traversal-shaped ids and names, a live canary process, a canary child left in the process group of a leader that has gone, two task ids that differ only in case, and a workspace with a canary under another spelling of a task's id). The check, before the first destination write, that no two task ids of the source have one fold key and that no name listed in `workspaces/` folds onto a task's id without being it; `workspaces/` is listed for its names alone. The catalogue rewrite and qualification of "Escalation 19: importer work and metadata admission (2026-12-01)", including its preflight metadata charge and unchanged million-entry limit, with memory governed by escalation 26. The source-budget pass of the spec's "Import bounds": every document measured for bytes, depth, nodes, aliases, expansion and tags before anything is built from it, on 1.0's own guarded reader (`orch_core::definition_yaml`) where that already holds the limit; event lines read as a bounded stream; the check of the whole source before the first destination write, subject to the escalation 15 scratch terms and proof obligations; and the hostile-document corpus (the review's depth and alias documents, merge-key bombs, tags, each limit and one over), run in a child process under a time and a memory ceiling. The six cases of `config.yml` and the classes of an `_index.json` that the spec's "Import rules" tabulate, with the statements of what 1.0 did with a refused file and the vectors C-V1 to C-V14 and X-V1 to X-V14 as tests; neither path gets a caller before the owner has merged the contract text that carries them ("T21 config and index contract") | R64 to R70, R90, R99, R103 to R105, R109 to R112, R116 (a 1.0 source), R117 (a 1.0 source), R119, R121 (the record), R122, R123, R125, R97 (imported text over 64 KiB) | `crates/orch-infra/src/import/`, `crates/orch-cli/src/commands/import*`, `xtask/src/fixture_gen.rs`, `fixtures/storage/`, `crates/orch-infra/tests/source_budget.rs`, `crates/orch-cli/tests/import_hostile.rs` | T10, T11, T2 | `cargo test -p orch-cli --test import --test import_hostile`; `cargo test -p orch-infra --test source_budget`; `cargo xtask fixture-gen --check` | 20 |
 | T22 | `orch db` with the daemon running: status, verify (including that every `task_epochs.next_epoch` is at least 1), query, prune | R72 to R74, R79, R121 (status), R130 | `crates/orch-daemon/src/ops/`, `crates/orch-cli/src/commands/db*` | T10, T16, T17 | `cargo test -p orch-cli --test db_commands` | 21 |
-| T23 | Backup, restore, vacuum, export, and import from an export file; a backup is written and read through the confined-directory module, its manifest's names are checked against the layout and never opened, and an export's names, ids and paths are stored as data. Before an export's database is published and before a restore changes anything, the check of the spec's R117: no two task ids of one fold key, no directory in the project's `workspaces/` that the tasks brought may not own, and a backup's database refused when it lacks the index. The export format of the spec's "Import bounds" (blob bytes in chunks, a manifest, tables only) and its hostile reader: the header checked before SQLite opens the file, a read-only immutable connection with the schema untrusted, triggers, views and extensions off, run-time limits, a heap limit, an authorizer and a progress handler, `quick_check` first, the schema compared and never adopted, rows copied by fixed statements into a database built by the product's own migrations under a scratch name and published by a rename; and the hostile-export corpus, made by altering the bytes of an export the product wrote, run in a child process under the same ceilings. A restore replaces the state as the spec's R138 says: the whole state staged under a scratch name with its new lineage and generation and its leases ended, a synced marker, renames in a fixed order, `--continue` and `--abandon`, a refusal to start anything while the marker exists, and a check of free space that counts the backup; tested by stopping a child at every step | R75 to R80, R100, R108, R101 and R102 (backups), R105 and R107 (export), R113 to R115, R116 (an export), R67 (no resume for an export), R117 (an export, a restore), R124 (restoring the copy), R125 (an export), R132 (a restore), R133 (the confirmation), R138 | `crates/orch-infra/src/sqlite/backup*`, `crates/orch-infra/src/import/export*`, `crates/orch-cli/src/commands/db*`, `crates/orch-cli/tests/export_hostile.rs` (the `limits` and `hooks` features of `rusqlite` that this task uses are on since T9, ADR 0017 decision 19) | T21, T22 | `cargo test -p orch-cli --test db_backup_restore --test db_export_import --test export_hostile --test restore_fencing --test db_offline`; `./xtask/gate.sh full` (security-relevant) | 22 |
+| T23 | Apply E41: backup retains SQL marker history, portable export/import excludes authority markers, all portable artifacts exclude private runtime/producer files, and restored old-lineage history grants no authority; round-trip every portable project row and blob hash and account for this with T21/T24 before compatibility claims. Backup, restore, vacuum, export, and import from an export file; a backup is written and read through the confined-directory module, its manifest's names are checked against the layout and never opened, and an export's names, ids and paths are stored as data. Before an export's database is published and before a restore changes anything, the check of the spec's R117: no two task ids of one fold key, no directory in the project's `workspaces/` that the tasks brought may not own, and a backup's database refused when it lacks the index. The export format of the spec's "Import bounds" (blob bytes in chunks, a manifest, tables only) and its hostile reader: the header checked before SQLite opens the file, a read-only immutable connection with the schema untrusted, triggers, views and extensions off, run-time limits, a heap limit, an authorizer and a progress handler, `quick_check` first, the schema compared and never adopted, rows copied by fixed statements into a database built by the product's own migrations under a scratch name and published by a rename; and the hostile-export corpus, made by altering the bytes of an export the product wrote, run in a child process under the same ceilings. A restore replaces the state as the spec's R138 says: the whole state staged under a scratch name with its new lineage and generation and its leases ended, a synced marker, renames in a fixed order, `--continue` and `--abandon`, a refusal to start anything while the marker exists, and a check of free space that counts the backup; tested by stopping a child at every step | R75 to R80, R100, R108, R101 and R102 (backups), R105 and R107 (export), R113 to R115, R116 (an export), R67 (no resume for an export), R117 (an export, a restore), R124 (restoring the copy), R125 (an export), R132 (a restore), R133 (the confirmation), R138 | `crates/orch-infra/src/sqlite/backup*`, `crates/orch-infra/src/import/export*`, `crates/orch-cli/src/commands/db*`, `crates/orch-cli/tests/export_hostile.rs` (the `limits` and `hooks` features of `rusqlite` that this task uses are on since T9, ADR 0017 decision 19) | T21, T22 | `cargo test -p orch-cli --test db_backup_restore --test db_export_import --test export_hostile --test restore_fencing --test db_offline`; `./xtask/gate.sh full` (security-relevant) | 22 |
 
 T8 is split to keep each PR below about 3,000 changed lines. T8a introduces the
 additive entity contract, the in-memory fake and backend-neutral entity scenarios

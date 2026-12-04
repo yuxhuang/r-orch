@@ -6,6 +6,88 @@ date: 2026-11-20
 plan: [SQLite storage for release 1.1](../plans/2026-11-20-sqlite-storage.md)
 decision: [ADR 0017](../decisions/0017-sqlite-storage.md) (proposed); consumer contracts: [ADR 0020](../decisions/0020-storage-consumer-contracts.md) (proposed); the unit of work on the writer's thread: [ADR 0023](../decisions/0023-unit-of-work-on-the-writer-thread.md) (accepted)
 
+## Escalations 40–42: owner rulings (2026-12-04 UTC)
+
+The owner selected the following four answers. These are contract amendments; this record supplies no
+implementation, qualification or execution proof. Private evidence and admission records remain outside the repository.
+
+### E40: layout collection only
+
+> Authorise layout collection (Recommended)
+
+Privately collect only the compiler, target, features, linked implementation and types in section 6 of the
+authorized proof v2, on its authorized frozen source and linked implementation. Verified receipts on that
+same pin release only the matching layout terms. Symbolic terms remain unresolved without those receipts.
+This permits no candidate execution, workload or new release-link collection. Candidate execution needs
+its own signed plan.
+
+### E41: settlement marker and separate producer acknowledgement proof
+
+> 1: Marker + producer proof (Recommended)
+
+Draft the private inactive Linux contract for one additive SQLite marker atomic with the correlated whole
+finish, an opaque SQLite receipt and a typed runtime acknowledgement adapter. Separately specify and
+review bounded, authenticated durable producer acknowledgement evidence, published before cleanup and
+queryable after restart. Both proofs bind the identical attempt, original process, nonce, closure and
+settlement. Producer retention and cleanup must be signed before code. This authorizes contract drafting
+only; it does not authorize implementation or a generic port change.
+
+Private SQL markers have no backfill and no TTL. Retain them after acknowledgement and run deletion,
+and include their history in database backups. **Portable export/import excludes authority markers. All
+portable artifacts exclude private runtime and producer files. Restored old-lineage history confers no
+authority.** The backup's database history and portable project data therefore have different scopes.
+
+This is the explicit exception to R80 and gate G4: export/import must reproduce every portable project
+row and blob hash; it must not transport or recreate these authority markers. T21, T23 and T24 must account
+for the exception before making compatibility claims. Verification must distinguish marker history retained
+in database backup, marker exclusion from portable export/import, exclusion of private runtime/producer
+files from every portable artifact, and absence of authority from restored old-lineage history. These are
+requirements for the consuming implementation, not tests reported as passed here.
+
+Preserve the subsequent evidence gates: freeze spec/plan/ADR before implementation; admit the concrete SQL
+seam on verified source; pair real SQLite with the real authenticated terminal closure for known Finished,
+committed-unknown and rolled-back-unknown outcomes. Check original local process, session, lease/epoch,
+revisions, payload and stable closure/settlement identifiers. Withhold acknowledgement on an unknown
+outcome until an authoritative read matches this transaction; serialize pending writes; prove exactly one
+finish on replay and retained custody on mismatch. SQL commit proof and producer acknowledgement need
+separate evidence, including both sides of a lost reply. A missing producer record never proves receipt.
+The runtime owner must prove the scoped production adapter on the actual admitted composition; independent
+code/security dispositions, guards and clean same-head fast evidence must bind that frozen composition.
+Neither the SQL/real-closure proof nor the scoped runtime proof waits for FULL completion. Re-anchoring
+requires matched durable proofs, a real closure and qualified corrected input; it does not release other
+consumer gates, historical cancellations, AP14 restore authority or activation/publication holds.
+
+### E42 R-2: repeated YAML anchor names
+
+> 1: Refuse repeated anchors (Recommended)
+
+At both YAML reader boundaries, refuse a repeated anchor name within one document before value
+construction. This covers the import reader and the shared reader used by import, storage, configuration
+and authored definitions. Preserve unique anchors, ordinary aliases and merges; reset name tracking at
+each document boundary. Bound the diagnostic and include name tracking in total work and memory accounting.
+This is a newly authorized legacy refusal: a document previously accepted with a repeated anchor name is
+now refused. The import's refusal must identify the rule with a bounded diagnostic and state the legacy
+acceptance difference; this amendment does not grant extra input budgets or source passes.
+
+The corrected freeze needs focused evidence at both boundaries for repeated-name refusal before value
+construction, document-local tracking, preserved unique-anchor/alias/merge behavior, bounded diagnostics
+and name-tracking work and memory. The shared-reader consumers must be included in the scope.
+
+### E42 F-7: state acceptance unchanged
+
+> Keep acceptance (Recommended)
+
+Preserve current state acceptance without a new pre-allocation refusal. Escalation 26's runtime memory
+limit continues to apply; the architect tightens the paper bound. The conservative bound is not a measured
+peak, and the YAML ruling supplies no state-acceptance change or proof of memory compliance.
+
+Before commissioning B, require a new frozen pin, independent code and security delta reviews, explicit
+F-2 agreement for accepted inputs, successor linkage and a complete envelope. E40's matching layout
+receipts release only their terms. Candidate execution still needs separate signed admission. E39 AP8
+offline copy remains awaiting owner authority. No evidence, admission, activation or publication hold is
+discharged by this documentation.
+
+
 This spec is longer than the page that [the specs README](README.md) asks for. The goal requires it to fix
 names, bounds and the schema split before any code, so those are kept here as reference sections after the
 requirements, as the daemon-owned-state spec did for its protocol. The names of operations, commands, settings
@@ -689,7 +771,7 @@ holds them.
 | R77 | A restore shall start a new generation and a new restore lineage. The lineage is a random 128-bit id made when a database is created, replaced by every restore, kept by every other start, stored in `daemon_config` and held by every lease beside its epoch. No pair of lineage and epoch shall be issued twice, which is gate line 9 as the owner amended it (AP11). An epoch's number alone may repeat under another lineage, and nothing shall compare the epochs of two lineages. A task's next epoch shall come from `task_epochs` alone and never from a clock. | O, G9 as amended; AP11; security review S6 | must | `crates/orch-cli/tests/restore_fencing.rs::no_lineage_and_epoch_pair_is_reused_after_restore`, `::a_restore_onto_an_empty_directory_starts_a_new_lineage`, `::a_clock_set_back_changes_no_epoch_and_no_lineage`, `::lineage_survives_a_normal_restart`; both |
 | R78 | A restore shall list every identity and token that the backup holds enabled, mark those the replaced state had disabled or revoked, and proceed only on a typed confirmation or `--yes`; without a terminal and without `--yes` it shall exit 2. | O, G9 | must | `restore_fencing::restore_lists_reenabled_identities_and_tokens`, `::restore_without_confirmation_changes_nothing`; both |
 | R79 | `orch db prune` shall run the event pruning now, with `--dry-run` and `--older-than`, and `orch db vacuum` shall rebuild the database with the daemon stopped. | O | must | `db_commands::prune_dry_run_deletes_nothing`, `crates/orch-cli/tests/db_offline.rs::vacuum_runs_offline_and_keeps_every_row`; both |
-| R80 | `orch db export` shall write one file holding one project's rows and blob bytes, in the export format of "Import bounds"; `orch import --from <file>` into a data directory that holds no database shall reproduce every exported row and every blob hash. The product's own export shall pass every check and limit that R113 and R114 put on an export. | O, B8, G4; security review S1 | must | `crates/orch-cli/tests/db_export_import.rs::export_then_import_reproduces_every_row_and_hash`, `::a_truncated_export_is_refused`, `crates/orch-cli/tests/export_hostile.rs::the_products_own_export_passes_every_limit` (with blobs of 0 bytes, of 1,048,576 bytes and of one byte more); both |
+| R80 | `orch db export` shall write one file holding one project's rows and blob bytes, in the export format of "Import bounds"; `orch import --from <file>` into a data directory that holds no database shall reproduce every portable exported row and every blob hash, excluding authority markers under E41 above. All portable artifacts exclude private runtime and producer files; database backup retains SQL marker history, which confers no authority after old-lineage restore. The product's own export shall pass every check and limit that R113 and R114 put on an export. | O, B8, G4; security review S1 | must | `crates/orch-cli/tests/db_export_import.rs::export_then_import_reproduces_every_row_and_hash`, `::a_truncated_export_is_refused`, `crates/orch-cli/tests/export_hostile.rs::the_products_own_export_passes_every_limit` (with blobs of 0 bytes, of 1,048,576 bytes and of one byte more); both |
 | R81 | Only the daemon shall write the attention queue; at most one open item shall exist per project, kind and subject; the owner shall be able to list, show and acknowledge items, and `ack` shall be the only action on one. What an item says and where it came from are fixed by R131. | P; security review S5 | must | `crates/orch-engine/tests/attention.rs::one_open_item_per_subject`, `crates/orch-cli/tests/attention.rs::owner_lists_and_acknowledges`; both |
 | R82 | While free space is under the floor, a blocking `disk_floor` item shall be open; it shall resolve by itself when free space is back above the floor plus 1 GiB. | P, B11 | must | `attention::disk_floor_opens_and_resolves` (disk probe seam); both |
 | R83 | While dispatch is off and a task that could be dispatched has waited 10 minutes, a warning `dispatch_off_with_work` item shall be open; it shall resolve when dispatch turns on or no such task remains. | P | must | `attention::dispatch_off_with_work_opens_and_resolves` (fake clock); both |
@@ -719,7 +801,7 @@ holds them.
 | R107 | `.orch-project` shall be read without following a link and accepted only as a regular file of at most 64 bytes holding one project id of 1 to 63 bytes of `A-Z a-z 0-9 _ -` and a newline; a pointer that exists and is anything else shall get exit 2, naming the file, and only an absent one exit 3 (R34). It shall be written only by an exclusive create that follows no link; an entry already at that name shall be left as it is and shall stop the command unless it is a valid pointer to this project. The record of a project's data directory shall be the file `<data home>/projects/<64 hex digits of the SHA-256 of the project id>`, read without following a link and accepted only as a regular file of at most 4,096 bytes holding one absolute path and a newline, else exit 2 naming the record; the directory it names shall pass R29's checks before anything in it is opened. A project id read from an export shall pass the pointer's check before it is stored. | security review S2 (the pointer file comes with a checkout and an export file from elsewhere, and the project id named the record file) | must | `crates/orch-cli/tests/project_pointer.rs::a_pointer_that_is_not_one_project_id_is_refused_with_exit_2` (a traversal-shaped id, an absolute path, a NUL, a separator, two lines, 65 bytes, a symbolic link), `::a_link_at_the_pointer_name_is_never_written_through` (`orch init` and `orch import` with `.orch-project`, `.orchestry/.gitignore` and `workspace-exclude` planted as links to an outside canary), `crates/orch-daemon/tests/daemon_data_dir.rs::the_project_record_is_named_by_the_hash_of_the_id`, `::a_record_that_is_not_one_absolute_path_is_refused` (a link, a relative path, two lines, 4,097 bytes, a directory open to others), `db_export_import::a_project_id_outside_the_alphabet_is_refused`; both |
 | R108 | `orch db restore` and `orch import --from` shall reach a backup's or an export's contents only by the fixed layout and by hashes they compute. A restore shall list the backup as R102 says and refuse it, before any change, unless the listed names and the manifest's names are the same set and each is a name of the backup layout in "Data directory". An import shall store a blob of an export under the hash of its bytes and refuse a blob whose stated hash differs, and shall refuse a task id that fails R104's check before it stores the row. Both shall refuse, before a database is published or anything is replaced, what R117 refuses: two task ids of one fold key, and a directory in the project's `workspaces/` that the tasks they bring may not own. No name read from a manifest or an export shall be opened as a path. | security review S2; its re-review, finding S2-R1 | must | `crates/orch-cli/tests/db_backup_restore.rs::a_manifest_name_outside_the_layout_is_refused_before_any_change` (`../outside-canary`, an absolute name, a name holding a NUL, one file more and one file fewer than the manifest), `::links_and_special_files_in_a_backup_are_refused_before_any_change`, `::event_files_round_trip_under_their_hash_names` (if the fallback ships), `db_export_import::names_in_an_export_are_stored_and_never_opened` (run ids, attachment names and workspace paths that name an outside canary; a blob whose stated hash is `../x`), `::a_task_id_that_is_not_one_name_is_refused` (`..`, `a/b`, one holding a NUL); R117's tests for an export and for a backup; both |
 | R109 | Before `orch import` builds any value from a 1.0 source document it shall have checked every budget that "Import bounds" gives for the document's kind, in one pass over the document's parse events that expands no alias, builds no tree and recurses on nothing the document controls: the size in bytes, that a YAML stream holds exactly one document (a stream of none is refused as a stream of two is, with the limit 1 and the count it found), the nesting depth and the node count of the document as expanded, the number of aliases, the bytes of the document as expanded, that no alias stands inside its own anchor, and that no node carries an explicit tag. It shall read at most the byte bound and one byte more of any file, and the check and the deserialisation shall work on the same bytes in memory. A document over a budget shall be refused under that rule's name and never built, in whole or in part. | security review S1 (a byte bound alone lets a 40,001-byte document nest 20,000 deep and a 412-byte document stand for 100,000,000 scalars); F12 | must | `crates/orch-infra/tests/source_budget.rs::each_yaml_budget_passes_at_its_limit_and_refuses_one_over`, `::each_json_budget_passes_at_its_limit_and_refuses_one_over`, `::the_depth_bomb_is_refused_without_recursion` (the review's document, as YAML and as JSON, on a thread with a 256 KiB stack), `::the_alias_bomb_is_refused_without_expansion` (the review's 412-byte document, and 1.0's 84,661-byte document of 60 aliases that expands to 2^30 nodes), `::expanded_depth_counts_through_aliases`, `::an_alias_inside_its_own_anchor_is_refused`, `::an_explicit_tag_of_any_kind_is_refused`, `::a_second_document_is_refused`, `::a_stream_of_no_document_is_refused` (zero bytes, spaces and newlines only, comments only; `documents`, limit 1, observed 0, and the text `expected one document, found 0`), `::a_count_that_would_wrap_is_over_budget`, `::an_endless_reader_is_read_no_further_than_the_bound`; both |
-| R110 | A YAML document that holds aliases or merge keys and is inside the budgets shall be imported with the value 1.0 read from it: every alias expanded and every merge key resolved as 1.0's reader resolves them (F12). One budget of expanded nodes and one of expanded bytes shall count every expansion in the document, whether the alias stands as a value or under a merge key. Every document that 1.0 wrote shall pass every budget. Where a budget is stricter than 1.0's reader (the four places "Import bounds" lists: an explicit tag, a depth of 65 to 128, expanded bytes over the budget, and a `config.yml` whose stream holds no document), the refusal shall say that 1.0 read the document. The fourth place was missing from this row until 2026-11-22, when it said three; that the import refuses there at all is drafted from the unanswered default of T21-C1. (AP15) | security review S1 (do not disable aliases blindly: 1.0 resolves merge keys); B3; F12 | must | `crates/orch-cli/tests/import.rs::a_document_with_merge_keys_imports_as_1_0_read_it` (the merge-key documents of 1.0's own reader tests: one anchor merged twice, a merge of a list of anchors, a key set again after a merge), `::documents_written_by_1_0_pass_every_budget` (the generated corpus of the live project's shape, R90), `source_budget::merge_keys_draw_on_the_same_budget_as_aliases` (a merge-key bomb, and a document whose aliases and merge keys pass 200,000 nodes together and not apart), `::a_refusal_stricter_than_1_0_says_so` (each of the four places); both |
+| R110 | E42 R-2 adds repeated-anchor-name refusal before value construction at both reader boundaries, with bounded diagnostics and accounted tracking work/memory; the legacy acceptance difference must be documented. A YAML document that holds aliases or merge keys, is inside the budgets and has unique anchor names shall be imported with the value 1.0 read from it: every alias expanded and every merge key resolved as 1.0's reader resolves them (F12). One budget of expanded nodes and one of expanded bytes shall count every expansion in the document, whether the alias stands as a value or under a merge key. Every document that 1.0 wrote shall pass every budget. Where a budget is stricter than 1.0's reader (the four places "Import bounds" lists: an explicit tag, a depth of 65 to 128, expanded bytes over the budget, and a `config.yml` whose stream holds no document), the refusal shall say that 1.0 read the document. The fourth place was missing from this row until 2026-11-22, when it said three; that the import refuses there at all is drafted from the unanswered default of T21-C1. (AP15) | security review S1 (do not disable aliases blindly: 1.0 resolves merge keys); B3; F12 | must | `crates/orch-cli/tests/import.rs::a_document_with_merge_keys_imports_as_1_0_read_it` (the merge-key documents of 1.0's own reader tests: one anchor merged twice, a merge of a list of anchors, a key set again after a merge), `::documents_written_by_1_0_pass_every_budget` (the generated corpus of the live project's shape, R90), `source_budget::merge_keys_draw_on_the_same_budget_as_aliases` (a merge-key bomb, and a document whose aliases and merge keys pass 200,000 nodes together and not apart), `::a_refusal_stricter_than_1_0_says_so` (each of the four places); both |
 | R111 | `orch import` shall read a run's event file as a stream that holds at most one line of 65,536 bytes and one byte more. A line that is longer, that nests deeper than 64, or that does not parse shall not be stored; the rest of an over-long line shall be skipped to the next newline without being kept; and lines not stored that follow one another shall be recorded as one gap, so that a file adds at most one gap more than it adds events. A source that lists more than 1,000,000 entries shall be refused before any document is read. Free space shall be checked again at every batch, and an import under the floor shall stop as R112 says for a stop. | security review S1; F4 | must | `crates/orch-cli/tests/import_hostile.rs::a_line_without_a_newline_is_not_kept` (one line of 256 MiB), `::unusable_event_lines_become_one_gap` (over-long, over-deep, not UTF-8 and not JSON lines, in a row and between stored events), `::a_listing_over_the_entry_limit_is_refused_before_any_document_is_read` (the limit injected), `import::free_space_is_checked_at_every_batch` (disk probe seam); both |
 | R112 | `orch import` from a 1.0 directory shall first do everything its dry run does, with only the native Run planning scratch exception of "Escalation 15: native Run planning and R116 (2026-11-30)" and the locked destination-read exception of "Escalation 18: locked destination reads (2026-12-01)" under "Import bounds". Scratch is not a destination write for this row; its space and I/O failures shall be accounted for before destination mutation. Where that finds a refusal it shall exit 2 having created and changed nothing below the data home and nothing in the project directory, except the destination-read housekeeping authorized by escalation 18; on a `--resume`, nothing beyond what the stopped import left apart from that housekeeping, with the retained prefix preserved and every table and row logically identical before and after either permitted read. A stop after its first destination write (a source that changed since it was checked, an input or output error, the disk floor, selected-memory exhaustion under escalation 26, a stopped process) shall exit 1 and leave an unfinished import: the transaction in progress rolled back, no document stored in part, no pointer file, a daemon that refuses to start on it and `--resume` able to continue (R67). The report shall name, for each of at most 1,000 refusals and with a count of the rest, the escaped path, the rule, the limit and what was observed. The source shall be unchanged in every case (R64). | security review S1 | must | `import_hostile::every_hostile_document_is_refused_before_any_write` (each entry of the hostile corpus as a task, an agent, `config.yml`, a run, `state.json` and an index; exit 2, the rule and the path in the `--json` report, no file below the data home except escalation 18 authorized destination sidecars, a byte-identical source), the escalation 15 scratch and escalation 18 destination-read verification obligations of "Import bounds"; `::the_report_of_refusals_is_bounded` (2,000 refused files), `::a_document_changed_after_the_check_stops_the_import_resumably` (a file replaced by a hostile one between the check and the load; exit 1, nothing of that document stored, and `--resume` completes once the file is put back); both |
 | R113 | `orch import --from <file>` shall treat an export file as hostile. Before any SQL runs on it the importer shall have read its first 100 bytes itself and refused a file whose header is not that of an export ("Import bounds"). It shall open the file on a connection of its own, read-only and immutable, never attached to another connection, with defensive mode on, the schema untrusted, triggers and views off, extension loading unavailable, memory mapping off, cell-size checking on, the run-time limits and the heap limit of "Import bounds", an authorizer that allows only the statements listed there, and a progress handler that stops a statement when the import is cancelled or past its step budget. Its first statement on the file's content shall be `PRAGMA quick_check(1)`, and any answer but `ok` shall refuse the file. No statement shall be built from text read from the file, and no file beside it shall be read or created. | security review S1 (an export is an arbitrary SQLite file; its own manifest of hashes shows that it agrees with itself, not that it can be trusted); F13 | must | `crates/orch-cli/tests/export_hostile.rs::a_file_that_is_not_an_export_is_refused_by_its_header`, `::planted_companion_files_are_neither_read_nor_created`, `::a_corrupt_file_is_refused_by_the_integrity_check`, `::the_connection_is_configured_before_the_first_statement` (each setting and limit read back), `::no_function_trigger_view_or_extension_of_the_file_runs` (an outside canary is unchanged), `::a_statement_past_its_step_budget_is_stopped` (the budget injected); `git grep -n 'ATTACH' crates/orch-infra/src/import` prints nothing; both |
@@ -4507,7 +4589,7 @@ error and rollback are as for every other read and write of the port.
   (T22) must not require that a `results` row names a live run, and reports none as corruption. The export and the
   backup carry the rows as they are (T23). Two imports differ. The import of a 1.0 directory writes no result row,
   because 1.0 kept none (T21). The import of an export file restores every exported result row, orphans included, and
-  reproduces every row and every hash (R80, R115, gate 4); R114 asks no run to exist for a row.
+  reproduces every portable project row and every blob hash, with the E41 authority-marker exception (R80, R115, gate 4); R114 asks no run to exist for a row.
 - *The adapters change only their delete of a `Run`, and the two result readers.* No signature changes; no schema,
   migration, domain type, claim, rotation, retry or intent changes. Case V14 shows the rule.
 
@@ -8786,6 +8868,7 @@ How each is counted, so that two implementations agree at the limit:
 - **Nodes.** A scalar is 1; a collection is 1 and its children; a mapping key is a node; an alias is as many
   nodes as its anchor expands to (1.0's rule, F12). In JSON every value is a node and a member's name is not.
 - **Expanded bytes.** The bytes of every scalar, keys included; an alias counts what its anchor expands to.
+- **Anchor names (E42 R-2).** Refuse a repeated name within a document before value construction at both reader boundaries. Reset tracking per document, bound diagnostics and count tracking work and memory. Unique anchors and merges remain accepted.
 - **Aliases.** Every alias in the stream, whether it stands as a value or under a merge key (`<<`). The node
   and byte budgets count each of them at its full expansion, so the two uses draw on one budget (R110).
 - **Tag.** A node with an explicit tag of any kind is refused: a custom one (`!x`), a standard one (`!!str`,
@@ -8794,7 +8877,7 @@ How each is counted, so that two implementations agree at the limit:
   budget. The pass keeps one frame for each open collection and one count for each anchor, so its memory is
   bounded by the document's bytes and never by what the document expands to.
 
-Compatibility with 1.0 (R110, AP15). A document inside the budgets is read as 1.0 read it: aliases
+Compatibility with 1.0 (R110, AP15, amended by E42 R-2). A document inside the budgets with unique anchor names is read as 1.0 read it: aliases
 expanded, merge keys resolved. The YAML budgets are 1.0's own reader's where it has one:
 
 | Budget | Limit | 1.0's reader (F12) | A document 1.0 read that the import refuses |
@@ -8804,6 +8887,7 @@ expanded, merge keys resolved. The YAML budgets are 1.0's own reader's where it 
 | Aliases | 64 | The same | None |
 | Nodes as expanded | 200,000 | The same | None |
 | An alias inside its own anchor | Refused | The same | None |
+| Repeated anchor name within one document | Refused before value construction at both reader boundaries (E42 R-2) | Previously accepted | A document that repeats an anchor name; ordinary unique anchors, aliases and merges remain supported |
 | Depth as expanded | 64 | 128, by its parser library and not by a rule of its own | One nested 65 to 128 deep. A task document that 1.0 writes nests three deep |
 | Bytes as expanded | 4,194,304 | No rule; about 65 MiB could be built from one file | One whose aliases repeat its scalars past 4 MiB. Without an alias a document expands to no more than its own bytes |
 | Explicit tag | Refused | Ignored by typed fields | One that a person tagged by hand; the tag never had an effect |
@@ -8856,6 +8940,11 @@ of each place where a budget is stricter than 1.0's reader. For `index_duplicate
 two cases of R122, and it names neither as this index's.
 
 ### An export file
+
+E41 excludes authority markers from portable export/import and excludes private runtime and producer files
+from every portable artifact. Database backups retain private SQL marker history; restored old-lineage
+history confers no authority. R80 and G4 compare portable project rows and blob hashes under that exception.
+T21/T23/T24 must verify these distinctions before compatibility claims.
 
 The format, which `orch db export` writes and `docs/storage.md` records (R80):
 
@@ -10164,7 +10253,7 @@ line nor a reason to withhold one, and a defect that Linux shows as well is hand
 | G1 Conformance on both backends, with order and rotation | R2, R3, R56: `cargo test -p orch-engine --test storage_conformance` and `cargo test -p orch-engine --test order_conformance`, each run for SQLite and for the file reference; Linux |
 | G2 Importer on a copy of the live project | R71: `cargo xtask import-verify --source <copy> --record <dir>`; recorded check on a Linux host, from the authorized copy |
 | G3 Backup then restore as one restorable point | R75, R76: `db_backup_restore::backup_then_restore_round_trips_database_blobs_and_repos` (the repositories directory is empty and still compared) |
-| G4 Export then import reproduces every row and hash | R80: `db_export_import::export_then_import_reproduces_every_row_and_hash` |
+| G4 Export then import reproduces every portable project row and blob hash, excluding authority markers (E41) | R80: `db_export_import::export_then_import_reproduces_every_row_and_hash`; consuming evidence must also prove E41 marker/file exclusions, backup history retention and old-lineage non-authority |
 | G5 Worker and task principals are refused | R53: `ops_authorization::worker_is_refused_what_the_matrix_denies`, `::task_is_refused_what_the_matrix_denies` |
 | G6 A second daemon refuses and names the holder | R30: `daemon_data_dir::second_daemon_refuses_and_names_the_holder` |
 | G8 A repeated change runs once; a changed body is refused | R45, R46: `ops_request_keys::a_repeated_change_runs_once`, `::same_key_with_a_different_body_is_refused` |
