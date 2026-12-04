@@ -725,7 +725,7 @@ holds them.
 | R113 | `orch import --from <file>` shall treat an export file as hostile. Before any SQL runs on it the importer shall have read its first 100 bytes itself and refused a file whose header is not that of an export ("Import bounds"). It shall open the file on a connection of its own, read-only and immutable, never attached to another connection, with defensive mode on, the schema untrusted, triggers and views off, extension loading unavailable, memory mapping off, cell-size checking on, the run-time limits and the heap limit of "Import bounds", an authorizer that allows only the statements listed there, and a progress handler that stops a statement when the import is cancelled or past its step budget. Its first statement on the file's content shall be `PRAGMA quick_check(1)`, and any answer but `ok` shall refuse the file. No statement shall be built from text read from the file, and no file beside it shall be read or created. | security review S1 (an export is an arbitrary SQLite file; its own manifest of hashes shows that it agrees with itself, not that it can be trusted); F13 | must | `crates/orch-cli/tests/export_hostile.rs::a_file_that_is_not_an_export_is_refused_by_its_header`, `::planted_companion_files_are_neither_read_nor_created`, `::a_corrupt_file_is_refused_by_the_integrity_check`, `::the_connection_is_configured_before_the_first_statement` (each setting and limit read back), `::no_function_trigger_view_or_extension_of_the_file_runs` (an outside canary is unchanged), `::a_statement_past_its_step_budget_is_stopped` (the budget injected); `git grep -n 'ATTACH' crates/orch-infra/src/import` prints nothing; both |
 | R114 | An export shall be accepted only when its `sqlite_schema` is, row for row, the set this binary writes for an export of its own schema version: the project tables without `leases`, `intents` and `request_keys`, the manifest and the blob-chunk table, with the automatic indexes of their keys and nothing else. The importer shall create the destination by its own migrations and never from the file's schema, and shall copy rows only by the fixed statements of "Import bounds" and by inserts with bound values, so that every type, check, key and reference is enforced by the destination. It shall refuse a file with a row count other than its manifest states, a row of another project, a value over the row bounds, text that is not UTF-8, a blob chunk outside the chunk rules, blob bytes that do not hash to their name, a blob no row names and a row naming a blob the file lacks. It shall take over no lease, intent, request key, identity, token or daemon-wide setting from a file. | security review S1 | must | `export_hostile::a_schema_that_is_not_the_contract_is_refused` (one table, index, view, trigger or virtual table more; a generated column; a changed check; a missing table; `leases`, `intents` or `request_keys` present; 10,000 tables more), `::a_row_outside_the_contract_is_refused`, `::blob_chunks_outside_the_contract_are_refused`, `::no_runtime_or_daemon_wide_row_is_taken_over`; both |
 | R115 | An import from an export file shall build its database under a scratch name and give it the name `orch.db`, and only then write the project's record and `.orch-project`, after every check of R113 and R114 has passed for every row and every blob. A refusal (exit 2) or a stop (exit 1) at any earlier point shall leave a data directory that holds no database, no record and no pointer; the scratch database shall be removed by the attempt, or by the next import where the attempt was killed; and a blob file already written shall be an unreferenced file named by the hash of its bytes. The data directory shall not be created before the file has passed its header, its integrity check, its schema and its manifest. | security review S1 (no partial publication) | must | `export_hostile::every_hostile_export_is_refused_before_anything_is_published` (each entry of the hostile export corpus; exit 2, the rule in the `--json` report, no `orch.db`, no record, no pointer, a byte-identical export), `::a_refusal_at_the_last_row_leaves_no_database`, `::a_killed_import_leaves_no_database_and_the_next_one_succeeds` (a stop injected at every batch boundary and before the rename), `::an_export_changed_during_the_import_is_refused`; both |
-| R116 | For every entry of the hostile corpora of "Import bounds", an import and a dry run, each in a process of its own, shall end with the stated outcome within 30 s (except that each writing import and retained resume of the 48-key synthetic native Run fixture must finish successfully within 60 s for release 1.1, as escalation 16 under "Import bounds" specifies) and with the selected memory ceiling enforced in safe orch code under escalation 26 of "Import bounds", regardless of the input's claimed sizes, counts, depth or aliases. `--memory-limit-bytes` defaults to 1,073,741,824 bytes; the supported Linux default-limit matrix must measure peak RSS at most that value, with lower-limit enforcement tests and both R112 write-boundary outcomes. Escalation 26 retires universal pre-main and per-glibc proofs, preserves successful ordinary replay/resume at the default, and specifies parsing, dry-run and resume semantics. An import shall use a constant number of source-byte passes and total work literally linear in the source's size in bytes in orch's importer and data structures, including long common prefixes and comparator work; growing-prefix rescans are forbidden and only SQLite's internal B-tree costs are exempt. Escalation 29 of "Import bounds" governs destination blob observations during recovery and their accepted residuals; its independent conditions and E29-1–5 checks remain required. Preflight shall enforce the aggregate 640 MiB listing metadata admission budget with checked arithmetic before allocating over-budget catalogue state, exit 2 before any write on overflow or excess, and admit equality subject to all other limits (escalation 19 under "Import bounds"). | security review S1 (bounded time and memory, shown by tests and not by a deadline) | must | `import_hostile::every_hostile_document_is_refused_before_any_write` and `export_hostile::every_hostile_export_is_refused_before_anything_is_published` measure both for each entry (the child's peak resident memory from its resource usage, at most the default 1,073,741,824 bytes on the supported Linux image); escalation 26 additionally requires selected-limit enforcement, lower-limit refusals on both write boundaries and adequate-limit resume; the escalation 18 verification requires all 18 release cases on the corrected freeze (three repetitions × two fixture families × dry run, fresh write and retained resume), a nonempty unfinished prefix before every resume, and per-run success, elapsed time and peak RSS; the escalation 16 verification must establish successful complete write and retained resume within 60 s on its fixture, rather than count partial-stage exit 1 as completion, and retain the original measurements and verdicts; the escalation 15 resource proof, as qualified by escalation 19, must establish linear importer work, including long common prefixes, and escalation 26 enforcement/measurement coverage rather than infer either from timings; escalation 19 requires allocation coverage, simultaneous nonmetadata RSS, all-phase work and restart accounting, first-use index construction, boundary/refusal evidence and independent Q3 disposition on the same successor; `import::memory_stays_bounded_on_a_large_project`, `crates/orch-cli/tests/db_export_import.rs::memory_stays_bounded_on_a_large_export`; both |
+| R116 | For every entry of the hostile corpora of "Import bounds", an import and a dry run, each in a process of its own, shall end with the stated outcome within 30 s (except that each writing import and retained resume of the 48-key synthetic native Run fixture must finish successfully within 60 s for release 1.1, as escalation 16 under "Import bounds" specifies) and with the selected memory ceiling enforced in safe orch code under escalation 26 of "Import bounds", regardless of the input's claimed sizes, counts, depth or aliases. `--memory-limit-bytes` defaults to 1,073,741,824 bytes; the supported Linux default-limit matrix must measure peak RSS at most that value, with lower-limit enforcement tests and both R112 write-boundary outcomes. Escalation 26 retires universal pre-main and per-glibc proofs, preserves successful ordinary replay/resume at the default, and specifies parsing, dry-run and resume semantics. An import shall use a constant number of source-byte passes and total work literally linear in the source's size in bytes in orch's importer and data structures, including long common prefixes and comparator work; growing-prefix rescans are forbidden. The SQLite B-tree exception and only those named hash sites activated under escalations 22 and 28 qualify that rule; escalation 23 defines its dependency scope. Escalation 29 of "Import bounds" governs destination blob observations during recovery and their accepted residuals; its independent conditions and E29-1–5 checks remain required. Preflight shall enforce the aggregate 640 MiB listing metadata admission budget with checked arithmetic before allocating over-budget catalogue state, exit 2 before any write on overflow or excess, and admit equality subject to all other limits (escalation 19 under "Import bounds"). | security review S1 (bounded time and memory, shown by tests and not by a deadline) | must | `import_hostile::every_hostile_document_is_refused_before_any_write` and `export_hostile::every_hostile_export_is_refused_before_anything_is_published` measure both for each entry (the child's peak resident memory from its resource usage, at most the default 1,073,741,824 bytes on the supported Linux image); escalation 26 additionally requires selected-limit enforcement, lower-limit refusals on both write boundaries and adequate-limit resume; the escalation 18 verification requires all 18 release cases on the corrected freeze (three repetitions × two fixture families × dry run, fresh write and retained resume), a nonempty unfinished prefix before every resume, and per-run success, elapsed time and peak RSS; the escalation 16 verification must establish successful complete write and retained resume within 60 s on its fixture, rather than count partial-stage exit 1 as completion, and retain the original measurements and verdicts; the escalation 15 resource proof, as qualified by escalation 19, must establish linear importer work, including long common prefixes, and escalation 26 enforcement/measurement coverage rather than infer either from timings; escalation 19 requires allocation coverage, simultaneous nonmetadata RSS, all-phase work and restart accounting, first-use index construction, boundary/refusal evidence and independent Q3 disposition on the same successor; `import::memory_stays_bounded_on_a_large_project`, `crates/orch-cli/tests/db_export_import.rs::memory_stays_bounded_on_a_large_export`; both |
 | R117 | No two tasks of a project shall have ids with one fold key, which is the id with `A` to `Z` read as `a` to `z` ("Filesystem names"). The rule shall be the same on every platform, whatever the filesystem tells apart, and the key shall only ever be compared: no id shall be lower-cased, rewritten or renamed to pass, and every read of a task by its id shall stay exact to the byte. The schema shall enforce it by a unique index on `tasks` over the project and the id under SQLite's `NOCASE` collation, and the file reference by the same comparison. `task.create` shall draw another id, at most 8 times, when the one it drew is refused, and then fail and change nothing. `orch import`, from a 1.0 directory and from an export file, and `orch db restore` shall refuse, before they publish a database or replace anything, a source in which two task ids have one fold key (rule `id_alias`), and a project directory whose `.orchestry/workspaces/` lists a name that has the fold key of one of the source's task ids and that this task may not own (rule `workspace_alias`): for a 1.0 directory and for a backup, a name that is not that id byte for byte (for a backup this clause is provisional until the owner rules on the fifth point of AP14); for an export, which carries no workspace, any such name. They shall list `workspaces/` for its names alone and open or enter no entry of it; the refusal shall name both ids, or the id and the entry, and leave every directory as it was; a restore shall make the comparison itself and refuse a backup whose database lacks the index. The dry run shall report the same, and shall list a workspace that no task names as left in place; nothing shall adopt or remove such a workspace. (AP14) | security review S2, re-review finding S2-R1 (`tsk_Case` and `tsk_case` pass R104 and R106, are two rows with two leases, and are one workspace on a filesystem that folds case; F14) | must | The bare filters `two_task_ids_that_differ_only_in_case_are_refused` (`tsk_Case`, then `tsk_case` refused; `tsk_cas3`, and `tsk_case` in another project, accepted; a read of `tsk_case` finds nothing), `task_ascii_aliases_are_refused_without_rewriting_ids`, `task_lookups_stay_exact_to_the_byte` and `only_task_ids_fold_and_only_the_ascii_letters`, each selecting the 4 entity references (3 until #385 registered `sqlite_v2`; plan: "T8 consumer contracts (issue 109)"); `cargo test -p orch-infra --test sqlite_schema -- task_ids_are_unique_under_ascii_case_only_within_a_project`; the importer preflight unit test `import::preflight::tests::two_task_ids_that_differ_only_in_case_are_refused_before_any_write` in `orch-infra`'s library; `crates/orch-engine/tests/task_ids.rs::create_draws_again_when_an_id_folds_onto_an_existing_one` (a seeded generator), `crates/orch-cli/tests/import_hostile.rs::two_task_ids_that_differ_only_in_case_are_refused_before_any_write` (exit 2, `id_alias`, both paths in the `--json` report, nothing below the data home, a byte-identical source in which both ids stand as written), `::a_workspace_that_folds_onto_a_task_id_is_refused_and_left_unchanged` (task `tsk_case`, a directory `workspaces/tsk_Case` of mode 0000 holding a canary: exit 2, `workspace_alias`, the directory not opened, its bytes and metadata unchanged), `crates/orch-cli/tests/import.rs::a_workspace_at_its_tasks_exact_name_is_kept_and_one_without_a_task_is_reported`, `crates/orch-cli/tests/export_hostile.rs::two_task_ids_that_differ_only_in_case_are_refused_before_publication` (no `orch.db`, no record, no pointer), `::a_directory_already_at_a_tasks_name_is_refused_and_left_unchanged` (under the exact name and under another spelling, each with a canary), `crates/orch-cli/tests/db_backup_restore.rs::a_backup_with_two_task_ids_of_one_fold_key_is_refused_before_any_change` (also a backup whose database lacks the index), `::a_workspace_that_folds_onto_a_restored_task_id_is_refused_before_any_change`; both, and none depends on what the test's filesystem folds |
 | R118 | Before the daemon reuses or enters a task's workspace, merges from it or removes it, it shall have shown the directory to be that task's: it opens `workspaces/<task id>` by that one name without following a link (R102, R106), and then requires that a listing of `workspaces/` holds an entry whose name is the task id byte for byte and which is the directory it opened (the same device and inode). An entry that opens under the id and is not listed under it is another name's directory: preparing shall fail with `workspace`, a `workspace.remove` shall end having removed nothing, and nothing shall be created, changed or removed in that directory, or in the repository on its account. A workspace shall be created only by an exclusive create of that one name, which fails when anything answers to it, followed by the same check; where the check then fails, the daemon shall fail the step and remove only the empty directory that its own exclusive create of that call made and that R145 (2) claimed, and no directory that it merely finds empty. A branch shall be merged or deleted only when the repository's own listing of its refs holds the name R106 allows, byte for byte, and created only when no listed ref has that name's fold key under another spelling. Nothing shall adopt, enter or delete a directory or a branch that these checks do not show to be the task's, whatever the database holds. The checks observe a name, a device and an inode and prove nothing about who made the directory; release 1.1 accepts the six same-user residuals that R145 (7) names for what they cannot show. | security review S2, re-review finding S2-R1 (preparing reuses a directory that answers to the name, and cancelling removes it, so a second id read the first task's files and could delete them; one lease for each task does not serialise two ids on one directory; F14) | must | `crates/orch-infra` workspace tests `a_directory_under_another_spelling_is_not_reused` (a directory `tsk_Case` holding a canary, then preparing `tsk_case`: where the filesystem folds case, `workspace` and nothing reused or created; where it does not, a directory of its own; the canary unchanged in both), `removing_under_another_spelling_removes_nothing`, `a_new_workspace_is_created_exclusively`, `a_filesystem_that_does_not_keep_the_name_gets_no_workspace` (the listing injected), `a_branch_under_another_spelling_is_neither_merged_nor_deleted` (a branch `orchestry/tsk_Case/x` that no run recorded, loose and packed; its commit unchanged), `a_branch_is_not_created_beside_its_other_spelling`; `crates/orch-engine/tests/intents.rs::workspace_remove_leaves_another_names_directory`; `crates/orch-engine/tests/transactions.rs::cancel_failure_and_cleanup_leave_a_foreign_workspace_and_branch_unchanged` (for a task whose id folds onto the foreign names; canaries in the directory and on the branch); Linux. Three paths, none inferred from another. (1) The folding cases run against an injected folding listing on Linux. (2) The exact-name checks (the directory opened by that one name and listed under it byte for byte, the same device and inode) and every canary assertion run natively on the Linux filesystem the test uses, whether or not it folds case. (3) The real folding branch runs only where the test's temporary directory folds case; no Linux filesystem is required to, and none is provisioned for it (record K). Each test prints which of the three it ran, and one that did not run says so and why: the filesystem keeps case, or the test is not implemented yet. A path that did not run is not a pass and is not `env-limited`. None of the tests above is in the tree yet (they are due in T12 and T13); until each exists and has run, its row is pending implementation |
 | R119 | `orch import` from a 1.0 directory shall refuse, changing nothing, while an entry of the running set of `state.json` may still be at work: a local entry whose recorded pid names a process that exists or a process group that still has a member, and every remote entry. 1.0 starts each agent as the leader of its own process group, and a child of the agent can outlive the leader in that group (F17), so a pid whose process is gone does not show that the run's work has ended. 1.0's startup recovery keeps a remote entry only while its peer is registered (F15); the import does not rely on the registry, because removing a peer from it stops nothing on the peer. The refusal shall name each entry by task, run, and pid or peer alias, and say whether the process or only its group was found. The check shall ask only those two questions, each by the existence test that delivers nothing (signal number 0): it shall deliver no signal and read nothing of a process, and the import shall have no option that stops one. A recorded pid of 0 or above 2,147,483,647 shall be passed to no system call and names nothing, and the group question shall not be asked for pid 1, where it would mean every process. `--assume-stopped <run id>`, given once for each run, shall be the owner's statement that the run has ended; the import shall then close that run as R69 closes one whose process is gone, and shall record the statement in `import_manifest` and in its report. Where the process or the group of a named local run still exists, the import shall show the pid and which of the two was found, and proceed only on a typed answer or `--yes` (exit 2 without a terminal and without `--yes`). A run id that names no such entry shall be refused with exit 2. The dry run shall list the same entries and say that the import would refuse. | Red team I1 (blocking) and its residual I1-R1 (the leader's pid alone misses a child that outlived it); N; AP14 | must | `import::refuses_while_a_recorded_process_exists`, `::refuses_while_only_the_recorded_process_group_has_a_member` (the leader gone, a child of its group alive), `::a_pid_of_0_or_1_or_over_the_range_is_never_passed_to_a_group_test`, `::refuses_every_remote_entry_whatever_the_peer_registry_says` (peer registered, removed, registry unreadable), `::assume_stopped_closes_only_the_named_run`, `::a_named_run_whose_pid_or_group_exists_needs_confirmation`, `::the_liveness_check_sends_no_signal` (a fake process table records every call and sees only existence tests), `::dry_run_lists_live_and_remote_entries`; both |
@@ -8384,8 +8384,9 @@ At about 16:10 UTC on 2026-12-01 the owner selected OD-1 option 2:
 
 R116 requires a constant number of source-byte passes and total work literally linear in the source's
 size in bytes in orch's own importer and data structures, including comparator work and long common prefixes. Growing-prefix rescans
-are forbidden. Only SQLite's internal B-tree costs are exempt; a linear count of ordered operations in
-orch code does not suffice if their total work is superlinear. Replace entry-sized comparison sorts and
+are forbidden. SQLite's internal B-tree costs are exempt; escalations 22 and 28 additionally govern
+activation of named hash sites, and escalation 23 defines dependency scope. A linear count of ordered
+operations in orch code does not suffice if their total work is superlinear. Replace entry-sized comparison sorts and
 ordered catalogue structures while preserving exact identity, ordering, duplicate detection and resume
 behavior. This qualification governs the earlier linear-work wording, including the escalation 15 quote;
 it grants no additional AP15 source passes.
@@ -8497,7 +8498,8 @@ approve the design, start implementation or establish acceptance. Require an imm
 with the complete pre-writer predicate, the signed-text amendments and independent disposition of both
 C2/X-2 and C4/X-1 blocks before the controller can route a scoped implementation. Independently review
 the exact documentation head. Apply OD-1 to importer-reachable shared codecs as well as importer-owned
-structures (X-3): expected-linear hashing alone does not prove the literal bound. Preserve signed
+structures (X-3), subject to escalation 23's dependency scope: expected-linear hashing alone does not
+prove the literal bound outside a named site activated under escalations 22 and 28. Preserve signed
 diagnostic ordering, including simultaneous faults, and settle it together with the actual-base migration
 number (X-4). Do not infer diagnostic equivalence merely from unchanged call sites.
 
@@ -8513,8 +8515,9 @@ measured no-scratch result.
 simultaneous per-phase memory coverage obligations under escalation 26, including ordinary nonempty retained attachments and
 overlapping state/Task/Run data. The checked metadata charge and expected allocation estimates do not
 establish escalation 26's selected-limit enforcement or measured default-limit RSS qualification. Preserve the million-entry cap, constant source
-passes, literal linear orch work with only SQLite's internal B-tree exception, and metadata equality,
-over-budget and overflow admission/refusal checks.
+passes, literal linear orch work subject to SQLite's internal B-tree exception and the named-site activation
+conditions of escalations 22 and 28, and metadata equality, over-budget and overflow admission/refusal
+checks.
 
 Qualify one immutable successor commit/tree and verified bundle: independent code and static security
 delta reviews, independent Q3 disposition, all 18 signed scored cases under the existing 30/60-second
@@ -8653,8 +8656,8 @@ estimates alone and the former 0/12 proof ledger are not passing test evidence.
 escalation 25's safe built-in heap/log/read protections and the 01:33 safety decision remain binding:
 no unsafe code, custom VFS, FFI or lint relaxation; no extra snapshot scratch, source write or broader
 sidecar permission. Preserve escalation 21's eight-point hashing and complete pre-writer destination
-admission, and literal linear orch work with only SQLite's internal B-tree costs exempt. The owner ruling
-supplies no implementation, measured result, independent review or consumer/publication acceptance.
+admission, and literal linear orch work subject to SQLite's internal B-tree exception and the named-site activation
+conditions of escalations 22 and 28. The owner ruling supplies no implementation, measured result, independent review or consumer/publication acceptance.
 Require the reviewed contract, scoped implementation, independent code/security dispositions and measured
 results before qualification. All other acceptance and publication holds remain; any policy beyond this
 ruling returns to the supervisor.
@@ -8725,9 +8728,11 @@ charged StatePlan lookup and preflight costs (LD-3); A consumes the proved inter
 streamed state-digest accounting remains with the existing allocation line (LD-4). C/Q3 retains X-2's
 eight-point schedule and facade comparisons (LD-5). Whole-import linearity remains unproved.
 
-The owner's two-hour proof limit stands; this amendment commissions no new experiment or proof
-campaign. Escalation 28 still reserves the typed Agent and RunEvent hash exceptions: no staged exception,
-entry cap, new refusal or test-based work waiver is authorized here. The two facade comparisons and
+This amendment commissions no new experiment or proof campaign. The two-hour proof timebox mentioned
+in escalation 28 was a supervisor suggestion, not an owner rule. Escalation 28 permits preparation of
+a staged named list for typed Agent and RunEvent decoding, subject to each stage's trace, signed wording
+and independent review; it activates no site by itself. No entry cap, new refusal or test-based work
+waiver is authorized by this destination-observation ruling. The two facade comparisons and
 repeated preflight construction still require individual dispositions. Preserve the existing source
 limits, X-2 source authentication/refusal rules, escalation 26 memory contract, historical failures
 and cancellations, and the separate full-A gates: actual affirmative native and six-family decisions
@@ -8751,7 +8756,7 @@ Record the exact commit/tree, observation trace and destination checkpoint for e
 
 Review the exact frozen documentation head independently for correctness and security. The controller
 must resolve both verdicts and dispositions before native adjudication; either block prevents admission.
-The two-hour proof limit and separate full-A/qualification gates above still apply. Existing R116
+The separate full-A/qualification gates above still apply. Existing R116
 30/60-second limits, escalation 26 selected-memory enforcement and default-limit Linux RSS matrix,
 escalation 18 Q2 logical-equality/refusal checks and independent Q3 disposition remain due; these new
 checks neither replace nor pass them.
@@ -8971,11 +8976,91 @@ What these rules do not do: they do not make SQLite's own reading of a hostile f
 has proved. The settings above are the ones SQLite documents for a file from elsewhere, and the library's
 C code is trusted to keep to them.
 
-### Signed importer decisions through 3 December 2026
+### Signed importer decisions through 4 December 2026
 
-These decisions amend R112 and R116 for Task staging, attachment imports and SQL work across native
-recovery and the six-family importer. They record policy and required qualification, not an implemented
-optimization or a passing gate. They do not replace the separate destination-recovery observation schedule.
+These decisions amend R112 and R116 for work exceptions, memory evidence, JSON import, Task staging,
+attachment imports and SQL work across native recovery and the six-family importer. They record policy
+and required qualification, not an implemented optimization or a passing gate. They do not replace the separate destination-recovery observation schedule.
+
+**Escalation 22: named hash-container exception (1 December).** The owner selected:
+
+> 1: Named exception (Recommended)
+
+Expected-linear hash-container work is permitted only at an exhaustive, closed list of enumerated
+importer-reachable H2 sites, with exact signed wording in R116 beside the SQLite B-tree exception.
+The closed list and wording must pass through the shared-document owner and independent review before
+any implementation. A site outside that list is not covered; adding a site needs a new owner ruling,
+except for the staged consideration expressly permitted by escalation 28 below. This decision records
+permission to prepare the list, not activation of any site. Literal linear work remains required in
+all other orch importer code, with constant source passes and no growing-prefix rescans. Preserve the
+640 MiB metadata admission budget, existing source limits, 30/60-second limits and escalation 26's
+selected-memory enforcement and default 1 GiB Linux RSS criterion. Escalation 20 is unaffected; the
+C4 M1 correction and independent re-review and separate signed landings remain prerequisites.
+
+**Escalation 23: evidence correction and dependency scope (1 December).** The owner selected:
+
+> R1-a: fix and rescan (Recommended)
+
+The grant is one private, read-only static evidence correction: correct item-span extraction against
+the existing V1–V11 vectors, repeat the unchanged closure, classification and saved reference searches
+on the same three frozen commits, and freeze the corrected evidence separately. Preserve the original
+evidence and disposition every change in membership, site classification and caller grounds, including
+the bounded representation and negative checks. This grants no build, product change or public action.
+Independent register review precedes exact matching spec/plan wording, renewed two-way comparison and
+the separate signed landing. This daily record does not assert completion of that chain. C4 M2 and
+escalation 21 keep their separate release events.
+
+The owner's dependency-scope choice was:
+
+> L3-1: orch code only (Recommended)
+
+R116's literal linear-work rule binds orch's own code. Four source-keyed ordered maps inside pinned
+dependencies are recorded, not bound by that rule: `saphyr-parser`'s `Parser.anchors` and `Parser.tags`,
+the `serde_yaml_ng` loader's anchors, and `serde_yaml_ng`'s `Document.aliases`. Each remains subject to
+the cap of one YAML document of at most 1,048,576 bytes. This changes neither document admission nor
+the escalation 22 hash exception (OP-3 remains unchanged).
+
+**Escalation 28: staged typed-decoding list (2 December).** The owner selected:
+
+> 1: Staged named list (Recommended)
+
+The escalation 22 named exception may be extended in stages, function by function, to Agent rows
+decoded through `serde_yaml_ng::from_value::<orch_domain::Agent>` into `PreparedImport::load_row`
+(the `IndexMap` environment), and to `RunEvent.data` decoding backed by `preserve_order`. Before each
+stage takes effect, require a complete event trace, exact signed wording through the shared-document
+owner and independent review. Bound every named operation; literal linear work remains required
+everywhere else. Permission to prepare a staged list activates neither site by itself. Each of the
+two facade comparisons and repeated preflight construction requires its own disposition; this grant
+covers none of them, and any needed exception returns to the owner. Preserve existing source limits;
+the proposed entry-cap alternative was not approved because it would change which 1.0 inputs import.
+The two-hour proof timebox mentioned in escalation 28 was the supervisor's speed-review suggestion,
+not an owner rule. Escalations do not pause the goal.
+
+**Escalation 34: E30/B1 memory evidence (3 December).** The owner selected verbatim:
+
+> C: Measure like esc. 26
+
+Use orch's enforced accounting, with reservations within the selected limit, plus kernel-reported peak
+RSS on the supported Linux image as test evidence for E30/B1. No authenticated observer chain is
+required: observer custody, signed observer bundles, a Rust signing key, build-record chains and glibc
+attestation requirements are retired. Static induction and bounds under escalation 30 still carry
+universal claims that finite tests cannot establish.
+
+For B1, run each admitted synthetic cold and delta invocation in a fresh Linux process. Record image,
+executable, fixture and run identity, outcome, selected limit (1,073,741,824 bytes), simultaneous
+reserved-byte high water and that child's kernel peak RSS from startup through exit. Preserve raw
+`wait4` `ru_maxrss` in KiB and its conversion to bytes. Compare charged bytes with the selected limit
+and RSS with escalation 26's criterion; missing or mismatched quantities leave the case unverified.
+Keep enforcement before allocation, overlapping lifetimes, refusal and rollback checks.
+
+For B2, freeze the executable harness, exact invocations and paired fixtures against the independently
+checked candidate. Bind expected whole-invocation L1–L4 counts and byte totals independently of measured
+results before execution. Keep order, fault and negative controls, initial state, cold/delta completion
+and resume, durable outcomes and pointer checks, candidate-parity review, and source/digest bindings
+for candidate, harness, fixtures and count oracles. B3 requires the complete candidate-bound plan,
+affirmative independent review of its exact digest and explicit lead execution admission. A changed
+candidate or plan needs renewed review. Existing envelope, custody, qualification and publication gates
+remain; this decision supplies no execution result or admission.
 
 **Fixed attachment checks.** On 2 December the owner selected:
 
@@ -9076,11 +9161,21 @@ The owner's subsequent scope choice was:
 
 > 2: Import-only
 
-Stored-event payload loading and event decoding retain their current behavior. This ruling does not
-extend ordinary-member semantics to stored-event readback. Qualification remains blocked pending
-resolution of value fidelity across import and readback. A proposal for an additional import-time refusal
-remains unresolved; it authorizes no refusal, normalization or readback change. Linked-feature and layout
-evidence retain their separate gates.
+Stored-event payload loading and event decoding retain their current behavior under E36. The import-only
+ruling does not extend ordinary-member semantics to stored-event readback. E37 below resolves the
+additional import-time refusal proposal. Linked-feature and layout evidence retain their separate gates.
+
+**E37: refusal at import (owner decision, 3 December 2026).** The owner chose:
+
+> 1: Refuse at import (Recommended)
+
+Before persistence, compare the expected literal JSON import value with the result of each of the two existing stored-event read paths for the representation that would be written. Refuse the import if either path would refuse the representation or produce a different literal JSON value. Dry run, import and resume apply the same bounded decision and return a content-free diagnostic. This deliberately refuses affected legacy events at import. E36 continues to govern the stored-event readers.
+
+Implement the decision at the import boundary. Establish fidelity for both read paths, literal linear work, and compliance with the selected 1 GiB memory limit, including simultaneously live allocations. Verify atomic refusal before persistence, including batch effects and resume progress. Independent review of the frozen correction and dispositions of its findings precede reconsideration of R-A. The owner decision authorizes the correction. R-A and qualification remain blocked pending evidence.
+
+This decision supersedes the previously unresolved extra import-time refusal proposal. It does not authorize
+normalization or a stored-event reader change. The correction is authorized; its evidence and review
+gates remain due, and this documentation supplies no implementation or runtime pass.
 
 **Qualification obligations (Linux; future checks, no results asserted).**
 
@@ -9091,7 +9186,7 @@ evidence retain their separate gates.
 | Persistent memory shortage | Commit a cold first job, then grow a competing reservation until the next same-key cold Task read cannot reserve. The cold comparator latches Memory, rolls back that unit and retains earlier commits. The warm job can commit; with shortage persisting, its next applicable fixed cold check latches Memory. Check durable prefix, any already-committed project record, no pointer on completion refusal, live allocation within charge and charges within budget. |
 | Recovered memory shortage | Repeat the shortage case, releasing the competing reservation before the next cold observation. With no other fault, warm completion may publish the pointer without observing Memory. Check output, pointer and advance reservations; retain the cold comparator's earlier refusal. |
 | SQL work and cursor observation | Count every visited row/index entry, both staging counts, all query invocations, retries/resume/invalidation and first-use construction. Retain comparisons of on-path/off-path raw damage for cursor and indexed-seek proposals, recording delayed or missed detection. Neither timings nor accepted observation changes close the linear-work requirement. |
-| Import interpretation | Independently review corrected state and production event import on one exact frozen source, including literal member/string semantics, existing validation and resource bounds. Retain the unresolved readback qualification gate and separate linked-feature/layout gates. |
+| Import interpretation and E37 refusal | Independently review corrected state and production event import on one exact frozen source, including literal member/string semantics, existing validation and resource bounds. Prove both existing stored-event read paths return the expected literal JSON value for the representation to be written; otherwise refuse before persistence. Verify the same bounded decision and content-free diagnostic in dry run, import and resume, literal linear work, the selected 1 GiB limit including simultaneous live allocations, and atomic refusal including batch effects and resume progress. Disposition independent review findings on the frozen correction before reconsidering R-A. R-A and qualification remain blocked pending evidence; linked-feature/layout gates remain separate. |
 
 Before attachment implementation, require the policy choice, independent review and affirmative
 adjudication of the exact amended design, remaining completion/facade evidence, one named owner with
@@ -9107,8 +9202,8 @@ equality alone prove no full composition. A fresh integrated admission requires 
 evidence from all three tracks on the actual successor. Verified integrated admission precedes dependent
 slices; qualification needs their verified executable, its bound plan, independent review and explicit
 execution admission. Existing staging, replay/recovery, live-copy, backup/restore, acceptance and
-publication holds remain. These documentary decisions supply no implementation, runtime result or
-permission to merge; only the owner merges.
+publication holds remain. These documentary decisions grant no implementation, runtime result or merge
+on their own; merges follow the supervisor's merge gates.
 
 ### Vectors
 

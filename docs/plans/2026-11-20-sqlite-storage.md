@@ -128,8 +128,9 @@ At about 16:10 UTC on 2026-12-01 the owner selected OD-1 option 2:
 
 R116 requires a constant number of source-byte passes and total work literally linear in the source's
 size in bytes in orch's own importer and data structures, including comparator work and long common prefixes. Growing-prefix rescans
-are forbidden. Only SQLite's internal B-tree costs are exempt; a linear count of ordered operations in
-orch code does not suffice if their total work is superlinear. Replace entry-sized comparison sorts and
+are forbidden. SQLite's internal B-tree costs are exempt; escalations 22 and 28 additionally govern
+activation of named hash sites, and escalation 23 defines dependency scope. A linear count of ordered
+operations in orch code does not suffice if their total work is superlinear. Replace entry-sized comparison sorts and
 ordered catalogue structures while preserving exact identity, ordering, duplicate detection and resume
 behavior. This qualification governs the earlier linear-work wording, including the escalation 15 quote;
 it grants no additional AP15 source passes.
@@ -241,7 +242,8 @@ approve the design, start implementation or establish acceptance. Require an imm
 with the complete pre-writer predicate, the signed-text amendments and independent disposition of both
 C2/X-2 and C4/X-1 blocks before the controller can route a scoped implementation. Independently review
 the exact documentation head. Apply OD-1 to importer-reachable shared codecs as well as importer-owned
-structures (X-3): expected-linear hashing alone does not prove the literal bound. Preserve signed
+structures (X-3), subject to escalation 23's dependency scope: expected-linear hashing alone does not
+prove the literal bound outside a named site activated under escalations 22 and 28. Preserve signed
 diagnostic ordering, including simultaneous faults, and settle it together with the actual-base migration
 number (X-4). Do not infer diagnostic equivalence merely from unchanged call sites.
 
@@ -257,8 +259,9 @@ measured no-scratch result.
 simultaneous per-phase memory coverage obligations under escalation 26, including ordinary nonempty retained attachments and
 overlapping state/Task/Run data. The checked metadata charge and expected allocation estimates do not
 establish escalation 26's selected-limit enforcement or measured default-limit RSS qualification. Preserve the million-entry cap, constant source
-passes, literal linear orch work with only SQLite's internal B-tree exception, and metadata equality,
-over-budget and overflow admission/refusal checks.
+passes, literal linear orch work subject to SQLite's internal B-tree exception and the named-site activation
+conditions of escalations 22 and 28, and metadata equality, over-budget and overflow admission/refusal
+checks.
 
 Qualify one immutable successor commit/tree and verified bundle: independent code and static security
 delta reviews, independent Q3 disposition, all 18 signed scored cases under the existing 30/60-second
@@ -397,8 +400,8 @@ estimates alone and the former 0/12 proof ledger are not passing test evidence.
 escalation 25's safe built-in heap/log/read protections and the 01:33 safety decision remain binding:
 no unsafe code, custom VFS, FFI or lint relaxation; no extra snapshot scratch, source write or broader
 sidecar permission. Preserve escalation 21's eight-point hashing and complete pre-writer destination
-admission, and literal linear orch work with only SQLite's internal B-tree costs exempt. The owner ruling
-supplies no implementation, measured result, independent review or consumer/publication acceptance.
+admission, and literal linear orch work subject to SQLite's internal B-tree exception and the named-site activation
+conditions of escalations 22 and 28. The owner ruling supplies no implementation, measured result, independent review or consumer/publication acceptance.
 Require the reviewed contract, scoped implementation, independent code/security dispositions and measured
 results before qualification. All other acceptance and publication holds remain; any policy beyond this
 ruling returns to the supervisor.
@@ -478,9 +481,11 @@ charged StatePlan lookup and preflight costs (LD-3); A consumes the proved inter
 streamed state-digest accounting remains with the existing allocation line (LD-4). C/Q3 retains X-2's
 eight-point schedule and facade comparisons (LD-5). Whole-import linearity remains unproved.
 
-The owner's two-hour proof limit stands; this amendment commissions no new experiment or proof
-campaign. Escalation 28 still reserves the typed Agent and RunEvent hash exceptions: no staged exception,
-entry cap, new refusal or test-based work waiver is authorized here. The two facade comparisons and
+This amendment commissions no new experiment or proof campaign. The two-hour proof timebox mentioned
+in escalation 28 was a supervisor suggestion, not an owner rule. Escalation 28 permits preparation of
+a staged named list for typed Agent and RunEvent decoding, subject to each stage's trace, signed wording
+and independent review; it activates no site by itself. No entry cap, new refusal or test-based work
+waiver is authorized by this destination-observation ruling. The two facade comparisons and
 repeated preflight construction still require individual dispositions. Preserve the existing source
 limits, X-2 source authentication/refusal rules, escalation 26 memory contract, historical failures
 and cancellations, and the separate full-A gates: actual affirmative native and six-family decisions
@@ -504,7 +509,7 @@ Record the exact commit/tree, observation trace and destination checkpoint for e
 
 Review the exact frozen documentation head independently for correctness and security. The controller
 must resolve both verdicts and dispositions before native adjudication; either block prevents admission.
-The two-hour proof limit and separate full-A/qualification gates above still apply. Existing R116
+The separate full-A/qualification gates above still apply. Existing R116
 30/60-second limits, escalation 26 selected-memory enforcement and default-limit Linux RSS matrix,
 escalation 18 Q2 logical-equality/refusal checks and independent Q3 disposition remain due; these new
 checks neither replace nor pass them.
@@ -568,12 +573,92 @@ adapter the daemon builds and nothing else.
 
 The lasting choices are in ADR 0017. Limits and numbers live in the spec and in the tests it names.
 
-## Signed importer decisions through 3 December 2026
+## Signed importer decisions through 4 December 2026
 
-The spec's [signed importer decisions](../specs/2026-11-20-sqlite-storage.md#signed-importer-decisions-through-3-december-2026)
+The spec's [signed importer decisions](../specs/2026-11-20-sqlite-storage.md#signed-importer-decisions-through-4-december-2026)
 amend T21 / R112 / R116. Apply them to every dependent implementation and qualification step. These are
 requirements for future work; no implementation or runtime pass is supplied here. The separate
 destination-recovery observation schedule retains its own scope.
+
+**Escalation 22: named hash-container exception (1 December).** The owner selected:
+
+> 1: Named exception (Recommended)
+
+Expected-linear hash-container work is permitted only at an exhaustive, closed list of enumerated
+importer-reachable H2 sites, with exact signed wording in R116 beside the SQLite B-tree exception.
+The closed list and wording must pass through the shared-document owner and independent review before
+any implementation. A site outside that list is not covered; adding a site needs a new owner ruling,
+except for the staged consideration expressly permitted by escalation 28 below. This decision records
+permission to prepare the list, not activation of any site. Literal linear work remains required in
+all other orch importer code, with constant source passes and no growing-prefix rescans. Preserve the
+640 MiB metadata admission budget, existing source limits, 30/60-second limits and escalation 26's
+selected-memory enforcement and default 1 GiB Linux RSS criterion. Escalation 20 is unaffected; the
+C4 M1 correction and independent re-review and separate signed landings remain prerequisites.
+
+**Escalation 23: evidence correction and dependency scope (1 December).** The owner selected:
+
+> R1-a: fix and rescan (Recommended)
+
+The grant is one private, read-only static evidence correction: correct item-span extraction against
+the existing V1–V11 vectors, repeat the unchanged closure, classification and saved reference searches
+on the same three frozen commits, and freeze the corrected evidence separately. Preserve the original
+evidence and disposition every change in membership, site classification and caller grounds, including
+the bounded representation and negative checks. This grants no build, product change or public action.
+Independent register review precedes exact matching spec/plan wording, renewed two-way comparison and
+the separate signed landing. This daily record does not assert completion of that chain. C4 M2 and
+escalation 21 keep their separate release events.
+
+The owner's dependency-scope choice was:
+
+> L3-1: orch code only (Recommended)
+
+R116's literal linear-work rule binds orch's own code. Four source-keyed ordered maps inside pinned
+dependencies are recorded, not bound by that rule: `saphyr-parser`'s `Parser.anchors` and `Parser.tags`,
+the `serde_yaml_ng` loader's anchors, and `serde_yaml_ng`'s `Document.aliases`. Each remains subject to
+the cap of one YAML document of at most 1,048,576 bytes. This changes neither document admission nor
+the escalation 22 hash exception (OP-3 remains unchanged).
+
+**Escalation 28: staged typed-decoding list (2 December).** The owner selected:
+
+> 1: Staged named list (Recommended)
+
+The escalation 22 named exception may be extended in stages, function by function, to Agent rows
+decoded through `serde_yaml_ng::from_value::<orch_domain::Agent>` into `PreparedImport::load_row`
+(the `IndexMap` environment), and to `RunEvent.data` decoding backed by `preserve_order`. Before each
+stage takes effect, require a complete event trace, exact signed wording through the shared-document
+owner and independent review. Bound every named operation; literal linear work remains required
+everywhere else. Permission to prepare a staged list activates neither site by itself. Each of the
+two facade comparisons and repeated preflight construction requires its own disposition; this grant
+covers none of them, and any needed exception returns to the owner. Preserve existing source limits;
+the proposed entry-cap alternative was not approved because it would change which 1.0 inputs import.
+The two-hour proof timebox mentioned in escalation 28 was the supervisor's speed-review suggestion,
+not an owner rule. Escalations do not pause the goal.
+
+**Escalation 34: E30/B1 memory evidence (3 December).** The owner selected verbatim:
+
+> C: Measure like esc. 26
+
+Use orch's enforced accounting, with reservations within the selected limit, plus kernel-reported peak
+RSS on the supported Linux image as test evidence for E30/B1. No authenticated observer chain is
+required: observer custody, signed observer bundles, a Rust signing key, build-record chains and glibc
+attestation requirements are retired. Static induction and bounds under escalation 30 still carry
+universal claims that finite tests cannot establish.
+
+For B1, run each admitted synthetic cold and delta invocation in a fresh Linux process. Record image,
+executable, fixture and run identity, outcome, selected limit (1,073,741,824 bytes), simultaneous
+reserved-byte high water and that child's kernel peak RSS from startup through exit. Preserve raw
+`wait4` `ru_maxrss` in KiB and its conversion to bytes. Compare charged bytes with the selected limit
+and RSS with escalation 26's criterion; missing or mismatched quantities leave the case unverified.
+Keep enforcement before allocation, overlapping lifetimes, refusal and rollback checks.
+
+For B2, freeze the executable harness, exact invocations and paired fixtures against the independently
+checked candidate. Bind expected whole-invocation L1–L4 counts and byte totals independently of measured
+results before execution. Keep order, fault and negative controls, initial state, cold/delta completion
+and resume, durable outcomes and pointer checks, candidate-parity review, and source/digest bindings
+for candidate, harness, fixtures and count oracles. B3 requires the complete candidate-bound plan,
+affirmative independent review of its exact digest and explicit lead execution admission. A changed
+candidate or plan needs renewed review. Existing envelope, custody, qualification and publication gates
+remain; this decision supplies no execution result or admission.
 
 The owner chose “A1: Check at fixed points (Recommended)”: check the Task declaration at the first
 attachment in a consecutive run, after invalidation and at completion. The supervisor, under delegation,
@@ -596,8 +681,20 @@ then limited scope with “2: Import-only”. Use ordinary JSON member/value sem
 production run-event import, preserving strings as strings. The owner accepts the narrow difference
 from Rust 1.0 values or accept/refuse decisions. Other validation, input limits, duplicate-key handling
 and refusal ordering remain. Stored-event payload loading and event decoding retain their behavior.
-Qualification remains blocked pending resolution of import/readback value fidelity. The proposed extra
-import-time refusal is unresolved and supplies no implementation authority.
+E37 below resolves the additional import-time refusal proposal; qualification remains blocked pending
+evidence.
+
+**E37: refusal at import (owner decision, 3 December 2026).** The owner chose:
+
+> 1: Refuse at import (Recommended)
+
+Before persistence, compare the expected literal JSON import value with the result of each of the two existing stored-event read paths for the representation that would be written. Refuse the import if either path would refuse the representation or produce a different literal JSON value. Dry run, import and resume apply the same bounded decision and return a content-free diagnostic. This deliberately refuses affected legacy events at import. E36 continues to govern the stored-event readers.
+
+Implement the decision at the import boundary. Establish fidelity for both read paths, literal linear work, and compliance with the selected 1 GiB memory limit, including simultaneously live allocations. Verify atomic refusal before persistence, including batch effects and resume progress. Independent review of the frozen correction and dispositions of its findings precede reconsideration of R-A. The owner decision authorizes the correction. R-A and qualification remain blocked pending evidence.
+
+This decision supersedes the previously unresolved extra import-time refusal proposal. It does not authorize
+normalization or a stored-event reader change. The correction is authorized; its evidence and review
+gates remain due, and this documentation supplies no implementation or runtime pass.
 
 | Ordered work / gate | Required result before advancing |
 |---|---|
@@ -609,15 +706,18 @@ import-time refusal is unresolved and supplies no implementation authority.
 | Verify persistent shortage | After a cold first commit, reserve competing budget so the next same-key cold Task read cannot reserve. Compare the cold Memory refusal/rollback/prefix with a warm commit followed by Memory at the next applicable fixed cold check while shortage persists. Verify any durable project record, withheld pointer on completion refusal, live allocation within charge and charges within budget. |
 | Verify recovered shortage | Repeat, releasing the competing reservation before the next cold observation. With no other fault, warm completion may succeed and publish its pointer without observing Memory. Retain the cold comparator's earlier refusal; check output and advance reservations. |
 | Close literal SQL work | Establish the bounded design using actual queries/plans/call counts and all-phase accounting. Include visited table rows/index entries, both staging counts, retries/resume/invalidation and first-use construction. Retain cursor/indexed-seek on-path/off-path raw-damage comparisons and report delayed or missed detection. Products and timings are diagnostics, not a linear-work pass. |
-| Freeze the import-only JSON correction | Independently review corrected state and production event import on the same exact source for member/value semantics, existing validation and resource bounds. Preserve the readback hold and unresolved refusal proposal. Linked-feature and layout evidence require separate affirmative checks. |
+| Freeze the import-only JSON correction and E37 refusal | Independently review corrected state and production event import on the same exact frozen source for member/value semantics, existing validation and resource bounds. Verify fidelity through both existing stored-event read paths for the representation to be written, the same bounded pre-persistence refusal and content-free diagnostic in dry run/import/resume, literal linear work, the selected 1 GiB limit including simultaneous live allocations, and atomic refusal including batch effects and resume progress. Disposition findings before reconsidering R-A; R-A and qualification remain blocked pending evidence. Linked-feature and layout evidence require separate affirmative checks. |
 | Join native, six-family and allocation evidence | Follow actual corrective successors; require compatible affirmative evidence on one combined source/tree, selected-result last-error-owner custody including paired operation/rollback errors, ordered same-owner composition and audited overlaps. Isolated helper positives or byte equality do not establish full composition. Obtain fresh integrated admission before dependent slices. |
-| Admit and execute qualification | Consume the verified executable, exact candidate-bound plan, independent review and explicit execution admission. The unresolved readback gate blocks qualification. Keep all staging, replay/recovery, live-copy, backup/restore, acceptance and publication holds and earlier failures/cancellations on record. |
+| Admit and execute qualification | Consume the verified executable, exact candidate-bound plan, independent review and explicit execution admission. The E37 evidence gate blocks qualification. Keep all staging, replay/recovery, live-copy, backup/restore, acceptance and publication holds and earlier failures/cancellations on record. |
 
 The spec's Linux qualification table defines the required checks and outcomes, not results. Policy
-answers discharge only their named observation holds. No new refusal, facade check, reduced limit, work
-exemption, schema change, ordinary storage change or wider shared-file admission follows. Keep this
-contract PR draft through review dispositions and required Linux CI. The goal remains active and
-independent admitted work continues. Only the owner merges.
+answers discharge only their named observation holds. Those observation decisions authorize no new
+refusal, facade check, reduced limit, work exemption, schema change, ordinary storage change or wider
+shared-file admission. Escalations 22 and 28 separately govern named-site preparation and activation;
+escalation 37 separately authorizes the import-time refusal above. Keep this contract PR draft through
+review dispositions and required Linux CI. The goal remains active and
+independent admitted work continues. These documentary decisions grant no implementation, runtime
+result or merge on their own; merges follow the supervisor's merge gates.
 
 ## Tasks
 
