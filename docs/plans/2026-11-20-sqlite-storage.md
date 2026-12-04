@@ -111,8 +111,99 @@ peak, and the YAML ruling supplies no state-acceptance change or proof of memory
 Before commissioning B, require a new frozen pin, independent code and security delta reviews, explicit
 F-2 agreement for accepted inputs, successor linkage and a complete envelope. E40's matching layout
 receipts release only their terms. Candidate execution still needs separate signed admission. E39 AP8
-offline copy remains awaiting owner authority. No evidence, admission, activation or publication hold is
-discharged by this documentation.
+offline copy remains awaiting owner authority. The E44/E26 amendment below corrects the memory-proof hold; other admission, activation and publication
+holds remain.
+
+## Escalations 44–45 and E26 correction: delegated decisions (2026-12-04 UTC)
+
+At 01:09 UTC, the supervising session (orch-bot supervisor) signed these decisions under the owner's
+recorded delegation: it may decide when it independently agrees with the lead, and must refer disagreement
+to the owner. The supervisor recorded agreement with both recommendations and no reversal of an owner
+ruling. The signed decision, exact private source identities, four complete-file digests and evidence
+remain in the private controller record. This public record carries the sanitized terms and exclusions.
+
+### E44: R1 private freeze and seven layout terms approved
+
+Approve R1 alone in a separate private freeze above the authorized source and linked implementation.
+Use borrowed decoding in `OrchestratorState::from_raw` and `Check::running` to remove the field clone on
+the importer and shared daemon path. Preserve daemon and importer decoded values, fallbacks, refusal
+classifications and diagnostics across all four V-F7-10 forms. Require a frozen commit/tree, independent
+code and importer-security delta reviews, and an updated envelope before use. R2 is deferred. The
+separately signed repeated-anchor YAML remedy keeps its own freeze and reviews.
+
+Approve private same-pin collection of exactly `S_V`, `e_B(String,Value)`, `S_RE`, `e_RB`, `e_C`, `S_RT`
+and `S_F`, with the same compiler, Linux target, features and linked implementation. E40 provenance and
+controller verification apply. These receipts discharge only matching terms and identities; neither
+this extension nor the R1 approval admits candidate execution. Execution still needs separate signed
+admission. The original E40 verification covers only proof v2 section 6; it is not general runtime proof.
+
+The universal F7′ numerical ceiling and its derived approximately 92 MB margin are withdrawn from
+qualification. The conditional requested-allocation lower bound of 932,634,515 bytes survives as a design
+quantity, not a whole-process RSS ceiling. Continue paper tightening where it guides design.
+
+### E26: enforce + test, without a paper-bound gate
+
+The owner's E26 choices remain verbatim:
+
+> Instead of a hard coded limit, allow user to set an upper limit in argument and default to 1GB
+
+> Enforce + test (Recommended)
+
+E26 is satisfied by orch's enforced in-code reservations within the selected limit plus measured peak
+RSS in release tests on the supported Linux image. The delegated decision records satisfaction on private
+freeze v3, with measured peak RSS reported as 23.5 MB. That result belongs to that freeze and its release
+tests; it is not a result on this documentation head, R1 or an untested successor. Keep the argument,
+shared-budget enforcement, lower-limit tests and default-limit Linux matrix specified under
+"Escalation 26". F7′ is a design aid, not an acceptance gate: inability to affirm E26 on paper holds neither
+E26 nor B. The distinct frozen-input, review, envelope and signed-execution requirements for B remain.
+
+### E45: revision 3 policy signed, executable admission excluded
+
+The signature covers exactly the four complete files of private revision 3: `producer-design.md`,
+`proposed-adr.md`, `proposed-plan.md` and `proposed-spec.md`, bound by their recorded SHA-256 digests.
+It signs the following policy only:
+
+- **R1 cleanup authentication.** A durable cleanup-only service key authenticates the old generation,
+  request, status and recovery epoch after slot deletion or reuse. Only authenticated `Cleaned`,
+  `UnavailableAbsent` or `UnavailableReused` may finish local cleanup, with durable positive producer
+  proof and exact SQL reconciliation already in hand. Conflict preserves custody.
+- **R2 capacity.** Reserve separate runtime and producer pools of 4,096 entries each and bind both durably
+  before launch. Abandoned, corrupt and interrupted entries count. At capacity, refuse new recoverable
+  launches while keeping recovery available. Runtime capacity returns only after durable local completion,
+  unlink and directory sync. The combined 256 MiB peak covers logical record data only, not physical usage.
+- **Operator recovery.** No TTL or eviction. A separately authenticated operator may authorize abandonment
+  under an exclusive epoch fence. Journal and sync the decision, archive evidence or obtain explicit
+  destruction consent, complete durable reclamation, then explicitly resume. `AbandonedUnresolved` conveys
+  no acknowledgement, settlement or success. Failed fencing leaves admission disabled.
+- **SQL and portable artifacts.** Retain settlement history through acknowledgement and run deletion,
+  without backfill, expiry or cascade; include history in database backups. Exclude authority markers from
+  portable project transfer and private runtime, producer and recovery evidence from all portable artifacts.
+  Restored old-lineage history carries no authority. E41's R80/G4 exception still applies.
+
+The signature expressly excludes these implementation-readiness items:
+
+| Item | Required evidence still open |
+| --- | --- |
+| U1 | Frozen corrected composition commit/tree, verified ref or bundle and defining blob IDs. |
+| U2 | Actual field types/maxima, complete encoder sizing and corresponding readers. |
+| U3 | Allocated migration and ADR, pinned reader refusal/support and unchanged rows with zero backfill. |
+| U4 | Approved crypto dependency, checksums, features and APIs for all three credential domains and control integrity. |
+| U5 | Complete real finish projection, revisions, canonical encoding and replay/refusal evidence. |
+| U6 | Concrete Linux locks, authority/key provisioning, physical resource bounds, fault handling and restart/offline recovery. |
+| U7 | Written pinned T21/T23/T24 dispositions, cross-reader and portable-artifact evidence. |
+
+C1 encoding/source and C3 authentication remain open. C2 lock ordering remains conditional on U6;
+C4 bounds/recovery on U2/U6 evidence; C5 on U3/U7 acceptance. Carry editorial H1 into the executable
+contract freeze. The controlling connection allocation remains 4/27/1, including one operator slot.
+
+This authorizes no executable API, dependency, DDL, migration allocation or product work. Separate
+implementation admission is required; changed bytes need independent delta review. G1–G15 and the existing
+private gate receipt still bind, including real SQLite with authenticated closure for Finished and both
+unknown outcomes (G13), and the actual admitted runtime composition (G14). Re-anchor, cancelled readers,
+V14, B1, FULL and downstream, T21, AP14/#596, activation, publication and merge retain their separate gates.
+Policy signature supplies no compatibility signoff. Private layout, allocation and release-test evidence
+has only its stated pin, terms and test scope; it does not discharge these gates.
+
 
 ## Escalation 15: native Run planning and R116 (2026-11-30)
 
@@ -482,7 +573,9 @@ escalation 25's safe built-in heap/log/read protections and the 01:33 safety dec
 no unsafe code, custom VFS, FFI or lint relaxation; no extra snapshot scratch, source write or broader
 sidecar permission. Preserve escalation 21's eight-point hashing and complete pre-writer destination
 admission, and literal linear orch work subject to SQLite's internal B-tree exception and the named-site activation
-conditions of escalations 22 and 28. The owner ruling supplies no implementation, measured result, independent review or consumer/publication acceptance.
+conditions of escalations 22 and 28. The original E26 ruling supplied no implementation, measured result, independent review or consumer/publication acceptance.
+The delegated E44/E26 decision above records satisfaction on private freeze v3 only; successor qualification
+requires its own applicable evidence.
 Require the reviewed contract, scoped implementation, independent code/security dispositions and measured
 results before qualification. All other acceptance and publication holds remain; any policy beyond this
 ruling returns to the supervisor.
