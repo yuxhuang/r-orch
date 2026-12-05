@@ -45,7 +45,7 @@ impl Planner {
         }
     }
 
-    fn create_scratch(&self) -> io::Result<File> {
+    pub(super) fn create_scratch(&self) -> io::Result<File> {
         use std::os::unix::fs::MetadataExt;
         // An anonymous handle needs no private directory and cannot leave an
         // artifact on abrupt death. Canonical parents exclude source/project and
