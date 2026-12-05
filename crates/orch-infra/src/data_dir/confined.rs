@@ -291,6 +291,18 @@ impl ConfinedDir {
         Ok(File::from(fd))
     }
 
+    /// A fresh descriptor-confined stream. Names remain untrusted components.
+    pub(crate) fn entries(&self) -> Result<Dir> {
+        let fd = openat(
+            &self.file,
+            ".",
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(io::Error::from)?;
+        Dir::from_fd(fd).map_err(|e| io::Error::from(e).into())
+    }
+
     /// Names are listing results, not paths or evidence of an entry's type.
     pub fn list(&self) -> Result<Vec<OsString>> {
         // A fresh open description keeps concurrent iterators' offsets separate.

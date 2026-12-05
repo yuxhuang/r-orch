@@ -350,6 +350,8 @@ fn daemon_linked_process_constructions_are_gated_or_explicitly_excluded() {
             ("orch-infra/src/process/manager.rs".into(), 1),
             ("orch-infra/src/models/discovery.rs".into(), 1),
             ("orch-infra/src/storage/remote.rs".into(), 1),
+            // cfg(test) fresh-process heap fixture; it waits after the gate ends.
+            ("orch-infra/src/sqlite/heap.rs".into(), 1),
         ])
     );
 }

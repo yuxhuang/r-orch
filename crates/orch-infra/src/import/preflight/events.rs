@@ -93,11 +93,23 @@ impl ImportEventStream {
     }
 }
 impl PreparedImport {
-    pub fn event_inventory(&self) -> std::collections::BTreeMap<String, String> {
+    pub fn event_inventory(&self) -> crate::import::EventInventory {
         self.events
             .iter()
             .map(|s| (s.run.clone(), s.hash.clone()))
             .collect()
+    }
+    /// Borrow checked Run IDs and hashes until the whole catalogue is admitted.
+    pub fn event_inventory_with_budget(
+        &self,
+        budget: &crate::import::memory::Budget,
+    ) -> Result<crate::import::AdmittedEventInventory, crate::import::memory::CatalogueError> {
+        crate::import::AdmittedEventInventory::build_projected(
+            budget,
+            self.events
+                .iter()
+                .map(|input| (input.run.as_str(), input.hash.as_str())),
+        )
     }
     pub fn event_file_count(&self) -> usize {
         self.events.len()

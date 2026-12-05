@@ -1,0 +1,1 @@
+Offline import now charges its shared inventories, SQLite heap and write-ahead-log allowances to one memory ledger before it allocates them, so a source that needs more than the ledger holds is refused before any destination write instead of exhausting memory.

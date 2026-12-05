@@ -1,8 +1,25 @@
 //! Native import batches and private state checkpoints; no project cutover.
 use super::*;
+mod progress_bounds;
 use crate::import::ImportBatch;
 use orch_core::store::{Principal, UnitOfWork};
 use rusqlite::{OptionalExtension, params};
+
+fn catalogue_error(error: crate::import::memory::CatalogueError) -> StoreError {
+    match error {
+        // The original typed failure is latched in the shared Budget. Preserve
+        // the port's existing bounded public message without an error string.
+        crate::import::memory::CatalogueError::Memory(_) => {
+            backend("SQLite storage operation failed")
+        }
+        crate::import::memory::CatalogueError::Duplicate => {
+            backend("duplicate authenticated inventory key")
+        }
+        crate::import::memory::CatalogueError::InvalidKey => {
+            backend("invalid authenticated inventory key")
+        }
+    }
+}
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -35,6 +52,7 @@ impl ImportProgress {
     fn parse(value: Option<&str>, source: &str) -> store::Result<Self> {
         let progress: Self = match value {
             Some(value) => {
+                progress_bounds::validate(value, source).map_err(backend)?;
                 serde_json::from_str(value).map_err(|_| backend("invalid import progress"))?
             }
             None => Self {
@@ -139,7 +157,7 @@ impl Unit<'_, '_> {
                 .query_row(
                     "SELECT value FROM daemon_config WHERE key=?1",
                     [&key],
-                    |row| row.get(0),
+                    |r| progress_bounds::row(r, 0, &source),
                 )
                 .optional()?;
             let mut progress = ImportProgress::parse(previous.as_deref(), &source)?;
@@ -262,9 +280,34 @@ impl SqliteStorage {
         {
             return Err(backend("import requires an owner and absolute source"));
         }
+        let inventory = crate::import::AdmittedImportInventory::build(
+            self.owner.shared.memory.budget(),
+            inventory.iter(),
+        )
+        .map_err(catalogue_error)?;
+        self.check_import_source_with_inventory(caller, source, inventory)
+            .await
+    }
+
+    /// Selected immutable inventory; its charge follows the queued closure and receipt.
+    pub async fn check_import_source_with_inventory(
+        &self,
+        caller: Caller,
+        source: String,
+        inventory: crate::import::AdmittedImportInventory,
+    ) -> store::Result<WriteAttempt> {
+        if !inventory.uses_budget(self.owner.shared.memory.budget()) {
+            return Err(backend("inventory belongs to another import invocation"));
+        }
+
+        if !matches!(caller.principal, Principal::Owner { .. })
+            || !std::path::Path::new(&source).is_absolute()
+        {
+            return Err(backend("import requires an owner and absolute source"));
+        }
         self.retained_write(caller, store::Lane::Entities, None)
             .attempt_unit(Box::new(move |unit| {
-                unit.check_import_source(source, inventory)
+                unit.check_import_source(&source, inventory.as_catalogue())
             }))
             .await
     }
@@ -368,7 +411,7 @@ impl Unit<'_, '_> {
                 .query_row(
                     "SELECT value FROM daemon_config WHERE key=?1",
                     [format!("import:{project}")],
-                    |r| r.get(0),
+                    |r| progress_bounds::row(r, 0, source),
                 )
                 .optional()?;
             let parsed = ImportProgress::parse(progress.as_deref(), source)?;
@@ -420,8 +463,8 @@ impl Unit<'_, '_> {
 
     fn check_import_source(
         &mut self,
-        source: String,
-        inventory: crate::import::ImportInventory,
+        source: &str,
+        inventory: &crate::import::ImportInventory,
     ) -> store::Result<()> {
         port(self.ensure_committable())?;
         let result: Result<()> = (|| {
@@ -431,14 +474,25 @@ impl Unit<'_, '_> {
             let mut progress = self
                 .tx
                 .prepare("SELECT key,value FROM daemon_config WHERE key LIKE 'import:%'")?;
-            let rows =
-                progress.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            let rows = progress.query_map([], |r| {
+                let key = r
+                    .get_ref(0)?
+                    .as_str()
+                    .map_err(|_| rusqlite::Error::InvalidQuery)?;
+                if key.len() > expected_key.len() {
+                    return Err(rusqlite::Error::InvalidQuery);
+                }
+                Ok((key.to_owned(), progress_bounds::row(r, 1, source)?))
+            })?;
             for row in rows {
                 let (key, value) = row?;
-                let parsed = ImportProgress::parse(Some(&value), &source)?;
+                let parsed = ImportProgress::parse(Some(&value), source)?;
                 if let Some(stage) = &parsed.task
-                    && inventory.get(&(EntityKind::Task, stage.id.clone()))
-                        != Some(&(stage.sha256.clone(), Some(stage.position)))
+                    && inventory
+                        .get_key(&(EntityKind::Task, stage.id.as_str()))
+                        .is_none_or(|(hash, position)| {
+                            hash != &stage.sha256 || *position != Some(stage.position)
+                        })
                 {
                     return Err(backend("staged Task source missing or reordered").into());
                 }
@@ -474,7 +528,8 @@ impl Unit<'_, '_> {
                     "state" | "state_task" | "state_run" | "state_agent" => continue, // Verified against its exact state checkpoint before writes.
                     _ => return Err(backend("unsupported retained import family").into()),
                 };
-                let Some((expected_hash, position)) = inventory.get(&(kind, id.clone())) else {
+                let Some((expected_hash, position)) = inventory.get_key(&(kind, id.as_str()))
+                else {
                     return Err(
                         backend("imported source changed or is missing; resume refused").into(),
                     );
@@ -509,7 +564,7 @@ impl Unit<'_, '_> {
                 .query_row(
                     "SELECT value FROM daemon_config WHERE key=?1",
                     [&key],
-                    |r| r.get(0),
+                    |r| progress_bounds::row(r, 0, &batch.source),
                 )
                 .optional()?;
             let progress = ImportProgress::parse(prior.as_deref(), &batch.source)?;
@@ -1896,7 +1951,7 @@ impl Unit<'_, '_> {
                 .query_row(
                     "SELECT value FROM daemon_config WHERE key=?1",
                     [format!("import:{project}")],
-                    |r| r.get(0),
+                    |r| progress_bounds::row(r, 0, source),
                 )
                 .optional()?;
             let unfinished = ImportProgress::parse(marker.as_deref(), source)?;
@@ -1906,7 +1961,7 @@ impl Unit<'_, '_> {
                 .query_row(
                     "SELECT value FROM daemon_config WHERE key=?1",
                     [format!("import-state:{project}")],
-                    |r| r.get(0),
+                    |r| progress_bounds::checkpoint_row(r, 0, source, "state"),
                 )
                 .optional()?;
             if stored.is_some() && marker.is_none() {
@@ -2136,7 +2191,7 @@ impl Unit<'_, '_> {
             let marker: String = self.tx.query_row(
                 "SELECT value FROM daemon_config WHERE key=?1",
                 [format!("import:{project}")],
-                |r| r.get(0),
+                |r| progress_bounds::row(r, 0, source),
             )?;
             if ImportProgress::parse(Some(&marker), source)?.task.is_some() {
                 return Err(backend("state requires sealed source Tasks").into());
@@ -2978,11 +3033,31 @@ impl SqliteStorage {
         &self,
         caller: Caller,
         source: String,
-        inventory: std::collections::BTreeMap<String, String>,
+        inventory: crate::import::EventInventory,
     ) -> store::Result<WriteAttempt> {
+        let inventory = crate::import::AdmittedEventInventory::build(
+            self.owner.shared.memory.budget(),
+            inventory.iter(),
+        )
+        .map_err(catalogue_error)?;
+        self.check_import_events_with_inventory(caller, source, inventory)
+            .await
+    }
+
+    /// Selected event catalogue, distinct from entity and attachment keys.
+    pub async fn check_import_events_with_inventory(
+        &self,
+        caller: Caller,
+        source: String,
+        inventory: crate::import::AdmittedEventInventory,
+    ) -> store::Result<WriteAttempt> {
+        if !inventory.uses_budget(self.owner.shared.memory.budget()) {
+            return Err(backend("inventory belongs to another import invocation"));
+        }
+
         self.retained_write(caller, store::Lane::Entities, None)
             .attempt_unit(Box::new(move |unit| {
-                unit.check_event_inventory(source, inventory)
+                unit.check_event_inventory(&source, inventory.as_catalogue())
             }))
             .await
     }
@@ -3005,8 +3080,8 @@ impl SqliteStorage {
 impl Unit<'_, '_> {
     fn check_event_inventory(
         &mut self,
-        source: String,
-        inventory: std::collections::BTreeMap<String, String>,
+        source: &str,
+        inventory: &crate::import::EventInventory,
     ) -> store::Result<()> {
         port(self.ensure_committable())?;
         let result: Result<()> = (|| {
@@ -3016,8 +3091,12 @@ impl Unit<'_, '_> {
             let mut statement = self.tx.prepare(
                 "SELECT key,value FROM daemon_config WHERE substr(key,1,14)='import-events:'",
             )?;
-            let rows = statement
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            let rows = statement.query_map([], |r| {
+                Ok((
+                    progress_bounds::bounded_column(r, 0, 4096)?,
+                    progress_bounds::checkpoint_row(r, 1, source, "event")?,
+                ))
+            })?;
             for row in rows {
                 let (key, value) = row?;
                 let p: EventProgress =
@@ -3084,7 +3163,7 @@ impl Unit<'_, '_> {
                 .query_row(
                     "SELECT value FROM daemon_config WHERE key=?1",
                     [format!("import:{project}")],
-                    |r| r.get(0),
+                    |r| progress_bounds::row(r, 0, &batch.source),
                 )
                 .optional()?;
             let progress = ImportProgress::parse(marker.as_deref(), &batch.source)?;
@@ -3097,7 +3176,7 @@ impl Unit<'_, '_> {
                 .query_row(
                     "SELECT value FROM daemon_config WHERE key=?1",
                     [&key],
-                    |r| r.get(0),
+                    |r| progress_bounds::checkpoint_row(r, 0, &batch.source, "event"),
                 )
                 .optional()?;
             let mut p: EventProgress = match raw {
@@ -3529,9 +3608,29 @@ impl SqliteStorage {
         source: String,
         inventory: crate::import::AttachmentInventory,
     ) -> store::Result<WriteAttempt> {
+        let inventory = crate::import::AdmittedAttachmentInventory::build(
+            self.owner.shared.memory.budget(),
+            inventory.iter(),
+        )
+        .map_err(catalogue_error)?;
+        self.check_import_attachments_with_inventory(caller, source, inventory)
+            .await
+    }
+
+    /// Selected attachment catalogue with exact task/name byte identity.
+    pub async fn check_import_attachments_with_inventory(
+        &self,
+        caller: Caller,
+        source: String,
+        inventory: crate::import::AdmittedAttachmentInventory,
+    ) -> store::Result<WriteAttempt> {
+        if !inventory.uses_budget(self.owner.shared.memory.budget()) {
+            return Err(backend("inventory belongs to another import invocation"));
+        }
+
         self.retained_write(caller, store::Lane::Entities, None)
             .attempt_unit(Box::new(move |unit| {
-                unit.check_attachment_inventory(source, inventory)
+                unit.check_attachment_inventory(&source, inventory.as_catalogue())
             }))
             .await
     }
@@ -3554,8 +3653,8 @@ impl SqliteStorage {
 impl Unit<'_, '_> {
     fn check_attachment_inventory(
         &mut self,
-        source: String,
-        inventory: crate::import::AttachmentInventory,
+        source: &str,
+        inventory: &crate::import::AttachmentInventory,
     ) -> store::Result<()> {
         port(self.ensure_committable())?;
         let result: Result<()> = (|| {
@@ -3566,16 +3665,19 @@ impl Unit<'_, '_> {
             let mut statement = self.tx.prepare(
                 "SELECT key,value FROM daemon_config WHERE substr(key,1,19)='import-attachments:'",
             )?;
-            for row in
-                statement.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-            {
+            for row in statement.query_map([], |r| {
+                Ok((
+                    progress_bounds::bounded_column(r, 0, 4096)?,
+                    progress_bounds::checkpoint_row(r, 1, source, "attachment")?,
+                ))
+            })? {
                 let (key, value) = row?;
                 let p: AttachmentProgress = serde_json::from_str(&value)
                     .map_err(|_| backend("invalid attachment progress"))?;
                 // As with event progress, offline destination is bound to one project/source.
                 if key != attachment_key(project, &p.task, &p.name)?
                     || p.source != source
-                    || inventory.get(&(p.task.clone(), p.name.clone())) != Some(&p.hash)
+                    || inventory.get_key(&(p.task.as_str(), p.name.as_str())) != Some(&p.hash)
                     || p.bytes > crate::blob::MAX_BLOB_BYTES
                 {
                     return Err(backend("attachment source/progress changed").into());
@@ -3597,7 +3699,7 @@ impl Unit<'_, '_> {
                     [attachment_key(project, &task, &name)?],
                     |r| r.get(0),
                 )?;
-                if !exists || !inventory.contains_key(&(task, name)) {
+                if !exists || !inventory.get_key(&(task.as_str(), name.as_str())).is_some() {
                     return Err(backend("unaccounted attachment reference").into());
                 }
             }
@@ -3627,7 +3729,7 @@ impl Unit<'_, '_> {
                 .query_row(
                     "SELECT value FROM daemon_config WHERE key=?1",
                     [format!("import:{project}")],
-                    |r| r.get(0),
+                    |r| progress_bounds::row(r, 0, &input.source),
                 )
                 .optional()?;
             let progress = ImportProgress::parse(marker.as_deref(), &input.source)?;
@@ -3640,7 +3742,7 @@ impl Unit<'_, '_> {
                 .query_row(
                     "SELECT value FROM daemon_config WHERE key=?1",
                     [&key],
-                    |r| r.get(0),
+                    |r| progress_bounds::checkpoint_row(r, 0, &input.source, "attachment"),
                 )
                 .optional()?;
             let reference: Option<String> = self.tx.query_row("SELECT sha256 FROM task_attachments WHERE project_id=?1 AND task_id=?2 AND name=?3", params![project,input.task,input.name], |r|r.get(0)).optional()?;
@@ -3657,10 +3759,10 @@ impl Unit<'_, '_> {
                 if prior != expected || reference.as_deref() != Some(&input.sha256) {
                     return Err(backend("attachment prefix differs").into());
                 }
-                let bytes = BlobReferences::new(disk, project)
-                    .load_attachment(self.tx, &input.task, &input.name)
+                let equal = BlobReferences::new(disk, project)
+                    .matches_attachment(self.tx, &input.task, &input.name, &input.bytes)
                     .map_err(|_| backend("attachment object validation failed"))?;
-                if bytes.as_deref() != Some(input.bytes.as_slice()) {
+                if !equal {
                     return Err(backend("attachment bytes differ").into());
                 }
                 return Ok(());
@@ -3727,6 +3829,41 @@ impl SqliteStorage {
         pins: &[crate::import::completion::LegacyPin],
         _scratch: &std::path::Path,
     ) -> store::Result<()> {
+        let memory =
+            super::super::SqliteMemory::new(crate::import::memory::Budget::new(Default::default()))
+                .map_err(|_| backend("cannot inspect locked import snapshot"))?;
+        port(Self::check_import_baseline_at_with_memory(
+            destination,
+            project,
+            source,
+            pins,
+            &memory,
+        ))
+    }
+    /// Structured baseline admission using the context retained by the facade.
+    pub fn check_import_baseline_at_with_memory(
+        destination: &std::path::Path,
+        project: &str,
+        source: &str,
+        pins: &[crate::import::completion::LegacyPin],
+        memory: &super::super::SqliteMemory,
+    ) -> Result<()> {
+        let raw = progress_bounds::raw_limit(source).map_err(|_| {
+            memory
+                .budget()
+                .overflow(crate::import::memory::Mechanism::Orch)
+        })?;
+        let bytes = raw
+            .checked_mul(4)
+            .and_then(|n| n.checked_add(16384))
+            .ok_or_else(|| {
+                memory
+                    .budget()
+                    .overflow(crate::import::memory::Mechanism::Orch)
+            })?;
+        let _working = memory
+            .budget()
+            .reserve(crate::import::memory::Mechanism::Orch, bytes as u64)?;
         let check = || -> Result<()> {
             use crate::data_dir::confined::{ConfinedDir, ConfinedError, FileAccess};
             let root = ConfinedDir::open(destination)?;
@@ -3737,8 +3874,12 @@ impl SqliteStorage {
                 }
                 Err(e) => return Err(e.into()),
             }
-            let mut snapshot = crate::import::completion::ImportSnapshot::open(destination)
-                .map_err(|_| backend("cannot inspect locked import snapshot"))?;
+            let mut snapshot =
+                crate::import::completion::ImportSnapshot::open_with_memory(destination, memory)
+                    .map_err(|_| match memory.budget().failure() {
+                        Some(error) => super::super::SqliteError::Memory(error),
+                        None => backend("cannot inspect locked import snapshot").into(),
+                    })?;
             let connection = snapshot.connection.transaction()?;
             let table: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='daemon_config')",[],|r|r.get(0))?;
             if !table {
@@ -3748,7 +3889,7 @@ impl SqliteStorage {
                 .query_row(
                     "SELECT value FROM daemon_config WHERE key=?1",
                     [format!("import:{project}")],
-                    |r| r.get(0),
+                    |r| progress_bounds::row(r, 0, source),
                 )
                 .optional()?;
             if let Some(value) = value {
@@ -3765,7 +3906,11 @@ impl SqliteStorage {
             }
             Ok(())
         };
-        port(check())
+        let result = check();
+        if let Err(error) = &result {
+            memory.observe(error);
+        }
+        result
     }
 
     pub async fn pin_import_legacy(
@@ -3810,7 +3955,7 @@ impl SqliteStorage {
                         .query_row(
                             "SELECT value FROM daemon_config WHERE key=?1",
                             [&key],
-                            |r| r.get(0),
+                            |r| progress_bounds::row(r, 0, &source),
                         )
                         .optional()?;
                     let mut progress = ImportProgress::parse(prior.as_deref(), &source)?;
@@ -3852,7 +3997,46 @@ impl SqliteStorage {
         caller: Caller,
         input: crate::import::completion::FinishImport,
     ) -> store::Result<WriteAttempt> {
-        let crate::import::completion::FinishImport {
+        let budget = self.owner.shared.memory.budget();
+        let inventory =
+            crate::import::AdmittedImportInventory::build(budget, input.inventory.iter())
+                .map_err(catalogue_error)?;
+        let events = crate::import::AdmittedEventInventory::build(budget, input.events.iter())
+            .map_err(catalogue_error)?;
+        let attachments =
+            crate::import::AdmittedAttachmentInventory::build(budget, input.attachments.iter())
+                .map_err(catalogue_error)?;
+        self.finish_import_with_inventory(
+            caller,
+            crate::import::completion::AdmittedFinishImport {
+                source: input.source,
+                inventory,
+                state: input.state,
+                events,
+                attachments,
+                directory: input.directory,
+                preapproval: input.preapproval,
+            },
+        )
+        .await
+    }
+
+    /// No inventory clone allocation in the final transaction. All catalogue
+    /// owners and reservations move into the same retained durability attempt.
+    pub async fn finish_import_with_inventory(
+        &self,
+        caller: Caller,
+        input: crate::import::completion::AdmittedFinishImport,
+    ) -> store::Result<WriteAttempt> {
+        let budget = self.owner.shared.memory.budget();
+        if !input.inventory.uses_budget(budget)
+            || !input.events.uses_budget(budget)
+            || !input.attachments.uses_budget(budget)
+        {
+            return Err(backend("inventory belongs to another import invocation"));
+        }
+
+        let crate::import::completion::AdmittedFinishImport {
             source,
             inventory,
             state,
@@ -3863,9 +4047,9 @@ impl SqliteStorage {
         } = input;
         self.retained_write(caller,store::Lane::Entities,None).attempt_unit(Box::new(move |unit| {
             let before = unit.tx.total_changes();
-            unit.check_import_source(source.clone(),inventory.clone())?;
-            unit.check_event_inventory(source.clone(),events.clone())?;
-            unit.check_attachment_inventory(source.clone(),attachments.clone())?;
+            unit.check_import_source(&source,inventory.as_catalogue())?;
+            unit.check_event_inventory(&source,events.as_catalogue())?;
+            unit.check_attachment_inventory(&source,attachments.as_catalogue())?;
             let progress = unit.state_progress(&source,&state)?;
             let result: Result<()> = (|| {
                 if !matches!(unit.caller().principal, Principal::Owner { .. }) || !progress.complete {
@@ -3873,14 +4057,14 @@ impl SqliteStorage {
                 }
                 let project = unit.caller().project.clone();
                 let key = format!("import:{project}");
-                let marker: String = unit.tx.query_row("SELECT value FROM daemon_config WHERE key=?1",[&key],|r|r.get(0))?;
+                let marker: String = unit.tx.query_row("SELECT value FROM daemon_config WHERE key=?1",[&key],|r|progress_bounds::row(r,0,&source))?;
                 let unfinished = ImportProgress::parse(Some(&marker),&source)?;
                 if unfinished.task.is_some() { return Err(backend("Task still staging").into()); }
                 let pins = unfinished.legacy_files.ok_or_else(||backend("missing legacy baseline"))?;
                 let count: i64 = unit.tx.query_row("SELECT count(*) FROM import_manifest WHERE project_id=?1 AND entity IN ('task','agent','goal','team','run','message','context','config','template')",[&project],|r|r.get(0))?;
                 if count != inventory.len() as i64 { return Err(backend("source inventory incomplete").into()); }
                 for run in events.keys() {
-                    let value: String = unit.tx.query_row("SELECT value FROM daemon_config WHERE key=?1",[event_key(&project,run)?],|r|r.get(0))?;
+                    let value: String = unit.tx.query_row("SELECT value FROM daemon_config WHERE key=?1",[event_key(&project,run)?],|r|progress_bounds::checkpoint_row(r,0,&source,"event"))?;
                     let event: EventProgress = serde_json::from_str(&value).map_err(|_|backend("invalid event completion"))?;
                     if !event.complete { return Err(backend("event stream incomplete").into()); }
                 }

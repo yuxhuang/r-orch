@@ -1787,6 +1787,47 @@ async fn fixture_read_waits_for_the_real_pin_after_the_normal_caller_timer_would
     storage.close().await.unwrap();
 }
 
+// Inject an existing backlog beyond the experimental writer's 192 MiB
+// allowance. R127 must still expire the real pooled snapshot at >256 MiB.
+// This fixture alone bypasses writer admission; production openers keep spill
+// OFF. Small autocommitted inserts bound dirty pages under the unchanged global
+// heap limit rather than requiring a 258 MiB spill-OFF transaction.
+fn r127_pressure_backlog(data: &DataDir) {
+    let writer = rusqlite::Connection::open(data.database_path()).unwrap();
+    crate::sqlite::heap::HeapPolicy::early_connection(&writer).unwrap();
+    let heap: i64 = writer
+        .pragma_query_value(None, "hard_heap_limit", |r| r.get(0))
+        .unwrap();
+    assert!(heap > 0 && heap <= 128 * 1024 * 1024);
+    writer
+        .execute_batch(
+            "PRAGMA wal_autocheckpoint=0; PRAGMA cache_spill=ON; PRAGMA cache_size=-2048;
+             CREATE TABLE r127_pressure(value BLOB) STRICT",
+        )
+        .unwrap();
+    for _ in 0..258 {
+        writer
+            .execute("INSERT INTO r127_pressure VALUES(zeroblob(1048576))", [])
+            .unwrap();
+        assert!(writer.is_autocommit());
+    }
+    assert_eq!(
+        writer
+            .query_row("SELECT sum(length(value)) FROM r127_pressure", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap(),
+        258 * 1024 * 1024
+    );
+    let production = open_connection(data, ConnectionRole::Writer, Synchronous::Normal).unwrap();
+    assert_eq!(
+        production
+            .pragma_query_value(None, "cache_spill", |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
+
 #[tokio::test]
 async fn active_checkpoint_expiry_interrupts_owned_sql_and_expires_that_same_snapshot() {
     let (_temp, data) = crate::sqlite::test_data();
@@ -1824,16 +1865,7 @@ async fn active_checkpoint_expiry_interrupts_owned_sql_and_expires_that_same_sna
     // signal proves the query is running inside that original snapshot.
     let maintenance = async {
         running.await.unwrap();
-        let mut writer =
-            open_connection(&data, ConnectionRole::Writer, Synchronous::Normal).unwrap();
-        let tx = writer.transaction().unwrap();
-        tx.execute_batch("CREATE TABLE r127_pressure(value BLOB) STRICT")
-            .unwrap();
-        for _ in 0..258 {
-            tx.execute("INSERT INTO r127_pressure VALUES(zeroblob(1048576))", [])
-                .unwrap();
-        }
-        tx.commit().unwrap();
+        r127_pressure_backlog(&data);
         storage
             .owner
             .shared
@@ -1891,18 +1923,7 @@ async fn an_idle_owned_snapshot_expires_and_releases_backlog_before_its_idle_tim
             .unwrap()
             .is_none()
     );
-    let mut writer = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal).unwrap();
-    let tx = writer.transaction().unwrap();
-    tx.execute_batch("CREATE TABLE r127_idle_pressure(value BLOB) STRICT")
-        .unwrap();
-    for _ in 0..258 {
-        tx.execute(
-            "INSERT INTO r127_idle_pressure VALUES(zeroblob(1048576))",
-            [],
-        )
-        .unwrap();
-    }
-    tx.commit().unwrap();
+    r127_pressure_backlog(&data);
     storage
         .owner
         .shared
@@ -1930,6 +1951,14 @@ async fn an_idle_owned_snapshot_expires_and_releases_backlog_before_its_idle_tim
     .await
     .expect("R127 must release the idle selecting view without its 60s idle timeout");
     assert!(storage.failure_state().failure().is_none());
+    let next = storage.read(owner()).await.unwrap();
+    assert!(
+        next.get(EntityKind::Team, "absent")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    drop(next);
     drop(snapshot);
     storage.close().await.unwrap();
 }

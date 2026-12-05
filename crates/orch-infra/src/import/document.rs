@@ -85,18 +85,46 @@ fn add(rule: &'static str, a: u64, b: u64, limit: u64) -> Result<u64> {
     within(rule, sum, limit)
 }
 
-/// Reads at most the ceiling plus one byte. Does not open or modify a path.
-pub(crate) fn read_bounded(reader: impl Read, limit: usize) -> Result<Vec<u8>> {
-    let cap = (limit as u64)
+/// Reads at most the ceiling plus one byte. The oversize probe never grows the
+/// retained buffer. Reservations request at most the existing content ceiling;
+/// allocator rounding and old/new realloc overlap are separate budget terms.
+pub(crate) fn read_bounded(mut reader: impl Read, limit: usize) -> Result<Vec<u8>> {
+    let observed = (limit as u64)
         .checked_add(1)
         .ok_or_else(|| Refusal::invalid("bytes", "invalid byte ceiling"))?;
     let mut bytes = Vec::new();
-    reader
-        .take(cap)
-        .read_to_end(&mut bytes)
-        .map_err(|e| Refusal::invalid("io", e))?;
-    within("bytes", bytes.len() as u64, limit as u64)?;
-    Ok(bytes)
+    let mut used = 0;
+    loop {
+        if used == limit {
+            let mut probe = [0u8; 1];
+            match reader.read(&mut probe) {
+                Ok(0) => return Ok(bytes),
+                Ok(_) => return Err(Refusal::budget("bytes", limit as u64, observed)),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(Refusal::invalid("io", e)),
+            }
+        }
+        if used == bytes.len() {
+            let next = used.saturating_mul(2).max(8192).min(limit);
+            bytes
+                .try_reserve_exact(next - used)
+                .map_err(|_| Refusal::invalid("allocation", "source buffer allocation refused"))?;
+            // Initialize the reserved region once per growth, even on short reads.
+            bytes.resize(bytes.capacity().min(limit), 0);
+        }
+        // Read::read only sees initialized memory. No uninitialized spare
+        // capacity or additional allocation is exposed to the source reader.
+        let result = reader.read(&mut bytes[used..]);
+        match result {
+            Ok(0) => {
+                bytes.truncate(used);
+                return Ok(bytes);
+            }
+            Ok(n) => used += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(Refusal::invalid("io", e)),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -392,3 +420,87 @@ pub(crate) fn decode_json<T: DeserializeOwned>(bytes: &[u8], limits: Limits) -> 
 #[cfg(test)]
 #[path = "tests/arithmetic.rs"]
 mod arithmetic_tests;
+
+#[cfg(test)]
+mod retained_buffer_tests {
+    use super::*;
+
+    #[test]
+    fn exact_limit_does_not_grow_to_hold_the_probe() {
+        for limit in [0, 1, 8192, 65_536, 1_048_576, 16_777_216, 67_108_864] {
+            let bytes = read_bounded(std::io::repeat(42).take(limit as u64), limit).unwrap();
+            assert_eq!(bytes.len(), limit);
+            assert!(
+                bytes.capacity() <= limit,
+                "limit {limit}, capacity {}",
+                bytes.capacity()
+            );
+            assert!(bytes.iter().all(|b| *b == 42));
+        }
+    }
+
+    #[test]
+    fn probe_stops_after_one_extra_byte() {
+        let mut source = std::io::Cursor::new(vec![7; 8194]);
+        let refusal = read_bounded(&mut source, 8192).unwrap_err();
+        assert_eq!(
+            (refusal.rule, refusal.limit, refusal.observed),
+            ("bytes", 8192, 8193)
+        );
+        assert_eq!(source.position(), 8193);
+        assert_eq!(read_bounded(&b""[..], 0).unwrap(), b"");
+    }
+
+    #[test]
+    fn interrupted_short_reads_and_io_errors_keep_their_meaning() {
+        struct Chunks {
+            calls: usize,
+            left: usize,
+            fail: bool,
+        }
+        impl Read for Chunks {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                self.calls += 1;
+                if self.calls % 2 == 1 {
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                if self.left == 0 {
+                    return if self.fail {
+                        Err(std::io::ErrorKind::PermissionDenied.into())
+                    } else {
+                        Ok(0)
+                    };
+                }
+                let n = buffer.len().min(3).min(self.left);
+                buffer[..n].fill(9);
+                self.left -= n;
+                Ok(n)
+            }
+        }
+        assert_eq!(
+            read_bounded(
+                Chunks {
+                    calls: 0,
+                    left: 19,
+                    fail: false
+                },
+                20
+            )
+            .unwrap(),
+            vec![9; 19]
+        );
+        assert_eq!(
+            read_bounded(
+                Chunks {
+                    calls: 0,
+                    left: 19,
+                    fail: true
+                },
+                20
+            )
+            .unwrap_err()
+            .rule,
+            "io"
+        );
+    }
+}

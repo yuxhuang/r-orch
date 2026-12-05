@@ -48,6 +48,17 @@ impl<R: Read, T: DeserializeOwned> EventStream<R, T> {
             let newline = chunk.iter().position(|b| *b == b'\n');
             let count = newline.unwrap_or(chunk.len());
             let retain = count.min(ceiling.saturating_sub(bytes.len()));
+            let next = bytes
+                .len()
+                .checked_add(retain)
+                .filter(|&next| next <= ceiling)
+                .ok_or_else(|| Refusal::invalid("allocation", "event line capacity overflow"))?;
+            // Avoid Vec's geometric growth, including the limit+1 oversize
+            // marker. Allocator rounding and old/new realloc overlap remain
+            // separate physical budget terms.
+            bytes
+                .try_reserve_exact(next - bytes.len())
+                .map_err(|_| Refusal::invalid("allocation", "event line allocation refused"))?;
             bytes.extend_from_slice(&chunk[..retain]);
             self.reader.consume(count + usize::from(newline.is_some()));
             if newline.is_some() {
@@ -119,6 +130,31 @@ impl<R: Read, T: DeserializeOwned> Iterator for EventStream<R, T> {
 #[cfg(test)]
 mod overflow_tests {
     use super::*;
+
+    #[test]
+    fn retained_line_capacity_stays_within_the_existing_probe_ceiling() {
+        for limit in [0, 1, 8192, 65_536] {
+            let mut source = vec![b'x'; limit + 19];
+            source.extend_from_slice(b"\n0\n");
+            let mut stream = EventStream::<_, serde_json::Value>::new(
+                source.as_slice(),
+                Limits {
+                    bytes: limit,
+                    ..Limits::EVENT
+                },
+            );
+            let line = stream.line().unwrap().unwrap();
+            assert_eq!(line.len(), limit + 1);
+            assert!(
+                line.capacity() <= limit + 1,
+                "limit {limit}, capacity {}",
+                line.capacity()
+            );
+            assert!(line.iter().all(|b| *b == b'x'));
+            assert_eq!(stream.line().unwrap().unwrap(), b"0");
+            assert!(stream.line().unwrap().is_none());
+        }
+    }
 
     #[test]
     fn theoretical_line_counter_overflow_is_a_terminal_lines_diagnostic() {

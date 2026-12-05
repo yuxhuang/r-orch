@@ -40,6 +40,7 @@ impl Check<'_> {
         // R119 is resolved first. A refused liveness/remote check cannot supply
         // authority for identity conversion or recovery planning.
         self.in_flight(&entries);
+        drop(entries);
         if !self.report.refused() && (!present || snapshot.is_some()) {
             self.plan_state(orch, snapshot)?;
         }
@@ -174,6 +175,7 @@ impl Check<'_> {
             bytes: bytes.len() as u64,
             sha256: format!("{:x}", Sha256::digest(&bytes)),
         };
+        drop(bytes);
         let mut changes = Vec::new();
         let mut groups = 0;
         let mut represented = BTreeSet::new();
