@@ -249,6 +249,8 @@ pub(super) fn run(
 
 pub(super) struct CheckedSources {
     pub(super) report: Report,
+    pub(super) events: Vec<super::events::EventSource>,
+    pub(super) attachments: Vec<super::AttachmentSource>,
     pub(super) templates: Vec<super::TemplateSource>,
     pub(super) native: Vec<super::NativeSource>,
     pub(super) config: super::ConfigSource,
@@ -277,6 +279,13 @@ pub(super) fn run_on(
         tasks: BTreeMap::new(),
         auto_agent: false,
         inherited_agent_policy: false,
+        events: Vec::new(),
+        attachments: Vec::new(),
+        attachment_names: BTreeMap::new(),
+        event_auth: super::event_auth::Index::new(
+            options.scratch_exclusions.clone(),
+            options.cancel.clone(),
+        ),
         templates: Vec::new(),
         native: Vec::new(),
         run_plan: crate::import::run_plan::Planner::new(options.scratch_exclusions.clone()),
@@ -287,6 +296,7 @@ pub(super) fn run_on(
     if let Some(plan) = check.plan(orch)? {
         check.examine(orch, plan)?;
     }
+    check.event_auth.finish()?;
     let runs = check.run_plan.finish()?;
     check.report.counts.uncounted_runs =
         runs.iter().filter(|v| v.metadata.attempt.is_none()).count() as u64;
@@ -315,6 +325,8 @@ pub(super) fn run_on(
         row.position = rank;
     }
     Ok(CheckedSources {
+        events: check.events,
+        attachments: check.attachments,
         report: check.report,
         templates: check.templates,
         native: check.native,
@@ -332,6 +344,10 @@ pub(super) struct Check<'a> {
     pub(super) identities: crate::import::state::Identities,
     pub(super) state_plan: Option<crate::import::state::StatePlan>,
     listed: u64,
+    events: Vec<super::events::EventSource>,
+    attachments: Vec<super::AttachmentSource>,
+    attachment_names: BTreeMap<OsString, BTreeMap<OsString, bool>>,
+    event_auth: super::event_auth::Index,
     templates: Vec<super::TemplateSource>,
     native: Vec<super::NativeSource>,
     run_plan: crate::import::run_plan::Planner,
@@ -655,6 +671,18 @@ impl Check<'_> {
     }
 
     fn examine(&mut self, orch: &ConfinedDir, plan: Plan) -> Result<(), PreflightError> {
+        if let Some((_, dirs)) = &plan.attachments {
+            for dir in dirs.iter().filter(|dir| dir.ok) {
+                self.attachment_names.insert(
+                    dir.name.clone(),
+                    dir.files
+                        .iter()
+                        .cloned()
+                        .map(|name| (name, false))
+                        .collect(),
+                );
+            }
+        }
         for (store, level) in &plan.stores {
             self.store(*store, level)?;
         }
@@ -873,6 +901,17 @@ impl Check<'_> {
                     let task = serde_yaml_ng::from_value::<orch_domain::Task>(value);
                     if let Ok(d) = &task
                         && d.id.as_bytes() == stem
+                    {
+                        for declared in d.attachments.iter().flatten() {
+                            if let Some(matched) = self.attachment_names.get_mut(OsStr::new(&d.id)).and_then(|names| names.get_mut(OsStr::new(declared))) {
+                                *matched = true;
+                            } else {
+                                self.note(path, "dangling_reference", None, &format!("attachment name {declared:?} has no listed file; no reference is imported"));
+                            }
+                        }
+                    }
+                    if let Ok(d) = &task
+                        && d.id.as_bytes() == stem
                         && let Some(branch) =
                             d.proof.as_ref().and_then(|proof| proof.branch.as_ref())
                     {
@@ -1066,11 +1105,16 @@ impl Check<'_> {
         let Some(file) = self.acquire(dir, name, path) else {
             return Ok(());
         };
-        let reader = Cancelable {
-            inner: file,
-            flag: &self.options.cancel,
-        };
-        let (events, gaps) = match count_events(reader) {
+        let pin = super::TaskFile::capture(dir, &file)?;
+        let start = self.event_auth.start()?;
+        let mut reader = super::events::HashRead::new(super::event_auth::Recording::new(
+            Cancelable {
+                inner: file,
+                flag: &self.options.cancel,
+            },
+            &mut self.event_auth,
+        ));
+        let (events, gaps) = match count_events(&mut reader) {
             Ok(counted) => counted,
             Err(refusal) => {
                 self.cancelled()?;
@@ -1078,6 +1122,20 @@ impl Check<'_> {
                 return Ok(());
             }
         };
+        let hash = reader.hash();
+        let authentication = self.event_auth.extent(start, pin.bytes)?;
+        self.events.push(super::events::EventSource {
+            name: name.to_owned(),
+            run: name
+                .to_str()
+                .ok_or_else(|| PreflightError::Source("event name is not UTF-8".into()))?
+                .strip_suffix(".jsonl")
+                .ok_or_else(|| PreflightError::Source("event extension changed".into()))?
+                .to_owned(),
+            hash,
+            authentication,
+            pin,
+        });
         let counts = self.counts();
         counts.run_event_files += 1;
         counts.run_events += events;
@@ -1125,7 +1183,25 @@ impl Check<'_> {
                 let Some(file) = self.acquire(&dir, name, &path) else {
                     continue;
                 };
-                self.measure(file, &path)?;
+                let pin = super::TaskFile::capture(&dir, &file)?;
+                let matched = self
+                    .attachment_names
+                    .get(&entry.name)
+                    .and_then(|names| names.get(name))
+                    .copied()
+                    .unwrap_or(false);
+                if let Some(hash) = self.measure(file, &path)? {
+                    if matched {
+                        self.attachments.push(super::AttachmentSource {
+                            task: entry.name.clone(),
+                            name: name.clone(),
+                            hash,
+                            pin,
+                        });
+                    } else {
+                        self.note(&path, "dangling_reference", None, "file is not declared by an existing task; no attachment reference is imported");
+                    }
+                }
             }
         }
         Ok(())
@@ -1133,12 +1209,15 @@ impl Check<'_> {
 
     /// An attachment is measured by reading it to the bound and one byte more, and is
     /// not parsed or kept: what the import reads, not what `fstat` says.
-    fn measure(&mut self, file: File, path: &str) -> Result<(), PreflightError> {
-        let reader = Cancelable {
+    fn measure(&mut self, file: File, path: &str) -> Result<Option<String>, PreflightError> {
+        let mut reader = super::events::HashRead::new(Cancelable {
             inner: file,
             flag: &self.options.cancel,
-        };
-        match io::copy(&mut reader.take(ATTACHMENT_BYTES + 1), &mut io::sink()) {
+        });
+        match io::copy(
+            &mut (&mut reader).take(ATTACHMENT_BYTES + 1),
+            &mut io::sink(),
+        ) {
             Ok(n) if n > ATTACHMENT_BYTES => self.refusal(
                 path,
                 Refusal {
@@ -1152,13 +1231,14 @@ impl Check<'_> {
                 let counts = self.counts();
                 counts.attachments += 1;
                 counts.attachment_bytes += n;
+                return Ok(Some(reader.hash()));
             }
             Err(e) => {
                 self.cancelled()?;
                 self.io(path, &e);
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     /// R117: the names of `workspaces/` against the task ids of the source.

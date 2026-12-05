@@ -58,6 +58,11 @@ const EXCEPTIONS: &[(&str, usize, &str)] = &[
          env_clear with private HOME/TMPDIR/global config and synchronous status wait reaps each child",
     ),
     (
+        "orch-infra/src/import/preflight/event_auth.rs",
+        1,
+        "cfg(test) anonymous event metadata abrupt-death fixture; child is killed and reaped before fixture cleanup",
+    ),
+    (
         "orch-infra/src/sqlite/writer/tests/mod.rs",
         1,
         "cfg(test) bounded writer scenario; child is killed and reaped before fixture cleanup",

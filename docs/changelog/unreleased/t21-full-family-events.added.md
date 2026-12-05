@@ -1,0 +1,1 @@
+Offline imports now retain run events and rejected-line gaps with their original physical sequence, validate retained history before resumed writes, and keep the import unfinished until the remaining attachment and completion stages are available.
