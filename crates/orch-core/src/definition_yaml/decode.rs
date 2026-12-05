@@ -274,15 +274,26 @@ fn scalar(text: &str, style: ScalarStyle, tag: Option<&saphyr_parser::Tag>) -> D
     Ok(Value::String(text.to_owned()))
 }
 
+/// An explicit `!!float`: the grammar of the 1.0 reader's own `parse_f64`
+/// (serde_yaml_ng 0.10 `de.rs`), spelling for spelling. A `+` may precede a number or
+/// `.inf` only, and no second sign may follow it; `-.inf` and `.nan` are the only
+/// spellings of their kind, so `+-.inf`, `+-1.5` and `+.nan` stay refused.
 fn float(text: &str) -> Option<f64> {
-    let positive = text.strip_prefix('+').unwrap_or(text);
-    match positive {
-        ".inf" | ".Inf" | ".INF" => Some(f64::INFINITY),
-        "-.inf" | "-.Inf" | "-.INF" => Some(f64::NEG_INFINITY),
-        ".nan" | ".NaN" | ".NAN" => Some(f64::NAN),
-        _ if !positive.starts_with('+') => positive.parse::<f64>().ok().filter(|f| f.is_finite()),
-        _ => None,
+    let unpositive = if let Some(unpositive) = text.strip_prefix('+') {
+        if unpositive.starts_with(['+', '-']) {
+            return None;
+        }
+        unpositive
+    } else {
+        text
+    };
+    match (unpositive, text) {
+        (".inf" | ".Inf" | ".INF", _) => return Some(f64::INFINITY),
+        (_, "-.inf" | "-.Inf" | "-.INF") => return Some(f64::NEG_INFINITY),
+        (_, ".nan" | ".NaN" | ".NAN") => return Some(f64::NAN.copysign(1.0)),
+        _ => {}
     }
+    unpositive.parse::<f64>().ok().filter(|f| f.is_finite())
 }
 
 fn construct(
@@ -416,7 +427,7 @@ pub(super) fn decode_charged(text: &str, limits: &YamlLimits) -> (Result<Value, 
                 observed: text.len() as u64,
             }));
         }
-        let text = super::strip_bom(text).ok_or_else(|| invalid(super::DOUBLE_BOM))?;
+        let text = super::strip_bom(text).map_err(invalid)?;
         let nodes = arena(text, &staging)?;
         constructing = true;
         if nodes.is_empty() {

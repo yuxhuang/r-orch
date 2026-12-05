@@ -5,7 +5,11 @@ use saphyr_parser::{Event, Span};
 
 #[cfg(test)]
 mod budget_tests;
+#[cfg(test)]
+mod compat_tests;
 mod decode;
+mod line_breaks;
+pub use line_breaks::canonical_line_breaks;
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 
@@ -54,16 +58,45 @@ const MAX_PENDING_ANCHORS: usize = 8;
 /// [`AnchorNames`]) the same text. The mark still counts toward the source-byte
 /// limit, which is checked on the bytes as they were read.
 ///
-/// `None` if any mark remains after the permitted initial mark: raw byte-order
-/// marks cannot appear inside the source document. An escaped mark in scalar
-/// data is decoded normally.
-pub fn strip_bom(text: &str) -> Option<&str> {
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    (!text.contains('\u{feff}')).then_some(text)
+/// `Err` with the reason if the text cannot be read:
+///
+/// * a mark remains after the permitted initial mark ([`DOUBLE_BOM`]): raw byte-order
+///   marks cannot appear inside the source document. An escaped mark in scalar data is
+///   decoded normally; or
+/// * the mark is followed at once by a document-end marker, `...` and then a space, a tab,
+///   a line break or the end of the text ([`DOCUMENT_END_AFTER_BOM`], R-DOCEND-B).
+pub fn strip_bom(text: &str) -> std::result::Result<&str, &'static str> {
+    let Some(rest) = text.strip_prefix('\u{feff}') else {
+        return if text.contains('\u{feff}') {
+            Err(DOUBLE_BOM)
+        } else {
+            Ok(text)
+        };
+    };
+    if rest.contains('\u{feff}') {
+        return Err(DOUBLE_BOM);
+    }
+    // libyaml counts the mark as a column, so it reads `...` after it as the plain scalar
+    // "...", where the safe parser reads the end of a document and, here, nothing: a
+    // different value without a word. This one case is refused by name (R-DOCEND-B).
+    match rest.strip_prefix("...") {
+        Some(after)
+            if after
+                .chars()
+                .next()
+                .is_none_or(|c| matches!(c, ' ' | '\t' | '\n' | '\r')) =>
+        {
+            Err(DOCUMENT_END_AFTER_BOM)
+        }
+        _ => Ok(rest),
+    }
 }
 
 /// The refusal for a second leading byte-order mark ([`strip_bom`]).
 const DOUBLE_BOM: &str = "a byte-order mark may begin the source once and nowhere else";
+
+/// The refusal for a leading byte-order mark followed by a column-zero `...` ([`strip_bom`]).
+const DOCUMENT_END_AFTER_BOM: &str = "a document-end marker cannot come before the first document";
 
 /// Longest anchor name a diagnostic quotes, in characters. The name is the
 /// document's own text, so it is cut rather than echoed whole.
@@ -531,6 +564,8 @@ impl<'t> AnchorNames<'t> {
                     if name != "YAML" {
                         return Err(AnchorFault::Syntax("unknown YAML directive"));
                     }
+                    yaml_directive_version(&self.text[begin + 1 + name.len()..self.byte])
+                        .map_err(AnchorFault::Syntax)?;
                 }
                 '&' if start => {
                     self.bump();
@@ -598,6 +633,33 @@ impl<'t> AnchorNames<'t> {
 /// union, which can only refuse more.
 fn is_break(c: char) -> bool {
     matches!(c, '\n' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}')
+}
+
+/// What follows `%YAML` on its line, judged as libyaml judges it: a version `major.minor`
+/// of one to nine digits each, then at most blanks and a comment, and only 1.1 or 1.2. The
+/// safe parser reads any version, and the 1.0 reader refuses every other one.
+fn yaml_directive_version(args: &str) -> std::result::Result<(), &'static str> {
+    const MALFORMED: &str = "the %YAML directive does not hold a version, `major.minor`";
+    const INCOMPATIBLE: &str = "found incompatible YAML document: the %YAML directive names a \
+                                version other than 1.1 or 1.2";
+    fn number(text: &str) -> Option<(u32, &str)> {
+        let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+        if !(1..=9).contains(&digits) {
+            return None;
+        }
+        Some((text[..digits].parse().ok()?, &text[digits..]))
+    }
+    let (major, rest) = number(args.trim_start_matches([' ', '\t'])).ok_or(MALFORMED)?;
+    let (minor, rest) = number(rest.strip_prefix('.').ok_or(MALFORMED)?).ok_or(MALFORMED)?;
+    let rest = rest.trim_start_matches([' ', '\t']);
+    if !(rest.is_empty() || rest.starts_with('#')) {
+        return Err(MALFORMED);
+    }
+    if major == 1 && matches!(minor, 1 | 2) {
+        Ok(())
+    } else {
+        Err(INCOMPATIBLE)
+    }
 }
 
 /// The anchor and alias names ORCH accepts: nonempty ASCII letters, digits, `_`
@@ -798,11 +860,8 @@ fn guard_yaml(path: &Path, content: &str, limits: &YamlLimits) -> Result<u64> {
     // Refuse a repeated anchor name before any alias is counted, let alone before
     // a value is built: the counts below are per anchor id, and the decoder that
     // builds the value resolves a repeated name differently.
-    let content = strip_bom(content).ok_or_else(|| {
-        Error::other(format!(
-            "{} is not valid YAML: {DOUBLE_BOM}",
-            path.display()
-        ))
+    let content = strip_bom(content).map_err(|reason| {
+        Error::other(format!("{} is not valid YAML: {reason}", path.display()))
     })?;
     let mut names = AnchorNames::new(content);
     for event in Parser::new_from_str(content) {
@@ -970,15 +1029,17 @@ pub async fn parse_yaml_bytes_with(
             },
         ));
     }
-    let content = std::str::from_utf8(content)
-        .map_err(|err| {
-            Error::io(
-                format!("read {}", path.display()),
-                path,
-                std::io::Error::new(std::io::ErrorKind::InvalidData, err),
-            )
-        })?
-        .to_owned();
+    // The one owned copy the guard and the decoder read, with a raw NEL read as the LF
+    // libyaml reads it as ([`canonical_line_breaks`]). The size limit above was checked on
+    // the bytes as they arrived.
+    let content = canonical_line_breaks(std::str::from_utf8(content).map_err(|err| {
+        Error::io(
+            format!("read {}", path.display()),
+            path,
+            std::io::Error::new(std::io::ErrorKind::InvalidData, err),
+        )
+    })?)
+    .into_owned();
     // Keep the preliminary check: it refuses expansions before building the
     // temporary arena. Its state is dropped before the blocking constructor.
     guard_yaml(path, &content, limits)?;
@@ -1027,11 +1088,15 @@ pub async fn parse_definition_yaml_bytes(path: &Path, content: &[u8]) -> Result<
         return Err(invalid("document exceeds 1 MiB"));
     }
     let text = std::str::from_utf8(content).map_err(|_| invalid("expected UTF-8"))?;
-    let text = strip_bom(text).ok_or_else(|| invalid(DOUBLE_BOM))?;
     // The preliminary walk's state (its name table above all) ends with this block,
     // before the decoder below builds anything: a strict read does not hold a table
     // sized by the document across the value it goes on to build.
     {
+        // The text the shared read below parses, so the two walks cannot see different
+        // line structure. A raw NEL makes this an owned copy of at most the source's size,
+        // ended with this block, so it is never held beside the shared read's copy.
+        let text = canonical_line_breaks(text);
+        let text = strip_bom(&text).map_err(invalid)?;
         let mut depth = 0usize;
         let mut documents = 0usize;
         // The guarded parse below refuses a repeated anchor name too; checking here

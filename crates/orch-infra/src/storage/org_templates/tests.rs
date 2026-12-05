@@ -1,4 +1,5 @@
 use super::*;
+use serde_json::json;
 
 async fn assert_parse_failure_reason(bytes: &[u8], reason: &str) {
     let path = Path::new("input.yml");
@@ -84,6 +85,80 @@ async fn strict_documents_reject_hostile_shapes() {
             .await
             .is_err()
     );
+}
+
+/// A raw NEL is the line break it is to orch 1.0 (libyaml): a key ends at it, a quoted
+/// scalar folds across it, and a comment ends at it.
+#[tokio::test]
+async fn a_raw_nel_is_a_line_break_in_an_organization_document() {
+    let nel = "\u{85}";
+    let path = Path::new("input.yml");
+    for (text, expected) in [
+        (format!("a: 1{nel}b: 2\n"), json!({"a": 1, "b": 2})),
+        (format!("a: x{nel}  y\n"), json!({"a": "x y"})),
+        (format!("a: \"x{nel}  y\"\n"), json!({"a": "x y"})),
+        (format!("a: 1 # note{nel}b: 2\n"), json!({"a": 1, "b": 2})),
+        (format!("a: |\n  x{nel}  y\n"), json!({"a": "x\ny\n"})),
+        // after a byte-order mark
+        (format!("\u{feff}a: 1{nel}b: 2\n"), json!({"a": 1, "b": 2})),
+    ] {
+        let value = parse_document(path, text.as_bytes())
+            .await
+            .unwrap_or_else(|e| panic!("{text:?}: {e}"));
+        assert_eq!(value, expected, "{text:?}");
+        let legacy: serde_yaml_ng::Value =
+            serde_yaml_ng::from_str(text.trim_start_matches('\u{feff}')).unwrap();
+        assert_eq!(
+            serde_json::to_value(&legacy).unwrap(),
+            expected,
+            "1.0 on {text:?}"
+        );
+    }
+    // As a plain scalar's line, the next line at column zero is not a continuation: refused
+    // by 1.0 and here alike, with the NEL's LF twin.
+    for text in [format!("a: x{nel}y\n"), "a: x\ny\n".to_owned()] {
+        assert!(
+            parse_document(path, text.as_bytes()).await.is_err(),
+            "{text:?}"
+        );
+        assert!(serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&text).is_err());
+    }
+    // Never the NEL kept in the value.
+    let text = format!("a: \"x{nel}y\"\n");
+    assert!(parse_document(path, text.as_bytes()).await.is_err());
+}
+
+/// The three other compatibility changes of the budgeted decoder reach this reader too: a
+/// `%YAML` version, a byte-order mark followed by a column-zero `...`, and (shared reader
+/// only) an explicit float.
+#[tokio::test]
+async fn an_organization_document_keeps_1_0_directive_and_marker_rules() {
+    let path = Path::new("input.yml");
+    for version in ["1.1", "1.2"] {
+        let text = format!("%YAML {version}\n---\na: 1\n");
+        assert_eq!(
+            parse_document(path, text.as_bytes()).await.unwrap(),
+            json!({"a": 1}),
+            "{text:?}"
+        );
+    }
+    for version in ["1.3", "1.0", "2.0", "1.10", "x"] {
+        let text = format!("%YAML {version}\n---\na: 1\n");
+        assert!(
+            parse_document(path, text.as_bytes()).await.is_err(),
+            "{text:?}"
+        );
+        assert!(serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&text).is_err());
+    }
+    for text in ["\u{feff}...\n", "\u{feff}...", "\u{feff}... # note\n"] {
+        let err = parse_document(path, text.as_bytes()).await.unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("input.yml"), "{message}");
+        assert!(
+            message.contains("a document-end marker cannot come before the first document"),
+            "{message}"
+        );
+    }
 }
 
 #[tokio::test]

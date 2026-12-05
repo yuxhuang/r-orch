@@ -1218,6 +1218,48 @@ mod tests {
         );
     }
 
+    /// A stored file that was edited by hand reads as orch 1.0 read it: a raw NEL is a line
+    /// break, an explicit float keeps its grammar, a `%YAML` version it did not know is
+    /// refused, and a mark followed by a document end is refused by name, never read as null.
+    #[tokio::test]
+    async fn a_hand_edited_file_is_read_as_1_0_read_it() {
+        let temp = tempfile::tempdir().unwrap();
+        clear_ensured_dirs();
+        let path = temp.path().join("edited.yml");
+        let read = |text: String| {
+            let path = path.clone();
+            async move {
+                std::fs::write(&path, text).unwrap();
+                read_yaml_value(&path).await
+            }
+        };
+        // A key ends at a NEL, and a quoted scalar folds across it.
+        let value = read("a: 1\u{85}b: \"x\u{85}  y\"\n".into()).await.unwrap();
+        let value = value.expect("present");
+        assert_eq!(value["a"].as_i64(), Some(1));
+        assert_eq!(value["b"].as_str(), Some("x y"));
+        // Never the NEL left in the value.
+        assert!(read("a: \"x\u{85}y\"\n".into()).await.is_err());
+        for refused in ["+-1.5", "+-.inf", "+.nan"] {
+            assert!(
+                read(format!("a: !!float '{refused}'\n")).await.is_err(),
+                "{refused}"
+            );
+        }
+        assert_eq!(
+            read("a: !!float '+1.5'\n".into()).await.unwrap().unwrap()["a"].as_f64(),
+            Some(1.5)
+        );
+        assert!(read("%YAML 1.3\n---\na: 1\n".into()).await.is_err());
+        assert!(read("%YAML 1.2\n---\na: 1\n".into()).await.is_ok());
+        let err = read("\u{feff}...\n".into()).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("a document-end marker cannot come before the first document"),
+            "{err}"
+        );
+    }
+
     #[tokio::test]
     async fn a_nested_alias_bomb_is_refused_by_the_node_count() {
         let temp = tempfile::tempdir().unwrap();
