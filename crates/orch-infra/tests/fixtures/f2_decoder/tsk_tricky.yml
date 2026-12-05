@@ -1,0 +1,15 @@
+id: tsk_tricky
+title: 'yes: no # not a comment'
+description: "line one\n  indented: 'single' \"double\"\n2025-01-01\n0x1F\n~\nnaïve – ✓ 😀\nlong words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words "
+status: todo
+priority: 2
+labels:
+- yes
+- 'null'
+- '1e3'
+- 'a: b'
+depends_on: []
+created_at: '2025-01-01T00:00:00.000Z'
+updated_at: '2025-01-01T00:00:00.000Z'
+attempts: 0
+max_attempts: 3

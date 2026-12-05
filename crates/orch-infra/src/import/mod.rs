@@ -3,6 +3,7 @@
 pub(crate) mod document;
 pub(crate) mod event;
 pub mod preflight;
+mod shape;
 
 #[cfg(test)]
 mod tests;
