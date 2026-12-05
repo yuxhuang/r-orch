@@ -80,6 +80,10 @@ pub struct Counts {
     pub running: u64,
     pub claimed: u64,
     pub retry_entries: u64,
+    pub retry_duplicate_entries: u64,
+    pub retry_unparseable_deadlines: u64,
+    pub retry_pre_epoch_deadlines: u64,
+    pub retry_rounded_deadlines: u64,
     /// Running entries that the import would close in the database (R119).
     pub in_flight_to_close: u64,
 }

@@ -30,6 +30,7 @@ impl Check<'_> {
             counts.claimed = state.claimed.len() as u64;
             counts.retry_entries = state.retry_queue.len() as u64;
             entries = self.running(&value, &path);
+            self.state_values(&bytes, &value, &state);
         }
         self.counts().running = entries.len() as u64;
         self.in_flight(&entries);
