@@ -891,7 +891,7 @@ holds them.
 | R106 | The daemon shall address a task's workspace only as `workspaces/<task id>` below the project's `.orchestry/`, never by a stored path, after checking that the id is one name of `A-Z a-z 0-9 . _ -` other than `.` and `..` and that neither `workspaces` nor that entry is a symbolic link. A checked id is one name and no more: the daemon shall reuse, enter, create or remove that directory only when R118 has shown it to be this task's and no other name's. It shall merge or delete the branch of a task's local run only when the name stored for that run (`runs.branch`) is `orchestry/<task id>/` followed either by 1 to 40 characters of `a-z 0-9 -` or by the task id again, which is 1.0's name when the title gives no slug, and when R118 finds a ref of exactly that name. Otherwise it shall fail the step with `workspace` and change nothing in the project directory or its repository. R145 states how the workspace port receives the task id that this rule checks the branch against. (AP14) | security review S2; its re-review, finding S2-R1 (an alphabet shows that an id is one name, not that the directory is one task's); 1.0 merges and deletes the branch a task document names (`orchestrator/collect.rs`, `workspace/manager.rs`) | must | `crates/orch-infra` workspace tests `a_task_id_that_is_not_one_name_gets_no_workspace`, `a_link_at_the_workspace_name_is_refused` (outside canary), `crates/orch-engine/tests/intents.rs::workspace_remove_takes_a_task_id_never_a_path`, `crates/orch-engine/tests/transactions.rs::a_stored_branch_of_another_shape_is_neither_merged_nor_deleted` (a run whose `branch` is `main`, and one whose branch names another task); R118's tests for a directory and a branch under another spelling; both |
 | R107 | `.orch-project` shall be read without following a link and accepted only as a regular file of at most 64 bytes holding one project id of 1 to 63 bytes of `A-Z a-z 0-9 _ -` and a newline; a pointer that exists and is anything else shall get exit 2, naming the file, and only an absent one exit 3 (R34). It shall be written only by an exclusive create that follows no link; an entry already at that name shall be left as it is and shall stop the command unless it is a valid pointer to this project. The record of a project's data directory shall be the file `<data home>/projects/<64 hex digits of the SHA-256 of the project id>`, read without following a link and accepted only as a regular file of at most 4,096 bytes holding one absolute path and a newline, else exit 2 naming the record; the directory it names shall pass R29's checks before anything in it is opened. A project id read from an export shall pass the pointer's check before it is stored. | security review S2 (the pointer file comes with a checkout and an export file from elsewhere, and the project id named the record file) | must | `crates/orch-cli/tests/project_pointer.rs::a_pointer_that_is_not_one_project_id_is_refused_with_exit_2` (a traversal-shaped id, an absolute path, a NUL, a separator, two lines, 65 bytes, a symbolic link), `::a_link_at_the_pointer_name_is_never_written_through` (`orch init` and `orch import` with `.orch-project`, `.orchestry/.gitignore` and `workspace-exclude` planted as links to an outside canary), `crates/orch-daemon/tests/daemon_data_dir.rs::the_project_record_is_named_by_the_hash_of_the_id`, `::a_record_that_is_not_one_absolute_path_is_refused` (a link, a relative path, two lines, 4,097 bytes, a directory open to others), `db_export_import::a_project_id_outside_the_alphabet_is_refused`; both |
 | R108 | `orch db restore` and `orch import --from` shall reach a backup's or an export's contents only by the fixed layout and by hashes they compute. A restore shall list the backup as R102 says and refuse it, before any change, unless the listed names and the manifest's names are the same set and each is a name of the backup layout in "Data directory". An import shall store a blob of an export under the hash of its bytes and refuse a blob whose stated hash differs, and shall refuse a task id that fails R104's check before it stores the row. Both shall refuse, before a database is published or anything is replaced, what R117 refuses: two task ids of one fold key, and a directory in the project's `workspaces/` that the tasks they bring may not own. No name read from a manifest or an export shall be opened as a path. | security review S2; its re-review, finding S2-R1 | must | `crates/orch-cli/tests/db_backup_restore.rs::a_manifest_name_outside_the_layout_is_refused_before_any_change` (`../outside-canary`, an absolute name, a name holding a NUL, one file more and one file fewer than the manifest), `::links_and_special_files_in_a_backup_are_refused_before_any_change`, `::event_files_round_trip_under_their_hash_names` (if the fallback ships), `db_export_import::names_in_an_export_are_stored_and_never_opened` (run ids, attachment names and workspace paths that name an outside canary; a blob whose stated hash is `../x`), `::a_task_id_that_is_not_one_name_is_refused` (`..`, `a/b`, one holding a NUL); R117's tests for an export and for a backup; both |
-| R109 | Before `orch import` builds any value from a 1.0 source document it shall have checked every budget that "Import bounds" gives for the document's kind, in one pass over the document's parse events that expands no alias, builds no tree and recurses on nothing the document controls: the size in bytes, that a YAML stream holds exactly one document (a stream of none is refused as a stream of two is, with the limit 1 and the count it found), the nesting depth and the node count of the document as expanded, the number of aliases, the bytes of the document as expanded, that no alias stands inside its own anchor, and that no node carries an explicit tag. It shall read at most the byte bound and one byte more of any file, and the check and the deserialisation shall work on the same bytes in memory. A document over a budget shall be refused under that rule's name and never built, in whole or in part. | security review S1 (a byte bound alone lets a 40,001-byte document nest 20,000 deep and a 412-byte document stand for 100,000,000 scalars); F12 | must | `crates/orch-infra/tests/source_budget.rs::each_yaml_budget_passes_at_its_limit_and_refuses_one_over`, `::each_json_budget_passes_at_its_limit_and_refuses_one_over`, `::the_depth_bomb_is_refused_without_recursion` (the review's document, as YAML and as JSON, on a thread with a 256 KiB stack), `::the_alias_bomb_is_refused_without_expansion` (the review's 412-byte document, and 1.0's 84,661-byte document of 60 aliases that expands to 2^30 nodes), `::expanded_depth_counts_through_aliases`, `::an_alias_inside_its_own_anchor_is_refused`, `::an_explicit_tag_of_any_kind_is_refused`, `::a_second_document_is_refused`, `::a_stream_of_no_document_is_refused` (zero bytes, spaces and newlines only, comments only; `documents`, limit 1, observed 0, and the text `expected one document, found 0`), `::a_count_that_would_wrap_is_over_budget`, `::an_endless_reader_is_read_no_further_than_the_bound`; both |
+| R109 | Subject to the proposed constructing-decoder amendment under "Import bounds", before `orch import` builds any value from a 1.0 source document it shall have checked every budget that "Import bounds" gives for the document's kind, in one pass over the document's parse events that expands no alias, builds no tree and recurses on nothing the document controls: the size in bytes, that a YAML stream holds exactly one document (a stream of none is refused as a stream of two is, with the limit 1 and the count it found), the nesting depth and the node count of the document as expanded, the number of aliases, the bytes of the document as expanded, that no alias stands inside its own anchor, and that no node carries an explicit tag. It shall read at most the byte bound and one byte more of any file, and the check and the deserialisation shall work on the same bytes in memory. A document over a budget shall be refused under that rule's name and never built, in whole or in part. | security review S1 (a byte bound alone lets a 40,001-byte document nest 20,000 deep and a 412-byte document stand for 100,000,000 scalars); F12 | must | `crates/orch-infra/tests/source_budget.rs::each_yaml_budget_passes_at_its_limit_and_refuses_one_over`, `::each_json_budget_passes_at_its_limit_and_refuses_one_over`, `::the_depth_bomb_is_refused_without_recursion` (the review's document, as YAML and as JSON, on a thread with a 256 KiB stack), `::the_alias_bomb_is_refused_without_expansion` (the review's 412-byte document, and 1.0's 84,661-byte document of 60 aliases that expands to 2^30 nodes), `::expanded_depth_counts_through_aliases`, `::an_alias_inside_its_own_anchor_is_refused`, `::an_explicit_tag_of_any_kind_is_refused`, `::a_second_document_is_refused`, `::a_stream_of_no_document_is_refused` (zero bytes, spaces and newlines only, comments only; `documents`, limit 1, observed 0, and the text `expected one document, found 0`), `::a_count_that_would_wrap_is_over_budget`, `::an_endless_reader_is_read_no_further_than_the_bound`; both |
 | R110 | E42 R-2 adds repeated-anchor-name refusal before value construction at both reader boundaries, with bounded diagnostics and accounted tracking work/memory; the legacy acceptance difference must be documented. A YAML document that holds aliases or merge keys, is inside the budgets and has unique anchor names shall be imported with the value 1.0 read from it: every alias expanded and every merge key resolved as 1.0's reader resolves them (F12). One budget of expanded nodes and one of expanded bytes shall count every expansion in the document, whether the alias stands as a value or under a merge key. Every document that 1.0 wrote shall pass every budget. Where a budget is stricter than 1.0's reader (the four places "Import bounds" lists: an explicit tag, a depth of 65 to 128, expanded bytes over the budget, and a `config.yml` whose stream holds no document), the refusal shall say that 1.0 read the document. The fourth place was missing from this row until 2026-11-22, when it said three; that the import refuses there at all is drafted from the unanswered default of T21-C1. (AP15) | security review S1 (do not disable aliases blindly: 1.0 resolves merge keys); B3; F12 | must | `crates/orch-cli/tests/import.rs::a_document_with_merge_keys_imports_as_1_0_read_it` (the merge-key documents of 1.0's own reader tests: one anchor merged twice, a merge of a list of anchors, a key set again after a merge), `::documents_written_by_1_0_pass_every_budget` (the generated corpus of the live project's shape, R90), `source_budget::merge_keys_draw_on_the_same_budget_as_aliases` (a merge-key bomb, and a document whose aliases and merge keys pass 200,000 nodes together and not apart), `::a_refusal_stricter_than_1_0_says_so` (each of the four places); both |
 | R111 | `orch import` shall read a run's event file as a stream that holds at most one line of 65,536 bytes and one byte more. A line that is longer, that nests deeper than 64, or that does not parse shall not be stored; the rest of an over-long line shall be skipped to the next newline without being kept; and lines not stored that follow one another shall be recorded as one gap, so that a file adds at most one gap more than it adds events. A source that lists more than 1,000,000 entries shall be refused before any document is read. Free space shall be checked again at every batch, and an import under the floor shall stop as R112 says for a stop. | security review S1; F4 | must | `crates/orch-cli/tests/import_hostile.rs::a_line_without_a_newline_is_not_kept` (one line of 256 MiB), `::unusable_event_lines_become_one_gap` (over-long, over-deep, not UTF-8 and not JSON lines, in a row and between stored events), `::a_listing_over_the_entry_limit_is_refused_before_any_document_is_read` (the limit injected), `import::free_space_is_checked_at_every_batch` (disk probe seam); both |
 | R112 | `orch import` from a 1.0 directory shall first do everything its dry run does, with only the native Run planning scratch exception of "Escalation 15: native Run planning and R116 (2026-11-30)" and the locked destination-read exception of "Escalation 18: locked destination reads (2026-12-01)" under "Import bounds". Scratch is not a destination write for this row; its space and I/O failures shall be accounted for before destination mutation. Where that finds a refusal it shall exit 2 having created and changed nothing below the data home and nothing in the project directory, except the destination-read housekeeping authorized by escalation 18; on a `--resume`, nothing beyond what the stopped import left apart from that housekeeping, with the retained prefix preserved and every table and row logically identical before and after either permitted read. A stop after its first destination write (a source that changed since it was checked, an input or output error, the disk floor, selected-memory exhaustion under escalation 26, a stopped process) shall exit 1 and leave an unfinished import: the transaction in progress rolled back, no document stored in part, no pointer file, a daemon that refuses to start on it and `--resume` able to continue (R67). The report shall name, for each of at most 1,000 refusals and with a count of the rest, the escaped path, the rule, the limit and what was observed. The source shall be unchanged in every case (R64). | security review S1 | must | `import_hostile::every_hostile_document_is_refused_before_any_write` (each entry of the hostile corpus as a task, an agent, `config.yml`, a run, `state.json` and an index; exit 2, the rule and the path in the `--json` report, no file below the data home except escalation 18 authorized destination sidecars, a byte-identical source), the escalation 15 scratch and escalation 18 destination-read verification obligations of "Import bounds"; `::the_report_of_refusals_is_bounded` (2,000 refused files), `::a_document_changed_after_the_check_stops_the_import_resumably` (a file replaced by a hostile one between the check and the load; exit 1, nothing of that document stored, and `--resume` completes once the file is put back); both |
@@ -8935,6 +8935,108 @@ The separate full-A/qualification gates above still apply. Existing R116
 30/60-second limits, escalation 26 selected-memory enforcement and default-limit Linux RSS matrix,
 escalation 18 Q2 logical-equality/refusal checks and independent Q3 disposition remain due; these new
 checks neither replace nor pass them.
+
+### Proposed constructing-decoder amendment (F-2)
+
+Status: **proposed, approved for implementation; not shipped or qualified**. The delegated supervisor
+approved option A on 2026-12-04: budget the decoder that constructs values. This amendment takes precedence
+over R109's event-pass-only construction claim and the corresponding rule above. Preliminary event checks
+remain required; they do not certify a different decoder's allocation or interpretation.
+
+| Limit per YAML parse call | Shared config/entity reader | Strict authored/organization reader | Importer YAML reader |
+|---|---:|---:|---:|
+| Source bytes (UTF-8, including a BOM) | 1,048,576 | 1,048,576 | 1,048,576 |
+| Constructed nodes, including expanded aliases and mapping keys | 200,000 | 200,000 | 200,000 |
+| Expanded scalar bytes (UTF-8) | 4,194,304 | 4,194,304 | 4,194,304 |
+| Resolved/expanded tag bytes (UTF-8) | 4,194,304 | 0; explicit tags refused | 0; explicit tags refused |
+| Expanded collection depth | 128 | 64 | 64 |
+| Alias occurrences in the source stream | 64 | 64 | 64 |
+
+These are inclusive maxima, with overflow treated as over budget. One MiB is 1,048,576 bytes.
+The source/node/alias ceilings retain the existing shared-reader bounds. Four MiB reuses the existing
+importer expanded-scalar allowance. Shared depth 128 retains the prior parser ceiling; strict/importer
+depth 64 and their explicit-tag refusal remain stricter. The shared tag allowance uses the same finite
+payload allowance as scalars, counted independently. These payload limits are not heap-byte, RSS or time
+limits and do not establish the whole-import resource envelope.
+
+**Counting and lifetime.** A scalar or collection is one node; a mapping includes its key nodes. A tagged
+Value wrapper also costs one constructed node. Every alias expansion charges all nodes, scalar bytes and
+tag bytes that it constructs, including nested expansions. Scalar bytes count decoded scalar text, including
+keys, before scalar type resolution; tag bytes count resolved tag text before retention and each later
+copy. A scalar has depth 0; each enclosing mapping or sequence adds one, including inside an expanded alias.
+Moving an allocation does not charge another copy; making a copy does. Cumulative construction charges
+are not refunded when nodes are discarded, merged, or a parse fails. Separate sequential preliminary and
+decode passes each enforce their applicable ceilings; do not give an alias a fresh budget or reset the
+construction allowance at a document boundary. No counter or multiplication may wrap.
+
+Charge before allocation, copying or alias traversal in the constructing decoder, including mapping keys,
+tagged values, duplicate-key diagnostics and any retained prefix before a parser error. Independently
+bound parser/scanner/loader lookahead, retained events, source copies, tags, empty/skipped/second documents,
+map capacity and resize overlap before a visitor runs. A later visitor refusal cannot justify an earlier
+unbounded allocation. Include partial typed/JSON conversions, merge scratch, diagnostics and caller-owned
+state in simultaneous resource accounting. End the strict reader's preliminary name-table lifetime before
+decoding. Replace/reset document name storage without unaccounted repeated high-capacity clears.
+
+**Lexical compatibility.** Refuse a line-initial `%TAG` directive before either parser. Recognize directive
+lines at the start of the input and after LF, CRLF, CR, NEL (U+0085), LS (U+2028) or PS (U+2029), which the
+YAML library also treats as line breaks; allow one UTF-8 BOM only at byte offset zero, refuse a second one, and
+include it in the source-byte limit. A BOM does not hide a directive. Directive-looking text inside quoted
+or block scalars is scalar data, not a directive. Anchor and alias names must match `[0-9A-Za-z_-]+`
+exactly (nonempty, ASCII, case-sensitive); refuse invalid names before either parser can interpret a
+shorter name. Give each anchor name at most one definition per document. Reset identity storage at each
+document start; this permits the same spelling in a different document but does not admit a second
+document where the reader already refuses one. `%YAML` handling is unchanged. Preserve existing empty/null/default behavior per reader;
+the importer still requires exactly one document. This amendment does not add explicit tags to strict or
+importer inputs or relax their depth/scalar/document checks. Alias target integrity needs independent
+source proof and review even when construction costs are bounded.
+
+**Refusal and migration (C1).** Never return a partial value, rewrite a source, silently truncate input or
+retry in a different parser after refusal. The importer retains structured `path`, `rule`, `limit` and
+`observed` fields and existing check/load outcomes. Repeated definitions use `anchor_repeat` (limit 1,
+observed 2); unreliable definition/event matching uses `anchor_alignment` (limit 0, observed 1).
+New rules are `directive`, `anchor_name` and `expanded_tag_bytes`; decoder ceilings retain
+`expanded_nodes`, `expanded_bytes` and `depth`; source size is `bytes`, source aliases `aliases`, and an explicit
+tag on a reader that allows none `tag` (the strict reader's message keeps its "invalid YAML (check duplicate
+keys and alias/node limits)" prefix and appends the rule). For directive/name refusal use limit 0, observed 1;
+for payload/depth refusal report the configured ceiling and the first over-limit charge.
+Rule spellings must agree between implementation, tests and reader documentation before qualification.
+A refusal newly stricter than 1.0 must say so without echoing private scalar or anchor contents. Shared and
+strict errors identify the source and reason with escaped bounded excerpts where applicable.
+
+The following tiny inputs are existing synthetic test-source examples in
+`crates/orch-infra/src/import/document.rs::anchor_tests`, not newly executed examples:
+
+| Input (newlines shown as `\n`) | Proposed outcome |
+|---|---|
+| `a: &x 1\nb: &x 2\n` | Refuse `anchor_repeat`; 1.0 accepted repeated definitions |
+| `a: &x 1\nb: *x\n` | Accept under these budgets, preserving the alias value |
+| `d: &d {a: 1}\nc: {<<: *d, b: 2}\n` | Accept under these budgets, preserving merge semantics |
+
+Stored entities, project config, authored definitions, templates and imported YAML can be affected. Preserve
+the original file. In a working copy, give every repeated definition a distinct permitted name and update
+each alias to its intended definition. Replace `%TAG` handle use with equivalent direct tags only on paths
+that already accept explicit tags, or remove tags after checking the intended values. Check resulting values
+before loading/importing. Unique permitted names, aliases and ordinary merges remain supported inside the
+budgets. The reader never migrates a source automatically.
+
+**Acceptance still required.** The thresholds must accept ordinary orch-written documents. Verify actual
+`write_yaml` output (including timestamp quoting, multiline roles and anchor-like prose), config/entity
+writer round trips, and the repository's `examples/org-templates/review-pair` through the applicable entry
+paths, with semantic output equality. Existing source fixtures include
+`markdown_and_anchor_like_strings_round_trip_without_aliases` and
+`a_multiline_role_round_trips_byte_exactly_through_the_guard` in storage `fs_utils.rs`; these establish
+fixture provenance, not a test pass on the amended decoder. Record fixture provenance and measured counts,
+then test below/at/above each limit through small injected limits, UTF-8 byte/character differences,
+overflow, BOM/endings/directives, names/reset, importer strictness, errors and refused prefixes on Linux.
+A fixture corpus alone does not prove universal parser/alias identity.
+
+Retain state-size acceptance: JSON `state.json` still permits 16,777,216 source bytes, depth 64 and
+1,000,000 nodes. Do not introduce a smaller state cap to close the resource proof. Preserve selected-limit
+enforcement and testing (default 1 GiB) without reviving the withdrawn universal F7′ ceiling or treating a
+witness-specific requested-byte model as RSS proof. YAML budgets do not change JSON/event/attachment limits.
+Freeze implementation, tests and these documents together; obtain independent code and importer-security
+review and the outstanding linkage/caller/resource evidence. Documentation completion supplies neither
+producer commissioning nor the separate signed candidate/harness execution admission. Both gates remain.
 
 ### A 1.0 directory
 

@@ -4108,3 +4108,25 @@ R41 for the task and the agent, a start included, T13 with T14 for 1.0's per-tic
 G-3 and G-4. G-3 stays recorded for 1.5. The names of the nine totals (G-4), with the other names of this goal, and the names
 `write_daemon_owned` and `CommitEvidence`. Whether `runs.worker_id` is written for a claimed run: the spec's difference 6
 says it holds the built-in local worker, and the allocation as built leaves it NULL; the finish does not read it.
+
+### Proposed F-2 constructing-decoder and C1 documentation slice
+
+Status: **proposed; contract approved for implementation, qualification pending**. Follow the spec's
+[constructing-decoder amendment](../specs/2026-11-20-sqlite-storage.md#proposed-constructing-decoder-amendment-f-2). It supersedes event-only assurances in the
+T21 bounded-reader description for decoder construction; the preliminary check remains necessary.
+
+| Step | Scope | Dependency | Verification / completion condition |
+|---|---|---|---|
+| Contract and C1 handoff | Spec, this plan, ADR 0026, manual YAML reader guide, organization template guide | Approved option A contract | Verify the reviewed spec and plan, then the manual and template guidance at cutover |
+| Constructing decoder | Shared/strict YAML and importer YAML reader | Contract | Checked charges before construction/copy/traversal, bounded pre-visitor allocation and refusal prefixes, lexical restrictions, per-document identity reset and strict table drop |
+| Compatibility and boundaries | Disjoint integration tests and actual writer-generated fixtures | Contract; integrate with decoder | All three entry paths; inclusive thresholds and one over using small limits; ordinary writer semantic equality; stricter importer rules; BOM/LF/CRLF/CR; tags/names/document reset; refusal rules and overflow |
+| Integrated freeze and reviews | Exact source, test and documentation commit/tree | Decoder, tests, contract | Focused Linux compatibility/boundary runs and development fast check; independent code and importer-security dispositions; documentation thresholds equal enforcement |
+| Commissioning evidence | Linkage, caller reservations and complete resource ledger | Reviewed successor | Return exact identities and affirmative applicable evidence for supervisor commissioning decision; do not infer admission from docs or source task completion |
+| Separate execution evidence | Candidate/paired harness custody and final amended plan | Their existing independent gates | Separate signed execution admission binding digests, synthetic inputs, limits, observations and stops before execution |
+
+All numerical YAML thresholds and units are centralized in the amendment table; importer JSON state-size
+acceptance stays 16,777,216 bytes / depth 64 / 1,000,000 nodes. The selected-limit enforce-and-test ruling
+remains; the withdrawn universal state ceiling remains withdrawn. No fixture or static source review is
+promoted to a completed numeric resource/RSS envelope or linked successor test.
+
+At cutover, verify the installed commands, rollback instructions and final reader behavior before publishing the manual and organization-template guidance as shipped.
