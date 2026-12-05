@@ -1252,6 +1252,21 @@ mod tests {
         );
         assert!(read("%YAML 1.3\n---\na: 1\n".into()).await.is_err());
         assert!(read("%YAML 1.2\n---\na: 1\n".into()).await.is_ok());
+        // A comment glued to the version is a comment.
+        let value = read("%YAML 1.2#c\n---\na: 1\n".into()).await.unwrap();
+        assert_eq!(value.expect("present")["a"].as_i64(), Some(1));
+        // The first line after a mark is not a marker, and a document end first is refused.
+        let value = read("\u{feff}--- a\n".into()).await.unwrap().unwrap();
+        assert_eq!(value.as_str(), Some("--- a"));
+        for refused in [
+            "\u{feff}---\na: 1\n",
+            "\u{feff}%YAML 1.2\n---\na: 1\n",
+            "\u{feff}\n...\n",
+            "...\n",
+            "# note\n...\n---\na: 1\n",
+        ] {
+            assert!(read(refused.into()).await.is_err(), "{refused:?}");
+        }
         let err = read("\u{feff}...\n".into()).await.unwrap_err();
         assert!(
             err.to_string()
@@ -2568,6 +2583,10 @@ mod c0_rereview {
         }
     }
 
+    /// The mark is a column of the first line (libyaml), so a document whose first line opens a
+    /// block collection that goes on at column 0 is a refusal, in LF, CRLF and CR, as 1.0
+    /// refuses it; with the mark alone on its line, or with one entry, it reads the same as
+    /// without a mark and in every line ending.
     #[tokio::test]
     async fn a_leading_bom_and_any_line_ending_read_as_the_same_document() {
         let dir = tempfile::tempdir().unwrap();
@@ -2578,15 +2597,54 @@ mod c0_rereview {
             ("lf.yml", "name: x\nitems:\n  - 1\n  - two\n"),
             ("crlf.yml", "name: x\r\nitems:\r\n  - 1\r\n  - two\r\n"),
             ("cr.yml", "name: x\ritems:\r  - 1\r  - two\r"),
-            ("bom.yml", "\u{feff}name: x\nitems:\n  - 1\n  - two\n"),
             (
-                "bom_crlf.yml",
-                "\u{feff}name: x\r\nitems:\r\n  - 1\r\n  - two\r\n",
+                "bom_alone.yml",
+                "\u{feff}\nname: x\nitems:\n  - 1\n  - two\n",
+            ),
+            (
+                "bom_alone_crlf.yml",
+                "\u{feff}\r\nname: x\r\nitems:\r\n  - 1\r\n  - two\r\n",
+            ),
+            (
+                "bom_comment.yml",
+                "\u{feff}# note\nname: x\nitems:\n  - 1\n  - two\n",
             ),
         ] {
             let path = dir.path().join(file);
             std::fs::write(&path, doc).unwrap();
             assert_eq!(read_yaml_value(&path).await.unwrap(), expected, "{file}");
+        }
+        for (file, doc) in [
+            ("bom.yml", "\u{feff}name: x\nitems:\n  - 1\n  - two\n"),
+            (
+                "bom_crlf.yml",
+                "\u{feff}name: x\r\nitems:\r\n  - 1\r\n  - two\r\n",
+            ),
+            ("bom_cr.yml", "\u{feff}name: x\ritems:\r  - 1\r  - two\r"),
+            ("bom_sequence.yml", "\u{feff}- a\n- b\n"),
+            ("bom_explicit_key.yml", "\u{feff}? a\n: b\n"),
+        ] {
+            let path = dir.path().join(file);
+            std::fs::write(&path, doc).unwrap();
+            assert!(
+                serde_yaml_ng::from_str::<serde_yaml_ng::Value>(doc).is_err(),
+                "1.0 on {file}"
+            );
+            assert!(read_yaml_value(&path).await.is_err(), "{file}");
+            // The reader never rewrites what it refuses.
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), doc, "{file}");
+        }
+        for (file, doc) in [
+            ("bom_one_key.yml", "\u{feff}name: x\n"),
+            ("bom_one_item.yml", "\u{feff}- a\n"),
+        ] {
+            let path = dir.path().join(file);
+            std::fs::write(&path, doc).unwrap();
+            assert!(
+                serde_yaml_ng::from_str::<serde_yaml_ng::Value>(doc).is_ok(),
+                "1.0 on {file}"
+            );
+            assert!(read_yaml_value(&path).await.unwrap().is_some(), "{file}");
         }
     }
 

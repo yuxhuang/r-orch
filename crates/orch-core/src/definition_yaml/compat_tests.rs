@@ -623,8 +623,21 @@ fn the_prepared_text_is_borrowed_unless_a_repair_needs_a_copy() {
             "{text:?}"
         );
     }
+    // A mark is one column of the first line, so its text is always a copy, shifted by a space
+    // (was borrowed without the mark, before the first-line block collection was restored).
     let marked = format!("{BOM}a: 1\n");
-    assert!(matches!(prepare_text(&marked), Ok(Cow::Borrowed("a: 1\n"))));
+    assert!(matches!(prepare_text(&marked), Ok(Cow::Owned(t)) if t == " a: 1\n"));
+    assert_eq!(prepare_text(BOM).unwrap(), " ");
+    assert_eq!(
+        prepare_text(&format!("{BOM}\n%YAML 1.2#c\n---\n")).unwrap(),
+        " \n%YAML 1.2 #c\n---\n",
+        "a glued comment after a mark is still separated"
+    );
+    assert_eq!(
+        prepare_text(&format!("{BOM}%YAML 1.2#c\n")).unwrap(),
+        " %YAML 1.2#c\n",
+        "a first line that begins `%YAML` after a mark is scalar text, left as it is"
+    );
     assert_eq!(
         prepare_text("%YAML 1.2#c\n---\n").unwrap(),
         "%YAML 1.2 #c\n---\n"
@@ -641,4 +654,133 @@ fn the_prepared_text_is_borrowed_unless_a_repair_needs_a_copy() {
     assert_eq!(prepare_text(&format!("{BOM}%a")).unwrap(), " %a");
     assert!(prepare_text(&format!("{BOM}...")).is_err());
     assert!(prepare_text(&format!("{BOM}a{BOM}")).is_err());
+}
+
+// ---- R1: a first line that opens a block collection, after a byte-order mark ------------
+
+/// Documents whose first line, after a leading mark, opens a block collection that goes on at
+/// column 0. libyaml counts the mark as a column, so line 1 begins one column in and line 2
+/// dedents: 1.0 refuses each of them (E63, restored). Each is also pinned by `legacy`.
+const BOM_FIRST_LINE_REFUSED: &[(&str, &str)] = &[
+    ("mapping", concat!("\u{feff}", "a: 1\nb: 2\n")),
+    ("mapping, CRLF", concat!("\u{feff}", "a: 1\r\nb: 2\r\n")),
+    ("mapping, CR", concat!("\u{feff}", "a: 1\rb: 2\r")),
+    ("mapping, NEL", concat!("\u{feff}", "a: 1\u{85}b: 2\n")),
+    (
+        "mapping, nested value",
+        concat!("\u{feff}", "name: x\nitems:\n  - 1\n"),
+    ),
+    ("sequence", concat!("\u{feff}", "- a\n- b\n")),
+    ("explicit key", concat!("\u{feff}", "? a\n: b\n")),
+    ("anchored mapping", concat!("\u{feff}", "&x a: 1\nb: *x\n")),
+    ("indented mapping", concat!("\u{feff}", "  a: 1\n  b: 2\n")),
+    (
+        "one column in, second at column 1",
+        concat!("\u{feff}", " a: 1\n b: 2\n"),
+    ),
+];
+
+/// The same marks that 1.0 reads, because the mark is not what stops the document: a single
+/// entry, a first line that holds no collection, a mark alone on its line, and a second line
+/// at the column libyaml gives the first.
+const BOM_FIRST_LINE_ACCEPTED: &[(&str, &str)] = &[
+    ("one key", concat!("\u{feff}", "a: 1\n")),
+    (
+        "one key, nested",
+        concat!("\u{feff}", "a:\n  b: 1\n  c: 2\n"),
+    ),
+    ("one item", concat!("\u{feff}", "- a\n")),
+    ("one explicit key", concat!("\u{feff}", "? a\n")),
+    ("flow mapping", concat!("\u{feff}", "{a: 1, b: 2}\n")),
+    ("flow sequence over lines", concat!("\u{feff}", "[a,\nb]\n")),
+    ("quoted scalar", concat!("\u{feff}", "\"x\"\n")),
+    (
+        "mark alone on the line",
+        concat!("\u{feff}", "\na: 1\nb: 2\n"),
+    ),
+    (
+        "mark alone, then a sequence",
+        concat!("\u{feff}", "\n- a\n- b\n"),
+    ),
+    (
+        "mark alone, then an explicit key",
+        concat!("\u{feff}", "\n? a\n: b\n"),
+    ),
+    ("comment first", concat!("\u{feff}", "# note\na: 1\nb: 2\n")),
+    (
+        "explicit start on line 2",
+        concat!("\u{feff}", "\n---\na: 1\nb: 2\n"),
+    ),
+    (
+        "directive on line 2",
+        concat!("\u{feff}", "\n%YAML 1.2\n---\na: 1\nb: 2\n"),
+    ),
+    ("start and a scalar", concat!("\u{feff}", "--- a\n")),
+    (
+        "the second line at the first line's column",
+        concat!("\u{feff}", " a: 1\n  b: 2\n"),
+    ),
+    (
+        "CRLF, mark alone",
+        concat!("\u{feff}", "\r\na: 1\r\nb: 2\r\n"),
+    ),
+];
+
+/// Every named document here reads as 1.0 reads it, in the shared and the strict reader, and
+/// the lists keep both outcomes: a refusal that stops being one, or a control that begins to
+/// refuse, fails by name.
+#[tokio::test]
+async fn a_first_line_block_collection_after_a_mark_is_read_as_1_0_reads_it() {
+    for (name, text) in BOM_FIRST_LINE_REFUSED {
+        assert_eq!(legacy(text), Outcome::Refused, "1.0 on {name}");
+        assert_eq!(shared(text).await, Outcome::Refused, "shared on {name}");
+        assert_eq!(strict(text).await, Outcome::Refused, "strict on {name}");
+        // Without the mark the same document is one 1.0 reads: the mark is what it refuses.
+        let bare = text.trim_start_matches(BOM);
+        assert_ne!(
+            legacy(bare),
+            Outcome::Refused,
+            "1.0 without the mark on {name}"
+        );
+        assert_eq!(
+            shared(bare).await,
+            legacy(bare),
+            "shared without the mark on {name}"
+        );
+    }
+    for (name, text) in BOM_FIRST_LINE_ACCEPTED {
+        let want = legacy(text);
+        assert_ne!(want, Outcome::Refused, "1.0 on {name}");
+        assert_eq!(shared(text).await, want, "shared on {name}");
+        assert!(
+            matches!(strict(text).await, Outcome::Value(_)),
+            "strict on {name}"
+        );
+    }
+    all_agree(
+        BOM_FIRST_LINE_REFUSED
+            .iter()
+            .chain(BOM_FIRST_LINE_ACCEPTED)
+            .map(|(_, text)| *text),
+        true,
+    )
+    .await;
+}
+
+/// A tab where the first line would begin is not indentation to libyaml, with or without the
+/// space of column the mark gives, and the shift must not make it one.
+#[tokio::test]
+async fn a_tab_after_a_mark_is_read_as_1_0_reads_it() {
+    let cases = [
+        format!("{BOM}\t{{}}\n"),
+        format!("{BOM}\ta: 1\n"),
+        format!("{BOM} \ta: 1\n"),
+        format!("{BOM}\n\ta: 1\n"),
+        format!("{BOM}a: 1\t# c\n"),
+    ];
+    all_agree(&cases, true).await;
+    for text in &cases[..3] {
+        assert_eq!(legacy(text), Outcome::Refused, "1.0 on {text:?}");
+        assert_eq!(shared(text).await, Outcome::Refused, "{text:?}");
+    }
 }

@@ -99,21 +99,27 @@ async fn a_raw_nel_is_a_line_break_in_an_organization_document() {
         (format!("a: \"x{nel}  y\"\n"), json!({"a": "x y"})),
         (format!("a: 1 # note{nel}b: 2\n"), json!({"a": 1, "b": 2})),
         (format!("a: |\n  x{nel}  y\n"), json!({"a": "x\ny\n"})),
-        // after a byte-order mark
-        (format!("\u{feff}a: 1{nel}b: 2\n"), json!({"a": 1, "b": 2})),
+        // after a byte-order mark alone on its line (the mark is a column of the first line)
+        (
+            format!("\u{feff}{nel}a: 1{nel}b: 2\n"),
+            json!({"a": 1, "b": 2}),
+        ),
     ] {
         let value = parse_document(path, text.as_bytes())
             .await
             .unwrap_or_else(|e| panic!("{text:?}: {e}"));
         assert_eq!(value, expected, "{text:?}");
-        let legacy: serde_yaml_ng::Value =
-            serde_yaml_ng::from_str(text.trim_start_matches('\u{feff}')).unwrap();
+        let legacy: serde_yaml_ng::Value = serde_yaml_ng::from_str(&text).unwrap();
         assert_eq!(
             serde_json::to_value(&legacy).unwrap(),
             expected,
             "1.0 on {text:?}"
         );
     }
+    // A NEL after `a: 1` on the line of the mark is a dedent, refused by 1.0 and here alike.
+    let text = format!("\u{feff}a: 1{nel}b: 2\n");
+    assert!(parse_document(path, text.as_bytes()).await.is_err());
+    assert!(serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&text).is_err());
     // As a plain scalar's line, the next line at column zero is not a continuation: refused
     // by 1.0 and here alike, with the NEL's LF twin.
     for text in [format!("a: x{nel}y\n"), "a: x\ny\n".to_owned()] {
@@ -196,6 +202,75 @@ async fn an_organization_document_keeps_1_0_directive_and_marker_rules() {
             "{text:?}"
         );
         assert!(serde_yaml_ng::from_str::<serde_yaml_ng::Value>(text).is_err());
+    }
+}
+
+/// E63 (R1): a leading mark is a column of the first line, so a first line that opens a block
+/// collection going on at column 0 is a refusal here as in 1.0, for a mapping, a sequence and
+/// an explicit key; the controls that 1.0 reads are read, with the same value.
+#[tokio::test]
+async fn a_first_line_block_collection_after_a_mark_is_refused_as_1_0_refuses_it() {
+    let path = Path::new("input.yml");
+    for (name, text) in [
+        ("mapping", "\u{feff}a: 1\nb: 2\n"),
+        ("mapping, CRLF", "\u{feff}a: 1\r\nb: 2\r\n"),
+        ("sequence", "\u{feff}- a\n- b\n"),
+        ("explicit key", "\u{feff}? a\n: b\n"),
+        ("anchored mapping", "\u{feff}&x a: 1\nb: *x\n"),
+    ] {
+        assert!(
+            serde_yaml_ng::from_str::<serde_yaml_ng::Value>(text).is_err(),
+            "1.0 on {name}"
+        );
+        assert!(
+            parse_document(path, text.as_bytes()).await.is_err(),
+            "{name}"
+        );
+        // Without the mark it is a document.
+        let bare = text.trim_start_matches('\u{feff}');
+        assert!(serde_yaml_ng::from_str::<serde_yaml_ng::Value>(bare).is_ok());
+        // (An organization document is a mapping, so a bare sequence is refused for that.)
+        if name != "sequence" {
+            assert!(
+                parse_document(path, bare.as_bytes()).await.is_ok(),
+                "{name} without the mark"
+            );
+        }
+    }
+    for (name, text, expected) in [
+        ("one key", "\u{feff}a: 1\n", json!({"a": 1})),
+        (
+            "mark alone, two keys",
+            "\u{feff}\na: 1\nb: 2\n",
+            json!({"a": 1, "b": 2}),
+        ),
+        (
+            "comment first, two keys",
+            "\u{feff}# note\na: 1\nb: 2\n",
+            json!({"a": 1, "b": 2}),
+        ),
+        (
+            "explicit start, two keys",
+            "\u{feff}\n---\na: 1\nb: 2\n",
+            json!({"a": 1, "b": 2}),
+        ),
+        (
+            "second line at the first line's column",
+            "\u{feff} a: 1\n  b: 2\n",
+            json!({"a": 1, "b": 2}),
+        ),
+    ] {
+        let legacy: serde_yaml_ng::Value = serde_yaml_ng::from_str(text).unwrap();
+        assert_eq!(
+            serde_json::to_value(&legacy).unwrap(),
+            expected,
+            "1.0 on {name}"
+        );
+        assert_eq!(
+            parse_document(path, text.as_bytes()).await.unwrap(),
+            expected,
+            "{name}"
+        );
     }
 }
 

@@ -55,7 +55,8 @@ const MAX_PENDING_ANCHORS: usize = 8;
 /// Every reader calls it once, after [`canonical_line_breaks`], and hands the result to both
 /// parsers and to [`AnchorNames`], so the three see one text. The leading mark still counts
 /// toward the source-byte limit, which is checked on the bytes as they were read. The text is
-/// borrowed unless one of the repairs below needs a copy, which is the rare case.
+/// borrowed unless one of the repairs below needs a copy: a text with a leading mark always does,
+/// and one without is rarely copied.
 ///
 /// `Err` with the reason if the text cannot be read:
 ///
@@ -69,11 +70,14 @@ const MAX_PENDING_ANCHORS: usize = 8;
 /// column, so the first line begins at column 1. `saphyr-parser` reads the mark as the first
 /// character of the first scalar, which hides a directive or a `---` marker, so the text is
 /// handed over without it. That puts the first line at column 0, where a `---` or `%` that
-/// libyaml read as scalar text (or refused) becomes a marker or a directive. When the first
-/// line begins that way the mark is replaced by one space, which is the column libyaml
-/// counts: `BOM--- a` reads as the string `--- a`, and `BOM%YAML 1.2` and `BOM---` followed
-/// by a mapping stay refused, as in 1.0. A text whose first line begins otherwise is read
-/// from its first character; its later lines are at column 0 as before.
+/// libyaml read as scalar text (or refused) becomes a marker or a directive, and where a block
+/// collection that begins on the first line and goes on at column 0 reads as well formed,
+/// though 1.0 refused it (its second line dedents). The mark is therefore replaced by the one
+/// space of column it takes, whatever the first line holds: `BOM--- a` reads as the string
+/// `--- a`, `BOM%YAML 1.2` and `BOM---` followed by a mapping stay refused, `BOMa: 1` followed
+/// by `b: 2` at column 0 is refused, and a mark alone on its line, or one entry, reads as it
+/// did. A first line that begins `%TAG` is the exception: it is left unshifted so the lexer
+/// refuses it by name, as it does without a mark.
 ///
 /// **A comment glued to the version.** libyaml reads `%YAML 1.2#c` and `%YAML 1.2 #c` alike;
 /// `saphyr-parser` refuses the glued form. A space is put between the version and the `#` of
@@ -97,11 +101,19 @@ pub fn prepare_text(text: &str) -> std::result::Result<Cow<'_, str>, &'static st
         return Err(DOCUMENT_END_FIRST);
     }
     // A `%TAG` is refused by name wherever it stands, which the lexer does at the start of the
-    // line; 1.0 refuses it here too.
-    if starts_with_marker(rest, "---") || (rest.starts_with('%') && !rest.starts_with("%TAG")) {
-        return Ok(Cow::Owned(format!(" {rest}")));
+    // line, as it is without a mark; 1.0 refuses it here too, so it is read unshifted.
+    if rest.starts_with("%TAG") {
+        return Ok(separate_version_comments(rest));
     }
-    Ok(separate_version_comments(rest))
+    // The mark is one column of the first line, whatever the line holds. Without it a block
+    // collection that begins on that line and goes on at column 0 would read as well formed,
+    // where 1.0 refuses it (its first line begins one column in, and the second dedents).
+    let shifted = format!(" {rest}");
+    let separated = match separate_version_comments(&shifted) {
+        Cow::Owned(copy) => Some(copy),
+        Cow::Borrowed(_) => None,
+    };
+    Ok(Cow::Owned(separated.unwrap_or(shifted)))
 }
 
 /// Whether `text` begins with `marker` (`---` or `...`) as libyaml reads a marker: followed by

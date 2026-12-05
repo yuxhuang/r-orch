@@ -487,9 +487,22 @@ async fn the_strict_reader_names_the_rule_it_refused_under() {
             .unwrap_err();
         assert!(err.to_string().contains(needle), "{doc:?}: {err}");
     }
-    let ok =
+    // The mark is a column of the first line (libyaml), so a second key at column 0 is a
+    // dedent and a refusal, as in 1.0; the mark alone on its line, or one key, reads.
+    assert!(
         parse_definition_yaml_bytes(Path::new("d.yml"), "\u{feff}a: 1\r\nb: [x]\r\n".as_bytes())
             .await
-            .unwrap();
+            .is_err()
+    );
+    let ok = parse_definition_yaml_bytes(
+        Path::new("d.yml"),
+        "\u{feff}\r\na: 1\r\nb: [x]\r\n".as_bytes(),
+    )
+    .await
+    .unwrap();
     assert_eq!(ok["a"], 1);
+    let ok = parse_definition_yaml_bytes(Path::new("d.yml"), "\u{feff}a: [x]\r\n".as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(ok["a"][0], "x");
 }
