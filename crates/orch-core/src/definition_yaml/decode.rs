@@ -3,8 +3,9 @@
 //! indexes, never copies of values. Separate staging and construction budgets bound
 //! unfinished/refused prefixes and every eventual expansion, respectively.
 
-use super::{AnchorNames, BudgetRefusal, YamlLimits};
-use saphyr_parser::{Event, Parser, ScalarStyle};
+use super::Prepared;
+use super::{BudgetRefusal, EventError, YamlLimits};
+use saphyr_parser::{Event, ScalarStyle};
 use serde::de;
 use serde_yaml_ng::value::{Tag, TaggedValue};
 use serde_yaml_ng::{Mapping, Value};
@@ -124,18 +125,17 @@ fn invalid(message: impl fmt::Display) -> serde_yaml_ng::Error {
 
 /// Tokens and their text are moved out of the parser after staging charges.
 /// There is no event replay, reparsing, or expansion in this arena.
-fn arena<'t>(text: &'t str, budget: &Budget<'_>) -> DecodeResult<Vec<Node<'t>>> {
-    let mut names = AnchorNames::new(text);
+fn arena<'t>(prepared: &'t Prepared<'t>, budget: &Budget<'_>) -> DecodeResult<Vec<Node<'t>>> {
     let mut anchors = HashMap::new();
     let mut open: Vec<usize> = Vec::new();
     let mut nodes: Vec<Node<'t>> = Vec::new();
     let mut documents = 0usize;
     let mut aliases = 0usize;
-    for event in Parser::new_from_str(text) {
-        let (event, span) = event.map_err(invalid)?;
-        names
-            .observe(&event, span)
-            .map_err(|fault| budget.refuse(fault.refusal()))?;
+    for event in prepared.checked_events() {
+        let (event, _, _) = event.map_err(|error| match error {
+            EventError::Parser(error) => invalid(error),
+            EventError::Policy(fault) => budget.refuse(fault.refusal()),
+        })?;
         let sequence = matches!(event, Event::SequenceStart(..));
         let (kind, tag, anchor, collection) = match event {
             Event::DocumentStart(_) => {
@@ -413,13 +413,13 @@ pub(super) fn decode_value(text: &str, limits: &YamlLimits) -> Result<Value, Fau
 // separately: LS/PS correction can grow the text and has its own scratch ledger.
 #[cfg(test)]
 pub(super) fn decode_charged(text: &str, limits: &YamlLimits) -> (Result<Value, Fault>, Charged) {
-    decode_source_charged(text, text.len(), limits)
+    decode_source_charged(&Prepared::ready(text), text.len(), limits)
 }
 
 /// Builds the value of `text`, which may be the corrected spelling of the source, under the
 /// source-byte limit applied to `source_bytes`, the length of the bytes the reader was given.
 pub(super) fn decode_corrected_value(
-    text: &str,
+    text: &Prepared<'_>,
     source_bytes: usize,
     limits: &YamlLimits,
 ) -> Result<Value, Fault> {
@@ -427,7 +427,7 @@ pub(super) fn decode_corrected_value(
 }
 
 fn decode_source_charged(
-    text: &str,
+    prepared: &Prepared<'_>,
     source_bytes: usize,
     limits: &YamlLimits,
 ) -> (Result<Value, Fault>, Charged) {
@@ -449,8 +449,10 @@ fn decode_source_charged(
                 observed: source_bytes as u64,
             }));
         }
-        let text = super::prepare_text(text).map_err(invalid)?;
-        let nodes = arena(&text, &staging)?;
+        if let Some(reason) = prepared.text_fault() {
+            return Err(invalid(reason));
+        }
+        let nodes = arena(prepared, &staging)?;
         constructing = true;
         if nodes.is_empty() {
             construction.node()?;

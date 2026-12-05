@@ -8,10 +8,13 @@ mod budget_tests;
 #[cfg(test)]
 mod compat_tests;
 mod decode;
+#[cfg(test)]
+mod elision_tests;
 mod line_breaks;
 #[cfg(test)]
 mod line_separator_tests;
 mod line_separators;
+mod prepared;
 #[cfg(test)]
 mod source_limit_tests;
 pub use line_breaks::{canonical_line_breaks, has_line_separator};
@@ -20,6 +23,7 @@ pub use line_separators::{
     MEMORY_RULE as LINE_BREAK_MEMORY_RULE, PARSER_BYTES_PER_SOURCE_BYTE, PARSER_FIXED_BYTES,
     RULE as LINE_BREAK_RULE, Term as SeparatorTerm, parser_bytes, scalar_bytes,
 };
+pub use prepared::{EventError, Prepared};
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
@@ -61,10 +65,15 @@ const MAX_YAML_EXPANDED_NODES: u64 = 200_000;
 /// is one the lexer has lost step with the parser on ([`AnchorFault::Unaligned`]).
 const MAX_PENDING_ANCHORS: usize = 8;
 
-/// Validate mark placement without allocating the prepared parser text.
+/// `text` with one leading UTF-8 byte-order mark removed, or `None` for a second initial mark.
+///
+/// Only a mark that follows the permitted initial one is source syntax here. A later mark is
+/// admitted as scalar data, or refused, by [`AnchorNames`], which tells scalar spans from syntax.
+/// An escaped mark in scalar data is decoded normally. [`prepare_text`] is what the readers
+/// call: it keeps the first line's column that libyaml gives the leading mark.
 pub fn strip_bom(text: &str) -> Option<&str> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    (!text.contains('\u{feff}')).then_some(text)
+    (!text.starts_with('\u{feff}')).then_some(text)
 }
 
 /// The text both parsers read, made to read as libyaml (the 1.0 reader) reads the same bytes.
@@ -76,9 +85,9 @@ pub fn strip_bom(text: &str) -> Option<&str> {
 ///
 /// `Err` with the reason if the text cannot be read:
 ///
-/// * a mark remains after the permitted initial mark ([`DOUBLE_BOM`]): raw byte-order
-///   marks cannot appear inside the source document. An escaped mark in scalar data is
-///   decoded normally; or
+/// * a second mark follows the permitted initial mark at once ([`DOUBLE_BOM`]). A raw mark later
+///   in the text is not judged here: [`AnchorNames`] refuses it as source syntax and admits it as
+///   scalar data, as libyaml reads it. An escaped mark in scalar data is decoded normally; or
 /// * the mark is followed at once by a document-end marker, `...` and then a space, a tab,
 ///   a line break or the end of the text ([`DOCUMENT_END_FIRST`], R-DOCEND-B).
 ///
@@ -101,13 +110,9 @@ pub fn strip_bom(text: &str) -> Option<&str> {
 /// directives and nothing else. The comment is a comment either way.
 pub fn prepare_text(text: &str) -> std::result::Result<Cow<'_, str>, &'static str> {
     let Some(rest) = text.strip_prefix('\u{feff}') else {
-        return if text.contains('\u{feff}') {
-            Err(DOUBLE_BOM)
-        } else {
-            Ok(separate_version_comments(text))
-        };
+        return Ok(separate_version_comments(text));
     };
-    if rest.contains('\u{feff}') {
+    if rest.starts_with('\u{feff}') {
         return Err(DOUBLE_BOM);
     }
     // libyaml reads a `...` after the mark as the plain scalar "...", where the safe parser
@@ -124,7 +129,9 @@ pub fn prepare_text(text: &str) -> std::result::Result<Cow<'_, str>, &'static st
     // The mark is one column of the first line, whatever the line holds. Without it a block
     // collection that begins on that line and goes on at column 0 would read as well formed,
     // where 1.0 refuses it (its first line begins one column in, and the second dedents).
-    let shifted = format!(" {rest}");
+    let mut shifted = String::with_capacity(rest.len() + 1);
+    shifted.push(' ');
+    shifted.push_str(rest);
     let separated = match separate_version_comments(&shifted) {
         Cow::Owned(copy) => Some(copy),
         Cow::Borrowed(_) => None,
@@ -204,6 +211,14 @@ const DOCUMENT_END_FIRST: &str = "a document-end marker cannot come before the f
 /// Longest anchor name a diagnostic quotes, in characters. The name is the
 /// document's own text, so it is cut rather than echoed whole.
 const MAX_FAULT_NAME_CHARS: usize = 64;
+
+/// Raw characters accepted by the legacy reader, before scalar spans are masked.
+/// Escapes are source text here; their decoded values are not checked by this predicate.
+fn source_printable(c: char) -> bool {
+    matches!(c, '\t' | '\n' | '\r' | ' '..='\u{7e}' | '\u{85}' | '\u{a0}'..='\u{d7ff}')
+        || ('\u{e000}'..='\u{fffd}').contains(&c)
+        || c >= '\u{10000}'
+}
 
 /// Why [`AnchorNames`] refused a document.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -455,9 +470,7 @@ impl<'t> AnchorNames<'t> {
     pub fn new(text: &'t str) -> Self {
         Self {
             text,
-            invalid_controls: text
-                .chars()
-                .position(|c| (c < ' ' && !matches!(c, '\t' | '\n' | '\r')) || c == '\u{7f}'),
+            invalid_controls: text.chars().position(|c| !source_printable(c)),
             rest: text,
             byte: 0,
             chars: 0,
@@ -519,8 +532,17 @@ impl<'t> AnchorNames<'t> {
                 self.unclaimed = !self.pending.is_empty();
                 Ok(None)
             }
-            Event::Scalar(_, _, anchor, _) => {
+            Event::Scalar(_, style, anchor, _) => {
                 self.lex_to(start)?;
+                // libyaml treats a column-zero mark as stream syntax, whereas the
+                // safe parser includes it in a plain scalar. Keep the signed BOM
+                // restriction there; quoted and block scalar spans hold data.
+                if *style == saphyr_parser::ScalarStyle::Plain
+                    && span.start.col() == 0
+                    && self.rest.starts_with('\u{feff}')
+                {
+                    return Err(AnchorFault::Syntax(DOUBLE_BOM));
+                }
                 let claimed = if *anchor == 0 {
                     None
                 } else {
@@ -640,6 +662,7 @@ impl<'t> AnchorNames<'t> {
     /// Lex the text before character `to`, queueing each anchor definition. A
     /// token that starts before `to` is finished even if it runs past it.
     fn lex_to(&mut self, to: usize) -> std::result::Result<(), AnchorFault> {
+        let from = self.byte;
         while self.chars < to {
             let Some(c) = self.peek() else { break };
             let start = self.token_start();
@@ -735,6 +758,11 @@ impl<'t> AnchorNames<'t> {
                 }
             }
         }
+        // Scalar spans are skipped by observe, so only syntax (including
+        // comments and node properties) reaches this check.
+        if self.text[from..self.byte].contains('\u{feff}') {
+            return Err(AnchorFault::Syntax(DOUBLE_BOM));
+        }
         Ok(())
     }
 }
@@ -795,7 +823,13 @@ fn is_anchor_char(c: char) -> bool {
 
 #[cfg(test)]
 fn expanded_node_count(path: &Path, content: &str) -> Result<u64> {
-    guard_yaml(path, content, &YamlLimits::SHARED)
+    guard_yaml(
+        path,
+        &Prepared::identity(std::borrow::Cow::Borrowed(
+            strip_bom(content).unwrap_or(content),
+        )),
+        &YamlLimits::SHARED,
+    )
 }
 
 /// What one node (and, for a collection, everything under it) costs, summed as the
@@ -816,6 +850,14 @@ fn tag_cost(tag: Option<&saphyr_parser::Tag>) -> (u64, u64) {
     let wrapped =
         tag.handle.starts_with('!') || (tag.handle.is_empty() && tag.suffix.starts_with('!'));
     (bytes, u64::from(wrapped))
+}
+
+fn migration_notice(refusal: &BudgetRefusal) -> &'static str {
+    if matches!(refusal.rule, "expanded_bytes" | "expanded_tag_bytes") {
+        "; this is stricter than 1.0. Preserve the original and edit a copy."
+    } else {
+        ""
+    }
 }
 
 /// The event-level budget walk shared by the shared, strict and importer readers:
@@ -862,8 +904,8 @@ fn tag_cost(tag: Option<&saphyr_parser::Tag>) -> (u64, u64) {
 /// Every charge is checked, and every fold re-tests the running sum, so nothing
 /// wraps and nothing is built before the test. The sums are not refunded when a
 /// document is refused.
-fn guard_yaml(path: &Path, content: &str, limits: &YamlLimits) -> Result<u64> {
-    use saphyr_parser::{Event, Parser};
+fn guard_yaml(path: &Path, prepared: &Prepared<'_>, limits: &YamlLimits) -> Result<u64> {
+    use saphyr_parser::Event;
 
     let refuse = |rule: &'static str, limit: u64, observed: u64, message: String| -> Error {
         Error::serde(
@@ -897,7 +939,7 @@ fn guard_yaml(path: &Path, content: &str, limits: &YamlLimits) -> Result<u64> {
                 limits.scalar_bytes,
                 cost.bytes,
                 format!(
-                    "{p} expands to at least {} bytes of scalar text, over the limit of {}",
+                    "{p} expands to at least {} bytes of scalar text, over the limit of {}; this is stricter than 1.0. Preserve the original and edit a copy.",
                     cost.bytes, limits.scalar_bytes
                 ),
             ));
@@ -916,7 +958,7 @@ fn guard_yaml(path: &Path, content: &str, limits: &YamlLimits) -> Result<u64> {
                     limits.tag_bytes,
                     cost.tag_bytes,
                     format!(
-                        "{p} expands to at least {} bytes of tag text, over the limit of {}",
+                        "{p} expands to at least {} bytes of tag text, over the limit of {}; this is stricter than 1.0. Preserve the original and edit a copy.",
                         cost.tag_bytes, limits.tag_bytes
                     ),
                 )
@@ -971,16 +1013,19 @@ fn guard_yaml(path: &Path, content: &str, limits: &YamlLimits) -> Result<u64> {
     // Refuse a repeated anchor name before any alias is counted, let alone before
     // a value is built: the counts below are per anchor id, and the decoder that
     // builds the value resolves a repeated name differently.
-    let content = prepare_text(content).map_err(|reason| {
-        Error::other(format!("{} is not valid YAML: {reason}", path.display()))
-    })?;
-    let mut names = AnchorNames::new(&content);
-    for event in Parser::new_from_str(&content) {
-        let (event, span) = event
-            .map_err(|err| Error::other(format!("{} is not valid YAML: {err}", path.display())))?;
-        names
-            .observe(&event, span)
-            .map_err(|fault| fault_error(path, &fault))?;
+    if let Some(reason) = prepared.text_fault() {
+        return Err(Error::other(format!(
+            "{} is not valid YAML: {reason}",
+            path.display()
+        )));
+    }
+    for event in prepared.checked_events() {
+        let (event, _, _) = event.map_err(|error| match error {
+            EventError::Parser(error) => {
+                Error::other(format!("{} is not valid YAML: {error}", path.display()))
+            }
+            EventError::Policy(fault) => fault_error(path, &fault),
+        })?;
         match event {
             Event::DocumentStart(_) => anchors = HashMap::new(),
             Event::Scalar(value, _, aid, tag) => {
@@ -1116,6 +1161,8 @@ pub const SEPARATOR_REFUSAL: &str = "rule line_break: a raw line separator (U+20
 fn separator_error(path: &Path, refusal: BudgetRefusal) -> Error {
     let message = if refusal.rule == LINE_BREAK_RULE {
         format!("{}: {SEPARATOR_REFUSAL}", path.display())
+    } else if refusal.rule == "directive" {
+        format!("{}: {}", path.display(), AnchorFault::Directive)
     } else {
         format!(
             "{} is over the live-byte allowance for reading a raw LS, PS or NEL: {refusal}",
@@ -1125,16 +1172,16 @@ fn separator_error(path: &Path, refusal: BudgetRefusal) -> Error {
     Error::serde(message, path, refusal)
 }
 
-/// The text a preliminary walk reads for `text`: each raw NEL as the LF libyaml reads it as,
-/// borrowed if there is none. A raw LS or PS is not touched; the reader's own parse corrects or
-/// refuses it. `source` is the length of the bytes the caller handed over. Charged to `ledger`, before
-/// each is made, as the source, its one canonical copy and the safe parser the walk makes next;
-/// the walk ends them with [`SeparatorLedger::end_walk`] when it drops the text and the parser.
+/// Prepare a preliminary walk over BOM-stripped `text`, charging the delivered `source`
+/// length, its NEL canonical copy, any E50 elision view, and the next event pass.
+/// Construct policy cursors over [`Prepared::canonical`] and consume [`Prepared::events`];
+/// parser-view spans must never be used to slice policy text. Drop the prepared value
+/// and its events before calling [`SeparatorLedger::end_walk`].
 pub fn walk_text<'t>(
     source: usize,
     text: &'t str,
     ledger: &mut SeparatorLedger,
-) -> std::result::Result<std::borrow::Cow<'t, str>, BudgetRefusal> {
+) -> std::result::Result<Prepared<'t>, BudgetRefusal> {
     line_separators::walk_text(source, text, ledger)
 }
 
@@ -1163,6 +1210,22 @@ pub async fn parse_yaml_bytes_with(
 /// [`parse_yaml_bytes_with`] with the ledger that charges the raw NEL, LS and PS correction, so a
 /// test can give it any allowance and read what it held.
 pub async fn parse_yaml_bytes_scratch(
+    path: &Path,
+    content: &[u8],
+    limits: &YamlLimits,
+    scratch: &mut SeparatorLedger,
+) -> Result<serde_yaml_ng::Value> {
+    let entry_output = scratch.live_of(SeparatorTerm::Output);
+    let result = parse_yaml_bytes_scratch_inner(path, content, limits, scratch).await;
+    // Both a completed constructor and every early refusal have dropped their Prepared.
+    scratch.release(
+        SeparatorTerm::Output,
+        scratch.live_of(SeparatorTerm::Output) - entry_output,
+    );
+    result
+}
+
+async fn parse_yaml_bytes_scratch_inner(
     path: &Path,
     content: &[u8],
     limits: &YamlLimits,
@@ -1204,6 +1267,9 @@ pub async fn parse_yaml_bytes_scratch(
         .map_err(|refusal| separator_error(path, refusal))?;
     // Keep the preliminary check: it refuses expansions before building the
     // temporary arena. Its state is dropped before the blocking constructor.
+    content
+        .charge_events(scratch)
+        .map_err(|refusal| separator_error(path, refusal))?;
     guard_yaml(path, &content, limits)?;
     // There is no timeout: blocking tasks cannot be cancelled. Bounds are
     // enforced by the decoder before it retains or expands source nodes.
@@ -1213,7 +1279,11 @@ pub async fn parse_yaml_bytes_scratch(
         decode::decode_corrected_value(&content, source_bytes, &limits).map_err(|fault| match fault
         {
             decode::Fault::Budget(refusal) => Error::serde(
-                format!("{} is over a YAML budget: {refusal}", owned_path.display()),
+                format!(
+                    "{} is over a YAML budget: {refusal}{}",
+                    owned_path.display(),
+                    migration_notice(&refusal)
+                ),
                 &owned_path,
                 refusal,
             ),
@@ -1239,7 +1309,34 @@ pub async fn parse_yaml_bytes_scratch(
     value.apply_merge().map_err(|err| {
         Error::serde(format!("apply merge keys in {}", path.display()), path, err)
     })?;
+    scratch.release(
+        SeparatorTerm::Parser,
+        scratch.live_of(SeparatorTerm::Parser),
+    );
+    scratch.release(
+        SeparatorTerm::Frames,
+        scratch.live_of(SeparatorTerm::Frames),
+    );
+    scratch.release(
+        SeparatorTerm::Scalar,
+        scratch.live_of(SeparatorTerm::Scalar),
+    );
     Ok(value)
+}
+
+fn strict_yaml_error(path: &Path, err: &Error) -> Error {
+    let invalid = |reason: &str| Error::invalid_arguments(format!("{}: {reason}", path.display()));
+    match err {
+        Error::Serde { source, .. } => match source.downcast_ref::<BudgetRefusal>() {
+            Some(refusal) if refusal.rule == LINE_BREAK_RULE => invalid(SEPARATOR_REFUSAL),
+            Some(refusal) => invalid(&format!(
+                "invalid YAML (check duplicate keys and alias/node limits): budget {refusal}{}",
+                migration_notice(refusal)
+            )),
+            None => invalid("invalid YAML (check duplicate keys and alias/node limits)"),
+        },
+        _ => invalid("invalid YAML (check duplicate keys and alias/node limits)"),
+    }
 }
 
 /// Strict definition documents add JSON compatibility to the legacy guarded
@@ -1261,7 +1358,7 @@ pub async fn parse_definition_yaml_bytes_scratch(
     walk: &mut SeparatorLedger,
     read: &mut SeparatorLedger,
 ) -> Result<serde_json::Value> {
-    use saphyr_parser::{Event, Parser};
+    use saphyr_parser::Event;
     let invalid = |reason: &str| Error::invalid_arguments(format!("{}: {reason}", path.display()));
     if content.len() > MAX_YAML_READ_SIZE {
         return Err(invalid("document exceeds 1 MiB"));
@@ -1270,7 +1367,7 @@ pub async fn parse_definition_yaml_bytes_scratch(
     // The preliminary walk's state (its name table above all) ends with this block,
     // before the decoder below builds anything: a strict read does not hold a table
     // sized by the document across the value it goes on to build.
-    {
+    let checked = (|| -> Result<()> {
         // The same NEL-as-LF text the guarded parse below reads, so the two walks cannot
         // see different line structure. A NEL makes this an owned copy of at most the
         // source's size; it is a ledger term of its own ([`canonical_line_breaks`]) and
@@ -1279,30 +1376,23 @@ pub async fn parse_definition_yaml_bytes_scratch(
         // guarded parse below corrects it or refuses it.
         let text = walk_text(content.len(), text, walk)
             .map_err(|refusal| invalid(&refusal.to_string()))?;
-        let prepared = prepare_text(&text).map_err(invalid)?;
-        let text = prepared.as_ref();
+        let prepared = text;
+        if let Some(reason) = prepared.text_fault() {
+            return Err(invalid(reason));
+        }
+        let text = prepared.canonical();
         let mut depth = 0usize;
         let mut documents = 0usize;
         // The guarded parse below refuses a repeated anchor name too; checking here
         // as well lets the refusal say so instead of the generic message that follows.
-        let mut names = AnchorNames::new(text);
         // A text that holds a raw LS or PS and does not parse is refused by name: the parse
         // may be failing at the very break libyaml reads and the safe parser does not.
         let separator = has_line_separator(text);
-        for event in Parser::new_from_str(text) {
-            let (event, span) = event.map_err(|_| {
-                invalid(if separator {
-                    SEPARATOR_REFUSAL
-                } else {
-                    "invalid YAML document"
-                })
-            })?;
-            names.observe(&event, span).map_err(|fault| {
-                if separator {
-                    invalid(SEPARATOR_REFUSAL)
-                } else {
-                    invalid(&fault.to_string())
-                }
+        for event in prepared.checked_events() {
+            let (event, _, _) = event.map_err(|error| match error {
+                _ if separator => invalid(SEPARATOR_REFUSAL),
+                EventError::Parser(_) => invalid("invalid YAML document"),
+                EventError::Policy(fault) => invalid(&fault.to_string()),
             })?;
             match event {
                 Event::DocumentStart(_) => {
@@ -1327,21 +1417,14 @@ pub async fn parse_definition_yaml_bytes_scratch(
                 _ => {}
             }
         }
-    }
-    // The walk's copy, parser and name table are gone: the shared read below charges its own.
+        Ok(())
+    })();
+    // Success or refusal has dropped the walk's copy, parser and name table.
     walk.end_walk();
+    checked?;
     let value = parse_yaml_bytes_scratch(path, content, &YamlLimits::STRICT, read)
         .await
-        .map_err(|err| match &err {
-            Error::Serde { source, .. } => match source.downcast_ref::<BudgetRefusal>() {
-                Some(refusal) if refusal.rule == LINE_BREAK_RULE => invalid(SEPARATOR_REFUSAL),
-                Some(refusal) => invalid(&format!(
-                    "invalid YAML (check duplicate keys and alias/node limits): budget {refusal}"
-                )),
-                None => invalid("invalid YAML (check duplicate keys and alias/node limits)"),
-            },
-            _ => invalid("invalid YAML (check duplicate keys and alias/node limits)"),
-        })?;
+        .map_err(|err| strict_yaml_error(path, &err))?;
     fn convert(
         value: serde_yaml_ng::Value,
         depth: usize,
@@ -1400,6 +1483,50 @@ mod tests {
             .filter(|event| matches!(event, Event::Alias(_)))
             .count()
     }
+    #[tokio::test]
+    async fn document_end_before_first_document_is_syntax() {
+        let mut accepted = Vec::new();
+        for input in [
+            "...\n",
+            "# c\n...\n# d\n",
+            "...\n...\n",
+            "... # c\n",
+            "...\n\n\n",
+            "...\n---\n",
+            "\u{feff}...\n",
+            "...\nk: v\n",
+            "...\n---\nk: v\n",
+            "...\nhello\n",
+            "...\n...\n---\nk: v\n",
+            "\u{feff}...\n---\nk: v\n",
+            "# c\n...\n--- {k: v}\n",
+            "...",
+            "...\t# c\n",
+            "...\r\n",
+            "...\u{85}",
+        ] {
+            // The lexer reads the canonical text, in which a raw NEL is the LF libyaml reads.
+            let canonical = canonical_line_breaks(input);
+            let lexed = AnchorNames::new(&canonical).lex_to(canonical.chars().count());
+            assert!(
+                // A leading mark is the readers' [`prepare_text`] to refuse, not the lexer's.
+                matches!(lexed, Err(AnchorFault::Syntax(_)))
+                    || (input.starts_with('\u{feff}') && prepare_text(&canonical).is_err()),
+                "lexer did not report syntax: {input:?}"
+            );
+            if parse_yaml_bytes(Path::new("doc.yml"), input.as_bytes())
+                .await
+                .is_ok()
+            {
+                accepted.push(input);
+            }
+        }
+        assert!(
+            accepted.is_empty(),
+            "accepted leading document ends: {accepted:?}"
+        );
+    }
+
     #[tokio::test]
     async fn invalid_legacy_syntax_cannot_become_a_default_config() {
         for input in [

@@ -7,6 +7,11 @@
 //! and an **implicit key** may not contain one. No rewrite of the source that is blind to those
 //! contexts is exact (see [`super::line_breaks`]).
 //!
+//! Before these passes, E50 prepares column-zero quoted block mapping values in a
+//! length-nonincreasing private view (`prepared`). Its adapter supplies libyaml values
+//! and C-coordinate spans; a repaired scalar is a forced edit even without LS/PS.
+//! All policy checks and output slices still read canonical C, never the private view.
+//!
 //! This module is the context-aware correction the owner authorised (E48):
 //!
 //! 1. Two extra passes over the safe parser's own events (the first measures, the second builds;
@@ -98,7 +103,8 @@
 //! same parser, that the reader's guard and decoder go on to parse; the figure is theirs to reuse.
 
 use super::BudgetRefusal;
-use saphyr_parser::{Event, Parser, ScalarStyle};
+use super::prepared::{self, Prepared};
+use saphyr_parser::{Event, ScalarStyle};
 use std::borrow::Cow;
 
 /// The rule an ordinary reader names when it cannot read a raw LS or PS as orch 1.0 reads it.
@@ -199,13 +205,6 @@ fn is_separator(c: char) -> bool {
     c == LS || c == PS
 }
 
-/// What libyaml's reader accepts as a character of the source (`yaml_parser_update_buffer`).
-fn printable(c: char) -> bool {
-    matches!(c, '\t' | '\n' | '\r' | ' '..='\u{7e}' | '\u{85}' | '\u{a0}'..='\u{d7ff}')
-        || ('\u{e000}'..='\u{fffd}').contains(&c)
-        || c >= '\u{10000}'
-}
-
 /// A line break to libyaml: CR, LF, NEL, LS and PS.
 fn is_break(c: char) -> bool {
     matches!(c, '\n' | '\r' | '\u{85}' | LS | PS)
@@ -271,12 +270,18 @@ impl Ledger {
         self.limit
     }
 
-    /// The allowance for a source of `source_bytes`, the length of the text actually read: the
-    /// worst the terms can sum to for a text that long (see the module docs).
+    /// The allowance for the length actually read. Correction can render up to twice that
+    /// length; its final parser needs a reservation for the rendered text, after correction's
+    /// parser and scalar scratch have ended. E52 permits growing the default for that second
+    /// source-length parser term only within 15,610,460 bytes. Preserve larger existing defaults
+    /// (and the E50.3 allowance at 20,011 bytes) without growth. Explicit ledgers are unchanged.
     pub fn allowance(source_bytes: usize) -> usize {
-        source_bytes
+        let original = source_bytes
             .saturating_mul(ALLOWANCE_PER_SOURCE_BYTE)
-            .saturating_add(ALLOWANCE_FIXED_BYTES)
+            .saturating_add(ALLOWANCE_FIXED_BYTES);
+        let corrected =
+            original.saturating_add(source_bytes.saturating_mul(PARSER_BYTES_PER_SOURCE_BYTE));
+        original.max(corrected.min(15_610_460))
     }
 
     fn slot(term: Term) -> usize {
@@ -352,6 +357,9 @@ impl Ledger {
     pub fn end_walk(&mut self) {
         self.release(Term::Canonical, self.live_of(Term::Canonical));
         self.release(Term::Parser, self.live_of(Term::Parser));
+        self.release(Term::Output, self.live_of(Term::Output));
+        self.release(Term::Frames, self.live_of(Term::Frames));
+        self.release(Term::Scalar, self.live_of(Term::Scalar));
     }
 }
 
@@ -390,37 +398,41 @@ fn charged_canonical<'t>(
 /// the LF libyaml reads it as ([`super::canonical_line_breaks`]) and each raw LS or PS corrected
 /// as orch 1.0 reads it, or refused with [`RULE`].
 ///
-/// A text without an LS or PS pays one owned copy and nothing else (a NEL copy becomes that copy,
-/// it is not made twice). `depth` is the reader's depth limit, so that the event pass cannot be made
-/// to hold more frames than the reader would. A text with one that the safe parser refuses is
-/// refused with [`RULE`] too: the document holds an LS or PS that is not provably read as 1.0 reads
-/// it, whatever else is wrong with it.
+/// Without an E50 region, a text without LS/PS pays the existing one owned copy.
+/// With a region, the private view and an owned C copy survive through construction;
+/// both capacities are charged as Output. E48 instead replaces them with its corrected
+/// output after both event passes. `depth` bounds the E48 collection frames.
 pub(super) fn read_text(
     text: &str,
     depth: u64,
     ledger: &mut Ledger,
-) -> Result<String, BudgetRefusal> {
-    let canonical = charged_canonical(text.len(), text, ledger)?;
-    // A later byte-order mark is the guarded parse's to refuse, with its own words.
-    if !super::has_line_separator(&canonical) || super::strip_bom(&canonical).is_none() {
-        return match canonical {
-            Cow::Owned(copy) => {
-                // The NEL copy is the text the reader keeps: the same buffer, charged as output.
-                ledger.release(Term::Canonical, ledger.live_of(Term::Canonical));
-                ledger.charge(Term::Output, copy.capacity())?;
-                Ok(copy)
-            }
-            Cow::Borrowed(text) => {
-                ledger.charge(Term::Output, text.len())?;
-                let copy = text.to_owned();
-                ledger.hold(Term::Output, copy.capacity())?;
-                Ok(copy)
-            }
-        };
+) -> Result<Prepared<'static>, BudgetRefusal> {
+    let entry_output = ledger.live_of(Term::Output);
+    let result = read_text_inner(text, depth, ledger);
+    if result.is_err() {
+        // All outputs allocated by this call have been dropped on its error path.
+        ledger.release(Term::Output, ledger.live_of(Term::Output) - entry_output);
     }
-    let corrected = correct(&canonical, depth, ledger)?;
+    result
+}
+
+fn read_text_inner(
+    text: &str,
+    depth: u64,
+    ledger: &mut Ledger,
+) -> Result<Prepared<'static>, BudgetRefusal> {
+    let canonical = charged_canonical(text.len(), text, ledger)?;
+    let prepared = prepared::prepare(canonical, ledger)?;
+    // A text the preparation refused is the guarded parse's to refuse, with its own words.
+    if prepared.text_fault().is_some() || !super::has_line_separator(prepared.canonical()) {
+        return prepared.into_owned(ledger);
+    }
+    let old_output = prepared.view_capacity();
+    let corrected = correct(&prepared, depth, ledger)?;
+    drop(prepared);
     ledger.release(Term::Canonical, ledger.live_of(Term::Canonical));
-    Ok(corrected)
+    ledger.release(Term::Output, old_output);
+    Ok(Prepared::identity(Cow::Owned(corrected)))
 }
 
 /// A walk's view of `text` (a preliminary pass of the strict or organization reader; `source` is
@@ -431,10 +443,11 @@ pub(super) fn walk_text<'t>(
     source: usize,
     text: &'t str,
     ledger: &mut Ledger,
-) -> Result<Cow<'t, str>, BudgetRefusal> {
+) -> Result<Prepared<'t>, BudgetRefusal> {
     let canonical = charged_canonical(source, text, ledger)?;
-    ledger.charge(Term::Parser, parser_bytes(canonical.len()))?;
-    Ok(canonical)
+    let prepared = prepared::prepare(canonical, ledger)?;
+    prepared.charge_events(ledger)?;
+    Ok(prepared)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -482,21 +495,17 @@ impl<'t> Cursor<'t> {
 ///
 /// Two passes of [`pass`]: the first measures the corrected text, the second builds it in a string
 /// allocated once at that length.
-fn correct(text: &str, depth: u64, ledger: &mut Ledger) -> Result<String, BudgetRefusal> {
-    let (bom, body) = match text.strip_prefix('\u{feff}') {
-        Some(rest) => ("\u{feff}", rest),
-        None => ("", text),
-    };
-    let measured = pass(body, bom.len(), depth, ledger, None)?;
+fn correct(text: &Prepared<'_>, depth: u64, ledger: &mut Ledger) -> Result<String, BudgetRefusal> {
+    let measured = pass(text, 0, depth, ledger, None)?;
     ledger.charge(Term::Output, measured)?;
     let mut out = String::with_capacity(measured);
-    ledger.hold(Term::Output, out.capacity())?;
-    out.push_str(bom);
-    let built = pass(body, bom.len(), depth, ledger, Some(&mut out))?;
+    // Reconcile this allocation, preserving every other live Output (in particular
+    // Prepared's private view). charge checks both the term and aggregate sums.
+    ledger.charge(Term::Output, out.capacity() - measured)?;
+    let built = pass(text, 0, depth, ledger, Some(&mut out))?;
     // The passes read the same text with the same parser: they cannot differ, and a text that
     // does not come out as measured is not one this module proved.
-    if built != measured || out.len() != measured || out.capacity() != ledger.live_of(Term::Output)
-    {
+    if built != measured || out.len() != measured || out.capacity() != measured {
         return Err(unprovable());
     }
     Ok(out)
@@ -506,15 +515,17 @@ fn correct(text: &str, depth: u64, ledger: &mut Ledger) -> Result<String, Budget
 /// included), and, if `sink` is given, the corrected text pushed to it, which must have the capacity
 /// for it already.
 fn pass(
-    body: &str,
+    prepared: &Prepared<'_>,
     bom_len: usize,
     depth: u64,
     ledger: &mut Ledger,
     mut sink: Option<&mut String>,
 ) -> Result<usize, BudgetRefusal> {
+    let body = prepared.canonical();
     let total = body.chars().filter(|c| is_separator(*c)).count();
     let frame_cap = usize::try_from(depth).map_or(FRAMES_MAX, |d| d.min(FRAMES_MAX));
-    ledger.charge(Term::Parser, parser_bytes(body.len()))?;
+    prepared.charge_events(ledger)?;
+    let reserved_scalar = ledger.live_of(Term::Scalar);
     ledger.charge(Term::Frames, frame_cap * FRAME_BYTES)?;
     let mut frames: Vec<Frame> = Vec::with_capacity(frame_cap);
     let mut length = bom_len;
@@ -525,10 +536,11 @@ fn pass(
     // ended: what a block scalar's header line holds before it, such as a key, ends here.
     let mut floor = 0usize;
 
-    for event in Parser::new_from_str(body) {
-        let Ok((event, span)) = event else {
-            return Err(unprovable());
-        };
+    for event in prepared.checked_events() {
+        let (event, span, repaired) = event.map_err(|error| match error {
+            super::EventError::Policy(fault @ super::AnchorFault::Directive) => fault.refusal(),
+            _ => unprovable(),
+        })?;
         match event {
             Event::DocumentStart(_) => frames.clear(),
             Event::MappingStart(..) | Event::SequenceStart(..) => {
@@ -553,7 +565,8 @@ fn pass(
                 note_child(&mut frames);
                 floor = floor.max(cursor.byte_of(span.end.index()).ok_or_else(unprovable)?);
             }
-            Event::Scalar(_, style, _, _) => {
+            Event::Scalar(value, style, _, _) => {
+                drop(value);
                 let key = note_child(&mut frames);
                 let (from, to) = (span.start.index(), span.end.index());
                 if to <= from {
@@ -570,7 +583,7 @@ fn pass(
                     .chars()
                     .filter(|c| is_separator(*c))
                     .count();
-                if inside == 0 {
+                if inside == 0 && !repaired {
                     continue;
                 }
                 // An implicit key may not span a line to libyaml, and an LS or PS is one. A plain
@@ -607,7 +620,7 @@ fn pass(
                 } = edit;
                 // libyaml's reader refuses a character that is not printable anywhere in the
                 // source. Replacing a region must not hide one that the guarded parse would see.
-                if from < copied || !body[from..to].chars().all(printable) {
+                if from < copied || !body[from..to].chars().all(super::source_printable) {
                     return Err(unprovable());
                 }
                 length += from - copied + rendered_len(&value) + usize::from(line_end);
@@ -626,7 +639,7 @@ fn pass(
                 }
                 copied = to;
                 handled += seps;
-                ledger.release(Term::Scalar, ledger.live_of(Term::Scalar));
+                ledger.hold(Term::Scalar, reserved_scalar)?;
             }
             _ => {}
         }
@@ -680,7 +693,12 @@ pub(super) fn quoted_edit(
 ) -> Result<Edit, BudgetRefusal> {
     // Charged for the window before the scanner allocates for it; the scanner reads nothing past it.
     let window = window(body, start, end).ok_or_else(unprovable)?;
-    ledger.hold(Term::Scalar, scalar_bytes(window.len(), true))?;
+    ledger.hold(
+        Term::Scalar,
+        ledger
+            .live_of(Term::Scalar)
+            .max(scalar_bytes(window.len(), true)),
+    )?;
     let scanned = flow_scalar(window, single).ok_or_else(unprovable)?;
     // The closing quote must lie inside what the safe parser took as the scalar: what follows it
     // in the span is trailing blanks and a comment, which an LS or PS may not touch.
@@ -1290,4 +1308,75 @@ fn push_double_quoted(out: &mut String, value: &str) {
         }
     }
     out.push('"');
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn both_correction_passes_admit_directives_before_later_events() {
+        let body = "%TAG !e! tag:example.com,2000:\n---\nk: 'a\u{2028}b'\n";
+        // Invoke measuring and building passes independently, without a long prefix or any tag uses.
+        for building in [false, true] {
+            let mut ledger = Ledger::for_source(body.len());
+            let mut output = String::with_capacity(128);
+            let prepared = Prepared::identity(Cow::Borrowed(body));
+            let result = pass(
+                &prepared,
+                0,
+                64,
+                &mut ledger,
+                building.then_some(&mut output),
+            );
+            assert_eq!(result.unwrap_err().rule, "directive");
+            assert!(output.is_empty());
+        }
+    }
+}
+
+#[cfg(test)]
+mod output_custody_tests {
+    use super::*;
+
+    #[test]
+    fn e51_correction_preserves_simultaneous_view_and_sibling_output() {
+        // The signed E48 own_line_col0 shape needs both elision and LS correction.
+        let text = "k: 'a\n\u{2028}\n  b'\n";
+        let mut ledger = Ledger::for_source(text.len());
+        ledger.charge(Term::Output, 37).unwrap();
+        let prepared = prepared::prepare(Cow::Borrowed(text), &mut ledger).unwrap();
+        let view = prepared.parser_text().len();
+        assert_ne!(view, text.len());
+        assert_eq!(ledger.live_of(Term::Output), 37 + view);
+        let out = correct(&prepared, 64, &mut ledger).unwrap();
+        assert_eq!(ledger.live_of(Term::Output), 37 + view + out.capacity());
+        assert_eq!(ledger.peak_of(Term::Output), 37 + view + out.capacity());
+        drop(out);
+    }
+
+    #[test]
+    fn e51_read_releases_only_its_dropped_view() {
+        let text = "k: 'a\n\u{2028}\n  b'\n";
+        let mut ledger = Ledger::for_source(text.len());
+        ledger.charge(Term::Output, 37).unwrap();
+        let out = read_text(text, 64, &mut ledger).unwrap();
+        assert_eq!(ledger.live_of(Term::Output), 37 + out.capacity());
+        assert!(ledger.peak_of(Term::Output) > ledger.live_of(Term::Output));
+    }
+
+    #[test]
+    fn e51_refusal_releases_output_allocations_but_preserves_siblings() {
+        let text = "k: 'a\n\u{2028}\n  b'\n";
+        let mut full = Ledger::for_source(text.len());
+        full.charge(Term::Output, 37).unwrap();
+        read_text(text, 64, &mut full).unwrap();
+        let mut ledger = Ledger::new(full.peak() - 1);
+        ledger.charge(Term::Output, 37).unwrap();
+        assert_eq!(
+            read_text(text, 64, &mut ledger).unwrap_err().rule,
+            MEMORY_RULE
+        );
+        assert_eq!(ledger.live_of(Term::Output), 37);
+    }
 }

@@ -28,7 +28,7 @@ fn limits(f: impl FnOnce(&mut YamlLimits)) -> YamlLimits {
 }
 
 fn walk(text: &str, limits: &YamlLimits) -> Result<u64> {
-    guard_yaml(Path::new("doc.yml"), text, limits)
+    guard_yaml(Path::new("doc.yml"), &Prepared::ready(text), limits)
 }
 
 fn why(text: &str, limits: &YamlLimits) -> BudgetRefusal {
@@ -505,4 +505,65 @@ async fn the_strict_reader_names_the_rule_it_refused_under() {
         .await
         .unwrap();
     assert_eq!(ok["a"][0], "x");
+}
+
+#[tokio::test]
+async fn original_source_limit_is_separate_from_growing_correction_scratch() {
+    // Small ordinary quoted values: rendering the literal quotes/backslashes grows source text.
+    for doc in [
+        "k: '\"\\\"\\\"\\\"\\\u{2028}x'\n",
+        "k: |\n  \"\\\"\\\"\\\"\\\u{2028}  x\n",
+    ] {
+        let tight = limits(|l| l.source_bytes = doc.len());
+        let path = Path::new("d.yml");
+        let mut scratch = SeparatorLedger::for_source(doc.len());
+        let corrected = line_separators::read_text(doc, tight.depth, &mut scratch).unwrap();
+        assert!(corrected.len() > doc.len(), "{doc:?}: {corrected:?}");
+        let value = parse_yaml_bytes_with(path, doc.as_bytes(), &tight)
+            .await
+            .unwrap();
+        assert_eq!(
+            value,
+            serde_yaml_ng::from_str::<serde_yaml_ng::Value>(doc).unwrap()
+        );
+        let over = format!("{doc} ");
+        let err = parse_yaml_bytes_with(path, over.as_bytes(), &tight)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refusal(&err),
+            refused("bytes", doc.len() as u64, over.len() as u64)
+        );
+    }
+}
+
+#[tokio::test]
+async fn scalar_and_tag_refusals_explain_the_shared_and_strict_migration() {
+    for (doc, tight, rule) in [
+        (
+            "k: abcd\n",
+            limits(|l| l.scalar_bytes = 4),
+            "expanded_bytes",
+        ),
+        (
+            "!foo bar",
+            limits(|l| l.tag_bytes = 3),
+            "expanded_tag_bytes",
+        ),
+    ] {
+        let path = Path::new("d.yml");
+        let err = parse_yaml_bytes_with(path, doc.as_bytes(), &tight)
+            .await
+            .unwrap_err();
+        assert_eq!(refusal(&err).rule, rule);
+        let strict = strict_yaml_error(path, &err);
+        for message in [err.to_string(), strict.to_string()] {
+            assert!(message.contains("stricter than 1.0"), "{message}");
+            assert!(
+                message.contains("Preserve the original and edit a copy"),
+                "{message}"
+            );
+            assert!(message.len() < 512, "{message}");
+        }
+    }
 }

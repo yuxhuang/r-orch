@@ -134,7 +134,7 @@ fn place(
 /// some of them into a value the 1.0 writer's file does not read back as.
 pub(crate) fn check_yaml(bytes: &[u8], limits: Limits) -> Result<()> {
     use orch_core::definition_yaml::{
-        LINE_BREAK_RULE, SeparatorLedger, has_line_separator, prepare_text, walk_text,
+        LINE_BREAK_RULE, SeparatorLedger, has_line_separator, walk_text,
     };
     use saphyr_parser::{Event, Parser};
     within("bytes", bytes.len() as u64, limits.bytes as u64)?;
@@ -144,10 +144,12 @@ pub(crate) fn check_yaml(bytes: &[u8], limits: Limits) -> Result<()> {
         return Err(Refusal::budget(LINE_BREAK_RULE, 0, 1));
     }
     let mut ledger = SeparatorLedger::for_source(bytes.len());
-    let walked = walk_text(bytes.len(), source, &mut ledger)
+    let prepared = walk_text(bytes.len(), source, &mut ledger)
         .map_err(|refusal| Refusal::budget(refusal.rule, refusal.limit, refusal.observed))?;
-    let prepared = prepare_text(&walked).map_err(|reason| Refusal::invalid("parse", reason))?;
-    let text = prepared.as_ref();
+    if let Some(reason) = prepared.text_fault() {
+        return Err(Refusal::invalid("parse", reason));
+    }
+    let text = prepared.canonical();
     let mut anchors = HashMap::new();
     let mut frames: Vec<(usize, Count)> = Vec::new();
     let mut total = Count::default();

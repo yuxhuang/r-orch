@@ -1238,8 +1238,13 @@ mod tests {
         let value = value.expect("present");
         assert_eq!(value["a"].as_i64(), Some(1));
         assert_eq!(value["b"].as_str(), Some("x y"));
-        // Never the NEL left in the value.
-        assert!(read("a: \"x\u{85}y\"\n".into()).await.is_err());
+        // Never the NEL left in the value: a quoted scalar that goes on at column zero is read as
+        // 1.0 reads it (E50), as its LF twin is.
+        let value = read("a: \"x\u{85}y\"\n".into())
+            .await
+            .unwrap()
+            .expect("present");
+        assert_eq!(value["a"].as_str(), Some("x y"));
         for refused in ["+-1.5", "+-.inf", "+.nan"] {
             assert!(
                 read(format!("a: !!float '{refused}'\n")).await.is_err(),

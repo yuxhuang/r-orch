@@ -277,3 +277,10 @@ Agents you deployed earlier are snapshots. Changing a template never changes the
 | `Timed out after 5 s locking …/.template.lock` | Another template command is running. Retry. Do not delete the file. |
 
 Edge cases, such as redeploying after a failure, a team name that is already used, and repairing a broken template, are in the runbook: [Organization templates: failures and recovery](../RUNBOOK.md#organization-templates-failures-and-recovery).
+
+## Proposed YAML reader migration
+
+Organization and authored-definition YAML is covered by the
+[proposed YAML reader compatibility guide](yaml-readers.md). It describes repeated-anchor migration,
+permitted anchor/alias names, directive refusal and finite construction limits. This contract is approved
+for implementation and remains proposed until the integrated implementation is qualified and shipped.
