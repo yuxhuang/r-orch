@@ -85,7 +85,7 @@ fn run(root: &Path, destination: &str, resume: bool) -> Vec<u64> {
     assert_eq!(value["unfinished"], true);
     assert_eq!(
         value["detail"],
-        "supported native rows retained; import unfinished: events, attachments, R121 and R125 are not implemented",
+        "supported native rows retained; import unfinished: R121 and R125 are not implemented",
         "{value}"
     );
     assert_eq!(value["preflight"]["counts"]["tasks"], 1);

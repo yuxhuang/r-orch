@@ -419,6 +419,50 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
         }
         return result;
     }
+    let event_check = storage
+        .check_import_events(
+            caller.clone(),
+            source.to_string_lossy().into_owned(),
+            prepared.event_inventory(),
+        )
+        .await;
+    if !matches!(event_check, Ok(ref a) if a.outcome == WriteOutcome::Committed && a.result.is_ok())
+    {
+        result.detail = "event source inventory refused resume; import unfinished".into();
+        let _ = storage.close().await;
+        return result;
+    }
+    for index in 0..prepared.event_file_count() {
+        if let Err(detail) =
+            import_event_file(&prepared, &storage, &caller, &data, &cancel, index, true).await
+        {
+            result.detail = detail;
+            let _ = storage.close().await;
+            return result;
+        }
+    }
+    let attachment_check = storage
+        .check_import_attachments(
+            caller.clone(),
+            source.to_string_lossy().into_owned(),
+            prepared.attachment_inventory(),
+        )
+        .await;
+    if !matches!(attachment_check, Ok(ref a) if a.outcome == WriteOutcome::Committed && a.result.is_ok())
+    {
+        result.detail = "attachment source inventory refused resume; import unfinished".into();
+        let _ = storage.close().await;
+        return result;
+    }
+    for index in 0..prepared.attachment_count() {
+        if let Err(detail) =
+            import_attachment(&prepared, &storage, &caller, &data, &cancel, index, true).await
+        {
+            result.detail = detail;
+            let _ = storage.close().await;
+            return result;
+        }
+    }
     let state_plan = prepared.state_plan();
     let state_status = match storage
         .check_import_state(
@@ -671,17 +715,119 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
             }
         }
     }
+    if result.detail.is_empty() {
+        for index in 0..prepared.event_file_count() {
+            if let Err(detail) =
+                import_event_file(&prepared, &storage, &caller, &data, &cancel, index, false).await
+            {
+                result.detail = detail;
+                break;
+            }
+        }
+    }
+    if result.detail.is_empty() {
+        for index in 0..prepared.attachment_count() {
+            if let Err(detail) =
+                import_attachment(&prepared, &storage, &caller, &data, &cancel, index, false).await
+            {
+                result.detail = detail;
+                break;
+            }
+        }
+    }
     if storage.close().await.is_err() {
         result.detail = "writer shutdown failed; import unfinished".into();
     }
     if result.detail.is_empty() {
-        result.detail = "supported native rows retained; import unfinished: events, attachments, R121 and R125 are not implemented".into();
+        result.detail =
+            "supported native rows retained; import unfinished: R121 and R125 are not implemented"
+                .into();
     }
     // `storage.close` has drained before these held guards leave scope.
     drop(storage);
     drop(data);
     drop(prepared);
     result
+}
+
+async fn import_attachment(
+    prepared: &Arc<orch_infra::import::preflight::PreparedImport>,
+    storage: &SqliteStorage,
+    caller: &Caller,
+    data: &Arc<orch_infra::data_dir::DataDir>,
+    cancel: &Arc<AtomicBool>,
+    index: usize,
+    check_only: bool,
+) -> Result<(), String> {
+    if cancelled(cancel) || prepared.verify_source().is_err() || disk_floor(data).is_err() {
+        return Err(
+            "attachment source changed, cancelled or disk below floor; import unfinished".into(),
+        );
+    }
+    let input = prepared.clone();
+    let attachment = tokio::task::spawn_blocking(move || input.load_attachment(index))
+        .await
+        .map_err(|_| "attachment read worker failed; import unfinished".to_owned())?
+        .map_err(|_| "attachment read failed or source changed; import unfinished".to_owned())?;
+    if cancelled(cancel) || prepared.verify_source().is_err() || disk_floor(data).is_err() {
+        return Err(
+            "attachment source changed, cancelled or disk below floor; import unfinished".into(),
+        );
+    }
+    let attempt = storage
+        .import_attachment(caller.clone(), attachment, check_only)
+        .await;
+    if !matches!(attempt,Ok(ref a) if a.outcome==WriteOutcome::Committed && a.result.is_ok()) {
+        return Err("attachment prefix or batch refused; import unfinished".into());
+    }
+    Ok(())
+}
+
+async fn import_event_file(
+    prepared: &Arc<orch_infra::import::preflight::PreparedImport>,
+    storage: &SqliteStorage,
+    caller: &Caller,
+    data: &Arc<orch_infra::data_dir::DataDir>,
+    cancel: &Arc<AtomicBool>,
+    index: usize,
+    check_only: bool,
+) -> Result<(), String> {
+    let input = prepared.clone();
+    let mut stream = tokio::task::spawn_blocking(move || input.open_events(index))
+        .await
+        .map_err(|_| "event open worker failed; import unfinished".to_owned())?
+        .map_err(|_| "event source changed; import unfinished".to_owned())?;
+    loop {
+        if cancelled(cancel) || prepared.verify_source().is_err() || disk_floor(data).is_err() {
+            return Err(
+                "event source changed, cancelled or disk below floor; import unfinished".into(),
+            );
+        }
+        let (next, returned) = tokio::task::spawn_blocking(move || {
+            let next = stream.next_batch();
+            (next, stream)
+        })
+        .await
+        .map_err(|_| "event read worker failed; import unfinished".to_owned())?;
+        stream = returned;
+        let Some(batch) =
+            next.map_err(|_| "event read failed or source changed; import unfinished".to_owned())?
+        else {
+            break;
+        };
+        if cancelled(cancel) || prepared.verify_source().is_err() || disk_floor(data).is_err() {
+            return Err(
+                "event source changed, cancelled or disk below floor; import unfinished".into(),
+            );
+        }
+        let attempt = storage
+            .import_events(caller.clone(), batch, check_only)
+            .await;
+        if !matches!(attempt,Ok(ref a) if a.outcome==WriteOutcome::Committed && a.result.is_ok()) {
+            return Err("event prefix or batch refused; import unfinished".into());
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

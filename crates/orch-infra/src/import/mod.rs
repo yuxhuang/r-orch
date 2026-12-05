@@ -65,3 +65,29 @@ pub struct TaskSource {
     pub(crate) inventory: String,
     pub(crate) previous_inventory: String,
 }
+
+/// One physical event or contiguous rejected-line interval from checked JSONL.
+pub use event::EventItem as ImportEvent;
+/// A bounded event step; the caller retains the source guards until receipt.
+#[derive(Debug)]
+pub struct ImportEventBatch {
+    pub source: String,
+    pub run: String,
+    pub sha256: String,
+    pub offset: u64,
+    pub items: Vec<ImportEvent<orch_domain::RunEvent>>,
+    pub eof: bool,
+}
+
+/// One entire bounded attachment, verified before a writer can name its bytes.
+#[derive(Debug)]
+pub struct ImportAttachment {
+    pub source: String,
+    pub task: String,
+    pub name: String,
+    pub sha256: String,
+    pub bytes: Vec<u8>,
+}
+
+/// Exact hashes keyed by the task and its matched, listed attachment name.
+pub type AttachmentInventory = std::collections::BTreeMap<(String, String), String>;

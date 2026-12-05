@@ -4,7 +4,7 @@ use serde::de::DeserializeOwned;
 use std::io::{BufRead, BufReader, Read};
 
 #[derive(Debug, PartialEq)]
-pub(crate) enum EventItem<T> {
+pub enum EventItem<T> {
     Event { line: u64, value: T },
     Gap { first: u64, last: u64 },
 }
@@ -27,6 +27,9 @@ impl<R: Read, T: DeserializeOwned> EventStream<R, T> {
             pending: None,
             finished: false,
         }
+    }
+    pub(crate) fn reader(&self) -> &R {
+        self.reader.get_ref()
     }
     fn line(&mut self) -> Result<Option<Vec<u8>>, Refusal> {
         let mut bytes = Vec::new();
