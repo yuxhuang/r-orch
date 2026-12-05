@@ -455,6 +455,34 @@ async fn an_event_stream_is_counted_and_unusable_lines_are_one_gap() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_event_that_storage_would_not_read_back_refuses_the_check_and_is_no_gap() {
+    // The reserved key as a later member is ordinary data and is counted. As the
+    // first key of an object it would be re-parsed by the stored-event readers, so
+    // the file is refused, whatever precedes it, and none of it is counted.
+    let src = Src::new();
+    let key = "$serde_json::private::RawValue";
+    let event = r#"{"timestamp":"t","type":"done","data":"x"}"#;
+    let later = format!(r#"{{"timestamp":"t","type":"done","data":{{"k":1,"{key}":"[1]"}}}}"#);
+    let first = format!(r#"{{"timestamp":"t","type":"done","data":[{{"{key}":"[1]"}}]}}"#);
+    src.put("runs/run_a.jsonl", format!("{event}\n{later}\n"));
+    src.put(
+        "runs/run_b.jsonl",
+        format!("{event}\nnot json\n{first}\n{event}\n"),
+    );
+    let report = run(&src).await;
+    assert_eq!(refusals(&report), [("runs/run_b.jsonl", "event_readback")]);
+    let finding = &report.refusals.listed[0];
+    assert_eq!(finding.limit, None);
+    assert_eq!(finding.observed.as_deref(), Some("3"));
+    assert!(!finding.detail.contains(key), "{}", finding.detail);
+    let c = &report.counts;
+    assert_eq!(
+        (c.run_event_files, c.run_events, c.run_event_gaps),
+        (1, 2, 0)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_cancelled_check_ends_without_a_report() {
     let src = corpus();
     let options = Options::default();
@@ -1086,6 +1114,20 @@ async fn signed_q3_retry_conversions_and_exact_duplicates_are_disclosed() {
         );
     }
     assert!(!serde_json::to_string(&report).unwrap().contains("private"));
+}
+
+#[tokio::test]
+async fn the_reserved_json_key_in_state_is_an_ordinary_member() {
+    // The member's string is text, not a second state document: nothing in it is
+    // claimed, and the unknown member does not refuse the file.
+    let src = Src::new();
+    src.put(
+        "state.json",
+        r#"{"$serde_json::private::RawValue":"{\"claimed\":[\"t\"]}"}"#,
+    );
+    let report = run(&src).await;
+    assert!(!report.refused(), "{:?}", report.refusals);
+    assert_eq!(report.counts.claimed, 0);
 }
 
 #[tokio::test]

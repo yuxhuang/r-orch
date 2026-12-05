@@ -5,6 +5,7 @@ use super::names::{escape, relative, short};
 use super::probe::{Found, ask};
 use super::report::Confirmation;
 use crate::import::document::Limits;
+use crate::import::literal::Literal;
 use orch_domain::RunningEntry;
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
@@ -24,7 +25,7 @@ impl Check<'_> {
         if present && let Some(file) = self.acquire(orch, name, &path) {
             let pin = super::identity(&file)?;
             if let Some(bytes) = self.read(file, Limits::JSON.bytes, &path)?
-                && let Some(value) = self.json::<serde_json::Value>(&bytes, &path)
+                && let Some(Literal(value)) = self.json::<Literal>(&bytes, &path)
             {
                 let state = orch_domain::OrchestratorState::from_raw(Some(&value));
                 let counts = self.counts();
