@@ -13,8 +13,15 @@ are UTF-8 bytes, not characters, and 1 MiB means 1,048,576 bytes. These are payl
 
 Anchor and alias names must be nonempty ASCII letters, digits, `_` or `-`, case-sensitive. A document may
 define each name only once. Identity resets per document, without relaxing the reader's document-count
-rule: the importer still requires exactly one document. Line-initial `%TAG` directives are refused before
-either parser, including after an initial UTF-8 BOM. LF, CRLF, CR, NEL, LS and PS line breaks are covered.
+rule: the importer still requires exactly one document. Line-initial `%TAG` directives are refused,
+including after an initial UTF-8 BOM, and an invalid anchor or alias name is refused the same way.
+LF, CRLF, CR, NEL, LS and PS line breaks are covered. Refusal is event-coupled: each reader hands every
+parser event to this check before using it or asking for the next event. The input is refused at the
+first event that carries the directive or name, before any later event is read and before orch builds
+a node, tag, alias or value for the document. The pinned YAML parser still scans up to and including
+that event first, and that work counts against the reader's memory limit.
+When the document also holds a raw LS or PS, the strict definition reader reports any such refusal
+as `line_break` rather than naming the directive or name (issue 636); it is refused either way.
 One UTF-8 BOM at byte offset zero is skipped and counts toward the source-byte limit; a second
 leading BOM is refused. Raw U+FEFF inside an otherwise accepted scalar is data, as described below.
 All ordinary readers and the importer refuse a
@@ -62,22 +69,35 @@ In quoted values, blanks beside a separator are dropped and the separator is not
 space. Literal blocks retain the separator verbatim; folded blocks follow 1.0's folding and
 chomping rules. Raw LS/PS are not ordinary scalar characters with surrounding blanks preserved.
 
+A raw LS or PS alone on its own column-zero line inside a quoted value of a block mapping entry is
+read. `k: 'a\n{B}\n  b'\n`, `k: 'a\n{B}\nb'\n` and `n:\n  k: 'a\n{B}\nb'\n`, single- or
+double-quoted, each decode the value to `a{B}\nb`. Here `\n` is an actual LF and `{B}` one raw LS or
+PS. A quoted value in a flow mapping or at the top of a sequence (`{k: 'a\n{B}\nb'}\n`,
+`- 'a\n{B}\nb'\n`) is also read. These are measured cases, not a guarantee for every column-zero
+shape.
+
 Other raw LS/PS uses are refused as `line_break` (limit 0, observed 1):
 
 - Plain scalars and mapping keys, including quoted keys.
 - Comments, directives, block-scalar headers and positions between tokens.
 - Scalars starting at column zero, scalars the correction cannot read, and block scalars whose
   end differs between the two parsers.
-- Documents containing raw LS/PS that the safe parser refuses, including measured quoted
-  continuations with the separator on its own line at column zero.
+- Documents containing raw LS/PS that the safe parser refuses, and own-line separators in a
+  quoted continuation the correction does not cover. Measured examples are `k:\n  - 'a\n{B}\nb'\n`
+  (a quoted item nested under a mapping key) and `'a\n{B}\nb': v\n` (a quoted key).
 
 These are residual compatibility refusals: some such files are readable by 1.0. Other existing
 reader checks still apply, including the organization reader's requirement for a mapping root.
 The correction refuses work over its live-byte allowance as `line_break_memory`, reporting the
 limit and attempted live-byte charge. The allowance is 776 bytes for each byte of the reader's
 original source input length, plus a fixed part of 64 KiB for the parser's stacks and tables,
-about 16 bytes for each of at most 1,024 open collections, and a few bytes of scratch. It is
-separate from the constructed-value budgets and is not a whole-process RAM limit.
+about 16 bytes for each of at most 1,024 open collections, and a few bytes of scratch. The
+correction can render text up to twice the source length and parses it again, so the default
+allowance adds headroom for that second parser: a further 768 bytes for each source byte, never
+raising the total above 15,610,460 bytes. A source whose allowance already exceeds that cap keeps
+the allowance above, with no headroom added. A limit that a caller sets explicitly is applied as given,
+without this headroom. The allowance is separate from the constructed-value budgets and is not a
+whole-process RAM limit.
 
 ### Writer output can still be refused
 
