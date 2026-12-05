@@ -530,6 +530,7 @@ LEAF import
   --assume-stopped multi
   --dry-run flag
   --from
+  --memory-limit-bytes multi
   --resume flag
   --yes flag
 LEAF update

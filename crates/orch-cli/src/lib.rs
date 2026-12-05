@@ -15,6 +15,7 @@ pub mod context;
 pub mod doctor;
 pub mod document_input;
 pub mod editor;
+mod import_runtime;
 pub mod logs;
 mod mcp;
 pub mod output;
@@ -72,6 +73,7 @@ pub fn run() -> ExitCode {
         routing_argv.push(arg);
     }
     let shape = ArgvShape::of(&routing_argv);
+    drop(routing_argv);
 
     // `--version` prints the bare version string, where clap would prefix it
     // with the program name.
@@ -83,7 +85,7 @@ pub fn run() -> ExitCode {
     // `--help` with no real subcommand: answer without touching the
     // filesystem, so `orch --help` works anywhere.
     if shape.is_help_fast_path() {
-        return match Cli::try_parse_from(&argv) {
+        return match Cli::try_parse_from(argv) {
             // `orch --json` alone parses: fall through to the normal path.
             Ok(cli) => dispatch_parsed(cli, env, shape),
             Err(err) => ExitCode::from(routing::report_parse_error(&err)),
@@ -115,7 +117,7 @@ pub fn run() -> ExitCode {
         }
     }
 
-    match Cli::try_parse_from(&argv) {
+    match Cli::try_parse_from(argv) {
         Ok(cli) => dispatch_parsed(cli, env, shape),
         Err(err) => ExitCode::from(routing::report_parse_error(&err)),
     }
@@ -175,7 +177,7 @@ fn dispatch_parsed(mut cli: Cli, env: EnvFlags, shape: ArgvShape) -> ExitCode {
         }
     }
 
-    let runtime = match tokio::runtime::Runtime::new() {
+    let runtime = match import_runtime::build(cli.command.as_ref()) {
         Ok(runtime) => runtime,
         Err(err) => {
             print_error(
