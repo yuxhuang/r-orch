@@ -1644,3 +1644,59 @@ fn a_next_tuple_without_its_following_tuple_cannot_silently_end_a_walk() {
             .unwrap();
     });
 }
+
+#[test]
+fn unfinished_import_validates_cursor_without_selects_then_refuses_before_reference_resolution() {
+    // A refused read retires its connection, including the authorizer hook.
+    // Give each precedence case its own configured reader, so the valid-token
+    // observation is not silently taken on an uninstrumented replacement.
+    for wrong_sort in [true, false] {
+        scenario(1, |fx| {
+            let (good, _) = reference_token(fx);
+            submit(fx.handle,|tx| {
+            tx.execute("INSERT INTO daemon_config VALUES('import:p','{\"source\":\"/source\",\"status\":\"unfinished\"}',1)",[])?;
+            Ok(())
+        }).unwrap();
+            let selects = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let reads = Arc::new(std::sync::Mutex::new(Vec::new()));
+            fx.pool.configure_test_readers(|conn| {
+                let selects = selects.clone();
+                let reads = reads.clone();
+                conn.authorizer(Some(move |ctx: rusqlite::hooks::AuthContext<'_>| {
+                    match ctx.action {
+                        rusqlite::hooks::AuthAction::Select => {
+                            selects.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        rusqlite::hooks::AuthAction::Read { table_name, .. } => {
+                            reads.lock().unwrap().push(table_name.to_owned())
+                        }
+                        _ => {}
+                    }
+                    rusqlite::hooks::Authorization::Allow
+                }))
+                .unwrap();
+            });
+            if wrong_sort {
+                invalid_cursor(fx.list(&filter(), &resumed(&cursor(hex(&good)), Sort::Priority)));
+                assert_eq!(selects.load(std::sync::atomic::Ordering::SeqCst), 0);
+                assert!(reads.lock().unwrap().is_empty());
+            } else {
+                let error = fx
+                    .list(&filter(), &resumed(&cursor(hex(&good)), Sort::Id))
+                    .unwrap_err();
+                assert!(
+                    matches!(error, SqliteError::Unrepresentable(_)),
+                    "{error:?}"
+                );
+                assert!(selects.load(std::sync::atomic::Ordering::SeqCst) > 0);
+                let observed = reads.lock().unwrap();
+                assert!(!observed.is_empty());
+                assert!(
+                    observed.iter().all(|table| table == "daemon_config"),
+                    "{observed:?}"
+                );
+            }
+            fx.state.ensure_available().unwrap();
+        });
+    }
+}

@@ -864,10 +864,8 @@ c=sqlite3.connect(sys.argv[1]);c.execute("CREATE TRIGGER fail_manifest BEFORE IN
     ] {
         assert_eq!(after[table], before[table], "{table}");
     }
-    // The failing batch must not advance progress (earlier retained batches may).
-    let old = before["progress"][0][2].as_u64().unwrap();
-    let new = after["progress"][0][2].as_u64().unwrap();
-    assert_eq!(new - old, outcome["imported"].as_u64().unwrap());
+    // Retained rows replay without writes, and the failing new batch rolls back.
+    assert_eq!(after["progress"], before["progress"]);
     sql(
         root.path(),
         "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute('DROP TRIGGER fail_manifest'); c.commit(); c.close(); print('null')",

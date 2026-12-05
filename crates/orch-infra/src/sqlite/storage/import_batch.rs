@@ -4,6 +4,246 @@ use crate::import::ImportBatch;
 use orch_core::store::{Principal, UnitOfWork};
 use rusqlite::{OptionalExtension, params};
 
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImportProgress {
+    source: String,
+    status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    task_inventory: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    task_rank: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    task: Option<TaskStage>,
+}
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TaskStage {
+    id: String,
+    sha256: String,
+    source: crate::import::TaskSource,
+    position: u64,
+    phase: String,
+    next: u64,
+    encoding: String,
+}
+impl ImportProgress {
+    fn parse(value: Option<&str>, source: &str) -> store::Result<Self> {
+        let progress: Self = match value {
+            Some(value) => {
+                serde_json::from_str(value).map_err(|_| backend("invalid import progress"))?
+            }
+            None => Self {
+                source: source.into(),
+                status: "unfinished".into(),
+                version: None,
+                task_inventory: None,
+                task_rank: None,
+                task: None,
+            },
+        };
+        if progress.source != source
+            || progress.status != "unfinished"
+            || !matches!(progress.version, None | Some(1))
+            || (progress.version.is_none()
+                && (progress.task.is_some()
+                    || progress.task_inventory.is_some()
+                    || progress.task_rank.is_some()))
+            || (progress.version == Some(1)
+                && (progress.task_inventory.as_ref().is_none_or(|hash| {
+                    hash.len() != 64
+                        || !hash
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                }) || progress
+                    .task_rank
+                    .is_none_or(|rank| rank == 0 || rank > i64::MAX as u64)))
+            || progress.task.as_ref().is_some_and(|stage| {
+                Some(stage.position) != progress.task_rank
+                    || Some(&stage.source.inventory) != progress.task_inventory.as_ref()
+            })
+        {
+            return Err(backend(
+                "import destination belongs to another source, format or completed project",
+            ));
+        }
+        Ok(progress)
+    }
+    fn encode(&self) -> store::Result<String> {
+        serde_json::to_string(self).map_err(|_| backend("cannot encode import progress"))
+    }
+}
+
+impl SqliteStorage {
+    /// One bounded initial Task step. The offline caller keeps both locks,
+    /// retains its bounded verified source, rechecks confined identities between
+    /// steps, rebuilds from checked bytes on restart, and drains this receipt. `sealed` is meaningful only after known commit.
+    pub async fn stage_import_task(
+        &self,
+        caller: Caller,
+        source: String,
+        row: crate::import::ImportRow,
+        check_only: bool,
+    ) -> store::Result<(WriteAttempt, bool)> {
+        if !matches!(caller.principal, Principal::Owner { .. })
+            || !std::path::Path::new(&source).is_absolute()
+            || row.source_sha256.len() != 64
+            || !row
+                .source_sha256
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(backend("invalid Task import owner, source or hash"));
+        }
+        let sealed = Arc::new(AtomicBool::new(false));
+        let result = sealed.clone();
+        let attempt = self
+            .retained_write(caller, store::Lane::Entities, None)
+            .attempt_unit(Box::new(move |unit| {
+                let complete = unit.stage_import_task(source, row, check_only)?;
+                result.store(complete, Ordering::Release);
+                Ok(())
+            }))
+            .await?;
+        Ok((attempt, sealed.load(Ordering::Acquire)))
+    }
+}
+impl Unit<'_, '_> {
+    fn stage_import_task(
+        &mut self,
+        source: String,
+        row: crate::import::ImportRow,
+        check_only: bool,
+    ) -> store::Result<bool> {
+        port(self.ensure_committable())?;
+        let result: Result<bool> = (|| {
+            let Entity::Task(task) = &row.entity else {
+                return Err(backend("Task stage requires a Task").into());
+            };
+            let pin = row
+                .task_source
+                .as_ref()
+                .ok_or_else(|| backend("Task stage requires verified confined provenance"))?;
+            if row.run.is_some() || pin.rank == 0 {
+                return Err(backend("invalid Task staging metadata").into());
+            }
+            let project = self.caller().project.clone();
+            let key = format!("import:{project}");
+            let previous: Option<String> = self
+                .tx
+                .query_row(
+                    "SELECT value FROM daemon_config WHERE key=?1",
+                    [&key],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let mut progress = ImportProgress::parse(previous.as_deref(), &source)?;
+            if let (Some(digest), Some(rank)) = (&progress.task_inventory, progress.task_rank)
+                && ((pin.rank == rank && digest != &pin.inventory)
+                    || (!check_only
+                        && pin.rank > rank
+                        && (pin.rank != rank + 1 || digest != &pin.previous_inventory)))
+            {
+                return Err(backend("Task source identity, size, hash or order changed").into());
+            }
+            if let Some(stage) = &progress.task
+                && stage.id == task.id
+                && (stage.sha256 != row.source_sha256
+                    || stage.source != *pin
+                    || stage.position != pin.rank
+                    || stage.phase != "projections")
+            {
+                return Err(backend("Task staging cursor provenance differs").into());
+            }
+            let accounted: bool = self.tx.query_row(
+                "SELECT (SELECT count(*) FROM tasks WHERE project_id=?1)=(SELECT count(*) FROM import_manifest WHERE project_id=?1 AND entity='task')+?2",
+                params![project,i64::from(progress.task.is_some())],|row| row.get(0))?;
+            if !accounted {
+                return Err(backend("unaccounted Task parents; staging refused").into());
+            }
+            let manifest: Option<String> = self.tx.query_row("SELECT source_sha256 FROM import_manifest WHERE project_id=?1 AND entity='task' AND entity_id=?2",params![project,task.id],|row| row.get(0)).optional()?;
+            if let Some(hash) = manifest {
+                if progress
+                    .task
+                    .as_ref()
+                    .is_some_and(|stage| stage.id == task.id)
+                    || hash != row.source_sha256
+                {
+                    return Err(backend("sealed Task provenance differs").into());
+                }
+                self.router
+                    .stage_import_task(task, pin.rank, None, None, true)?;
+                let record = self.router.import_task_strict(&task.id)?;
+                if record
+                    != Some(store::Record {
+                        entity: row.entity.clone(),
+                        revision: Revision::ONE,
+                        position: pin.rank,
+                    })
+                {
+                    return Err(backend("sealed Task payload or bootstrap differs").into());
+                }
+                return Ok(true);
+            }
+            if !check_only
+                && progress
+                    .task
+                    .as_ref()
+                    .is_some_and(|stage| stage.id != task.id)
+            {
+                return Err(backend("another Task has an active staging cursor").into());
+            }
+            let active = progress.task.as_ref().filter(|stage| stage.id == task.id);
+            let before = self.tx.total_changes();
+            let (next, encoding, sealed) = self.router.stage_import_task(
+                task,
+                pin.rank,
+                active.map(|stage| stage.next),
+                active.map(|stage| stage.encoding.as_str()),
+                check_only,
+            )?;
+            if check_only {
+                return Ok(false);
+            }
+            progress.version = Some(1);
+            progress.task_inventory = Some(pin.inventory.clone());
+            progress.task_rank = Some(pin.rank);
+            progress.task = if sealed {
+                None
+            } else {
+                Some(TaskStage {
+                    id: task.id.clone(),
+                    sha256: row.source_sha256.clone(),
+                    source: pin.clone(),
+                    position: pin.rank,
+                    phase: "projections".into(),
+                    next,
+                    encoding,
+                })
+            };
+            if sealed {
+                // stage_import_task performed strict ordinary hydration on this
+                // same transaction before we record and expose a sealed original.
+                self.tx.execute("INSERT INTO import_manifest(project_id,entity,entity_id,source_sha256,imported_at) VALUES(?1,'task',?2,?3,?4)",params![project,task.id,row.source_sha256,self.now])?;
+            }
+            self.tx.execute("INSERT INTO daemon_config(key,value,revision) VALUES(?1,?2,1) ON CONFLICT(key) DO UPDATE SET value=excluded.value,revision=daemon_config.revision+1",params![key,progress.encode()?])?;
+            let changes = self.tx.total_changes() - before;
+            if changes > 1000 {
+                return Err(backend("Task staging exceeded physical transaction bound").into());
+            }
+            tracing::debug!(
+                physical_mutations = changes,
+                sealed,
+                "bounded Task import step"
+            );
+            Ok(sealed)
+        })();
+        self.observed(result)
+    }
+}
+
 impl SqliteStorage {
     /// Validate the complete checked source against every retained entity before
     /// admitting new rows. Missing files and changed native rows cannot be hidden
@@ -83,6 +323,102 @@ impl SqliteStorage {
 }
 
 impl Unit<'_, '_> {
+    /// Ordinary Task reads intentionally refuse unfinished projects. Only this
+    /// locked import composition uses strict unpublished hydration; no caller
+    /// flag can bypass the public read barrier.
+    fn import_get(&self, kind: EntityKind, id: &str) -> store::Result<Option<store::Record>> {
+        port(self.ensure_committable())?;
+        if kind == EntityKind::Task {
+            self.router.port(self.router.import_task_strict(id))
+        } else {
+            self.get(kind, id)
+        }
+    }
+
+    /// Private leaf for the forthcoming intact state-group composition. The
+    /// caller retains the offline locks, rechecks the confined source and owns
+    /// the Run/Agent/retry/checkpoint work in this same transaction. `reserved`
+    /// includes every other physical mutation in that group. No public port or
+    /// independently committing recovery operation is introduced here.
+    #[allow(
+        dead_code,
+        reason = "Private Task leaf awaits substantive import state-group composition"
+    )]
+    pub(super) fn recover_import_task(
+        &mut self,
+        source: &str,
+        row: &crate::import::ImportRow,
+        source_position: u64,
+        target: &orch_domain::Task,
+        reserved: u64,
+    ) -> store::Result<store::Record> {
+        port(self.ensure_committable())?;
+        let result: Result<store::Record> = (|| {
+            if !matches!(self.caller().principal, Principal::Owner { .. }) {
+                return Err(backend("import recovery requires an owner").into());
+            }
+            let Entity::Task(original) = &row.entity else {
+                return Err(backend("import Task recovery requires a source Task").into());
+            };
+            if row.run.is_some() || !std::path::Path::new(source).is_absolute() {
+                return Err(backend("invalid import Task source metadata").into());
+            }
+            let project = &self.caller().project;
+            let progress: Option<String> = self
+                .tx
+                .query_row(
+                    "SELECT value FROM daemon_config WHERE key=?1",
+                    [format!("import:{project}")],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let parsed = ImportProgress::parse(progress.as_deref(), source)?;
+            if progress.is_none() || parsed.task.is_some() {
+                return Err(
+                    backend("import Task recovery requires sealed unfinished source").into(),
+                );
+            }
+            let manifest: Option<String> = self.tx.query_row(
+                "SELECT source_sha256 FROM import_manifest WHERE project_id=?1 AND entity='task' AND entity_id=?2",
+                params![project, original.id], |r| r.get(0),
+            ).optional()?;
+            if manifest.as_ref() != Some(&row.source_sha256) {
+                return Err(backend("import Task recovery source provenance differs").into());
+            }
+            let position = i64::try_from(source_position)
+                .ok()
+                .filter(|p| *p > 0)
+                .ok_or_else(|| backend("invalid imported Task source position"))?;
+            let landing = (original.status == orch_domain::TaskStatus::Done).then_some("skipped");
+            let bootstrap: Option<bool> = self.tx.query_row(
+                "SELECT coalesce(revision=1 AND position=?3 AND created_by_kind='owner' AND created_by_run_id IS NULL AND landing_state IS ?4,0) FROM tasks WHERE project_id=?1 AND id=?2",
+                params![project, original.id, position, landing], |r| r.get(0),
+            ).optional()?;
+            if bootstrap != Some(true) {
+                return Err(backend("import Task recovery bootstrap differs").into());
+            }
+            let watermark: Option<i64> = self
+                .tx
+                .query_row(
+                    "SELECT value FROM counters WHERE project_id=?1 AND name='position:task'",
+                    [project],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let highest: i64 = self.tx.query_row(
+                "SELECT coalesce(max(position),0) FROM tasks WHERE project_id=?1",
+                [project],
+                |r| r.get(0),
+            )?;
+            if watermark.is_none_or(|value| value < highest || value < position) {
+                return Err(backend("import Task recovery position watermark differs").into());
+            }
+            self.router
+                .recover_import_task(original, target, Revision::ONE, reserved)
+        })();
+        self.observed(result)
+    }
+
     fn check_import_source(
         &mut self,
         source: String,
@@ -92,8 +428,7 @@ impl Unit<'_, '_> {
         let result: Result<()> = (|| {
             let project = self.caller().project.clone();
             let expected_key = format!("import:{project}");
-            let expected =
-                serde_json::json!({"source": source, "status": "unfinished"}).to_string();
+
             let mut progress = self
                 .tx
                 .prepare("SELECT key,value FROM daemon_config WHERE key LIKE 'import:%'")?;
@@ -101,7 +436,14 @@ impl Unit<'_, '_> {
                 progress.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
             for row in rows {
                 let (key, value) = row?;
-                if key != expected_key || value != expected {
+                let parsed = ImportProgress::parse(Some(&value), &source)?;
+                if let Some(stage) = &parsed.task
+                    && inventory.get(&(EntityKind::Task, stage.id.clone()))
+                        != Some(&(stage.sha256.clone(), Some(stage.position)))
+                {
+                    return Err(backend("staged Task source missing or reordered").into());
+                }
+                if key != expected_key {
                     return Err(backend(
                         "import destination belongs to another source or is complete",
                     )
@@ -143,7 +485,7 @@ impl Unit<'_, '_> {
                     );
                 }
                 let native = self
-                    .get(kind, &id)?
+                    .import_get(kind, &id)?
                     .ok_or_else(|| backend("imported native entity is missing; resume refused"))?;
                 if position.is_some_and(|position| position != native.position) {
                     return Err(
@@ -161,8 +503,7 @@ impl Unit<'_, '_> {
         let result: Result<()> = (|| {
             let project = self.caller().project.clone();
             let key = format!("import:{project}");
-            let progress =
-                serde_json::json!({"source": batch.source, "status": "unfinished"}).to_string();
+
             let prior: Option<String> = self
                 .tx
                 .query_row(
@@ -171,11 +512,13 @@ impl Unit<'_, '_> {
                     |r| r.get(0),
                 )
                 .optional()?;
-            if prior.as_ref().is_some_and(|p| p != &progress) {
+            let progress = ImportProgress::parse(prior.as_deref(), &batch.source)?;
+            if progress.task.is_some() && !check_only {
                 return Err(
                     backend("import destination belongs to another source or is complete").into(),
                 );
             }
+            let before = self.tx.total_changes();
             for row in batch.rows {
                 let family = match row.entity.kind() {
                     EntityKind::Task => "task",
@@ -210,7 +553,7 @@ impl Unit<'_, '_> {
                     (_, None) => None,
                 };
                 if let Some(hash) = previous {
-                    let native = self.get(row.entity.kind(), &id)?;
+                    let native = self.import_get(row.entity.kind(), &id)?;
                     if hash != row.source_sha256 || native.is_none_or(|r| r.entity != row.entity) {
                         return Err(backend(
                             "imported source or native entity changed; resume refused",
@@ -256,7 +599,9 @@ impl Unit<'_, '_> {
             if check_only {
                 return Ok(());
             }
-            self.tx.execute("INSERT INTO daemon_config(key,value,revision) VALUES(?1,?2,1) ON CONFLICT(key) DO UPDATE SET value=excluded.value,revision=daemon_config.revision+1", params![key,progress])?;
+            if self.tx.total_changes() != before {
+                self.tx.execute("INSERT INTO daemon_config(key,value,revision) VALUES(?1,?2,1) ON CONFLICT(key) DO UPDATE SET value=excluded.value,revision=daemon_config.revision+1", params![key,progress.encode()?])?;
+            }
             Ok(())
         })();
         self.observed(result)
@@ -449,6 +794,7 @@ mod tests {
             }),
             source_sha256: hash.to_string().repeat(64),
             run: None,
+            task_source: None,
         }
     }
     fn batch(rows: Vec<ImportRow>) -> ImportBatch {
@@ -655,6 +1001,7 @@ mod tests {
             entity: Entity::Task(Box::new(task)),
             source_sha256: "a".repeat(64),
             run: None,
+            task_source: None,
         };
         storage
             .import_batch(caller(), batch(vec![task_row.clone()]))
@@ -874,6 +1221,7 @@ mod run_tests {
         ImportRow {
             entity: Entity::Run(Box::new(value)),
             source_sha256: "a".repeat(64),
+            task_source: None,
             run: Some(ImportRun {
                 number,
                 position: number,
@@ -1270,5 +1618,157 @@ mod run_tests {
                 .is_err()
         );
         storage.close().await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod task_recovery_tests {
+    use super::*;
+    use orch_core::store::{Principal, Storage};
+
+    fn caller() -> Caller {
+        Caller {
+            project: "synthetic".into(),
+            principal: Principal::Owner {
+                identity: "local_owner".into(),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn private_task_recovery_requires_sealed_source_and_preserves_manifest() {
+        for case in [
+            "source",
+            "manifest",
+            "position",
+            "revision",
+            "creator",
+            "watermark",
+            "ok",
+        ] {
+            let (_root, data) = crate::sqlite::test_data();
+            let data = Arc::new(data);
+            let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+            let mut original = orch_core::test_support::make_task();
+            original.id = "recovery".into();
+            original.created_at = "2025-01-01T00:00:00.000Z".into();
+            original.updated_at = original.created_at.clone();
+            original.status = orch_domain::TaskStatus::InProgress;
+            let row = crate::import::ImportRow {
+                entity: Entity::Task(Box::new(original.clone())),
+                source_sha256: "a".repeat(64),
+                run: None,
+                task_source: None,
+            };
+            storage
+                .import_batch(
+                    caller(),
+                    crate::import::ImportBatch {
+                        source: "/synthetic/source".into(),
+                        rows: vec![row.clone()],
+                    },
+                )
+                .await
+                .unwrap()
+                .result
+                .unwrap();
+            // Independent SQL damage is introduced only in disposable data.
+            let conn = rusqlite::Connection::open(data.database_path()).unwrap();
+            match case {
+                "revision" => {
+                    conn.execute("UPDATE tasks SET revision=2", []).unwrap();
+                }
+                "creator" => {
+                    conn.execute("UPDATE tasks SET created_by_kind='daemon'", [])
+                        .unwrap();
+                }
+                "watermark" => {
+                    conn.execute("UPDATE counters SET value=0 WHERE name='position:task'", [])
+                        .unwrap();
+                }
+                _ => (),
+            }
+            drop(conn);
+            let mut target = original.clone();
+            target.status = orch_domain::TaskStatus::Cancelled;
+            let source = if case == "source" {
+                "/synthetic/foreign"
+            } else {
+                "/synthetic/source"
+            };
+            let mut checked = row;
+            if case == "manifest" {
+                checked.source_sha256 = "b".repeat(64);
+            }
+            let position = if case == "position" { 2 } else { 1 };
+            let attempt = storage
+                .retained_write(caller(), store::Lane::Entities, None)
+                .attempt_unit(Box::new(move |unit| {
+                    unit.recover_import_task(source, &checked, position, &target, 1)
+                        .map(|_| ())
+                }))
+                .await
+                .unwrap();
+            assert_eq!(
+                attempt.result.is_ok(),
+                case == "ok",
+                "{case}: {:?}",
+                attempt.result
+            );
+            let view = storage.read(caller()).await.unwrap();
+            assert!(view.get(EntityKind::Task, "recovery").await.is_err());
+            drop(view);
+            let expected = Entity::Task(Box::new(if case == "ok" {
+                let mut target = original;
+                target.status = orch_domain::TaskStatus::Cancelled;
+                target
+            } else {
+                original
+            }));
+            storage
+                .retained_write(caller(), store::Lane::Entities, None)
+                .attempt_unit(Box::new(move |unit| {
+                    let actual = unit.import_get(EntityKind::Task, "recovery")?.unwrap();
+                    assert_eq!(actual.entity, expected);
+                    assert_eq!(
+                        actual.revision.get(),
+                        if case == "ok" || case == "revision" {
+                            2
+                        } else {
+                            1
+                        }
+                    );
+                    Ok(())
+                }))
+                .await
+                .unwrap()
+                .result
+                .unwrap();
+            storage.close().await.unwrap();
+            let conn = rusqlite::Connection::open_with_flags(
+                data.database_path(),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            assert_eq!(
+                conn.query_row(
+                    "SELECT source_sha256 FROM import_manifest WHERE entity='task'",
+                    [],
+                    |r| r.get::<_, String>(0)
+                )
+                .unwrap(),
+                "a".repeat(64)
+            );
+            assert_eq!(
+                conn.query_row("SELECT count(*) FROM leases", [], |r| r.get::<_, i64>(0))
+                    .unwrap(),
+                0
+            );
+            assert_eq!(
+                conn.query_row("SELECT count(*) FROM intents", [], |r| r.get::<_, i64>(0))
+                    .unwrap(),
+                0
+            );
+        }
     }
 }
