@@ -1,0 +1,20 @@
+{
+  "documents": 85956,
+  "rows": 601976,
+  "public_rows": 430031,
+  "importer_rows": 171945,
+  "defaults_per_entry": 85956,
+  "controls": {
+    "shared.with": 75,
+    "shared.scratch": 58,
+    "organization.scratch": 40,
+    "strict.scratch": 78,
+    "importer_check.with": 31,
+    "importer_decode.with": 2
+  },
+  "files": {
+    "plan.tsv": "280cd1e56561c1da51203ec526255ffba15b0022341ce7aacd006448dae95c92",
+    "plan-importer.tsv": "667c93da85c8a004fb1c4dcbfdea832b8ddf8924d438ecd7ac1c071abed4376b",
+    "expected-rows.tsv": "451bc28597e795c0fb39d363c9bf759665e1760f19b7f8b64dbc902786e5ff1f"
+  }
+}

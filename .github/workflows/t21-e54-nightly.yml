@@ -1,0 +1,98 @@
+# Independent nightly lane: never a pull_request event or a PR-1 required gate.
+# Manual until the synthetic corpus and F-2 reader prerequisites are published.
+name: t21-e54-nightly
+on:
+  workflow_dispatch:
+    inputs:
+      reader_commit:
+        description: Full public commit containing the F-2 and importer reader prerequisites
+        required: true
+        type: string
+      corpus_commit:
+        description: Full public commit containing scripts/ci/t21-e54/corpus/generate.py
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: t21-e54-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  corpus:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: Invalidate prior replay summary before prerequisites
+        shell: bash
+        run: |
+          rm -rf "$RUNNER_TEMP/e54"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: tooling
+      - name: Verify matcher and runner controls
+        run: |
+          python3 -B -I tooling/scripts/ci/t21-e54/test_verify.py
+          python3 -B -I tooling/scripts/ci/t21-e54/test_run.py
+      - name: Require immutable public inputs
+        env:
+          READER_COMMIT: ${{ inputs.reader_commit }}
+          CORPUS_COMMIT: ${{ inputs.corpus_commit }}
+        shell: bash
+        run: |
+          [[ "$READER_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$CORPUS_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.reader_commit }}
+          persist-credentials: false
+          path: reader
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.corpus_commit }}
+          persist-credentials: false
+          path: corpus-source
+      - name: Install the reader's pinned toolchain
+        working-directory: reader
+        run: rustup show
+      - name: Generate synthetic corpus
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/e54"
+          python3 -I corpus-source/scripts/ci/t21-e54/corpus/generate.py "$RUNNER_TEMP/e54/corpus"
+      - name: Replay all seven reader entries
+        shell: bash
+        run: |
+          python3 -I tooling/scripts/ci/t21-e54/run.py reader "$RUNNER_TEMP/e54/corpus" "$RUNNER_TEMP/e54/results"
+      - name: Summarize classification
+        if: always()
+        env:
+          READER_COMMIT: ${{ inputs.reader_commit }}
+          CORPUS_COMMIT: ${{ inputs.corpus_commit }}
+        shell: python
+        run: |
+          import json, os
+          from pathlib import Path
+          root = Path(os.environ['RUNNER_TEMP']) / 'e54'
+          report = root / 'results' / 'report.json'
+          summary = json.loads(report.read_text()) if report.exists() else {
+              'pass': False, 'classes': {'execution_or_prerequisite': 1}}
+          summary['reader_commit'] = os.environ['READER_COMMIT']
+          summary['corpus_commit'] = os.environ['CORPUS_COMMIT']
+          root.mkdir(parents=True, exist_ok=True)
+          (root / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as stream:
+              stream.write('E54: ' + ('PASS' if summary['pass'] else 'FAIL') + '\n\n')
+              stream.write(json.dumps(summary.get('classes', {})) + '\n')
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: e54-classification-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/e54/summary.json
+          if-no-files-found: error
+          retention-days: 30
+      - name: Remove build output and synthetic scratch
+        if: always()
+        shell: bash
+        run: |
+          rm -rf reader/target "$RUNNER_TEMP/e54"
