@@ -70,5 +70,6 @@ What gets easier, what gets harder, what must change as a result.
 | [0024](0024-non-task-cursors.md) | Cursors of the eight families other than Task: inline, retained and by lookup | accepted. The owner's rulings of 2026-11-26 on option P, large anchors and inline expiry; amends the `Cursor` contract of 0017 decision 3 and of 0020 for the families other than Task; Task keeps issue 277 |
 
 | [0026](0026-owner-selected-import-memory.md) | Owner-selected import memory ceiling | proposed. Records the binding owner ruling of 2026-12-02; CLI/JSON details await independent dispositions; adds to 0017 and supersedes no accepted ADR |
+| [0027](0027-yaml-construction-budgets.md) | Budget YAML value construction | proposed. Records the approved constructing-decoder contract and validation-order amendment; qualification pending; supersedes no accepted ADR |
 
 `docs/reviews/` holds historical gate reviews from the early port-era work; new material does not go there.

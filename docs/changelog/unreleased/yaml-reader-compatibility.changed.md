@@ -1,0 +1,1 @@
+The shared, strict and organization-template YAML readers now keep a raw byte-order mark inside a scalar as data, as orch 1.0 does, and read a quoted scalar that continues at column zero under a block mapping value as 1.0 reads it; a leading second byte-order mark is still refused.

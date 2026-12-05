@@ -672,14 +672,17 @@ fn next_slot(open: &mut [Open]) -> Slot {
 /// document the safe parser refuses or one whose keys are not scalars: the generated documents are
 /// neither.
 fn whitespace_only_block_paths(doc: &str) -> Vec<String> {
-    use saphyr_parser::{Event, Parser, ScalarStyle};
+    use saphyr_parser::{Event, ScalarStyle};
     let body = doc.strip_prefix('\u{feff}').unwrap_or(doc);
+    let mut ledger = Ledger::for_source(doc.len());
+    let prepared = walk_text(doc.len(), body, &mut ledger).unwrap();
+    let body = prepared.canonical();
     let mut offsets: Vec<usize> = body.char_indices().map(|(at, _)| at).collect();
     offsets.push(body.len());
     let mut open: Vec<Open> = Vec::new();
     let mut found = Vec::new();
-    for event in Parser::new_from_str(body) {
-        let (event, span) = event.unwrap_or_else(|e| panic!("{doc:?}: {e}"));
+    for event in prepared.events() {
+        let (event, span, _) = event.unwrap_or_else(|e| panic!("{doc:?}: {e}"));
         match event {
             Event::MappingStart(..) | Event::SequenceStart(..) => {
                 let Slot::Value(path) = next_slot(&mut open) else {
@@ -835,9 +838,10 @@ async fn generated_documents_read_as_1_0_reads_them_or_are_refused() {
         "{counts:?}"
     );
     assert!(named > 1_000, "{named}");
-    // The corpus is deterministic: these are all of them, 15 documents on each reader.
-    assert_eq!(dispositions.len(), 30, "{counts:?}");
-    for (reader, n) in [("shared", 16), ("strict", 14)] {
+    // E50 admits further column-zero values. Every additional difference still has
+    // the exact Q2 leaf/path and separator-free control proved above.
+    assert_eq!(dispositions.len(), 47, "{counts:?}");
+    for (reader, n) in [("shared", 27), ("strict", 20)] {
         assert_eq!(
             dispositions.iter().filter(|d| d.reader == reader).count(),
             n,
@@ -907,7 +911,7 @@ fn the_ledger_sums_its_terms_and_refuses_over_its_allowance_inclusively() {
     ledger.end_walk();
     assert_eq!(
         [Term::Source, Term::Canonical, Term::Parser, Term::Output].map(|t| ledger.live_of(t)),
-        [5, 0, 0, 5]
+        [5, 0, 0, 0]
     );
 }
 
@@ -934,7 +938,7 @@ fn the_allowance_is_the_sum_of_the_terms_at_the_length_read() {
     );
     assert_eq!(
         Ledger::allowance(1_000) - Ledger::allowance(0),
-        1_000 * (1 + 1 + PARSER_BYTES_PER_SOURCE_BYTE + 4 + 2)
+        1_000 * (1 + 1 + 2 * PARSER_BYTES_PER_SOURCE_BYTE + 4 + 2)
     );
     assert_eq!(ALLOWANCE_FIXED_BYTES, Ledger::allowance(0));
 }
@@ -953,7 +957,7 @@ fn memory_refusal(err: &Error) -> BudgetRefusal {
     *source.downcast_ref::<BudgetRefusal>().unwrap()
 }
 
-/// Documents that each make a different term the one that matters.
+/// Documents that exercise distinct correction and complete-reader boundaries.
 fn tight_documents() -> Vec<String> {
     let deep = format!("{}'a{LS}b'{}", "[".repeat(40), "]".repeat(40));
     let long = format!("k: '{}{LS}'\n", "\"\\ ".repeat(600));
@@ -972,8 +976,24 @@ async fn the_shared_reader_refuses_exactly_one_byte_over_its_allowance() {
     // For each document the allowance that equals its peak admits it and one byte fewer refuses
     // it, through the shared reader's own entry.
     for doc in &tight_documents() {
-        let peak = peak_of(doc);
+        let correction_peak = peak_of(doc);
         let limits = YamlLimits::SHARED;
+        let mut measured = SeparatorLedger::new(usize::MAX);
+        parse_yaml_bytes_scratch(Path::new("d.yml"), doc.as_bytes(), &limits, &mut measured)
+            .await
+            .unwrap();
+        // The corrected identity text is parsed again by the guard and arena. Its parser
+        // reservation can exceed the correction's peak when quoting grew the text.
+        let peak = measured.peak();
+        let mut old = SeparatorLedger::new(correction_peak);
+        let old_result =
+            parse_yaml_bytes_scratch(Path::new("d.yml"), doc.as_bytes(), &limits, &mut old).await;
+        println!(
+            "reader-boundary source={} correction={correction_peak} complete={peak} old_phase={:?} old_result={:?}",
+            doc.len(),
+            old.refused_at(),
+            old_result.as_ref().map(|_| ()).map_err(memory_refusal)
+        );
         let mut ledger = SeparatorLedger::new(peak);
         parse_yaml_bytes_scratch(Path::new("d.yml"), doc.as_bytes(), &limits, &mut ledger)
             .await
@@ -990,7 +1010,18 @@ async fn the_shared_reader_refuses_exactly_one_byte_over_its_allowance() {
             (MEMORY_RULE, peak as u64 - 1)
         );
         assert!(refusal.observed >= peak as u64, "{refusal:?}");
-        let mut ledger = Ledger::new(peak - 1);
+        let tight_term = if matches!(doc.len(), 1_809 | 618 | 10 | 5) {
+            Term::Parser
+        } else {
+            Term::Scalar
+        };
+        assert_eq!(ledger.refused_at(), Some(tight_term), "{doc:.60?}");
+        println!(
+            "reader-boundary new={peak} accepted=true under={} phase={:?} refusal={refusal:?}",
+            peak - 1,
+            ledger.refused_at()
+        );
+        let mut ledger = Ledger::new(correction_peak - 1);
         assert_eq!(
             read_text(doc, 128, &mut ledger).unwrap_err().rule,
             MEMORY_RULE
@@ -1008,6 +1039,20 @@ async fn the_strict_reader_refuses_exactly_one_byte_over_either_of_its_allowance
             .await
             .unwrap_or_else(|e| panic!("{e:#} for {doc:.60?}"));
         let (walk_peak, read_peak) = (walk.peak(), read.peak());
+        let correction_peak = peak_of(doc);
+        let (mut old_walk, mut old_read) = (Ledger::new(usize::MAX), Ledger::new(correction_peak));
+        let old_result =
+            parse_definition_yaml_bytes_scratch(path, doc.as_bytes(), &mut old_walk, &mut old_read)
+                .await;
+        println!(
+            "strict-boundary source={} correction={correction_peak} walk={walk_peak} complete={read_peak} old_phase={:?} old_result={:?}",
+            doc.len(),
+            old_read.refused_at(),
+            old_result
+                .as_ref()
+                .map(|_| ())
+                .map_err(|e| format!("{e:#}"))
+        );
         // The walk's parser is live with its NEL copy and the source: no more than that.
         assert!(walk_peak >= parser_bytes(doc.len().saturating_sub(1)));
         // Neither is live with the other.
@@ -1025,12 +1070,26 @@ async fn the_strict_reader_refuses_exactly_one_byte_over_either_of_its_allowance
                     .unwrap_err();
             let said = format!("{err:#}");
             assert!(said.contains(MEMORY_RULE), "{w} {r}: {said}");
+            let tight_term = if matches!(doc.len(), 1_809 | 618 | 10 | 5) {
+                Term::Parser
+            } else {
+                Term::Scalar
+            };
+            if r < read_peak {
+                assert_eq!(read.refused_at(), Some(tight_term));
+            }
+            println!(
+                "strict-boundary source={} walk_limit={w} read_limit={r} walk_phase={:?} read_phase={:?} refusal={said}",
+                doc.len(),
+                walk.refused_at(),
+                read.refused_at()
+            );
         }
     }
 }
 
-/// Documents whose largest charge is a scalar's scratch, one for each scanner and each of the
-/// shapes that make a working string longest: blanks, escapes that lengthen, and breaks.
+/// Documents exercising every scalar scanner, including shapes whose corrected text makes
+/// the complete reader's later parser reservation exceed the correction scratch.
 fn scratch_documents() -> Vec<(&'static str, String)> {
     vec![
         ("quoted", format!("k: '{}{LS}'\nj: 1\n", "a  ".repeat(200))),
@@ -1055,10 +1114,9 @@ fn scratch_documents() -> Vec<(&'static str, String)> {
 
 #[tokio::test]
 async fn each_scanners_charge_is_the_tight_one_under_the_shared_and_strict_readers() {
-    // The reader is given the allowance that equals what it holds at its peak, which is a scalar's
-    // scratch charged with the corrected text and the parser live beside it: it reads. One byte
-    // fewer and it refuses at that scratch, before it is allocated. Nothing the scratch holds is
-    // outside the charge, so no smaller allowance can read the document, and no larger one is needed.
+    // Measure the complete reader, including its post-correction parser. Most cases are
+    // tight at Scalar; quoted-break and both block outputs make that later Parser tight.
+    // Independently isolate correction below so every scanner still refuses at Scalar.
     let path = Path::new("d.yml");
     for (name, doc) in scratch_documents() {
         let bytes = doc.as_bytes();
@@ -1079,8 +1137,26 @@ async fn each_scanners_charge_is_the_tight_one_under_the_shared_and_strict_reade
             .await
             .unwrap_err();
         assert_eq!(memory_refusal(&err).rule, MEMORY_RULE, "{name}");
-        assert_eq!(ledger.refused_at(), Some(Term::Scalar), "{name}");
+        let tight_term = if matches!(name, "quoted breaks" | "block" | "block breaks") {
+            Term::Parser
+        } else {
+            Term::Scalar
+        };
+        assert_eq!(ledger.refused_at(), Some(tight_term), "{name}");
         assert_eq!(ledger.live_of(Term::Scalar), 0, "{name}");
+        let correction_peak = peak_of(&doc);
+        let mut correction = Ledger::new(correction_peak - 1);
+        assert_eq!(
+            read_text(&doc, 128, &mut correction).unwrap_err().rule,
+            MEMORY_RULE
+        );
+        assert_eq!(correction.refused_at(), Some(Term::Scalar), "{name}");
+        println!(
+            "scanner-boundary {name} correction={correction_peak} complete={peak} under={} phase={:?} correction_phase={:?}",
+            peak - 1,
+            ledger.refused_at(),
+            correction.refused_at()
+        );
 
         // The strict reader's shared read has its own ledger and the same bound.
         let (mut walk, mut read) = (Ledger::new(usize::MAX), Ledger::new(usize::MAX));
@@ -1097,7 +1173,7 @@ async fn each_scanners_charge_is_the_tight_one_under_the_shared_and_strict_reade
             .await
             .unwrap_err();
         assert!(format!("{err:#}").contains(MEMORY_RULE), "{name}: {err:#}");
-        assert_eq!(read.refused_at(), Some(Term::Scalar), "{name}");
+        assert_eq!(read.refused_at(), Some(tight_term), "{name}");
     }
 }
 
@@ -1152,7 +1228,8 @@ fn every_term_is_charged_before_it_is_allocated_and_in_order() {
         MEMORY_RULE
     );
     assert_eq!(ledger.refused_at(), Some(Term::Scalar));
-    assert!(ledger.live_of(Term::Output) > 0);
+    assert!(ledger.peak_of(Term::Output) > 0);
+    assert_eq!(ledger.live_of(Term::Output), 0);
     assert!(ledger.live_of(Term::Parser) > 0);
 }
 
@@ -1193,7 +1270,7 @@ fn a_nel_copy_that_is_the_text_kept_is_charged_once() {
     let doc = format!("k: a{NEL}b\nj: c{NEL}d\n");
     let mut ledger = Ledger::new(2 * doc.len());
     let out = read_text(&doc, 128, &mut ledger).unwrap();
-    assert_eq!(out, "k: a\nb\nj: c\nd\n");
+    assert_eq!(out.canonical(), "k: a\nb\nj: c\nd\n");
     // The source and one buffer, which was the NEL copy and is now the kept text.
     assert_eq!(ledger.peak(), 2 * doc.len());
     assert_eq!(out.capacity(), doc.len());
@@ -1212,15 +1289,19 @@ fn a_nel_copy_that_is_the_text_kept_is_charged_once() {
 fn a_text_without_ls_or_ps_pays_the_source_and_one_copy_and_never_the_parser() {
     for text in [
         "k: v\n",
-        "k: 'a\r\nb'\n",
+        "k: 'a\r\n b'\n",
         "k: \"a\\Lb\"\n",
         "\u{feff}a: 1\n",
         "",
     ] {
         let mut ledger = Ledger::new(2 * text.len());
         let read = read_text(text, 128, &mut ledger).unwrap();
-        assert_eq!(read, text);
-        assert_eq!(ledger.peak(), 2 * text.len(), "{text:?}");
+        assert_eq!(read.canonical(), super::strip_bom(text).unwrap());
+        assert_eq!(
+            ledger.peak(),
+            text.len() + super::strip_bom(text).unwrap().len(),
+            "{text:?}"
+        );
         assert_eq!(read.capacity(), ledger.live_of(Term::Output));
         for term in [Term::Parser, Term::Frames, Term::Scalar, Term::Canonical] {
             assert_eq!(ledger.peak_of(term), 0, "{term:?}");
@@ -1453,7 +1534,7 @@ fn a_walk_charges_the_source_its_one_nel_copy_and_the_parser_it_makes_next() {
     let text = format!("k: a{NEL}b\n");
     let mut ledger = Ledger::new(Ledger::allowance(text.len()));
     let walked = walk_text(text.len(), &text, &mut ledger).unwrap();
-    assert!(matches!(walked, std::borrow::Cow::Owned(_)));
+    assert!(walked.owns_canonical());
     // The NEL is two bytes and the LF that replaces it one; the copy is charged at the source's
     // length, its capacity.
     assert_eq!(ledger.live_of(Term::Canonical), text.len());
@@ -1533,7 +1614,7 @@ fn the_constants_of_the_model_are_the_calibrated_ones() {
     assert_eq!(BREAK_BYTES, 3);
     assert_eq!(LOOKAHEAD_CHARS, 4);
     assert_eq!(SCALAR_FIXED_BYTES, 4);
-    assert_eq!(Ledger::allowance(1), 776 + 65_536 + 16_384 + 4);
+    assert_eq!(Ledger::allowance(1), 1_544 + 65_536 + 16_384 + 4);
     assert_eq!(parser_bytes(10), 10 * 768 + 64 * 1024);
     // A quoted scalar: its value (3/2), blanks, waiting breaks and one break. A block scalar's: its
     // value, waiting breaks and one break.
@@ -1713,4 +1794,57 @@ async fn the_allowance_at_the_readers_ceiling_is_under_a_gibibyte_and_a_text_tha
         ledger.live_of(Term::Parser) + ledger.live_of(Term::Scalar),
         0
     );
+}
+
+#[tokio::test]
+async fn directive_refusal_survives_shared_correction_and_preserves_scalar_text() {
+    let path = Path::new("d.yml");
+    let doc = "%TAG !e! tag:example.com,2000:\n---\nk: 'a\u{2028}b'\n";
+    let err = parse_yaml_bytes(path, doc.as_bytes()).await.unwrap_err();
+    let Error::Serde { source, .. } = err else {
+        panic!("expected structured refusal")
+    };
+    assert_eq!(
+        source.downcast_ref::<BudgetRefusal>().unwrap().rule,
+        "directive"
+    );
+    for doc in ["k: 'a\u{2028}%TAG b'\n", "k: |\n  a\u{2028}  %TAG b\n"] {
+        let value = parse_yaml_bytes(path, doc.as_bytes()).await.unwrap();
+        assert_eq!(
+            value,
+            serde_yaml_ng::from_str::<serde_yaml_ng::Value>(doc).unwrap()
+        );
+    }
+}
+
+#[test]
+fn corrected_parser_allowance_growth_stays_within_e52_cap() {
+    // E48 accounting fixture 1 is 909 bytes; correction may double its text.
+    let source = 909;
+    assert!(Ledger::allowance(source) >= source + 2 * source + parser_bytes(2 * source));
+    // The signed E50.3 source length already consumes its original allowance.
+    assert_eq!(Ledger::allowance(20_011), 15_610_460);
+    for source in [
+        0,
+        1,
+        909,
+        10_000,
+        20_010,
+        20_011,
+        20_012,
+        1 << 20,
+        usize::MAX,
+    ] {
+        let original = source
+            .saturating_mul(super::line_separators::ALLOWANCE_PER_SOURCE_BYTE)
+            .saturating_add(ALLOWANCE_FIXED_BYTES);
+        let allowance = Ledger::allowance(source);
+        assert!(allowance >= original);
+        if allowance > original {
+            assert!(allowance <= 15_610_460);
+        }
+        if original >= 15_610_460 {
+            assert_eq!(allowance, original);
+        }
+    }
 }
