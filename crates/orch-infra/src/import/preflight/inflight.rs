@@ -19,21 +19,30 @@ impl Check<'_> {
     ) -> Result<(), PreflightError> {
         let name = OsStr::new("state.json");
         let path = relative(&[name]);
-        let mut entries: Vec<RunningEntry> = Vec::new();
-        if present
-            && let Some(file) = self.acquire(orch, name, &path)
-            && let Some(bytes) = self.read(file, Limits::JSON.bytes, &path)?
-            && let Some(value) = self.json::<serde_json::Value>(&bytes, &path)
-        {
-            let state = orch_domain::OrchestratorState::from_raw(Some(&value));
-            let counts = self.counts();
-            counts.claimed = state.claimed.len() as u64;
-            counts.retry_entries = state.retry_queue.len() as u64;
-            entries = self.running(&value, &path);
-            self.state_values(&bytes, &value, &state);
+        let mut snapshot = None;
+        let mut entries = Vec::new();
+        if present && let Some(file) = self.acquire(orch, name, &path) {
+            let pin = super::identity(&file)?;
+            if let Some(bytes) = self.read(file, Limits::JSON.bytes, &path)?
+                && let Some(value) = self.json::<serde_json::Value>(&bytes, &path)
+            {
+                let state = orch_domain::OrchestratorState::from_raw(Some(&value));
+                let counts = self.counts();
+                counts.claimed = state.claimed.len() as u64;
+                counts.retry_entries = state.retry_queue.len() as u64;
+                entries = self.running(&value, &path);
+
+                self.state_values(&bytes, &value, &state);
+                snapshot = Some((state, pin, bytes));
+            }
         }
         self.counts().running = entries.len() as u64;
+        // R119 is resolved first. A refused liveness/remote check cannot supply
+        // authority for identity conversion or recovery planning.
         self.in_flight(&entries);
+        if !self.report.refused() && (!present || snapshot.is_some()) {
+            self.plan_state(orch, snapshot)?;
+        }
         Ok(())
     }
 
@@ -139,5 +148,194 @@ impl Check<'_> {
                 );
             }
         }
+    }
+}
+
+impl Check<'_> {
+    fn plan_state(
+        &mut self,
+        orch: &ConfinedDir,
+        snapshot: Option<(orch_domain::OrchestratorState, (u64, u64), Vec<u8>)>,
+    ) -> Result<(), PreflightError> {
+        use crate::import::state::identity;
+        use crate::import::{StateChange, StatePlan, StateSource};
+        use orch_core::store::{EntityKind, retries::Retry};
+        use orch_domain::{RunStatus, TaskStatus, is_terminal};
+        use sha2::{Digest, Sha256};
+        let (state, file, bytes) = match snapshot {
+            Some((state, file, bytes)) => (state, Some(file), bytes),
+            None => (orch_domain::OrchestratorState::default(), None, Vec::new()),
+        };
+        let source = StateSource {
+            // The project descriptor is added by prepare_inner, which owns it.
+            root: (0, 0),
+            directory: super::identity(orch)?,
+            file,
+            bytes: bytes.len() as u64,
+            sha256: format!("{:x}", Sha256::digest(&bytes)),
+        };
+        let mut changes = Vec::new();
+        let mut groups = 0;
+        let mut represented = BTreeSet::new();
+        let mut closed = BTreeSet::new();
+        let mut changed_agents = BTreeSet::new();
+        for (key, entry) in &state.running {
+            let task = self.identities.tasks.get(&entry.task_id);
+            let run = self.identities.runs.get(&entry.run_id);
+            let agent = self.identities.agents.get(&entry.agent_id);
+            let conflict = if key != &entry.task_id {
+                Some(format!(
+                    "running map key {} differs from embedded task {}",
+                    short(key),
+                    short(&entry.task_id)
+                ))
+            } else if task.is_none() {
+                Some(format!(
+                    "running entry names missing Task {}",
+                    short(&entry.task_id)
+                ))
+            } else if run.is_none() {
+                Some(format!(
+                    "running task {} names missing Run {}",
+                    short(&entry.task_id),
+                    short(&entry.run_id)
+                ))
+            } else if run.is_some_and(|(task, _, _)| *task != identity(&entry.task_id)) {
+                Some(format!(
+                    "Run {} does not name running Task {}",
+                    short(&entry.run_id),
+                    short(&entry.task_id)
+                ))
+            } else if run.is_some_and(|(_, agent, _)| *agent != identity(&entry.agent_id)) {
+                Some(format!(
+                    "Run {} does not name running Agent {}",
+                    short(&entry.run_id),
+                    short(&entry.agent_id)
+                ))
+            } else if agent.is_none() {
+                Some(format!(
+                    "running task {} names missing Agent {}",
+                    short(&entry.task_id),
+                    short(&entry.agent_id)
+                ))
+            } else if agent.is_some_and(|(current, _)| {
+                current.is_some_and(|current| current != identity(&entry.task_id))
+            }) {
+                Some(format!(
+                    "Agent {} is attached to other work rather than running Task {}",
+                    short(&entry.agent_id),
+                    short(&entry.task_id)
+                ))
+            } else if !represented.insert(entry.run_id.clone()) {
+                Some(format!(
+                    "Run {} occurs in multiple running entries",
+                    short(&entry.run_id)
+                ))
+            } else {
+                None
+            };
+            if let Some(detail) = conflict {
+                self.refuse_safe("state.json", "state_running_identity", detail);
+                continue;
+            }
+            let task_status = *task.expect("checked");
+            let run_status = run.expect("checked").2;
+            let remote_agent = agent.expect("checked").1;
+            changes.push(StateChange {
+                kind: EntityKind::Task,
+                id: entry.task_id.clone(),
+                group: groups,
+                orphan_run: false,
+                preserve: is_terminal(task_status),
+            });
+            changes.push(StateChange {
+                kind: EntityKind::Run,
+                id: entry.run_id.clone(),
+                group: groups,
+                orphan_run: false,
+                preserve: !matches!(run_status, RunStatus::Preparing | RunStatus::Running),
+            });
+            if !remote_agent && changed_agents.insert(entry.agent_id.clone()) {
+                changes.push(StateChange {
+                    kind: EntityKind::Agent,
+                    id: entry.agent_id.clone(),
+                    group: groups,
+                    orphan_run: false,
+                    preserve: false,
+                });
+            }
+            closed.insert(entry.task_id.clone());
+            groups += 1;
+        }
+        if !state.running.is_empty() {
+            for (id, status) in &self.identities.tasks {
+                if *status == TaskStatus::InProgress && !state.running.contains_key(id) {
+                    changes.push(StateChange {
+                        kind: EntityKind::Task,
+                        id: id.clone(),
+                        group: groups,
+                        orphan_run: false,
+                        preserve: false,
+                    });
+                    closed.insert(id.clone());
+                    groups += 1;
+                }
+            }
+        }
+        for (id, (_, _, status)) in &self.identities.runs {
+            if *status == RunStatus::Preparing && !represented.contains(id) {
+                changes.push(StateChange {
+                    kind: EntityKind::Run,
+                    id: id.clone(),
+                    group: groups,
+                    orphan_run: true,
+                    preserve: false,
+                });
+                groups += 1;
+            }
+        }
+        let mut seen = BTreeSet::new();
+        let retries = state
+            .retry_queue
+            .iter()
+            .filter(|entry| seen.insert(entry.task_id.clone()) && !closed.contains(&entry.task_id))
+            .map(|entry| {
+                use super::state_values::{Deadline, deadline};
+                let due_at = match deadline(&entry.due_at) {
+                    Ok(Deadline::Exact(value) | Deadline::Rounded(value)) => value,
+                    _ => 0, // Invalid range was refused by whole-queue admission.
+                };
+                Retry {
+                    task: entry.task_id.clone(),
+                    attempt: entry.attempt,
+                    due_at,
+                    error: entry.error.clone(),
+                }
+            })
+            .collect();
+        let stats = &state.stats;
+        let tokens = &stats.total_tokens;
+        let totals = [
+            ("total:runs", stats.total_runs),
+            ("total:tasks_completed", stats.total_tasks_completed),
+            ("total:tasks_failed", stats.total_tasks_failed),
+            ("total:runtime_ms", stats.total_runtime_ms),
+            ("total:tokens_input", tokens.input),
+            ("total:tokens_output", tokens.output),
+            ("total:tokens_reasoning", tokens.reasoning),
+            ("total:tokens_cache_read", tokens.cache_read),
+            ("total:tokens_cache_write", tokens.cache_write),
+        ]
+        .map(|(key, value)| (key.to_owned(), value));
+        self.state_plan = Some(StatePlan {
+            source,
+            changes,
+            groups,
+            retries,
+            totals,
+            onboarding: state.onboarding_completed == Some(true),
+            onboarding_position: self.config.rows.len() as u64 + 1,
+        });
+        Ok(())
     }
 }

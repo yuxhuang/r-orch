@@ -5,6 +5,8 @@ pub(crate) mod event;
 mod legacy_run;
 pub mod preflight;
 mod run_plan;
+mod state;
+pub use state::{StateChange, StatePlan, StateSource};
 
 #[cfg(test)]
 mod tests;

@@ -1,4 +1,4 @@
-//! Native import batches. No completion or cutover is exposed by this slice.
+//! Native import batches and private state checkpoints; no project cutover.
 use super::*;
 use crate::import::ImportBatch;
 use orch_core::store::{Principal, UnitOfWork};
@@ -335,15 +335,11 @@ impl Unit<'_, '_> {
         }
     }
 
-    /// Private leaf for the forthcoming intact state-group composition. The
+    /// Task leaf for the intact state-group composition. The
     /// caller retains the offline locks, rechecks the confined source and owns
     /// the Run/Agent/retry/checkpoint work in this same transaction. `reserved`
     /// includes every other physical mutation in that group. No public port or
     /// independently committing recovery operation is introduced here.
-    #[allow(
-        dead_code,
-        reason = "Private Task leaf awaits substantive import state-group composition"
-    )]
     pub(super) fn recover_import_task(
         &mut self,
         source: &str,
@@ -472,6 +468,7 @@ impl Unit<'_, '_> {
                     "context" => EntityKind::Context,
                     "config" => EntityKind::Config,
                     "template" => EntityKind::Template,
+                    "state" | "state_task" | "state_run" | "state_agent" => continue, // Verified against its exact state checkpoint before writes.
                     _ => return Err(backend("unsupported retained import family").into()),
                 };
                 let Some((expected_hash, position)) = inventory.get(&(kind, id.clone())) else {
@@ -554,7 +551,10 @@ impl Unit<'_, '_> {
                 };
                 if let Some(hash) = previous {
                     let native = self.import_get(row.entity.kind(), &id)?;
-                    if hash != row.source_sha256 || native.is_none_or(|r| r.entity != row.entity) {
+                    if hash != row.source_sha256
+                        || native
+                            .is_none_or(|r| r.entity != row.entity || r.revision != Revision::ONE)
+                    {
                         return Err(backend(
                             "imported source or native entity changed; resume refused",
                         )
@@ -1769,6 +1769,1081 @@ mod task_recovery_tests {
                     .unwrap(),
                 0
             );
+        }
+    }
+}
+
+// State has its own private checkpoint; the project-wide unfinished marker is
+// retained until later importer phases publish the whole destination.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StateProgress {
+    version: u32,
+    source: crate::import::StateSource,
+    plan: String,
+    groups: usize,
+    retries: usize,
+    complete: bool,
+}
+fn state_digest(plan: &crate::import::StatePlan) -> store::Result<String> {
+    use sha2::{Digest, Sha256};
+    let retries: Vec<_> = plan
+        .retries
+        .iter()
+        .map(|r| (&r.task, r.attempt, r.due_at, &r.error))
+        .collect();
+    let changes: Vec<_> = plan
+        .changes
+        .iter()
+        .map(|c| (c.kind, &c.id, c.group, c.orphan_run, c.preserve))
+        .collect();
+    let bytes = serde_json::to_vec(&(
+        1,
+        &plan.source,
+        changes,
+        plan.groups,
+        retries,
+        &plan.totals,
+        plan.onboarding,
+        plan.onboarding_position,
+    ))
+    .map_err(|_| backend("cannot encode state plan"))?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
+}
+impl SqliteStorage {
+    /// Verify retained state-owned rows before the caller validates every entity
+    /// against the committed recovery prefix. This method never changes rows.
+    pub async fn check_import_state(
+        &self,
+        caller: Caller,
+        source: String,
+        plan: Arc<crate::import::StatePlan>,
+    ) -> store::Result<(WriteAttempt, (usize, usize, bool))> {
+        let status = Arc::new(Mutex::new((0, 0, false)));
+        let result = status.clone();
+        let attempt = self
+            .retained_write(caller, store::Lane::Entities, None)
+            .attempt_unit(Box::new(move |unit| {
+                let progress = unit.state_progress(&source, &plan)?;
+                *result.lock().map_err(|_| backend("state receipt lock"))? =
+                    (progress.groups, progress.retries, progress.complete);
+                Ok(())
+            }))
+            .await?;
+        let result = *status.lock().map_err(|_| backend("state receipt lock"))?;
+        Ok((attempt, result))
+    }
+
+    /// A previously recovered row has exactly the revision dictated by the
+    /// state checkpoint; accepting either the source or target would hide drift.
+    pub async fn validate_recovered_import_row(
+        &self,
+        caller: Caller,
+        source: String,
+        plan: Arc<crate::import::StatePlan>,
+        row: crate::import::ImportRow,
+    ) -> store::Result<WriteAttempt> {
+        self.retained_write(caller, store::Lane::Entities, None)
+            .attempt_unit(Box::new(move |unit| {
+                let progress = unit.state_checkpoint(&source, &plan)?;
+                let group = plan
+                    .group_for(&row.entity)
+                    .ok_or_else(|| backend("row has no state group"))?;
+                if group >= progress.groups {
+                    return Err(backend("state group has not committed"));
+                }
+                unit.verify_state_entity(&row, &plan.target(&row.entity), true)
+            }))
+            .await
+    }
+
+    /// Apply exactly one intact recovery group, a bounded retry suffix, or the
+    /// final absolute initialization. The caller rechecks the whole prefix and
+    /// confined source before each call and retains locks until its receipt drains.
+    pub async fn import_state_step(
+        &self,
+        caller: Caller,
+        source: String,
+        plan: Arc<crate::import::StatePlan>,
+        rows: Vec<crate::import::ImportRow>,
+    ) -> store::Result<WriteAttempt> {
+        self.retained_write(caller, store::Lane::Entities, None)
+            .attempt_unit(Box::new(move |unit| {
+                unit.apply_state_step(&source, &plan, rows)
+            }))
+            .await
+    }
+}
+impl Unit<'_, '_> {
+    fn state_checkpoint(
+        &self,
+        source: &str,
+        plan: &crate::import::StatePlan,
+    ) -> store::Result<StateProgress> {
+        port(self.ensure_committable())?;
+        port((|| -> Result<StateProgress> {
+            if !matches!(self.caller().principal, Principal::Owner { .. })
+                || !std::path::Path::new(source).is_absolute()
+            {
+                return Err(backend("state import requires owner and absolute source").into());
+            }
+            let project = &self.caller().project;
+            let marker: Option<String> = self
+                .tx
+                .query_row(
+                    "SELECT value FROM daemon_config WHERE key=?1",
+                    [format!("import:{project}")],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let unfinished = ImportProgress::parse(marker.as_deref(), source)?;
+
+            let stored: Option<String> = self
+                .tx
+                .query_row(
+                    "SELECT value FROM daemon_config WHERE key=?1",
+                    [format!("import-state:{project}")],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if stored.is_some() && marker.is_none() {
+                return Err(backend("state checkpoint has no unfinished project barrier").into());
+            }
+            let digest = state_digest(plan)?;
+            let progress: StateProgress = match stored {
+                Some(value) => {
+                    serde_json::from_str(&value).map_err(|_| backend("invalid state progress"))?
+                }
+                None => StateProgress {
+                    version: 1,
+                    source: plan.source.clone(),
+                    plan: digest.clone(),
+                    groups: 0,
+                    retries: 0,
+                    complete: false,
+                },
+            };
+            if progress.version != 1
+                || progress.source != plan.source
+                || progress.plan != digest
+                || progress.groups > plan.groups
+                || progress.retries > plan.retries.len()
+                || (progress.retries > 0 && progress.groups != plan.groups)
+                || (progress.complete
+                    && (progress.groups != plan.groups || progress.retries != plan.retries.len()))
+            {
+                return Err(backend("state source, plan or checkpoint differs").into());
+            }
+            // An unrelated appended Task may be staged after state recovery.
+            // Read-only prefix checks never hydrate it; apply_state_step still
+            // requires all Tasks sealed before performing any recovery writes.
+            if unfinished.task.as_ref().is_some_and(|stage| {
+                plan.changes.iter().any(|change| {
+                    change.kind == EntityKind::Task
+                        && change.id == stage.id
+                        && change.group < progress.groups
+                })
+            }) {
+                return Err(backend("Task cursor overlaps committed state recovery").into());
+            }
+            Ok(progress)
+        })())
+    }
+
+    fn state_progress(
+        &self,
+        source: &str,
+        plan: &crate::import::StatePlan,
+    ) -> store::Result<StateProgress> {
+        port(self.ensure_committable())?;
+        port((|| -> Result<StateProgress> {
+            let progress = self.state_checkpoint(source, plan)?;
+            let project = &self.caller().project;
+            let proofs: i64 = self.tx.query_row("SELECT count(*) FROM import_manifest WHERE project_id=?1 AND entity IN ('state_task','state_run','state_agent')", [project], |r|r.get(0))?;
+            let committed: Vec<_> = plan
+                .changes
+                .iter()
+                .filter(|change| change.group < progress.groups)
+                .collect();
+            if proofs != committed.len() as i64 {
+                return Err(backend("state recovery proof prefix differs").into());
+            }
+            for change in committed {
+                let family = state_family(change.kind)?;
+                let record = self
+                    .import_get(change.kind, &change.id)?
+                    .ok_or_else(|| backend("committed recovery row missing"))?;
+                if change.kind == EntityKind::Task {
+                    self.check_state_task_metadata(&change.id)?;
+                }
+                let hash: String = self.tx.query_row("SELECT source_sha256 FROM import_manifest WHERE project_id=?1 AND entity=?2 AND entity_id=?3",params![project,format!("state_{family}"),change.id], |r|r.get(0))?;
+                let original: String = self.tx.query_row("SELECT source_sha256 FROM import_manifest WHERE project_id=?1 AND entity=?2 AND entity_id=?3",params![project,family,change.id], |r|r.get(0))?;
+                if hash != self.recovery_digest(&original, &record)? {
+                    return Err(backend("committed recovery payload or provenance differs").into());
+                }
+            }
+            // Claims in 1.0 are reservations only. This offline conversion never
+            // creates native claims, leases or effects, nor borrows existing ones.
+            let effects: bool = self.tx.query_row("SELECT EXISTS(SELECT 1 FROM leases WHERE project_id=?1) OR EXISTS(SELECT 1 FROM intents WHERE project_id=?1)", [project], |r|r.get(0))?;
+            if effects {
+                return Err(backend("state destination has leases or intents").into());
+            }
+            let orphan_refs: bool = self.tx.query_row("SELECT EXISTS(SELECT 1 FROM retry_blob_refs r LEFT JOIN retry_queue q ON q.project_id=r.project_id AND q.task_id=r.task_id WHERE r.project_id=?1 AND q.task_id IS NULL)",[project],|r|r.get(0))?;
+            if orphan_refs {
+                return Err(backend("unaccounted state retry reference").into());
+            }
+            use orch_core::store::retries::RetryWrite;
+            let count: i64 = self.tx.query_row(
+                "SELECT count(*) FROM retry_queue WHERE project_id=?1",
+                [project],
+                |r| r.get(0),
+            )?;
+            if count != progress.retries as i64 {
+                return Err(backend("state retry prefix count differs").into());
+            }
+            for retry in &plan.retries[..progress.retries] {
+                if self.get_retry(&retry.task)?.as_ref() != Some(retry) {
+                    return Err(backend("state retry payload or references differ").into());
+                }
+            }
+            let totals: i64 = self.tx.query_row(
+                "SELECT count(*) FROM counters WHERE project_id=?1 AND name LIKE 'total:%'",
+                [project],
+                |r| r.get(0),
+            )?;
+            if totals != if progress.complete { 9 } else { 0 } {
+                return Err(backend("state totals presence differs").into());
+            }
+            for (name, expected) in &plan.totals {
+                let actual: Option<i64> = self
+                    .tx
+                    .query_row(
+                        "SELECT value FROM counters WHERE project_id=?1 AND name=?2",
+                        params![project, name],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if actual != progress.complete.then_some(*expected as i64) {
+                    return Err(backend("state absolute total differs").into());
+                }
+            }
+            let setting = self.get(EntityKind::Config, "onboarding_completed")?;
+            if progress.complete {
+                let Some(record) = setting else {
+                    return Err(backend("state onboarding missing").into());
+                };
+                if record.entity
+                    != Entity::Config(store::ConfigEntry {
+                        key: "onboarding_completed".into(),
+                        value: plan.onboarding.to_string(),
+                    })
+                    || record.revision != Revision::ONE
+                    || record.position != plan.onboarding_position
+                {
+                    return Err(backend("state onboarding differs").into());
+                }
+                let last: i64 = self.tx.query_row(
+                    "SELECT value FROM counters WHERE project_id=?1 AND name='position:config'",
+                    [project],
+                    |r| r.get(0),
+                )?;
+                if last != record.position as i64 {
+                    return Err(backend("state onboarding position differs").into());
+                }
+            } else if setting.is_some() {
+                return Err(backend("unaccounted state onboarding").into());
+            }
+            // Completion is a closed family: no keys before the final commit,
+            // exactly state.json with the pinned source hash afterwards.
+            let manifests: i64 = self.tx.query_row(
+                "SELECT count(*) FROM import_manifest WHERE project_id=?1 AND entity='state'",
+                [project],
+                |r| r.get(0),
+            )?;
+            if manifests != i64::from(progress.complete) {
+                return Err(backend("state completion provenance count differs").into());
+            }
+            let manifest: Option<String> = self.tx.query_row("SELECT source_sha256 FROM import_manifest WHERE project_id=?1 AND entity='state' AND entity_id='state.json'", [project], |r|r.get(0)).optional()?;
+            if manifest != progress.complete.then(|| plan.source.sha256.clone()) {
+                return Err(backend("state completion provenance differs").into());
+            }
+            Ok(progress)
+        })())
+    }
+
+    fn verify_state_entity(
+        &self,
+        row: &crate::import::ImportRow,
+        expected: &Entity,
+        recovered: bool,
+    ) -> store::Result<()> {
+        port((|| -> Result<()> {
+            let project = &self.caller().project;
+            let family = match row.entity.kind() {
+                EntityKind::Task => "task",
+                EntityKind::Run => "run",
+                EntityKind::Agent => "agent",
+                _ => return Err(backend("invalid state group entity").into()),
+            };
+            let manifest: Option<String> = self.tx.query_row("SELECT source_sha256 FROM import_manifest WHERE project_id=?1 AND entity=?2 AND entity_id=?3", params![project,family,row.entity.id()], |r|r.get(0)).optional()?;
+            if manifest.as_ref() != Some(&row.source_sha256) {
+                return Err(backend("state group source provenance differs").into());
+            }
+            let actual = self
+                .import_get(row.entity.kind(), row.entity.id())?
+                .ok_or_else(|| backend("state native entity missing"))?;
+            let revision = if recovered && expected != &row.entity {
+                Revision::ONE.next()?
+            } else {
+                Revision::ONE
+            };
+            if actual.entity != *expected || actual.revision != revision {
+                return Err(
+                    backend("state native payload or revision differs from checkpoint").into(),
+                );
+            }
+            if row.entity.kind() == EntityKind::Task {
+                self.check_state_task_metadata(row.entity.id())?;
+            }
+            if let Some(pin) = &row.task_source
+                && pin.rank != actual.position
+            {
+                return Err(backend("state Task source position differs").into());
+            }
+            if let (Entity::Run(run), Some(metadata)) = (&actual.entity, &row.run) {
+                self.check_import_run(run, metadata)?;
+            }
+            Ok(())
+        })())
+    }
+
+    fn apply_state_step(
+        &mut self,
+        source: &str,
+        plan: &crate::import::StatePlan,
+        rows: Vec<crate::import::ImportRow>,
+    ) -> store::Result<()> {
+        port(self.ensure_committable())?;
+        let result: Result<()> = (|| {
+            let mut progress = self.state_progress(source, plan)?;
+            if progress.complete {
+                return Ok(());
+            }
+            let project = self.caller().project.clone();
+            let marker: String = self.tx.query_row(
+                "SELECT value FROM daemon_config WHERE key=?1",
+                [format!("import:{project}")],
+                |r| r.get(0),
+            )?;
+            if ImportProgress::parse(Some(&marker), source)?.task.is_some() {
+                return Err(backend("state requires sealed source Tasks").into());
+            }
+            let before = self.tx.total_changes();
+            if progress.groups < plan.groups {
+                let expected: Vec<_> = plan
+                    .changes
+                    .iter()
+                    .filter(|change| change.group == progress.groups)
+                    .collect();
+                if rows.len() != expected.len()
+                    || rows.iter().zip(&expected).any(|(row, change)| {
+                        row.entity.kind() != change.kind || row.entity.id() != change.id
+                    })
+                {
+                    return Err(backend("state group is incomplete or reordered").into());
+                }
+                for row in &rows {
+                    self.verify_state_entity(row, &row.entity, false)?;
+                }
+                // Native Run/Agent updates preserve allocation/position metadata.
+                // Charge their actual writes before reserving the Task leaf.
+                for row in rows
+                    .iter()
+                    .filter(|row| row.entity.kind() != EntityKind::Task)
+                {
+                    let target = plan.target(&row.entity);
+                    if target != row.entity {
+                        self.update(target.clone(), Revision::ONE)?;
+                    }
+                    self.verify_state_entity(row, &target, true)?;
+                }
+                for row in rows
+                    .iter()
+                    .filter(|row| row.entity.kind() == EntityKind::Task)
+                {
+                    let Entity::Task(target) = plan.target(&row.entity) else {
+                        unreachable!()
+                    };
+                    let position = row
+                        .task_source
+                        .as_ref()
+                        .ok_or_else(|| backend("state Task source rank missing"))?
+                        .rank;
+                    let reserved = self.tx.total_changes() - before + rows.len() as u64 + 1;
+                    self.recover_import_task(source, row, position, &target, reserved)?;
+                    self.verify_state_entity(row, &Entity::Task(target), true)?;
+                }
+                for row in &rows {
+                    let record = self
+                        .import_get(row.entity.kind(), row.entity.id())?
+                        .ok_or_else(|| backend("recovery target missing"))?;
+                    let hash = self.recovery_digest(&row.source_sha256, &record)?;
+                    self.tx.execute("INSERT INTO import_manifest(project_id,entity,entity_id,source_sha256,imported_at) VALUES(?1,?2,?3,?4,?5)",params![project,format!("state_{}",state_family(row.entity.kind())?),row.entity.id(),hash,self.now])?;
+                }
+                progress.groups += 1;
+            } else if progress.retries < plan.retries.len() {
+                if !rows.is_empty() {
+                    return Err(backend("unexpected state rows during retry phase").into());
+                }
+                use orch_core::store::retries::RetryWrite;
+                while let Some(retry) = plan.retries.get(progress.retries) {
+                    // Production source state is <=16 MiB, below one object.
+                    // Use the general chunk upper bound, charging registrations
+                    // per occurrence even when the protocol deduplicates hashes.
+                    let chunks = (retry.error.len() as u64).div_ceil(crate::blob::MAX_BLOB_BYTES);
+                    let cost = if retry.error.len() <= crate::blob::INLINE_TEXT_MAX_BYTES {
+                        1
+                    } else {
+                        1 + 2 * chunks
+                    };
+                    if self.tx.total_changes() - before + cost + 1 > 1000 {
+                        break;
+                    }
+                    self.put_retry(retry)?;
+                    if self.get_retry(&retry.task)?.as_ref() != Some(retry) {
+                        return Err(backend("state retry verification differs").into());
+                    }
+                    progress.retries += 1;
+                }
+            } else {
+                if !rows.is_empty() {
+                    return Err(backend("unexpected state rows at completion").into());
+                }
+                for (name, value) in &plan.totals {
+                    let value = i64::try_from(*value)
+                        .map_err(|_| backend("state total is outside signed range"))?;
+                    self.tx.execute(
+                        "INSERT INTO counters(project_id,name,value) VALUES(?1,?2,?3)",
+                        params![project, name, value],
+                    )?;
+                }
+                self.create(Entity::Config(store::ConfigEntry {
+                    key: "onboarding_completed".into(),
+                    value: plan.onboarding.to_string(),
+                }))?;
+                self.tx.execute("INSERT INTO import_manifest(project_id,entity,entity_id,source_sha256,imported_at) VALUES(?1,'state','state.json',?2,?3)", params![project,plan.source.sha256,self.now])?;
+                progress.complete = true;
+            }
+            let encoded = serde_json::to_string(&progress)
+                .map_err(|_| backend("cannot encode state checkpoint"))?;
+            self.tx.execute("INSERT INTO daemon_config(key,value,revision) VALUES(?1,?2,1) ON CONFLICT(key) DO UPDATE SET value=excluded.value,revision=daemon_config.revision+1", params![format!("import-state:{project}"),encoded])?;
+            let changes = self.tx.total_changes() - before;
+            if changes > 1000 {
+                return Err(backend("state group exceeded physical transaction bound").into());
+            }
+            tracing::debug!(
+                physical_mutations = changes,
+                groups = progress.groups,
+                retries = progress.retries,
+                complete = progress.complete,
+                "bounded state import step"
+            );
+            self.state_progress(source, plan)?;
+            Ok(())
+        })();
+        self.observed(result)
+    }
+}
+
+fn state_family(kind: EntityKind) -> store::Result<&'static str> {
+    match kind {
+        EntityKind::Task => Ok("task"),
+        EntityKind::Run => Ok("run"),
+        EntityKind::Agent => Ok("agent"),
+        _ => Err(backend("invalid state entity kind")),
+    }
+}
+
+impl Unit<'_, '_> {
+    fn recovery_digest(&self, source_hash: &str, record: &store::Record) -> store::Result<String> {
+        use sha2::{Digest, Sha256};
+        port((|| -> Result<String> {
+            let table = match record.entity.kind() {
+                EntityKind::Task => "tasks",
+                EntityKind::Run => "runs",
+                EntityKind::Agent => "agents",
+                _ => return Err(backend("invalid recovery family").into()),
+            };
+            let encoded = serde_json::to_vec(&(1, source_hash, record))
+                .map_err(|_| backend("cannot encode recovery proof"))?;
+            let mut digest = Sha256::new();
+            digest.update(encoded);
+            // Bind non-domain bootstrap/ownership/observation columns too. All
+            // table and column choices are compiled, never source SQL.
+            let form = if record.entity.kind() == EntityKind::Task {
+                ""
+            } else {
+                " AND id_form=0"
+            };
+            let mut statement = self.tx.prepare(&format!(
+                "SELECT * FROM {table} WHERE project_id=?1 AND id=?2{form}"
+            ))?;
+            let columns = statement.column_count();
+            let values =
+                statement.query_row(params![self.caller().project, record.entity.id()], |row| {
+                    (0..columns)
+                        .map(|i| row.get::<_, rusqlite::types::Value>(i))
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                })?;
+            for value in values {
+                use rusqlite::types::Value;
+                match value {
+                    Value::Null => digest.update([0]),
+                    Value::Integer(value) => {
+                        digest.update([1]);
+                        digest.update(value.to_be_bytes());
+                    }
+                    Value::Text(value) => {
+                        digest.update([2]);
+                        digest.update((value.len() as u64).to_be_bytes());
+                        digest.update(value.as_bytes());
+                    }
+                    _ => return Err(backend("unexpected recovery scalar").into()),
+                }
+            }
+            if let Entity::Run(run) = &record.entity {
+                self.import_run_watermarks(run)?;
+            }
+            Ok(format!("{:x}", digest.finalize()))
+        })())
+    }
+    fn check_state_task_metadata(&self, id: &str) -> store::Result<()> {
+        port((|| -> Result<()> {
+            let valid: bool = self.tx.query_row("SELECT created_by_kind='owner' AND created_by_run_id IS NULL AND landing_state IS CASE WHEN status='done' THEN 'skipped' ELSE NULL END AND review IS NULL AND legacy_proof IS NULL AND outputs IS NULL AND accepted_by IS NULL AND accepted_at IS NULL AND accepted_run_id IS NULL AND landed_commit IS NULL AND landed_into IS NULL AND landed_at IS NULL AND landing_attempts=0 AND landing_conflict_paths IS NULL AND attention_reason IS NULL AND attention_since IS NULL FROM tasks WHERE project_id=?1 AND id=?2", params![self.caller().project,id], |r|r.get(0))?;
+            if !valid {
+                return Err(backend("state Task ownership or landing metadata differs").into());
+            }
+            let watermark: i64 = self.tx.query_row(
+                "SELECT value FROM counters WHERE project_id=?1 AND name='position:task'",
+                [&self.caller().project],
+                |r| r.get(0),
+            )?;
+            let highest: i64 = self.tx.query_row(
+                "SELECT max(position) FROM tasks WHERE project_id=?1",
+                [&self.caller().project],
+                |r| r.get(0),
+            )?;
+            if watermark != highest {
+                return Err(backend("state Task position watermark differs").into());
+            }
+            Ok(())
+        })())
+    }
+}
+
+#[cfg(test)]
+mod state_tests {
+    use super::*;
+    use crate::import::preflight;
+    use orch_core::store::Storage;
+    use serde_json::json;
+    use std::sync::atomic::AtomicU64;
+
+    fn caller() -> Caller {
+        Caller {
+            project: "synthetic".into(),
+            principal: Principal::Owner {
+                identity: "local_owner".into(),
+            },
+        }
+    }
+    fn open(data: Arc<crate::data_dir::DataDir>, changes: Arc<AtomicU64>) -> SqliteStorage {
+        let mut options = StorageOptions::default();
+        let mut previous = 0;
+        options.writer_commit_probe = Some(Box::new(move |tx| {
+            let current = tx.total_changes();
+            changes.store(current - previous, Ordering::SeqCst);
+            previous = current;
+            None
+        }));
+        SqliteStorage::open(data, options).unwrap()
+    }
+    async fn prepared(
+        root: &std::path::Path,
+        snapshot: serde_json::Value,
+        matched: bool,
+    ) -> Arc<preflight::PreparedImport> {
+        let orch = root.join(".orchestry");
+        std::fs::create_dir_all(&orch).unwrap();
+        if matched {
+            let mut task = orch_core::test_support::make_task();
+            task.status = orch_domain::TaskStatus::InProgress;
+            task.labels = (0..1001).map(|i| format!("label{i}")).collect();
+            let mut agent = orch_core::test_support::make_agent();
+            agent.config.approval_policy = None;
+            agent.status = orch_domain::AgentStatus::Running;
+            agent.current_task = Some(task.id.clone());
+            let mut run = orch_core::test_support::make_run();
+            run.status = orch_domain::RunStatus::Running;
+            run.prompt = "é".repeat(40000);
+            for (dir, id, value, extension) in [
+                (
+                    "tasks",
+                    task.id.clone(),
+                    serde_json::to_value(task).unwrap(),
+                    "yml",
+                ),
+                (
+                    "agents",
+                    agent.id.clone(),
+                    serde_json::to_value(agent).unwrap(),
+                    "yml",
+                ),
+                (
+                    "runs",
+                    run.id.clone(),
+                    serde_json::to_value(run).unwrap(),
+                    "json",
+                ),
+            ] {
+                std::fs::create_dir_all(orch.join(dir)).unwrap();
+                std::fs::write(
+                    orch.join(dir).join(format!("{id}.{extension}")),
+                    serde_json::to_vec(&value).unwrap(),
+                )
+                .unwrap();
+            }
+        }
+        std::fs::write(
+            orch.join("state.json"),
+            serde_json::to_vec(&snapshot).unwrap(),
+        )
+        .unwrap();
+        let plan = preflight::prepare(
+            root.into(),
+            preflight::Options::default(),
+            Arc::new(preflight::SystemProbe),
+        )
+        .await
+        .unwrap();
+        assert!(!plan.report.refused(), "{:?}", plan.report);
+        Arc::new(plan)
+    }
+    fn snapshot() -> serde_json::Value {
+        json!({"version":77,"pid":1,"started_at":"ignored former daemon","onboardingCompleted":true,
+            "running":{"tsk_test1":{"task_id":"tsk_test1","run_id":"run_test1","agent_id":"agt_test1","pid":2147483647u32,"started_at":"opaque","last_event_at":"opaque"}},
+            "claimed":["stale"],"retry_queue":[
+                {"task_id":"tsk_test1","attempt":1,"due_at":"bad","error":"closed"},
+                {"task_id":"survivor","attempt":3,"due_at":"1970-01-01T00:00:00.000000001Z","error":"é".repeat(40000)}],
+            "stats":{"total_runs":7,"total_tasks_completed":2,"total_tasks_failed":1,"total_runtime_ms":99,"total_tokens":{"input":5,"output":6,"reasoning":7,"total":18,"cache_read":8,"cache_write":9}}})
+    }
+    async fn originals(
+        storage: &SqliteStorage,
+        source: &str,
+        prepared: Arc<preflight::PreparedImport>,
+    ) {
+        for index in 0..prepared.row_count() {
+            let input = prepared.clone();
+            let row = tokio::task::spawn_blocking(move || input.load_row(index))
+                .await
+                .unwrap()
+                .unwrap();
+            if row.entity.kind() == EntityKind::Task {
+                loop {
+                    let (attempt, sealed) = storage
+                        .stage_import_task(caller(), source.into(), row.clone(), false)
+                        .await
+                        .unwrap();
+                    attempt.result.unwrap();
+                    if sealed {
+                        break;
+                    }
+                }
+            } else {
+                storage
+                    .import_batch(
+                        caller(),
+                        ImportBatch {
+                            source: source.into(),
+                            rows: vec![row],
+                        },
+                    )
+                    .await
+                    .unwrap()
+                    .result
+                    .unwrap();
+            }
+        }
+    }
+    async fn step(
+        storage: &SqliteStorage,
+        source: &str,
+        prepared: Arc<preflight::PreparedImport>,
+    ) -> WriteAttempt {
+        let plan = prepared.state_plan();
+        let (attempt, status) = storage
+            .check_import_state(caller(), source.into(), plan.clone())
+            .await
+            .unwrap();
+        attempt.result.unwrap();
+        let rows = if status.0 < plan.groups {
+            let input = prepared.clone();
+            tokio::task::spawn_blocking(move || input.load_state_group(status.0))
+                .await
+                .unwrap()
+                .unwrap()
+        } else {
+            Vec::new()
+        };
+        storage
+            .import_state_step(caller(), source.into(), plan, rows)
+            .await
+            .unwrap()
+    }
+    fn dump(data: &crate::data_dir::DataDir) -> String {
+        let conn = rusqlite::Connection::open_with_flags(
+            data.database_path(),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        // Independent logical SQL observation omits clocks, generation and blob
+        // garbage; those neither order nor describe imported state.
+        let mut out = String::new();
+        for table in [
+            "tasks",
+            "task_details",
+            "task_blob_refs",
+            "task_labels",
+            "runs",
+            "agents",
+            "entity_details",
+            "entity_blob_refs",
+            "retry_queue",
+            "retry_blob_refs",
+            "counters",
+            "project_config",
+            "import_manifest",
+            "daemon_config",
+        ] {
+            let mut statement = conn.prepare(&format!("SELECT * FROM {table}")).unwrap();
+            let columns = statement.column_count();
+            let mut rows: Vec<_> = statement
+                .query_map([], |row| {
+                    Ok((0..columns)
+                        .map(|i| format!("{:?}", row.get_ref(i).unwrap()))
+                        .collect::<Vec<_>>()
+                        .join("|"))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            rows.sort();
+            out.push_str(table);
+            out.push_str(&rows.join("\n"));
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn state_matched_group_reopens_preserves_outcome_absence_and_replay_writes_zero() {
+        let source = tempfile::tempdir().unwrap();
+        let prepared = prepared(source.path(), snapshot(), true).await;
+        let source_path = source.path().to_str().unwrap();
+        let (_root, data) = crate::sqlite::test_data();
+        let data = Arc::new(data);
+        let changes = Arc::new(AtomicU64::new(0));
+        let mut storage = open(data.clone(), changes.clone());
+        originals(&storage, source_path, prepared.clone()).await;
+        let conn = rusqlite::Connection::open(data.database_path()).unwrap();
+        conn.execute_batch("UPDATE counters SET value=value+100 WHERE name LIKE 'claimed_run:%' OR name='position:run'; UPDATE task_epochs SET next_epoch=next_epoch+100;").unwrap();
+        drop(conn);
+        let mut budgets = Vec::new();
+        loop {
+            let (attempt, status) = storage
+                .check_import_state(caller(), source_path.into(), prepared.state_plan())
+                .await
+                .unwrap();
+            attempt.result.unwrap();
+            if status.2 {
+                break;
+            }
+            step(&storage, source_path, prepared.clone())
+                .await
+                .result
+                .unwrap();
+            budgets.push(changes.load(Ordering::SeqCst));
+            assert!(*budgets.last().unwrap() <= 1000);
+            storage.close().await.unwrap();
+            storage = open(data.clone(), changes.clone());
+        }
+        let plan = prepared.state_plan();
+        let rows = {
+            let p = prepared.clone();
+            tokio::task::spawn_blocking(move || p.load_state_group(0))
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        for row in rows {
+            storage
+                .validate_recovered_import_row(caller(), source_path.into(), plan.clone(), row)
+                .await
+                .unwrap()
+                .result
+                .unwrap();
+        }
+        let view = storage.read(caller()).await.unwrap();
+        assert_eq!(
+            view.read_retry("survivor").await.unwrap(),
+            Some(plan.retries[0].clone())
+        );
+        assert!(view.read_retry("tsk_test1").await.unwrap().is_none());
+        assert!(view.get(EntityKind::Task, "tsk_test1").await.is_err());
+        drop(view);
+        let before = dump(&data);
+        step(&storage, source_path, prepared.clone())
+            .await
+            .result
+            .unwrap();
+        assert_eq!(changes.load(Ordering::SeqCst), 0);
+        assert_eq!(dump(&data), before);
+        storage.close().await.unwrap();
+        let conn = rusqlite::Connection::open_with_flags(
+            data.database_path(),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        assert_eq!(
+            conn.query_row("SELECT status FROM tasks", [], |r| r.get::<_, String>(0))
+                .unwrap(),
+            "cancelled"
+        );
+        assert_eq!(
+            conn.query_row("SELECT status FROM runs", [], |r| r.get::<_, String>(0))
+                .unwrap(),
+            "cancelled"
+        );
+        assert_eq!(conn.query_row("SELECT count(*) FROM runs WHERE finished_at IS NULL AND tokens_input IS NULL AND tokens_output IS NULL AND tokens_reasoning IS NULL AND tokens_cache_read IS NULL AND tokens_cache_write IS NULL AND model IS NULL AND adapter_version IS NULL",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM task_labels", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            1001
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM counters WHERE name LIKE 'total:%'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            9
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT value FROM counters WHERE name='total:runs'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            7
+        );
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM leases", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM intents", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(conn.query_row("SELECT min(value) FROM counters WHERE name LIKE 'claimed_run:%' OR name='position:run'",[],|r|r.get::<_,i64>(0)).unwrap(),101);
+        assert_eq!(
+            conn.query_row("SELECT next_epoch FROM task_epochs", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            102
+        );
+        drop(conn);
+        // A separate disposable SQL observation opens the ordinary typed reader
+        // only after removing the unpublished barrier in this test destination.
+        let conn = rusqlite::Connection::open(data.database_path()).unwrap();
+        conn.execute_batch("DELETE FROM daemon_config WHERE key='import:synthetic'")
+            .unwrap();
+        drop(conn);
+        let storage = open(data.clone(), changes);
+        let view = storage.read(caller()).await.unwrap();
+        let record = view
+            .get(EntityKind::Task, "tsk_test1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.revision.get(), 2);
+        assert_eq!(record.position, 1);
+        let Entity::Task(task) = record.entity else {
+            panic!()
+        };
+        assert_eq!(task.status, orch_domain::TaskStatus::Cancelled);
+        assert_eq!(task.labels.len(), 1001);
+        let run = view
+            .get(EntityKind::Run, "run_test1")
+            .await
+            .unwrap()
+            .unwrap();
+        let Entity::Run(run) = run.entity else {
+            panic!()
+        };
+        assert_eq!(run.error.as_deref(), Some("Orchestrator restarted"));
+        assert!(run.finished_at.is_none());
+        let config = view
+            .get(EntityKind::Config, "onboarding_completed")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(config.position, plan.onboarding_position);
+        assert_eq!(config.revision, Revision::ONE);
+        drop(view);
+        storage.close().await.unwrap();
+        eprintln!("state matched physical commits={budgets:?}");
+    }
+
+    #[tokio::test]
+    async fn retry_batches_count_exactly_1000_physical_rows_and_finish_above_1000() {
+        for count in [999, 1000, 1998] {
+            let source = tempfile::tempdir().unwrap();
+            let queue: Vec<_> = (0..count).map(|i|json!({"task_id":format!("retry{i}"),"attempt":1,"due_at":"bad","error":""})).collect();
+            let stats = if count == 999 {
+                json!({"total_runs":i64::MAX,"total_tasks_completed":i64::MAX,"total_tasks_failed":i64::MAX,"total_runtime_ms":i64::MAX,"total_tokens":{"input":i64::MAX,"output":0,"reasoning":0,"total":i64::MAX,"cache_read":i64::MAX,"cache_write":i64::MAX}})
+            } else {
+                json!({})
+            };
+            let prepared = prepared(
+                source.path(),
+                json!({"retry_queue":queue,"onboardingCompleted":"true","stats":stats}),
+                false,
+            )
+            .await;
+            let (_root, data) = crate::sqlite::test_data();
+            let data = Arc::new(data);
+            let changes = Arc::new(AtomicU64::new(0));
+            let storage = open(data.clone(), changes.clone());
+            let path = source.path().to_str().unwrap();
+            originals(&storage, path, prepared.clone()).await;
+            let mut budgets = Vec::new();
+            loop {
+                let (attempt, status) = storage
+                    .check_import_state(caller(), path.into(), prepared.state_plan())
+                    .await
+                    .unwrap();
+                attempt.result.unwrap();
+                if status.2 {
+                    break;
+                }
+                step(&storage, path, prepared.clone()).await.result.unwrap();
+                budgets.push(changes.load(Ordering::SeqCst));
+            }
+            assert_eq!(budgets[0], 1000);
+            assert!(budgets.iter().sum::<u64>() > 1000);
+            assert!(budgets.iter().all(|v| *v <= 1000));
+            step(&storage, path, prepared.clone()).await.result.unwrap();
+            assert_eq!(changes.load(Ordering::SeqCst), 0);
+            storage.close().await.unwrap();
+            let conn = rusqlite::Connection::open_with_flags(
+                data.database_path(),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            assert_eq!(
+                conn.query_row("SELECT count(*) FROM retry_queue", [], |r| r
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                count
+            );
+            assert_eq!(
+                conn.query_row(
+                    "SELECT count(*) FROM counters WHERE name LIKE 'total:%' AND value=0",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+                if count == 999 { 2 } else { 9 }
+            );
+            assert_eq!(conn.query_row("SELECT count(*) FROM counters WHERE name LIKE 'total:%' AND value=9223372036854775807",[],|r|r.get::<_,i64>(0)).unwrap(),if count==999 {7}else{0});
+            eprintln!("state retries={count} physical commits={budgets:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn group_and_final_checkpoint_faults_roll_back_and_committed_prefix_drift_refuses() {
+        for fault in ["group", "final", "prefix"] {
+            let source = tempfile::tempdir().unwrap();
+            let prepared = prepared(source.path(), snapshot(), true).await;
+            let (_root, data) = crate::sqlite::test_data();
+            let data = Arc::new(data);
+            let changes = Arc::new(AtomicU64::new(0));
+            let mut storage = open(data.clone(), changes.clone());
+            let path = source.path().to_str().unwrap();
+            originals(&storage, path, prepared.clone()).await;
+            storage.close().await.unwrap();
+            let conn = rusqlite::Connection::open(data.database_path()).unwrap();
+            if fault == "group" {
+                conn.execute_batch("CREATE TRIGGER fail_state BEFORE INSERT ON import_manifest WHEN NEW.entity='state_task' BEGIN SELECT RAISE(ABORT,'state group fault'); END;").unwrap();
+            }
+            drop(conn);
+            storage = open(data.clone(), changes.clone());
+            if fault == "group" {
+                let before = dump(&data);
+                let attempt = step(&storage, path, prepared.clone()).await;
+                assert!(attempt.result.is_err());
+                assert_eq!(attempt.outcome, crate::sqlite::WriteOutcome::RolledBack);
+                assert_eq!(dump(&data), before);
+                storage.close().await.unwrap();
+                let conn = rusqlite::Connection::open(data.database_path()).unwrap();
+                conn.execute_batch("DROP TRIGGER fail_state").unwrap();
+                drop(conn);
+                storage = open(data.clone(), changes.clone());
+            }
+            step(&storage, path, prepared.clone()).await.result.unwrap();
+            if fault == "prefix" {
+                storage.close().await.unwrap();
+                let conn = rusqlite::Connection::open(data.database_path()).unwrap();
+                conn.execute_batch("UPDATE tasks SET revision=revision+1")
+                    .unwrap();
+                drop(conn);
+                storage = open(data.clone(), changes);
+                let before = dump(&data);
+                let (attempt, _) = storage
+                    .check_import_state(caller(), path.into(), prepared.state_plan())
+                    .await
+                    .unwrap();
+                assert!(attempt.result.is_err());
+                assert_eq!(dump(&data), before);
+                storage.close().await.unwrap();
+                continue;
+            }
+            step(&storage, path, prepared.clone()).await.result.unwrap();
+            storage.close().await.unwrap();
+            let conn = rusqlite::Connection::open(data.database_path()).unwrap();
+            if fault == "final" {
+                conn.execute_batch("CREATE TRIGGER fail_state BEFORE UPDATE ON daemon_config WHEN NEW.key='import-state:synthetic' BEGIN SELECT RAISE(ABORT,'state final fault'); END;").unwrap();
+            }
+            drop(conn);
+            storage = open(data.clone(), changes.clone());
+            if fault == "final" {
+                let before = dump(&data);
+                let attempt = step(&storage, path, prepared.clone()).await;
+                assert!(attempt.result.is_err());
+                assert_eq!(attempt.outcome, crate::sqlite::WriteOutcome::RolledBack);
+                assert_eq!(dump(&data), before);
+                storage.close().await.unwrap();
+                let conn = rusqlite::Connection::open(data.database_path()).unwrap();
+                conn.execute_batch("DROP TRIGGER fail_state").unwrap();
+                drop(conn);
+                storage = open(data.clone(), changes);
+            }
+            step(&storage, path, prepared.clone()).await.result.unwrap();
+            storage.close().await.unwrap();
         }
     }
 }

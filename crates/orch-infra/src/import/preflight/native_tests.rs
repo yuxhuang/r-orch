@@ -1151,3 +1151,65 @@ async fn retained_v1_999_projection_prefix_resumes_with_reserved_seal_capacity()
     );
     storage.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn state_source_pins_presence_original_metadata_size_and_descriptor_identity() {
+    use sha2::{Digest, Sha256};
+    for case in ["absent", "bytes", "size", "identity"] {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join(".orchestry")).unwrap();
+        let path = root.path().join(".orchestry/state.json");
+        let bytes =
+            br#"{"version":44,"pid":123,"started_at":"metadata","onboardingCompleted":false}"#;
+        if case != "absent" {
+            fs::write(&path, bytes).unwrap();
+        }
+        let prepared = prepare(
+            root.path().into(),
+            Options::default(),
+            Arc::new(SystemProbe),
+        )
+        .await
+        .unwrap();
+        assert!(!prepared.report.refused());
+        prepared.verify_state_source().unwrap();
+        let pin = &prepared.state_plan().source;
+        assert_eq!(pin.file.is_some(), case != "absent");
+        assert_eq!(
+            pin.bytes,
+            if case == "absent" {
+                0
+            } else {
+                bytes.len() as u64
+            }
+        );
+        assert_eq!(
+            pin.sha256,
+            format!(
+                "{:x}",
+                Sha256::digest(if case == "absent" {
+                    &[][..]
+                } else {
+                    &bytes[..]
+                })
+            )
+        );
+        match case {
+            "absent" => fs::write(&path, b"{}").unwrap(),
+            "bytes" => fs::write(
+                &path,
+                String::from_utf8(bytes.to_vec())
+                    .unwrap()
+                    .replace("44", "45"),
+            )
+            .unwrap(),
+            "size" => fs::write(&path, b"{}").unwrap(),
+            "identity" => {
+                fs::rename(&path, path.with_extension("old")).unwrap();
+                fs::write(&path, bytes).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        assert!(prepared.verify_state_source().is_err(), "{case}");
+    }
+}

@@ -163,8 +163,76 @@ pub struct PreparedImport {
     cancel: Arc<AtomicBool>,
     scratch: Option<Arc<std::fs::File>>,
     task_inventory: Vec<[u8; 32]>,
+    state: Arc<super::StatePlan>,
 }
 impl PreparedImport {
+    pub fn state_plan(&self) -> Arc<super::StatePlan> {
+        self.state.clone()
+    }
+
+    /// Recheck exact presence, descriptor identity, size and original bytes,
+    /// including ignored former-daemon metadata. Never hash the effective view.
+    pub fn verify_state_source(&self) -> Result<(), PreflightError> {
+        use crate::data_dir::confined::{ConfinedError, FileAccess};
+        use sha2::{Digest, Sha256};
+        self.verify_source()?;
+        let pin = &self.state.source;
+        if identity(&self.root)? != pin.root || identity(&self.orch)? != pin.directory {
+            return Err(PreflightError::Source(
+                "state directory identity changed".into(),
+            ));
+        }
+        match (
+            pin.file,
+            self.orch.open_file("state.json", FileAccess::Untrusted),
+        ) {
+            (None, Err(ConfinedError::Io(error)))
+                if error.kind() == std::io::ErrorKind::NotFound =>
+            {
+                Ok(())
+            }
+            (Some(expected), Ok(file))
+                if identity(&file)? == expected && file.metadata()?.len() == pin.bytes =>
+            {
+                let bytes = super::document::read_bounded(
+                    CancelableRead {
+                        inner: file,
+                        cancel: &self.cancel,
+                    },
+                    super::document::Limits::JSON.bytes,
+                )
+                .map_err(|_| PreflightError::Source("state source load refused".into()))?;
+                if format!("{:x}", Sha256::digest(&bytes)) == pin.sha256 {
+                    Ok(())
+                } else {
+                    Err(PreflightError::Source("state source bytes changed".into()))
+                }
+            }
+            _ => Err(PreflightError::Source(
+                "state source presence, identity or size changed".into(),
+            )),
+        }
+    }
+
+    pub fn load_state_group(&self, group: usize) -> Result<Vec<super::ImportRow>, PreflightError> {
+        self.verify_state_source()?;
+        self.state
+            .changes
+            .iter()
+            .filter(|change| change.group == group)
+            .map(|change| {
+                let index = self
+                    .native
+                    .iter()
+                    .position(|input| {
+                        native_kind(input.store) == change.kind && input.id == change.id
+                    })
+                    .ok_or_else(|| PreflightError::Source("state group source missing".into()))?;
+                self.load_row(self.templates.len() + index)
+            })
+            .collect()
+    }
+
     /// Full checked inventory, independent of the bounded report preview.
     pub fn inventory(&self) -> super::ImportInventory {
         use orch_core::store::EntityKind;
@@ -549,6 +617,7 @@ async fn prepare_inner(
             native,
             config,
             scratch,
+            state,
         } = check::run_on(&orch, &options, probe.as_ref())?;
         use sha2::{Digest, Sha256};
         let mut digest = Sha256::new();
@@ -579,7 +648,24 @@ async fn prepare_inner(
             }
             task_inventory.push(digest.clone().finalize().into());
         }
+        let mut state = state.unwrap_or_else(|| super::StatePlan {
+            source: super::StateSource {
+                root: (0, 0),
+                directory: (0, 0),
+                file: None,
+                bytes: 0,
+                sha256: String::new(),
+            },
+            changes: Vec::new(),
+            groups: 0,
+            retries: Vec::new(),
+            totals: std::array::from_fn(|_| (String::new(), 0)),
+            onboarding: false,
+            onboarding_position: 1,
+        });
+        state.source.root = identity(&root)?;
         Ok(PreparedImport {
+            state: Arc::new(state),
             task_inventory,
             report,
             orch,

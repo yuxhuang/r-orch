@@ -512,6 +512,28 @@ fn entry(run: &str, pid: u64) -> serde_json::Value {
            "started_at": "2025-01-01T00:00:00.000Z", "last_event_at": "2025-01-01T00:00:00.000Z"})
 }
 
+fn running_source(src: &Src, entries: &[serde_json::Value]) {
+    for entry in entries {
+        let task = entry["task_id"].as_str().unwrap();
+        let id = entry["run_id"].as_str().unwrap();
+        src.task(task);
+        let mut agent = orch_core::test_support::make_agent();
+        agent.id = "agt_a".into();
+        agent.current_task = None;
+        agent.config.approval_policy = Some(orch_domain::ApprovalPolicy::Manual);
+        src.put("agents/agt_a.yml", serde_json::to_string(&agent).unwrap());
+        let mut run = orch_core::test_support::make_run();
+        run.id = id.into();
+        run.task_id = task.into();
+        run.agent_id = "agt_a".into();
+        src.put(
+            &format!("runs/{id}.json"),
+            serde_json::to_string(&run).unwrap(),
+        );
+    }
+    src.put("state.json", running(entries));
+}
+
 fn remote_entry(run: &str) -> serde_json::Value {
     let mut e = entry(run, 0);
     e["remote"] = json!({"alias": "peer-a", "exec_key": "k"});
@@ -539,14 +561,14 @@ impl ProcessProbe for Table {
 async fn a_pid_of_0_or_1_or_over_the_range_is_never_passed_to_a_group_test() {
     let table = Arc::new(Table::default());
     let src = Src::new();
-    src.put(
-        "state.json",
-        running(&[
-            entry("zero", 0),
-            entry("one", 1),
-            entry("big", 2_147_483_648),
-            entry("max", u64::from(u32::MAX)),
-        ]),
+    running_source(
+        &src,
+        &[
+            entry("run_zero", 0),
+            entry("run_one", 1),
+            entry("run_big", 2_147_483_648),
+            entry("run_max", u64::from(u32::MAX)),
+        ],
     );
     let report = run_with(&src, Options::default(), table.clone()).await;
     assert!(!report.refused(), "{:?}", report.refusals);
@@ -559,7 +581,7 @@ async fn refuses_every_remote_entry_whatever_the_peer_registry_says() {
     let src = Src::new();
     // A registry that names the peer, one that does not, and one that is unreadable.
     src.put("remotes.yml", "peers: {peer-a: {}}\n");
-    src.put("state.json", running(&[remote_entry("r1")]));
+    src.put("state.json", running(&[remote_entry("run_r1")]));
     for registry in [Some("peers: {}\n"), Some("{{{ unreadable"), None] {
         match registry {
             Some(text) => src.put("remotes.yml", text),
@@ -570,7 +592,7 @@ async fn refuses_every_remote_entry_whatever_the_peer_registry_says() {
         assert!(
             report.refusals.listed[0]
                 .detail
-                .contains("peer peer-a; run r1")
+                .contains("peer peer-a; run run_r1")
         );
     }
 }
@@ -578,10 +600,7 @@ async fn refuses_every_remote_entry_whatever_the_peer_registry_says() {
 #[tokio::test(flavor = "multi_thread")]
 async fn assume_stopped_closes_only_the_named_run() {
     let src = Src::new();
-    src.put(
-        "state.json",
-        running(&[remote_entry("r1"), entry("r2", 4242)]),
-    );
+    running_source(&src, &[remote_entry("run_r1"), entry("run_r2", 4242)]);
     let table = Arc::new(Table {
         live: vec![],
         ..Table::default()
@@ -591,33 +610,33 @@ async fn assume_stopped_closes_only_the_named_run() {
         ..Options::default()
     };
     // The remote run alone is named: it passes; the other has no process and passes too.
-    let report = run_with(&src, options(&["r1"]), table.clone()).await;
+    let report = run_with(&src, options(&["run_r1"]), table.clone()).await;
     assert!(!report.refused(), "{:?}", report.refusals);
-    assert_eq!(report.assumed_stopped, ["r1"]);
+    assert_eq!(report.assumed_stopped, ["run_r1"]);
     assert_eq!(report.counts.in_flight_to_close, 2);
     // Naming a different run leaves the remote one refused.
-    let report = run_with(&src, options(&["r2"]), table).await;
+    let report = run_with(&src, options(&["run_r2"]), table).await;
     assert_eq!(refusals(&report), [("state.json", "in_flight_remote")]);
-    assert_eq!(report.assumed_stopped, ["r2"]);
+    assert_eq!(report.assumed_stopped, ["run_r2"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_named_run_whose_pid_or_group_exists_needs_confirmation() {
     let src = Src::new();
-    src.put("state.json", running(&[entry("r1", 4242)]));
+    running_source(&src, &[entry("run_r1", 4242)]);
     let table = Arc::new(Table {
         live: vec![4242],
         ..Table::default()
     });
     let options = Options {
-        assume_stopped: ["r1".to_owned()].into(),
+        assume_stopped: ["run_r1".to_owned()].into(),
         ..Options::default()
     };
     let report = run_with(&src, options, table).await;
     assert!(!report.refused(), "{:?}", report.refusals);
     assert_eq!(report.confirmations.len(), 1);
     let c = &report.confirmations[0];
-    assert_eq!((c.run_id.as_str(), c.pid), ("r1", 4242));
+    assert_eq!((c.run_id.as_str(), c.pid), ("run_r1", 4242));
     assert_eq!(c.found, "the process and its process group were found");
 }
 
@@ -643,7 +662,10 @@ async fn the_liveness_check_sends_no_signal() {
         ..Table::default()
     });
     let src = Src::new();
-    src.put("state.json", running(&[entry("r1", 4242), entry("r2", 77)]));
+    src.put(
+        "state.json",
+        running(&[entry("run_r1", 4242), entry("run_r2", 77)]),
+    );
     run_with(&src, Options::default(), table.clone()).await;
     // The trait has two methods and both are existence tests; a call is all that is seen.
     assert_eq!(
@@ -676,7 +698,7 @@ async fn a_running_set_the_legacy_reader_would_drop_is_not_read_as_empty() {
 async fn in_flight_facts_survive_long_and_hostile_ids_and_are_escaped_once() {
     let src = Src::new();
     let long = "r".repeat(400);
-    let mut hostile = entry("r1", 4242);
+    let mut hostile = entry("run_r1", 4242);
     hostile["run_id"] = json!(format!("a\\b\n{long}"));
     hostile["task_id"] = json!("t".repeat(400));
     src.put("state.json", running(&[hostile]));
@@ -932,12 +954,14 @@ async fn offline_load_refuses_a_replaced_guard_and_cancellation() {
 async fn required_confirmations_and_assumed_stopped_are_not_truncated_at_the_finding_cap() {
     let src = Src::new();
     let count = REPORT_LIMIT + 1;
-    let local: Vec<_> = (0..count).map(|i| entry(&format!("r{i}"), 4242)).collect();
+    let local: Vec<_> = (0..count)
+        .map(|i| entry(&format!("run_r{i}"), 4242))
+        .collect();
     let options = || Options {
-        assume_stopped: (0..count).map(|i| format!("r{i}")).collect(),
+        assume_stopped: (0..count).map(|i| format!("run_r{i}")).collect(),
         ..Options::default()
     };
-    src.put("state.json", running(&local));
+    running_source(&src, &local);
     let report = run_with(
         &src,
         options(),
@@ -960,7 +984,7 @@ async fn required_confirmations_and_assumed_stopped_are_not_truncated_at_the_fin
         "state.json",
         running(
             &(0..count)
-                .map(|i| remote_entry(&format!("r{i}")))
+                .map(|i| remote_entry(&format!("run_r{i}")))
                 .collect::<Vec<_>>(),
         ),
     );
@@ -980,7 +1004,7 @@ async fn required_confirmations_and_assumed_stopped_are_not_truncated_at_the_fin
 #[tokio::test(flavor = "multi_thread")]
 async fn remote_in_flight_facts_survive_long_and_hostile_aliases_and_ids() {
     let src = Src::new();
-    let mut remote = remote_entry("r1");
+    let mut remote = remote_entry("run_r1");
     remote["remote"]["alias"] = json!(format!("peer\n\u{1b}{}", "a".repeat(400)));
     remote["run_id"] = json!(format!("run\n{}", "r".repeat(400)));
     remote["task_id"] = json!(format!("task\u{1b}{}", "t".repeat(400)));
