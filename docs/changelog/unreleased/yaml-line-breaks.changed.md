@@ -1,0 +1,1 @@
+The shared, strict and organization-template YAML readers now read a raw NEL (U+0085) as a line break the way orch 1.0 does, read a raw LS or PS (U+2028, U+2029) inside a quoted or block scalar value as 1.0 does, and refuse every other raw LS or PS as `line_break`.

@@ -6,6 +6,16 @@ use saphyr_parser::{Event, Span};
 #[cfg(test)]
 mod budget_tests;
 mod decode;
+mod line_breaks;
+#[cfg(test)]
+mod line_separator_tests;
+mod line_separators;
+pub use line_breaks::{canonical_line_breaks, has_line_separator};
+pub use line_separators::{
+    ALLOWANCE_FIXED_BYTES, ALLOWANCE_PER_SOURCE_BYTE, FRAMES_MAX, Ledger as SeparatorLedger,
+    MEMORY_RULE as LINE_BREAK_MEMORY_RULE, PARSER_BYTES_PER_SOURCE_BYTE, PARSER_FIXED_BYTES,
+    RULE as LINE_BREAK_RULE, Term as SeparatorTerm, parser_bytes, scalar_bytes,
+};
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 
@@ -937,6 +947,37 @@ fn fault_error(path: &Path, fault: &AnchorFault) -> Error {
 /// repetition limit rejects them, though it spends seconds doing so.
 pub const MAX_YAML_ALIASES: usize = 64;
 
+/// The words of a refusal to read a raw LS or PS, which carry the named rule and quote nothing
+/// from the document.
+pub const SEPARATOR_REFUSAL: &str = "rule line_break: a raw line separator (U+2028) or paragraph \
+     separator (U+2029) cannot be read exactly as orch 1.0 reads it; write it as the escape \\L or \
+     \\P in a double-quoted scalar, or remove it";
+
+fn separator_error(path: &Path, refusal: BudgetRefusal) -> Error {
+    let message = if refusal.rule == LINE_BREAK_RULE {
+        format!("{}: {SEPARATOR_REFUSAL}", path.display())
+    } else {
+        format!(
+            "{} is over the live-byte allowance for reading a raw LS, PS or NEL: {refusal}",
+            path.display()
+        )
+    };
+    Error::serde(message, path, refusal)
+}
+
+/// The text a preliminary walk reads for `text`: each raw NEL as the LF libyaml reads it as,
+/// borrowed if there is none. A raw LS or PS is not touched; the reader's own parse corrects or
+/// refuses it. `source` is the length of the bytes the caller handed over. Charged to `ledger`, before
+/// each is made, as the source, its one canonical copy and the safe parser the walk makes next;
+/// the walk ends them with [`SeparatorLedger::end_walk`] when it drops the text and the parser.
+pub fn walk_text<'t>(
+    source: usize,
+    text: &'t str,
+    ledger: &mut SeparatorLedger,
+) -> std::result::Result<std::borrow::Cow<'t, str>, BudgetRefusal> {
+    line_separators::walk_text(source, text, ledger)
+}
+
 /// Parse an in-memory YAML document with the same size, alias and expanded-node
 /// guards as file reads, resolving merge keys. `path` labels errors; no file is read.
 pub async fn parse_yaml_bytes(path: &Path, content: &[u8]) -> Result<serde_yaml_ng::Value> {
@@ -950,6 +991,22 @@ pub async fn parse_yaml_bytes_with(
     path: &Path,
     content: &[u8],
     limits: &YamlLimits,
+) -> Result<serde_yaml_ng::Value> {
+    // The allowance is the worst the correction can hold for a text this long, not for the longest
+    // the reader would take.
+    let mut scratch = SeparatorLedger::for_source(content.len());
+    #[cfg(test)]
+    line_separator_tests::note_default_ledger(&scratch);
+    parse_yaml_bytes_scratch(path, content, limits, &mut scratch).await
+}
+
+/// [`parse_yaml_bytes_with`] with the ledger that charges the raw NEL, LS and PS correction, so a
+/// test can give it any allowance and read what it held.
+pub async fn parse_yaml_bytes_scratch(
+    path: &Path,
+    content: &[u8],
+    limits: &YamlLimits,
+    scratch: &mut SeparatorLedger,
 ) -> Result<serde_yaml_ng::Value> {
     // Source size and a non-expanding event fold precede construction. The
     // constructor uses that same safe parser and separately budgets its arena
@@ -970,15 +1027,18 @@ pub async fn parse_yaml_bytes_with(
             },
         ));
     }
-    let content = std::str::from_utf8(content)
-        .map_err(|err| {
-            Error::io(
-                format!("read {}", path.display()),
-                path,
-                std::io::Error::new(std::io::ErrorKind::InvalidData, err),
-            )
-        })?
-        .to_owned();
+    // One owned copy, with raw NEL read as the LF libyaml reads it as and a raw LS or PS read as
+    // libyaml reads it, or refused ([`line_separators`]). The size limit above was checked on the
+    // bytes as they arrived; nothing below sees the NEL, the LS or the PS.
+    let text = std::str::from_utf8(content).map_err(|err| {
+        Error::io(
+            format!("read {}", path.display()),
+            path,
+            std::io::Error::new(std::io::ErrorKind::InvalidData, err),
+        )
+    })?;
+    let content = line_separators::read_text(text, limits.depth, scratch)
+        .map_err(|refusal| separator_error(path, refusal))?;
     // Keep the preliminary check: it refuses expansions before building the
     // temporary arena. Its state is dropped before the blocking constructor.
     guard_yaml(path, &content, limits)?;
@@ -1021,6 +1081,22 @@ pub async fn parse_yaml_bytes_with(
 /// Strict definition documents add JSON compatibility to the legacy guarded
 /// parser, without changing legacy config/entity reads.
 pub async fn parse_definition_yaml_bytes(path: &Path, content: &[u8]) -> Result<serde_json::Value> {
+    let mut walk = SeparatorLedger::for_source(content.len());
+    let mut read = SeparatorLedger::for_source(content.len());
+    #[cfg(test)]
+    line_separator_tests::note_default_ledger(&walk);
+    parse_definition_yaml_bytes_scratch(path, content, &mut walk, &mut read).await
+}
+
+/// [`parse_definition_yaml_bytes`] with the ledger of its preliminary walk and the ledger of the
+/// shared read that follows (the two are never live together), so a test can give either any
+/// allowance and read what it held.
+pub async fn parse_definition_yaml_bytes_scratch(
+    path: &Path,
+    content: &[u8],
+    walk: &mut SeparatorLedger,
+    read: &mut SeparatorLedger,
+) -> Result<serde_json::Value> {
     use saphyr_parser::{Event, Parser};
     let invalid = |reason: &str| Error::invalid_arguments(format!("{}: {reason}", path.display()));
     if content.len() > MAX_YAML_READ_SIZE {
@@ -1032,16 +1108,38 @@ pub async fn parse_definition_yaml_bytes(path: &Path, content: &[u8]) -> Result<
     // before the decoder below builds anything: a strict read does not hold a table
     // sized by the document across the value it goes on to build.
     {
+        // The same NEL-as-LF text the guarded parse below reads, so the two walks cannot
+        // see different line structure. A NEL makes this an owned copy of at most the
+        // source's size; it is a ledger term of its own ([`canonical_line_breaks`]) and
+        // ends with this block, so it is never held beside the guarded parse's copy. A raw
+        // LS or PS is left as it stands: the walk reads the same events either way, and the
+        // guarded parse below corrects it or refuses it.
+        let text = walk_text(content.len(), text, walk)
+            .map_err(|refusal| invalid(&refusal.to_string()))?;
+        let text = text.as_ref();
         let mut depth = 0usize;
         let mut documents = 0usize;
         // The guarded parse below refuses a repeated anchor name too; checking here
         // as well lets the refusal say so instead of the generic message that follows.
         let mut names = AnchorNames::new(text);
+        // A text that holds a raw LS or PS and does not parse is refused by name: the parse
+        // may be failing at the very break libyaml reads and the safe parser does not.
+        let separator = has_line_separator(text);
         for event in Parser::new_from_str(text) {
-            let (event, span) = event.map_err(|_| invalid("invalid YAML document"))?;
-            names
-                .observe(&event, span)
-                .map_err(|fault| invalid(&fault.to_string()))?;
+            let (event, span) = event.map_err(|_| {
+                invalid(if separator {
+                    SEPARATOR_REFUSAL
+                } else {
+                    "invalid YAML document"
+                })
+            })?;
+            names.observe(&event, span).map_err(|fault| {
+                if separator {
+                    invalid(SEPARATOR_REFUSAL)
+                } else {
+                    invalid(&fault.to_string())
+                }
+            })?;
             match event {
                 Event::DocumentStart(_) => {
                     documents += 1;
@@ -1066,10 +1164,13 @@ pub async fn parse_definition_yaml_bytes(path: &Path, content: &[u8]) -> Result<
             }
         }
     }
-    let value = parse_yaml_bytes_with(path, content, &YamlLimits::STRICT)
+    // The walk's copy, parser and name table are gone: the shared read below charges its own.
+    walk.end_walk();
+    let value = parse_yaml_bytes_scratch(path, content, &YamlLimits::STRICT, read)
         .await
         .map_err(|err| match &err {
             Error::Serde { source, .. } => match source.downcast_ref::<BudgetRefusal>() {
+                Some(refusal) if refusal.rule == LINE_BREAK_RULE => invalid(SEPARATOR_REFUSAL),
                 Some(refusal) => invalid(&format!(
                     "invalid YAML (check duplicate keys and alias/node limits): budget {refusal}"
                 )),
