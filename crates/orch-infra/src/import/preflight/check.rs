@@ -242,22 +242,24 @@ pub(super) fn run(
         }
         Err(e) => return Err(source_error(e)),
     };
-    Ok(run_on(&orch, options, probe)?.0)
+    let mut options = options.clone();
+    options.scratch_exclusions.push(project.canonicalize()?);
+    Ok(run_on(&orch, &options, probe)?.report)
+}
+
+pub(super) struct CheckedSources {
+    pub(super) report: Report,
+    pub(super) templates: Vec<super::TemplateSource>,
+    pub(super) native: Vec<super::NativeSource>,
+    pub(super) config: super::ConfigSource,
+    pub(super) scratch: Option<std::sync::Arc<File>>,
 }
 
 pub(super) fn run_on(
     orch: &ConfinedDir,
     options: &Options,
     probe: &dyn ProcessProbe,
-) -> Result<
-    (
-        Report,
-        Vec<super::TemplateSource>,
-        Vec<super::NativeSource>,
-        super::ConfigSource,
-    ),
-    PreflightError,
-> {
+) -> Result<CheckedSources, PreflightError> {
     // The guarded legacy YAML reader parks its parse on a blocking thread and awaits it.
     // This thread is itself a worker of the caller's blocking pool, so a pool of one would
     // wait for itself. The decode therefore runs on a runtime of its own, whose blocking
@@ -276,16 +278,36 @@ pub(super) fn run_on(
         inherited_agent_policy: false,
         templates: Vec::new(),
         native: Vec::new(),
+        run_plan: crate::import::run_plan::Planner::new(options.scratch_exclusions.clone()),
         config: super::ConfigSource::default(),
     };
     if let Some(plan) = check.plan(orch)? {
         check.examine(orch, plan)?;
     }
+    let runs = check.run_plan.finish()?;
+    check.report.counts.uncounted_runs =
+        runs.iter().filter(|v| v.metadata.attempt.is_none()).count() as u64;
+    // Planner descriptors and retained Run sources are admitted together in
+    // filename order after the exact own-ID check. Transfer by that checked
+    // source position; do not retain a second corpus of identity strings.
+    let mut runs = runs.into_iter();
+    for input in &mut check.native {
+        if input.store == "runs" {
+            input.run = runs.next();
+        }
+    }
+    debug_assert!(runs.next().is_none());
     check.report.counts.entries = check.listed;
     check
         .native
         .sort_by_key(|input| (input.store, input.position));
-    Ok((check.report, check.templates, check.native, check.config))
+    Ok(CheckedSources {
+        report: check.report,
+        templates: check.templates,
+        native: check.native,
+        config: check.config,
+        scratch: check.run_plan.file(),
+    })
 }
 
 pub(super) struct Check<'a> {
@@ -296,6 +318,7 @@ pub(super) struct Check<'a> {
     listed: u64,
     templates: Vec<super::TemplateSource>,
     native: Vec<super::NativeSource>,
+    run_plan: crate::import::run_plan::Planner,
     config: super::ConfigSource,
     /// One fold key for each task id of the listing (R117): fold key to the id.
     tasks: BTreeMap<Vec<u8>, Vec<u8>>,
@@ -721,12 +744,13 @@ impl Check<'_> {
                                             .expect("validated stem"),
                                         hash: value.1,
                                         position,
+                                        run: None,
                                     });
                                 }
                             }
                             None => self.index_invalid_file(index, stem),
                         }
-                    } else if store == Store::Teams
+                    } else if matches!(store, Store::Teams | Store::Runs)
                         && let Some(value) = value
                     {
                         // Teams have no index. Keep the listing's filename-byte
@@ -737,6 +761,7 @@ impl Check<'_> {
                             id: String::from_utf8(stem.to_vec()).expect("validated stem"),
                             hash: value.1,
                             position: file_position as u64,
+                            run: None,
                         });
                     }
                 }
@@ -815,7 +840,17 @@ impl Check<'_> {
                 .ok()
                 .and_then(|v| serde_json::value::to_raw_value(&v).ok());
             let own = match store {
-                Store::Tasks => serde_yaml_ng::from_value::<orch_domain::Task>(value).map(|d| d.id),
+                Store::Tasks => {
+                    let task = serde_yaml_ng::from_value::<orch_domain::Task>(value);
+                    if let Ok(d) = &task
+                        && d.id.as_bytes() == stem
+                        && let Some(branch) =
+                            d.proof.as_ref().and_then(|proof| proof.branch.as_ref())
+                    {
+                        self.run_plan.branch(&d.id, branch)?;
+                    }
+                    task.map(|d| d.id)
+                }
                 Store::Agents => serde_yaml_ng::from_value::<orch_domain::Agent>(value).map(|d| {
                     agent_policy = Some(d.config.approval_policy);
                     d.id
@@ -839,7 +874,22 @@ impl Check<'_> {
                     serde_json::from_slice::<orch_core::storage::ContextEntry>(&bytes)
                         .map(|d| d.key)
                 }
-                Store::Runs => serde_json::from_slice::<orch_domain::Run>(&bytes).map(|d| d.id),
+                Store::Runs => match crate::import::legacy_run::decode(&bytes) {
+                    Ok((run, discarded)) => {
+                        if discarded {
+                            self.note(path, "legacy_run_process_start", None,
+                                "ignored legacy-unknown process_start; source identity grants no process authority");
+                        }
+                        if run.id.as_bytes() == stem {
+                            self.run_plan.run(&run)?;
+                        }
+                        Ok(run.id)
+                    }
+                    Err(refusal) => {
+                        self.refusal(path, refusal);
+                        return Ok(None);
+                    }
+                },
                 _ => unreachable!("JSON store"),
             }
             .map_err(|e| e.to_string());

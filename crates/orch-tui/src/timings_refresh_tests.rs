@@ -127,6 +127,7 @@ fn live_run() -> orch_domain::Run {
         workspace_path: String::new(),
         prompt: String::new(),
         pid: None,
+        process_start: None,
         error: None,
         error_kind: None,
         tokens: None,

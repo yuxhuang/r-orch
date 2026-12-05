@@ -381,7 +381,14 @@ fn slots(family: Family, value: &Value) -> Result<Vec<String>> {
                 "workspace_path",
                 "prompt",
             ],
-            &["finished_at", "pid", "error", "error_kind", "tokens"],
+            &[
+                "finished_at",
+                "pid",
+                "process_start",
+                "error",
+                "error_kind",
+                "tokens",
+            ],
         ),
     };
     let root = object(value, "", required, optional)?;
@@ -390,6 +397,14 @@ fn slots(family: Family, value: &Value) -> Result<Vec<String>> {
         let path = format!("/{key}");
         match key.as_str() {
             "autonomous" | "attempt" | "pid" => (),
+            "process_start" if family == Family::Run => {
+                let text = value
+                    .as_str()
+                    .ok_or_else(|| invalid("process start type", &path))?;
+                if !root.contains_key("pid") || !orch_domain::run::is_valid_process_start(text) {
+                    return Err(invalid("process start identity", &path));
+                }
+            }
             "capabilities" | "task_pool" => list(value, &path, &mut slots)?,
             "config" if family == Family::Agent => {
                 let config = object(
@@ -2578,6 +2593,7 @@ mod tests {
             r.id = format!("r{i}");
             r.workspace_path = path;
             r.pid = Some(u32::MAX);
+            r.process_start = Some("é".repeat(128));
             r.attempt = u32::MAX;
             r.tokens=serde_json::from_value(json!({"input":i64::MAX,"output":i64::MAX as u64+1,"reasoning":u64::MAX,"cache_read":0,"cache_write":u64::MAX,"total":99})).ok();
             let saved = sql.create(Entity::Run(Box::new(r.clone()))).unwrap();
@@ -2592,6 +2608,7 @@ mod tests {
             assert!(local_json.len() <= 65536);
             let local: Value = serde_json::from_str(&local_json).unwrap();
             assert_eq!(local["pid"], u32::MAX);
+            assert_eq!(local["process_start"], "é".repeat(128));
             assert_eq!(local.get("workspace_path").is_some(), i == 0);
             assert_eq!(usage_observations(&tx, &r.id), [None; 5]);
             assert_eq!(total, 99);
@@ -3386,6 +3403,9 @@ fn local(run: &Run) -> NativeResult<String> {
     let mut map = Map::new();
     if let Some(pid) = run.pid {
         map.insert("pid".into(), pid.into());
+    }
+    if let Some(text) = &run.process_start {
+        map.insert("process_start".into(), text.clone().into());
     }
     if run.workspace_path.len() <= INLINE_TEXT_MAX_BYTES {
         map.insert("workspace_path".into(), run.workspace_path.clone().into());
@@ -4315,9 +4335,19 @@ impl<'a, 'conn> NativeSql<'a, 'conn> {
 
     // Full UTF-8 bytes, rather than a digest alone, make these namespaces
     // injective even for literal digest-looking ids and indirect task ids.
-    fn allocation_key(task: &str, kind: &str) -> String {
-        let bytes: String = task.bytes().map(|b| format!("{b:02x}")).collect();
-        format!("claimed_run:{kind}:{}:{bytes}", key(task).0)
+    pub(crate) fn allocation_key(task: &str, kind: &str) -> String {
+        use std::fmt::Write as _;
+
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        // Both identity forms are one digit; reserve the complete full-byte key.
+        let mut result = String::with_capacity(15 + kind.len() + task.len() * 2);
+        write!(result, "claimed_run:{kind}:{}:", key(task).0)
+            .expect("writing to String cannot fail");
+        for byte in task.bytes() {
+            result.push(char::from(HEX[usize::from(byte >> 4)]));
+            result.push(char::from(HEX[usize::from(byte & 0x0f)]));
+        }
+        result
     }
 
     fn bind_claim(&self, run: &Run, lease: &orch_core::store::leases::Lease) -> NativeResult<()> {

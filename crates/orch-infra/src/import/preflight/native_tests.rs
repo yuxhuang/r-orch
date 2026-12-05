@@ -315,3 +315,56 @@ async fn teams_retain_every_filename_rank_and_recheck_hash_and_cancellation() {
         Err(PreflightError::Cancelled)
     ));
 }
+
+#[tokio::test]
+async fn run_inventory_reloads_legacy_identity_only_after_original_hash_check() {
+    use sha2::{Digest, Sha256};
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join(".orchestry/runs");
+    fs::create_dir_all(&dir).unwrap();
+    for identity in [
+        serde_json::json!(123),
+        serde_json::json!("linux:boot:123"),
+        serde_json::json!({"pid":123}),
+    ] {
+        let value = serde_json::json!({"id":"run_a","task_id":"missing","agent_id":"missing", "attempt":0,
+            "status":"succeeded","started_at":"opaque","workspace_path":"/never/open","prompt":"exact é", "pid":123,
+            "process_start":identity,"tokens":{"input":0,"output":0,"reasoning":0,"total":18446744073709551615u64,"cache_read":0,"cache_write":0}});
+        let bytes = serde_json::to_vec(&value).unwrap();
+        fs::write(dir.join("run_a.json"), &bytes).unwrap();
+        let prepared = Arc::new(
+            prepare(
+                root.path().into(),
+                Options::default(),
+                Arc::new(SystemProbe),
+            )
+            .await
+            .unwrap(),
+        );
+        assert!(!prepared.report.refused());
+        assert!(
+            prepared
+                .inventory()
+                .contains_key(&(EntityKind::Run, "run_a".into())),
+            "Run must be in retained inventory"
+        );
+        let row = load(prepared.clone(), 0).await.unwrap();
+        assert_eq!(row.source_sha256, format!("{:x}", Sha256::digest(&bytes)));
+        let Entity::Run(run) = row.entity else {
+            panic!("Run row")
+        };
+        assert_eq!(run.process_start, None);
+        assert_eq!(run.tokens.unwrap().total, u64::MAX);
+        let mut changed = value;
+        changed["process_start"] = serde_json::json!(false);
+        fs::write(
+            dir.join("run_a.json"),
+            serde_json::to_vec(&changed).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            load(prepared, 0).await.is_err(),
+            "ignored fields still participate in source hash"
+        );
+    }
+}

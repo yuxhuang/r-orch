@@ -1,5 +1,6 @@
 //! The check that comes before every write of `orch import` (spec R112): one read-only
-//! pass over a 1.0 source that does everything a dry run does and writes nothing.
+//! pass over a 1.0 source that does everything a dry run does. The dated native
+//! Run planner exception permits private anonymous scratch, never source writes.
 //!
 //! The source is opened once, without following a link, and read only through the
 //! confined-directory module by names that a listing gave (R103). Every document is
@@ -24,7 +25,7 @@
 //!
 //! Left to the slices that wire what they depend on, and listed here so that nothing
 //! reads this module as a finished importer:
-//! - nothing is written: no database, no blob, no `.orch-project`, no resume.
+//! - preflight creates no destination database, blob, pointer or resume record.
 //! - the offline daemon facade retains this check for its bounded template writer;
 //!   config and indexed-family loading now share that guard. Full import completion
 //!   and final integrated #146/#192 qualification remain separate obligations.
@@ -54,12 +55,16 @@ pub struct Options {
     pub assume_stopped: BTreeSet<String>,
     /// Set from outside to stop the check between reads.
     pub cancel: Arc<AtomicBool>,
+    /// Canonical destination boundaries excluded from anonymous planner scratch.
+    /// The source/project boundary is always added by this module.
+    pub scratch_exclusions: Vec<PathBuf>,
 }
 
 impl Default for Options {
     fn default() -> Self {
         Self {
             entry_limit: ENTRY_LIMIT,
+            scratch_exclusions: Vec::new(),
             assume_stopped: BTreeSet::new(),
             cancel: Arc::new(AtomicBool::new(false)),
         }
@@ -80,8 +85,8 @@ pub enum PreflightError {
 }
 
 /// Runs the whole-source check of the 1.0 project directory `project` on a blocking
-/// thread. It creates, changes and removes nothing, and opens no path built from a
-/// value inside a document.
+/// thread. It never changes the source and opens no path built from a document
+/// value. Native Run planning may use the admitted anonymous scratch handle.
 pub async fn preflight(
     project: PathBuf,
     options: Options,
@@ -109,6 +114,7 @@ struct NativeSource {
     id: String,
     hash: String,
     position: u64,
+    run: Option<super::run_plan::Planned>,
 }
 
 struct TemplateSource {
@@ -128,6 +134,7 @@ pub struct PreparedImport {
     native: Vec<NativeSource>,
     config: ConfigSource,
     cancel: Arc<AtomicBool>,
+    scratch: Option<Arc<std::fs::File>>,
 }
 impl PreparedImport {
     /// Full checked inventory, independent of the bounded report preview.
@@ -226,6 +233,7 @@ impl PreparedImport {
             return Ok(super::ImportRow {
                 entity: Entity::Config(row.clone()),
                 source_sha256: self.config_hash(),
+                run: None,
             });
         }
         let input = self
@@ -270,6 +278,7 @@ impl PreparedImport {
             "teams" => runtime
                 .block_on(decode_yaml(&bytes, limits))
                 .map(|v| Entity::Team(Box::new(v))),
+            "runs" => super::legacy_run::decode(&bytes).map(|(v, _)| Entity::Run(Box::new(v))),
             "messages" => decode_json(&bytes, limits).map(|v| Entity::Message(Box::new(v))),
             "context" => decode_json(&bytes, limits).map(Entity::Context),
             _ => unreachable!("native source family"),
@@ -281,9 +290,26 @@ impl PreparedImport {
         if self.cancel.load(Ordering::Relaxed) {
             return Err(PreflightError::Cancelled);
         }
+        let run = input
+            .run
+            .as_ref()
+            .map(|planned| {
+                let mut metadata = planned.metadata.clone();
+                if let Some(branch) = planned.branch {
+                    metadata.branch = Some(super::run_plan::read_text(
+                        self.scratch
+                            .as_ref()
+                            .ok_or_else(|| std::io::Error::other("missing planner scratch"))?,
+                        branch,
+                    )?);
+                }
+                Ok::<_, std::io::Error>(metadata)
+            })
+            .transpose()?;
         Ok(super::ImportRow {
             entity,
             source_sha256: hash,
+            run,
         })
     }
 
@@ -383,6 +409,7 @@ impl PreparedImport {
                 body,
             }),
             source_sha256: hash,
+            run: None,
         })
     }
 }
@@ -426,7 +453,15 @@ async fn prepare_inner(
         } else {
             None
         };
-        let (report, templates, native, config) = check::run_on(&orch, &options, probe.as_ref())?;
+        let mut options = options;
+        options.scratch_exclusions.push(project.canonicalize()?);
+        let check::CheckedSources {
+            report,
+            templates,
+            native,
+            config,
+            scratch,
+        } = check::run_on(&orch, &options, probe.as_ref())?;
         Ok(PreparedImport {
             report,
             orch,
@@ -437,6 +472,7 @@ async fn prepare_inner(
             native,
             config,
             cancel: options.cancel,
+            scratch,
         })
     })
     .await
@@ -450,6 +486,7 @@ fn native_kind(store: &str) -> orch_core::store::EntityKind {
         "agents" => EntityKind::Agent,
         "goals" => EntityKind::Goal,
         "teams" => EntityKind::Team,
+        "runs" => EntityKind::Run,
         "messages" => EntityKind::Message,
         "context" => EntityKind::Context,
         _ => unreachable!("native source family"),

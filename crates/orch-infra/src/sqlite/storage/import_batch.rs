@@ -125,6 +125,7 @@ impl Unit<'_, '_> {
                     "agent" => EntityKind::Agent,
                     "goal" => EntityKind::Goal,
                     "team" => EntityKind::Team,
+                    "run" => EntityKind::Run,
                     "message" => EntityKind::Message,
                     "context" => EntityKind::Context,
                     "config" => EntityKind::Config,
@@ -191,6 +192,23 @@ impl Unit<'_, '_> {
                 let previous: Option<String> = self.tx.query_row(
                     "SELECT source_sha256 FROM import_manifest WHERE project_id=?1 AND entity=?2 AND entity_id=?3",
                     params![project, family, id], |r| r.get(0)).optional()?;
+                let run = match (&row.entity, &row.run) {
+                    (Entity::Run(run), Some(metadata)) => {
+                        if metadata.number == 0
+                            || metadata.number >= i64::MAX as u64
+                            || metadata.position == 0
+                            || metadata.position > i64::MAX as u64
+                            || metadata.attempt.is_some_and(|n| n != run.attempt)
+                        {
+                            return Err(backend("invalid imported Run bootstrap").into());
+                        }
+                        Some((run.as_ref(), metadata, self.import_run_watermarks(run)?))
+                    }
+                    (Entity::Run(_), None) | (_, Some(_)) => {
+                        return Err(backend("missing or misplaced Run bootstrap").into());
+                    }
+                    (_, None) => None,
+                };
                 if let Some(hash) = previous {
                     let native = self.get(row.entity.kind(), &id)?;
                     if hash != row.source_sha256 || native.is_none_or(|r| r.entity != row.entity) {
@@ -199,12 +217,40 @@ impl Unit<'_, '_> {
                         )
                         .into());
                     }
+                    if let Some((run, metadata, _)) = &run {
+                        self.check_import_run(run, metadata)?;
+                    }
                     continue;
+                }
+                if let Some((run, metadata, _)) = &run {
+                    if self.get(EntityKind::Run, &run.id)?.is_some() {
+                        return Err(backend(
+                            "native Run exists without import provenance; resume refused",
+                        )
+                        .into());
+                    }
+                    let collision: bool = self.tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM runs WHERE project_id=?1 AND position=?2)",
+                        params![project, metadata.position as i64],
+                        |r| r.get(0),
+                    )?;
+                    if collision {
+                        return Err(
+                            backend("native Run position conflicts with source order").into()
+                        );
+                    }
                 }
                 if check_only {
                     continue;
                 }
+                // The native codec, quartet, watermarks and manifest share the
+                // writer transaction; no lease or finish service participates.
+                let bootstrap = run
+                    .map(|(run, metadata, watermarks)| (run.clone(), metadata.clone(), watermarks));
                 self.create(row.entity)?;
+                if let Some((run, metadata, watermarks)) = bootstrap {
+                    self.bootstrap_import_run(&run, &metadata, watermarks)?;
+                }
                 self.tx.execute("INSERT INTO import_manifest(project_id,entity,entity_id,source_sha256,imported_at) VALUES(?1,?2,?3,?4,?5)", params![project,family,id,row.source_sha256,self.now])?;
             }
             if check_only {
@@ -214,6 +260,170 @@ impl Unit<'_, '_> {
             Ok(())
         })();
         self.observed(result)
+    }
+}
+
+// All identities use the codec's form discriminator. Allocation names themselves
+// come from NativeSql so the importer cannot create a parallel counter namespace.
+fn import_key(id: &str) -> (i64, String) {
+    if id.len() <= crate::blob::INLINE_TEXT_MAX_BYTES {
+        (0, id.to_owned())
+    } else {
+        (1, crate::blob::BlobHash::of(id.as_bytes()).to_string())
+    }
+}
+struct RunWatermarks {
+    run: (String, i64),
+    attempt: (String, i64),
+    next_epoch: i64,
+    position: i64,
+}
+impl Unit<'_, '_> {
+    fn import_run_watermarks(&self, run: &orch_domain::Run) -> Result<RunWatermarks> {
+        use crate::sqlite::agent_team_run::NativeSql;
+        let project = &self.caller().project;
+        let (form, task) = import_key(&run.task_id);
+        let highest_position: Option<i64> = self.tx.query_row(
+            "SELECT max(position) FROM runs WHERE project_id=?1",
+            [project],
+            |r| r.get(0),
+        )?;
+        let position: Option<i64> = self
+            .tx
+            .query_row(
+                "SELECT value FROM counters WHERE project_id=?1 AND name='position:run'",
+                [project],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match position {
+            None if highest_position.is_some() => {
+                return Err(SqliteError::CounterMissing {
+                    project: project.clone(),
+                    name: "position:run",
+                });
+            }
+            Some(value) if value < 0 => {
+                return Err(SqliteError::CounterNegative {
+                    project: project.clone(),
+                    name: "position:run",
+                    value,
+                });
+            }
+            Some(value) if highest_position.is_some_and(|highest| value < highest) => {
+                return Err(SqliteError::CounterBehind {
+                    project: project.clone(),
+                    name: "position:run",
+                    value,
+                });
+            }
+            _ => (),
+        }
+        let (history, highest_run, highest_attempt, highest_epoch): (i64, i64, i64, i64) = self.tx.query_row(
+            "SELECT count(run_no),coalesce(max(run_no),0),coalesce(max(attempt_no),0),coalesce(max(epoch),0) FROM runs WHERE project_id=?1 AND task_id_form=?2 AND task_id=?3",
+            params![project, form, task], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+        let counter = |kind: &'static str, highest| -> Result<(String, i64)> {
+            let name = NativeSql::allocation_key(&run.task_id, kind);
+            let value: Option<i64> = self
+                .tx
+                .query_row(
+                    "SELECT value FROM counters WHERE project_id=?1 AND name=?2",
+                    params![project, name],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match value {
+                None if history > 0 => {
+                    return Err(SqliteError::CounterMissing {
+                        project: project.clone(),
+                        name: kind,
+                    });
+                }
+                Some(value) if value < 0 => {
+                    return Err(SqliteError::CounterNegative {
+                        project: project.clone(),
+                        name: kind,
+                        value,
+                    });
+                }
+                Some(value) if value < highest => {
+                    return Err(SqliteError::CounterBehind {
+                        project: project.clone(),
+                        name: kind,
+                        value,
+                    });
+                }
+                _ => (),
+            }
+            Ok((name, value.unwrap_or(0)))
+        };
+        let run_counter = counter("run_no", highest_run)?;
+        let attempt_counter = counter("attempt_no", highest_attempt)?;
+        let epoch: Option<i64> = self
+            .tx
+            .query_row(
+                "SELECT next_epoch FROM task_epochs WHERE project_id=?1 AND task_id=?2",
+                params![project, run.task_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if (history > 0 && epoch.is_none()) || epoch.is_some_and(|v| v < 1 || v <= highest_epoch) {
+            return Err(SqliteError::LeaseCorrupt(
+                "import task epoch watermark is missing, invalid or behind Run history".into(),
+            ));
+        }
+        Ok(RunWatermarks {
+            run: run_counter,
+            attempt: attempt_counter,
+            next_epoch: epoch.unwrap_or(1),
+            position: position.unwrap_or(0),
+        })
+    }
+    fn check_import_run(
+        &self,
+        run: &orch_domain::Run,
+        metadata: &crate::import::ImportRun,
+    ) -> Result<()> {
+        let (form, id) = import_key(&run.id);
+        let matches: bool = self.tx.query_row(
+            "SELECT coalesce(run_no=?4 AND epoch=?4 AND counted=?5 AND attempt_no IS ?6 AND branch IS ?7 AND position=?8 AND tokens_input IS NULL AND tokens_output IS NULL AND tokens_reasoning IS NULL AND tokens_cache_read IS NULL AND tokens_cache_write IS NULL AND model IS NULL AND adapter_version IS NULL AND worker_id IS NULL AND goal_id IS NULL AND base_sha IS NULL AND head_sha IS NULL AND head_verified_at IS NULL AND push_window_until IS NULL AND events_pruned_at IS NULL AND events_pruned_count IS NULL,0) FROM runs WHERE project_id=?1 AND id_form=?2 AND id=?3",
+            params![self.caller().project, form, id, metadata.number as i64, i64::from(metadata.attempt.is_some()), metadata.attempt.map(i64::from), metadata.branch, metadata.position as i64], |r| r.get(0))?;
+        if !matches {
+            return Err(backend("imported Run metadata changed; resume refused").into());
+        }
+        Ok(())
+    }
+    fn bootstrap_import_run(
+        &self,
+        run: &orch_domain::Run,
+        metadata: &crate::import::ImportRun,
+        prior: RunWatermarks,
+    ) -> Result<()> {
+        let (form, id) = import_key(&run.id);
+        let project = &self.caller().project;
+        self.tx.execute("UPDATE runs SET run_no=?4,counted=?5,epoch=?4,attempt_no=?6,branch=?7,position=?8 WHERE project_id=?1 AND id_form=?2 AND id=?3",
+            params![project,form,id,metadata.number as i64,i64::from(metadata.attempt.is_some()),metadata.attempt.map(i64::from),metadata.branch,metadata.position as i64])?;
+        // Native create allocated a temporary end position. Import keeps the
+        // source's position and the greater retained last-issued watermark.
+        self.tx.execute(
+            "UPDATE counters SET value=?2 WHERE project_id=?1 AND name='position:run'",
+            params![project, prior.position.max(metadata.position as i64)],
+        )?;
+        for (name, value) in [
+            (prior.run.0, prior.run.1.max(metadata.number as i64)),
+            (
+                prior.attempt.0,
+                prior
+                    .attempt
+                    .1
+                    .max(metadata.attempt.map(i64::from).unwrap_or(0)),
+            ),
+        ] {
+            self.tx.execute("INSERT INTO counters(project_id,name,value) VALUES(?1,?2,?3) ON CONFLICT(project_id,name) DO UPDATE SET value=excluded.value",params![project,name,value])?;
+        }
+        let next = prior.next_epoch.max(metadata.number as i64 + 1);
+        self.tx.execute("INSERT INTO task_epochs(project_id,task_id,next_epoch) VALUES(?1,?2,?3) ON CONFLICT(project_id,task_id) DO UPDATE SET next_epoch=excluded.next_epoch",params![project,run.task_id,next])?;
+        Ok(())
     }
 }
 
@@ -238,6 +448,7 @@ mod tests {
                 body: "synthetic body".into(),
             }),
             source_sha256: hash.to_string().repeat(64),
+            run: None,
         }
     }
     fn batch(rows: Vec<ImportRow>) -> ImportBatch {
@@ -443,6 +654,7 @@ mod tests {
         let task_row = ImportRow {
             entity: Entity::Task(Box::new(task)),
             source_sha256: "a".repeat(64),
+            run: None,
         };
         storage
             .import_batch(caller(), batch(vec![task_row.clone()]))
@@ -637,5 +849,426 @@ mod team_tests {
         assert_eq!(record.entity, Entity::Team(Box::new(team)));
         assert_eq!(record.position, 1);
         assert_eq!(record.revision, Revision::ONE);
+    }
+}
+
+#[cfg(test)]
+mod run_tests {
+    use super::*;
+    use crate::import::{ImportRow, ImportRun, preflight};
+    use crate::sqlite::agent_team_run::{Family, NativeSql};
+    use orch_core::store::leases::{ClaimedRunOutcome, LeaseWrite};
+
+    fn caller() -> Caller {
+        Caller {
+            project: "synthetic".into(),
+            principal: Principal::Owner {
+                identity: "test".into(),
+            },
+        }
+    }
+    fn run(number: u64, attempt: Option<u32>) -> ImportRow {
+        let mut value = orch_core::test_support::make_run();
+        value.id = format!("run_{number}");
+        value.attempt = attempt.unwrap_or(0);
+        ImportRow {
+            entity: Entity::Run(Box::new(value)),
+            source_sha256: "a".repeat(64),
+            run: Some(ImportRun {
+                number,
+                position: number,
+                attempt,
+                branch: None,
+            }),
+        }
+    }
+    fn batch(rows: Vec<ImportRow>) -> ImportBatch {
+        ImportBatch {
+            source: "/synthetic/source".into(),
+            rows,
+        }
+    }
+    fn observe(data: &DataDir) -> rusqlite::Connection {
+        rusqlite::Connection::open_with_flags(
+            data.database_path(),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap()
+    }
+    fn count(conn: &rusqlite::Connection, table: &str) -> i64 {
+        conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap()
+    }
+    #[tokio::test]
+    async fn prepared_runs_reopen_through_native_reader_with_complete_large_payloads() {
+        let (root, data) = crate::sqlite::test_data();
+        let data = Arc::new(data);
+        let source = root.path().join("source");
+        let dir = source.join(".orchestry/runs");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut expected = Vec::new();
+        for (index, tokens) in [
+            None,
+            Some(orch_domain::TokenUsage::default()),
+            Some(orch_domain::TokenUsage {
+                input: u64::MAX,
+                output: 3,
+                reasoning: 2,
+                total: u64::MAX,
+                cache_read: 1,
+                cache_write: u64::MAX,
+            }),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut value = orch_core::test_support::make_run();
+            value.id = format!("run_{index}");
+            value.attempt = 0;
+            if index == 2 {
+                value.task_id = "task-".repeat(14000);
+                value.agent_id = "agent-".repeat(12000);
+            }
+            value.status = orch_domain::RunStatus::Succeeded;
+            value.started_at = [
+                "opaque",
+                "2026-01-01T01:00:00.1234567891+01:00",
+                "2026-01-01T00:00:00.1234567892Z",
+            ][index]
+                .into();
+            value.finished_at = Some("original finished text".into());
+            value.prompt = "é\nexact prompt".repeat(6000);
+            value.error = Some("錯誤\n".repeat(10000));
+            value.workspace_path = "/never/enter/\"".repeat(6000);
+            value.pid = Some(123);
+            value.tokens = tokens;
+            let mut json = serde_json::to_value(&value).unwrap();
+            json["process_start"] = serde_json::json!({"untrusted":123});
+            std::fs::write(
+                dir.join(format!("{}.json", value.id)),
+                serde_json::to_vec(&json).unwrap(),
+            )
+            .unwrap();
+            expected.push(value);
+        }
+        let prepared = Arc::new(
+            preflight::prepare(
+                source.clone(),
+                preflight::Options::default(),
+                Arc::new(preflight::SystemProbe),
+            )
+            .await
+            .unwrap(),
+        );
+        assert!(!prepared.report.refused());
+        let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+        for index in 0..expected.len() {
+            let input = prepared.clone();
+            let row = tokio::task::spawn_blocking(move || input.load_row(index))
+                .await
+                .unwrap()
+                .unwrap();
+            storage
+                .import_batch(
+                    caller(),
+                    ImportBatch {
+                        source: source.to_string_lossy().into_owned(),
+                        rows: vec![row],
+                    },
+                )
+                .await
+                .unwrap()
+                .result
+                .unwrap();
+        }
+        storage.close().await.unwrap();
+        drop(storage);
+        let disk = crate::blob::DiskBlobStore::open(data.root()).unwrap();
+        let pool = ReadPool::open(&data, Synchronous::Normal, 1).unwrap();
+        for (index, value) in expected.into_iter().enumerate() {
+            let record = pool
+                .read(Instant::now() + Duration::from_secs(5), |tx| {
+                    assert!(tx.execute("UPDATE runs SET status='failed'", []).is_err());
+                    NativeSql::new(tx, &disk, "synthetic", 0)
+                        .get(Family::Run, &value.id)
+                        .map_err(crate::sqlite::entity_router::native)
+                })
+                .unwrap()
+                .unwrap();
+            assert_eq!(record.entity, Entity::Run(Box::new(value)));
+            assert_eq!(record.position, index as u64 + 1);
+            assert_eq!(record.revision, Revision::ONE);
+        }
+        let conn = observe(&data);
+        assert_eq!(count(&conn, "runs"), 3);
+        let totals: Vec<Option<i64>> = conn
+            .prepare("SELECT tokens_total FROM runs ORDER BY position")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(totals, vec![None, Some(0), None]);
+        assert_eq!(conn.query_row("SELECT count(*) FROM runs WHERE tokens_input IS NULL AND tokens_output IS NULL AND tokens_reasoning IS NULL AND tokens_cache_read IS NULL AND tokens_cache_write IS NULL AND model IS NULL AND adapter_version IS NULL AND error_form=1",[],|r|r.get::<_,i64>(0)).unwrap(),3);
+        assert!(count(&conn, "entity_blob_refs") >= 9);
+        assert_eq!(count(&conn, "leases"), 0);
+        assert_eq!(count(&conn, "intents"), 0);
+    }
+
+    #[tokio::test]
+    async fn imported_independent_watermarks_feed_the_actual_next_claim() {
+        for retained in [false, true] {
+            let (_root, data) = crate::sqlite::test_data();
+            let data = Arc::new(data);
+            let initial = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+            initial.close().await.unwrap();
+            let conn = rusqlite::Connection::open(data.database_path()).unwrap();
+            if retained {
+                for (name, value) in [
+                    (NativeSql::allocation_key("tsk_test1", "run_no"), 20),
+                    (NativeSql::allocation_key("tsk_test1", "attempt_no"), 30),
+                    ("position:run".into(), 40),
+                ] {
+                    conn.execute(
+                        "INSERT INTO counters(project_id,name,value) VALUES('synthetic',?1,?2)",
+                        params![name, value],
+                    )
+                    .unwrap();
+                }
+                conn.execute("INSERT INTO task_epochs(project_id,task_id,next_epoch) VALUES('synthetic','tsk_test1',50)",[]).unwrap();
+                // Deleted-task allocation remains untouched as well.
+                conn.execute("INSERT INTO counters VALUES('synthetic','claimed_run:run_no:0:64656c65746564',88)",[]).unwrap();
+            }
+            drop(conn);
+            let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+            let mut repeated = run(2, None);
+            if let Entity::Run(run) = &mut repeated.entity {
+                run.attempt = 0;
+            }
+            storage
+                .import_batch(
+                    caller(),
+                    batch(vec![run(3, Some(3)), run(1, Some(0)), repeated]),
+                )
+                .await
+                .unwrap()
+                .result
+                .unwrap();
+            let inventory = crate::import::ImportInventory::from_iter((1..=3).map(|n| {
+                (
+                    (EntityKind::Run, format!("run_{n}")),
+                    ("a".repeat(64), Some(n)),
+                )
+            }));
+            storage
+                .check_import_source(caller(), "/synthetic/source".into(), inventory)
+                .await
+                .unwrap()
+                .result
+                .unwrap();
+            storage
+                .validate_import_batch(
+                    caller(),
+                    batch(vec![run(1, Some(0)), run(2, None), run(3, Some(3))]),
+                )
+                .await
+                .unwrap()
+                .result
+                .unwrap();
+            let conn = observe(&data);
+            assert_eq!(count(&conn, "leases"), 0);
+            assert_eq!(count(&conn, "intents"), 0);
+            drop(conn);
+            let mut fresh = orch_core::test_support::make_run();
+            fresh.id = "fresh".into();
+            let attempt = storage
+                .retained_write(caller(), store::Lane::Entities, None)
+                .attempt_unit(Box::new(move |unit| {
+                    let ClaimedRunOutcome::Granted { lease, record } =
+                        unit.allocate_claimed_run(fresh, 0)?
+                    else {
+                        panic!("held")
+                    };
+                    assert_eq!(lease.epoch, if retained { 50 } else { 4 });
+                    assert_eq!(record.position, if retained { 41 } else { 4 });
+                    Ok(())
+                }))
+                .await
+                .unwrap();
+            attempt.result.unwrap();
+            let conn = observe(&data);
+            let tuple: (i64, i64, i64) = conn
+                .query_row(
+                    "SELECT run_no,attempt_no,epoch FROM runs WHERE id='fresh'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(tuple, if retained { (21, 31, 50) } else { (4, 4, 4) });
+            if retained {
+                assert_eq!(conn.query_row("SELECT value FROM counters WHERE name='claimed_run:run_no:0:64656c65746564'",[],|r|r.get::<_,i64>(0)).unwrap(),88);
+            }
+            drop(conn);
+            storage.close().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn late_manifest_failure_rolls_back_native_tuple_references_and_all_watermarks() {
+        let (_root, data) = crate::sqlite::test_data();
+        let data = Arc::new(data);
+        let initial = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+        initial.close().await.unwrap();
+        let conn = rusqlite::Connection::open(data.database_path()).unwrap();
+        conn.execute_batch("CREATE TRIGGER late_import BEFORE INSERT ON import_manifest WHEN NEW.entity_id='run_3' BEGIN SELECT RAISE(ABORT,'synthetic late manifest'); END;").unwrap();
+        drop(conn);
+        let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+        storage
+            .import_batch(caller(), batch(vec![run(1, Some(0))]))
+            .await
+            .unwrap()
+            .result
+            .unwrap();
+        let mut big = run(2, Some(2));
+        if let Entity::Run(value) = &mut big.entity {
+            value.prompt = "é".repeat(40000);
+        }
+        let failed = storage
+            .import_batch(caller(), batch(vec![big, run(3, Some(3))]))
+            .await
+            .unwrap();
+        assert!(failed.result.is_err());
+        assert_eq!(failed.outcome, crate::sqlite::WriteOutcome::RolledBack);
+        let conn = observe(&data);
+        assert_eq!(count(&conn, "runs"), 1);
+        assert_eq!(count(&conn, "import_manifest"), 1);
+        assert_eq!(
+            conn.query_row("SELECT max(value) FROM counters", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            conn.query_row("SELECT next_epoch FROM task_epochs", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        assert_eq!(count(&conn, "leases"), 0);
+        let hashes: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM entity_blob_refs WHERE entity_key='run_2'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(hashes, 0);
+        drop(conn);
+        storage.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn full_task_forms_and_projects_have_independent_bootstrap_namespaces() {
+        let (_root, data) = crate::sqlite::test_data();
+        let data = Arc::new(data);
+        let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+        let indirect = "t".repeat(65537);
+        let literal = crate::blob::BlobHash::of(indirect.as_bytes()).to_string();
+        for project in ["synthetic", "other"] {
+            for (index, task) in [&indirect, &literal].into_iter().enumerate() {
+                let mut row = run(1, Some(0));
+                if let Entity::Run(run) = &mut row.entity {
+                    run.task_id = task.clone();
+                    run.id = format!("run_{index}");
+                }
+                row.run.as_mut().unwrap().position = index as u64 + 1;
+                let mut owner = caller();
+                owner.project = project.into();
+                storage
+                    .import_batch(owner, batch(vec![row]))
+                    .await
+                    .unwrap()
+                    .result
+                    .unwrap();
+            }
+        }
+        let conn = observe(&data);
+        assert_eq!(count(&conn, "runs"), 4);
+        assert_eq!(count(&conn, "task_epochs"), 4);
+        for project in ["synthetic", "other"] {
+            let keys:Vec<(i64,String,i64)>=conn.prepare("SELECT task_id_form,task_id,run_no FROM runs WHERE project_id=?1 ORDER BY task_id_form").unwrap().query_map([project],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+            assert_eq!(keys, vec![(0, literal.clone(), 1), (1, literal.clone(), 1)]);
+            for task in [&indirect, &literal] {
+                for kind in ["run_no", "attempt_no"] {
+                    let name = NativeSql::allocation_key(task, kind);
+                    assert_eq!(
+                        conn.query_row(
+                            "SELECT value FROM counters WHERE project_id=?1 AND name=?2",
+                            params![project, name],
+                            |r| r.get::<_, i64>(0)
+                        )
+                        .unwrap(),
+                        if kind == "run_no" { 1 } else { 0 }
+                    );
+                }
+            }
+        }
+        drop(conn);
+        storage.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_thousand_runs_are_one_atomic_batch_and_replay_does_not_reallocate() {
+        let (_root, data) = crate::sqlite::test_data();
+        let data = Arc::new(data);
+        let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+        let rows: Vec<_> = (1..=1000).map(|n| run(n, Some(n as u32))).collect();
+        storage
+            .import_batch(caller(), batch(rows.clone()))
+            .await
+            .unwrap()
+            .result
+            .unwrap();
+        let conn = observe(&data);
+        assert_eq!(count(&conn, "runs"), 1000);
+        assert_eq!(count(&conn, "import_manifest"), 1000);
+        let revision: i64 = conn
+            .query_row(
+                "SELECT revision FROM daemon_config WHERE key='import:synthetic'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(revision, 1);
+        drop(conn);
+        storage
+            .import_batch(caller(), batch(rows))
+            .await
+            .unwrap()
+            .result
+            .unwrap();
+        let conn = observe(&data);
+        assert_eq!(
+            conn.query_row("SELECT max(revision) FROM runs", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            conn.query_row("SELECT next_epoch FROM task_epochs", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            1001
+        );
+        drop(conn);
+        assert!(
+            storage
+                .import_batch(
+                    caller(),
+                    batch((1..=1001).map(|n| run(n, Some(n as u32))).collect())
+                )
+                .await
+                .is_err()
+        );
+        storage.close().await.unwrap();
     }
 }

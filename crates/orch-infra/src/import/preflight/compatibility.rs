@@ -361,6 +361,7 @@ mod tests {
                 inherited_agent_policy: false,
                 templates: Vec::new(),
                 native: Vec::new(),
+                run_plan: crate::import::run_plan::Planner::default(),
                 config: crate::import::preflight::ConfigSource::default(),
             };
             let fault = Fault {
