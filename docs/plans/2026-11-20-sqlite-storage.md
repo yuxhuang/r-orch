@@ -4115,9 +4115,18 @@ Status: **proposed; contract approved for implementation, qualification pending*
 [constructing-decoder amendment](../specs/2026-11-20-sqlite-storage.md#proposed-constructing-decoder-amendment-f-2). It supersedes event-only assurances in the
 T21 bounded-reader description for decoder construction; the preliminary check remains necessary.
 
+The validation-order amendment approved on 2026-12-05 requires directive/name policy admission at each
+carrying event, before orch uses it or requests a later event, across every reader and preliminary or
+correction pass named in the spec. Only the pinned dependency's scanner/parser work through that event
+may precede refusal, charged against the enforced memory limit; orch must not copy prefixes per tagged
+event before refusal. Verify refused-prefix cases for `%TAG`, `%YAML` where already refused, and every
+invalid name form on every reader, with unchanged recorded outcomes/diagnostics and measured peak within
+the selected limit. Stop and return any changed recorded outcome to the supervisor. Independent delta
+review must confirm implementation/wording agreement.
+
 | Step | Scope | Dependency | Verification / completion condition |
 |---|---|---|---|
-| Contract and C1 handoff | Spec, this plan, ADR 0026, manual YAML reader guide, organization template guide | Approved option A contract | Verify the reviewed spec and plan, then the manual and template guidance at cutover |
+| Contract and C1 handoff | Spec, this plan, [ADR 0027](../decisions/0027-yaml-construction-budgets.md), manual YAML reader guide, organization template guide | Approved option A contract | Verify the reviewed spec and plan, then the manual and template guidance at cutover |
 | Constructing decoder | Shared/strict YAML and importer YAML reader | Contract | Checked charges before construction/copy/traversal, bounded pre-visitor allocation and refusal prefixes, lexical restrictions, per-document identity reset and strict table drop |
 | Compatibility and boundaries | Disjoint integration tests and actual writer-generated fixtures | Contract; integrate with decoder | All three entry paths; inclusive thresholds and one over using small limits; ordinary writer semantic equality; stricter importer rules; BOM/LF/CRLF/CR; tags/names/document reset; refusal rules and overflow |
 | Integrated freeze and reviews | Exact source, test and documentation commit/tree | Decoder, tests, contract | Focused Linux compatibility/boundary runs and development fast check; independent code and importer-security dispositions; documentation thresholds equal enforcement |
