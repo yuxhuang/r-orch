@@ -118,6 +118,17 @@ const LEDGER: &[(&str, Verdict)] = &[
         ),
     ),
     (
+        "crates/orch-cli/src/import_runtime.rs",
+        Verdict::Scoped(
+            "cfg(test) and cfg(linux) only: stack_mapping_bytes at :76 reads this process's \
+             own /proc/self/maps and keeps the one mapping that contains the address of a \
+             local of the executing thread, to size that thread's own stack under the \
+             import runtime the test itself builds. It is the file's only match. Another \
+             test process has its own maps, so no neighbour can add, remove or resize the \
+             mapping it reads, and it observes no other process",
+        ),
+    ),
+    (
         "crates/orch-cli/src/serve/logger.rs",
         Verdict::Production("reads this process's own /proc/self/status for its log"),
     ),
