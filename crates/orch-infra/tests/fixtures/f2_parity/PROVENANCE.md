@@ -11,7 +11,7 @@ replacement reader must meet without being edited.
 | Item | Value |
 |---|---|
 | Recorded on | the baseline decoder above. The `recorded_on` fields say its commit and tree are on a private line that is not in this repository. What this repository can show is that the F-2 reader reproduces every recorded value, which is what the cohort tests assert. |
-| Recorded by | `record_baseline` in each cohort test, an `#[ignore]` test that refuses to run without both `F2_PARITY_RECORD_COMMIT` and `F2_PARITY_RECORD_TREE` |
+| Recorded by | `record_baseline` in each cohort test, an `#[ignore]` test. Unless both `F2_PARITY_RECORD_COMMIT` and `F2_PARITY_RECORD_TREE` are set it returns without writing anything and still reports success, so check that `git status` shows the baseline file changed before trusting a recording. |
 | Re-record | only on the baseline decoder. Re-recording on a replacement would make the expected values agree with whatever it does and prove nothing. |
 
 Re-record one cohort on the baseline commit:
@@ -53,6 +53,18 @@ importer reads them; the repository's directories are never written.
   legacy-config bytes it read out of `config.yml`, the confirmation flag, and each refusal it listed.
 * Config documents are also read through `FileConfigStore` (`read_raw` against the strict value;
   `read_merged` against the shared value laid over the current defaults, built at test time).
+
+## Scalar spellings are written by hand, not recorded
+
+A baseline holds only the spellings its documents happen to use. `f2_parity_generated.rs` therefore
+also holds four tests whose expected values are written in the test from the YAML core schema, not
+read from a baseline or from any reader: the six boolean spellings (`true`, `True`, `TRUE`, `false`,
+`False`, `FALSE`) and the four null spellings (`~`, `null`, `Null`, `NULL`, and the empty value) as
+plain scalars, near misses that stay text (`tRUE`, `nULL`, `yes`, ...), and quoted and block
+controls (`'FALSE'`, `"Null"`, `|-` and `>-` blocks). Each is read by all four readers: the shared
+and strict readers build the value, the organization reader builds it too but refuses every null,
+and the importer accepts the document. Tagged spellings (`!!bool`, `!!null`) are read by the shared
+reader only, so they sit with the reader-specific tables that follow this cohort.
 
 ## What is not in here
 

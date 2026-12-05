@@ -6,7 +6,8 @@
 
 mod f2_parity_support;
 
-use f2_parity_support::{self as support, GENERATED, Reader};
+use f2_parity_support::{self as support, GENERATED, Kind, Read, Reader};
+use serde_json::{Value as Json, json};
 use std::fs;
 
 #[test]
@@ -78,4 +79,97 @@ fn the_orch_written_files_are_marked_as_generated() {
         20,
         "12 tasks, 4 agents, 2 goals, 1 team, 1 config"
     );
+}
+
+// ---------------------------------------------------------------------------------------
+// Scalar spellings, written by hand.
+//
+// The recorded baselines above hold only the spellings the corpus happens to use. These tables
+// do not come from a baseline or from any reader: the expected value of each spelling is written
+// here from the YAML core schema as the 1.0 decoder reads it, so a reader that stops (or starts)
+// resolving one spelling fails a named case on the readers it applies to. Tags are the readers'
+// own business and are exercised in `f2_parity_readers.rs`.
+
+/// An ordinary task, so the importer has a document it can only accept or refuse by the budgets.
+const TASK: &str = "id: tsk_a\ntitle: t\ndescription: d\nstatus: todo\npriority: 1\n\
+    created_at: '2025-01-01T00:00:00.000Z'\nupdated_at: '2025-01-01T00:00:00.000Z'\n\
+    attempts: 0\nmax_attempts: 3\n";
+
+fn task_json(flag: &Json) -> Json {
+    json!({
+        "id": "tsk_a", "title": "t", "description": "d", "status": "todo", "priority": 1,
+        "created_at": "2025-01-01T00:00:00.000Z", "updated_at": "2025-01-01T00:00:00.000Z",
+        "attempts": 0, "max_attempts": 3, "flag": flag
+    })
+}
+
+/// The shared and strict readers build `want`; the organization reader builds it too, except that
+/// it refuses any null; the importer accepts the document.
+async fn flag_reads_as(source: &str, want: Json) {
+    let doc = format!("{TASK}flag: {source}\n");
+    for reader in Reader::ALL {
+        let got = support::read(reader, doc.as_bytes(), Kind::Task, "tsk_a.yml").await;
+        let ctx = format!("`flag: {source}` on the {} reader", reader.name());
+        match (reader, &got) {
+            (Reader::Importer, _) => assert_eq!(got, Read::Accepted, "{ctx}"),
+            (Reader::Organization, Read::Refused { text, .. }) if want.is_null() => {
+                assert!(text.contains("Explicit null is invalid"), "{ctx}: {text}");
+            }
+            (Reader::Organization, _) if want.is_null() => panic!("{ctx}: not refused: {got:?}"),
+            _ => assert_eq!(got, Read::Value(task_json(&want)), "{ctx}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn every_plain_boolean_spelling_reads_as_its_boolean_on_all_four_readers() {
+    for (source, want) in [
+        ("true", true),
+        ("True", true),
+        ("TRUE", true),
+        ("false", false),
+        ("False", false),
+        ("FALSE", false),
+    ] {
+        flag_reads_as(source, json!(want)).await;
+    }
+}
+
+#[tokio::test]
+async fn every_plain_null_spelling_reads_as_null_and_the_organization_reader_refuses_it() {
+    for source in ["~", "null", "Null", "NULL", ""] {
+        flag_reads_as(source, Json::Null).await;
+    }
+}
+
+#[tokio::test]
+async fn a_spelling_that_is_not_one_of_the_six_booleans_or_four_nulls_reads_as_text() {
+    // Near misses of every accepted spelling, and the YAML 1.1 words the 1.0 decoder never took.
+    for source in [
+        "tRUE", "TRue", "fALSE", "FaLSE", "nULL", "NuLL", "nuLL", "yes", "Yes", "no", "off", "on",
+        "y", "n", "~~", "nil",
+    ] {
+        flag_reads_as(source, json!(source)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_quoted_or_block_spelling_stays_text_on_all_four_readers() {
+    for (source, text) in [
+        ("'true'", "true"),
+        ("\"True\"", "True"),
+        ("'TRUE'", "TRUE"),
+        ("'false'", "false"),
+        ("\"False\"", "False"),
+        ("'FALSE'", "FALSE"),
+        ("'~'", "~"),
+        ("\"null\"", "null"),
+        ("'Null'", "Null"),
+        ("\"NULL\"", "NULL"),
+        ("''", ""),
+        ("|-\n  FALSE", "FALSE"),
+        (">-\n  Null", "Null"),
+    ] {
+        flag_reads_as(source, json!(text)).await;
+    }
 }
