@@ -110,3 +110,62 @@ pub(super) fn list_bounded(dir: &ConfinedDir, budget: u64) -> io::Result<Listing
     names.sort();
     Ok(Listing { names, over })
 }
+
+/// Fixed-name membership with the same entry admission as list_bounded, without
+/// retaining the other names or allocating a sorting workspace. A match does not
+/// stop enumeration: an over-limit directory must still refuse.
+pub(super) fn contains_bounded(
+    dir: &ConfinedDir,
+    needle: &OsStr,
+    budget: u64,
+) -> io::Result<(bool, bool)> {
+    let fd = openat(
+        dir.as_fd(),
+        ".",
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(io::Error::from)?;
+    let mut reader = Dir::from_fd(fd).map_err(io::Error::from)?;
+    let mut count = 0;
+    let mut found = false;
+    for entry in reader.iter() {
+        let entry = entry.map_err(io::Error::from)?;
+        let name = OsStr::from_bytes(entry.file_name().to_bytes());
+        if name == "." || name == ".." {
+            continue;
+        }
+        if count >= budget {
+            return Ok((found, true));
+        }
+        count += 1;
+        found |= name == needle;
+    }
+    Ok((found, false))
+}
+
+#[cfg(test)]
+mod membership_tests {
+    use super::*;
+
+    #[test]
+    fn membership_preserves_listing_limit_without_collecting_names() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = ConfinedDir::open(root.path()).unwrap();
+        for budget in [0, 1, 2, 3, 4] {
+            for name in ["a", "b", "c"] {
+                if budget == 0 {
+                    std::fs::write(root.path().join(name), b"").unwrap();
+                }
+            }
+            for needle in ["a", "b", "c", "missing"] {
+                let listing = list_bounded(&dir, budget).unwrap();
+                let (found, over) = contains_bounded(&dir, OsStr::new(needle), budget).unwrap();
+                assert_eq!(over, listing.over);
+                if !over {
+                    assert_eq!(found, listing.names.iter().any(|n| n == needle));
+                }
+            }
+        }
+    }
+}

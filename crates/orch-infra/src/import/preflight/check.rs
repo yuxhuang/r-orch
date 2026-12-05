@@ -687,12 +687,14 @@ impl Check<'_> {
                 );
             }
         }
-        for (store, level) in &plan.stores {
-            self.store(*store, level)?;
+        for (store, level) in plan.stores {
+            self.store(store, level)?;
         }
         self.cancelled()?;
         self.config(orch, plan.has_config)?;
         self.state(orch, plan.has_state)?;
+        // State reconciliation is the last consumer of the source identities.
+        drop(std::mem::take(&mut self.identities));
         if let Some((dir, attachments)) = &plan.attachments {
             self.attachments(dir, attachments)?;
         }
@@ -700,9 +702,9 @@ impl Check<'_> {
         Ok(())
     }
 
-    fn store(&mut self, store: Store, level: &Level) -> Result<(), PreflightError> {
+    fn store(&mut self, store: Store, level: Level) -> Result<(), PreflightError> {
         let mut index = if store.has_index() {
-            Some(self.index_plan(store, level)?)
+            Some(self.index_plan(store, &level)?)
         } else {
             None
         };

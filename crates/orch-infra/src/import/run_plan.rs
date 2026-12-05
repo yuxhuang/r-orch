@@ -206,7 +206,20 @@ impl Planner {
         // small stable radix pass below, rather than comparison sorting.
         let order = radix_order(file, &self.inputs)?;
         let max_branch_id_bytes = self.branches.keys().map(String::len).max().unwrap_or(0);
-        let mut result = vec![None; self.inputs.len()];
+        // Fill the final source-order buffer directly. Optional rows followed
+        // by collect would rely on iterator specialization to reuse storage.
+        let mut result = vec![
+            Planned {
+                metadata: ImportRun {
+                    number: 0,
+                    position: 0,
+                    attempt: None,
+                    branch: None,
+                },
+                branch: None,
+            };
+            self.inputs.len()
+        ];
         let mut attempts = BTreeSet::new();
         let mut number = 0;
         for (index, &input_index) in order.iter().enumerate() {
@@ -233,7 +246,7 @@ impl Planner {
             } else {
                 None
             };
-            result[input_index] = Some(Planned {
+            result[input_index] = Planned {
                 metadata: ImportRun {
                     number,
                     position: run.position,
@@ -241,14 +254,13 @@ impl Planner {
                     branch: None,
                 },
                 branch,
-            });
+            };
         }
-        self.inputs.clear();
+        // The returned rows no longer need the input spans. Release their
+        // allocation rather than keeping a full-capacity empty inventory.
+        self.inputs = Vec::new();
         self.branches.clear();
-        Ok(result
-            .into_iter()
-            .map(|row| row.expect("each input visited once"))
-            .collect())
+        Ok(result)
     }
 }
 
@@ -433,6 +445,47 @@ mod tests {
             "status":"succeeded","started_at":started,"workspace_path":"/never/open","prompt":"x"
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn finish_releases_input_storage_and_keeps_stable_ties_in_source_order() {
+        let mut plan = Planner::default();
+        plan.branch("task", "last-branch").unwrap();
+        // Equal complete keys must retain source order, including which
+        // duplicate attempt counts and which row receives the final branch.
+        for attempt in [7, 7, 9] {
+            plan.run(&run("same", "task", "opaque", attempt)).unwrap();
+        }
+        let file = plan.file().unwrap();
+        assert!(plan.inputs.capacity() >= 3);
+        let rows = plan.finish().unwrap();
+        assert_eq!(
+            plan.inputs.capacity(),
+            0,
+            "finished planner retains its full input allocation"
+        );
+        assert_eq!(rows.len(), 3);
+        for (row, (number, position, attempt)) in
+            rows.iter()
+                .zip([(1, 1, Some(7)), (2, 2, None), (3, 3, Some(9))])
+        {
+            assert_eq!(
+                (
+                    row.metadata.number,
+                    row.metadata.position,
+                    row.metadata.attempt
+                ),
+                (number, position, attempt)
+            );
+            assert!(row.metadata.branch.is_none());
+        }
+        assert!(rows[0].branch.is_none());
+        assert!(rows[1].branch.is_none());
+        assert_eq!(
+            read_text(&file, rows[2].branch.unwrap()).unwrap(),
+            "last-branch"
+        );
+        assert!(plan.finish().unwrap().is_empty());
     }
 
     #[test]

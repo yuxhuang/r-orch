@@ -58,10 +58,10 @@ impl Check<'_> {
         if state.retry_queue.is_empty() {
             return;
         }
-        let source = serde_json::from_slice::<BTreeMap<String, Box<RawValue>>>(bytes)
+        let source = serde_json::from_slice::<BTreeMap<String, &RawValue>>(bytes)
             .ok()
             .and_then(|mut fields| fields.remove("retry_queue"))
-            .and_then(|queue| serde_json::from_str::<Vec<Box<RawValue>>>(queue.get()).ok());
+            .and_then(|queue| serde_json::from_str::<Vec<&RawValue>>(queue.get()).ok());
         let Some(source) = source.filter(|entries| entries.len() == state.retry_queue.len()) else {
             self.refuse(
                 path,

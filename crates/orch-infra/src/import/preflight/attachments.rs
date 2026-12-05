@@ -21,6 +21,35 @@ impl PreparedImport {
             .collect()
     }
 
+    /// Matching names are borrowed as exact UTF-8 bytes, never lossy catalogue
+    /// keys. Unmatched filesystem names do not enter the attachment inventory.
+    pub fn attachment_inventory_with_budget(
+        &self,
+        budget: &crate::import::memory::Budget,
+    ) -> Result<crate::import::AdmittedAttachmentInventory, crate::import::memory::CatalogueError>
+    {
+        use crate::import::memory::CatalogueError;
+        if self
+            .attachments
+            .iter()
+            .any(|input| input.task.to_str().is_none() || input.name.to_str().is_none())
+        {
+            return Err(CatalogueError::InvalidKey);
+        }
+        crate::import::AdmittedAttachmentInventory::build_projected(
+            budget,
+            self.attachments.iter().map(|input| {
+                (
+                    (
+                        input.task.to_str().expect("checked attachment task UTF-8"),
+                        input.name.to_str().expect("checked attachment name UTF-8"),
+                    ),
+                    input.hash.as_str(),
+                )
+            }),
+        )
+    }
+
     pub fn attachment_count(&self) -> usize {
         self.attachments.len()
     }

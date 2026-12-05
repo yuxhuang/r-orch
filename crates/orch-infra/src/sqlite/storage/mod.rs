@@ -3,6 +3,8 @@
 mod containment_tests;
 mod finish;
 mod import_batch;
+#[cfg(test)]
+mod memory_tests;
 mod page;
 #[cfg(test)]
 mod page_tests;
@@ -20,9 +22,11 @@ pub(in crate::sqlite) mod view;
 pub(in crate::sqlite) use retained::UnitWork;
 pub use retained::{RetainedWrite, WriteAttempt};
 
+#[cfg(test)]
+use super::open_connection;
 use super::{
-    ConnectionRole, FailureSource, FailureState, ReadPool, Result, SqliteError, Synchronous,
-    Writer, WriterHandle, migrations, open_connection,
+    ConnectionRole, FailureSource, FailureState, ReadPool, Result, SqliteError, SqliteMemory,
+    Synchronous, Writer, WriterHandle, migrations, open_connection_with_memory,
 };
 use super::{non_task_cursor::NonTaskCursors, task_adapter::TaskCursors};
 use crate::{blob::DiskBlobStore, data_dir::DataDir};
@@ -49,6 +53,8 @@ use view::{ReadView, Unit};
 /// Construction inputs, supplied by the daemon after acquiring its data lock.
 /// Generation must change after restore and on each daemon start.
 pub struct StorageOptions {
+    #[cfg(test)]
+    pub(crate) construction_probe: Option<Arc<ConstructionProbe>>,
     pub generation: String,
     pub synchronous: Synchronous,
     pub read_connections: usize,
@@ -84,6 +90,8 @@ type WriterSetup = Box<dyn FnOnce(&mut rusqlite::Connection) + Send>;
 impl Default for StorageOptions {
     fn default() -> Self {
         Self {
+            #[cfg(test)]
+            construction_probe: None,
             generation: nanoid::nanoid!(),
             synchronous: Synchronous::Normal,
             read_connections: 4,
@@ -112,6 +120,7 @@ impl Default for StorageOptions {
     }
 }
 struct Shared {
+    memory: SqliteMemory,
     state: FailureState,
     disk: DiskBlobStore,
     retry_admission: orch_core::store::retries::stream::RetryStreamAdmission,
@@ -135,6 +144,7 @@ struct Shared {
     write_admission: Option<WriteAdmission>,
     #[cfg(test)]
     write_observation_probe: Option<Arc<dyn Fn() -> Option<SqliteError> + Send + Sync>>,
+    _working: crate::import::memory::Reservation,
 }
 impl Shared {
     fn stop(&self) {
@@ -152,6 +162,9 @@ impl Shared {
     /// Admission of a write: refused once the state is latched (R128) or closing.
     fn available(&self) -> Result<()> {
         self.state.ensure_available()?;
+        if let Some(error) = self.memory.budget().failure() {
+            return Err(error.into());
+        }
         self.readable()
     }
     /// Admission of a snapshot or of a call on one. A latch set before it does not
@@ -217,123 +230,186 @@ impl Drop for ClientLife {
 }
 impl SqliteStorage {
     pub fn open(data: Arc<DataDir>, options: StorageOptions) -> Result<Self> {
+        let memory = SqliteMemory::compatibility()?;
+        Self::open_with_memory(data, options, memory)
+    }
+    /// Caller retains the same context through locked reads, startup and drain.
+    pub fn open_with_memory(
+        data: Arc<DataDir>,
+        options: StorageOptions,
+        memory: SqliteMemory,
+    ) -> Result<Self> {
         if options.read_connections == 0
             || options.writer_capacity == 0
             || options.snapshot_idle.is_zero()
         {
             return Err(SqliteError::InvalidCapacity);
         }
+        // Channels, slots, worker ownership and executor stacks are admitted
+        // before creating threads. Stack size is explicit below; queued import
+        // payloads remain charged by their producer until the receipt drains.
+        let workers = options.read_connections.checked_add(2).ok_or_else(|| {
+            memory
+                .budget()
+                .overflow(crate::import::memory::Mechanism::Fixed)
+        })?;
+        let bytes = workers
+            .checked_mul(STORAGE_THREAD_STACK_BYTES + 65536)
+            .ok_or_else(|| {
+                memory
+                    .budget()
+                    .overflow(crate::import::memory::Mechanism::Fixed)
+            })?;
+        let working = memory
+            .budget()
+            .reserve(crate::import::memory::Mechanism::Fixed, bytes as u64)?;
         let owner_data = data.clone();
         let owner_sync = options.synchronous;
         let (started, ready) = mpsc::sync_channel(1);
         let (stop, stopped) = mpsc::sync_channel(1);
-        let thread = std::thread::Builder::new()
-            .name("sqlite-owner".into())
-            .spawn(move || {
-                let setup = (|| {
-                    let mut conn =
-                        open_connection(&data, ConnectionRole::Writer, options.synchronous)?;
-                    migrations::migrate(&data, &mut conn)?;
-                    drop(conn);
-                    let state = FailureState::new();
-                    let shared = Arc::new(Shared {
-                        disk: DiskBlobStore::open(data.root())
-                            .map_err(SqliteError::EntityPublication)?,
-                        retry_admission: Default::default(),
-                        restart_owner: Arc::downgrade(&data),
-                        restart_session: Mutex::new(None),
-                        peer_authority: Mutex::new(None),
-                        state: state.clone(),
-                        task_cursors: TaskCursors::new(&options.generation),
-                        cursors: NonTaskCursors::new(options.generation),
-                        clock: options.clock,
-                        stopping: AtomicBool::new(false),
-                        interrupts: Mutex::new(
-                            (0..options.read_connections).map(|_| None).collect(),
-                        ),
-                        idle: options.snapshot_idle,
-                        active_reads: Arc::new(super::read_pool::ActiveReads::default()),
-                        #[cfg(test)]
-                        completion_probe: options.completion_probe,
-                        #[cfg(test)]
-                        pin_now: options.pin_now,
-                        #[cfg(test)]
-                        unbounded_read_admission: options.unbounded_read_admission,
-                        #[cfg(test)]
-                        write_admission: options.write_admission,
-                        #[cfg(test)]
-                        write_observation_probe: options.write_observation_probe,
-                    });
-                    let mut pool = ReadPool::open_with_state(
-                        &data,
-                        options.synchronous,
-                        options.read_connections,
-                        state.clone(),
-                    )?;
-                    pool.active = shared.active_reads.clone();
+        #[cfg(test)]
+        let construction_probe = options.construction_probe.clone();
+        let thread = storage_thread_builder(
+            "sqlite-owner",
+            #[cfg(test)]
+            &construction_probe,
+        )?
+        .spawn(move || {
+            #[cfg(test)]
+            let _worker = ConstructionProbe::enter(&construction_probe);
+            let setup = (|| {
+                let mut conn = open_connection_with_memory(
+                    &data,
+                    ConnectionRole::Writer,
+                    options.synchronous,
+                    &memory,
+                )?;
+                migrations::migrate(&data, &mut conn)?;
+                drop(conn);
+                let state = FailureState::new();
+                let shared = Arc::new(Shared {
+                    memory: memory.clone(),
+                    _working: working,
+                    disk: DiskBlobStore::open(data.root())
+                        .map_err(SqliteError::EntityPublication)?,
+                    retry_admission: Default::default(),
+                    restart_owner: Arc::downgrade(&data),
+                    restart_session: Mutex::new(None),
+                    peer_authority: Mutex::new(None),
+                    state: state.clone(),
+                    task_cursors: TaskCursors::new(&options.generation),
+                    cursors: NonTaskCursors::new(options.generation),
+                    clock: options.clock,
+                    stopping: AtomicBool::new(false),
+                    interrupts: Mutex::new((0..options.read_connections).map(|_| None).collect()),
+                    idle: options.snapshot_idle,
+                    active_reads: Arc::new(super::read_pool::ActiveReads::default()),
                     #[cfg(test)]
-                    if let Some(setup) = options.reader_setup {
-                        pool.configure_test_readers(setup);
-                    }
+                    completion_probe: options.completion_probe,
                     #[cfg(test)]
-                    if let Some(probe) = options.reader_progress {
-                        pool.configure_progress_for_test(probe);
-                    }
-                    let (writer, handle) = Writer::open_with_state(
-                        &data,
-                        options.synchronous,
-                        options.writer_capacity,
-                        state,
-                    )?;
+                    pin_now: options.pin_now,
                     #[cfg(test)]
-                    let writer = {
-                        let mut writer = writer;
-                        if let Some(probe) = options.writer_commit_probe {
-                            writer.set_commit_probe(probe);
-                        }
-                        if let Some(setup) = options.writer_setup {
-                            setup(writer.connection_for_test());
-                        }
-                        writer
-                    };
-                    let (reads, requests) = mpsc::sync_channel(options.read_connections);
-                    let requests = Mutex::new(requests);
-                    std::thread::scope(|scope| {
-                        // A construction unwind must stop already spawned workers
-                        // before the scope waits to join them.
-                        struct StopWorkers<'a>(&'a Shared, &'a WriterHandle);
-                        impl Drop for StopWorkers<'_> {
-                            fn drop(&mut self) {
-                                self.0.stop();
-                                self.1.close();
-                            }
-                        }
-                        let _stop = StopWorkers(&shared, &handle);
-                        scope.spawn(move || writer.run());
-                        for index in 0..options.read_connections {
-                            let shared = shared.clone();
-                            let requests = &requests;
-                            let pool = &pool;
-                            scope.spawn(move || read_worker(pool, requests, &shared, index));
-                        }
-                        // A cancelled constructor must close admission so the scoped
-                        // workers can exit; no thread or directory lock is leaked.
-                        if started
-                            .send(Ok((shared.clone(), handle.clone(), reads)))
-                            .is_ok()
-                        {
-                            let _ = stopped.recv();
-                        }
-                        shared.stop();
-                        handle.close();
-                    });
-                    Ok::<_, SqliteError>(())
-                })();
-                if let Err(error) = setup {
-                    let _ = started.send(Err(error));
+                    unbounded_read_admission: options.unbounded_read_admission,
+                    #[cfg(test)]
+                    write_admission: options.write_admission,
+                    #[cfg(test)]
+                    write_observation_probe: options.write_observation_probe,
+                });
+                let mut pool = ReadPool::open_with_state_and_memory(
+                    &data,
+                    options.synchronous,
+                    options.read_connections,
+                    state.clone(),
+                    &memory,
+                )?;
+                pool.active = shared.active_reads.clone();
+                #[cfg(test)]
+                if let Some(setup) = options.reader_setup {
+                    pool.configure_test_readers(setup);
                 }
-            })?;
-        match ready.recv().map_err(|_| SqliteError::WriterClosed)? {
+                #[cfg(test)]
+                if let Some(probe) = options.reader_progress {
+                    pool.configure_progress_for_test(probe);
+                }
+                let (writer, handle) = Writer::open_with_state_and_memory(
+                    &data,
+                    options.synchronous,
+                    options.writer_capacity,
+                    state,
+                    &memory,
+                )?;
+                #[cfg(test)]
+                let writer = {
+                    let mut writer = writer;
+                    if let Some(probe) = options.writer_commit_probe {
+                        writer.set_commit_probe(probe);
+                    }
+                    if let Some(setup) = options.writer_setup {
+                        setup(writer.connection_for_test());
+                    }
+                    writer
+                };
+                let (reads, requests) = mpsc::sync_channel(options.read_connections);
+                let requests = Mutex::new(requests);
+                std::thread::scope(|scope| -> Result<()> {
+                    // A construction unwind must stop already spawned workers
+                    // before the scope waits to join them.
+                    struct StopWorkers<'a>(&'a Shared, &'a WriterHandle);
+                    impl Drop for StopWorkers<'_> {
+                        fn drop(&mut self) {
+                            self.0.stop();
+                            self.1.close();
+                        }
+                    }
+                    let _stop = StopWorkers(&shared, &handle);
+                    #[cfg(test)]
+                    let writer_probe = options.construction_probe.clone();
+                    storage_thread_builder(
+                        "sqlite-writer",
+                        #[cfg(test)]
+                        &options.construction_probe,
+                    )?
+                    .spawn_scoped(scope, move || {
+                        #[cfg(test)]
+                        let _worker = ConstructionProbe::enter(&writer_probe);
+                        writer.run();
+                    })?;
+                    for index in 0..options.read_connections {
+                        let shared = shared.clone();
+                        let requests = &requests;
+                        let pool = &pool;
+                        #[cfg(test)]
+                        let reader_probe = options.construction_probe.clone();
+                        storage_thread_builder(
+                            "sqlite-reader",
+                            #[cfg(test)]
+                            &options.construction_probe,
+                        )?
+                        .spawn_scoped(scope, move || {
+                            #[cfg(test)]
+                            let _worker = ConstructionProbe::enter(&reader_probe);
+                            read_worker(pool, requests, &shared, index);
+                        })?;
+                    }
+                    // A cancelled constructor must close admission so the scoped
+                    // workers can exit; no thread or directory lock is leaked.
+                    if started
+                        .send(Ok((shared.clone(), handle.clone(), reads)))
+                        .is_ok()
+                    {
+                        let _ = stopped.recv();
+                    }
+                    shared.stop();
+                    handle.close();
+                    Ok(())
+                })?;
+                Ok::<_, SqliteError>(())
+            })();
+            if let Err(error) = setup {
+                let _ = started.send(Err(error));
+            }
+        })?;
+        match ready.recv().unwrap_or(Err(SqliteError::WriterClosed)) {
             Ok((shared, writer, reads)) => {
                 let owner = Arc::new(Owner {
                     data: Mutex::new(Some(owner_data)),
@@ -368,10 +444,12 @@ impl SqliteStorage {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone()
                 .ok_or(SqliteError::WriterClosed)?;
-            owner
-                .shared
-                .active_reads
-                .checkpoint(&data, owner.sync, &owner.shared.state)
+            owner.shared.active_reads.checkpoint_with_memory(
+                &data,
+                owner.sync,
+                &owner.shared.state,
+                &owner.shared.memory,
+            )
         })
         .await
         .map_err(|_| SqliteError::WriterClosed)?
@@ -712,5 +790,159 @@ impl Storage for SqliteStorage {
             .attempt(work)
             .await?
             .result
+    }
+}
+
+// An explicit experimental request, not a native-memory or RSS ceiling. Guard
+// rounding, TLS, metadata and allocator retention need separate budget charges.
+const STORAGE_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
+fn storage_thread_builder(
+    name: &str,
+    #[cfg(test)] probe: &Option<Arc<ConstructionProbe>>,
+) -> std::io::Result<std::thread::Builder> {
+    #[cfg(test)]
+    if let Some(probe) = probe {
+        let attempt = probe.attempts.fetch_add(1, Ordering::SeqCst);
+        if probe.fail_at == Some(attempt) {
+            return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+        }
+    }
+    Ok(std::thread::Builder::new()
+        .name(name.into())
+        .stack_size(STORAGE_THREAD_STACK_BYTES))
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct ConstructionProbe {
+    fail_at: Option<usize>,
+    attempts: std::sync::atomic::AtomicUsize,
+    entered: std::sync::atomic::AtomicUsize,
+    exited: std::sync::atomic::AtomicUsize,
+    #[cfg(target_os = "linux")]
+    mappings: Mutex<Vec<usize>>,
+}
+#[cfg(test)]
+struct ConstructionExit(Arc<ConstructionProbe>);
+#[cfg(test)]
+impl Drop for ConstructionExit {
+    fn drop(&mut self) {
+        self.0.exited.fetch_add(1, Ordering::SeqCst);
+    }
+}
+#[cfg(test)]
+impl ConstructionProbe {
+    fn enter(probe: &Option<Arc<Self>>) -> Option<ConstructionExit> {
+        let probe = probe.as_ref()?;
+        probe.entered.fetch_add(1, Ordering::SeqCst);
+        #[cfg(target_os = "linux")]
+        {
+            let marker = 0_u8;
+            let address = &marker as *const u8 as usize;
+            let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+            let size = maps
+                .lines()
+                .find_map(|line| {
+                    let (start, end) = line.split_whitespace().next()?.split_once('-')?;
+                    let start = usize::from_str_radix(start, 16).ok()?;
+                    let end = usize::from_str_radix(end, 16).ok()?;
+                    (start <= address && address < end).then_some(end - start)
+                })
+                .unwrap();
+            probe.mappings.lock().unwrap().push(size);
+        }
+        Some(ConstructionExit(probe.clone()))
+    }
+}
+
+#[cfg(test)]
+mod construction_tests {
+    use super::*;
+
+    #[test]
+    fn failed_spawn_joins_every_started_worker_and_releases_data() {
+        for fail_at in 0..6 {
+            let (_temp, data) = crate::sqlite::test_data();
+            let data = Arc::new(data);
+            let weak = Arc::downgrade(&data);
+            let probe = Arc::new(ConstructionProbe {
+                fail_at: Some(fail_at),
+                ..Default::default()
+            });
+            let result = SqliteStorage::open(
+                data,
+                StorageOptions {
+                    construction_probe: Some(probe.clone()),
+                    ..Default::default()
+                },
+            );
+            // Ensure a regression that succeeds also stops/joins before assertions.
+            let error = match result {
+                Ok(storage) => {
+                    storage.owner.stop();
+                    let thread = storage.owner.thread.lock().unwrap().take().unwrap();
+                    thread.join().unwrap();
+                    drop(storage);
+                    None
+                }
+                Err(error) => Some(error),
+            };
+            assert!(
+                matches!(error, Some(SqliteError::Io(ref e)) if e.kind() == std::io::ErrorKind::WouldBlock),
+                "spawn {fail_at}: {error:?}"
+            );
+            assert_eq!(probe.attempts.load(Ordering::SeqCst), fail_at + 1);
+            assert_eq!(probe.entered.load(Ordering::SeqCst), fail_at);
+            assert_eq!(probe.exited.load(Ordering::SeqCst), fail_at);
+            assert!(
+                weak.upgrade().is_none(),
+                "spawn {fail_at} retained data lock owner"
+            );
+            let reopened = DataDir::acquire(
+                &_temp.path().join("data"),
+                &crate::data_dir::Holder {
+                    kind: crate::data_dir::LockKind::Daemon,
+                    pid: std::process::id(),
+                    started_at: "synthetic".into(),
+                    binary_version: "test".into(),
+                    executable: "/synthetic/orch".into(),
+                },
+            )
+            .unwrap();
+            let recovered =
+                SqliteStorage::open(Arc::new(reopened), StorageOptions::default()).unwrap();
+            recovered.owner.stop();
+            let thread = recovered.owner.thread.lock().unwrap().take().unwrap();
+            thread.join().unwrap();
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn every_storage_worker_requests_eight_mib_and_joins() {
+        let (_temp, data) = crate::sqlite::test_data();
+        let probe = Arc::new(ConstructionProbe::default());
+        let storage = SqliteStorage::open(
+            Arc::new(data),
+            StorageOptions {
+                construction_probe: Some(probe.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        storage.owner.stop();
+        let thread = storage.owner.thread.lock().unwrap().take().unwrap();
+        thread.join().unwrap();
+        assert_eq!(probe.entered.load(Ordering::SeqCst), 6);
+        assert_eq!(probe.exited.load(Ordering::SeqCst), 6);
+        let mappings = probe.mappings.lock().unwrap();
+        eprintln!("storage virtual stack mappings (not RSS): {mappings:?}");
+        assert_eq!(mappings.len(), 6);
+        for &size in mappings.iter() {
+            assert!(
+                (8 * 1024 * 1024..10 * 1024 * 1024).contains(&size),
+                "mapping: {size}"
+            );
+        }
     }
 }

@@ -285,6 +285,18 @@ const LEDGER: &[(&str, Verdict)] = &[
         Verdict::PerProcess("SCENARIOS at :13 serialises mutations of process-global spawn hooks"),
     ),
     (
+        "crates/orch-infra/src/sqlite/storage/mod.rs",
+        Verdict::Scoped(
+            "ConstructionProbe::enter (cfg(test), cfg(linux)) at :842 reads this \
+             process's own /proc/self/maps and keeps only the mapping that contains the \
+             address of a local of the storage worker thread it runs on, to record that \
+             thread's stack size. Only a probe the test passes in through StorageOptions \
+             calls it, and ConstructionProbe is referenced nowhere else. Another test \
+             process has its own maps, so it cannot change the answer. It is the file's \
+             only match",
+        ),
+    ),
+    (
         "crates/orch-infra/src/sqlite/storage/restart.rs",
         Verdict::PerProcess(
             "STARTED is a process-local registry of weak DataDir ownership identities; \
