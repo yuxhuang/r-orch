@@ -54,3 +54,16 @@ Once both prerequisite commits are public and the synthetic package is accepted,
 use the Actions dispatch UI for `t21-e54-nightly`. A later change may pin admitted
 refs and add a nightly cron. Roll back by reverting this workflow and helper
 commit; this lane changes no production settings, releases or required PR checks.
+
+Reusing the local output directory creates a fresh `invocation-*` subdirectory
+for each run's shards, combined rows, logs and private test environment. The stable
+`report.json` is reset to failure before environment, package or build checks;
+only the current invocation's comparison can replace it. Missing current shards
+fail even if earlier passing shards remain. Remove the output directory when its
+logs are no longer needed. The workflow clears its reserved scratch before any
+prerequisite step, so a failure before replay cannot summarize an earlier success.
+
+Runner freshness controls (benign synthetic miniature package and child processes,
+without a Rust build or corpus replay):
+
+`python3 -B -I scripts/ci/t21-e54/test_run.py`

@@ -8,6 +8,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 
 HERE = Path(__file__).resolve().parent
 
@@ -21,6 +22,12 @@ def main():
     a = p.parse_args()
     reader, corpus, out = a.reader.resolve(), a.corpus.resolve(), a.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
+    report = out / 'report.json'
+    # Invalidate prior success before environment, package or build checks.
+    report.write_text(json.dumps({
+        'pass': False, 'classes': {'execution_or_prerequisite': 1}}, indent=2) + '\n')
+    # Reusing scratch is supported, but no shard/log/combined rows are reused.
+    out = Path(tempfile.mkdtemp(prefix='invocation-', dir=out))
     if not 1 <= a.shards <= 16:
         p.error('shards must be in 1..16')
     env = os.environ.copy()
@@ -97,7 +104,7 @@ def main():
             for path in [*(out / f'public-{i}.tsv' for i in range(a.shards)), out / 'importer.tsv']:
                 combined.write(path.read_text())
         call([sys.executable, '-I', str(HERE / 'verify.py'), str(corpus), '--results',
-              str(out / 'results.tsv'), '--report', str(out / 'report.json')], 'verify.log')
+              str(out / 'results.tsv'), '--report', str(report)], 'verify.log')
     finally:
         for _, target in targets:
             target.unlink(missing_ok=True)

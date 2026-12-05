@@ -22,10 +22,18 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 180
     steps:
+      - name: Invalidate prior replay summary before prerequisites
+        shell: bash
+        run: |
+          rm -rf "$RUNNER_TEMP/e54"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           path: tooling
+      - name: Verify matcher and runner controls
+        run: |
+          python3 -B -I tooling/scripts/ci/t21-e54/test_verify.py
+          python3 -B -I tooling/scripts/ci/t21-e54/test_run.py
       - name: Require immutable public inputs
         env:
           READER_COMMIT: ${{ inputs.reader_commit }}
