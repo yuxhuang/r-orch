@@ -333,6 +333,12 @@ impl Ledger {
         }
     }
 
+    /// What the live terms may still grow by before a charge is refused.
+    pub(super) fn spare(&self) -> usize {
+        self.total()
+            .map_or(0, |live| self.limit.saturating_sub(live))
+    }
+
     /// The most the live terms ever summed to.
     pub fn peak(&self) -> usize {
         self.peak
@@ -468,6 +474,29 @@ fn read_text_inner(
     ledger.release(Term::Canonical, ledger.live_of(Term::Canonical));
     ledger.release(Term::Output, old_output);
     Ok(Prepared::identity(Cow::Owned(corrected)))
+}
+
+/// [`read_text`] without its E50 preparation pass, for the one reader that can refuse a
+/// document on its first events ([`Prepared::prefix_events`]): the same text and the same
+/// charges as `read_text` makes when there is no region and no raw LS or PS to correct.
+///
+/// `None` when the text holds a raw LS or PS that the correction would read, which needs the
+/// prepared view. The ledger has then been charged and the caller must restore it before
+/// calling [`read_text`].
+pub(super) fn read_text_unprepared(
+    text: &str,
+    ledger: &mut Ledger,
+) -> Result<Option<Prepared<'static>>, BudgetRefusal> {
+    let canonical = charged_canonical(text.len(), text, ledger)?;
+    let (canonical, fault) = prepared::text_prepared(canonical, ledger)?;
+    if fault.is_none() && super::has_line_separator(&canonical) {
+        return Ok(None);
+    }
+    let prepared = match fault {
+        Some(reason) => Prepared::refused(canonical, reason),
+        None => Prepared::identity(canonical),
+    };
+    prepared.into_owned(ledger).map(Some)
 }
 
 /// A walk's view of `text` (a preliminary pass of the strict or organization reader; `source` is

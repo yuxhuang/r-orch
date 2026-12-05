@@ -20,6 +20,14 @@ pub(super) fn scalar_reads(reset: bool) -> usize {
     SCALAR_READS.with(|n| if reset { n.replace(0) } else { n.get() })
 }
 
+#[cfg(test)]
+thread_local! { static PULLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+/// Events requested from the parser by [`Prepared::prefix_events`] on this thread.
+#[cfg(test)]
+pub(super) fn pulls(reset: bool) -> usize {
+    PULLS.with(|n| if reset { n.replace(0) } else { n.get() })
+}
+
 /// A reader keeps parser diagnostics and policy refusals distinct when mapping errors.
 #[derive(Debug)]
 pub enum EventError {
@@ -74,7 +82,7 @@ impl<'t> Prepared<'t> {
         }
     }
 
-    fn refused(canonical: Cow<'t, str>, reason: &'static str) -> Self {
+    pub(super) fn refused(canonical: Cow<'t, str>, reason: &'static str) -> Self {
         Self {
             fault: Some(reason),
             ..Self::identity(canonical)
@@ -201,6 +209,91 @@ impl<'t> Prepared<'t> {
             last: 0,
             done: false,
         }
+    }
+}
+
+/// Why [`Prepared::prefix_events`] cannot answer for the document.
+pub(super) enum Stop {
+    /// An E50 region may start at or before this point, so the parser's reading of the
+    /// unprepared text cannot be trusted from here: only a full preparation can say.
+    Prepare,
+    Fault(EventError),
+}
+
+impl Prepared<'_> {
+    /// The events [`Prepared::checked_events`] would give an unprepared text, for a reader
+    /// that can refuse a document on its first events and so need not prepare the rest.
+    ///
+    /// The parser reads the canonical text itself and the Locator follows it, one event
+    /// behind, never past the start of the event it has just seen. The text before the first
+    /// region is the same in the parser's view and in C, so every event and error that
+    /// starts before it is the one the prepared adapter gives, in C's coordinates. At the
+    /// first event or error that starts at or after a region (and at the stream's end,
+    /// which proves there was none) the stream stops with [`Stop::Prepare`] instead of
+    /// answering. Policy runs on each event before it is yielded, as in the adapter.
+    /// Nothing past the last event requested has been lexed beyond its own token.
+    ///
+    /// The text must be unprepared: no region has been measured and no view built.
+    pub(super) fn prefix_events(&self) -> impl Iterator<Item = Result<Event<'_>, Stop>> {
+        debug_assert!(self.view.is_none() && self.regions == 0);
+        Prefix {
+            parser: Parser::new_from_str(self.canonical()),
+            names: AnchorNames::new(self.canonical()),
+            locator: Locator::new(self.canonical()),
+            done: false,
+        }
+    }
+}
+
+struct Prefix<'t, I> {
+    parser: I,
+    names: AnchorNames<'t>,
+    locator: Locator<'t>,
+    done: bool,
+}
+
+impl<'t, I: Iterator<Item = Result<(Event<'t>, Span), ScanError>>> Prefix<'t, I> {
+    /// Whether a region starts at or before `at`, lexing no further than that.
+    fn region_by(&mut self, at: usize) -> bool {
+        matches!(self.locator.lex(at), Scan::Region(_))
+    }
+}
+
+impl<'t, I: Iterator<Item = Result<(Event<'t>, Span), ScanError>>> Iterator for Prefix<'t, I> {
+    type Item = Result<Event<'t>, Stop>;
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        let item = self.parser.next()?;
+        #[cfg(test)]
+        PULLS.with(|n| n.set(n.get() + 1));
+        let (event, span) = match item {
+            Ok(item) => item,
+            Err(error) => {
+                self.done = true;
+                return Some(Err(if self.region_by(error.marker().index()) {
+                    Stop::Prepare
+                } else {
+                    Stop::Fault(EventError::Parser(error))
+                }));
+            }
+        };
+        // The end of the stream is the one event that vouches for the rest of the text.
+        let at = if matches!(event, Event::StreamEnd) {
+            usize::MAX
+        } else {
+            span.start.index()
+        };
+        if self.region_by(at) {
+            self.done = true;
+            return Some(Err(Stop::Prepare));
+        }
+        if let Err(fault) = self.names.observe(&event, span) {
+            self.done = true;
+            return Some(Err(Stop::Fault(EventError::Policy(fault))));
+        }
+        Some(Ok(event))
     }
 }
 
@@ -474,10 +567,24 @@ impl<'t> Locator<'t> {
         }
     }
 }
-impl Iterator for Locator<'_> {
-    type Item = Region;
-    fn next(&mut self) -> Option<Region> {
+/// Where a bounded [`Locator::lex`] stopped.
+enum Scan {
+    Region(Region),
+    /// The next token would start after the limit; the cursor is between tokens.
+    Paused,
+    End,
+}
+
+impl Locator<'_> {
+    /// Lex until a region is found, the text ends, or the next token would start after
+    /// character `limit`. Tokens are never split, so a region that starts at or before
+    /// `limit` is returned whole and the cursor always rests between tokens: `lex` calls
+    /// with growing limits visit exactly the characters one unbounded pass visits.
+    fn lex(&mut self, limit: usize) -> Scan {
         while let Some(c) = self.peek() {
+            if self.pos.chars > limit {
+                return Scan::Paused;
+            }
             if self.line_start {
                 while self.peek() == Some(' ') {
                     self.bump();
@@ -509,10 +616,12 @@ impl Iterator for Locator<'_> {
                     let scanned = self.quoted(single);
                     self.node = false;
                     self.value = false;
-                    let (end, zero, valid) = scanned?;
+                    let Some((end, zero, valid)) = scanned else {
+                        return Scan::End;
+                    };
                     let colon = self.rest().trim_start_matches(blank).starts_with(':');
                     if eligible && zero && valid && !colon {
-                        return Some(Region { start, end, single });
+                        return Scan::Region(Region { start, end, single });
                     }
                 }
                 '[' | '{' => {
@@ -568,7 +677,16 @@ impl Iterator for Locator<'_> {
                 }
             }
         }
-        None
+        Scan::End
+    }
+}
+impl Iterator for Locator<'_> {
+    type Item = Region;
+    fn next(&mut self) -> Option<Region> {
+        match self.lex(usize::MAX) {
+            Scan::Region(region) => Some(region),
+            Scan::Paused | Scan::End => None,
+        }
     }
 }
 
@@ -671,15 +789,15 @@ fn render(text: &str, r: Region, mut put: impl FnMut(char, Position)) -> Positio
     r.end
 }
 
-/// Measure and fill run identical lexical transitions. No edit or projection vector is retained.
-pub(super) fn prepare<'t>(
+/// The text as libyaml reads its first line ([`super::prepare_text`]): the leading mark's column
+/// and a glued version comment are repaired once, here, so that the policy lexer, the parser and
+/// every slice read one text. A copy is charged as the canonical copy and replaces the NEL copy,
+/// if there was one. The reason is set when [`super::prepare_text`] refused the text, which is
+/// then left as it was.
+pub(super) fn text_prepared<'t>(
     canonical: Cow<'t, str>,
     ledger: &mut Ledger,
-) -> Result<Prepared<'t>, BudgetRefusal> {
-    // The text as libyaml reads its first line ([`super::prepare_text`]) is the canonical text:
-    // the leading mark's column and a glued version comment are repaired once, here, so that
-    // the policy lexer, the parser and every slice read one text. A copy is charged as the
-    // canonical copy and replaces the NEL copy, if there was one.
+) -> Result<(Cow<'t, str>, Option<&'static str>), BudgetRefusal> {
     let held = match &canonical {
         Cow::Owned(copy) => copy.capacity(),
         Cow::Borrowed(_) => 0,
@@ -694,31 +812,43 @@ pub(super) fn prepare<'t>(
         0
     };
     ledger.charge(Term::Canonical, bound)?;
-    let canonical = match super::prepare_text(&canonical) {
+    Ok(match super::prepare_text(&canonical) {
         Err(reason) => {
             ledger.release(Term::Canonical, bound);
-            return Ok(Prepared::refused(canonical, reason));
+            (canonical, Some(reason))
         }
         Ok(Cow::Borrowed(kept)) => {
             // Borrowed is the text itself, or what follows a leading mark that a first-line
             // `%TAG` leaves unshifted: no copy is made, and the mark is not kept.
             let skip = canonical.len() - kept.len();
             ledger.release(Term::Canonical, bound);
-            match canonical {
+            let text = match canonical {
                 text if skip == 0 => text,
                 Cow::Borrowed(text) => Cow::Borrowed(&text[skip..]),
                 Cow::Owned(mut text) => {
                     text.drain(..skip);
                     Cow::Owned(text)
                 }
-            }
+            };
+            (text, None)
         }
         Ok(Cow::Owned(copy)) => {
             ledger.hold(Term::Canonical, held + copy.capacity())?;
             ledger.release(Term::Canonical, held);
-            Cow::Owned(copy)
+            (Cow::Owned(copy), None)
         }
-    };
+    })
+}
+
+/// Measure and fill run identical lexical transitions. No edit or projection vector is retained.
+pub(super) fn prepare<'t>(
+    canonical: Cow<'t, str>,
+    ledger: &mut Ledger,
+) -> Result<Prepared<'t>, BudgetRefusal> {
+    let (canonical, fault) = text_prepared(canonical, ledger)?;
+    if let Some(reason) = fault {
+        return Ok(Prepared::refused(canonical, reason));
+    }
     let mut length = canonical.len();
     let mut regions = 0;
     let mut scratch = 0;

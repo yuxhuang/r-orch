@@ -14,6 +14,8 @@ mod line_breaks;
 #[cfg(test)]
 mod line_separator_tests;
 mod line_separators;
+#[cfg(test)]
+mod prefix_tests;
 mod prepared;
 #[cfg(test)]
 mod refused_prefix_tests;
@@ -921,8 +923,25 @@ fn migration_notice(refusal: &BudgetRefusal) -> &'static str {
 /// wraps and nothing is built before the test. The sums are not refunded when a
 /// document is refused.
 fn guard_yaml(path: &Path, prepared: &Prepared<'_>, limits: &YamlLimits) -> Result<u64> {
-    use saphyr_parser::Event;
+    if let Some(reason) = prepared.text_fault() {
+        return Err(text_fault_error(path, reason));
+    }
+    let events = prepared.checked_events().map(|event| {
+        event
+            .map(|(event, _, _)| event)
+            .map_err(prepared::Stop::Fault)
+    });
+    let total = guard_events(path, events, limits)?;
+    Ok(total.expect("a prepared text never defers its preparation"))
+}
 
+/// [`guard_yaml`] over any stream of checked events. `Ok(None)` is a stream that stopped for
+/// [`prepared::Stop::Prepare`] before the guard refused or finished: it has judged nothing.
+fn guard_events<'t>(
+    path: &Path,
+    events: impl Iterator<Item = std::result::Result<Event<'t>, prepared::Stop>>,
+    limits: &YamlLimits,
+) -> Result<Option<u64>> {
     let refuse = |rule: &'static str, limit: u64, observed: u64, message: String| -> Error {
         Error::serde(
             message,
@@ -1029,19 +1048,19 @@ fn guard_yaml(path: &Path, prepared: &Prepared<'_>, limits: &YamlLimits) -> Resu
     // Refuse a repeated anchor name before any alias is counted, let alone before
     // a value is built: the counts below are per anchor id, and the decoder that
     // builds the value resolves a repeated name differently.
-    if let Some(reason) = prepared.text_fault() {
-        return Err(Error::other(format!(
-            "{} is not valid YAML: {reason}",
-            path.display()
-        )));
-    }
-    for event in prepared.checked_events() {
-        let (event, _, _) = event.map_err(|error| match error {
-            EventError::Parser(error) => {
-                Error::other(format!("{} is not valid YAML: {error}", path.display()))
+    for event in events {
+        let event = match event {
+            Ok(event) => event,
+            Err(prepared::Stop::Prepare) => return Ok(None),
+            Err(prepared::Stop::Fault(error)) => {
+                return Err(match error {
+                    EventError::Parser(error) => {
+                        Error::other(format!("{} is not valid YAML: {error}", path.display()))
+                    }
+                    EventError::Policy(fault) => fault_error(path, &fault),
+                });
             }
-            EventError::Policy(fault) => fault_error(path, &fault),
-        })?;
+        };
         match event {
             Event::DocumentStart(_) => anchors = HashMap::new(),
             Event::Scalar(value, _, aid, tag) => {
@@ -1123,7 +1142,12 @@ fn guard_yaml(path: &Path, prepared: &Prepared<'_>, limits: &YamlLimits) -> Resu
             _ => {}
         }
     }
-    Ok(total.nodes)
+    Ok(Some(total.nodes))
+}
+
+/// The refusal of a text that [`prepare_text`] refused.
+fn text_fault_error(path: &Path, reason: &str) -> Error {
+    Error::other(format!("{} is not valid YAML: {reason}", path.display()))
 }
 
 /// The refusal an [`AnchorFault`] becomes. A repeated or unmatched anchor keeps
@@ -1230,7 +1254,7 @@ pub async fn parse_yaml_bytes_scratch(
     scratch: &mut SeparatorLedger,
 ) -> Result<serde_yaml_ng::Value> {
     let entry_output = scratch.live_of(SeparatorTerm::Output);
-    let result = parse_yaml_bytes_scratch_inner(path, content, limits, scratch).await;
+    let result = parse_yaml_bytes_scratch_inner(path, content, limits, scratch, true).await;
     // Both a completed constructor and every early refusal have dropped their Prepared.
     scratch.release(
         SeparatorTerm::Output,
@@ -1239,11 +1263,14 @@ pub async fn parse_yaml_bytes_scratch(
     result
 }
 
+/// `prefix` is false only for a test that wants the full preparation first, the reference
+/// the first attempt ([`guard_prefix`]) must agree with.
 async fn parse_yaml_bytes_scratch_inner(
     path: &Path,
     content: &[u8],
     limits: &YamlLimits,
     scratch: &mut SeparatorLedger,
+    prefix: bool,
 ) -> Result<serde_yaml_ng::Value> {
     // Source size and a non-expanding event fold precede construction. The
     // constructor uses that same safe parser and separately budgets its arena
@@ -1277,19 +1304,39 @@ async fn parse_yaml_bytes_scratch_inner(
     // The source ceiling was applied above to the bytes as they arrived. Correction may spell them
     // longer, so the constructor is told the original length rather than measure its own text.
     let source_bytes = content.len();
-    let content =
-        line_separators::read_text(text, limits.depth, scratch).map_err(
-            |refusal| match &refusal.fault {
-                Some(fault) => fault_error(path, fault),
-                None => separator_error(path, refusal.budget),
-            },
-        )?;
-    // Keep the preliminary check: it refuses expansions before building the
-    // temporary arena. Its state is dropped before the blocking constructor.
-    content
-        .charge_events(scratch)
-        .map_err(|refusal| separator_error(path, refusal))?;
-    guard_yaml(path, &content, limits)?;
+    // A document the guard refuses on its first events, or accepts with no E50 region in it,
+    // is read without the preparation pass that would lex every byte after those events.
+    let ledger_before = scratch.clone();
+    // Only under the default allowance, which holds every charge the full preparation can make
+    // for a text this long, so that no memory refusal of the full preparation could have come
+    // before the guard's. A ledger with less spare than that reads as it always has.
+    let first = if prefix && scratch.spare() >= SeparatorLedger::allowance(text.len()) {
+        guard_prefix(path, text, limits, scratch)?
+    } else {
+        None
+    };
+    let content = match first {
+        Some(content) => content,
+        None => {
+            // Anything the first attempt could not settle (a region, a charge it could not
+            // make, a raw LS or PS) is read from the beginning, exactly as before it.
+            *scratch = ledger_before;
+            let content =
+                line_separators::read_text(text, limits.depth, scratch).map_err(|refusal| {
+                    match &refusal.fault {
+                        Some(fault) => fault_error(path, fault),
+                        None => separator_error(path, refusal.budget),
+                    }
+                })?;
+            // Keep the preliminary check: it refuses expansions before building the
+            // temporary arena. Its state is dropped before the blocking constructor.
+            content
+                .charge_events(scratch)
+                .map_err(|refusal| separator_error(path, refusal))?;
+            guard_yaml(path, &content, limits)?;
+            content
+        }
+    };
     // There is no timeout: blocking tasks cannot be cancelled. Bounds are
     // enforced by the decoder before it retains or expands source nodes.
     let owned_path = path.to_path_buf();
@@ -1341,6 +1388,34 @@ async fn parse_yaml_bytes_scratch_inner(
         scratch.live_of(SeparatorTerm::Scalar),
     );
     Ok(value)
+}
+
+/// The shared reader's first attempt at `text`: its [`Prepared`] value if the guard accepted
+/// it on the parser's own reading, the guard's refusal if the guard refused it, and `None`
+/// if only the full preparation can judge it ([`prepared::Stop::Prepare`]).
+///
+/// The parser reads the canonical text and the E50 locator follows one event behind
+/// ([`Prepared::prefix_events`]), so a document refused at an early event is refused having
+/// lexed little past it. Every event that starts before the first region is the one the
+/// prepared adapter gives, so the refusal is the one the full preparation would reach.
+fn guard_prefix(
+    path: &Path,
+    text: &str,
+    limits: &YamlLimits,
+    scratch: &mut SeparatorLedger,
+) -> Result<Option<Prepared<'static>>> {
+    // A charge the text's own preparation would not make, or one it could not afford, is the
+    // full preparation's to judge: it makes the real ones, so no refusal is invented here.
+    let Ok(Some(content)) = line_separators::read_text_unprepared(text, scratch) else {
+        return Ok(None);
+    };
+    if content.charge_events(scratch).is_err() {
+        return Ok(None);
+    }
+    if let Some(reason) = content.text_fault() {
+        return Err(text_fault_error(path, reason));
+    }
+    Ok(guard_events(path, content.prefix_events(), limits)?.map(|_| content))
 }
 
 fn strict_yaml_error(path: &Path, err: &Error) -> Error {
