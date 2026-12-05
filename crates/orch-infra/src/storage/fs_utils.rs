@@ -1218,6 +1218,48 @@ mod tests {
         );
     }
 
+    /// A stored file that was edited by hand reads as orch 1.0 read it: a raw NEL is a line
+    /// break, an explicit float keeps its grammar, a `%YAML` version it did not know is
+    /// refused, and a mark followed by a document end is refused by name, never read as null.
+    #[tokio::test]
+    async fn a_hand_edited_file_is_read_as_1_0_read_it() {
+        let temp = tempfile::tempdir().unwrap();
+        clear_ensured_dirs();
+        let path = temp.path().join("edited.yml");
+        let read = |text: String| {
+            let path = path.clone();
+            async move {
+                std::fs::write(&path, text).unwrap();
+                read_yaml_value(&path).await
+            }
+        };
+        // A key ends at a NEL, and a quoted scalar folds across it.
+        let value = read("a: 1\u{85}b: \"x\u{85}  y\"\n".into()).await.unwrap();
+        let value = value.expect("present");
+        assert_eq!(value["a"].as_i64(), Some(1));
+        assert_eq!(value["b"].as_str(), Some("x y"));
+        // Never the NEL left in the value.
+        assert!(read("a: \"x\u{85}y\"\n".into()).await.is_err());
+        for refused in ["+-1.5", "+-.inf", "+.nan"] {
+            assert!(
+                read(format!("a: !!float '{refused}'\n")).await.is_err(),
+                "{refused}"
+            );
+        }
+        assert_eq!(
+            read("a: !!float '+1.5'\n".into()).await.unwrap().unwrap()["a"].as_f64(),
+            Some(1.5)
+        );
+        assert!(read("%YAML 1.3\n---\na: 1\n".into()).await.is_err());
+        assert!(read("%YAML 1.2\n---\na: 1\n".into()).await.is_ok());
+        let err = read("\u{feff}...\n".into()).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("a document-end marker cannot come before the first document"),
+            "{err}"
+        );
+    }
+
     #[tokio::test]
     async fn a_nested_alias_bomb_is_refused_by_the_node_count() {
         let temp = tempfile::tempdir().unwrap();
@@ -2453,48 +2495,123 @@ mod c0_rereview {
         assert!(format!("{err}").contains("expands to at least"), "{err}");
     }
 
+    /// Redefining an anchor name used to be counted "against the definition in
+    /// scope". It is now refused outright (E42 R-2): the decoder resolves a repeated
+    /// name differently from the parser that counts, so neither order is read. What
+    /// the old test protected, that an alias is counted against the node it names,
+    /// is kept with distinct names.
     #[tokio::test]
-    async fn anchor_redefinition_counts_against_the_definition_in_scope() {
-        // Small defined first, then large: the aliases after the redefinition
-        // must be counted against the LARGE one.
-        let mut doc = String::from("a: &x [1]\nuse_small: *x\nbig: &x [");
-        for i in 0..5000 {
-            if i > 0 {
-                doc.push(',');
-            }
-            doc.push_str("\"z\"");
-        }
-        doc.push_str("]\n");
-        for n in 0..60 {
-            doc.push_str(&format!("u{n}: *x\n"));
-        }
+    async fn anchor_redefinition_is_refused_and_distinct_names_are_counted_by_what_they_name() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("redef.yml");
+        let big = format!("[{}]", vec!["\"z\""; 5000].join(","));
+        let aliases: String = (0..60).map(|n| format!("u{n}: *{{}}\n")).collect();
+
+        // Small then large under one name, and large then small: both refused.
+        for (first, second) in [("[1]", big.as_str()), (big.as_str(), "[1]")] {
+            let doc = format!(
+                "a: &x {first}\nuse_first: *x\nb: &x {second}\n{}",
+                aliases.replace("{}", "x")
+            );
+            let path = dir.path().join("redef.yml");
+            tokio::fs::write(&path, &doc).await.unwrap();
+            let err = read_yaml_value(&path).await.expect_err("repeated name");
+            assert!(format!("{err}").contains("defined more than once"), "{err}");
+        }
+
+        // Distinct names: 60 aliases of the large node are counted against it...
+        let doc = format!(
+            "a: &small [1]\nuse_small: *small\nb: &large {big}\n{}",
+            aliases.replace("{}", "large")
+        );
+        let path = dir.path().join("distinct.yml");
         tokio::fs::write(&path, &doc).await.unwrap();
-        let err = read_yaml_value(&path)
-            .await
-            .expect_err("large-after-small must be refused");
+        let err = read_yaml_value(&path).await.expect_err("over budget");
         assert!(format!("{err}").contains("expands to at least"), "{err}");
 
-        // And the reverse: large first, redefined small, then aliased. Those
-        // aliases are cheap, so the document must still PARSE.
-        let mut ok = String::from("big: &y [");
-        for i in 0..200 {
-            if i > 0 {
-                ok.push(',');
-            }
-            ok.push_str("\"z\"");
-        }
-        ok.push_str("]\nsmall: &y [1]\n");
-        for n in 0..60 {
-            ok.push_str(&format!("u{n}: *y\n"));
-        }
-        let path2 = dir.path().join("redef2.yml");
-        tokio::fs::write(&path2, &ok).await.unwrap();
-        let value = read_yaml_value(&path2)
+        // ...and the same aliases of the small node are cheap and parse.
+        let doc = format!(
+            "a: &small [1]\nb: &large {big}\n{}",
+            aliases.replace("{}", "small")
+        );
+        let path = dir.path().join("distinct_ok.yml");
+        tokio::fs::write(&path, &doc).await.unwrap();
+        let value = read_yaml_value(&path)
             .await
-            .expect("small-after-large must parse");
+            .expect("small aliases must parse");
         assert!(value.is_some());
+    }
+
+    /// C1 and the amended lexical rules, at the storage reader every config and
+    /// entity read goes through.
+    #[tokio::test]
+    async fn a_tag_directive_and_an_unrestricted_name_are_refused_by_the_storage_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        for (file, doc, needle) in [
+            (
+                "tag.yml",
+                "%TAG !e! tag:example.com,2000:\n---\na: !e!x 1\n",
+                "%TAG",
+            ),
+            (
+                "bom_tag.yml",
+                "\u{feff}%TAG !e! tag:example.com,2000:\r\n---\r\na: !e!x 1\r\n",
+                "%TAG",
+            ),
+            ("name.yml", "a: &x.y 1\nb: 2\n", "anchor or alias name"),
+        ] {
+            let path = dir.path().join(file);
+            std::fs::write(&path, doc).unwrap();
+            let err = read_yaml_value(&path).await.expect_err(file);
+            assert!(err.to_string().contains(needle), "{file}: {err}");
+            // The reader never rewrites what it refuses.
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), doc);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_leading_bom_and_any_line_ending_read_as_the_same_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("plain.yml");
+        std::fs::write(&plain, "name: x\nitems:\n  - 1\n  - two\n").unwrap();
+        let expected = read_yaml_value(&plain).await.unwrap();
+        for (file, doc) in [
+            ("lf.yml", "name: x\nitems:\n  - 1\n  - two\n"),
+            ("crlf.yml", "name: x\r\nitems:\r\n  - 1\r\n  - two\r\n"),
+            ("cr.yml", "name: x\ritems:\r  - 1\r  - two\r"),
+            ("bom.yml", "\u{feff}name: x\nitems:\n  - 1\n  - two\n"),
+            (
+                "bom_crlf.yml",
+                "\u{feff}name: x\r\nitems:\r\n  - 1\r\n  - two\r\n",
+            ),
+        ] {
+            let path = dir.path().join(file);
+            std::fs::write(&path, doc).unwrap();
+            assert_eq!(read_yaml_value(&path).await.unwrap(), expected, "{file}");
+        }
+    }
+
+    /// What orch itself writes must pass every amended rule: a prose line that
+    /// looks like a directive, a marker, an anchor or an alias is scalar data.
+    #[tokio::test]
+    async fn orch_written_prose_that_looks_like_yaml_syntax_round_trips() {
+        #[derive(Debug, serde::Serialize, serde::Deserialize, PartialEq)]
+        struct Agent {
+            name: String,
+            role: String,
+            created_at: String,
+            note: String,
+        }
+        let original = Agent {
+            name: "reviewer".into(),
+            role: "First line.\n%TAG !e! tag:example.com,2000:\n%YAML 1.2\n---\n...\n&anchor *alias <<: x\n  - item\n"
+                .into(),
+            created_at: "2026-12-04T03:16:43.947Z".into(),
+            note: "%TAG at the start".into(),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.yml");
+        write_yaml(&path, &original).await.unwrap();
+        assert_eq!(read_yaml::<Agent>(&path).await.unwrap(), Some(original));
     }
 
     #[tokio::test]
