@@ -1,4 +1,5 @@
 //! Budget checks run before deserialization on the same retained bytes.
+use super::shape::Shapes;
 use serde::de::DeserializeOwned;
 use std::{collections::HashMap, fmt, io::Read, path::Path};
 
@@ -42,7 +43,22 @@ pub(crate) struct Refusal {
 }
 impl Refusal {
     fn budget(rule: &'static str, limit: u64, observed: u64) -> Self {
-        let compatibility = if matches!(rule, "depth" | "expanded_bytes" | "tag") {
+        let compatibility = if matches!(
+            rule,
+            "depth"
+                | "expanded_bytes"
+                | "tag"
+                | "anchor_repeat"
+                | "anchor_alignment"
+                | "anchor_name"
+                | "directive"
+                | "expanded_tag_bytes"
+                | "line_break"
+                | "block_scalar_blank"
+                | "block_scalar_root"
+                | "block_scalar_eof"
+                | "implicit_key"
+        ) {
             "; this import rule is stricter than the 1.0 reader"
         } else {
             ""
@@ -84,7 +100,6 @@ fn add(rule: &'static str, a: u64, b: u64, limit: u64) -> Result<u64> {
         .ok_or_else(|| Refusal::budget(rule, limit, u64::MAX))?;
     within(rule, sum, limit)
 }
-
 /// Reads at most the ceiling plus one byte. Does not open or modify a path.
 pub(crate) fn read_bounded(reader: impl Read, limit: usize) -> Result<Vec<u8>> {
     let cap = (limit as u64)
@@ -126,31 +141,64 @@ fn place(
 /// Iterative event fold. Anchors memoize counts and heights, never expanded trees.
 /// Uses the same maintained event parser as the guarded 1.0 reader.
 pub(crate) fn check_yaml(bytes: &[u8], limits: Limits) -> Result<()> {
-    use saphyr_parser::{Event, Parser};
+    use orch_core::definition_yaml::EventError;
+    use saphyr_parser::Event;
     within("bytes", bytes.len() as u64, limits.bytes as u64)?;
     let text = std::str::from_utf8(bytes).map_err(|e| Refusal::invalid("parse", e))?;
+    // The bytes counted above include a leading mark; neither parser is shown it.
+    let text = orch_core::definition_yaml::strip_bom(text).ok_or_else(|| {
+        Refusal::invalid(
+            "parse",
+            "a byte-order mark may begin the source once and nowhere else",
+        )
+    })?;
+    // libyaml reads a raw NEL as LF and the safe parser does not, so both passes below
+    // and the decoder read the NEL as LF. LS and PS have no such rewrite (see
+    // `orch_core::definition_yaml::canonical_line_breaks`): a document that holds
+    // either is refused here, before it is read as something the 1.0 reader did not.
+    if orch_core::definition_yaml::has_line_separator(text) {
+        return Err(Refusal::budget("line_break", 0, 1));
+    }
+    // The prepared value charges the delivered length, the NEL copy and the event pass to this
+    // walk's ledger, which is local to this call. Its policy text is the canonical text; its events
+    // carry a private repair for a column-zero quoted block value (E50), in canonical coordinates.
+    let mut ledger = orch_core::definition_yaml::SeparatorLedger::for_source(bytes.len());
+    let prepared = orch_core::definition_yaml::walk_text(bytes.len(), text, &mut ledger)
+        .map_err(|refusal| Refusal::budget(refusal.rule, refusal.limit, refusal.observed))?;
+    let (source, text) = (text, prepared.canonical());
+    // One lexer pass beside the event fold, so a repeated anchor name is refused
+    // before the fold, or any decoder, relies on which definition an alias meant.
+    // The refusal names no anchor: a source document's text stays out of a report.
+    let mut shapes = Shapes::new(text);
     let mut anchors = HashMap::new();
     let mut frames: Vec<(usize, Count)> = Vec::new();
     let mut total = Count::default();
     let mut aliases = 0;
     let mut documents = 0;
-    for event in Parser::new_from_str(text) {
-        let (event, _) = event.map_err(|e| {
+    for event in prepared.checked_events() {
+        let (event, span, _) = event.map_err(|error| match error {
+            EventError::Policy(fault) => {
+                let refusal = fault.refusal();
+                Refusal::budget(refusal.rule, refusal.limit, refusal.observed)
+            }
             // saphyr's scanner can look ahead before emitting the first event.
             // Its u8 flow-level counter refuses the 256th open collection.
-            if e.info() == "recursion limit exceeded" {
+            EventError::Parser(e) if e.info() == "recursion limit exceeded" => {
                 Refusal::budget("depth", limits.depth, 256)
-            } else {
-                Refusal::invalid("parse", e)
             }
+            EventError::Parser(e) => Refusal::invalid("parse", e),
         })?;
+        let mapping = matches!(event, Event::MappingStart(..));
         match event {
             Event::DocumentStart(_) => {
                 documents = add("documents", documents, 1, 1)?;
             }
-            Event::Scalar(value, _, anchor, tag) => {
+            Event::Scalar(value, style, anchor, tag) => {
                 if tag.is_some() {
                     return Err(Refusal::budget("tag", 0, 1));
+                }
+                if let Some(rule) = shapes.scalar(&value, style, span) {
+                    return Err(Refusal::budget(rule, 0, 1));
                 }
                 let node = Count {
                     nodes: 1,
@@ -166,6 +214,7 @@ pub(crate) fn check_yaml(bytes: &[u8], limits: Limits) -> Result<()> {
                 if tag.is_some() {
                     return Err(Refusal::budget("tag", 0, 1));
                 }
+                shapes.start(mapping);
                 within("depth", frames.len() as u64 + 1, limits.depth)?;
                 within("expanded_nodes", 1, limits.nodes)?;
                 frames.push((
@@ -177,6 +226,7 @@ pub(crate) fn check_yaml(bytes: &[u8], limits: Limits) -> Result<()> {
                 ));
             }
             Event::SequenceEnd | Event::MappingEnd => {
+                shapes.end();
                 let (anchor, mut node) = frames
                     .pop()
                     .ok_or_else(|| Refusal::invalid("parse", "unbalanced collection"))?;
@@ -187,6 +237,7 @@ pub(crate) fn check_yaml(bytes: &[u8], limits: Limits) -> Result<()> {
                 place(node, &mut frames, &mut total, limits)?;
             }
             Event::Alias(anchor) => {
+                shapes.alias();
                 aliases = add("aliases", aliases, 1, limits.aliases)?;
                 let node: Count = *anchors
                     .get(&anchor)
@@ -203,7 +254,7 @@ pub(crate) fn check_yaml(bytes: &[u8], limits: Limits) -> Result<()> {
         // line, and 1.0's scanner refuses it (C-V5). Only a stream that 1.0 also
         // scans is a stream of no document. `IgnoredAny` builds no tree and follows
         // no alias, so this scan costs one linear pass whatever the stream holds.
-        serde_yaml_ng::from_str::<serde::de::IgnoredAny>(text)
+        serde_yaml_ng::from_str::<serde::de::IgnoredAny>(source)
             .map_err(|e| Refusal::invalid("parse", e))?;
     }
     if documents != 1 {
@@ -230,10 +281,32 @@ pub(crate) async fn parse_yaml<T: DeserializeOwned>(
 /// The same check and decode on bytes the caller already holds, so a caller that
 /// acquires a file off the async executor can still decode the bytes it measured.
 pub(crate) async fn decode_yaml<T: DeserializeOwned>(bytes: &[u8], limits: Limits) -> Result<T> {
+    use orch_core::definition_yaml::{BudgetRefusal, YamlLimits, parse_yaml_bytes_with};
     check_yaml(bytes, limits)?;
-    let value = orch_core::definition_yaml::parse_yaml_bytes(Path::new("<source>"), bytes)
+    // The decoder that builds the value is budgeted too, under the importer's own
+    // ceilings and with no tag allowed, not only the event walk above.
+    let decoder = YamlLimits {
+        source_bytes: limits.bytes,
+        nodes: limits.nodes,
+        scalar_bytes: limits.expanded_bytes,
+        tag_bytes: 0,
+        depth: limits.depth,
+        aliases: usize::try_from(limits.aliases).unwrap_or(usize::MAX),
+    };
+    let value = parse_yaml_bytes_with(Path::new("<source>"), bytes, &decoder)
         .await
-        .map_err(|e| Refusal::invalid("parse", e))?;
+        .map_err(|e| {
+            let refusal = match &e {
+                orch_core::error::Error::Serde { source, .. } => {
+                    source.downcast_ref::<BudgetRefusal>().copied()
+                }
+                _ => None,
+            };
+            match refusal {
+                Some(r) => Refusal::budget(r.rule, r.limit, r.observed),
+                None => Refusal::invalid("parse", e),
+            }
+        })?;
     serde_yaml_ng::from_value(value).map_err(|e| Refusal::invalid("type", e))
 }
 
@@ -392,3 +465,393 @@ pub(crate) fn decode_json<T: DeserializeOwned>(bytes: &[u8], limits: Limits) -> 
 #[cfg(test)]
 #[path = "tests/arithmetic.rs"]
 mod arithmetic_tests;
+
+#[cfg(test)]
+mod anchor_tests {
+    use super::*;
+    use crate::storage::{FileConfigStore, Paths, fs_utils::read_yaml_value, org_templates};
+
+    const R2: &str = "a: &x 1\nb: &x 2\nc: &y 3\nd: *x\n";
+
+    #[test]
+    fn a_repeated_anchor_name_is_refused_by_the_import_check() {
+        for text in [
+            R2,
+            "a: &x 1\nb: &x 2\n",
+            "- &x [1]\n- &x [2]\n",
+            "&x a: &x 1\n",
+            "a: &x\nb: &x\n",
+        ] {
+            let refusal = check_yaml(text.as_bytes(), Limits::YAML).unwrap_err();
+            assert_eq!(refusal.rule, "anchor_repeat", "{text:?}");
+            assert_eq!((refusal.limit, refusal.observed), (1, 2), "{text:?}");
+            // Stricter than 1.0, and it says so; the source's text is not repeated.
+            let detail = refusal.to_string();
+            assert!(detail.contains("stricter than the 1.0 reader"), "{detail}");
+            assert!(!detail.contains('"') && !detail.contains('é'), "{detail}");
+        }
+    }
+
+    #[test]
+    fn a_name_outside_ascii_letters_digits_underscore_and_dash_is_refused() {
+        for text in [
+            "a: &é 1\nb: &é 2\n",
+            "a: &x.y 1\n",
+            "a: &x:y 1\n",
+            "a: &x&y 1\nb: *x&y\n",
+            "a: [&x/y 1]\n",
+            "a: &x 1\nb: [*x]\nc: &日本 2\n",
+        ] {
+            let refusal = check_yaml(text.as_bytes(), Limits::YAML).unwrap_err();
+            assert_eq!(refusal.rule, "anchor_name", "{text:?}");
+            assert_eq!((refusal.limit, refusal.observed), (0, 1), "{text:?}");
+            let detail = refusal.to_string();
+            assert!(detail.contains("stricter than the 1.0 reader"), "{detail}");
+            assert!(!detail.contains('é') && !detail.contains("x.y"), "{detail}");
+        }
+        for text in [
+            "a: &Az_09-x 1\nb: *Az_09-x\n",
+            "a: &_ 1\nb: *_\n",
+            "a: &- 1\nb: *-\n",
+        ] {
+            check_yaml(text.as_bytes(), Limits::YAML).unwrap_or_else(|r| panic!("{text:?}: {r}"));
+        }
+    }
+
+    #[test]
+    fn a_line_initial_tag_directive_is_refused_whatever_ends_the_line() {
+        let body = "---\n!e!x a\n";
+        for (label, head) in [
+            ("LF", "%TAG !e! tag:example.com,2000:\n"),
+            ("BOM", "\u{feff}%TAG !e! tag:example.com,2000:\n"),
+            ("comment first", "# c\n%TAG !e! tag:example.com,2000:\n"),
+            ("tab", "%TAG\t!e!\ttag:example.com,2000:\n"),
+        ] {
+            let text = format!("{head}{body}");
+            let refusal = check_yaml(text.as_bytes(), Limits::YAML).unwrap_err();
+            assert_eq!(refusal.rule, "directive", "{label}");
+            assert_eq!((refusal.limit, refusal.observed), (0, 1), "{label}");
+            assert!(
+                refusal.to_string().contains("stricter than the 1.0 reader"),
+                "{label}"
+            );
+        }
+        for (label, text) in [
+            (
+                "CRLF",
+                "%TAG !e! tag:example.com,2000:\r\n---\r\n!e!x a\r\n",
+            ),
+            ("CR", "%TAG !e! tag:example.com,2000:\r---\r!e!x a\r"),
+            (
+                "after a document",
+                "a: 1\n...\n%TAG !e! tag:example.com,2000:\n---\n!e!x a\n",
+            ),
+        ] {
+            let refusal = check_yaml(text.as_bytes(), Limits::YAML).unwrap_err();
+            assert!(
+                matches!(refusal.rule, "directive" | "documents"),
+                "{label}: {refusal}"
+            );
+        }
+        // Another directive, and `%TAG` where it is only scalar text, are untouched.
+        for text in [
+            "%YAML 1.2\n---\na: 1\n",
+            "a: |\n  %TAG !e! tag:x:\nb: 1\n",
+            "a: \"x\\n%TAG y\"\n",
+            "a: '%TAG !e! tag:x:'\n",
+            "a: x%TAG\n",
+        ] {
+            check_yaml(text.as_bytes(), Limits::YAML).unwrap_or_else(|r| panic!("{text:?}: {r}"));
+        }
+    }
+
+    #[test]
+    fn one_leading_bom_is_accepted_and_counts_toward_the_byte_limit() {
+        let text = "\u{feff}a: 1\n";
+        check_yaml(text.as_bytes(), Limits::YAML).unwrap();
+        let exact = Limits {
+            bytes: text.len(),
+            ..Limits::YAML
+        };
+        check_yaml(text.as_bytes(), exact).unwrap();
+        let refusal = check_yaml(
+            text.as_bytes(),
+            Limits {
+                bytes: text.len() - 1,
+                ..Limits::YAML
+            },
+        )
+        .unwrap_err();
+        assert_eq!(refusal.rule, "bytes");
+    }
+
+    #[test]
+    fn unique_anchors_aliases_and_merges_pass_the_import_check() {
+        for text in [
+            "a: &x 1\nb: *x\n",
+            "a: &x 1\nb: &y 2\nc: [*x, *y]\n",
+            "d: &d {a: 1}\nc: {<<: *d, b: 2}\n",
+            "a: &x 1\nb: &X 2\n",
+            "a: \"&x\"\nb: &x 2\nc: |\n  &x\n",
+        ] {
+            check_yaml(text.as_bytes(), Limits::YAML).unwrap_or_else(|r| panic!("{text:?}: {r}"));
+        }
+    }
+
+    #[test]
+    fn names_reset_at_a_document_and_the_second_document_is_still_refused() {
+        // A second document is `documents`, as before: the reset must not turn it
+        // into anything else, and must not make it pass.
+        let refusal = check_yaml(b"a: &x 1\n---\nb: &x 2\n", Limits::YAML).unwrap_err();
+        assert_eq!(refusal.rule, "documents");
+        // One document with a leading marker and a trailing one is fine.
+        check_yaml(b"---\na: &x 1\n...\n", Limits::YAML).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_import_decode_refuses_a_repeat_before_it_builds_a_value() {
+        let refusal = decode_yaml::<serde_yaml_ng::Value>(R2.as_bytes(), Limits::YAML)
+            .await
+            .unwrap_err();
+        assert_eq!(refusal.rule, "anchor_repeat");
+        let ok: serde_yaml_ng::Value = decode_yaml(b"a: &x 1\nb: *x\n", Limits::YAML)
+            .await
+            .unwrap();
+        assert_eq!(ok["b"].as_u64(), Some(1));
+    }
+
+    #[test]
+    fn the_importers_check_fires_before_the_budgets_after_it() {
+        // 65 aliases would be `aliases`; the repeat comes first in the same loop.
+        let text = format!("a: &x 1\nb: &x 2\nl: [{}]\n", vec!["*x"; 65].join(","));
+        let refusal = check_yaml(text.as_bytes(), Limits::YAML).unwrap_err();
+        assert_eq!(refusal.rule, "anchor_repeat");
+    }
+
+    #[test]
+    fn the_import_check_scans_scalars_once_and_adds_no_cap_of_its_own() {
+        // Tens of thousands of distinct anchors inside the node budget pass.
+        let mut text = String::new();
+        for n in 0..60_000 {
+            text.push_str(&format!("- &a{n} v\n"));
+        }
+        check_yaml(text.as_bytes(), Limits::YAML).unwrap();
+        // Prose of `&x` in a block scalar defines nothing.
+        let prose = format!("k: |\n{}", "  &x &y text\n".repeat(60_000));
+        check_yaml(prose.as_bytes(), Limits::YAML).unwrap();
+    }
+
+    /// The 1.0 readers that the importer shares `parse_yaml_bytes` with. Each is the
+    /// real consumer, run on a real file or buffer: none may build a value from a
+    /// document that repeats a name, and each must still read a unique-anchor one.
+    #[tokio::test]
+    async fn the_shared_1_0_readers_refuse_a_repeat_and_keep_unique_anchors() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(temp.path());
+        std::fs::create_dir_all(paths.root()).unwrap();
+        let unique = "defaults: &d {a: 1}\nchild: {<<: *d, b: 2}\n";
+
+        // Storage `read_yaml_value`, which entity, state and config reads go through.
+        let file = temp.path().join("entity.yml");
+        std::fs::write(&file, R2).unwrap();
+        let err = read_yaml_value(&file).await.unwrap_err();
+        assert!(err.to_string().contains("defined more than once"), "{err}");
+        std::fs::write(&file, unique).unwrap();
+        let value = read_yaml_value(&file).await.unwrap().unwrap();
+        assert_eq!(value["child"]["a"].as_u64(), Some(1));
+
+        // The project configuration, merged (`orch status`, the daemon's load) and raw.
+        let store = FileConfigStore::new(paths.clone());
+        std::fs::write(paths.config_path(), R2).unwrap();
+        assert!(store.read_merged().await.is_err());
+        assert!(store.read_raw().await.is_err());
+        std::fs::write(paths.config_path(), "agents: {}\nx: &d {a: 1}\ny: *d\n").unwrap();
+        store.read_merged().await.unwrap();
+        store.read_raw().await.unwrap();
+
+        // The authored-definition reader (CLI `--file`/stdin and the daemon's request
+        // bodies call this function), and the org-template reader.
+        let path = std::path::Path::new("<request>");
+        let err = orch_core::definition_yaml::parse_definition_yaml_bytes(path, R2.as_bytes())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("defined more than once"), "{err}");
+        orch_core::definition_yaml::parse_definition_yaml_bytes(path, b"a: &x 1\nb: *x\n")
+            .await
+            .unwrap();
+        let err = org_templates::parse_document(path, R2.as_bytes())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("defined more than once"), "{err}");
+        org_templates::parse_document(path, b"name: &n t\nrole: *n\n")
+            .await
+            .unwrap();
+    }
+}
+
+/// E47 at the importer's boundary: a raw NEL, LS or PS against the 1.0 reader (libyaml).
+/// Synthetic documents only; the full matrix across all four readers is
+/// `tests/e47_line_breaks.rs`.
+#[cfg(test)]
+mod line_break_tests {
+    use super::*;
+    use serde_yaml_ng::Value;
+
+    fn legacy(text: &str) -> Option<Value> {
+        let mut value: Value = serde_yaml_ng::from_str(text).ok()?;
+        value.apply_merge().ok()?;
+        Some(value)
+    }
+
+    /// One document per scalar style, as a key and as a value, with `{B}` at the start of a
+    /// line, in the middle of the text and at the end of a line.
+    fn documents() -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for (open, close, style) in [
+            ("'", "'", "single"),
+            ("\"", "\"", "double"),
+            ("", "", "plain"),
+        ] {
+            for (place, body) in [
+                ("start", "{B}ab"),
+                ("middle", "a{B}b"),
+                ("end", "ab{B}"),
+                ("line_start", "a\n  {B}b"),
+                ("line_end", "a{B}\n  b"),
+            ] {
+                let scalar = format!("{open}{body}{close}");
+                out.push((format!("{style} value {place}"), format!("k: {scalar}\n")));
+                out.push((format!("{style} key {place}"), format!("{scalar}: v\n")));
+                out.push((
+                    format!("{style} explicit key {place}"),
+                    format!("? {scalar}\n: v\n"),
+                ));
+            }
+        }
+        for (header, style) in [("|", "literal"), (">", "folded")] {
+            for (place, body) in [
+                ("start", "{B}ab"),
+                ("middle", "a{B}b"),
+                ("end", "ab{B}"),
+                ("own_line", "a\n  {B}\n  b"),
+            ] {
+                out.push((
+                    format!("{style} value {place}"),
+                    format!("k: {header}\n  {body}\n"),
+                ));
+                out.push((
+                    format!("{style} explicit key {place}"),
+                    format!("? {header}\n  {body}\n: v\n"),
+                ));
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn a_raw_nel_is_read_back_as_1_0_reads_it_or_refused() {
+        let (mut same, mut refused) = (0, 0);
+        for (name, template) in documents() {
+            let text = template.replace("{B}", "\u{85}");
+            let old = legacy(&text);
+            // Equal to the 1.0 value, or refused. Never another value, never a value where
+            // 1.0 refused (none of these shapes is a flow key, the one place the safe
+            // parser accepts what libyaml refuses).
+            match decode_yaml::<Value>(text.as_bytes(), Limits::YAML).await {
+                Ok(value) => {
+                    assert_eq!(Some(&value), old.as_ref(), "{name}: {text:?}");
+                    same += 1;
+                }
+                Err(_) => refused += 1,
+            }
+            // The check treats the NEL as the LF twin does.
+            let twin = text.replace('\u{85}', "\n");
+            assert_eq!(
+                check_yaml(text.as_bytes(), Limits::YAML).is_ok(),
+                check_yaml(twin.as_bytes(), Limits::YAML).is_ok(),
+                "{name}"
+            );
+        }
+        // Enough of them read that the equalities above are not vacuous; the rest are shapes
+        // 1.0 and the safe parser both refuse (a multi-line implicit key, a stray line).
+        assert!(same >= 20, "{same} read, {refused} refused");
+    }
+
+    #[tokio::test]
+    async fn a_raw_nel_folds_in_a_quoted_scalar_as_the_line_break_it_is() {
+        // The case that failed on the delivered source: libyaml folds a NEL in a quoted
+        // scalar to one space, where the safe parser kept the NEL.
+        for text in ["'a\u{85}b'\n", "\"a\u{85}b\"\n"] {
+            let value: Value = decode_yaml(text.as_bytes(), Limits::YAML).await.unwrap();
+            assert_eq!(value.as_str(), Some("a b"), "{text:?}");
+            assert_eq!(Some(value), legacy(text));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_raw_nel_that_starts_a_continuation_line_reads_as_1_0_reads_it() {
+        // `k: 'a` NEL `  b'` is a two-line quoted scalar to libyaml: folded to one space.
+        let text = "k: 'a\u{85}  b'\n";
+        let value: Value = decode_yaml(text.as_bytes(), Limits::YAML).await.unwrap();
+        assert_eq!(value["k"].as_str(), Some("a b"));
+        assert_eq!(Some(value), legacy(text));
+    }
+
+    #[test]
+    fn a_raw_ls_or_ps_is_refused_with_its_own_rule_wherever_it_stands() {
+        for (name, template) in documents() {
+            for b in ["\u{2028}", "\u{2029}"] {
+                let text = template.replace("{B}", b);
+                let refusal = check_yaml(text.as_bytes(), Limits::YAML).unwrap_err();
+                assert_eq!(refusal.rule, "line_break", "{name}");
+                assert_eq!((refusal.limit, refusal.observed), (0, 1), "{name}");
+                assert!(
+                    refusal.detail.contains("stricter than the 1.0 reader"),
+                    "{}",
+                    refusal.detail
+                );
+                // The refusal quotes none of the document.
+                assert!(!refusal.detail.contains('a'.to_string().repeat(3).as_str()));
+            }
+        }
+        // Also where no scalar is: a comment, a directive, between tokens.
+        for text in [
+            "# c\u{2028}d\na: 1\n",
+            "a: 1 # c\u{2029}\n",
+            "%YAML 1.1\u{2028}---\na: 1\n",
+            "a: [1,\u{2028}2]\n",
+        ] {
+            assert_eq!(
+                check_yaml(text.as_bytes(), Limits::YAML).unwrap_err().rule,
+                "line_break"
+            );
+        }
+    }
+
+    #[test]
+    fn an_escape_is_not_a_raw_break_and_is_still_imported() {
+        for (escape, raw) in [("\\N", "\u{85}"), ("\\L", "\u{2028}"), ("\\P", "\u{2029}")] {
+            let text = format!("k: \"a{escape}b\"\n");
+            check_yaml(text.as_bytes(), Limits::YAML).unwrap();
+            let want = format!("a{raw}b");
+            assert_eq!(legacy(&text).unwrap()["k"].as_str(), Some(want.as_str()));
+        }
+    }
+
+    #[test]
+    fn the_byte_limit_counts_a_nel_as_the_two_bytes_it_is() {
+        // The original bytes are measured, not the text the parsers read.
+        let limits = Limits {
+            bytes: 10,
+            ..Limits::YAML
+        };
+        let fits = "k: a\u{85}  b\n"; // 9 characters, 10 bytes
+        assert_eq!((fits.chars().count(), fits.len()), (9, 10));
+        check_yaml(fits.as_bytes(), limits).unwrap();
+        let over = "k: a\u{85}  bc\n"; // 10 characters, 11 bytes
+        assert_eq!(
+            check_yaml(over.as_bytes(), limits).unwrap_err().rule,
+            "bytes"
+        );
+    }
+}

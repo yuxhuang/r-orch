@@ -1,0 +1,1 @@
+The importer now reads each YAML source with the budgeted reader and refuses, by rule name, a source that defines an anchor twice (`anchor_repeat`), uses an anchor name outside ASCII letters, digits, `_` and `-` (`anchor_name`), carries a `%TAG` directive (`directive`) or a raw LS or PS (`line_break`), or holds a block scalar or implicit key whose value 1.0 read differently.

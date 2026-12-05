@@ -350,6 +350,35 @@ fn an_alias_inside_its_own_anchor_is_refused() {
 }
 
 #[test]
+fn a_repeated_anchor_name_is_refused_in_every_yaml_slot() {
+    // E42 R-2: the parser and the decoder resolve `*x` differently once `x` is
+    // defined twice, so a document that does is refused before anything is built.
+    // The refusal says it is stricter than 1.0 and quotes nothing from the source.
+    for (what, text) in [
+        ("with an alias", "a: &x 1\nb: &x 2\nc: &y 3\nd: *x\n"),
+        ("without one", "a: &x 1\nb: &x 2\n"),
+        ("on collections", "a: &x [1]\nb: &x {c: 1}\n"),
+    ] {
+        let found = refused_everywhere(what, text.as_bytes(), &YAML_SLOTS, "anchor_repeat");
+        for f in &found {
+            let detail = f["detail"].as_str().unwrap();
+            assert_eq!(
+                detail,
+                "anchor_repeat: limit 1, observed at least 2; \
+                 this import rule is stricter than the 1.0 reader",
+                "{what}"
+            );
+        }
+    }
+    // Unique names, aliases and a merge key are still read.
+    accepted_in(
+        "unique anchors",
+        b"defaults: &d {a: 1}\nother: &o {z: 2}\none: {<<: [*d, *o], b: 3}\n",
+        CONFIG,
+    );
+}
+
+#[test]
 fn an_explicit_tag_of_any_kind_is_refused() {
     for (what, text) in [
         ("custom", "id: !custom abc\n"),

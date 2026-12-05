@@ -653,3 +653,4 @@ async fn landed_generated_documents_pass_budgets_without_changing_source() {
 }
 
 mod compatibility;
+mod line_break;
