@@ -427,8 +427,8 @@ pub(super) fn decode_charged(text: &str, limits: &YamlLimits) -> (Result<Value, 
                 observed: text.len() as u64,
             }));
         }
-        let text = super::strip_bom(text).map_err(invalid)?;
-        let nodes = arena(text, &staging)?;
+        let text = super::prepare_text(text).map_err(invalid)?;
+        let nodes = arena(&text, &staging)?;
         constructing = true;
         if nodes.is_empty() {
             construction.node()?;

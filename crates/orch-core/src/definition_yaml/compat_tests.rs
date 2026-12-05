@@ -1,5 +1,5 @@
 //! The public readers against the 1.0 reader (`serde_yaml_ng`, libyaml) on a raw NEL, an
-//! explicit float, a `%YAML` directive and a leading byte-order mark. Synthetic documents
+//! explicit float, a `%YAML` directive, a leading byte-order mark and a document marker. Synthetic documents
 //! only. Each case runs through the shared reader and the strict reader, and compares with
 //! the pinned 1.0 decoder; the organization reader's own cases are in its tests.
 
@@ -380,4 +380,265 @@ async fn a_byte_order_mark_then_a_document_end_is_refused_by_name() {
         "a: 1\n...\n".to_owned(),
     ];
     all_agree(&controls, false).await;
+}
+
+// ---- B4, B5: the first line after a byte-order mark, and a document end first ------------
+
+/// libyaml counts a leading mark as a column, so a first line that begins `---` or `%` is
+/// scalar text or a refusal there, not a marker or a directive. Each of these reads as 1.0 read
+/// it, in the same value or the same refusal, in the shared and the strict reader.
+#[tokio::test]
+async fn a_first_line_after_a_mark_is_not_a_marker_or_a_directive() {
+    let cases = [
+        // a value the marker used to change: the plain scalar that begins `---`
+        format!("{BOM}--- ...\n"),
+        format!("{BOM}--- a\n"),
+        format!("{BOM}--- a: 1\n"),
+        format!("{BOM}---\t a\n"),
+        format!("{BOM}--- #c\n"),
+        format!("{BOM}--- \n"),
+        format!("{BOM}---\n"),
+        format!("{BOM}---"),
+        format!("{BOM}---\r\n"),
+        format!("{BOM}---{NEL}"),
+        // a mapping or directive the mark did not hide: refused
+        format!("{BOM}---\na: 1\n"),
+        format!("{BOM}---\r\na: 1\r\n"),
+        format!("{BOM}--- a\nb: 1\n"),
+        format!("{BOM}%YAML 1.2\n---\na: 1\n"),
+        format!("{BOM}%YAML 1.1\n---\na: 1\n"),
+        format!("{BOM}%YAML 1.2\r\n---\r\na: 1\r\n"),
+        format!("{BOM}%FOO\n---\na: 1\n"),
+        format!("{BOM}%\n"),
+        format!("{BOM}%a\n"),
+        // not a marker, so unchanged: a longer run, a word, a mark after a blank line
+        format!("{BOM}---a\n"),
+        format!("{BOM}----\n"),
+        format!("{BOM}-- -\n"),
+        format!("{BOM} ---\n"),
+        format!("{BOM}\n---\na: 1\n"),
+        format!("{BOM}\n%YAML 1.2\n---\na: 1\n"),
+        format!("{BOM}# c\n---\na: 1\n"),
+        format!("{BOM}# c\n%YAML 1.2\n---\na: 1\n"),
+        format!("{BOM}a: 1\n"),
+        format!("{BOM}a: --- b\n"),
+        format!("{BOM}[---]\n"),
+        format!("{BOM}\"---\"\n"),
+        BOM.to_owned(),
+        format!("{BOM}\n"),
+        // the same shapes with no mark
+        "--- ...\n".to_owned(),
+        "--- a\n".to_owned(),
+        "---\na: 1\n".to_owned(),
+        "%YAML 1.2\n---\na: 1\n".to_owned(),
+    ];
+    all_agree(&cases, true).await;
+    // Pinned: the reviewed input and its neighbours, by value.
+    for (text, want) in [
+        (format!("{BOM}--- ...\n"), "--- ..."),
+        (format!("{BOM}--- a\n"), "--- a"),
+        (format!("{BOM}---\n"), "---"),
+    ] {
+        assert_eq!(
+            parse_yaml_bytes(Path::new("doc.yml"), text.as_bytes())
+                .await
+                .unwrap()
+                .as_str(),
+            Some(want),
+            "{text:?}"
+        );
+        assert_eq!(
+            parse_definition_yaml_bytes(Path::new("doc.yml"), text.as_bytes())
+                .await
+                .unwrap()
+                .as_str(),
+            Some(want),
+            "{text:?} (strict)"
+        );
+    }
+    for text in [
+        format!("{BOM}---\na: 1\n"),
+        format!("{BOM}%YAML 1.2\n---\na: 1\n"),
+    ] {
+        assert_eq!(shared(&text).await, Outcome::Refused, "{text:?}");
+        assert_eq!(strict(&text).await, Outcome::Refused, "{text:?} (strict)");
+    }
+}
+
+/// A document end that stands where no document has begun is refused by 1.0 and was refused by
+/// the reader the budgeted decoder replaced; the safe parser reads it as nothing at all. It is
+/// refused after blank lines, comments and a mark too, and not after a document or an explicit
+/// start, where 1.0 reads it.
+#[tokio::test]
+async fn a_document_end_before_the_first_document_is_refused_as_1_0_refuses_it() {
+    let cases = [
+        "...\n".to_owned(),
+        "...".to_owned(),
+        "...\r\n".to_owned(),
+        "... \n".to_owned(),
+        "...\t\n".to_owned(),
+        "... # note\n".to_owned(),
+        "... a\n".to_owned(),
+        "\n...\n".to_owned(),
+        "# note\n...\n".to_owned(),
+        "  # note\n\n...\n".to_owned(),
+        "...\n...\n".to_owned(),
+        "...\n---\na: 1\n".to_owned(),
+        "...\na: 1\n".to_owned(),
+        "...\n- a\n".to_owned(),
+        "...\r\na: 1\r\n".to_owned(),
+        format!("{BOM}\n...\n"),
+        format!("{BOM}# note\n...\n"),
+        format!("...{NEL}"),
+        format!("# note{NEL}...\n"),
+        // an explicit start, or a document, first: the end is read
+        "---\n...\n".to_owned(),
+        "--- a\n...\n".to_owned(),
+        "--- a\n...\n...\n".to_owned(),
+        "a: 1\n...\n".to_owned(),
+        "a: 1\n...\n...\n".to_owned(),
+        "a\n...\n".to_owned(),
+        "# note\n---\na: 1\n...\n".to_owned(),
+        "%YAML 1.2\n---\na: 1\n...\n".to_owned(),
+        // not a marker
+        "...a\n".to_owned(),
+        "....\n".to_owned(),
+        " ...\n".to_owned(),
+        "a: ...\n".to_owned(),
+        "[...]\n".to_owned(),
+        "a: |\n  x\n...\n".to_owned(),
+        "".to_owned(),
+        "\n".to_owned(),
+        "# note\n".to_owned(),
+    ];
+    all_agree(&cases, true).await;
+    for text in ["...\n", "\n...\n", "# note\n...\n", "...\n---\na: 1\n"] {
+        assert!(
+            shared_error(text).await.contains(DOCEND),
+            "shared reader on {text:?}"
+        );
+        assert!(
+            strict_error(text).await.contains(DOCEND),
+            "strict reader on {text:?}"
+        );
+    }
+    // Scalar text that holds the marker is data.
+    let value = parse_yaml_bytes(Path::new("doc.yml"), b"a: |\n  x\n  ...\n")
+        .await
+        .unwrap();
+    assert_eq!(value["a"].as_str(), Some("x\n...\n"));
+}
+
+// ---- I2: a comment glued to the version -------------------------------------------------
+
+/// libyaml reads `%YAML 1.2#c` as it reads `%YAML 1.2 #c`; the safe parser refused the glued
+/// form. The text the parsers read has a space put in, which leaves the comment a comment.
+#[tokio::test]
+async fn a_comment_glued_to_the_yaml_version_is_read_as_1_0_reads_it() {
+    let cases = [
+        "%YAML 1.2#c\n---\na: 1\n".to_owned(),
+        "%YAML 1.1#c\n---\na: 1\n".to_owned(),
+        "%YAML 1.2#\n---\na: 1\n".to_owned(),
+        "%YAML 1.2##\n---\na: 1\n".to_owned(),
+        "%YAML 1.2#c: x\n---\na: 1\n".to_owned(),
+        "%YAML 1.2#c\n---\n".to_owned(),
+        "%YAML 1.2#c\n---\n...\n".to_owned(),
+        "%YAML 1.2#c\r\n---\r\na: 1\r\n".to_owned(),
+        "%YAML 1.2#c\r---\ra: 1\r".to_owned(),
+        "%YAML 1.2\t#c\n---\na: 1\n".to_owned(),
+        "%YAML\t1.2#c\n---\na: 1\n".to_owned(),
+        "%YAML   1.2#c\n---\na: 1\n".to_owned(),
+        "%YAML 123456789.2#c\n---\na: 1\n".to_owned(),
+        "# note\n%YAML 1.2#c\n---\na: 1\n".to_owned(),
+        "\n  # note\n\n%YAML 1.2#c\n---\na: 1\n".to_owned(),
+        "%YAML 1.2#c\n# note\n---\na: 1\n".to_owned(),
+        "%YAML 1.2#c\n\n---\na: 1\n".to_owned(),
+        format!("{BOM}%YAML 1.2#c\n---\na: 1\n"),
+        format!("{BOM}\n%YAML 1.2#c\n---\na: 1\n"),
+        format!("{BOM}# note\n%YAML 1.2#c\n---\na: 1\n"),
+        format!("%YAML 1.2#c{NEL}---\na: 1\n"),
+        // the same, with the blank 1.0 and the safe parser both read
+        "%YAML 1.2 #c\n---\na: 1\n".to_owned(),
+        "%YAML 1.2\n---\na: 1\n".to_owned(),
+        // still refused, as in 1.0: an unknown or malformed version, a second directive, a
+        // second document
+        "%YAML 1.3#c\n---\na: 1\n".to_owned(),
+        "%YAML 1.0#c\n---\na: 1\n".to_owned(),
+        "%YAML 1#c\n---\na: 1\n".to_owned(),
+        "%YAML 1.#c\n---\na: 1\n".to_owned(),
+        "%YAML 1.2.3#c\n---\na: 1\n".to_owned(),
+        "%YAML 1.2x#c\n---\na: 1\n".to_owned(),
+        "%YAML1.2#c\n---\na: 1\n".to_owned(),
+        "%YAML 1.2#c\n%YAML 1.2#c\n---\na: 1\n".to_owned(),
+        "%YAML 1.2#c\n%YAML 1.2\n---\na: 1\n".to_owned(),
+        "%YAML 1.2#c".to_owned(),
+        "%YAML 1.2#c\na: 1\n".to_owned(),
+        "%YAML 1.2#c\n---\na: 1\n...\n%YAML 1.2#d\n---\nb: 2\n".to_owned(),
+        "%FOO#c\n---\na: 1\n".to_owned(),
+        "%TAG ! x#c\n---\na: 1\n".to_owned(),
+        // not a directive: later lines, indented lines and scalar text are never edited
+        "a: 1\n%YAML 1.2#c\n".to_owned(),
+        "---\n%YAML 1.2#c\n".to_owned(),
+        " %YAML 1.2#c\n---\na: 1\n".to_owned(),
+        "---\na: |\n  x\n%YAML 1.2#c\n".to_owned(),
+        "a: |\n  %YAML 1.2#c\n".to_owned(),
+        "a: \"x\n  %YAML 1.2#c\"\n".to_owned(),
+        "---\na: \"%YAML 1.2#c\"\n".to_owned(),
+    ];
+    all_agree(&cases, true).await;
+    // The value is the mapping, and the comment is not in it.
+    let value = parse_yaml_bytes(Path::new("doc.yml"), b"%YAML 1.2#c\n---\na: 1\n")
+        .await
+        .unwrap();
+    assert_eq!(value["a"].as_i64(), Some(1));
+    assert_eq!(value.as_mapping().map(|m| m.len()), Some(1));
+    let value = parse_definition_yaml_bytes(Path::new("doc.yml"), b"%YAML 1.1#c\n---\na: 1\n")
+        .await
+        .unwrap();
+    assert_eq!(value, serde_json::json!({"a": 1}));
+    // Scalar text that looks like the directive is kept as it is written.
+    let value = parse_yaml_bytes(Path::new("doc.yml"), b"a: |\n  %YAML 1.2#c\n")
+        .await
+        .unwrap();
+    assert_eq!(value["a"].as_str(), Some("%YAML 1.2#c\n"));
+}
+
+/// The repair copies a text only when it needs one: a text that has none of the shapes is
+/// borrowed as it came, and a copy differs from the original by exactly what the repair adds.
+#[test]
+fn the_prepared_text_is_borrowed_unless_a_repair_needs_a_copy() {
+    use std::borrow::Cow;
+    for text in [
+        "a: 1\n",
+        "",
+        "%YAML 1.2\n---\na: 1\n",
+        "%YAML 1.2 #c\n---\na: 1\n",
+        "# c\n---\na: 1\n",
+        "a: 1\n%YAML 1.2#c\n",
+        "---\n%YAML 1.2#c\n",
+        " %YAML 1.2#c\n",
+    ] {
+        assert!(
+            matches!(prepare_text(text), Ok(Cow::Borrowed(t)) if t == text),
+            "{text:?}"
+        );
+    }
+    let marked = format!("{BOM}a: 1\n");
+    assert!(matches!(prepare_text(&marked), Ok(Cow::Borrowed("a: 1\n"))));
+    assert_eq!(
+        prepare_text("%YAML 1.2#c\n---\n").unwrap(),
+        "%YAML 1.2 #c\n---\n"
+    );
+    assert_eq!(
+        prepare_text("# n\n%YAML 1.1#c\r\n%YAML 1.2#d\n---\n").unwrap(),
+        "# n\n%YAML 1.1 #c\r\n%YAML 1.2 #d\n---\n"
+    );
+    assert_eq!(
+        prepare_text(&format!("{BOM}--- a")).unwrap(),
+        " --- a",
+        "the mark's column is kept"
+    );
+    assert_eq!(prepare_text(&format!("{BOM}%a")).unwrap(), " %a");
+    assert!(prepare_text(&format!("{BOM}...")).is_err());
+    assert!(prepare_text(&format!("{BOM}a{BOM}")).is_err());
 }

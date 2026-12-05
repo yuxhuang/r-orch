@@ -159,6 +159,44 @@ async fn an_organization_document_keeps_1_0_directive_and_marker_rules() {
             "{message}"
         );
     }
+    // A comment glued to the version is a comment, as 1.0 reads it; the first line after a
+    // mark is not a marker or a directive; a document end before any document is refused.
+    for text in [
+        "%YAML 1.2#c\n---\na: 1\n",
+        "%YAML 1.1#c\r\n---\r\na: 1\r\n",
+        "# note\n%YAML 1.2#c\n---\na: 1\n",
+        "\u{feff}\n%YAML 1.2#c\n---\na: 1\n",
+        "\u{feff}\n---\na: 1\n",
+    ] {
+        assert_eq!(
+            parse_document(path, text.as_bytes()).await.unwrap(),
+            json!({"a": 1}),
+            "{text:?}"
+        );
+        assert!(serde_yaml_ng::from_str::<serde_yaml_ng::Value>(text).is_ok());
+    }
+    assert_eq!(
+        parse_document(path, "\u{feff}--- a: 1\n".as_bytes())
+            .await
+            .unwrap(),
+        json!({"--- a": 1})
+    );
+    for text in [
+        "\u{feff}---\na: 1\n",
+        "\u{feff}%YAML 1.2\n---\na: 1\n",
+        "\u{feff}\n...\n",
+        "...\n",
+        "\n...\n",
+        "# note\n...\n",
+        "...\n---\na: 1\n",
+        "...\na: 1\n",
+    ] {
+        assert!(
+            parse_document(path, text.as_bytes()).await.is_err(),
+            "{text:?}"
+        );
+        assert!(serde_yaml_ng::from_str::<serde_yaml_ng::Value>(text).is_err());
+    }
 }
 
 #[tokio::test]

@@ -17,7 +17,7 @@ use serde_json::Value;
 
 use super::fs_utils::{atomic_write_with_mode, owner_only};
 use orch_core::definition_yaml::{
-    YamlLimits, canonical_line_breaks, parse_yaml_bytes_with, strip_bom,
+    YamlLimits, canonical_line_breaks, parse_yaml_bytes_with, prepare_text,
 };
 
 fn invalid(message: impl Into<String>) -> Error {
@@ -54,10 +54,10 @@ async fn parse_document_inner(path: &Path, bytes: &[u8], allow_null: bool) -> Re
     // it as. Its copy ends with this block, so it is never held beside the shared read's.
     {
         let text = canonical_line_breaks(text);
-        let text =
-            strip_bom(&text).map_err(|reason| invalid(format!("{}: {reason}", path.display())))?;
+        let text = prepare_text(&text)
+            .map_err(|reason| invalid(format!("{}: {reason}", path.display())))?;
         let mut depth = 0usize;
-        for event in Parser::new_from_str(text) {
+        for event in Parser::new_from_str(&text) {
             let (event, _) = event.map_err(|e| invalid(format!("{}: {e}", path.display())))?;
             match event {
                 Event::MappingStart(_, tag) | Event::SequenceStart(_, tag) => {
@@ -772,11 +772,24 @@ pub fn validate_record_size(record: &orch_domain::Agent) -> Result<()> {
 mod parser_bom_tests {
     use super::*;
 
+    /// libyaml counts the mark as a column, so a `---` after it is not a marker: 1.0 refused
+    /// this document, and so does this reader. On the next line it is a marker.
     #[tokio::test]
-    async fn leading_bom_does_not_hide_the_document_marker() {
-        let value = parse_document(Path::new("org.yml"), "\u{feff}---\nname: team\n".as_bytes())
-            .await
-            .unwrap();
+    async fn a_marker_on_the_line_of_the_leading_bom_is_not_a_marker() {
+        assert!(
+            parse_document(Path::new("org.yml"), "\u{feff}---\nname: team\n".as_bytes())
+                .await
+                .is_err()
+        );
+        assert!(
+            serde_yaml_ng::from_str::<serde_yaml_ng::Value>("\u{feff}---\nname: team\n").is_err()
+        );
+        let value = parse_document(
+            Path::new("org.yml"),
+            "\u{feff}\n---\nname: team\n".as_bytes(),
+        )
+        .await
+        .unwrap();
         assert_eq!(value["name"], "team");
     }
 }
