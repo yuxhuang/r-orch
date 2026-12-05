@@ -68,8 +68,10 @@ read from a baseline or from any reader: the six boolean spellings (`true`, `Tru
 plain scalars, near misses that stay text (`tRUE`, `nULL`, `yes`, ...), and quoted and block
 controls (`'FALSE'`, `"Null"`, `|-` and `>-` blocks). Each is read by all four readers: the shared
 and strict readers build the value, the organization reader builds it too but refuses every null,
-and the importer accepts the document. Tagged spellings (`!!bool`, `!!null`) are read by the shared
-reader only, so they sit with the reader-specific tables that follow this cohort.
+and the importer accepts the document. Tagged spellings (`!!bool`, `!!null`, `!!str`) are applied by
+the shared reader only; the other three refuse every tag (rule `tag` on the importer). They are
+tested in `f2_parity_readers.rs`: the shared reader's value for each spelling, a refusal for a word
+the tag does not admit (`!!bool tRUE`, `!!null nil`), and the refusal on the other three readers.
 
 ## What is not in here
 

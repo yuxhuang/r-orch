@@ -1688,3 +1688,79 @@ async fn document_end_controls_keep_libyaml_values_and_existing_refusals() {
         }
     }
 }
+
+// =======================================================================================
+// 5. Tagged scalar spellings, written by hand.
+//
+// A core tag changes how a spelling resolves, and only the shared reader applies one: the strict
+// reader, the organization reader and the importer refuse every tag by name. The expected values
+// here are written from the YAML core schema, not read from any reader. The plain, quoted and
+// block spellings on all four readers are in `f2_parity_generated.rs`.
+
+async fn tagged_flag_reads_as(source: &str, shared: Want) {
+    let doc = with(&format!("flag: {source}\n"));
+    let want = [shared, Want::Refused, Want::Refused, Want::Rule("tag", 0)];
+    for (i, reader) in Reader::ALL.into_iter().enumerate() {
+        let got = read(reader, doc.as_bytes(), Kind::Task, "tsk_a.yml").await;
+        let ctx = format!("`flag: {source}` on the {} reader", reader.name());
+        check_want(reader, &want[i], &got, &ctx);
+        if matches!(reader, Reader::Strict | Reader::Organization) {
+            assert!(
+                matches!(&got, Read::Refused { text, .. } if text.to_lowercase().contains("tag")),
+                "{ctx}: the refusal names the tag: {got:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_bool_tag_resolves_each_boolean_spelling_on_the_shared_reader_and_is_refused_by_the_rest()
+{
+    for (source, want) in [
+        ("!!bool true", true),
+        ("!!bool True", true),
+        ("!!bool TRUE", true),
+        ("!!bool false", false),
+        ("!!bool False", false),
+        ("!!bool FALSE", false),
+    ] {
+        tagged_flag_reads_as(source, Want::Value(base_plus(json!({"flag": want})))).await;
+    }
+}
+
+#[tokio::test]
+async fn a_null_tag_resolves_each_null_spelling_on_the_shared_reader_and_is_refused_by_the_rest() {
+    for source in ["!!null ~", "!!null null", "!!null Null", "!!null NULL"] {
+        tagged_flag_reads_as(source, Want::Value(base_plus(json!({"flag": null})))).await;
+    }
+}
+
+#[tokio::test]
+async fn a_str_tag_keeps_a_spelling_as_text_on_the_shared_reader_and_is_refused_by_the_rest() {
+    for text in [
+        "true", "TRUE", "false", "FALSE", "~", "null", "Null", "NULL",
+    ] {
+        tagged_flag_reads_as(
+            &format!("!!str {text}"),
+            Want::Value(base_plus(json!({"flag": text}))),
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn a_bool_or_null_tag_on_a_word_that_is_not_one_of_its_spellings_is_refused_by_every_reader()
+{
+    // The tag asserts the type, so a near miss is an error on the shared reader, not text.
+    for source in [
+        "!!bool tRUE",
+        "!!bool fALSE",
+        "!!bool yes",
+        "!!bool 1",
+        "!!null nULL",
+        "!!null nil",
+        "!!null false",
+    ] {
+        tagged_flag_reads_as(source, Want::Refused).await;
+    }
+}
