@@ -1,0 +1,1 @@
+The shared, strict and organization-template YAML readers now cap the nodes, scalar bytes, tag bytes, depth and aliases they construct while reading a file, and refuse a file that defines one anchor name twice, a line-initial `%TAG` directive, or an anchor name outside ASCII letters, digits, `_` and `-`.

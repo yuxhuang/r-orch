@@ -87,6 +87,27 @@ async fn strict_documents_reject_hostile_shapes() {
 }
 
 #[tokio::test]
+async fn aliases_cannot_expand_a_template_past_the_strict_depth_ceiling() {
+    // The source nests 41 levels at most, so the event pass accepts it; the alias
+    // expands to 30 + 41 + 1 levels, past the strict 64 and inside the shared 128.
+    let anchored = format!("{}1{}", "[".repeat(40), "]".repeat(40));
+    let doc = format!(
+        "x: &x {anchored}\ny: {}*x{}\n",
+        "[".repeat(30),
+        "]".repeat(30)
+    );
+    let path = Path::new("deep-alias.yml");
+    let err = parse_document(path, doc.as_bytes()).await.unwrap_err();
+    let Error::Serde { source, .. } = &err else {
+        panic!("expected the budgeted decoder's refusal, got {err:?}");
+    };
+    let refusal = source
+        .downcast_ref::<orch_core::definition_yaml::BudgetRefusal>()
+        .unwrap_or_else(|| panic!("not a budget refusal: {err}"));
+    assert_eq!((refusal.rule, refusal.limit), ("depth", 64), "{err}");
+}
+
+#[tokio::test]
 async fn invalid_candidates_never_publish_and_delete_can_repair() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("team");

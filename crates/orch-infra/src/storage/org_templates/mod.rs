@@ -15,7 +15,8 @@ use orch_domain::org_templates::{
 use serde::Serialize;
 use serde_json::Value;
 
-use super::fs_utils::{atomic_write_with_mode, owner_only, parse_yaml_bytes};
+use super::fs_utils::{atomic_write_with_mode, owner_only};
+use orch_core::definition_yaml::{YamlLimits, parse_yaml_bytes_with};
 
 fn invalid(message: impl Into<String>) -> Error {
     Error::invalid_arguments(message)
@@ -47,6 +48,12 @@ async fn parse_document_inner(path: &Path, bytes: &[u8], allow_null: bool) -> Re
     }
     let text = std::str::from_utf8(bytes)
         .map_err(|_| invalid(format!("{}: expected UTF-8", path.display())))?;
+    let text = orch_core::definition_yaml::strip_bom(text).ok_or_else(|| {
+        invalid(format!(
+            "{}: a byte-order mark may begin the source once and nowhere else",
+            path.display()
+        ))
+    })?;
     let mut depth = 0usize;
     for event in Parser::new_from_str(text) {
         let (event, _) = event.map_err(|e| invalid(format!("{}: {e}", path.display())))?;
@@ -76,7 +83,9 @@ async fn parse_document_inner(path: &Path, bytes: &[u8], allow_null: bool) -> Re
             _ => {}
         }
     }
-    let yaml = parse_yaml_bytes(path, bytes)
+    // The strict ceilings (no tag, depth 64 as expanded through aliases), not the shared
+    // reader's: the event pass above sees only the source's own depth.
+    let yaml = parse_yaml_bytes_with(path, bytes, &YamlLimits::STRICT)
         .await
         .map_err(|err| match err {
             Error::Serde {
@@ -754,4 +763,17 @@ pub fn validate_record_size(record: &orch_domain::Agent) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod parser_bom_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn leading_bom_does_not_hide_the_document_marker() {
+        let value = parse_document(Path::new("org.yml"), "\u{feff}---\nname: team\n".as_bytes())
+            .await
+            .unwrap();
+        assert_eq!(value["name"], "team");
+    }
 }
