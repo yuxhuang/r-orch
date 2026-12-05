@@ -268,6 +268,38 @@ impl<'a, 'conn> EntityWrite<'a, 'conn> {
         self.read.observed(result)
     }
 
+    /// Strict unpublished hydration is private to offline import composition.
+    pub(super) fn import_task_strict(&self, id: &str) -> Result<Option<Record>> {
+        self.ensure_committable()?;
+        self.read.task().import_strict(id)
+    }
+
+    pub(super) fn stage_import_task(
+        &mut self,
+        task: &Task,
+        position: u64,
+        next: Option<u64>,
+        encoding: Option<&str>,
+        check_only: bool,
+    ) -> Result<(u64, String, bool)> {
+        self.ensure_committable()?;
+        self.task
+            .stage_import(task, position, next, encoding, check_only)
+    }
+
+    /// Import-only composition on this already fenced writer transaction.
+    pub(super) fn recover_import_task(
+        &mut self,
+        original: &Task,
+        target: &Task,
+        expected: Revision,
+        reserved: u64,
+    ) -> Result<Record> {
+        self.ensure_committable()?;
+        self.task
+            .recover_import(original, target, expected, reserved)
+    }
+
     pub(super) fn delete(&mut self, family: Family, id: &str, expected: Revision) -> Result<()> {
         self.ensure_committable()?;
         let result = match family {

@@ -405,17 +405,46 @@ fn production_part(source: &str) -> &str {
     &source[..cut]
 }
 
+// Recognise only a borrowed format! with one complete cooked string literal,
+// followed by the second execute argument. This covers captured SQL identifiers
+// without exempting a receiver or arbitrary expressions containing format!.
+fn is_closed_borrowed_format_sql(argument: &str) -> bool {
+    let Some(literal) = argument
+        .strip_prefix('&')
+        .and_then(|s| s.trim_start().strip_prefix("format!"))
+        .and_then(|s| s.trim_start().strip_prefix('('))
+        .and_then(|s| s.trim_start().strip_prefix('"'))
+    else {
+        return false;
+    };
+    let mut escaped = false;
+    for (at, ch) in literal.char_indices() {
+        if escaped {
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            return literal[at + 1..]
+                .trim_start()
+                .strip_prefix(')')
+                .is_some_and(|rest| rest.trim_start().starts_with(','));
+        }
+    }
+    false
+}
+
 fn is_adapter_execute_candidate(source: &str) -> bool {
     let first_line = source.lines().next().unwrap_or_default();
     first_line.match_indices(".execute(").any(|(at, _)| {
         let argument = source[at + ".execute(".len()..].trim_start();
         // rusqlite shares this method name, but a string literal cannot be
-        // Adapter's ExecuteParams. Keep every other argument/receiver a candidate.
+        // Adapter's ExecuteParams. A closed borrowed format! SQL string also
+        // cannot be ExecuteParams; keep every other argument/receiver a candidate.
         let string_literal = argument.starts_with('"')
             || argument
                 .strip_prefix('r')
                 .is_some_and(|rest| rest.trim_start_matches('#').starts_with('"'));
-        !string_literal
+        !string_literal && !is_closed_borrowed_format_sql(argument)
     })
 }
 
@@ -439,6 +468,33 @@ fn execute_audit_distinguishes_sql_literals_from_adapter_params() {
         "conn.execute(r###\"UPDATE task_attachments SET name=?1\"###, [name])",
     ] {
         assert!(!is_adapter_execute_candidate(line), "{line}");
+    }
+}
+
+#[test]
+fn execute_audit_excludes_closed_borrowed_format_sql() {
+    for source in [
+        r#"this.sql.tx.execute(&format!("DELETE FROM {table} WHERE task_id=?1"), params![id])"#,
+        "this.sql.tx.execute(\n &format!(\"INSERT INTO {table} VALUES(?1,?2,?3)\"), params![id])",
+        r#"other.execute(&format!("SELECT \"quoted\" FROM {table}"), [])"#,
+    ] {
+        assert!(!is_adapter_execute_candidate(source), "{source}");
+    }
+}
+
+#[test]
+fn execute_audit_keeps_adapter_calls_beside_formatted_sql() {
+    for source in [
+        "this.sql.tx.execute(params)",
+        "adapter.execute(ExecuteParams { prompt: format!(\"{text}\"), ..params })",
+        r#"conn.execute(&format!("SELECT {column}"), []); other.execute(params)"#,
+        r#"other.execute(params); conn.execute(&format!("SELECT {column}"), [])"#,
+        r#"conn.execute(&format!("SELECT {column}").into())"#,
+        r#"conn.execute(&format!(sql), [])"#,
+        r#"conn.execute(&format!("SELECT {column}""#,
+        r#"conn.execute(&format!("SELECT {}", column), [])"#,
+    ] {
+        assert!(is_adapter_execute_candidate(source), "{source}");
     }
 }
 

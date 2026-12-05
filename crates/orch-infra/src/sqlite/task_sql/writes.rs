@@ -172,6 +172,221 @@ impl<'a, 'conn> TaskWrite<'a, 'conn> {
         })
     }
 
+    /// Offline-import leaf only. The caller validates source provenance, owns
+    /// the complete recovery group's transaction and reserves all its other rows
+    /// (including the checkpoint) in `reserved`. This never commits a group.
+    /// Ordinary CRUD deliberately retains its existing replacement semantics.
+    pub(in crate::sqlite) fn recover_import(
+        &mut self,
+        original: &Task,
+        target: &Task,
+        expected: Revision,
+        reserved: u64,
+    ) -> Result<Record> {
+        let result = self.recover_import_inner(original, target, expected, reserved);
+        self.sql.observed(result)
+    }
+
+    fn recover_import_inner(
+        &mut self,
+        original: &Task,
+        target: &Task,
+        expected: Revision,
+        reserved: u64,
+    ) -> Result<Record> {
+        if reserved == 0 || reserved > 1000 {
+            return Err(SqliteError::Unrepresentable(
+                "import Task recovery requires reserved group/checkpoint capacity".into(),
+            ));
+        }
+        let (_, position) = self.current(&original.id, expected)?;
+        let current = self.sql.import_strict(&original.id)?;
+        if original.id != target.id
+            || current
+                .as_ref()
+                .is_none_or(|row| row.entity != Entity::Task(Box::new(original.clone())))
+        {
+            return Err(SqliteError::Unrepresentable(
+                "import Task differs from verified original".into(),
+            ));
+        }
+        let old = self.sql.detail(&original.id)?;
+        let encoded = codec::encode(self.sql.disk, original).map_err(write_error)?;
+        if old.inline != encoded.inline
+            || old.bytes != encoded.bytes
+            || old.sha256 != encoded.sha256
+            || old.refs != encoded.refs
+        {
+            return Err(SqliteError::Unrepresentable(
+                "import Task original physical encoding differs".into(),
+            ));
+        }
+        if original == target {
+            return current.ok_or_else(|| corrupt(&original.id, "recovered row missing", "tasks"));
+        }
+        let revision = next_revision(expected)?;
+        let new = codec::encode(self.sql.disk, target).map_err(write_error)?;
+        let detail_changed =
+            old.inline != new.inline || old.bytes != new.bytes || old.sha256 != new.sha256;
+        let flatten = |detail: &Detail| -> BTreeMap<(String, u64), Chunk> {
+            detail
+                .refs
+                .iter()
+                .flat_map(|(locator, chunks)| {
+                    chunks
+                        .iter()
+                        .map(|chunk| ((locator.clone(), chunk.ordinal), chunk.clone()))
+                })
+                .collect()
+        };
+        let old_refs = flatten(&old);
+        let new_refs = flatten(&new);
+        let removed: Vec<_> = old_refs
+            .iter()
+            .filter(|(key, chunk)| new_refs.get(*key) != Some(*chunk))
+            .collect();
+        let added: Vec<_> = new_refs
+            .iter()
+            .filter(|(key, chunk)| old_refs.get(*key) != Some(*chunk))
+            .collect();
+        // A hash registration is shared by all occurrences. Register a new or
+        // previously unreferenced object once; never rewrite an identical live
+        // registration merely because another locator references it.
+        let mut registrations = BTreeMap::new();
+        for (_, chunk) in &added {
+            let hash = chunk
+                .sha256
+                .parse::<BlobHash>()
+                .map_err(|_| corrupt(&target.id, "published hash", "blob_ref"))?;
+            let size = integer(chunk.size)?;
+            let existing: Option<(i64, String, Option<i64>)> = self.sql.tx.query_row(
+                "SELECT size,storage_location,unreferenced_since FROM blobs WHERE project_id=?1 AND sha256=?2",
+                params![self.sql.project, chunk.sha256],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            ).optional()?;
+            match existing {
+                Some((bytes, location, unused)) if bytes == size && location == "disk" => {
+                    if unused.is_some() {
+                        registrations.insert(chunk.sha256.clone(), (hash, size));
+                    }
+                }
+                None => {
+                    registrations.insert(chunk.sha256.clone(), (hash, size));
+                }
+                _ => return Err(corrupt(&target.id, "blob registration", "blob_ref")),
+            }
+        }
+        let short = |values: &[String]| -> BTreeSet<String> {
+            values
+                .iter()
+                .filter(|v| v.len() <= INLINE_TEXT_MAX_BYTES)
+                .cloned()
+                .collect()
+        };
+        let memberships = [
+            (
+                "task_dependencies",
+                "depends_on_id",
+                short(&original.depends_on),
+                short(&target.depends_on),
+            ),
+            (
+                "task_labels",
+                "label",
+                short(&original.labels),
+                short(&target.labels),
+            ),
+            (
+                "task_scopes",
+                "pattern",
+                short(original.scope.as_deref().unwrap_or_default()),
+                short(target.scope.as_deref().unwrap_or_default()),
+            ),
+        ];
+        let mutations = 1
+            + u64::from(detail_changed)
+            + removed.len() as u64
+            + added.len() as u64
+            + registrations.len() as u64
+            + memberships
+                .iter()
+                .map(|(_, _, a, b)| a.symmetric_difference(b).count() as u64)
+                .sum::<u64>();
+        if reserved
+            .checked_add(mutations)
+            .is_none_or(|total| total > 1000)
+        {
+            // Return the measured conflict to the composing importer/controller
+            // before any affected row changes. It must not split the group.
+            return Err(SqliteError::Unrepresentable(format!(
+                "import Task recovery needs {mutations} physical rows plus {reserved} reserved rows"
+            )));
+        }
+        self.atomic(|this| {
+            let before = this.sql.tx.total_changes();
+            let mut values = vec![Value::Text(this.sql.project.into())];
+            values.extend(projections(target).map_err(write_error)?);
+            values.push(Value::Integer(integer(revision.get())?));
+            this.sql.tx.execute(
+                "UPDATE tasks SET goal_id=?3,title=?4,description=?5,status=?6,priority=?7,assignee_agent_id=?8,attempts=?9,max_attempts=?10,workspace_mode=?11,awaiting_approval=?12,feedback=?13,created_at=?14,updated_at=?15,revision=?16,
+                 landing_state=CASE WHEN ?6='done' AND landing_state IS NULL THEN 'skipped' ELSE landing_state END WHERE project_id=?1 AND id=?2",
+                rusqlite::params_from_iter(values),
+            )?;
+            if detail_changed {
+                this.sql.tx.execute(
+                    "UPDATE task_details SET detail=?3,detail_bytes=?4,detail_sha256=?5 WHERE project_id=?1 AND task_id=?2",
+                    params![this.sql.project, target.id, new.inline, integer(new.bytes)?, new.sha256],
+                )?;
+            }
+            for ((locator, ordinal), _) in &removed {
+                this.sql.tx.execute(
+                    "DELETE FROM task_blob_refs WHERE project_id=?1 AND task_id=?2 AND locator=?3 AND ordinal=?4",
+                    params![this.sql.project, target.id, locator, integer(*ordinal)?],
+                )?;
+            }
+            let now = codec::milliseconds(&target.updated_at).map_err(write_error)?;
+            for (hash, size) in registrations.values() {
+                BlobReferences::register_published(this.sql.tx, this.sql.project, hash, *size, now)
+                    .map_err(|error| match error {
+                        ReferenceError::Sql(error) => SqliteError::Sql(error),
+                        _ => corrupt(&target.id, "blob registration", "blob_ref"),
+                    })?;
+            }
+            for ((locator, _), chunk) in &added {
+                this.sql.tx.execute(
+                    "INSERT INTO task_blob_refs VALUES(?1,?2,?3,?4,?5,?6)",
+                    params![this.sql.project, target.id, locator, integer(chunk.ordinal)?, chunk.sha256, integer(chunk.size)?],
+                )?;
+            }
+            // Table/column identifiers are closed compiled choices above.
+            for (table, column, old, new) in &memberships {
+                for value in old.difference(new) {
+                    this.sql.tx.execute(
+                        &format!("DELETE FROM {table} WHERE project_id=?1 AND task_id=?2 AND {column}=?3"),
+                        params![this.sql.project, target.id, value],
+                    )?;
+                }
+                for value in new.difference(old) {
+                    this.sql.tx.execute(
+                        &format!("INSERT INTO {table} VALUES(?1,?2,?3)"),
+                        params![this.sql.project, target.id, value],
+                    )?;
+                }
+            }
+            let record = this.sql.import_strict(&target.id)?
+                .ok_or_else(|| corrupt(&target.id, "recovered row missing", "tasks"))?;
+            if record.entity != Entity::Task(Box::new(target.clone()))
+                || record.revision != revision || record.position != position
+                || this.sql.tx.total_changes() - before != mutations
+            {
+                return Err(SqliteError::Unrepresentable(
+                    "import Task recovery physical change count or target differs".into(),
+                ));
+            }
+            Ok(record)
+        })
+    }
+
     /// Ordering only: deliberately does not hydrate or publish any object.
     /// The caller may hydrate the result separately in this same transaction.
     pub(in crate::sqlite) fn move_to_end(
@@ -367,5 +582,377 @@ fn write_error(error: CodecError) -> SqliteError {
         }
         CodecError::Unrepresentable(check) => SqliteError::Unrepresentable(check.into()),
         _ => SqliteError::Unrepresentable("task encoding".into()),
+    }
+}
+
+/// A deterministic native projection ordinal. Table names and SQL are compiled
+/// choices; no source-controlled identifier is interpolated into SQL.
+struct ImportProjection {
+    table: usize,
+    values: Vec<Value>,
+}
+
+const IMPORT_TABLES: [(&str, &str, &str, &str); 7] = [
+    (
+        "tasks",
+        "project_id,id,goal_id,title,description,status,priority,assignee_agent_id,attempts,max_attempts,workspace_mode,awaiting_approval,feedback,created_at,updated_at,revision,position,created_by_kind,created_by_run_id,landing_state,review,legacy_proof,outputs,accepted_by,accepted_at,accepted_run_id,landed_commit,landed_into,landed_at,landing_attempts,landing_conflict_paths,attention_reason,attention_since",
+        "id",
+        "id",
+    ),
+    ("counters", "project_id,name,value", "name", "name"),
+    (
+        "task_details",
+        "project_id,task_id,format,detail,detail_bytes,detail_sha256",
+        "task_id",
+        "task_id",
+    ),
+    (
+        "task_blob_refs",
+        "project_id,task_id,locator,ordinal,sha256,size",
+        "task_id",
+        "locator COLLATE BINARY,ordinal",
+    ),
+    (
+        "task_dependencies",
+        "project_id,task_id,depends_on_id",
+        "task_id",
+        "depends_on_id COLLATE BINARY",
+    ),
+    (
+        "task_labels",
+        "project_id,task_id,label",
+        "task_id",
+        "label COLLATE BINARY",
+    ),
+    (
+        "task_scopes",
+        "project_id,task_id,pattern",
+        "task_id",
+        "pattern COLLATE BINARY",
+    ),
+];
+
+impl TaskWrite<'_, '_> {
+    /// One initial-Task stage on the existing fenced transaction. The caller
+    /// reserves checkpoint/seal writes, binds provenance, and commits the cursor
+    /// with these rows. A false `complete` never permits ordinary hydration.
+    pub(in crate::sqlite) fn stage_import(
+        &mut self,
+        task: &Task,
+        position: u64,
+        next: Option<u64>,
+        expected_encoding: Option<&str>,
+        check_only: bool,
+    ) -> Result<(u64, String, bool)> {
+        self.ensure_committable()?;
+        if !matches!(self.principal, Principal::Owner { .. }) || position == 0 {
+            return Err(SqliteError::Unrepresentable(
+                "invalid Task staging owner or rank".into(),
+            ));
+        }
+        let sealed_source: bool = check_only && next.is_none() && self.sql.tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM import_manifest WHERE project_id=?1 AND entity='task' AND entity_id=?2)", params![self.sql.project,task.id],|row| row.get(0))?;
+        let mut start =
+            usize::try_from(next.unwrap_or(0)).map_err(|_| StoreError::CounterExhausted)?;
+        if next.is_some() && start < 2 {
+            return Err(SqliteError::Unrepresentable(
+                "invalid Task staging prefix ordinal".into(),
+            ));
+        }
+        // Check already committed object bytes before encode can publish any
+        // missing suffix bytes. Re-encoding must not repair a damaged prefix.
+        let mut refs = self
+            .sql
+            .tx
+            .prepare("SELECT sha256,size FROM task_blob_refs WHERE project_id=?1 AND task_id=?2")?;
+        let rows = refs.query_map(params![self.sql.project, task.id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        for row in rows {
+            let (hash, size) = row?;
+            let hash = hash
+                .parse::<BlobHash>()
+                .map_err(|_| corrupt(&task.id, "staged blob hash", "blob_ref"))?;
+            let bytes = self
+                .sql
+                .disk
+                .get(&hash)
+                .map_err(|_| corrupt(&task.id, "staged blob bytes", "blob_ref"))?;
+            if size <= 0 || bytes.len() as i64 != size {
+                return Err(corrupt(&task.id, "staged blob size", "blob_ref"));
+            }
+        }
+        drop(refs);
+        codec::validate(task).map_err(write_error)?;
+        let detail = codec::encode(self.sql.disk, task).map_err(write_error)?;
+        let mut parent = vec![Value::Text(self.sql.project.into())];
+        parent.extend(projections(task).map_err(write_error)?);
+        parent.extend([
+            Value::Integer(1),
+            Value::Integer(integer(position)?),
+            Value::Text("owner".into()),
+            Value::Null,
+            nullable((task.status == orch_domain::TaskStatus::Done).then_some("skipped")),
+        ]);
+        parent.extend((0..13).map(|index| {
+            if index == 9 {
+                Value::Integer(0)
+            } else {
+                Value::Null
+            }
+        }));
+        let base = || {
+            vec![
+                Value::Text(self.sql.project.into()),
+                Value::Text(task.id.clone()),
+            ]
+        };
+        let mut plan = vec![
+            ImportProjection {
+                table: 0,
+                values: parent,
+            },
+            ImportProjection {
+                table: 1,
+                values: vec![
+                    Value::Text(self.sql.project.into()),
+                    Value::Text("position:task".into()),
+                    Value::Integer(integer(position)?),
+                ],
+            },
+        ];
+        let mut values = base();
+        values.extend([
+            Value::Integer(1),
+            nullable(detail.inline.as_deref()),
+            Value::Integer(integer(detail.bytes)?),
+            Value::Text(detail.sha256.clone()),
+        ]);
+        plan.push(ImportProjection { table: 2, values });
+        for (locator, chunks) in &detail.refs {
+            for chunk in chunks {
+                let mut values = base();
+                values.extend([
+                    Value::Text(locator.clone()),
+                    Value::Integer(integer(chunk.ordinal)?),
+                    Value::Text(chunk.sha256.clone()),
+                    Value::Integer(integer(chunk.size)?),
+                ]);
+                plan.push(ImportProjection { table: 3, values });
+            }
+        }
+        for (table, members) in [
+            (4, task.depends_on.as_slice()),
+            (5, task.labels.as_slice()),
+            (6, task.scope.as_deref().unwrap_or_default()),
+        ] {
+            for member in members
+                .iter()
+                .filter(|value| value.len() <= INLINE_TEXT_MAX_BYTES)
+                .collect::<BTreeSet<_>>()
+            {
+                let mut values = base();
+                values.push(Value::Text(member.clone()));
+                plan.push(ImportProjection { table, values });
+            }
+        }
+        if sealed_source {
+            start = plan.len();
+            let (watermark,highest): (i64,i64) = self.sql.tx.query_row(
+                "SELECT (SELECT value FROM counters WHERE project_id=?1 AND name='position:task'),(SELECT coalesce(max(position),0) FROM tasks WHERE project_id=?1)", [self.sql.project], |row| Ok((row.get(0)?,row.get(1)?)))?;
+            if watermark != highest || watermark < integer(position)? {
+                return Err(SqliteError::Unrepresentable(
+                    "sealed Task position watermark differs".into(),
+                ));
+            }
+            plan[1].values[2] = Value::Integer(watermark);
+        }
+        // Value's Debug encoding is not a persisted codec. Hash the existing
+        // deterministic native detail digest and length-prefixed SQL scalar
+        // values, with an explicit version and type discriminator.
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(b"orch Task staging native v1");
+        for row in &plan {
+            hash.update((row.table as u64).to_be_bytes());
+            for value in &row.values {
+                match value {
+                    Value::Null => hash.update([0]),
+                    Value::Integer(value) => {
+                        hash.update([1]);
+                        hash.update(value.to_be_bytes());
+                    }
+                    Value::Text(value) => {
+                        hash.update([2]);
+                        hash.update((value.len() as u64).to_be_bytes());
+                        hash.update(value.as_bytes());
+                    }
+                    _ => {
+                        return Err(SqliteError::Unrepresentable(
+                            "unexpected Task staging scalar".into(),
+                        ));
+                    }
+                }
+            }
+        }
+        let encoding = format!("{:x}", hash.finalize());
+        if expected_encoding.is_some_and(|expected| expected != encoding) || start > plan.len() {
+            return Err(SqliteError::Unrepresentable(
+                "Task staging encoding or ordinal differs".into(),
+            ));
+        }
+        // Exact tables, including the absent suffix, are checked in both
+        // directions. This rejects extra rows as well as missing/changed rows.
+        for (table, (name, columns, key, order)) in IMPORT_TABLES.iter().enumerate() {
+            if table == 1 && start == 0 {
+                continue;
+            }
+            let id = if table == 1 {
+                "position:task"
+            } else {
+                task.id.as_str()
+            };
+            let mut statement = self.sql.tx.prepare(&format!(
+                "SELECT {columns} FROM {name} WHERE project_id=?1 AND {key}=?2 ORDER BY {order}"
+            ))?;
+            let count = columns.split(',').count();
+            let actual = statement
+                .query_map(params![self.sql.project, id], |row| {
+                    (0..count)
+                        .map(|i| row.get::<_, Value>(i))
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let expected: Vec<_> = plan[..start]
+                .iter()
+                .filter(|row| row.table == table)
+                .map(|row| row.values.clone())
+                .collect();
+            if actual != expected {
+                return Err(SqliteError::Unrepresentable(
+                    "Task staging prefix or absent suffix differs".into(),
+                ));
+            }
+        }
+        let attachments: bool = self.sql.tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM task_attachments WHERE project_id=?1 AND task_id=?2)",
+            params![self.sql.project, task.id],
+            |row| row.get(0),
+        )?;
+        if attachments && !sealed_source {
+            return Err(SqliteError::Unrepresentable(
+                "unaccounted staged Task attachment".into(),
+            ));
+        }
+        if start == 0 {
+            let alias: bool = self.sql.tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM tasks WHERE project_id=?1 AND id=?2 COLLATE NOCASE)",
+                params![self.sql.project, task.id],
+                |row| row.get(0),
+            )?;
+            let next_position = self.next_position(&task.id)?;
+            if alias
+                || (!check_only && next_position != position)
+                || (check_only && next_position > position)
+            {
+                return Err(SqliteError::Unrepresentable(
+                    "unaccounted Task parent, alias or source position".into(),
+                ));
+            }
+        }
+        // Every prefix ref has the exact required registration. Source bytes
+        // were already checked before publication above.
+        let prefix_refs: BTreeMap<_, _> = plan[..start]
+            .iter()
+            .filter(|row| row.table == 3)
+            .map(|row| {
+                let Value::Text(hash) = &row.values[4] else {
+                    unreachable!()
+                };
+                let Value::Integer(size) = row.values[5] else {
+                    unreachable!()
+                };
+                (hash.clone(), size)
+            })
+            .collect();
+        for (hash, size) in prefix_refs {
+            let registration: Option<(i64, String, Option<i64>)> = self
+                .sql
+                .tx
+                .query_row(
+                    "SELECT size,storage_location,unreferenced_since FROM blobs WHERE project_id=?1 AND sha256=?2",
+                    params![self.sql.project, hash],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?;
+            if registration != Some((size, "disk".into(), None)) {
+                return Err(corrupt(&task.id, "staged blob registration", "blob_ref"));
+            }
+        }
+        if check_only {
+            return Ok((start as u64, encoding, start == plan.len()));
+        }
+        self.atomic(|this| {
+            // Reserve the cursor and, if this stage seals, its source manifest.
+            // Reserving both unconditionally keeps the admitted bound simple.
+            let mut left = 998u64;
+            let mut end = start;
+            for row in &plan[start..] {
+                let cost = if row.table == 3 { 2 } else { 1 };
+                if cost > left {
+                    break;
+                }
+                if row.table == 3 {
+                    let Value::Text(hash) = &row.values[4] else {
+                        unreachable!()
+                    };
+                    let Value::Integer(size) = row.values[5] else {
+                        unreachable!()
+                    };
+                    let hash = hash
+                        .parse::<BlobHash>()
+                        .map_err(|_| corrupt(&task.id, "published hash", "blob_ref"))?;
+                    BlobReferences::register_published(
+                        this.sql.tx,
+                        this.sql.project,
+                        &hash,
+                        size,
+                        codec::milliseconds(&task.updated_at).map_err(write_error)?,
+                    )
+                    .map_err(|error| match error {
+                        ReferenceError::Sql(error) => SqliteError::Sql(error),
+                        _ => corrupt(&task.id, "blob registration", "blob_ref"),
+                    })?;
+                }
+                let (table, columns, _, _) = IMPORT_TABLES[row.table];
+                let marks = (1..=row.values.len())
+                    .map(|i| format!("?{i}"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let conflict = if row.table == 1 {
+                    " ON CONFLICT(project_id,name) DO UPDATE SET value=excluded.value"
+                } else {
+                    ""
+                };
+                this.sql.tx.execute(
+                    &format!("INSERT INTO {table}({columns}) VALUES({marks}){conflict}"),
+                    rusqlite::params_from_iter(&row.values),
+                )?;
+                left -= cost;
+                end += 1;
+            }
+            let complete = end == plan.len();
+            if complete {
+                let expected = Record {
+                    entity: Entity::Task(Box::new(task.clone())),
+                    revision: Revision::ONE,
+                    position,
+                };
+                if this.sql.import_strict(&task.id)? != Some(expected) {
+                    return Err(corrupt(&task.id, "Task seal differs", "tasks"));
+                }
+            }
+            Ok((end as u64, encoding.clone(), complete))
+        })
     }
 }

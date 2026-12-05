@@ -424,15 +424,27 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
                 break;
             }
         };
-        let checked = storage
-            .validate_import_batch(
-                caller.clone(),
-                ImportBatch {
-                    source: source.to_string_lossy().into_owned(),
-                    rows: vec![row],
-                },
-            )
-            .await;
+        let checked = if matches!(row.entity, orch_core::store::Entity::Task(_)) {
+            storage
+                .stage_import_task(
+                    caller.clone(),
+                    source.to_string_lossy().into_owned(),
+                    row,
+                    true,
+                )
+                .await
+                .map(|(attempt, _)| attempt)
+        } else {
+            storage
+                .validate_import_batch(
+                    caller.clone(),
+                    ImportBatch {
+                        source: source.to_string_lossy().into_owned(),
+                        rows: vec![row],
+                    },
+                )
+                .await
+        };
         if !matches!(checked, Ok(ref attempt) if attempt.outcome == WriteOutcome::Committed && attempt.result.is_ok())
         {
             result.detail = "native payload check refused resume; import unfinished".into();
@@ -468,29 +480,76 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
                 "cancelled, source guard changed or disk below floor; import unfinished".into();
             break;
         }
-        // Never select cancellation against this admitted future: retain and
-        // drain the authoritative writer receipt before close/unlock.
-        match storage
-            .import_batch(
-                caller.clone(),
-                ImportBatch {
-                    source: source.to_string_lossy().into_owned(),
-                    rows: vec![row],
-                },
-            )
-            .await
-        {
-            Ok(attempt) if attempt.outcome == WriteOutcome::Committed && attempt.result.is_ok() => {
-                result.imported += 1
+        if matches!(row.entity, orch_core::store::Entity::Task(_)) {
+            let current = row;
+            loop {
+                if prepared.verify_task_source(index).is_err() {
+                    result.detail = "Task source identity changed; import unfinished".into();
+                    break;
+                }
+                // Retain the one bounded, verified source value throughout
+                // this admitted Task. Restart rebuilds it from confined bytes;
+                // projection count must not multiply source read passes.
+                // Drain every receipt before shutdown or lock release.
+                match storage
+                    .stage_import_task(
+                        caller.clone(),
+                        source.to_string_lossy().into_owned(),
+                        current.clone(),
+                        false,
+                    )
+                    .await
+                {
+                    Ok((attempt, sealed))
+                        if attempt.outcome == WriteOutcome::Committed && attempt.result.is_ok() =>
+                    {
+                        if sealed {
+                            result.imported += 1;
+                            break;
+                        }
+                    }
+                    _ => {
+                        result.detail = "native batch did not confirm success; import unfinished, no automatic retry".into();
+                        break;
+                    }
+                }
+                if cancelled(&cancel)
+                    || prepared.verify_source().is_err()
+                    || disk_floor(&data).is_err()
+                {
+                    result.detail =
+                        "cancelled, source guard changed or disk below floor; import unfinished"
+                            .into();
+                    break;
+                }
             }
-            _ => {
-                result.detail =
-                    "native batch did not confirm success; import unfinished, no automatic retry"
-                        .into();
-                break;
+        } else {
+            // Never select cancellation against this admitted future.
+            match storage
+                .import_batch(
+                    caller.clone(),
+                    ImportBatch {
+                        source: source.to_string_lossy().into_owned(),
+                        rows: vec![row],
+                    },
+                )
+                .await
+            {
+                Ok(attempt)
+                    if attempt.outcome == WriteOutcome::Committed && attempt.result.is_ok() =>
+                {
+                    result.imported += 1
+                }
+                _ => {
+                    result.detail = "native batch did not confirm success; import unfinished, no automatic retry".into();
+                }
             }
         }
+        if !result.detail.is_empty() {
+            break;
+        }
     }
+
     if storage.close().await.is_err() {
         result.detail = "writer shutdown failed; import unfinished".into();
     }

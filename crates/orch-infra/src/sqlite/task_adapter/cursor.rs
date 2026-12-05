@@ -185,6 +185,27 @@ pub(in crate::sqlite) struct TaskCursors {
     generation: String,
 }
 
+/// Purely decoded envelope; reference lookup stays behind the page barrier.
+pub(super) struct ValidatedCursor {
+    project: String,
+    filter: Filter,
+    sort: Sort,
+    values: Vec<Value>,
+    tail: ValidatedTail,
+}
+enum ValidatedTail {
+    Inline(String),
+    Reference(ValidatedReference),
+}
+struct ValidatedReference {
+    length: usize,
+    digest: Vec<u8>,
+    fallback: Fallback,
+    prefix: String,
+    room: usize,
+    from: Option<String>,
+}
+
 impl TaskCursors {
     pub(in crate::sqlite) fn new(generation: impl Into<String>) -> Self {
         Self {
@@ -265,19 +286,18 @@ impl TaskCursors {
         Ok(Cursor::new(hex(&raw))?)
     }
 
-    /// Decode and validate a token for this authorized project and request,
-    /// resolving an ID carried by reference on `tx`, the page's own snapshot.
+    /// Decode the envelope without observing SQL, including the reference's
+    /// bounded shape. Resolution belongs after the project visibility barrier.
     /// Every refusal is `InvalidCursor`: malformed, another query, another
     /// generation, expired and no-longer-found tokens are one class to the caller.
-    pub(super) fn resume(
+    pub(super) fn validate(
         &self,
-        tx: &Transaction<'_>,
         cursor: &Cursor,
         project: &str,
         filter: &Filter,
         sort: Sort,
         now_ms: i64,
-    ) -> Result<Continuation> {
+    ) -> Result<ValidatedCursor> {
         let invalid = || StoreError::InvalidCursor;
         let raw = unhex(cursor.as_str()).ok_or_else(invalid)?;
         if raw.len() < HEADER || ![INLINE, REFERENCE].contains(&raw[0]) {
@@ -300,32 +320,56 @@ impl TaskCursors {
         }
         let keys = task_page::seek_width(decoded_sort)? - 1;
         let tail = raw.get(HEADER..HEADER + keys * 8).ok_or_else(invalid)?;
-        let mut values = tail
+        let values = tail
             .as_chunks::<8>()
             .0
             .iter()
             .map(|key| Value::Integer(i64::from_be_bytes(*key)))
             .collect::<Vec<_>>();
         let rest = &raw[HEADER + keys * 8..];
-        let (bound, id) = if raw[0] == INLINE {
-            // One position has one token: an ID that fits is never a reference.
-            let id = std::str::from_utf8(rest).map_err(|_| invalid())?;
-            (Bound::After, Some(id.to_owned()))
+        let tail = if raw[0] == INLINE {
+            ValidatedTail::Inline(std::str::from_utf8(rest).map_err(|_| invalid())?.to_owned())
         } else {
-            let fits = MAX_RAW - HEADER - keys * 8;
-            self.referenced(tx, project, rest, fits)?
+            ValidatedTail::Reference(Self::reference(rest, MAX_RAW - HEADER - keys * 8)?)
+        };
+        Ok(ValidatedCursor {
+            project: project.into(),
+            filter: filter.clone(),
+            sort: decoded_sort,
+            values,
+            tail,
+        })
+    }
+
+    pub(super) fn resolve(
+        &self,
+        tx: &Transaction<'_>,
+        cursor: ValidatedCursor,
+    ) -> Result<Continuation> {
+        let ValidatedCursor {
+            project,
+            filter,
+            sort,
+            mut values,
+            tail,
+        } = cursor;
+        let (bound, id) = match tail {
+            ValidatedTail::Inline(id) => (Bound::After, Some(id)),
+            ValidatedTail::Reference(reference) => {
+                Self::resolve_reference(tx, &project, reference)?
+            }
         };
         values.extend(id.map(Value::Text));
         // The digest proved the binding of project and filter; the decoded sort
         // is the token's own and the shared validation compares it to the request.
         Ok(Continuation::from_decoded_at(
-            project.to_owned(),
+            project.clone(),
             filter.clone(),
-            decoded_sort,
+            sort,
             values,
             bound,
-            project,
-            filter,
+            &project,
+            &filter,
             sort,
         )?)
     }
@@ -337,13 +381,7 @@ impl TaskCursors {
     /// written: a length that did not fit, and the longest prefix that did. The
     /// scan for a row is bounded to the rows that share a prefix of at least
     /// `fits - 41 - 3` bytes, and holds one ID at a time.
-    fn referenced(
-        &self,
-        tx: &Transaction<'_>,
-        project: &str,
-        reference: &[u8],
-        fits: usize,
-    ) -> Result<(Bound, Option<String>)> {
+    fn reference(reference: &[u8], fits: usize) -> Result<ValidatedReference> {
         let invalid = || StoreError::InvalidCursor;
         let (fixed, rest) = reference.split_at_checked(4 + DIGEST).ok_or_else(invalid)?;
         let length = u32::from_be_bytes(fixed[..4].try_into().map_err(|_| invalid())?) as usize;
@@ -379,9 +417,33 @@ impl TaskCursors {
             }
             _ => None,
         };
+        Ok(ValidatedReference {
+            length,
+            digest: fixed[4..].to_vec(),
+            fallback,
+            prefix: prefix.into(),
+            room,
+            from,
+        })
+    }
+
+    fn resolve_reference(
+        tx: &Transaction<'_>,
+        project: &str,
+        reference: ValidatedReference,
+    ) -> Result<(Bound, Option<String>)> {
+        let invalid = || StoreError::InvalidCursor;
+        let ValidatedReference {
+            length,
+            digest,
+            fallback,
+            prefix,
+            room,
+            from,
+        } = reference;
         let issued = |id: &str| id.floor_char_boundary(room) == prefix.len();
-        let found = task_page::find_id_with_prefix(tx, project, prefix, length, |id| {
-            issued(id) && Sha256::digest(id.as_bytes())[..DIGEST] == fixed[4..]
+        let found = task_page::find_id_with_prefix(tx, project, &prefix, length, |id| {
+            issued(id) && Sha256::digest(id.as_bytes())[..DIGEST] == digest[..]
         })?;
         if let Some(id) = found {
             return Ok((Bound::After, Some(id)));
@@ -392,7 +454,7 @@ impl TaskCursors {
             Fallback::Successor { length, digest } => {
                 let length = length as usize;
                 // The next row shares the prefix, and is not the row sought.
-                let id = task_page::find_id_with_prefix(tx, project, prefix, length, |id| {
+                let id = task_page::find_id_with_prefix(tx, project, &prefix, length, |id| {
                     Sha256::digest(id.as_bytes())[..DIGEST] == digest
                 })?
                 .ok_or_else(invalid)?;

@@ -301,6 +301,16 @@ pub(super) fn run_on(
     check
         .native
         .sort_by_key(|input| (input.store, input.position));
+    let mut family = "";
+    let mut rank = 0;
+    for row in &mut check.native {
+        if row.store != family {
+            family = row.store;
+            rank = 0;
+        }
+        rank += 1;
+        row.position = rank;
+    }
     Ok(CheckedSources {
         report: check.report,
         templates: check.templates,
@@ -735,16 +745,17 @@ impl Check<'_> {
                         match value {
                             Some(value) => {
                                 if let Some(position) =
-                                    self.index_file(store.dir(), index, stem, &value)
+                                    self.index_file(store.dir(), index, stem, &value.0)
                                 {
                                     self.native.push(super::NativeSource {
                                         store: store.dir(),
                                         name: name.to_owned(),
                                         id: String::from_utf8(stem.to_vec())
                                             .expect("validated stem"),
-                                        hash: value.1,
+                                        hash: value.0.1,
                                         position,
                                         run: None,
+                                        task_file: value.1,
                                     });
                                 }
                             }
@@ -759,9 +770,10 @@ impl Check<'_> {
                             store: store.dir(),
                             name: name.to_owned(),
                             id: String::from_utf8(stem.to_vec()).expect("validated stem"),
-                            hash: value.1,
+                            hash: value.0.1,
                             position: file_position as u64,
                             run: None,
+                            task_file: value.1,
                         });
                     }
                 }
@@ -811,7 +823,7 @@ impl Check<'_> {
         name: &OsStr,
         stem: &[u8],
         path: &str,
-    ) -> Result<Option<DocumentContent>, PreflightError> {
+    ) -> Result<Option<(DocumentContent, Option<super::TaskFile>)>, PreflightError> {
         let Some(file) = self.acquire(dir, name, path) else {
             return Ok(None);
         };
@@ -824,9 +836,20 @@ impl Check<'_> {
         } else {
             Limits::JSON.bytes
         };
+        let task_file = (store == Store::Tasks)
+            .then(|| super::TaskFile::capture(dir, &file))
+            .transpose()?;
         let Some(bytes) = self.read(file, limit, path)? else {
             return Ok(None);
         };
+        if task_file
+            .as_ref()
+            .is_some_and(|pin| pin.bytes != bytes.len() as u64)
+        {
+            return Err(PreflightError::Source(
+                "Task size changed during preflight".into(),
+            ));
+        }
         // Keep the native typed decoders: building a JSON Value first would
         // silently accept repeated known members of a JSON entity.
         let mut agent_policy = None;
@@ -923,9 +946,9 @@ impl Check<'_> {
             Store::Runs => counts.runs += 1,
             Store::Templates => {}
         }
-        Ok(Some(DocumentContent(
-            value,
-            format!("{:x}", Sha256::digest(&bytes)),
+        Ok(Some((
+            DocumentContent(value, format!("{:x}", Sha256::digest(&bytes))),
+            task_file,
         )))
     }
 

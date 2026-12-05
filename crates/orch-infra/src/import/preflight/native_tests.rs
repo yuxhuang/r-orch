@@ -152,7 +152,9 @@ async fn missing_indexed_file_and_unlisted_files_resume_with_dense_ranks() {
     use crate::data_dir::{DataDir, Holder, LockKind};
     use crate::import::ImportBatch;
     use crate::sqlite::{SqliteStorage, StorageOptions, WriteOutcome};
-    use orch_core::store::{Caller, Principal, Revision, Storage};
+    use orch_core::store::{
+        Caller, Filter, PageRequest, Principal, Record, Revision, Sort, Storage,
+    };
 
     let root = tempfile::tempdir().unwrap();
     let source = root.path().join("source");
@@ -229,6 +231,16 @@ async fn missing_indexed_file_and_unlisted_files_resume_with_dense_ranks() {
         .unwrap();
     assert_eq!(checked.outcome, WriteOutcome::Committed);
     checked.result.unwrap();
+    let filter = Filter::Tasks {
+        status: None,
+        goal: None,
+    };
+    let page = PageRequest {
+        limit: 10,
+        cursor: None,
+        sort: Sort::Default,
+        with_count: true,
+    };
     let view = storage.read(caller.clone()).await.unwrap();
     let mut before = Vec::new();
     for (index, id) in ids.iter().enumerate() {
@@ -236,17 +248,30 @@ async fn missing_indexed_file_and_unlisted_files_resume_with_dense_ranks() {
             inventory[&(EntityKind::Task, (*id).into())].1,
             Some(index as u64 + 1)
         );
-        let record = view.get(EntityKind::Task, id).await.unwrap().unwrap();
-        assert_eq!(record.position, index as u64 + 1);
-        assert_eq!(record.revision, Revision::ONE);
-        before.push(record);
-    }
-    assert!(
-        view.get(EntityKind::Task, "missing")
+        assert!(view.get(EntityKind::Task, id).await.is_err());
+        // Strict importer hydration compares the complete payload privately;
+        // check_import_source above independently checks each retained position.
+        let row = load(resumed.clone(), index).await.unwrap();
+        let checked = storage
+            .validate_import_batch(
+                caller.clone(),
+                ImportBatch {
+                    source: source.to_string_lossy().into_owned(),
+                    rows: vec![row.clone()],
+                },
+            )
             .await
-            .unwrap()
-            .is_none()
-    );
+            .unwrap();
+        assert_eq!(checked.outcome, WriteOutcome::Committed);
+        checked.result.unwrap();
+        before.push(Record {
+            entity: row.entity,
+            revision: Revision::ONE,
+            position: index as u64 + 1,
+        });
+    }
+    assert!(view.get(EntityKind::Task, "missing").await.is_err());
+    assert!(view.list(&filter, &page).await.is_err());
     drop(view);
     for index in 0..ids.len() {
         let row = load(resumed.clone(), index).await.unwrap();
@@ -263,13 +288,44 @@ async fn missing_indexed_file_and_unlisted_files_resume_with_dense_ranks() {
         assert_eq!(attempt.outcome, WriteOutcome::Committed);
         attempt.result.unwrap();
     }
+    // Simulate only the completion marker transition in this synthetic fixture;
+    // this is not importer-completion or pointer-publication acceptance.
+    let view = storage.read(caller.clone()).await.unwrap();
+    assert!(view.get(EntityKind::Task, "zulu").await.is_err());
+    let conn = rusqlite::Connection::open(data.database_path()).unwrap();
+    for (index, id) in ids.iter().enumerate() {
+        let bootstrap: (i64, i64, String) = conn.query_row(
+            "SELECT revision,position,created_by_kind FROM tasks WHERE project_id='synthetic' AND id=?1", [id],
+            |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+        ).unwrap();
+        assert_eq!(bootstrap, (1, index as i64 + 1, "owner".into()));
+    }
+    assert_eq!(
+        conn.execute("DELETE FROM daemon_config WHERE key='import:synthetic'", [])
+            .unwrap(),
+        1
+    );
+    drop(conn);
+    // The established snapshot must continue to refuse both ordinary paths.
+    assert!(view.get(EntityKind::Task, "zulu").await.is_err());
+    assert!(view.list(&filter, &page).await.is_err());
+    drop(view);
     let view = storage.read(caller).await.unwrap();
-    for (id, before) in ids.iter().zip(before) {
+    for (id, expected) in ids.iter().zip(before) {
         assert_eq!(
             view.get(EntityKind::Task, id).await.unwrap().unwrap(),
-            before
+            expected
         );
     }
+    assert!(
+        view.get(EntityKind::Task, "missing")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let selected = view.list(&filter, &page).await.unwrap();
+    assert_eq!(selected.items.len(), ids.len());
+    assert_eq!(selected.total, Some(ids.len() as u64));
     drop(view);
     storage.close().await.unwrap();
 }
@@ -367,4 +423,731 @@ async fn run_inventory_reloads_legacy_identity_only_after_original_hash_check() 
             "ignored fields still participate in source hash"
         );
     }
+}
+
+#[tokio::test]
+async fn task_load_refuses_byte_identical_file_or_directory_replacement() {
+    for replace_directory in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let tasks = root.path().join(".orchestry/tasks");
+        fs::create_dir_all(&tasks).unwrap();
+        let path = tasks.join("retained.yml");
+        let bytes = "id: retained\ntitle: synthetic\ndescription: source file\nstatus: todo\npriority: 1\ncreated_at: '2025-01-01T00:00:00.000Z'\nupdated_at: '2025-01-01T00:00:00.000Z'\nattempts: 0\nmax_attempts: 3\n";
+        fs::write(&path, bytes).unwrap();
+        let prepared = Arc::new(
+            prepare(
+                root.path().to_owned(),
+                Options::default(),
+                Arc::new(SystemProbe),
+            )
+            .await
+            .unwrap(),
+        );
+        assert!(!prepared.report.refused(), "{:?}", prepared.report);
+        assert!(load(prepared.clone(), 0).await.is_ok());
+        if replace_directory {
+            fs::rename(&tasks, root.path().join("old-tasks")).unwrap();
+            fs::create_dir(&tasks).unwrap();
+            fs::write(&path, bytes).unwrap();
+        } else {
+            // Keep the old inode alive: a new inode cannot be immediately reused.
+            fs::rename(&path, tasks.join("old.yml")).unwrap();
+            fs::write(&path, bytes).unwrap();
+        }
+        assert!(
+            matches!(load(prepared, 0).await, Err(PreflightError::Source(_))),
+            "byte-identical replacement must not adopt new source identity"
+        );
+    }
+}
+
+async fn staged_task_source(
+    labels: usize,
+    external: bool,
+) -> (
+    tempfile::TempDir,
+    std::path::PathBuf,
+    Arc<PreparedImport>,
+    super::super::ImportRow,
+) {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source");
+    let tasks = source.join(".orchestry/tasks");
+    fs::create_dir_all(&tasks).unwrap();
+    let mut task = orch_core::test_support::make_task();
+    task.id = "staged".into();
+    task.created_at = "2025-01-01T00:00:00.000Z".into();
+    task.updated_at = task.created_at.clone();
+    task.labels = (0..labels).map(|i| format!("label{i:05}")).collect();
+    if external {
+        task.description = "external detail é".repeat(8000);
+        task.labels.push("x".repeat(70_000));
+        task.labels.push("label00000".into());
+        task.depends_on = vec![
+            "dep_b".into(),
+            "dep_a".into(),
+            "dep_a".into(),
+            "d".repeat(70_000),
+        ];
+        task.scope = Some(vec![
+            "z/**".into(),
+            "a/**".into(),
+            "a/**".into(),
+            "s".repeat(70_000),
+        ]);
+    }
+    fs::write(
+        tasks.join("staged.yml"),
+        serde_yaml_ng::to_string(&task).unwrap(),
+    )
+    .unwrap();
+    let prepared = Arc::new(
+        prepare(source.clone(), Options::default(), Arc::new(SystemProbe))
+            .await
+            .unwrap(),
+    );
+    assert!(!prepared.report.refused(), "{:?}", prepared.report);
+    let row = load(prepared.clone(), 0).await.unwrap();
+    (root, source, prepared, row)
+}
+
+fn staging_data() -> (tempfile::TempDir, crate::data_dir::DataDir) {
+    use crate::data_dir::{DataDir, Holder, LockKind};
+    let root = tempfile::tempdir().unwrap();
+    let data = DataDir::acquire(
+        &root.path().join("data"),
+        &Holder {
+            kind: LockKind::Import,
+            pid: std::process::id(),
+            started_at: "synthetic".into(),
+            binary_version: "test".into(),
+            executable: "orch import".into(),
+        },
+    )
+    .unwrap();
+    (root, data)
+}
+
+fn staging_storage(
+    data: Arc<crate::data_dir::DataDir>,
+    changes: Arc<std::sync::atomic::AtomicU64>,
+) -> crate::sqlite::SqliteStorage {
+    let mut options = crate::sqlite::StorageOptions::default();
+    // The commit probe observes SQLite's actual count, including WITHOUT
+    // ROWID refs and duplicate registration updates, without extra SQL writes.
+    let mut previous = 0;
+    options.writer_commit_probe = Some(Box::new(move |tx| {
+        let total = tx.total_changes();
+        changes.store(total - previous, std::sync::atomic::Ordering::SeqCst);
+        previous = total;
+        None
+    }));
+    crate::sqlite::SqliteStorage::open(data, options).unwrap()
+}
+fn staging_caller() -> orch_core::store::Caller {
+    orch_core::store::Caller {
+        project: "synthetic".into(),
+        principal: orch_core::store::Principal::Owner {
+            identity: "local_owner".into(),
+        },
+    }
+}
+fn staging_sql(data: &crate::data_dir::DataDir) -> rusqlite::Connection {
+    rusqlite::Connection::open(data.database_path()).unwrap()
+}
+
+#[tokio::test]
+async fn task_stages_bound_real_mutations_reopen_seal_and_replay_without_writes() {
+    use crate::sqlite::WriteOutcome;
+    use orch_core::store::{Revision, Storage};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    for (labels, external) in [
+        (995, false),
+        (996, false),
+        (997, false),
+        (1001, false),
+        (1994, false),
+        (1995, false),
+        (1996, false),
+        (1001, true),
+    ] {
+        let (_root, source, prepared, row) = staged_task_source(labels, external).await;
+        let (_dest, data) = staging_data();
+        let data = Arc::new(data);
+        let changes = Arc::new(AtomicU64::new(0));
+        let mut storage = staging_storage(data.clone(), changes.clone());
+        let mut budgets = Vec::new();
+        loop {
+            changes.store(0, Ordering::SeqCst);
+            let (attempt, sealed) = storage
+                .stage_import_task(
+                    staging_caller(),
+                    source.to_string_lossy().into_owned(),
+                    load(prepared.clone(), 0).await.unwrap(),
+                    false,
+                )
+                .await
+                .unwrap();
+            assert_eq!(attempt.outcome, WriteOutcome::Committed);
+            attempt.result.unwrap();
+            let mutations = changes.load(Ordering::SeqCst);
+            assert!(mutations <= 1000, "{mutations}");
+            budgets.push(mutations);
+            let conn = staging_sql(&data);
+            let manifests: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM import_manifest WHERE entity='task'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(manifests, i64::from(sealed));
+            let value: String = conn
+                .query_row(
+                    "SELECT value FROM daemon_config WHERE key='import:synthetic'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let cursor: serde_json::Value = serde_json::from_str(&value).unwrap();
+            if !sealed {
+                assert_eq!(cursor["task"]["phase"], "projections");
+                assert_eq!(cursor["task"]["position"], 1);
+                assert_eq!(cursor["task"]["sha256"], row.source_sha256);
+            } else {
+                assert!(cursor.get("task").is_none());
+            }
+            drop(conn);
+            let view = storage.read(staging_caller()).await.unwrap();
+            assert!(view.get(EntityKind::Task, "staged").await.is_err());
+            drop(view);
+            storage.close().await.unwrap();
+            // Reopen across every committed prefix and seal.
+            storage = staging_storage(data.clone(), changes.clone());
+            if sealed {
+                break;
+            }
+        }
+        if labels == 995 {
+            assert_eq!(budgets, vec![1000]);
+        }
+        if labels >= 996 {
+            assert!(budgets.iter().sum::<u64>() > 1000);
+        }
+        changes.store(0, Ordering::SeqCst);
+        let (attempt, sealed) = storage
+            .stage_import_task(
+                staging_caller(),
+                source.to_string_lossy().into_owned(),
+                row.clone(),
+                false,
+            )
+            .await
+            .unwrap();
+        attempt.result.unwrap();
+        assert!(sealed);
+        assert_eq!(
+            changes.load(Ordering::SeqCst),
+            0,
+            "completed replay must not touch progress or registrations"
+        );
+        let conn = staging_sql(&data);
+        let count: i64 = conn
+            .query_row("SELECT count(*) FROM task_labels", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            count, labels as i64,
+            "long labels are represented in native references, not truncated memberships"
+        );
+        let bootstrap: (i64,i64,String,i64) = conn.query_row("SELECT revision,position,created_by_kind,(SELECT value FROM counters WHERE name='position:task') FROM tasks",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap();
+        assert_eq!(bootstrap, (1, 1, "owner".into(), 1));
+        conn.execute("DELETE FROM daemon_config WHERE key='import:synthetic'", [])
+            .unwrap();
+        drop(conn);
+        storage.close().await.unwrap();
+        storage = staging_storage(data.clone(), changes.clone());
+        let view = storage.read(staging_caller()).await.unwrap();
+        let retained = view.get(EntityKind::Task, "staged").await.unwrap().unwrap();
+        assert_eq!(retained.entity, row.entity);
+        assert_eq!(retained.revision, Revision::ONE);
+        assert_eq!(retained.position, 1);
+        drop(view);
+        storage.close().await.unwrap();
+        eprintln!(
+            "Task staging labels={labels} external={external}: physical committed transactions={budgets:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn task_stage_refuses_source_cursor_prefix_and_absent_suffix_drift_without_writes() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    for drift in [
+        "DELETE FROM task_labels WHERE label='label00001'",
+        "INSERT INTO task_labels VALUES('synthetic','staged','absent-suffix')",
+        "INSERT INTO task_labels VALUES('synthetic','staged','label01000')",
+        "UPDATE tasks SET revision=2",
+        "UPDATE tasks SET created_by_kind='daemon'",
+        "UPDATE tasks SET landing_attempts=1",
+        "UPDATE counters SET value=2 WHERE name='position:task'",
+        "UPDATE task_details SET detail_sha256=printf('%064d',0)",
+        "UPDATE daemon_config SET value=json_set(value,'$.task.next',1)",
+        "UPDATE daemon_config SET value=json_set(value,'$.task.encoding','changed')",
+        "UPDATE daemon_config SET value=json_set(value,'$.task.position',2)",
+        "UPDATE daemon_config SET value=json_set(value,'$.task.source.bytes',1)",
+        "UPDATE daemon_config SET value=json_remove(value,'$.task')",
+        "UPDATE daemon_config SET value=json_object('source',json_extract(value,'$.source'),'status','unfinished')",
+    ] {
+        let (_root, source, prepared, row) = staged_task_source(1001, false).await;
+        let (_dest, data) = staging_data();
+        let data = Arc::new(data);
+        let changes = Arc::new(AtomicU64::new(0));
+        let storage = staging_storage(data.clone(), changes.clone());
+        let (attempt, sealed) = storage
+            .stage_import_task(
+                staging_caller(),
+                source.to_string_lossy().into_owned(),
+                row,
+                false,
+            )
+            .await
+            .unwrap();
+        attempt.result.unwrap();
+        assert!(!sealed);
+        storage.close().await.unwrap();
+        let conn = staging_sql(&data);
+        let drift_sql = if drift.starts_with("UPDATE daemon_config ") {
+            format!("{drift} WHERE key='import:synthetic'")
+        } else {
+            drift.to_owned()
+        };
+        conn.execute_batch(&drift_sql).unwrap();
+        drop(conn);
+        let storage = staging_storage(data, changes.clone());
+        changes.store(0, Ordering::SeqCst);
+        let (attempt, _) = storage
+            .stage_import_task(
+                staging_caller(),
+                source.to_string_lossy().into_owned(),
+                load(prepared, 0).await.unwrap(),
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(attempt.result.is_err(), "drift accepted: {drift}");
+        assert_eq!(
+            changes.load(Ordering::SeqCst),
+            0,
+            "drift was detected after writes: {drift}"
+        );
+        storage.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn task_stage_and_seal_commit_faults_leave_reopenable_prefixes() {
+    use crate::sqlite::{SqliteStorage, StorageOptions, WriteOutcome};
+    use std::sync::atomic::AtomicU64;
+    let (_root, source, prepared, row) = staged_task_source(1001, true).await;
+    let (_dest, data) = staging_data();
+    let data = Arc::new(data);
+    let changes = Arc::new(AtomicU64::new(0));
+    for before_seal in [false, true] {
+        let options = StorageOptions {
+            writer_commit_probe: Some(Box::new(|_| Some(Err(rusqlite::Error::InvalidQuery)))),
+            ..StorageOptions::default()
+        };
+        let storage = SqliteStorage::open(data.clone(), options).unwrap();
+        let (attempt, _) = storage
+            .stage_import_task(
+                staging_caller(),
+                source.to_string_lossy().into_owned(),
+                row.clone(),
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(attempt.result.is_err());
+        assert_eq!(attempt.outcome, WriteOutcome::RolledBack);
+        storage.close().await.unwrap();
+        let conn = staging_sql(&data);
+        let manifest: i64 = conn
+            .query_row("SELECT count(*) FROM import_manifest", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(manifest, 0);
+        let parents: i64 = conn
+            .query_row("SELECT count(*) FROM tasks", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(parents, i64::from(before_seal));
+        drop(conn);
+        let storage = staging_storage(data.clone(), changes.clone());
+        let (attempt, sealed) = storage
+            .stage_import_task(
+                staging_caller(),
+                source.to_string_lossy().into_owned(),
+                load(prepared.clone(), 0).await.unwrap(),
+                false,
+            )
+            .await
+            .unwrap();
+        attempt.result.unwrap();
+        assert_eq!(sealed, before_seal);
+        storage.close().await.unwrap();
+    }
+    let conn = staging_sql(&data);
+    assert_eq!(
+        conn.query_row("SELECT count(*) FROM import_manifest", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn task_resume_rejects_replaced_or_changed_source_and_damaged_reference_bytes() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    for change in [
+        "replacement",
+        "size",
+        "hash",
+        "order",
+        "directory",
+        "blob",
+        "registration",
+        "reference",
+    ] {
+        let (_root, source, prepared, row) = staged_task_source(1001, true).await;
+        let (_dest, data) = staging_data();
+        let data = Arc::new(data);
+        let changes = Arc::new(AtomicU64::new(0));
+        let storage = staging_storage(data.clone(), changes.clone());
+        let (attempt, sealed) = storage
+            .stage_import_task(
+                staging_caller(),
+                source.to_string_lossy().into_owned(),
+                row,
+                false,
+            )
+            .await
+            .unwrap();
+        attempt.result.unwrap();
+        assert!(!sealed);
+        storage.close().await.unwrap();
+        drop(prepared);
+        let task = source.join(".orchestry/tasks/staged.yml");
+        let original = fs::read(&task).unwrap();
+        match change {
+            "replacement" => {
+                fs::rename(&task, source.join("old-source.yml")).unwrap();
+                fs::write(&task, original).unwrap();
+            }
+            "size" => {
+                let mut changed = original;
+                changed.push(b'\n');
+                fs::write(&task, changed).unwrap();
+            }
+            "hash" => {
+                let changed = String::from_utf8(original)
+                    .unwrap()
+                    .replace("Test task", "Next task");
+                fs::write(&task, changed).unwrap();
+            }
+            "order" => {
+                let changed = String::from_utf8(original)
+                    .unwrap()
+                    .replace("id: staged", "id: earlier");
+                fs::write(source.join(".orchestry/tasks/earlier.yml"), changed).unwrap();
+            }
+            "directory" => {
+                let dir = source.join(".orchestry/tasks");
+                fs::rename(&dir, source.join("old-tasks")).unwrap();
+                fs::create_dir(&dir).unwrap();
+                fs::write(&task, original).unwrap();
+            }
+            "blob" => {
+                let conn = staging_sql(&data);
+                let hash: String = conn
+                    .query_row("SELECT sha256 FROM task_blob_refs LIMIT 1", [], |r| {
+                        r.get(0)
+                    })
+                    .unwrap();
+                assert!(
+                    crate::blob::DiskBlobStore::open(data.root())
+                        .unwrap()
+                        .remove(&hash.parse().unwrap())
+                        .unwrap()
+                );
+            }
+            "registration" => {
+                staging_sql(&data).execute("DELETE FROM blobs", []).unwrap();
+            }
+            "reference" => {
+                staging_sql(&data)
+                    .execute(
+                        "DELETE FROM task_blob_refs WHERE locator='/description'",
+                        [],
+                    )
+                    .unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let prepared = Arc::new(
+            prepare(source.clone(), Options::default(), Arc::new(SystemProbe))
+                .await
+                .unwrap(),
+        );
+        assert!(
+            !prepared.report.refused(),
+            "{change}: {:?}",
+            prepared.report
+        );
+        let index = usize::from(change == "order");
+        let storage = staging_storage(data, changes.clone());
+        changes.store(0, Ordering::SeqCst);
+        let (attempt, _) = storage
+            .stage_import_task(
+                staging_caller(),
+                source.to_string_lossy().into_owned(),
+                load(prepared, index).await.unwrap(),
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(
+            attempt.result.is_err(),
+            "source/reference change accepted: {change}"
+        );
+        assert_eq!(changes.load(Ordering::SeqCst), 0, "{change}");
+        storage.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn sealed_tasks_verify_canonical_rows_and_bootstrap_before_zero_write_replay() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    for drift in [
+        "UPDATE tasks SET created_by_kind='daemon'",
+        "UPDATE tasks SET landing_attempts=1",
+        "UPDATE tasks SET revision=2",
+        "UPDATE tasks SET landing_state='pending',accepted_run_id='forged'",
+        "DELETE FROM task_labels WHERE label='label00001'",
+        "INSERT INTO task_labels VALUES('synthetic','staged','extra')",
+        "UPDATE counters SET value=2 WHERE name='position:task'",
+    ] {
+        let (_root, source, _prepared, row) = staged_task_source(995, false).await;
+        let (_dest, data) = staging_data();
+        let data = Arc::new(data);
+        let changes = Arc::new(AtomicU64::new(0));
+        let storage = staging_storage(data.clone(), changes.clone());
+        let (attempt, sealed) = storage
+            .stage_import_task(
+                staging_caller(),
+                source.to_string_lossy().into_owned(),
+                row.clone(),
+                false,
+            )
+            .await
+            .unwrap();
+        attempt.result.unwrap();
+        assert!(sealed);
+        storage.close().await.unwrap();
+        staging_sql(&data).execute_batch(drift).unwrap();
+        let storage = staging_storage(data, changes.clone());
+        changes.store(0, Ordering::SeqCst);
+        let (attempt, _) = storage
+            .stage_import_task(
+                staging_caller(),
+                source.to_string_lossy().into_owned(),
+                row,
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(attempt.result.is_err(), "sealed drift accepted: {drift}");
+        assert_eq!(changes.load(Ordering::SeqCst), 0);
+        storage.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn staged_source_prefix_allows_appends_and_keeps_completed_task_positions() {
+    let (_root, source, prepared, row) = staged_task_source(1001, false).await;
+    let Entity::Task(mut second) = row.entity.clone() else {
+        unreachable!()
+    };
+    second.id = "successor".into();
+    second.labels.clear();
+    second.status = orch_domain::TaskStatus::Done;
+    fs::write(
+        source.join(".orchestry/tasks/successor.yml"),
+        serde_yaml_ng::to_string(&second).unwrap(),
+    )
+    .unwrap();
+    drop(prepared);
+    let prepared = Arc::new(
+        prepare(source.clone(), Options::default(), Arc::new(SystemProbe))
+            .await
+            .unwrap(),
+    );
+    assert!(!prepared.report.refused());
+    let (_dest, data) = staging_data();
+    let data = Arc::new(data);
+    let changes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let storage = staging_storage(data.clone(), changes.clone());
+    for index in 0..2 {
+        loop {
+            let (attempt, sealed) = storage
+                .stage_import_task(
+                    staging_caller(),
+                    source.to_string_lossy().into_owned(),
+                    load(prepared.clone(), index).await.unwrap(),
+                    false,
+                )
+                .await
+                .unwrap();
+            attempt.result.unwrap();
+            if sealed {
+                break;
+            }
+            assert_eq!(index, 0);
+            changes.store(0, std::sync::atomic::Ordering::SeqCst);
+            let (blocked, _) = storage
+                .stage_import_task(
+                    staging_caller(),
+                    source.to_string_lossy().into_owned(),
+                    load(prepared.clone(), 1).await.unwrap(),
+                    false,
+                )
+                .await
+                .unwrap();
+            assert!(
+                blocked.result.is_err(),
+                "a second Task cannot replace the active cursor"
+            );
+            assert_eq!(changes.load(std::sync::atomic::Ordering::SeqCst), 0);
+        }
+    }
+    drop(prepared);
+    second.id = "third".into();
+    fs::write(
+        source.join(".orchestry/tasks/third.yml"),
+        serde_yaml_ng::to_string(&second).unwrap(),
+    )
+    .unwrap();
+    let prepared = Arc::new(
+        prepare(source.clone(), Options::default(), Arc::new(SystemProbe))
+            .await
+            .unwrap(),
+    );
+    assert!(!prepared.report.refused());
+    for index in 0..2 {
+        let (attempt, sealed) = storage
+            .stage_import_task(
+                staging_caller(),
+                source.to_string_lossy().into_owned(),
+                load(prepared.clone(), index).await.unwrap(),
+                true,
+            )
+            .await
+            .unwrap();
+        attempt.result.unwrap();
+        assert!(sealed);
+    }
+    let (attempt, sealed) = storage
+        .stage_import_task(
+            staging_caller(),
+            source.to_string_lossy().into_owned(),
+            load(prepared, 2).await.unwrap(),
+            false,
+        )
+        .await
+        .unwrap();
+    attempt.result.unwrap();
+    assert!(sealed);
+    let conn = staging_sql(&data);
+    let positions = conn
+        .prepare("SELECT id,position,revision,landing_state FROM tasks ORDER BY position")
+        .unwrap()
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(
+        positions,
+        vec![
+            ("staged".into(), 1, 1, None),
+            ("successor".into(), 2, 1, Some("skipped".into())),
+            ("third".into(), 3, 1, Some("skipped".into()))
+        ]
+    );
+    drop(conn);
+    storage.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn retained_v1_999_projection_prefix_resumes_with_reserved_seal_capacity() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let (_root, source, prepared, row) = staged_task_source(1995, false).await;
+    let (_dest, data) = staging_data();
+    let data = Arc::new(data);
+    let changes = Arc::new(AtomicU64::new(0));
+    let storage = staging_storage(data.clone(), changes.clone());
+    let (attempt, sealed) = storage
+        .stage_import_task(
+            staging_caller(),
+            source.to_string_lossy().into_owned(),
+            row,
+            false,
+        )
+        .await
+        .unwrap();
+    attempt.result.unwrap();
+    assert!(!sealed);
+    storage.close().await.unwrap();
+    // Seed the exact prefix shape committed by the preceding v1 writer: parent,
+    // watermark, detail and996 labels, next999, same verified source/encoding.
+    // This does not manufacture or adopt provenance in production.
+    let conn = staging_sql(&data);
+    conn.execute(
+        "INSERT INTO task_labels VALUES('synthetic','staged','label00995')",
+        [],
+    )
+    .unwrap();
+    conn.execute("UPDATE daemon_config SET value=json_set(value,'$.task.next',999) WHERE key='import:synthetic'",[]).unwrap();
+    drop(conn);
+    let storage = staging_storage(data.clone(), changes.clone());
+    let mut budgets = Vec::new();
+    loop {
+        changes.store(0, Ordering::SeqCst);
+        let (attempt, sealed) = storage
+            .stage_import_task(
+                staging_caller(),
+                source.to_string_lossy().into_owned(),
+                load(prepared.clone(), 0).await.unwrap(),
+                false,
+            )
+            .await
+            .unwrap();
+        attempt.result.unwrap();
+        budgets.push(changes.load(Ordering::SeqCst));
+        if sealed {
+            break;
+        }
+    }
+    assert_eq!(budgets, vec![999, 3]);
+    assert_eq!(
+        staging_sql(&data)
+            .query_row("SELECT count(*) FROM task_labels", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        1995
+    );
+    storage.close().await.unwrap();
 }
