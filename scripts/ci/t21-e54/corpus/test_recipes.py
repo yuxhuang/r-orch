@@ -10,11 +10,14 @@ E54_SOURCE_REPO names one; without it that class is skipped, loudly.
 import ast
 import hashlib
 import importlib
+import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 
 HERE = Path(__file__).resolve().parent
@@ -173,10 +176,18 @@ class SharedDocuments(unittest.TestCase):
         self.assertEqual((len(self.ids('e47') & self.ids('core_lib')), len(self.ids('e47') - self.ids('core_lib'))),
                          (177, 7747))
 
-    def test_the_documents_e48_shares_with_core_lib_and_e47_leave_2174_of_which_32_go_to_infra_lib_later(self):
-        # The capture assigns 2,142 to e48: infra_lib (a later slice of this series) yields 32 of the 2,174 first.
+    def test_the_documents_e48_shares_with_core_lib_and_e47_leave_2174_of_which_infra_lib_yields_32_first(self):
+        # The capture assigns 2,142 to e48: infra_lib (slice 3b of this series, which orders after e48) yields 32 of the 2,174.
         shared = self.ids('core_lib') | self.ids('e47')
         self.assertEqual((len(self.ids('e48') & shared), len(self.ids('e48') - shared)), (502, 2174))
+
+    def test_the_documents_infra_lib_shares_with_core_lib_and_e47_leave_the_45225_the_capture_assigned_to_it(self):
+        # 195 of its 45,729 distinct documents are core_lib's and 309 more are e47's; the other 45,225 are infra_lib's,
+        # and 32 of those are also documents e48 yields.
+        earlier = self.ids('core_lib') | self.ids('e47')
+        infra = self.ids('infra_lib')
+        self.assertEqual((len(infra & self.ids('core_lib')), len((infra & self.ids('e47')) - self.ids('core_lib')),
+                          len(infra - earlier), len((self.ids('e48') - earlier) & infra)), (195, 309, 45225, 32))
 
 
 class E47(unittest.TestCase):
@@ -401,6 +412,269 @@ class Writer(unittest.TestCase):
             self.writer.write_yaml_task(labels=('x',))
 
 
+class InfraEmit(unittest.TestCase):
+    """`_infra_emit`: `serde_yaml_ng::to_string` over libyaml's emitter, and the repository's writer. Each expected
+    string is derived by hand from libyaml's scalar analysis and serde_yaml_ng's style inference, not from the port."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.emit = importlib.import_module('_infra_emit')
+
+    def one(self, value):
+        return self.emit.to_string({'k': value})
+
+    def test_a_string_that_would_read_back_as_null_a_bool_or_a_number_is_single_quoted(self):
+        values = ['', '~', 'null', 'Null', 'true', 'FALSE', '1', '-12', '0x1F', '012', '1.5', '.inf', '-.inf']
+        self.assertEqual([self.one(v) for v in values], ["k: '%s'\n" % v for v in values])
+
+    def test_a_word_that_only_looks_like_a_number_is_left_plain(self):
+        self.assertEqual([self.one(v) for v in ('inf', 'hello', 'v1', "it's")], ['k: inf\n', 'k: hello\n', 'k: v1\n', "k: it's\n"])
+
+    def test_a_string_with_a_colon_space_a_space_hash_a_leading_or_trailing_space_or_an_indicator_start_is_single_quoted(self):
+        values = ['a: b', 'a #b', ' a', 'a ', '- a', '@x', '*x', '%x', 'a:', '"x"']
+        self.assertEqual([self.one(v) for v in values],
+                         ["k: 'a: b'\n", "k: 'a #b'\n", "k: ' a'\n", "k: 'a '\n", "k: '- a'\n", "k: '@x'\n", "k: '*x'\n",
+                          "k: '%x'\n", "k: 'a:'\n", "k: '\"x\"'\n"])
+
+    def test_a_multi_line_string_is_a_literal_block_whose_chomping_follows_its_trailing_line_feeds(self):
+        self.assertEqual([self.one(v) for v in ('a\nb', 'a\nb\n', 'a\n\n', ' a\nb')],
+                         ['k: |-\n  a\n  b\n', 'k: |\n  a\n  b\n', 'k: |+\n  a\n\n', 'k: |2-\n   a\n  b\n'])
+
+    def test_a_control_character_a_tab_a_nel_and_a_bom_force_a_double_quoted_scalar_with_libyamls_escape(self):
+        self.assertEqual([self.one(v) for v in ('a\x01b', 'a\tb', 'a\u0085b', '\ufeffa')],
+                         ['k: "a\\x01b"\n', 'k: "a\\tb"\n', 'k: "a\\Nb"\n', 'k: "\\uFEFFa"\n'])
+
+    def test_a_printable_non_ascii_character_is_written_as_itself(self):
+        self.assertEqual(self.one('h\u00e9llo \u4e16\u754c'), 'k: h\u00e9llo \u4e16\u754c\n')
+
+    def test_a_long_plain_text_is_never_wrapped(self):
+        self.assertEqual(self.one('w ' * 200 + 'w'), 'k: ' + 'w ' * 200 + 'w\n')
+
+    def test_printable_follows_libyamls_ranges_with_unicode_on(self):
+        self.assertEqual([self.emit.is_printable(chr(c)) for c in (0x09, 0x0A, 0x7E, 0x7F, 0x85, 0x9F, 0xA0, 0xD7FF, 0xFEFF, 0xFFFD, 0xFFFE, 0x10000)],
+                         [False, True, True, False, False, False, True, True, False, True, False, True])
+
+    def test_a_sequence_in_a_mapping_is_not_indented_and_a_nested_mapping_is_indented_two_spaces(self):
+        self.assertEqual(self.emit.to_string({'a': [], 'b': {}, 'c': [{'x': 1, 'y': [1, 2]}], 'd': {'e': {'f': 'g'}}}),
+                         'a: []\nb: {}\nc:\n- x: 1\n  y:\n  - 1\n  - 2\nd:\n  e:\n    f: g\n')
+
+    def test_a_root_sequence_holds_a_null_a_bool_and_integers_as_plain_scalars(self):
+        self.assertEqual(self.emit.to_string([1, 2, None, True]), '- 1\n- 2\n- null\n- true\n')
+
+    def test_an_empty_root_sequence_and_mapping_are_flow_collections(self):
+        self.assertEqual((self.emit.to_string([]), self.emit.to_string({})), ('[]\n', '{}\n'))
+
+    def test_a_key_of_128_characters_is_a_simple_key_and_one_of_129_is_not(self):
+        self.assertEqual((self.emit.to_string({'x' * 128: 1}), self.emit.to_string({'x' * 129: 1})),
+                         ('x' * 128 + ': 1\n', '? ' + 'x' * 129 + '\n: 1\n'))
+
+    def test_a_multi_line_key_is_a_complex_key(self):
+        self.assertEqual(self.emit.to_string({'a\nb': 1}), '? |-\n  a\n  b\n: 1\n')
+
+    def test_a_root_literal_that_keeps_its_trailing_lines_has_no_document_end_marker(self):
+        self.assertEqual(self.emit.to_string('a\n\n'), '|+\n  a\n\n')
+
+    def test_a_type_the_documents_never_hold_is_refused_not_guessed(self):
+        with self.assertRaises(TypeError):
+            self.emit.to_string({'k': 1.5})
+
+    def test_the_writer_quotes_a_plain_text_a_yaml_one_one_reader_takes_for_a_timestamp_and_to_string_does_not(self):
+        self.assertEqual((self.one('2025-01-01'), self.emit.write_yaml({'k': '2025-01-01'})), ("k: 2025-01-01\n", "k: '2025-01-01'\n"))
+
+    def test_the_writer_leaves_a_literal_blocks_body_and_a_word_alone(self):
+        self.assertEqual(self.emit.write_yaml({'a': '2025-01-01\nx', 'b': 'word'}), 'a: |-\n  2025-01-01\n  x\nb: word\n')
+
+
+class InfraLib(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.lib = importlib.import_module('infra_lib')
+        cls.docs = dict(run('infra_lib'))
+
+    def labelled(self, prefix):
+        return [(label, data) for label, data in run('infra_lib') if label.startswith(prefix)]
+
+    def test_the_rng_is_xorshift64_with_marsaglias_13_7_17_shifts(self):
+        rng = self.lib.Rng(88172645463325252)
+        self.assertEqual([rng.next() for _ in range(3)],
+                         [8748534153485358512, 3040900993826735515, 3453997556048239312])
+
+    def test_the_breaks_are_lf_nel_ls_ps_in_that_order(self):
+        self.assertEqual(self.lib.BREAKS, (('LF', '\n'), ('NEL', NEL), ('LS', LS), ('PS', PS)))
+
+    def test_a_template_with_a_marker_yields_one_document_per_break_and_one_without_yields_itself(self):
+        self.assertEqual(list(self.lib.expand([('a', 'x{B}y'), ('b', 'z')])),
+                         [('a.LF', 'x\ny'), ('a.NEL', 'x' + NEL + 'y'), ('a.LS', 'x' + LS + 'y'), ('a.PS', 'x' + PS + 'y'), ('b', 'z')])
+
+    def test_the_matrices_are_114_and_2070_templates_and_the_fixtures_are_four_per_marker_and_one_per_markerless_template(self):
+        templates = self.lib.matrix() + self.lib.extra_matrix()
+        with_marker = sum('{B}' in text for _name, text in templates)
+        self.assertEqual((len(self.lib.matrix()), len(self.lib.extra_matrix()), 4 * with_marker + len(templates) - with_marker,
+                          len(list(self.lib.all_fixtures()))), (114, 2070, 3174, 3174))
+
+    def test_the_matrix_fixtures_are_the_all_fixtures_labelled_matrix(self):
+        self.assertEqual(list(self.lib.matrix_fixtures()), [('matrix#' + name, text) for name, text in self.lib.all_fixtures()])
+
+    def test_the_lf_variant_of_every_matrix_fixture_holds_none_of_the_three_unicode_breaks(self):
+        lf = [data for label, data in self.labelled('matrix#') if label.endswith('.LF')]
+        self.assertEqual((len(lf), [d for d in lf if any(c.encode() in d for c in (NEL, LS, PS))]), (330, []))
+
+    def test_the_generated_documents_are_40000_rounds_of_the_fixed_seed_and_a_shorter_run_is_its_prefix(self):
+        seed = 0x9E37_79B9_7F4A_7C15
+        stream = [data for label, data in self.labelled('generated#')]
+        self.assertEqual((len(stream), [t.encode() for t in self.lib.generated(seed, 7)], [label for label, _ in self.labelled('generated#')][-1]),
+                         (40000, stream[:7], 'generated#39999'))
+
+    def test_the_generated_soup_rounds_use_only_the_characters_of_the_fragments_the_tests_draw_from(self):
+        alphabet = set(''.join(self.lib.SOUP))
+        even = [data.decode() for index, (_label, data) in enumerate(self.labelled('generated#')[:2000]) if index % 2 == 0]
+        self.assertEqual([t for t in even if not set(t) <= alphabet], [])
+
+    def test_the_implicit_key_documents_cover_lengths_1016_to_1030_around_libyamls_1024_in_13_shapes(self):
+        keys = self.labelled('implicit_key#')
+        lengths = {int(label.split('#')[1].split('.')[0]) for label, _ in keys}
+        longest = {label: max(len(run_) for run_ in re.findall(rb'a+', data)) for label, data in keys}
+        self.assertEqual((len(keys), sorted(lengths) == list(range(1016, 1031)),
+                          [label for label, n in longest.items() if n != int(label.split('#')[1].split('.')[0])]),
+                         (195, True, []))
+
+    def test_the_preflight_task_files_are_eight_named_ones_and_the_report_limit_plus_one_running_tasks(self):
+        tasks = self.labelled('preflight_task#tsk_run_r')
+        self.assertEqual((self.lib.REPORT_LIMIT, len(tasks), tasks[0][0], tasks[-1][0]),
+                         (1000, 1001, 'preflight_task#tsk_run_r0', 'preflight_task#tsk_run_r1000'))
+
+    def test_the_team_files_are_1002_ranked_ids_and_two_short_names(self):
+        ids = [label.split('#')[1] for label, _ in self.labelled('preflight_team#')]
+        self.assertEqual((len(ids), ids[0], ids[1001], ids[1002:]), (1004, 't0000', 't1001', ['a', 'a-b']))
+
+    def test_the_config_ceiling_document_is_exactly_one_mebibyte_of_a_flow_mapping_a_comment_and_spaces(self):
+        data = self.docs['preflight_config#ceiling']
+        self.assertEqual((len(data), data[:4], set(data[4:])), (1048576, b'{} #', {0x20}))
+
+    def test_the_hostile_document_carries_an_escape_character_after_ten_thousand_characters(self):
+        data = self.docs['preflight_singles#hostile']
+        self.assertEqual((data.count(b'x'), b'\x1b[31m' in data, data.split(b'\n')[1]), (10000, True, b'status: ['))
+
+    def test_the_depth_bomb_nests_one_hundred_sequences_around_a_zero(self):
+        self.assertEqual(self.docs['preflight_singles#bomb'], b'[' * 100 + b'0' + b']' * 100)
+
+    def test_a_task_file_of_the_preflight_family_is_the_nine_fields_with_quoted_timestamps(self):
+        self.assertEqual(self.docs['preflight_task#tsk_a'],
+                         b"id: tsk_a\ntitle: t\ndescription: d\nstatus: todo\npriority: 1\n"
+                         b"created_at: '2025-01-01T00:00:00.000Z'\nupdated_at: '2025-01-01T00:00:00.000Z'\n"
+                         b"attempts: 0\nmax_attempts: 3\n")
+
+    def test_the_attachment_task_is_written_by_serde_so_its_timestamps_stay_unquoted(self):
+        text = self.docs['preflight_native_task#attached'].decode()
+        self.assertEqual((re.search(r'^created_at: (.*)$', text, re.MULTILINE).group(1), 'attachments:\n- bytes.bin\n- bytes.bin\n- ../never-opened\n' in text),
+                         ('2025-01-01T00:00:00.000Z', True))
+
+    def test_the_generator_groups_hold_the_counts_each_rust_test_family_has(self):
+        counts = {g.__name__: len(list(g())) for g in self.lib._GENERATORS}
+        self.assertEqual((sum(counts.values()), counts), (46175, {
+            'matrix_fixtures': 3174, 'line_break_singles': 22, 'generated_documents': 40000, 'document_fixtures': 244,
+            'document_singles': 8, 'implicit_keys': 195, 'writer_files': 220, 'preflight_task_files': 1009,
+            'preflight_team_files': 1004, 'preflight_native_task_files': 6, 'preflight_singles': 7,
+            'staged_task_files': 13, 'preflight_running_agent': 1, 'import_batch_state_files': 2,
+            'import_batch_team_file': 1, 'anchor_repeats': 5, 'anchor_names': 9, 'anchor_tag_directives': 12,
+            'anchor_singles': 14, 'import_checks': 23, 'compatibility_documents': 22, 'preflight_run_task_files': 5,
+            'org_template_bundle': 29, 'org_root_identity_files': 9, 'org_template_literals': 26,
+            'org_template_line_breaks': 39, 'fs_utils_documents': 18, 'fs_utils_c0_documents': 18,
+            'entity_store_files': 21, 'config_store_files': 19}))
+
+
+class InfraLibFixtures(unittest.TestCase):
+    """infra_lib is the first reader of `fixtures/`: the org template bundle is built from those copies."""
+
+    FIXTURES = HERE / 'fixtures'
+    AGENT_PREFIX = 'crates__orch-domain__src__org_templates__a-team__agents__'
+
+    @classmethod
+    def setUpClass(cls):
+        cls.docs = dict(run('infra_lib'))
+        cls.agents = sorted(p.name for p in cls.FIXTURES.iterdir() if p.name.startswith(cls.AGENT_PREFIX))
+
+    def test_the_bundle_holds_one_document_per_authored_agent_fixture_plus_the_org_and_its_trimmed_twin(self):
+        bundle = [label for label in self.docs if label.startswith('org_bundle#')]
+        self.assertEqual((len(self.agents), len(bundle)), (27, 29))
+
+    def test_each_agent_document_carries_the_name_and_the_role_text_of_its_fixture(self):
+        for name in self.agents:
+            with self.subTest(fixture=name):
+                text = (self.FIXTURES / name).read_text(encoding='utf-8')
+                document = json.loads(self.docs['org_bundle#agents/' + name[len(self.AGENT_PREFIX):]])
+                role = re.search(r'^role: \|(-?)\n((?:  .*\n?|\n)*)\Z', text, re.MULTILINE)
+                expected_role = ''.join(line[2:] if line.strip() else line for line in role.group(2).splitlines(True))
+                self.assertEqual((document['name'], document['role']),
+                                 (re.search(r'^name: "([^"]+)"$', text, re.MULTILINE).group(1),
+                                  expected_role.rstrip('\n') + ('' if role.group(1) else '\n')))
+
+    def test_the_backend_eng_agent_is_serde_jsons_pretty_form_in_the_structs_field_order(self):
+        self.assertEqual(self.docs['org_bundle#agents/backend-eng.yml'],
+                         b'{\n  "name": "backend-eng",\n  "role": "Backend developer",\n  "description": "backend eng",\n'
+                         b'  "rules": [],\n  "adapter": "codex",\n  "effort": "high",\n  "skills": [\n    "review",\n'
+                         b'    "careful",\n    "feature-dev:feature-dev",\n    "feature-dev:code-explorer"\n  ]\n}')
+
+    def test_the_org_document_is_the_a_team_org_file_in_the_structs_field_order(self):
+        org = (self.FIXTURES / 'crates__orch-domain__src__org_templates__a-team__org.yml').read_text(encoding='utf-8')
+        scalars = dict(re.findall(r'^(schema_version|name|description|lead): (.*)$', org, re.MULTILINE))
+        defaults = dict(re.findall(r'^  (adapter|approval_policy|max_turns|timeout_ms|stall_timeout_ms): (.*)$', org, re.MULTILINE))
+        rules = re.search(r'^rules: \[(.*)\]$', org, re.MULTILINE).group(1).split(', ')
+        expected = {'schema_version': int(scalars['schema_version']), 'name': scalars['name'], 'lead': scalars['lead'],
+                    'description': scalars['description'], 'rules': rules,
+                    'defaults': {k: int(v) if v.isdigit() else v for k, v in defaults.items()}}
+        self.assertEqual(self.docs['org_bundle#org.yml'].decode(), json.dumps(expected, indent=2))
+
+
+class InfraLibIsolation(unittest.TestCase):
+    """A family reads nothing but its own directory: not the checkout around it, the clock, the environment or the hash seed."""
+
+    # The identity digest sorts its documents, so it cannot see their order; the ordered digest can. The package's
+    # expected rows are ordered, so a family must also yield the same documents in the same order everywhere.
+    CODE = ('import hashlib, sys\nsys.path.insert(0, sys.argv[1])\nimport infra_lib\n'
+            'docs = list(infra_lib.generate())\n'
+            'ids = sorted({hashlib.sha256(d).hexdigest() for _l, d in docs})\n'
+            'ordered = hashlib.sha256("".join(l + chr(0) + hashlib.sha256(d).hexdigest() + chr(10) for l, d in docs).encode())\n'
+            'print(len(docs), len(ids), hashlib.sha256("".join(i + chr(10) for i in ids).encode()).hexdigest(), ordered.hexdigest())\n')
+
+    def generate_in(self, recipes, cwd, env):
+        done = subprocess.run([sys.executable, '-B', '-s', '-c', self.CODE, str(recipes)], cwd=cwd, env=env,
+                              capture_output=True, text=True, check=False)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        outputs, documents, identity, ordered = done.stdout.split()
+        return int(outputs), int(documents), identity, ordered
+
+    @staticmethod
+    def here():
+        docs = run('infra_lib')
+        ordered = hashlib.sha256(''.join('%s\0%s\n' % (label, hashlib.sha256(data).hexdigest()) for label, data in docs).encode())
+        return (*pinned()['infra_lib'], ordered.hexdigest())
+
+    def test_the_identity_is_the_same_under_different_hash_seeds_time_zones_and_locales(self):
+        with tempfile.TemporaryDirectory() as cwd:
+            seen = {self.generate_in(RECIPES, cwd, {'PATH': os.environ.get('PATH', ''), 'PYTHONHASHSEED': seed, 'TZ': tz,
+                                                    'LC_ALL': locale, 'HOME': cwd})
+                    for seed, tz, locale in (('0', 'UTC', 'C'), ('1', 'Pacific/Auckland', 'C.UTF-8'), ('31337', 'America/St_Johns', 'C'))}
+        self.assertEqual(seen, {self.here()})
+
+    def test_the_identity_is_the_same_from_a_copy_of_the_corpus_directory_alone(self):
+        # No checkout around the copy: the family reads `fixtures/` beside its recipes and nothing from the live tree.
+        with tempfile.TemporaryDirectory() as tmp:
+            copy = Path(tmp) / 'corpus'
+            shutil.copytree(HERE, copy, ignore=shutil.ignore_patterns('__pycache__'))
+            seen = self.generate_in(copy / 'recipes', tmp, {'PATH': os.environ.get('PATH', ''), 'HOME': tmp})
+        self.assertEqual(seen, self.here())
+
+    def test_a_changed_fixture_copy_changes_the_identity_so_the_family_really_reads_the_copies(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            copy = Path(tmp) / 'corpus'
+            shutil.copytree(HERE, copy, ignore=shutil.ignore_patterns('__pycache__'))
+            target = copy / 'fixtures' / 'crates__orch-domain__src__org_templates__a-team__agents__backend-eng.yml'
+            target.write_text(target.read_text(encoding='utf-8').replace('Backend developer', 'Backend developers'), encoding='utf-8')
+            seen = self.generate_in(copy / 'recipes', tmp, {'PATH': os.environ.get('PATH', ''), 'HOME': tmp})
+        self.assertNotEqual(seen[2], pinned()['infra_lib'][2])
+
+
 def header_of(path):
     return ast.get_docstring(ast.parse(path.read_text(encoding='utf-8')), clean=False) or ''
 
@@ -411,6 +685,15 @@ def pin_rows():
         recipe, path, blob, commit, ref, items = line.split('\t')
         rows.append({'recipe': recipe, 'path': path, 'blob': blob, 'commit': commit, 'ref': ref, 'items': items})
     return rows
+
+
+def expand_braces(text):
+    """`a/{b,c}.rs` -> `a/b.rs`, `a/c.rs` (one level, which is all the module headers use)."""
+    match = re.search(r'\{([^{}]*)\}', text)
+    if match is None:
+        return [text]
+    return [out for alt in match.group(1).split(',')
+            for out in expand_braces(text[:match.start()] + alt + text[match.end():])]
 
 
 class Provenance(unittest.TestCase):
@@ -442,6 +725,16 @@ class Provenance(unittest.TestCase):
                 pinned_paths = {r['path'] for r in pin_rows() if r['recipe'] == recipe}
                 self.assertEqual((sorted(named - pinned_paths), sorted(pinned_paths - named)), ([], []))
 
+    def test_every_rust_file_a_slice_three_b_module_header_names_has_a_pin_row_for_that_recipe(self):
+        # infra_lib names several files in one brace group (`{mod,tests}.rs`); each member is its own pin row.
+        for recipe in ('infra_lib', '_infra_emit'):
+            with self.subTest(recipe=recipe):
+                named = set()
+                for text in re.findall(r'crates/[A-Za-z0-9_./{},-]+\.rs', header_of(RECIPES / (recipe + '.py'))):
+                    named |= set(expand_braces(text))
+                pinned_paths = {r['path'] for r in pin_rows() if r['recipe'] == recipe}
+                self.assertEqual((sorted(named - pinned_paths), sorted(pinned_paths - named)), ([], []))
+
     def test_the_core_lib_header_cites_the_same_blobs_the_pin_rows_do(self):
         inline = dict(re.findall(r'(crates/[A-Za-z0-9_./-]+\.rs)(?: \(mod tests\))?\s+([0-9a-f]{40})',
                                  header_of(RECIPES / 'core_lib.py')))
@@ -450,9 +743,17 @@ class Provenance(unittest.TestCase):
 
     def test_the_emitter_ports_and_the_writer_built_on_them_are_named_in_the_third_party_notices(self):
         notices = NOTICES.read_text(encoding='utf-8')
-        for module in ('_e48_libyaml.py', '_e48_writer.py'):
+        for module in ('_e48_libyaml.py', '_e48_writer.py', '_infra_emit.py'):
             with self.subTest(module=module):
                 self.assertIn(module, notices)
+
+    def test_the_registry_crates_the_emitter_port_names_are_the_ones_the_public_cargo_lock_pins(self):
+        lock = (HERE.parents[3] / 'Cargo.lock').read_text(encoding='utf-8')
+        named = re.findall(r'^  (serde_yaml_ng|unsafe-libyaml) (\S+)\s+\(sha256 ([0-9a-f]{64})\)', header_of(RECIPES / '_infra_emit.py'),
+                           re.MULTILINE)
+        locked = [(name, version, checksum) for name, version, checksum in re.findall(
+            r'name = "(serde_yaml_ng|unsafe-libyaml)"\nversion = "([^"]+)"\nsource = "[^"]+"\nchecksum = "([0-9a-f]{64})"', lock)]
+        self.assertEqual((len(named), sorted(named)), (2, sorted(locked)))
 
     def test_the_third_party_notices_carry_each_upstream_licence_text_once_with_its_copyright_lines(self):
         notices = NOTICES.read_text(encoding='utf-8')
