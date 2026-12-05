@@ -40,7 +40,7 @@ sys.exit(result.returncode)"#,
     let rss: u64 = values[0].parse().unwrap();
     let elapsed: f64 = values[1].parse().unwrap();
     println!("integrated import resources: args={args:?} peak_kib={rss} elapsed_s={elapsed}");
-    assert!(rss <= 1024 * 1024, "whole-process peak RSS: {rss} KiB");
+    assert!(rss <= 512 * 1024, "whole-process peak RSS: {rss} KiB");
     assert!(elapsed <= 30.0, "R116 wall time: {elapsed}s");
     serde_json::from_slice(&output.stdout).unwrap()
 }
@@ -61,10 +61,10 @@ fn maximum_attachment_and_long_event_line_keep_whole_process_bounded() {
     let dry = measured(root.path(), &["--dry-run"], 0);
     assert_eq!(dry["preflight"]["counts"]["run_event_gaps"], 1);
     assert!(!root.path().join("data").exists());
-    let written = measured(root.path(), &[], 1);
+    let written = measured(root.path(), &[], 0);
     assert_eq!(written["preflight"], dry["preflight"]);
-    let resumed = measured(root.path(), &["--resume"], 1);
-    assert_eq!(resumed["preflight"], dry["preflight"]);
+    let resumed = measured(root.path(), &["--resume"], 0);
+    assert!(resumed["preflight"].is_null());
 }
 #[test]
 fn oversized_attachment_refuses_before_destination_creation() {
@@ -113,7 +113,7 @@ fn generated_seed_corpus_retains_every_supported_family_and_replays() {
     assert_eq!(dry["preflight"]["preapproval_requires_confirmation"], false);
     assert!(!root.path().join("data").exists());
     assert_eq!(super::source_safety::source_snapshot(root.path()), before);
-    let written = measured(root.path(), &[], 1);
+    let written = measured(root.path(), &[], 0);
     assert_eq!(written["preflight"], dry["preflight"]);
     let rows = super::source_safety::observe(root.path(), "data");
     for table in [
@@ -134,7 +134,7 @@ fn generated_seed_corpus_retains_every_supported_family_and_replays() {
             "{table}: missing generated family"
         );
     }
-    measured(root.path(), &["--resume"], 1);
+    measured(root.path(), &["--resume"], 0);
     assert_eq!(super::source_safety::observe(root.path(), "data"), rows);
     assert_eq!(super::source_safety::source_snapshot(root.path()), before);
 }

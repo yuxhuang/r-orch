@@ -15,6 +15,9 @@ pub struct ImportCmd {
     pub dry_run: bool,
     #[arg(long)]
     pub resume: bool,
+    /// Confirm implicit trust of agents when importing an automatic policy.
+    #[arg(long)]
+    pub yes: bool,
     #[arg(long, value_name = "RUN_ID")]
     pub assume_stopped: Vec<String>,
 }
@@ -39,6 +42,7 @@ pub async fn run(cli: &crate::tree::Cli, args: &ImportCmd, cwd: &Path) -> ExitCo
         socket: std::env::var_os("ORCH_SOCKET").map(PathBuf::from),
         dry_run: args.dry_run,
         resume: args.resume,
+        confirm_preapproval: args.yes,
         assume_stopped: args.assume_stopped.clone(),
     };
     let cancel = Arc::new(AtomicBool::new(false));

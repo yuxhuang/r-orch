@@ -7,6 +7,8 @@ use rusqlite::{OptionalExtension, params};
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ImportProgress {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    legacy_files: Option<Vec<crate::import::completion::LegacyPin>>,
     source: String,
     status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -36,6 +38,7 @@ impl ImportProgress {
                 serde_json::from_str(value).map_err(|_| backend("invalid import progress"))?
             }
             None => Self {
+                legacy_files: None,
                 source: source.into(),
                 status: "unfinished".into(),
                 version: None,
@@ -2545,6 +2548,110 @@ mod state_tests {
     }
 
     #[tokio::test]
+    async fn completion_commits_manifest_policy_and_visibility_atomically() {
+        let source = tempfile::tempdir().unwrap();
+        let prepared = prepared(source.path(), json!({"onboardingCompleted":false}), false).await;
+        let path = source.path().to_str().unwrap();
+        let (_root, data) = crate::sqlite::test_data();
+        let data = Arc::new(data);
+        let changes = Arc::new(AtomicU64::new(0));
+        let storage = open(data.clone(), changes.clone());
+        storage
+            .pin_import_legacy(caller(), path.into(), prepared.legacy_pins())
+            .await
+            .unwrap()
+            .result
+            .unwrap();
+        originals(&storage, path, prepared.clone()).await;
+        step(&storage, path, prepared.clone()).await.result.unwrap();
+        let input = || crate::import::completion::FinishImport {
+            source: path.into(),
+            inventory: prepared.inventory(),
+            state: prepared.state_plan(),
+            events: prepared.event_inventory(),
+            attachments: prepared.attachment_inventory(),
+            directory: prepared.project_identity().unwrap(),
+            preapproval: true,
+        };
+        let connection = rusqlite::Connection::open(data.database_path()).unwrap();
+        connection.execute_batch("CREATE TRIGGER fail_complete BEFORE INSERT ON daemon_config WHEN NEW.key LIKE 'import-complete:%' BEGIN SELECT RAISE(ABORT,'completion fault'); END").unwrap();
+        let before = dump(&data);
+        let failed = storage.finish_import(caller(), input()).await.unwrap();
+        assert!(failed.result.is_err());
+        assert_eq!(
+            before,
+            dump(&data),
+            "final manifest and policy must roll back with marker failure"
+        );
+        connection
+            .execute_batch("DROP TRIGGER fail_complete")
+            .unwrap();
+        connection.execute_batch("CREATE TRIGGER amplify_complete AFTER INSERT ON import_manifest WHEN NEW.entity='legacy_file_v1' BEGIN INSERT INTO daemon_config(key,value,revision) WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1001) SELECT 'completion-amplify:'||i,'0',1 FROM n; END").unwrap();
+        let failed = storage.finish_import(caller(), input()).await.unwrap();
+        assert!(
+            failed
+                .result
+                .unwrap_err()
+                .to_string()
+                .contains("physical transaction bound")
+        );
+        assert_eq!(
+            before,
+            dump(&data),
+            "amplified completion must roll back every row"
+        );
+        connection
+            .execute_batch("DROP TRIGGER amplify_complete")
+            .unwrap();
+        // SQLite total_changes includes rolled-back trigger effects. Advance
+        // the observer baseline before measuring the successful transaction.
+        storage
+            .retained_write(caller(), store::Lane::Entities, None)
+            .attempt_unit(Box::new(|_| Ok(())))
+            .await
+            .unwrap()
+            .result
+            .unwrap();
+        storage
+            .finish_import(caller(), input())
+            .await
+            .unwrap()
+            .result
+            .unwrap();
+        assert!(changes.load(Ordering::SeqCst) <= 1000);
+        assert_eq!(
+            connection
+                .query_row(
+                    "SELECT count(*) FROM daemon_config WHERE key='import:synthetic'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+            0
+        );
+        let value: String = connection.query_row("SELECT value FROM project_config WHERE project_id='synthetic' AND key='preapproval'",[],|r|r.get(0)).unwrap();
+        assert_eq!(value, "true");
+        drop(connection);
+        storage.close().await.unwrap();
+        let (complete, files) = crate::import::completion::read_completion(
+            data.database_path().parent().unwrap(),
+            "synthetic",
+            source.path(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "state.json");
+        assert_eq!(
+            files[0].size,
+            std::fs::metadata(source.path().join(".orchestry/state.json"))
+                .unwrap()
+                .len()
+        );
+        assert_eq!(complete.legacy_files, vec!["state.json"]);
+    }
+
+    #[tokio::test]
     async fn state_matched_group_reopens_preserves_outcome_absence_and_replay_writes_zero() {
         let source = tempfile::tempdir().unwrap();
         let prepared = prepared(source.path(), snapshot(), true).await;
@@ -3605,5 +3712,201 @@ impl Unit<'_, '_> {
             Ok(())
         })();
         self.observed(result)
+    }
+}
+
+// The completion record is intentionally separate from the unfinished barrier:
+// ordinary Task readers refuse the latter by key existence, not by its value.
+impl SqliteStorage {
+    /// Check the original baseline before holder publication or opening a writer.
+    /// The caller retains its read-only ImportGuard throughout this operation.
+    pub fn check_import_baseline_at(
+        destination: &std::path::Path,
+        project: &str,
+        source: &str,
+        pins: &[crate::import::completion::LegacyPin],
+        _scratch: &std::path::Path,
+    ) -> store::Result<()> {
+        let check = || -> Result<()> {
+            use crate::data_dir::confined::{ConfinedDir, ConfinedError, FileAccess};
+            let root = ConfinedDir::open(destination)?;
+            match root.check_file("orch.db", FileAccess::Untrusted) {
+                Ok(()) => (),
+                Err(ConfinedError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(());
+                }
+                Err(e) => return Err(e.into()),
+            }
+            let mut snapshot = crate::import::completion::ImportSnapshot::open(destination)
+                .map_err(|_| backend("cannot inspect locked import snapshot"))?;
+            let connection = snapshot.connection.transaction()?;
+            let table: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='daemon_config')",[],|r|r.get(0))?;
+            if !table {
+                return Ok(());
+            }
+            let value: Option<String> = connection
+                .query_row(
+                    "SELECT value FROM daemon_config WHERE key=?1",
+                    [format!("import:{project}")],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(value) = value {
+                let progress = ImportProgress::parse(Some(&value), source)?;
+                if progress.legacy_files.as_ref().is_none_or(|stored| {
+                    stored.len() != pins.len()
+                        || !stored
+                            .iter()
+                            .zip(pins)
+                            .all(|(old, current)| old.matches_baseline(current))
+                }) {
+                    return Err(backend("legacy baseline changed or missing").into());
+                }
+            }
+            Ok(())
+        };
+        port(check())
+    }
+
+    pub async fn pin_import_legacy(
+        &self,
+        caller: Caller,
+        source: String,
+        pins: Vec<crate::import::completion::LegacyPin>,
+    ) -> store::Result<WriteAttempt> {
+        self.retained_write(caller, store::Lane::Entities, None)
+            .attempt_unit(Box::new(move |unit| {
+                port(unit.ensure_committable())?;
+                let result: Result<()> = (|| {
+                    if !matches!(unit.caller().principal, Principal::Owner { .. })
+                        || !std::path::Path::new(&source).is_absolute()
+                    {
+                        return Err(backend("import requires owner and absolute source").into());
+                    }
+                    let project = &unit.caller().project;
+                    if pins.iter().map(|pin| pin.path.as_str()).collect::<Vec<_>>()
+                        != crate::import::completion::LEGACY_PATHS
+                    {
+                        return Err(backend("invalid legacy inventory").into());
+                    }
+                    for pin in &pins {
+                        if let Some(file) = pin.manifest() {
+                            file.validate().map_err(backend)?;
+                        } else if pin.size != 0 || !pin.sha256.is_empty() {
+                            return Err(backend("invalid absent legacy file").into());
+                        }
+                    }
+                    let completed: bool = unit.tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM daemon_config WHERE key=?1)",
+                        [crate::import::completion::ImportComplete::key(project)],
+                        |r| r.get(0),
+                    )?;
+                    if completed {
+                        return Err(backend("import already complete").into());
+                    }
+                    let key = format!("import:{project}");
+                    let prior: Option<String> = unit
+                        .tx
+                        .query_row(
+                            "SELECT value FROM daemon_config WHERE key=?1",
+                            [&key],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    let mut progress = ImportProgress::parse(prior.as_deref(), &source)?;
+                    if let Some(existing) = &progress.legacy_files {
+                        if existing.len() != pins.len()
+                            || !existing
+                                .iter()
+                                .zip(&pins)
+                                .all(|(old, current)| old.matches_baseline(current))
+                        {
+                            return Err(
+                                backend("legacy source changed since original check").into()
+                            );
+                        }
+                    } else {
+                        // Older unfinished candidates have no baseline. Do not retroactively
+                        // claim they preserved one across interruption.
+                        if prior.is_some() {
+                            return Err(backend(
+                                "unfinished import lacks original legacy baseline",
+                            )
+                            .into());
+                        }
+                        progress.legacy_files = Some(pins);
+                        unit.tx.execute(
+                            "INSERT INTO daemon_config(key,value,revision) VALUES(?1,?2,1)",
+                            params![key, progress.encode()?],
+                        )?;
+                    }
+                    Ok(())
+                })();
+                unit.observed(result)
+            }))
+            .await
+    }
+
+    pub async fn finish_import(
+        &self,
+        caller: Caller,
+        input: crate::import::completion::FinishImport,
+    ) -> store::Result<WriteAttempt> {
+        let crate::import::completion::FinishImport {
+            source,
+            inventory,
+            state,
+            events,
+            attachments,
+            directory,
+            preapproval,
+        } = input;
+        self.retained_write(caller,store::Lane::Entities,None).attempt_unit(Box::new(move |unit| {
+            let before = unit.tx.total_changes();
+            unit.check_import_source(source.clone(),inventory.clone())?;
+            unit.check_event_inventory(source.clone(),events.clone())?;
+            unit.check_attachment_inventory(source.clone(),attachments.clone())?;
+            let progress = unit.state_progress(&source,&state)?;
+            let result: Result<()> = (|| {
+                if !matches!(unit.caller().principal, Principal::Owner { .. }) || !progress.complete {
+                    return Err(backend("completion requires owner and complete state").into());
+                }
+                let project = unit.caller().project.clone();
+                let key = format!("import:{project}");
+                let marker: String = unit.tx.query_row("SELECT value FROM daemon_config WHERE key=?1",[&key],|r|r.get(0))?;
+                let unfinished = ImportProgress::parse(Some(&marker),&source)?;
+                if unfinished.task.is_some() { return Err(backend("Task still staging").into()); }
+                let pins = unfinished.legacy_files.ok_or_else(||backend("missing legacy baseline"))?;
+                let count: i64 = unit.tx.query_row("SELECT count(*) FROM import_manifest WHERE project_id=?1 AND entity IN ('task','agent','goal','team','run','message','context','config','template')",[&project],|r|r.get(0))?;
+                if count != inventory.len() as i64 { return Err(backend("source inventory incomplete").into()); }
+                for run in events.keys() {
+                    let value: String = unit.tx.query_row("SELECT value FROM daemon_config WHERE key=?1",[event_key(&project,run)?],|r|r.get(0))?;
+                    let event: EventProgress = serde_json::from_str(&value).map_err(|_|backend("invalid event completion"))?;
+                    if !event.complete { return Err(backend("event stream incomplete").into()); }
+                }
+                for (task,name) in attachments.keys() {
+                    let present: bool = unit.tx.query_row("SELECT EXISTS(SELECT 1 FROM daemon_config WHERE key=?1)",[attachment_key(&project,task,name)?],|r|r.get(0))?;
+                    if !present { return Err(backend("attachment incomplete").into()); }
+                }
+                let files: Vec<_> = pins.iter().filter_map(|pin| pin.manifest()).collect();
+                let complete = crate::import::completion::ImportComplete {
+                    version:1,project_id:project.clone(),project_dir_dev:directory.0,project_dir_ino:directory.1,
+                    completed_at:unit.now,legacy_files:files.iter().map(|file|file.path.clone()).collect(),
+                };
+                complete.validate(&project,&files).map_err(backend)?;
+                for file in &files {
+                    unit.tx.execute("INSERT INTO import_manifest(project_id,entity,entity_id,source_sha256,imported_at) VALUES(?1,'legacy_file_v1',?2,?3,?4)",params![project,file.entity_id().map_err(backend)?,file.sha256,unit.now])?;
+                }
+                let policy = Entity::Config(store::ConfigEntry {key:"preapproval".into(),value:preapproval.to_string()});
+                if let Some(existing) = unit.import_get(EntityKind::Config,"preapproval")? {
+                    if existing.entity != policy { unit.update(policy,existing.revision)?; }
+                } else { unit.create(policy)?; }
+                unit.tx.execute("INSERT INTO daemon_config(key,value,revision) VALUES(?1,?2,1)",params![crate::import::completion::ImportComplete::key(&project),serde_json::to_string(&complete).map_err(|_|backend("invalid completion"))?])?;
+                if unit.tx.execute("DELETE FROM daemon_config WHERE key=?1",[key])? != 1 { return Err(backend("unfinished marker disappeared").into()); }
+                if unit.tx.total_changes() - before > 1000 { return Err(backend("completion exceeded physical transaction bound").into()); }
+                Ok(())
+            })();
+            unit.observed(result)
+        })).await
     }
 }

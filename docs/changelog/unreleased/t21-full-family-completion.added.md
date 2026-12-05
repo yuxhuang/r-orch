@@ -1,0 +1,1 @@
+Complete offline directory imports with raw size/hash manifests for legacy state and indexes, confirmed preapproval policy, and a durable completion checkpoint. Publish project records and pointers without replacing existing entries; rerunning a completed import repairs a missing pointer without importing source rows or changing policy again.

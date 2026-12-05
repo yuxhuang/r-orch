@@ -19,6 +19,7 @@ pub struct ImportRequest {
     pub socket: Option<PathBuf>,
     pub dry_run: bool,
     pub resume: bool,
+    pub confirm_preapproval: bool,
     pub assume_stopped: Vec<String>,
 }
 
@@ -174,6 +175,8 @@ fn create_private_dir(
     *wrote = true;
     let dir = parent.open_dir(name)?;
     fchmod(&dir, Mode::S_IRWXU).map_err(std::io::Error::from)?;
+    dir.sync()?;
+    parent.sync()?;
     Ok(dir)
 }
 
@@ -247,6 +250,39 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
     if resolved_dest.starts_with(&source) {
         return outcome(2, "destination must be outside the source project");
     }
+    for record_path in [&request.data_home, &request.data_home.join("projects")] {
+        match future_destination(record_path) {
+            Ok(home) if !home.starts_with(&source) => (),
+            _ => return outcome(2, "project record home must be outside the source project"),
+        }
+    }
+    let record_name = {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(project.as_bytes()))
+    };
+    match std::fs::symlink_metadata(request.data_home.join("projects").join(record_name)) {
+        Ok(_)
+            if paths::read_project_record_for_import(&request.data_home, &project)
+                .ok()
+                .as_ref()
+                == Some(&dest) => {}
+        Ok(_) => return outcome(2, "project record conflicts with the import destination"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+        Err(_) => return outcome(2, "cannot inspect project record"),
+    }
+    match request.tmp_dir.canonicalize() {
+        Ok(scratch)
+            if !scratch.starts_with(&source)
+                && !scratch.starts_with(&resolved_dest)
+                && !future_destination(&request.data_home)
+                    .is_ok_and(|home| scratch.starts_with(home)) => {}
+        _ => {
+            return outcome(
+                2,
+                "import scratch must be outside source and destination state",
+            );
+        }
+    }
     if source.to_str().is_none() {
         return outcome(
             2,
@@ -254,7 +290,7 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
         );
     }
     let mut result = outcome(2, "");
-    let existing = match std::fs::symlink_metadata(&dest) {
+    let mut existing = match std::fs::symlink_metadata(&dest) {
         Ok(_) => {
             let path = dest.clone();
             match tokio::task::spawn_blocking(move || ImportGuard::acquire(&path)).await {
@@ -270,6 +306,131 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(_) => return outcome(2, "cannot inspect destination"),
     };
+    // Completed replay is read-only until a missing pointer is repaired. In
+    // particular it never opens the writer, reruns recovery or sets policy.
+    if existing.is_some() {
+        let destination = dest.clone();
+        let id = project.clone();
+        let scratch = request.tmp_dir.clone();
+        // A cancelled async caller must not drop exclusion while its blocking
+        // SQLite read still runs. Transfer the guard with the work, then retain
+        // the same locked description for baseline checking and publication.
+        let guard = existing.take().expect("existing destination guard");
+        let completed = tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            native_tests::pause_completion(&destination);
+            let result =
+                orch_infra::import::completion::read_completion(&destination, &id, &scratch);
+            (result, guard)
+        })
+        .await;
+        let completed = match completed {
+            Ok((result, guard)) => {
+                existing = Some(guard);
+                Ok(result)
+            }
+            Err(error) => Err(error),
+        };
+        match completed {
+            Ok(Ok(Some((record, _files)))) => {
+                let guard = match preflight::RepairGuard::acquire(source.clone()) {
+                    Ok(guard) => guard,
+                    Err(_) => return outcome(2, "cannot acquire completed source owner guard"),
+                };
+                let repair_outcome = |code, detail: &str| {
+                    let mut result = outcome(code, detail);
+                    result.procedural_exclusion = guard.procedural_exclusion();
+                    result
+                };
+                let root = guard.root();
+                let identity = match nix::sys::stat::fstat(root) {
+                    Ok(meta) => (meta.st_dev, meta.st_ino),
+                    Err(_) => {
+                        return repair_outcome(2, "cannot identify completed source directory");
+                    }
+                };
+                if identity != (record.project_dir_dev, record.project_dir_ino)
+                    || paths::read_project_record_for_import(&request.data_home, &project)
+                        .ok()
+                        .as_ref()
+                        != Some(&dest)
+                    || no_listener(&source, &request).await.is_err()
+                {
+                    return repair_outcome(
+                        2,
+                        "completed import directory, record or listener conflict",
+                    );
+                }
+                let pointer = match read_pointer(root) {
+                    Ok(pointer) => pointer,
+                    Err(_) => return repair_outcome(2, "completed import pointer is invalid"),
+                };
+                if pointer.as_ref().is_some_and(|id| id != &project) {
+                    return repair_outcome(2, "completed import pointer conflicts");
+                }
+                if guard.verify().is_err() {
+                    return repair_outcome(2, "completed source owner guard changed");
+                }
+                if request.dry_run {
+                    return repair_outcome(
+                        0,
+                        if pointer.is_none() {
+                            "dry run; completed import has a repairable missing pointer"
+                        } else {
+                            "dry run; import already complete"
+                        },
+                    );
+                }
+                if cancelled(&cancel) {
+                    return repair_outcome(1, "cancelled before completed pointer repair");
+                }
+                let durable = ConfinedDir::open(&dest)
+                    .map_err(|_| ())
+                    .and_then(|data_root| durable_completion(&data_root));
+                if durable.is_err() {
+                    return repair_outcome(
+                        1,
+                        "completion durability barrier failed; pointer not published",
+                    );
+                }
+                if cancelled(&cancel) {
+                    return repair_outcome(1, "cancelled before completed pointer repair");
+                }
+                if guard.verify().is_err() {
+                    return repair_outcome(
+                        1,
+                        "completed source owner guard changed before publication",
+                    );
+                }
+                if pointer.is_none() {
+                    if publish_pointer(root, &project).is_err() {
+                        return repair_outcome(1, "completed import pointer repair failed");
+                    }
+                    return repair_outcome(0, "completed import; missing pointer repaired");
+                }
+                // Also sync on matching replay after an ambiguous publication.
+                if publish_pointer(root, &project).is_err() {
+                    return repair_outcome(1, "completed import pointer synchronization failed");
+                }
+                return repair_outcome(0, "import already complete");
+            }
+            Ok(Ok(None)) => (),
+            _ => return outcome(2, "completed import snapshot is invalid"),
+        }
+    }
+    let project_root = match ConfinedDir::open(&source) {
+        Ok(root) => root,
+        Err(_) => return outcome(2, "cannot open source directory"),
+    };
+    match read_pointer(&project_root) {
+        Ok(None) => (),
+        _ => {
+            return outcome(
+                2,
+                "source already has a pointer or an invalid pointer entry",
+            );
+        }
+    }
     let options = preflight::Options {
         scratch_exclusions: vec![resolved_dest],
         assume_stopped: request.assume_stopped.iter().cloned().collect(),
@@ -288,6 +449,13 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
                 );
             }
         };
+    let root_identity = match nix::sys::stat::fstat(&project_root) {
+        Ok(meta) => (meta.st_dev, meta.st_ino),
+        Err(_) => return outcome(2, "cannot identify source directory"),
+    };
+    if prepared.project_identity().ok() != Some(root_identity) {
+        return outcome(2, "source directory changed before preflight");
+    }
     result.procedural_exclusion = prepared.procedural_exclusion();
     if no_listener(&source, &request).await.is_err() {
         return outcome(
@@ -310,14 +478,26 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
         result.detail = "cancelled before writing".into();
         return result;
     }
+    if existing.is_some()
+        && SqliteStorage::check_import_baseline_at(
+            &dest,
+            &project,
+            source.to_str().expect("validated UTF-8 source"),
+            &prepared.legacy_pins(),
+            &request.tmp_dir,
+        )
+        .is_err()
+    {
+        result.detail = "legacy source baseline changed; resume refused before writing".into();
+        return result;
+    }
     if request.dry_run {
         result.exit_code = 0;
         result.detail = "dry run; no import batches admitted".into();
         return result;
     }
-    if prepared.report.preapproval_requires_confirmation {
-        result.detail =
-            "owner confirmation of preapproval is required; this candidate cannot enable it".into();
+    if prepared.report.preapproval_requires_confirmation && !request.confirm_preapproval {
+        result.detail = "owner confirmation of preapproval is required: it grants implicit trust to agents; confirm with --yes".into();
         return result;
     }
     if existing.is_some() && !request.resume {
@@ -328,7 +508,7 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
         result.detail = "bounded caller has no supported rows to import".into();
         return result;
     }
-    if prepared.verify_state_source().is_err() {
+    if prepared.verify_legacy_sources().is_err() {
         result.detail = "state source changed before writing".into();
         return result;
     }
@@ -404,6 +584,18 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
             identity: "local_owner".into(),
         },
     };
+    let pinned = storage
+        .pin_import_legacy(
+            caller.clone(),
+            source.to_string_lossy().into_owned(),
+            prepared.legacy_pins(),
+        )
+        .await;
+    if !matches!(pinned,Ok(ref a) if a.outcome==WriteOutcome::Committed && a.result.is_ok()) {
+        result.detail = "legacy baseline differs or is missing; import unfinished".into();
+        let _ = storage.close().await;
+        return result;
+    }
     let checked = storage
         .check_import_source(
             caller.clone(),
@@ -735,13 +927,71 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
             }
         }
     }
+    if result.detail.is_empty() {
+        if cancelled(&cancel)
+            || prepared.verify_legacy_sources().is_err()
+            || no_listener(&source, &request).await.is_err()
+        {
+            result.detail = "source changed, listener appeared or cancelled before completion; import unfinished".into();
+        } else {
+            let record = ensure_data_home(&request.data_home, &mut true).and_then(|_| {
+                paths::write_project_record(&request.data_home, &caller.project, &dest)
+                    .map_err(|_| ())
+            });
+            if record.is_err() {
+                result.detail = "project record publication failed; import unfinished".into();
+            } else if cancelled(&cancel) || prepared.verify_legacy_sources().is_err() {
+                result.detail =
+                    "source changed or cancelled before completion; import unfinished".into();
+            } else if disk_floor(&data).is_err() {
+                result.detail = "disk below floor before completion; import unfinished".into();
+            } else {
+                let attempt = storage
+                    .finish_import(
+                        caller.clone(),
+                        orch_infra::import::completion::FinishImport {
+                            source: source.to_string_lossy().into_owned(),
+                            inventory: prepared.inventory(),
+                            state: state_plan.clone(),
+                            events: prepared.event_inventory(),
+                            attachments: prepared.attachment_inventory(),
+                            directory: root_identity,
+                            preapproval: prepared.report.preapproval_requires_confirmation,
+                        },
+                    )
+                    .await;
+                if !matches!(attempt,Ok(ref a) if a.outcome==WriteOutcome::Committed && a.result.is_ok())
+                {
+                    result.detail =
+                        "completion transaction did not confirm success; retry with --resume"
+                            .into();
+                }
+            }
+        }
+    }
     if storage.close().await.is_err() {
-        result.detail = "writer shutdown failed; import unfinished".into();
+        result.detail = "writer shutdown failed; completion durability unknown".into();
     }
     if result.detail.is_empty() {
-        result.detail =
-            "supported native rows retained; import unfinished: R121 and R125 are not implemented"
-                .into();
+        if durable_completion(data.root()).is_err() {
+            result.detail = "completion durability barrier failed; pointer not published".into();
+        } else if cancelled(&cancel) {
+            result.detail =
+                "completion durable; cancelled before pointer publication, rerun import to repair"
+                    .into();
+        } else if publish_pointer(&project_root, &caller.project).is_err() {
+            result.detail =
+                "completion durable; pointer publication failed, rerun import to repair".into();
+        } else {
+            result.exit_code = 0;
+            result.unfinished = false;
+            result.detail = if prepared.report.preapproval_requires_confirmation {
+                "import complete; preapproval enabled: implicit trust of agents"
+            } else {
+                "import complete"
+            }
+            .into();
+        }
     }
     // `storage.close` has drained before these held guards leave scope.
     drop(storage);
@@ -830,9 +1080,133 @@ async fn import_event_file(
     Ok(())
 }
 
+fn durable_completion(root: &ConfinedDir) -> Result<(), ()> {
+    use orch_infra::data_dir::confined::FileAccess;
+    // All SQLite connections have drained. Sync both possible durable homes of
+    // the final transaction, then the directory entries, before exposing it.
+    for name in ["orch.db", "orch.db-wal"] {
+        match root.open_file(name, FileAccess::Read) {
+            Ok(file) => file.sync_all().map_err(|_| ())?,
+            Err(ConfinedError::Io(e))
+                if name == "orch.db-wal" && e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(()),
+        }
+    }
+    root.sync().map_err(|_| ())
+}
+
+fn publish_pointer(root: &ConfinedDir, project: &str) -> Result<(), ()> {
+    root.publish_project_pointer(project).map_err(|_| ())
+}
+
+fn read_pointer(root: &ConfinedDir) -> Result<Option<String>, ()> {
+    use orch_infra::data_dir::confined::FileAccess;
+    use std::io::Read;
+    let file = match root.open_file(".orch-project", FileAccess::Untrusted) {
+        Ok(file) => file,
+        Err(ConfinedError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(()),
+    };
+    let mut bytes = Vec::new();
+    file.take(65).read_to_end(&mut bytes).map_err(|_| ())?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| ())?;
+    let id = text.strip_suffix('\n').ok_or(())?;
+    paths::validate_project_id(id).map_err(|_| ())?;
+    Ok(Some(id.into()))
+}
+
 #[cfg(test)]
 mod native_tests {
     use super::*;
+    struct CompletionPause {
+        destination: std::path::PathBuf,
+        entered: tokio::sync::oneshot::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    }
+    static COMPLETION_PAUSE: std::sync::Mutex<Option<CompletionPause>> =
+        std::sync::Mutex::new(None);
+
+    pub(super) fn pause_completion(destination: &Path) {
+        let pause = {
+            let mut hook = COMPLETION_PAUSE.lock().unwrap();
+            if hook.as_ref().is_some_and(|p| p.destination == destination) {
+                hook.take()
+            } else {
+                None
+            }
+        };
+        if let Some(pause) = pause {
+            let _ = pause.entered.send(());
+            pause
+                .release
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn aborted_completion_caller_keeps_destination_locked_until_read_exits() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        std::fs::create_dir_all(source.join(".orchestry")).unwrap();
+        let tmp = root.path().join("tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        let destination = root.path().join("destination");
+        let request = || ImportRequest {
+            source: source.clone(),
+            data_home: root.path().join("home"),
+            data_dir: Some(destination.clone()),
+            tmp_dir: tmp.clone(),
+            socket: None,
+            dry_run: true,
+            resume: false,
+            confirm_preapproval: false,
+            assume_stopped: Vec::new(),
+        };
+        let mut initial = request();
+        initial.dry_run = false;
+        assert_eq!(
+            import_offline(initial, Arc::new(AtomicBool::new(false)))
+                .await
+                .exit_code,
+            0
+        );
+        let (entered, observed) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        *COMPLETION_PAUSE.lock().unwrap() = Some(CompletionPause {
+            destination: destination.clone(),
+            entered,
+            release: wait,
+        });
+        let replay = request();
+        // Abort the owned worker directly to model runtime shutdown; dropping
+        // import_offline alone already leaves that worker draining.
+        let task = tokio::spawn(execute(replay, Arc::new(AtomicBool::new(false))));
+        tokio::time::timeout(std::time::Duration::from_secs(5), observed)
+            .await
+            .unwrap()
+            .unwrap();
+        task.abort();
+        assert!(matches!(task.await, Err(error) if error.is_cancelled()));
+        let held = ImportGuard::acquire(&destination).is_err();
+        release.send(()).unwrap();
+        assert!(
+            held,
+            "aborting the caller must not release a running read's lock"
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Ok(guard) = ImportGuard::acquire(&destination) {
+                    drop(guard);
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn config_and_indexed_files_are_retained_without_templates() {
         let root = tempfile::tempdir().unwrap();
@@ -853,6 +1227,7 @@ mod native_tests {
             "scheduling: {max_concurrent_agents: 2}\ncustom: {preapproval: true}\n",
         )
         .unwrap();
+        std::fs::create_dir(root.path().join("tmp")).unwrap();
         let dest = root.path().join("destination");
         let result = import_offline(
             ImportRequest {
@@ -863,13 +1238,14 @@ mod native_tests {
                 socket: None,
                 dry_run: false,
                 resume: false,
+                confirm_preapproval: false,
                 assume_stopped: vec![],
             },
             Arc::new(AtomicBool::new(false)),
         )
         .await;
-        assert_eq!(result.exit_code, 1, "{}", result.detail);
-        assert!(result.unfinished);
+        assert_eq!(result.exit_code, 0, "{}", result.detail);
+        assert!(!result.unfinished);
         assert_eq!(result.imported, 21, "{}", result.detail);
     }
 
@@ -891,6 +1267,7 @@ mod native_tests {
             std::fs::write(tasks.join(format!("{id}.yml")), format!("id: {id}\ntitle: synthetic\ndescription: source file\nstatus: todo\npriority: 1\ncreated_at: '2025-01-01T00:00:00.000Z'\nupdated_at: '2025-01-01T00:00:00.000Z'\nattempts: 0\nmax_attempts: 3\n")).unwrap();
         };
         write_task("alpha");
+        std::fs::create_dir(root.path().join("tmp")).unwrap();
         let dest = root.path().join("destination");
         let request = |resume| ImportRequest {
             source: source.clone(),
@@ -900,12 +1277,9 @@ mod native_tests {
             socket: None,
             dry_run: false,
             resume,
+            confirm_preapproval: false,
             assume_stopped: vec![],
         };
-        let first = import_offline(request(false), Arc::new(AtomicBool::new(false))).await;
-        assert_eq!(first.exit_code, 1, "{}", first.detail);
-        assert!(first.unfinished);
-        assert_eq!(first.imported, 20, "{}", first.detail);
         let holder = Holder {
             kind: LockKind::Import,
             pid: std::process::id(),
@@ -913,6 +1287,17 @@ mod native_tests {
             binary_version: "test".into(),
             executable: "orch import".into(),
         };
+        {
+            let data = Arc::new(DataDir::acquire(&dest, &holder).unwrap());
+            let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+            storage.close().await.unwrap();
+            let conn = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal).unwrap();
+            conn.execute_batch("CREATE TRIGGER hold_completion BEFORE DELETE ON daemon_config WHEN OLD.key LIKE 'import:%' BEGIN SELECT RAISE(ABORT,'synthetic interruption'); END").unwrap();
+        }
+        let first = import_offline(request(true), Arc::new(AtomicBool::new(false))).await;
+        assert_eq!(first.exit_code, 1, "{}", first.detail);
+        assert!(first.unfinished);
+        assert_eq!(first.imported, 20, "{}", first.detail);
         // Snapshot all entity, manifest and progress columns, including revisions.
         let snapshot = |data: &DataDir| {
             let conn = open_connection(data, ConnectionRole::Reader, Synchronous::Normal).unwrap();
@@ -940,6 +1325,9 @@ mod native_tests {
         };
         let before = {
             let data = Arc::new(DataDir::acquire(&dest, &holder).unwrap());
+            let conn = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal).unwrap();
+            conn.execute_batch("DROP TRIGGER hold_completion").unwrap();
+            drop(conn);
             let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
             let caller = Caller {
                 project: paths::default_name(&source).unwrap(),
@@ -988,5 +1376,68 @@ mod native_tests {
             )
             .unwrap();
         assert_eq!(new_tasks, 0);
+    }
+
+    #[tokio::test]
+    async fn cancelled_completed_repair_leaves_the_pointer_missing() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        std::fs::create_dir_all(source.join(".orchestry")).unwrap();
+        let tmp = root.path().join("tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        let request = || ImportRequest {
+            source: source.clone(),
+            data_home: root.path().join("home"),
+            data_dir: None,
+            tmp_dir: tmp.clone(),
+            socket: None,
+            dry_run: false,
+            resume: false,
+            confirm_preapproval: false,
+            assume_stopped: Vec::new(),
+        };
+        let completed = import_offline(request(), Arc::new(AtomicBool::new(false))).await;
+        assert_eq!(completed.exit_code, 0, "{}", completed.detail);
+        std::fs::remove_file(source.join(".orch-project")).unwrap();
+        let cancelled = import_offline(request(), Arc::new(AtomicBool::new(true))).await;
+        assert_eq!(cancelled.exit_code, 1, "{}", cancelled.detail);
+        assert!(!source.join(".orch-project").exists());
+    }
+    #[tokio::test]
+    async fn completed_repair_refuses_an_active_legacy_owner() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        std::fs::create_dir_all(source.join(".orchestry")).unwrap();
+        let tmp = root.path().join("tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        let request = || ImportRequest {
+            source: source.clone(),
+            data_home: root.path().join("home"),
+            data_dir: None,
+            tmp_dir: tmp.clone(),
+            socket: None,
+            dry_run: false,
+            resume: false,
+            confirm_preapproval: false,
+            assume_stopped: Vec::new(),
+        };
+        assert_eq!(
+            import_offline(request(), Arc::new(AtomicBool::new(false)))
+                .await
+                .exit_code,
+            0
+        );
+        std::fs::remove_file(source.join(".orch-project")).unwrap();
+        std::fs::write(
+            source.join(".orchestry/.daemon-owner.lock"),
+            b"synthetic owner",
+        )
+        .unwrap();
+        let _owner = orch_infra::data_dir::LegacyGuard::acquire(&source.join(".orchestry"))
+            .unwrap()
+            .unwrap();
+        let refused = import_offline(request(), Arc::new(AtomicBool::new(false))).await;
+        assert_eq!(refused.exit_code, 2, "{}", refused.detail);
+        assert!(!source.join(".orch-project").exists());
     }
 }

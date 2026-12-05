@@ -43,7 +43,7 @@ fn physical_events_gaps_and_final_line_survive_real_cli_resume() {
     source(root.path());
     let dry = run(root.path(), &["--dry-run"], 0);
     assert_eq!(dry["preflight"]["counts"]["run_events"], 2);
-    run(root.path(), &[], 1);
+    run(root.path(), &[], 0);
     let before = observe(root.path());
     let events = before["run_events"].as_array().unwrap();
     assert_eq!(events.len(), 2, "events must be persisted");
@@ -55,7 +55,7 @@ fn physical_events_gaps_and_final_line_survive_real_cli_resume() {
     assert_eq!(before["run_event_gaps"][0][3], 2);
     assert_eq!(before["leases"], json!([]));
     assert_eq!(before["intents"], json!([]));
-    run(root.path(), &["--resume"], 1);
+    run(root.path(), &["--resume"], 0);
     assert_eq!(observe(root.path()), before);
 }
 
@@ -86,7 +86,7 @@ fn event_drift_refuses_before_an_appended_template() {
     ] {
         let root = tempfile::tempdir().unwrap();
         source(root.path());
-        run(root.path(), &[], 1);
+        super::legacy_runs::unfinished(root.path(), &[]);
         change(root.path(), mutation);
         let before = observe(root.path());
         let dir = root.path().join("source/.orchestry/templates");
@@ -98,7 +98,7 @@ fn event_drift_refuses_before_an_appended_template() {
     }
     let root = tempfile::tempdir().unwrap();
     source(root.path());
-    run(root.path(), &[], 1);
+    super::legacy_runs::unfinished(root.path(), &[]);
     let before = observe(root.path());
     let file = root.path().join("source/.orchestry/runs/run_events.jsonl");
     let bytes = fs::read_to_string(&file).unwrap().replace("tail", "fail");
@@ -112,7 +112,7 @@ fn event_batch_failure_rolls_back_and_resume_keeps_physical_sequence() {
     let root = tempfile::tempdir().unwrap();
     source(root.path());
     fs::remove_file(root.path().join("source/.orchestry/runs/run_events.jsonl")).unwrap();
-    run(root.path(), &[], 1);
+    super::legacy_runs::unfinished(root.path(), &[]);
     change(
         root.path(),
         "CREATE TRIGGER event_fault BEFORE INSERT ON run_events WHEN NEW.seq=70 BEGIN SELECT RAISE(ABORT,'synthetic event fault'); END;",
@@ -129,10 +129,10 @@ fn event_batch_failure_rolls_back_and_resume_keeps_physical_sequence() {
         64
     );
     change(root.path(), "DROP TRIGGER event_fault");
-    run(root.path(), &["--resume"], 1);
+    run(root.path(), &["--resume"], 0);
     let after = observe(root.path());
     assert_eq!(after["run_events"].as_array().unwrap().len(), 130);
-    run(root.path(), &["--resume"], 1);
+    run(root.path(), &["--resume"], 0);
     assert_eq!(observe(root.path()), after);
 }
 #[tokio::test]
@@ -144,7 +144,7 @@ async fn first_native_event_reader_returns_original_values_and_gaps() {
     };
     let root = tempfile::tempdir().unwrap();
     source(root.path());
-    run(root.path(), &[], 1);
+    run(root.path(), &[], 0);
     let rows = observe(root.path());
     let project = rows["run_events"][0][0].as_str().unwrap().to_owned();
     let db = database(root.path());
@@ -225,11 +225,11 @@ fn unusable_physical_lines_are_one_gap_without_truncating_the_tail() {
     let preview = run(root.path(), &["--dry-run"], 0);
     assert_eq!(preview["preflight"]["counts"]["run_events"], 2);
     assert_eq!(preview["preflight"]["counts"]["run_event_gaps"], 1);
-    run(root.path(), &[], 1);
+    run(root.path(), &[], 0);
     let rows = observe(root.path());
     assert_eq!(rows["run_events"][1][2], 5);
     assert_eq!(rows["run_event_gaps"][0][3], 3);
-    run(root.path(), &["--resume"], 1);
+    run(root.path(), &["--resume"], 0);
     assert_eq!(observe(root.path()), rows);
     assert_eq!(fs::read(path).unwrap(), bytes);
 }

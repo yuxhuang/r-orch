@@ -1,4 +1,4 @@
-//! Synthetic bounded team slice. Import deliberately remains unfinished.
+//! Synthetic bounded team import, completion and read-only replay.
 #![cfg(target_os = "linux")]
 
 use serde_json::{Value, json};
@@ -51,6 +51,57 @@ fn run(root: &Path, args: &[&str], exit: i32) -> Value {
     assert_eq!(value["exit_code"], exit);
     value
 }
+// Stop the real importer at its final transaction. All retained rows and the
+// unfinished marker are produced by the importer, including its source baseline.
+// This fixture deliberately does not manufacture a completed import then erase it.
+fn unfinished(root: &Path, args: &[&str]) -> Value {
+    let destination = root
+        .join("data")
+        .join(orch_infra::data_dir::paths::default_name(&root.join("source")).unwrap());
+    unfinished_at(root, &destination, || {
+        let mut arguments = args.to_vec();
+        arguments.push("--resume");
+        run(root, &arguments, 1)
+    })
+}
+
+fn unfinished_at(root: &Path, destination: &Path, import: impl FnOnce() -> Value) -> Value {
+    let destination = destination.to_owned();
+    std::thread::spawn(move || {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            use orch_infra::data_dir::{DataDir, Holder, LockKind};
+            use orch_infra::sqlite::{SqliteStorage, StorageOptions};
+            use std::os::unix::fs::PermissionsExt;
+            let data_home = destination.parent().unwrap();
+            fs::create_dir_all(data_home).unwrap();
+            fs::set_permissions(data_home, fs::Permissions::from_mode(0o700)).unwrap();
+            let data = std::sync::Arc::new(DataDir::acquire(&destination, &Holder {
+                kind: LockKind::Import,
+                pid: std::process::id(),
+                started_at: "synthetic".into(),
+                binary_version: "test".into(),
+                executable: "unfinished import fixture".into(),
+            }).unwrap());
+            SqliteStorage::open(data, StorageOptions::default()).unwrap().close().await.unwrap();
+            destination.join("orch.db")
+        })
+    }).join().map(|database| {
+        let sql = |statement: &str| {
+            let output = Command::new("/usr/bin/python3").env_clear()
+                .env("HOME", root.join("home")).env("TMPDIR", root)
+                .args(["-I", "-c", "import sqlite3,sys;c=sqlite3.connect(sys.argv[1]);c.executescript(sys.argv[2]);c.commit()"])
+                .arg(&database).arg(statement).output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+        };
+        sql("CREATE TRIGGER hold_import_completion BEFORE DELETE ON daemon_config WHEN OLD.key LIKE 'import:%' BEGIN SELECT RAISE(ABORT,'synthetic completion interruption'); END");
+        let result = import();
+        assert_eq!(result["unfinished"], true, "{result}");
+        assert_eq!(result["detail"], "completion transaction did not confirm success; retry with --resume", "fixture must reach the final transaction");
+        sql("DROP TRIGGER hold_import_completion");
+        result
+    }).unwrap()
+}
+
 fn database(root: &Path) -> PathBuf {
     fs::read_dir(root.join("data"))
         .unwrap()
@@ -105,9 +156,9 @@ fn real_cli_teams_preserve_exact_payload_filename_order_and_unchanged_resume() {
     }
     let dry = run(root.path(), &["--dry-run"], 0);
     assert!(!root.path().join("data").exists());
-    let write = run(root.path(), &[], 1);
+    let write = run(root.path(), &[], 0);
     assert_eq!(dry["preflight"], write["preflight"]);
-    assert_eq!(write["unfinished"], true);
+    assert_eq!(write["unfinished"], false);
     let before = observe(root.path());
     let rows = before["teams"].as_array().unwrap();
     assert_eq!(rows.len(), ids.len());
@@ -117,10 +168,12 @@ fn real_cli_teams_preserve_exact_payload_filename_order_and_unchanged_resume() {
         assert_eq!(rows[index]["revision"], 1);
         assert_eq!(before["payloads"][id], team(id));
     }
-    let resumed = run(root.path(), &["--resume"], 1);
-    assert_eq!(resumed["unfinished"], true);
+    let resumed = run(root.path(), &["--resume"], 0);
+    assert_eq!(resumed["unfinished"], false);
+    assert_eq!(resumed["imported"], 0);
+    assert!(resumed["preflight"].is_null());
     assert_eq!(observe(root.path()), before);
-    assert!(!root.path().join("source/.orch-project").exists());
+    assert!(root.path().join("source/.orch-project").exists());
 }
 #[test]
 fn retained_team_source_native_and_position_drift_refuse_before_new_rows() {
@@ -134,7 +187,7 @@ fn retained_team_source_native_and_position_drift_refuse_before_new_rows() {
     ] {
         let root = tempfile::tempdir().unwrap();
         put(root.path(), "retained", &team("retained"));
-        run(root.path(), &[], 1);
+        unfinished(root.path(), &[]);
         assert_eq!(observe(root.path())["teams"].as_array().unwrap().len(), 1);
         fs::create_dir_all(root.path().join("source/.orchestry/templates")).unwrap();
         fs::write(
@@ -211,12 +264,12 @@ fn large_team_description_is_byte_exact_after_cli_shutdown() {
     put(root.path(), "large", &expected);
     let dry = run(root.path(), &["--dry-run"], 0);
     assert!(!root.path().join("data").exists());
-    let write = run(root.path(), &[], 1);
+    let write = run(root.path(), &[], 0);
     assert_eq!(dry["preflight"], write["preflight"]);
     let observed = observe(root.path());
     assert_eq!(observed["teams"][0]["description_form"], 1);
     assert_eq!(observed["payloads"]["large"], expected);
-    run(root.path(), &["--resume"], 1);
+    run(root.path(), &["--resume"], 0);
     assert_eq!(observe(root.path()), observed);
 }
 
@@ -227,7 +280,7 @@ fn every_team_filename_is_imported_past_preview_and_batch_boundaries() {
         let id = format!("team{i:04}");
         put(root.path(), &id, &team(&id));
     }
-    run(root.path(), &[], 1);
+    unfinished(root.path(), &[]);
     let observed = observe(root.path());
     let rows = observed["teams"].as_array().unwrap();
     assert_eq!(rows.len(), 1002);
@@ -238,7 +291,7 @@ fn every_team_filename_is_imported_past_preview_and_batch_boundaries() {
         assert_eq!(observed["payloads"][&id], team(&id));
     }
     put(root.path(), "zz_append", &team("zz_append"));
-    run(root.path(), &["--resume"], 1);
+    run(root.path(), &["--resume"], 0);
     let appended = observe(root.path());
     assert_eq!(appended["teams"].as_array().unwrap().len(), 1003);
     assert_eq!(appended["teams"][1002]["id"], "zz_append");

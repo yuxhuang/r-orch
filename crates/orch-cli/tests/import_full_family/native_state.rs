@@ -146,19 +146,19 @@ async fn real_cli_recovers_matched_orphan_preparing_mirror_and_terminal_rows_wit
         fs::write(path.join("source/.orchestry/state.json"), &original).unwrap();
         let dry = run(path, &dry_arguments, 0);
         assert!(!path.join("data").exists());
-        let write = run(path, &arguments, 1);
+        let write = run(path, &arguments, 0);
         assert_eq!(dry["preflight"], write["preflight"]);
         assert_eq!(dry["preflight"]["counts"]["retry_duplicate_entries"], 1);
-        assert_eq!(write["unfinished"], true);
+        assert_eq!(write["unfinished"], false);
         assert!(
             write["detail"]
                 .as_str()
                 .unwrap()
-                .starts_with("supported native rows retained"),
+                .starts_with("import complete"),
             "{write}"
         );
         let before = observe(path);
-        run(path, &resume_arguments, 1);
+        run(path, &resume_arguments, 0);
         assert_eq!(
             observe(path),
             before,
@@ -168,7 +168,7 @@ async fn real_cli_recovers_matched_orphan_preparing_mirror_and_terminal_rows_wit
             fs::read(path.join("source/.orchestry/state.json")).unwrap(),
             original
         );
-        assert!(!path.join("source/.orch-project").exists());
+        assert!(path.join("source/.orch-project").exists());
         let rows = before["tasks"].as_array().unwrap();
         for row in rows {
             let expected = match row["id"].as_str().unwrap() {
@@ -291,8 +291,11 @@ async fn real_cli_recovers_matched_orphan_preparing_mirror_and_terminal_rows_wit
         assert_eq!(config.value, (onboarding == json!(true)).to_string());
         assert_eq!(record.revision.get(), 1);
         assert!(
-            view.get(EntityKind::Task, "matched").await.is_err(),
-            "unfinished barrier remains effective"
+            view.get(EntityKind::Task, "matched")
+                .await
+                .unwrap()
+                .is_some(),
+            "completed import makes recovered tasks visible"
         );
         drop(view);
         storage.close().await.unwrap();
@@ -367,14 +370,8 @@ fn inconsistent_running_identities_refuse_before_fresh_and_retained_destination_
         );
         let invalid = fs::read(path.join("source/.orchestry/state.json")).unwrap();
         fs::write(path.join("source/.orchestry/state.json"), b"{}").unwrap();
-        let seeded = run(path, &[], 1);
-        assert!(
-            seeded["detail"]
-                .as_str()
-                .unwrap()
-                .starts_with("supported native rows retained"),
-            "{seeded}"
-        );
+        let seeded = super::legacy_runs::unfinished(path, &[]);
+        assert_eq!(seeded["unfinished"], true);
         fs::write(path.join("source/.orchestry/state.json"), invalid).unwrap();
         let before = observe(path);
         run(path, &["--resume"], 2);
@@ -421,14 +418,8 @@ fn real_cli_refuses_state_and_retry_prefix_drift_before_importing_a_new_source_r
                 agent("unrelated", "other-work"),
             );
         }
-        let first = run(path, &[], 1);
-        assert!(
-            first["detail"]
-                .as_str()
-                .unwrap()
-                .starts_with("supported native rows retained"),
-            "{first}"
-        );
+        let first = super::legacy_runs::unfinished(path, &[]);
+        assert_eq!(first["unfinished"], true);
         match fault {
             "original_revision" => damage(path, "UPDATE agents SET revision=2"),
             "missing_total" => damage(path, "DELETE FROM counters WHERE name='total:runs'"),
@@ -467,7 +458,15 @@ fn real_cli_refuses_state_and_retry_prefix_drift_before_importing_a_new_source_r
         )
         .unwrap();
         let before = observe(path);
-        let resumed = run(path, &["--resume"], 1);
+        let resumed = run(
+            path,
+            &["--resume"],
+            if matches!(fault, "source_bytes" | "source_identity") {
+                2
+            } else {
+                1
+            },
+        );
         assert_eq!(resumed["imported"], 0, "{fault}: {resumed}");
         assert_eq!(observe(path), before, "{fault}");
     }
@@ -555,7 +554,9 @@ async fn real_cli_refuses_unknown_state_completion_provenance_before_new_rows() 
             if !complete {
                 // Initialize only the native schema, then make the real command's
                 // final state transaction fail. Earlier retry/checkpoint commits survive.
+                use std::os::unix::fs::PermissionsExt;
                 fs::create_dir(path.join("data")).unwrap();
+                fs::set_permissions(path.join("data"), fs::Permissions::from_mode(0o700)).unwrap();
                 let project =
                     orch_infra::data_dir::paths::default_name(&path.join("source")).unwrap();
                 let data = Arc::new(
@@ -578,15 +579,12 @@ async fn real_cli_refuses_unknown_state_completion_provenance_before_new_rows() 
                     "CREATE TRIGGER fail_state_final BEFORE UPDATE ON daemon_config WHEN NEW.key LIKE 'import-state:%' AND json_extract(NEW.value,'$.complete')=1 BEGIN SELECT RAISE(ABORT,'synthetic final fault'); END;",
                 );
             }
-            let first = run(path, if complete { &[] } else { &["--resume"] }, 1);
-            assert!(
-                first["detail"].as_str().unwrap().starts_with(if complete {
-                    "supported native rows retained"
-                } else {
-                    "native state batch did not confirm success"
-                }),
-                "{first}"
-            );
+            let first = if complete {
+                super::legacy_runs::unfinished(path, &[])
+            } else {
+                run(path, &["--resume"], 1)
+            };
+            assert_eq!(first["unfinished"], true);
             if !complete {
                 damage(path, "DROP TRIGGER fail_state_final");
             }
@@ -669,17 +667,17 @@ async fn real_cli_refuses_unknown_state_completion_provenance_before_new_rows() 
                 ),
                 _ => unreachable!(),
             }
-            let resumed = run(path, &["--resume"], 1);
+            let resumed = run(path, &["--resume"], 0);
             assert!(
                 resumed["detail"]
                     .as_str()
                     .unwrap()
-                    .starts_with("supported native rows retained"),
+                    .starts_with("import complete"),
                 "{resumed}"
             );
             assert_eq!(observe_all(path)["templates"].as_array().unwrap().len(), 1);
             let after = observe_all(path);
-            run(path, &["--resume"], 1);
+            run(path, &["--resume"], 0);
             assert_eq!(observe_all(path), after);
         }
     }
