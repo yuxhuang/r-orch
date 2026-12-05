@@ -1,0 +1,559 @@
+{
+  "format": 1,
+  "recorded_on": {
+    "commit": "private line, not in this repository",
+    "tree": "private line, not in this repository",
+    "decoder": "the baseline: the serde_yaml_ng-based budgeted decoder, no vendor tree"
+  },
+  "documents": {
+    "crates/orch-infra/tests/fixtures/f2_decoder/tsk_plain.yml": {
+      "sha256": "ff62604eccb71eff11d7c371ddb16c833c71fa0f88815514fabf30aa2fed6975",
+      "bytes": 216,
+      "origin": "repository writer `fs_utils::write_yaml` from invented tasks (F-2 decoder fixtures, PROVENANCE.md beside them)",
+      "kind": "task",
+      "readers": {
+        "shared": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_plain",
+            "title": "Plain",
+            "description": "A tiny inert task.",
+            "status": "todo",
+            "priority": 2,
+            "labels": [],
+            "depends_on": [],
+            "created_at": "2025-01-01T00:00:00.000Z",
+            "updated_at": "2025-01-01T00:00:00.000Z",
+            "attempts": 0,
+            "max_attempts": 3
+          }
+        },
+        "strict": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_plain",
+            "title": "Plain",
+            "description": "A tiny inert task.",
+            "status": "todo",
+            "priority": 2,
+            "labels": [],
+            "depends_on": [],
+            "created_at": "2025-01-01T00:00:00.000Z",
+            "updated_at": "2025-01-01T00:00:00.000Z",
+            "attempts": 0,
+            "max_attempts": 3
+          }
+        },
+        "organization": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_plain",
+            "title": "Plain",
+            "description": "A tiny inert task.",
+            "status": "todo",
+            "priority": 2,
+            "labels": [],
+            "depends_on": [],
+            "created_at": "2025-01-01T00:00:00.000Z",
+            "updated_at": "2025-01-01T00:00:00.000Z",
+            "attempts": 0,
+            "max_attempts": 3
+          }
+        },
+        "importer": {
+          "outcome": "accepted"
+        }
+      },
+      "typed": {
+        "id": "tsk_plain",
+        "title": "Plain",
+        "description": "A tiny inert task.",
+        "status": "todo",
+        "priority": 2,
+        "labels": [],
+        "depends_on": [],
+        "created_at": "2025-01-01T00:00:00.000Z",
+        "updated_at": "2025-01-01T00:00:00.000Z",
+        "attempts": 0,
+        "max_attempts": 3
+      }
+    },
+    "crates/orch-infra/tests/fixtures/f2_decoder/tsk_rich.yml": {
+      "sha256": "1115a6c729e348a4942de0258cb10509a1f7060ff98c5806ec52c051038b1d47",
+      "bytes": 411,
+      "origin": "repository writer `fs_utils::write_yaml` from invented tasks (F-2 decoder fixtures, PROVENANCE.md beside them)",
+      "kind": "task",
+      "readers": {
+        "shared": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_rich",
+            "title": "Plain",
+            "description": "A tiny inert task.",
+            "status": "in_progress",
+            "priority": 2,
+            "assignee": "agt_example",
+            "labels": [
+              "autonomous",
+              "p1"
+            ],
+            "depends_on": [
+              "tsk_plain",
+              "tsk_tricky"
+            ],
+            "created_at": "2025-01-01T00:00:00.000Z",
+            "updated_at": "2025-01-01T00:00:00.000Z",
+            "attempts": 0,
+            "max_attempts": 3,
+            "workspace_mode": "worktree",
+            "scope": [
+              "src/**",
+              "docs/*.md"
+            ],
+            "feedback": "Needs a second look.",
+            "goalId": "goal_example",
+            "attachments": [
+              "notes.txt"
+            ]
+          }
+        },
+        "strict": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_rich",
+            "title": "Plain",
+            "description": "A tiny inert task.",
+            "status": "in_progress",
+            "priority": 2,
+            "assignee": "agt_example",
+            "labels": [
+              "autonomous",
+              "p1"
+            ],
+            "depends_on": [
+              "tsk_plain",
+              "tsk_tricky"
+            ],
+            "created_at": "2025-01-01T00:00:00.000Z",
+            "updated_at": "2025-01-01T00:00:00.000Z",
+            "attempts": 0,
+            "max_attempts": 3,
+            "workspace_mode": "worktree",
+            "scope": [
+              "src/**",
+              "docs/*.md"
+            ],
+            "feedback": "Needs a second look.",
+            "goalId": "goal_example",
+            "attachments": [
+              "notes.txt"
+            ]
+          }
+        },
+        "organization": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_rich",
+            "title": "Plain",
+            "description": "A tiny inert task.",
+            "status": "in_progress",
+            "priority": 2,
+            "assignee": "agt_example",
+            "labels": [
+              "autonomous",
+              "p1"
+            ],
+            "depends_on": [
+              "tsk_plain",
+              "tsk_tricky"
+            ],
+            "created_at": "2025-01-01T00:00:00.000Z",
+            "updated_at": "2025-01-01T00:00:00.000Z",
+            "attempts": 0,
+            "max_attempts": 3,
+            "workspace_mode": "worktree",
+            "scope": [
+              "src/**",
+              "docs/*.md"
+            ],
+            "feedback": "Needs a second look.",
+            "goalId": "goal_example",
+            "attachments": [
+              "notes.txt"
+            ]
+          }
+        },
+        "importer": {
+          "outcome": "accepted"
+        }
+      },
+      "typed": {
+        "id": "tsk_rich",
+        "title": "Plain",
+        "description": "A tiny inert task.",
+        "status": "in_progress",
+        "priority": 2,
+        "assignee": "agt_example",
+        "labels": [
+          "autonomous",
+          "p1"
+        ],
+        "depends_on": [
+          "tsk_plain",
+          "tsk_tricky"
+        ],
+        "created_at": "2025-01-01T00:00:00.000Z",
+        "updated_at": "2025-01-01T00:00:00.000Z",
+        "attempts": 0,
+        "max_attempts": 3,
+        "workspace_mode": "worktree",
+        "scope": [
+          "src/**",
+          "docs/*.md"
+        ],
+        "feedback": "Needs a second look.",
+        "goalId": "goal_example",
+        "attachments": [
+          "notes.txt"
+        ]
+      }
+    },
+    "crates/orch-infra/tests/fixtures/f2_decoder/tsk_tricky.yml": {
+      "sha256": "b5d3fccb8224c16c97feb9051bf58ca0bc860ab17659badac12821169d4b1517",
+      "bytes": 775,
+      "origin": "repository writer `fs_utils::write_yaml` from invented tasks (F-2 decoder fixtures, PROVENANCE.md beside them)",
+      "kind": "task",
+      "readers": {
+        "shared": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_tricky",
+            "title": "yes: no # not a comment",
+            "description": "line one\n  indented: 'single' \"double\"\n2025-01-01\n0x1F\n~\nnaïve – ✓ 😀\nlong words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words ",
+            "status": "todo",
+            "priority": 2,
+            "labels": [
+              "yes",
+              "null",
+              "1e3",
+              "a: b"
+            ],
+            "depends_on": [],
+            "created_at": "2025-01-01T00:00:00.000Z",
+            "updated_at": "2025-01-01T00:00:00.000Z",
+            "attempts": 0,
+            "max_attempts": 3
+          }
+        },
+        "strict": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_tricky",
+            "title": "yes: no # not a comment",
+            "description": "line one\n  indented: 'single' \"double\"\n2025-01-01\n0x1F\n~\nnaïve – ✓ 😀\nlong words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words ",
+            "status": "todo",
+            "priority": 2,
+            "labels": [
+              "yes",
+              "null",
+              "1e3",
+              "a: b"
+            ],
+            "depends_on": [],
+            "created_at": "2025-01-01T00:00:00.000Z",
+            "updated_at": "2025-01-01T00:00:00.000Z",
+            "attempts": 0,
+            "max_attempts": 3
+          }
+        },
+        "organization": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_tricky",
+            "title": "yes: no # not a comment",
+            "description": "line one\n  indented: 'single' \"double\"\n2025-01-01\n0x1F\n~\nnaïve – ✓ 😀\nlong words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words ",
+            "status": "todo",
+            "priority": 2,
+            "labels": [
+              "yes",
+              "null",
+              "1e3",
+              "a: b"
+            ],
+            "depends_on": [],
+            "created_at": "2025-01-01T00:00:00.000Z",
+            "updated_at": "2025-01-01T00:00:00.000Z",
+            "attempts": 0,
+            "max_attempts": 3
+          }
+        },
+        "importer": {
+          "outcome": "accepted"
+        }
+      },
+      "typed": {
+        "id": "tsk_tricky",
+        "title": "yes: no # not a comment",
+        "description": "line one\n  indented: 'single' \"double\"\n2025-01-01\n0x1F\n~\nnaïve – ✓ 😀\nlong words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words ",
+        "status": "todo",
+        "priority": 2,
+        "labels": [
+          "yes",
+          "null",
+          "1e3",
+          "a: b"
+        ],
+        "depends_on": [],
+        "created_at": "2025-01-01T00:00:00.000Z",
+        "updated_at": "2025-01-01T00:00:00.000Z",
+        "attempts": 0,
+        "max_attempts": 3
+      }
+    },
+    "examples/org-templates/mutations/agent-update.yaml": {
+      "sha256": "69a460bcd7a58d4c9b84cd6fb6c8e8b3a0d039b3801dd1e6eb589022e269730e",
+      "bytes": 189,
+      "origin": "shipped organization-template and mutation examples",
+      "kind": "template",
+      "readers": {
+        "shared": {
+          "outcome": "value",
+          "value": {
+            "name": "reviewer",
+            "description": "Reviews the diff and reports findings",
+            "adapter": "codex",
+            "rules": [
+              "house-style"
+            ],
+            "role": "Code reviewer. Read the diff and report each finding with its file and line.\n"
+          }
+        },
+        "strict": {
+          "outcome": "value",
+          "value": {
+            "name": "reviewer",
+            "description": "Reviews the diff and reports findings",
+            "adapter": "codex",
+            "rules": [
+              "house-style"
+            ],
+            "role": "Code reviewer. Read the diff and report each finding with its file and line.\n"
+          }
+        },
+        "organization": {
+          "outcome": "value",
+          "value": {
+            "name": "reviewer",
+            "description": "Reviews the diff and reports findings",
+            "adapter": "codex",
+            "rules": [
+              "house-style"
+            ],
+            "role": "Code reviewer. Read the diff and report each finding with its file and line.\n"
+          }
+        },
+        "importer": {
+          "outcome": "not_applicable"
+        }
+      },
+      "typed": null
+    },
+    "examples/org-templates/mutations/org-patch.yaml": {
+      "sha256": "3285c7a941a881f52e162cd19149067781c6e408c86bf0380f86276cb1506587",
+      "bytes": 87,
+      "origin": "shipped organization-template and mutation examples",
+      "kind": "template",
+      "readers": {
+        "shared": {
+          "outcome": "value",
+          "value": {
+            "description": "A two-agent review team",
+            "defaults": {
+              "max_turns": 80,
+              "approval_policy": null
+            }
+          }
+        },
+        "strict": {
+          "outcome": "value",
+          "value": {
+            "description": "A two-agent review team",
+            "defaults": {
+              "max_turns": 80,
+              "approval_policy": null
+            }
+          }
+        },
+        "organization": {
+          "outcome": "refused",
+          "rule": null,
+          "limit": null
+        },
+        "importer": {
+          "outcome": "not_applicable"
+        }
+      },
+      "typed": null
+    },
+    "examples/org-templates/review-pair/agents/lead.yml": {
+      "sha256": "7d57f5d53af500b19cf80a4d14fce3ec1f69b405ea377fed45cecfd22239ce37",
+      "bytes": 217,
+      "origin": "shipped organization-template and mutation examples",
+      "kind": "template",
+      "readers": {
+        "shared": {
+          "outcome": "value",
+          "value": {
+            "name": "lead",
+            "description": "Plans the work and delegates it",
+            "skills": [
+              "review"
+            ],
+            "role": "Team lead. Break the goal into tasks and assign each one by role.\nFollow .claude/agent-rules/house-style.md when you write reports.\n"
+          }
+        },
+        "strict": {
+          "outcome": "value",
+          "value": {
+            "name": "lead",
+            "description": "Plans the work and delegates it",
+            "skills": [
+              "review"
+            ],
+            "role": "Team lead. Break the goal into tasks and assign each one by role.\nFollow .claude/agent-rules/house-style.md when you write reports.\n"
+          }
+        },
+        "organization": {
+          "outcome": "value",
+          "value": {
+            "name": "lead",
+            "description": "Plans the work and delegates it",
+            "skills": [
+              "review"
+            ],
+            "role": "Team lead. Break the goal into tasks and assign each one by role.\nFollow .claude/agent-rules/house-style.md when you write reports.\n"
+          }
+        },
+        "importer": {
+          "outcome": "not_applicable"
+        }
+      },
+      "typed": null
+    },
+    "examples/org-templates/review-pair/agents/reviewer.yml": {
+      "sha256": "365784240e99ea239259b148ccba45e80ba3a6feb0444572c60e269c52279bfc",
+      "bytes": 216,
+      "origin": "shipped organization-template and mutation examples",
+      "kind": "template",
+      "readers": {
+        "shared": {
+          "outcome": "value",
+          "value": {
+            "name": "reviewer",
+            "description": "Reviews the diff and reports findings",
+            "adapter": "codex",
+            "rules": [
+              "house-style"
+            ],
+            "skills": [],
+            "role": "Code reviewer. Read the diff, run the checks and report each finding with its file and line.\n"
+          }
+        },
+        "strict": {
+          "outcome": "value",
+          "value": {
+            "name": "reviewer",
+            "description": "Reviews the diff and reports findings",
+            "adapter": "codex",
+            "rules": [
+              "house-style"
+            ],
+            "skills": [],
+            "role": "Code reviewer. Read the diff, run the checks and report each finding with its file and line.\n"
+          }
+        },
+        "organization": {
+          "outcome": "value",
+          "value": {
+            "name": "reviewer",
+            "description": "Reviews the diff and reports findings",
+            "adapter": "codex",
+            "rules": [
+              "house-style"
+            ],
+            "skills": [],
+            "role": "Code reviewer. Read the diff, run the checks and report each finding with its file and line.\n"
+          }
+        },
+        "importer": {
+          "outcome": "not_applicable"
+        }
+      },
+      "typed": null
+    },
+    "examples/org-templates/review-pair/org.yml": {
+      "sha256": "ac57b71e599f580e86717273912778acea053e54e2e3e23ab65b59d6e7bb04a8",
+      "bytes": 201,
+      "origin": "shipped organization-template and mutation examples",
+      "kind": "template",
+      "readers": {
+        "shared": {
+          "outcome": "value",
+          "value": {
+            "schema_version": 1,
+            "name": "review-pair",
+            "description": "A lead who plans and a reviewer who checks the diff",
+            "lead": "lead",
+            "rules": [
+              "house-style"
+            ],
+            "defaults": {
+              "adapter": "claude",
+              "approval_policy": "auto",
+              "max_turns": 40
+            }
+          }
+        },
+        "strict": {
+          "outcome": "value",
+          "value": {
+            "schema_version": 1,
+            "name": "review-pair",
+            "description": "A lead who plans and a reviewer who checks the diff",
+            "lead": "lead",
+            "rules": [
+              "house-style"
+            ],
+            "defaults": {
+              "adapter": "claude",
+              "approval_policy": "auto",
+              "max_turns": 40
+            }
+          }
+        },
+        "organization": {
+          "outcome": "value",
+          "value": {
+            "schema_version": 1,
+            "name": "review-pair",
+            "description": "A lead who plans and a reviewer who checks the diff",
+            "lead": "lead",
+            "rules": [
+              "house-style"
+            ],
+            "defaults": {
+              "adapter": "claude",
+              "approval_policy": "auto",
+              "max_turns": 40
+            }
+          }
+        },
+        "importer": {
+          "outcome": "not_applicable"
+        }
+      },
+      "typed": null
+    }
+  },
+  "trees": {}
+}
