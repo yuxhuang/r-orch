@@ -1,0 +1,1 @@
+Directory import explicitly ignores and reports a legacy Run `process_start` member of any JSON type before decoding the Run. Duplicate recognized fields and document budgets remain checked. Full-family import remains unfinished.

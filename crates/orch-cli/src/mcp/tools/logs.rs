@@ -228,6 +228,7 @@ mod tests {
             workspace_path: "workspace".into(),
             prompt: "prompt".into(),
             pid: None,
+            process_start: None,
             error: None,
             error_kind: None,
             tokens: None,
