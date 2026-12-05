@@ -6,7 +6,7 @@
 use super::agent_team_run::{Family as NativeFamily, NativeError, NativeSql};
 use super::retry_message::{MessageReader, Messages};
 use super::task_adapter::{self, TaskCursors};
-use super::task_sql::{TaskSql, writes::TaskWrite};
+use super::task_sql::{self, TaskSql, writes::TaskWrite};
 use super::{FailureSource, FailureState, Result, SqliteError};
 use crate::blob::DiskBlobStore;
 use orch_core::store::{Caller, Entity, Filter, Page, PageRequest, Record, Revision};
@@ -266,6 +266,44 @@ impl<'a, 'conn> EntityWrite<'a, 'conn> {
             Payload::Message(message) => self.messages.update(&message, expected, self.now),
         };
         self.read.observed(result)
+    }
+
+    /// Strict unpublished hydration is private to offline import composition.
+    pub(super) fn import_task_strict(&self, id: &str) -> Result<Option<Record>> {
+        self.ensure_committable()?;
+        self.read.task().import_strict(id)
+    }
+
+    pub(super) fn stage_import_task(
+        &mut self,
+        task: &Task,
+        position: u64,
+        next: Option<u64>,
+        encoding: Option<&str>,
+        check_only: bool,
+        trusted: Option<std::sync::Arc<task_sql::writes::CompiledTaskStage>>,
+    ) -> Result<(
+        u64,
+        String,
+        bool,
+        std::sync::Arc<task_sql::writes::CompiledTaskStage>,
+    )> {
+        self.ensure_committable()?;
+        self.task
+            .stage_import(task, position, next, encoding, check_only, trusted)
+    }
+
+    /// Import-only composition on this already fenced writer transaction.
+    pub(super) fn recover_import_task(
+        &mut self,
+        original: &Task,
+        target: &Task,
+        expected: Revision,
+        reserved: u64,
+    ) -> Result<Record> {
+        self.ensure_committable()?;
+        self.task
+            .recover_import(original, target, expected, reserved)
     }
 
     pub(super) fn delete(&mut self, family: Family, id: &str, expected: Revision) -> Result<()> {

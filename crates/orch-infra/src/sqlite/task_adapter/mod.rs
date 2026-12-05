@@ -88,10 +88,14 @@ pub(super) fn page(
     request: &PageRequest,
 ) -> Result<Page<Record>> {
     task_page::validate_request(filter, request)?;
-    let after = request
+    let decoded = request
         .cursor
         .as_ref()
-        .map(|token| cursors.resume(sql.tx, token, sql.project, filter, request.sort, now_ms))
+        .map(|token| cursors.validate(token, sql.project, filter, request.sort, now_ms))
+        .transpose()?;
+    sql.ensure_visible()?;
+    let after = decoded
+        .map(|token| cursors.resolve(sql.tx, token))
         .transpose()?;
     // The token is resolved; the leaf refuses a request that still carries one.
     let walk = PageRequest {

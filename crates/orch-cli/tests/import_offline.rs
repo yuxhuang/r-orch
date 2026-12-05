@@ -566,15 +566,11 @@ c=sqlite3.connect(sys.argv[1]);c.execute("INSERT INTO templates(project_id,name,
     let output = run(root.path(), &["--resume"]);
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     let after = logical(root.path());
-    // The equal retained empty-name row can advance progress in an earlier
-    // batch. The conflicting batch must add no row or manifest of its own.
+    // Retained rows replay without writes. The conflicting batch must leave
+    // every entity, manifest and progress field, including revision, unchanged.
     assert_eq!(after["templates"], before["templates"]);
     assert_eq!(after["manifest"], before["manifest"]);
-    assert_eq!(after["progress"][0][1], before["progress"][0][1]);
-    assert_eq!(
-        after["progress"][0][2].as_i64().unwrap(),
-        before["progress"][0][2].as_i64().unwrap() + 1
-    );
+    assert_eq!(after["progress"], before["progress"]);
 }
 
 #[test]
