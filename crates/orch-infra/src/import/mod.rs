@@ -3,6 +3,7 @@
 pub(crate) mod document;
 pub(crate) mod event;
 mod legacy_run;
+pub mod memory;
 pub mod preflight;
 mod run_plan;
 mod shape;
