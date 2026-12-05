@@ -3,8 +3,9 @@
 //! indexes, never copies of values. Separate staging and construction budgets bound
 //! unfinished/refused prefixes and every eventual expansion, respectively.
 
-use super::{AnchorNames, BudgetRefusal, YamlLimits};
-use saphyr_parser::{Event, Parser, ScalarStyle};
+use super::Prepared;
+use super::{BudgetRefusal, EventError, YamlLimits};
+use saphyr_parser::{Event, ScalarStyle};
 use serde::de;
 use serde_yaml_ng::value::{Tag, TaggedValue};
 use serde_yaml_ng::{Mapping, Value};
@@ -124,18 +125,17 @@ fn invalid(message: impl fmt::Display) -> serde_yaml_ng::Error {
 
 /// Tokens and their text are moved out of the parser after staging charges.
 /// There is no event replay, reparsing, or expansion in this arena.
-fn arena<'t>(text: &'t str, budget: &Budget<'_>) -> DecodeResult<Vec<Node<'t>>> {
-    let mut names = AnchorNames::new(text);
+fn arena<'t>(prepared: &'t Prepared<'t>, budget: &Budget<'_>) -> DecodeResult<Vec<Node<'t>>> {
     let mut anchors = HashMap::new();
     let mut open: Vec<usize> = Vec::new();
     let mut nodes: Vec<Node<'t>> = Vec::new();
     let mut documents = 0usize;
     let mut aliases = 0usize;
-    for event in Parser::new_from_str(text) {
-        let (event, span) = event.map_err(invalid)?;
-        names
-            .observe(&event, span)
-            .map_err(|fault| budget.refuse(fault.refusal()))?;
+    for event in prepared.checked_events() {
+        let (event, _, _) = event.map_err(|error| match error {
+            EventError::Parser(error) => invalid(error),
+            EventError::Policy(fault) => budget.refuse(fault.refusal()),
+        })?;
         let sequence = matches!(event, Event::SequenceStart(..));
         let (kind, tag, anchor, collection) = match event {
             Event::DocumentStart(_) => {
@@ -393,11 +393,35 @@ pub(super) struct Charged {
     pub(super) tag_bytes: u64,
 }
 
+#[cfg(test)]
 pub(super) fn decode_value(text: &str, limits: &YamlLimits) -> Result<Value, Fault> {
     decode_charged(text, limits).0
 }
 
+// Only raw-source tests use this entry. Production passes the admitted original length
+// separately: LS/PS correction can grow the text and has its own scratch ledger.
+#[cfg(test)]
 pub(super) fn decode_charged(text: &str, limits: &YamlLimits) -> (Result<Value, Fault>, Charged) {
+    decode_source_charged(
+        &Prepared::identity(Cow::Borrowed(super::strip_bom(text).unwrap_or(text))),
+        text.len(),
+        limits,
+    )
+}
+
+pub(super) fn decode_corrected_value(
+    text: &Prepared<'_>,
+    source_bytes: usize,
+    limits: &YamlLimits,
+) -> Result<Value, Fault> {
+    decode_source_charged(text, source_bytes, limits).0
+}
+
+fn decode_source_charged(
+    prepared: &Prepared<'_>,
+    source_bytes: usize,
+    limits: &YamlLimits,
+) -> (Result<Value, Fault>, Charged) {
     let make_budget = || Budget {
         limits,
         nodes: Cell::new(0),
@@ -409,15 +433,15 @@ pub(super) fn decode_charged(text: &str, limits: &YamlLimits) -> (Result<Value, 
     let construction = make_budget();
     let mut constructing = false;
     let result = (|| {
-        if text.len() > limits.source_bytes {
+        if source_bytes > limits.source_bytes {
             return Err(staging.refuse(BudgetRefusal {
                 rule: "bytes",
                 limit: limits.source_bytes as u64,
-                observed: text.len() as u64,
+                observed: source_bytes as u64,
             }));
         }
-        let text = super::strip_bom(text).ok_or_else(|| invalid(super::DOUBLE_BOM))?;
-        let nodes = arena(text, &staging)?;
+        super::strip_bom(prepared.canonical()).ok_or_else(|| invalid(super::DOUBLE_BOM))?;
+        let nodes = arena(prepared, &staging)?;
         constructing = true;
         if nodes.is_empty() {
             construction.node()?;

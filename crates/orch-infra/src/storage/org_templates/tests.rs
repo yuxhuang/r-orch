@@ -863,3 +863,72 @@ async fn a_raw_ls_or_ps_is_read_as_1_0_reads_it_or_refused_by_name() {
         }
     }
 }
+
+#[tokio::test]
+async fn e53_organization_preserves_the_raw_separator_policy_cause() {
+    use orch_core::definition_yaml::{
+        BudgetRefusal, SEPARATOR_REFUSAL, SeparatorLedger, SeparatorTerm,
+    };
+
+    // Existing frozen organization fixture: a policy refusal in the preliminary walk must
+    // retain the shared reader's structured separator cause, without starting that reader.
+    let text = "k0:\n  n0: &x \"\\e\u{2029}a\"\nk1: |+\n    xa:\nk2: &x \"\r\"\n";
+    let path = Path::new("doc.yml");
+    let mut walk = SeparatorLedger::for_source(text.len());
+    let mut read = SeparatorLedger::for_source(text.len());
+    let error = parse_document_scratch(path, text.as_bytes(), &mut walk, &mut read)
+        .await
+        .unwrap_err();
+    let Error::Serde {
+        context,
+        path: got_path,
+        source,
+    } = error
+    else {
+        panic!("expected structured separator refusal, got {error:#}");
+    };
+    assert_eq!(got_path.as_deref(), Some(path));
+    assert_eq!(
+        source.downcast_ref::<BudgetRefusal>(),
+        Some(&BudgetRefusal {
+            rule: "line_break",
+            limit: 0,
+            observed: 1
+        })
+    );
+    assert_eq!(
+        context,
+        format!("doc.yml: {SEPARATOR_REFUSAL}: line_break: limit 0, observed at least 1")
+    );
+    assert_eq!(
+        source.to_string(),
+        "line_break: limit 0, observed at least 1"
+    );
+    assert_eq!(walk.live_of(SeparatorTerm::Output), 0);
+    assert_eq!(read.peak(), 0);
+}
+
+#[tokio::test]
+async fn e51_organization_checks_policy_in_the_preliminary_pass_and_releases_view() {
+    use orch_core::definition_yaml::{SeparatorLedger, SeparatorTerm};
+    for text in [
+        "%TAG !e! tag:example.com,2000:\n---\nk: 'a\nb'\n",
+        "k: &a.b 'a\nb'\n",
+    ] {
+        let mut walk = SeparatorLedger::for_source(text.len());
+        let mut read = SeparatorLedger::for_source(text.len());
+        let error = parse_document_scratch(
+            std::path::Path::new("fixture.yml"),
+            text.as_bytes(),
+            &mut walk,
+            &mut read,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("directive") || error.to_string().contains("anchor_name")
+        );
+        assert_eq!(walk.live_of(SeparatorTerm::Output), 0);
+        assert_eq!(read.peak(), 0, "the shared pass must never be reached");
+    }
+}

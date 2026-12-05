@@ -1,0 +1,950 @@
+//! E50 block-value elision. Compatibility with the 1.0 quoted-scalar reader rules out
+//! a text-only rewrite: preserving several folded breaks can require a longer spelling.
+//! The pinned parser judges the bounded view; policy and emulation always read C.
+use super::line_separators::{self as separators, Ledger, Term};
+use super::{AnchorFault, AnchorNames, BudgetRefusal};
+use saphyr_parser::{Event, Marker, Parser, ScalarStyle, ScanError, Span};
+use std::borrow::Cow;
+
+#[cfg(test)]
+thread_local! { static VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+#[cfg(test)]
+pub(super) fn visits(reset: bool) -> usize {
+    VISITS.with(|n| if reset { n.replace(0) } else { n.get() })
+}
+
+#[cfg(test)]
+thread_local! { static SCALAR_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+#[cfg(test)]
+pub(super) fn scalar_reads(reset: bool) -> usize {
+    SCALAR_READS.with(|n| if reset { n.replace(0) } else { n.get() })
+}
+
+/// A reader keeps parser diagnostics and policy refusals distinct when mapping errors.
+#[derive(Debug)]
+pub enum EventError {
+    Parser(ScanError),
+    Policy(AnchorFault),
+}
+impl std::fmt::Display for EventError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Parser(error) => error.fmt(f),
+            Self::Policy(fault) => fault.fmt(f),
+        }
+    }
+}
+impl std::error::Error for EventError {}
+impl From<ScanError> for EventError {
+    fn from(error: ScanError) -> Self {
+        Self::Parser(error)
+    }
+}
+
+/// Canonical policy text and a private, length-nonincreasing parser view.
+/// Events, spans and diagnostics are in canonical (BOM-stripped, NEL-as-LF) coordinates.
+#[derive(Debug)]
+pub struct Prepared<'t> {
+    canonical: Cow<'t, str>,
+    view: Option<String>,
+    regions: usize,
+    scratch: usize,
+}
+
+impl<'t> Prepared<'t> {
+    pub(super) fn identity(canonical: Cow<'t, str>) -> Self {
+        Self {
+            canonical,
+            view: None,
+            regions: 0,
+            scratch: 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn capacity(&self) -> usize {
+        match &self.canonical {
+            Cow::Owned(s) => s.capacity(),
+            Cow::Borrowed(_) => 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn owns_canonical(&self) -> bool {
+        matches!(self.canonical, Cow::Owned(_))
+    }
+
+    pub fn canonical(&self) -> &str {
+        &self.canonical
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_repairs(&self) -> bool {
+        self.regions != 0
+    }
+
+    pub(super) fn view_capacity(&self) -> usize {
+        self.view.as_ref().map_or(0, String::capacity)
+    }
+
+    pub(super) fn parser_text(&self) -> &str {
+        self.view.as_deref().unwrap_or(&self.canonical)
+    }
+
+    pub(super) fn into_owned(
+        self,
+        ledger: &mut Ledger,
+    ) -> Result<Prepared<'static>, BudgetRefusal> {
+        let canonical = match self.canonical {
+            Cow::Owned(s) => {
+                ledger.release(Term::Canonical, s.capacity());
+                ledger.charge(Term::Output, s.capacity())?;
+                s
+            }
+            Cow::Borrowed(s) => {
+                ledger.charge(Term::Output, s.len())?;
+                s.to_owned()
+            }
+        };
+        Ok(Prepared {
+            canonical: Cow::Owned(canonical),
+            view: self.view,
+            regions: self.regions,
+            scratch: self.scratch,
+        })
+    }
+
+    /// Reserve before making a parser or emulating any scalar. A single reserved scalar
+    /// workspace is reused across the pass; consumers must drop a yielded value before
+    /// doing a separate emulation. Retained decoded values belong to construction's ledger.
+    pub(super) fn charge_events(&self, ledger: &mut Ledger) -> Result<(), BudgetRefusal> {
+        ledger.hold(
+            Term::Parser,
+            separators::parser_bytes(self.parser_text().len()),
+        )?;
+        if self.regions != 0 {
+            ledger.hold(Term::Frames, separators::FRAMES_MAX.div_ceil(4))?;
+            ledger.hold(Term::Scalar, self.scratch.max(ledger.live_of(Term::Scalar)))?;
+        }
+        Ok(())
+    }
+
+    /// Admit every event with AnchorNames before repairing its value or yielding it.
+    /// Each item includes whether a private placeholder supplied this scalar's value.
+    /// Neither the private view nor its coordinates leave this adapter. Policy refusal
+    /// ends the stream without requesting a subsequent dependency event.
+    pub fn checked_events(
+        &self,
+    ) -> impl Iterator<Item = Result<(Event<'_>, Span, bool), EventError>> {
+        self.event_stream(true)
+    }
+
+    /// Projection-only events, retaining the original parser diagnostic interface.
+    /// Readers must use checked_events(), whose policy precedes repair decoding.
+    pub fn events(&self) -> impl Iterator<Item = Result<(Event<'_>, Span, bool), ScanError>> {
+        self.event_stream(false).map(|item| {
+            item.map_err(|error| match error {
+                EventError::Parser(error) => error,
+                EventError::Policy(_) => unreachable!("no policy in projection-only tests"),
+            })
+        })
+    }
+
+    fn event_stream(
+        &self,
+        policy: bool,
+    ) -> Events<'_, impl Iterator<Item = Result<(Event<'_>, Span), ScanError>>> {
+        let mut locator = Locator::new(self.canonical());
+        let next = if self.regions == 0 {
+            None
+        } else {
+            locator.next()
+        };
+        Events {
+            prepared: self,
+            names: policy.then(|| AnchorNames::new(self.canonical())),
+            parser: Parser::new_from_str(self.parser_text()),
+            locator,
+            next,
+            projection: Projection::default(),
+            roles: [0; separators::FRAMES_MAX.div_ceil(4)],
+            depth: 0,
+            flow_base: None,
+            seen: 0,
+            last: 0,
+            done: false,
+        }
+    }
+}
+
+impl AsRef<str> for Prepared<'_> {
+    fn as_ref(&self) -> &str {
+        self.canonical()
+    }
+}
+
+/// A position in C. CRLF advances one line and two character indexes, as at the pin.
+#[derive(Clone, Copy, Debug, Default)]
+struct Position {
+    byte: usize,
+    chars: usize,
+    line: usize,
+    col: usize,
+    cr: bool,
+}
+impl Position {
+    fn marker(self) -> Marker {
+        Marker::new(self.chars, self.line + 1, self.col)
+    }
+    fn step(&mut self, c: char) {
+        #[cfg(test)]
+        VISITS.with(|n| n.set(n.get() + 1));
+        self.byte += c.len_utf8();
+        self.chars += 1;
+        match c {
+            '\r' => {
+                self.line += 1;
+                self.col = 0;
+            }
+            '\n' => {
+                if !self.cr {
+                    self.line += 1;
+                }
+                self.col = 0;
+            }
+            _ => self.col += 1,
+        }
+        self.cr = c == '\r';
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Region {
+    start: Position,
+    end: Position,
+    single: bool,
+}
+
+fn blank(c: char) -> bool {
+    matches!(c, ' ' | '\t')
+}
+fn br(c: char) -> bool {
+    matches!(c, '\r' | '\n')
+}
+fn boundary(c: Option<char>) -> bool {
+    c.is_none_or(|c| blank(c) || br(c))
+}
+
+/// A monotone lexical cursor. Quoted and block payloads, comments, properties, directives
+/// and plain continuations are consumed as units. No scan starts again at an ancestor.
+/// The event adapter independently certifies the mapping-value role and flow exclusion.
+struct Locator<'t> {
+    text: &'t str,
+    pos: Position,
+    flow: usize,
+    value: bool,
+    node: bool,
+    indent: usize,
+    line_start: bool,
+    key_col: Option<usize>,
+}
+impl<'t> Locator<'t> {
+    fn new(text: &'t str) -> Self {
+        Self {
+            text,
+            pos: Position::default(),
+            flow: 0,
+            value: false,
+            node: true,
+            indent: 0,
+            line_start: true,
+            key_col: None,
+        }
+    }
+    fn rest(&self) -> &'t str {
+        &self.text[self.pos.byte..]
+    }
+    fn peek(&self) -> Option<char> {
+        self.rest().chars().next()
+    }
+    fn bump(&mut self) -> Option<char> {
+        let c = self.peek()?;
+        self.pos.step(c);
+        Some(c)
+    }
+    fn line(&mut self) {
+        while self.peek().is_some_and(|c| !br(c)) {
+            self.bump();
+        }
+    }
+    fn property(&mut self) {
+        let tag = self.bump() == Some('!');
+        if tag && self.peek() == Some('<') {
+            while let Some(c) = self.bump() {
+                if c == '>' || br(c) {
+                    break;
+                }
+            }
+        } else {
+            while self
+                .peek()
+                .is_some_and(|c| !blank(c) && !br(c) && !super::is_flow_indicator(c))
+            {
+                self.bump();
+            }
+        }
+    }
+    fn quoted(&mut self, single: bool) -> Option<(Position, bool, bool)> {
+        self.bump();
+        let mut zero = false;
+        let mut valid = true;
+        let mut legacy_zero = false;
+        loop {
+            let c = self.peek()?;
+            if self.pos.col == 0 && !blank(c) && !br(c) {
+                zero = true;
+            }
+            if legacy_zero
+                && (self.rest().starts_with("---") || self.rest().starts_with("..."))
+                && boundary(self.rest().chars().nth(3))
+            {
+                valid = false;
+            }
+
+            valid &= super::source_printable(c);
+            if c == if single { '\'' } else { '"' } {
+                self.bump();
+                if single && self.peek() == Some('\'') {
+                    self.bump();
+                    legacy_zero = false;
+                    continue;
+                }
+                return Some((self.pos, zero, valid));
+            }
+            if !single && c == '\\' {
+                self.bump();
+                let escaped = self.bump()?;
+                legacy_zero = br(escaped);
+                if matches!(escaped, '\u{2028}' | '\u{2029}') {
+                    valid = false;
+                }
+                if matches!(escaped, 'x' | 'u' | 'U') {
+                    let mut code = 0u32;
+                    for _ in 0..match escaped {
+                        'x' => 2,
+                        'u' => 4,
+                        _ => 8,
+                    } {
+                        let Some(digit) = self.peek().and_then(|c| c.to_digit(16)) else {
+                            valid = false;
+                            break;
+                        };
+                        self.bump();
+                        code = code.saturating_mul(16).saturating_add(digit);
+                    }
+                    valid &= char::from_u32(code).is_some();
+                } else if !matches!(
+                    escaped,
+                    '0' | 'a'
+                        | 'b'
+                        | 't'
+                        | '\t'
+                        | 'n'
+                        | 'v'
+                        | 'f'
+                        | 'r'
+                        | 'e'
+                        | ' '
+                        | '"'
+                        | '/'
+                        | '\\'
+                        | 'N'
+                        | '_'
+                        | 'L'
+                        | 'P'
+                        | '\r'
+                        | '\n'
+                ) {
+                    valid = false;
+                }
+            } else {
+                self.bump();
+                legacy_zero = br(c) || matches!(c, '\u{2028}' | '\u{2029}');
+            }
+        }
+    }
+    fn block(&mut self) {
+        let base = self.indent;
+        self.bump();
+        let explicit = self
+            .rest()
+            .chars()
+            .take(2)
+            .find_map(|c| c.to_digit(10))
+            .map(|d| base + d as usize);
+        self.line();
+        let mut floor = explicit;
+        while self.peek().is_some() {
+            self.bump();
+            if self.pos.cr && self.peek() == Some('\n') {
+                self.bump();
+            }
+            let begin = self.pos;
+            while self.peek() == Some(' ') {
+                self.bump();
+            }
+            if self.peek().is_none_or(br) {
+                continue;
+            }
+            let col = self.pos.col;
+            let required = *floor.get_or_insert(col.max(base + 1));
+            if col < required {
+                self.pos = begin;
+                self.line_start = true;
+                return;
+            }
+            self.line();
+        }
+    }
+    fn plain(&mut self) {
+        let base = self.indent;
+        loop {
+            let Some(c) = self.peek() else {
+                return;
+            };
+            if (c == ':' && boundary(self.rest().chars().nth(1)))
+                || (self.flow > 0 && super::is_flow_indicator(c))
+            {
+                return;
+            }
+            if c == '#' && self.pos.byte > 0 && self.text[..self.pos.byte].ends_with([' ', '\t']) {
+                return;
+            }
+            if br(c) {
+                self.bump();
+                if self.pos.cr && self.peek() == Some('\n') {
+                    self.bump();
+                }
+                let begin = self.pos;
+                while self.peek() == Some(' ') {
+                    self.bump();
+                }
+                if self.peek().is_none_or(br) {
+                    continue;
+                }
+                if self.peek() == Some('#') {
+                    self.line();
+                    continue;
+                }
+                if self.flow == 0 && self.pos.col <= base {
+                    self.pos = begin;
+                    self.line_start = true;
+                    return;
+                }
+            } else {
+                self.bump();
+            }
+        }
+    }
+}
+impl Iterator for Locator<'_> {
+    type Item = Region;
+    fn next(&mut self) -> Option<Region> {
+        while let Some(c) = self.peek() {
+            if self.line_start {
+                while self.peek() == Some(' ') {
+                    self.bump();
+                }
+                self.indent = self.pos.col;
+                self.line_start = false;
+                self.node = true;
+                self.key_col = None;
+                continue;
+            }
+            match c {
+                ' ' | '\t' => {
+                    self.bump();
+                }
+                '\r' | '\n' => {
+                    self.bump();
+                    self.line_start = true;
+                }
+                '#' => self.line(),
+                '%' if self.pos.col == 0 => self.line(),
+                '&' | '!' if self.node => self.property(),
+                '\'' | '"' if self.node => {
+                    if !self.value && self.flow == 0 {
+                        self.key_col = Some(self.pos.col);
+                    }
+                    let start = self.pos;
+                    let single = c == '\'';
+                    let eligible = self.value && self.flow == 0 && start.col >= 1;
+                    let scanned = self.quoted(single);
+                    self.node = false;
+                    self.value = false;
+                    let (end, zero, valid) = scanned?;
+                    let colon = self.rest().trim_start_matches(blank).starts_with(':');
+                    if eligible && zero && valid && !colon {
+                        return Some(Region { start, end, single });
+                    }
+                }
+                '[' | '{' => {
+                    if self.node && !self.value && self.flow == 0 {
+                        self.key_col = Some(self.pos.col);
+                    }
+                    self.bump();
+                    self.flow += 1;
+                    self.node = true;
+                    self.value = false;
+                }
+                ']' | '}' => {
+                    self.bump();
+                    self.flow = self.flow.saturating_sub(1);
+                    self.node = false;
+                    self.value = false;
+                }
+                ',' if self.flow > 0 => {
+                    self.bump();
+                    self.node = true;
+                    self.value = false;
+                }
+                ':' if self.flow > 0 || boundary(self.rest().chars().nth(1)) => {
+                    if self.flow == 0 {
+                        self.indent = self.key_col.take().unwrap_or(self.indent);
+                    }
+                    self.bump();
+                    self.node = true;
+                    self.value = true;
+                }
+                '-' | '?' if self.node && boundary(self.rest().chars().nth(1)) => {
+                    self.indent = self.pos.col;
+                    self.bump();
+                    self.node = true;
+                    self.value = false;
+                }
+                '|' | '>' if self.node => {
+                    self.block();
+                    self.node = true;
+                    self.value = false;
+                }
+                _ => {
+                    if self.node && !self.value && self.flow == 0 {
+                        self.key_col = Some(self.pos.col);
+                    }
+                    self.node = false;
+                    self.value = false;
+                    let before = self.pos.byte;
+                    self.plain();
+                    if before == self.pos.byte {
+                        self.bump();
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Emit D1's subsequence, with the C position at each emitted character. Only line
+/// breaks, indentation and one stand-in per kept line survive. Segments are disjoint.
+fn render(text: &str, r: Region, mut put: impl FnMut(char, Position)) -> Position {
+    let quote = if r.single { '\'' } else { '"' };
+    put(quote, r.start);
+    let mut at = r.start;
+    at.step(quote);
+    let mut closed = false;
+    while at.byte < r.end.byte {
+        // Skip the content of this physical line, then take its break.
+        while at.byte < r.end.byte
+            && !br(text[at.byte..]
+                .chars()
+                .next()
+                .expect("inside a delimited scalar"))
+        {
+            at.step(
+                text[at.byte..]
+                    .chars()
+                    .next()
+                    .expect("inside a delimited scalar"),
+            );
+        }
+        if at.byte == r.end.byte {
+            break;
+        }
+        let break_at = at;
+        let first = text[at.byte..]
+            .chars()
+            .next()
+            .expect("inside a delimited scalar");
+        at.step(first);
+        if first == '\r' && text[at.byte..].starts_with('\n') {
+            at.step('\n');
+        }
+        let mut tab = false;
+        while at.byte < r.end.byte && text[at.byte..].chars().next().is_some_and(blank) {
+            let c = text[at.byte..]
+                .chars()
+                .next()
+                .expect("inside a delimited scalar");
+            tab |= c == '\t';
+            at.step(c);
+        }
+        let first_content = at;
+        let mut end = at;
+        while end.byte < r.end.byte
+            && !br(text[end.byte..]
+                .chars()
+                .next()
+                .expect("inside a delimited scalar"))
+        {
+            end.step(
+                text[end.byte..]
+                    .chars()
+                    .next()
+                    .expect("inside a delimited scalar"),
+            );
+        }
+        let is_close_line = end.byte == r.end.byte;
+        let has_content = first_content.byte < end.byte;
+        if (has_content && first_content.col > 0) || (!has_content && tab) {
+            let mut p = break_at;
+            while p.byte < first_content.byte {
+                let c = text[p.byte..]
+                    .chars()
+                    .next()
+                    .expect("inside a delimited scalar");
+                put(c, p);
+                p.step(c);
+            }
+            if has_content {
+                let close_only = first_content.chars + 1 == r.end.chars;
+                if !close_only {
+                    put('x', first_content);
+                }
+                if is_close_line {
+                    let mut q = r.end;
+                    q.byte -= 1;
+                    q.chars -= 1;
+                    q.col -= 1;
+                    put(quote, q);
+                    closed = true;
+                }
+            }
+        }
+        // Keep the next loop at the end of this line so no content is scanned twice.
+        at = end;
+    }
+    if !closed {
+        let mut q = r.end;
+        q.byte -= 1;
+        q.chars -= 1;
+        q.col -= 1;
+        put(quote, q);
+    }
+    r.end
+}
+
+/// Measure and fill run identical lexical transitions. No edit or projection vector is retained.
+pub(super) fn prepare<'t>(
+    canonical: Cow<'t, str>,
+    ledger: &mut Ledger,
+) -> Result<Prepared<'t>, BudgetRefusal> {
+    let mut length = canonical.len();
+    let mut regions = 0;
+    let mut scratch = 0;
+    for r in Locator::new(&canonical) {
+        let window =
+            separators::window(&canonical, r.start.byte, r.end.byte).ok_or_else(mismatch_budget)?;
+        let bytes = separators::scalar_bytes(window.len(), true);
+        // Only measure the future scratch here. Decoding waits until the carrying
+        // event has passed AnchorNames; preparation must not decode a refused prefix.
+        scratch = scratch.max(bytes);
+        let mut kept = 0;
+        render(&canonical, r, |c, _| kept += c.len_utf8());
+        length = length
+            .checked_sub(r.end.byte - r.start.byte)
+            .and_then(|n| n.checked_add(kept))
+            .ok_or_else(mismatch_budget)?;
+        regions += 1;
+    }
+    if regions == 0 {
+        return Ok(Prepared::identity(canonical));
+    }
+    if length > canonical.len() {
+        return Err(mismatch_budget());
+    }
+    ledger.charge(Term::Output, length)?;
+    let mut view = String::with_capacity(length);
+    let mut copied = 0;
+    for r in Locator::new(&canonical) {
+        view.push_str(&canonical[copied..r.start.byte]);
+        render(&canonical, r, |c, _| view.push(c));
+        copied = r.end.byte;
+    }
+    view.push_str(&canonical[copied..]);
+    if view.len() != length || view.capacity() != length {
+        return Err(mismatch_budget());
+    }
+    Ok(Prepared {
+        canonical,
+        view: Some(view),
+        regions,
+        scratch,
+    })
+}
+fn mismatch_budget() -> BudgetRefusal {
+    BudgetRefusal {
+        rule: "parse",
+        limit: 0,
+        observed: 0,
+    }
+}
+fn mismatch(at: Marker) -> ScanError {
+    ScanError::new_str(at, "invalid indentation in quoted scalar")
+}
+
+#[derive(Default, Clone, Copy)]
+struct Projection {
+    bytes: usize,
+    chars: usize,
+    lines: usize,
+    shift: isize,
+    line: usize,
+}
+impl Projection {
+    fn marker(self, at: Marker) -> Marker {
+        Marker::new(
+            at.index() + self.chars,
+            at.line() + self.lines,
+            if at.line() == self.line {
+                at.col().saturating_add_signed(self.shift)
+            } else {
+                at.col()
+            },
+        )
+    }
+    fn region_end(&mut self, r: Region, end: Position) {
+        self.bytes = r.end.byte - end.byte;
+        self.chars = r.end.chars - end.chars;
+        self.lines = r.end.line + 1 - (end.line + 1);
+        self.shift = r.end.col as isize - end.col as isize;
+        self.line = end.line + 1;
+    }
+}
+
+/// Adapter for a prepared document. The packed role stack is bounded and inline;
+/// each frame is pushed/popped once and no operation walks open ancestors.
+struct Events<'t, I> {
+    prepared: &'t Prepared<'t>,
+    parser: I,
+    names: Option<AnchorNames<'t>>,
+    locator: Locator<'t>,
+    next: Option<Region>,
+    projection: Projection,
+    roles: [u8; separators::FRAMES_MAX.div_ceil(4)],
+    depth: usize,
+    flow_base: Option<usize>,
+    seen: usize,
+    last: usize,
+    done: bool,
+}
+impl<I> Events<'_, I> {
+    fn role(&self) -> u8 {
+        if self.depth == 0 {
+            0
+        } else {
+            (self.roles[(self.depth - 1) / 4] >> (((self.depth - 1) % 4) * 2)) & 3
+        }
+    }
+    fn set_role(&mut self, i: usize, role: u8) {
+        let shift = (i % 4) * 2;
+        self.roles[i / 4] = (self.roles[i / 4] & !(3 << shift)) | (role << shift);
+    }
+    fn child(&mut self) {
+        if self.depth != 0 {
+            let role = self.role();
+            if role >= 2 {
+                self.set_role(self.depth - 1, role ^ 1);
+            }
+        }
+    }
+    fn region_view_end(&self, r: Region, start: Marker) -> Position {
+        let mut end = Position {
+            byte: r.start.byte - self.projection.bytes,
+            chars: start.index(),
+            line: start.line() - 1,
+            col: start.col(),
+            ..Position::default()
+        };
+        render(self.prepared.canonical(), r, |c, _| end.step(c));
+        end
+    }
+    fn matches_view(&self, r: Region, end: Position) -> bool {
+        let from = r.start.byte - self.projection.bytes;
+        let Some(text) = self.prepared.parser_text().get(from..end.byte) else {
+            return false;
+        };
+        let mut chars = text.chars();
+        let mut equal = true;
+        render(self.prepared.canonical(), r, |c, _| {
+            equal &= chars.next() == Some(c)
+        });
+        equal && chars.next().is_none()
+    }
+    fn error(&mut self, error: ScanError) -> ScanError {
+        let at = *error.marker();
+        while let Some(r) = self.next {
+            let line = r.start.line + 1 - self.projection.lines;
+            let col = if line == self.projection.line {
+                r.start.col.saturating_add_signed(-self.projection.shift)
+            } else {
+                r.start.col
+            };
+            let start = Marker::new(r.start.chars - self.projection.chars, line, col);
+            if at.index() < start.index() {
+                break;
+            }
+            let end = self.region_view_end(r, start);
+            if at.index() < end.chars {
+                let mut index = start.index();
+                let mut mapped = r.start.marker();
+                render(self.prepared.canonical(), r, |_, p| {
+                    if index == at.index() {
+                        mapped = p.marker();
+                    }
+                    index += 1;
+                });
+                return ScanError::new_str(mapped, error.info());
+            }
+            self.projection.region_end(r, end);
+            self.next = self.locator.next();
+        }
+        ScanError::new_str(self.projection.marker(at), error.info())
+    }
+}
+impl<'t, I: Iterator<Item = Result<(Event<'t>, Span), ScanError>>> Iterator for Events<'t, I> {
+    type Item = Result<(Event<'t>, Span, bool), EventError>;
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        let item = self.parser.next()?;
+        let (mut event, span) = match item {
+            Ok(item) => item,
+            Err(e) => {
+                self.done = true;
+                return Some(Err(self.error(e).into()));
+            }
+        };
+        let start = self.projection.marker(span.start);
+        // Project the placeholder's end without decoding it. Policy reads canonical
+        // coordinates, and must run before any repaired decoded value is allocated.
+        let policy_end = self
+            .next
+            .filter(|r| r.start.chars == start.index() && matches!(event, Event::Scalar(..)))
+            .map_or_else(|| self.projection.marker(span.end), |r| r.end.marker());
+        if let Some(names) = &mut self.names
+            && let Err(fault) = names.observe(&event, Span::new(start, policy_end))
+        {
+            self.done = true;
+            return Some(Err(EventError::Policy(fault)));
+        }
+        if self.prepared.regions == 0 {
+            return Some(Ok((event, span, false)));
+        }
+        let mut repaired = false;
+        if let Some(r) = self.next.filter(|r| r.start.chars <= start.index()) {
+            let valid =
+                start.index() == r.start.chars && self.flow_base.is_none() && self.role() == 3;
+            let expected = if r.single {
+                ScalarStyle::SingleQuoted
+            } else {
+                ScalarStyle::DoubleQuoted
+            };
+            let end = self.region_view_end(r, span.start);
+            if let Event::Scalar(value, style, _, _) = &mut event {
+                if !valid
+                    || *style != expected
+                    || span.end.index() < end.chars
+                    || !self.matches_view(r, end)
+                {
+                    self.done = true;
+                    return Some(Err(mismatch(r.start.marker()).into()));
+                }
+                let Some(window) =
+                    separators::window(self.prepared.canonical(), r.start.byte, r.end.byte)
+                else {
+                    self.done = true;
+                    return Some(Err(mismatch(r.start.marker()).into()));
+                };
+                #[cfg(test)]
+                SCALAR_READS.with(|n| n.set(n.get() + 1));
+                let Some(scanned) = separators::flow_scalar(window, r.single) else {
+                    self.done = true;
+                    return Some(Err(mismatch(r.start.marker()).into()));
+                };
+                *value = Cow::Owned(scanned.value);
+                self.projection.region_end(r, end);
+                self.next = self.locator.next();
+                self.seen += 1;
+                repaired = true;
+            } else if !matches!(
+                event,
+                Event::MappingStart(..)
+                    | Event::SequenceStart(..)
+                    | Event::DocumentStart(_)
+                    | Event::StreamStart
+            ) {
+                self.done = true;
+                return Some(Err(mismatch(r.start.marker()).into()));
+            }
+        }
+        let projected = Span::new(start, self.projection.marker(span.end));
+        if self.seen != 0 && start.index() < self.last {
+            self.done = true;
+            return Some(Err(mismatch(start).into()));
+        }
+        self.last = start.index();
+        match &event {
+            Event::MappingStart(..) | Event::SequenceStart(..) => {
+                self.child();
+                if self.depth == separators::FRAMES_MAX {
+                    self.done = true;
+                    return Some(Err(mismatch(start).into()));
+                }
+                if span.start != span.end && self.flow_base.is_none() {
+                    self.flow_base = Some(self.depth);
+                }
+                self.set_role(
+                    self.depth,
+                    if matches!(event, Event::MappingStart(..)) {
+                        2
+                    } else {
+                        0
+                    },
+                );
+                self.depth += 1;
+            }
+            Event::MappingEnd | Event::SequenceEnd => {
+                self.depth = self.depth.saturating_sub(1);
+                if self.flow_base.is_some_and(|d| self.depth <= d) {
+                    self.flow_base = None;
+                }
+            }
+            Event::Scalar(..) | Event::Alias(_) => self.child(),
+            Event::StreamEnd if self.seen != self.prepared.regions => {
+                self.done = true;
+                return Some(Err(mismatch(start).into()));
+            }
+            _ => {}
+        }
+        Some(Ok((event, projected, repaired)))
+    }
+}
+
+impl std::ops::Deref for Prepared<'_> {
+    type Target = str;
+    fn deref(&self) -> &str {
+        self.canonical()
+    }
+}

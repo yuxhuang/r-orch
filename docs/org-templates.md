@@ -52,6 +52,15 @@ list, is an error. Names starting with `.` are skipped entirely, whatever they a
 **YAML.** One document per file, JSON-compatible values only, no explicit tags, duplicate keys rejected, nesting and
 node counts bounded, unknown keys rejected (the error lists the valid ones).
 
+**Proposed reader amendment (not shipped).** Each document will define a given anchor name only once;
+anchor and alias names will use `[0-9A-Za-z_-]+`. Line-initial `%TAG` directives will be refused before
+parsing (LF, CRLF and CR, with one optional initial UTF-8 BOM counted in the source limit). Identity resets
+per document; a second document remains refused. The strict reader will enforce 200,000 constructed nodes,
+4 MiB expanded scalar bytes and depth 64; explicit tags remain forbidden. Preserve the original and migrate
+a copy: rename repeated definitions distinctly, retarget each alias to its intended definition, and check
+the resulting values. Unique permitted anchors, aliases and ordinary merges remain supported within the
+budgets. See [proposed YAML reader guidance](manual/yaml-readers.md) for units, refusals and migration.
+
 ### `org.yml`
 
 ```yaml
