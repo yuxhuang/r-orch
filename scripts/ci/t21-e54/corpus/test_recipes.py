@@ -92,7 +92,7 @@ class Privacy(unittest.TestCase):
                 self.assertEqual(bad, [])
 
     def test_no_recipe_source_or_pinned_row_holds_a_machine_path(self):
-        files = [*RECIPES.glob('*.py'), RECIPES / 'rust_source_pins.tsv', HERE / 'family_identities.tsv',
+        files = [*RECIPES.glob('*.py'), RECIPES / 'rust_source_pins.tsv', HERE / 'family_identities.tsv', HERE / 'controls.tsv',
                  HERE / 'README.md']
         for path in files:
             with self.subTest(path=path.name):
@@ -188,6 +188,20 @@ class SharedDocuments(unittest.TestCase):
         infra = self.ids('infra_lib')
         self.assertEqual((len(infra & self.ids('core_lib')), len((infra & self.ids('e47')) - self.ids('core_lib')),
                           len(infra - earlier), len((self.ids('e48') - earlier) & infra)), (195, 309, 45225, 32))
+
+
+class F2SharedDocuments(unittest.TestCase):
+    def test_the_documents_f2_shares_with_the_earlier_families_leave_the_487_the_capture_assigned_to_it_and_two_no_reader_receives(self):
+        # generate.py orders the families core_lib, e47, infra_lib, e48, f2, tail. Of f2's 530 distinct documents 41 are
+        # earlier families' (25 core_lib, 14 infra_lib, 2 e48); of the other 489 the capture assigns 487 to f2, and the two
+        # 1 MiB + 1 byte budget cases are named by no plan row: generate.py counts and drops them.
+        ids = {family: {hashlib.sha256(data).hexdigest() for _label, data in run(family)} for family in ('core_lib', 'e47', 'infra_lib', 'e48', 'f2')}
+        earlier = ids['core_lib'] | ids['e47'] | ids['infra_lib'] | ids['e48']
+        mine = [(label, len(data)) for label, data in run('f2') if hashlib.sha256(data).hexdigest() not in earlier]
+        dropped = sorted(label for label, size in mine if size == 1_048_577 and
+                         label in ('import_preflight_compat.budgets_and_file_kind#config comment', 'source_budget.each_yaml_budget#1048577 bytes'))
+        self.assertEqual((len(ids['f2'] & earlier), len(ids['f2'] - earlier), dropped),
+                         (41, 489, ['import_preflight_compat.budgets_and_file_kind#config comment', 'source_budget.each_yaml_budget#1048577 bytes']))
 
 
 class E47(unittest.TestCase):
@@ -675,6 +689,558 @@ class InfraLibIsolation(unittest.TestCase):
         self.assertNotEqual(seen[2], pinned()['infra_lib'][2])
 
 
+LIMIT_BYTES, LIMIT_NODES, LIMIT_SCALAR, LIMIT_TAG = 1_048_576, 200_000, 4_194_304, 4_194_304
+
+
+class Measure:
+    """What a YAML budget counts for a document, worked out by hand here for the small subset of YAML the F-2 recipes
+    build: a top-level block mapping or sequence whose values are plain or quoted scalars, `&anchor`s, `*alias`es,
+    `!tag`s, flow sequences and mappings (also `{*d : 0}`), block sequences of scalars and one-level indented mappings.
+    Each node is (nodes, scalar bytes, depth, tag bytes); an alias costs what the anchored node costs. No YAML reader
+    is involved, so a recipe cannot agree with itself."""
+
+    TOKEN = re.compile(r'[^ ,\]}]+')
+    SCALAR = re.compile(r"'([^']*)'|\"((?:[^\"\\]|\\.)*)\"|[^ ,\]}\n]+(?: +[^ ,\]}\n:]+)*")
+
+    def __init__(self, text):
+        self.text, self.at, self.anchors, self.aliases = text, 0, {}, 0
+
+    @staticmethod
+    def collection(children):
+        return (1 + sum(c[0] for c in children), sum(c[1] for c in children),
+                1 + max((c[2] for c in children), default=0), sum(c[3] for c in children))
+
+    @staticmethod
+    def scalar(text, tag=''):
+        return (1, len(text.encode('utf-8')), 0, len(tag))
+
+    def skip(self):
+        while self.text[self.at] == ' ':
+            self.at += 1
+
+    def node(self, source):
+        self.text, self.at = source, 0
+        return self.flow()
+
+    def flow(self):
+        text = self.text
+        self.skip()
+        anchor = tag = None
+        while text[self.at] in '&!':
+            if text.startswith('!<', self.at):
+                end = text.index('>', self.at)
+                tag, self.at = text[self.at + 2:end], end + 1
+            else:
+                end = self.TOKEN.match(text, self.at + 1).end()
+                if text[self.at] == '&':
+                    anchor = text[self.at + 1:end]
+                else:
+                    tag = text[self.at:end]
+                self.at = end
+            self.skip()
+        if text[self.at] == '*':
+            end = self.TOKEN.match(text, self.at + 1).end()
+            name, self.at = text[self.at + 1:end], end
+            self.aliases += 1
+            return self.anchors[name]
+        if text[self.at] in '[{':
+            closer = ']' if text[self.at] == '[' else '}'
+            self.at += 1
+            children = []
+            while True:
+                self.skip()
+                if text[self.at] == closer:
+                    self.at += 1
+                    break
+                children.append(self.flow())
+                self.skip()
+                if text[self.at] in ',:':
+                    self.at += 1
+            found = self.collection(children)
+            if tag:
+                found = (*found[:3], len(tag))
+        else:
+            match = self.SCALAR.match(text, self.at)
+            self.at = match.end()
+            value = match.group(1)
+            if value is None and match.group(2) is not None:
+                value = re.sub(r'\\u([0-9a-fA-F]{4})', lambda m: chr(int(m.group(1), 16)), match.group(2))
+            found = self.scalar(match.group(0) if value is None else value, tag or '')
+        if anchor:
+            self.anchors[anchor] = found
+        return found
+
+    def document(self):
+        lines = self.text.rstrip('\n').split('\n')
+        if lines[0].startswith('- '):
+            return self.collection([self.node(line[2:]) for line in lines])
+        pairs, i = [], 0
+        while i < len(lines):
+            key, _colon, rest = lines[i].partition(':')
+            pairs.append(self.scalar(key))
+            rest = rest[1:]
+            if rest:
+                pairs.append(self.node(rest))
+            else:
+                block = []
+                while i + 1 < len(lines) and lines[i + 1][:1] in ('-', ' '):
+                    i += 1
+                    block.append(lines[i])
+                if block and block[0].startswith('- '):
+                    pairs.append(self.collection([self.node(line[2:]) for line in block]))
+                else:
+                    sub = []
+                    for line in block:
+                        k, _colon, v = line.strip().partition(': ')
+                        sub += [self.scalar(k), self.node(v)]
+                    pairs.append(self.collection(sub))
+            i += 1
+        return self.collection(pairs)
+
+
+def measure(document):
+    """{'bytes', 'nodes', 'scalar_bytes', 'depth', 'aliases', 'tag_bytes'} of one document (bytes or text)."""
+    text = document.decode('utf-8') if isinstance(document, bytes) else document
+    counter = Measure(text)
+    nodes, scalar_bytes, depth, tag_bytes = counter.document()
+    return {'bytes': len(text.encode('utf-8')), 'nodes': nodes, 'scalar_bytes': scalar_bytes, 'depth': depth,
+            'aliases': counter.aliases, 'tag_bytes': tag_bytes}
+
+
+class MeasureOracle(unittest.TestCase):
+    """The hand counter against documents whose budgets are worked out on paper (the Rust tests' own arithmetic)."""
+
+    def test_a_flat_mapping_counts_its_keys_and_values_as_nodes_and_its_depth_as_one(self):
+        self.assertEqual(measure('a: 1\nb: 2\n'), {'bytes': 10, 'nodes': 5, 'scalar_bytes': 4, 'depth': 1, 'aliases': 0, 'tag_bytes': 0})
+
+    def test_an_alias_costs_what_the_anchored_collection_costs_and_is_counted_once_per_use(self):
+        # root 1; keys a, b 2; the sequence 1 + its two scalars 2 = 3; the alias 3.
+        self.assertEqual({k: v for k, v in measure('a: &x [1, 2]\nb: *x\n').items() if k != 'bytes'},
+                         {'nodes': 9, 'scalar_bytes': 6, 'depth': 2, 'aliases': 1, 'tag_bytes': 0})
+
+    def test_a_tag_adds_its_own_spelling_to_the_tag_bytes_and_a_verbatim_tag_only_its_inside(self):
+        self.assertEqual((measure('a: !abc x\n')['tag_bytes'], measure('a: !<t:xy> x\n')['tag_bytes']), (4, 4))
+
+    def test_a_double_quoted_escape_counts_as_the_character_it_decodes_to(self):
+        self.assertEqual(measure('a: "\\u00e9\\u00e9"\n')['scalar_bytes'], 5)
+
+    def test_a_block_sequence_under_a_key_is_one_collection_of_its_items(self):
+        self.assertEqual(measure('k:\n- x\n- x\n')['nodes'], 5)
+
+
+class F2Limits(unittest.TestCase):
+    """Every limit document sits exactly where its label says, counted by `Measure` and not by the recipe's own constants."""
+
+    # (label of f2, dimension, the value the document must measure)
+    EXACT = (
+        ('f2_decoder_contract.source_bytes#1048575', 'bytes', LIMIT_BYTES - 1),
+        ('f2_decoder_contract.source_bytes#1048576', 'bytes', LIMIT_BYTES),
+        ('f2_decoder_contract.source_bytes#1048577', 'bytes', LIMIT_BYTES + 1),
+        ('f2_decoder_contract.expanded_nodes#199999', 'nodes', LIMIT_NODES - 1),
+        ('f2_decoder_contract.expanded_nodes#200000', 'nodes', LIMIT_NODES),
+        ('f2_decoder_contract.expanded_nodes#200001', 'nodes', LIMIT_NODES + 1),
+        ('f2_decoder_contract.mapping_keys_count_as_nodes#99989', 'nodes', LIMIT_NODES - 1),
+        ('f2_decoder_contract.mapping_keys_count_as_nodes#99990', 'nodes', LIMIT_NODES + 1),
+        ('f2_decoder_contract.aliases#63', 'aliases', 63),
+        ('f2_decoder_contract.aliases#64', 'aliases', 64),
+        ('f2_decoder_contract.aliases#65', 'aliases', 65),
+        ('f2_decoder_contract.depth#64', 'depth', 64),
+        ('f2_decoder_contract.depth#65', 'depth', 65),
+        ('f2_decoder_contract.depth#128', 'depth', 128),
+        ('f2_decoder_contract.depth#129', 'depth', 129),
+        ('f2_decoder_contract.expanded_scalar_bytes#4194303', 'scalar_bytes', LIMIT_SCALAR - 1),
+        ('f2_decoder_contract.expanded_scalar_bytes#4194304', 'scalar_bytes', LIMIT_SCALAR),
+        ('f2_decoder_contract.expanded_scalar_bytes#4194305', 'scalar_bytes', LIMIT_SCALAR + 1),
+        ('f2_decoder_contract.expanded_scalar_bytes.multibyte#4194304', 'scalar_bytes', LIMIT_SCALAR),
+        ('f2_decoder_contract.expanded_scalar_bytes.multibyte#4194306', 'scalar_bytes', LIMIT_SCALAR + 2),
+        ('f2_decoder_contract.expanded_scalar_bytes_count_aliased_mapping_keys#4194304', 'scalar_bytes', LIMIT_SCALAR),
+        ('f2_decoder_contract.expanded_scalar_bytes_count_aliased_mapping_keys#4194305', 'scalar_bytes', LIMIT_SCALAR + 1),
+        ('f2_decoder_contract.tag_bytes#at', 'tag_bytes', LIMIT_TAG),
+        ('f2_parity_readers.org_bytes#at', 'bytes', LIMIT_BYTES),
+        ('f2_parity_readers.org_bytes#over', 'bytes', LIMIT_BYTES + 1),
+        ('f2_parity_readers.org_depth#64', 'depth', 64),
+        ('f2_parity_readers.org_depth#65', 'depth', 65),
+        ('f2_parity_readers.org_aliases#64', 'aliases', 64),
+        ('f2_parity_readers.org_aliases#65', 'aliases', 65),
+        ('f2_parity_readers.org_nodes#200000', 'nodes', LIMIT_NODES),
+        ('f2_parity_readers.org_nodes#200001', 'nodes', LIMIT_NODES + 1),
+        ('source_budget.each_yaml_budget#1048576 bytes', 'bytes', LIMIT_BYTES),
+        ('source_budget.each_yaml_budget#1048577 bytes', 'bytes', LIMIT_BYTES + 1),
+        ('source_budget.each_yaml_budget#64 aliases', 'aliases', 64),
+        ('source_budget.each_yaml_budget#65 aliases', 'aliases', 65),
+        ('source_budget.each_yaml_budget#200000 nodes', 'nodes', LIMIT_NODES),
+        ('source_budget.each_yaml_budget#200001 nodes', 'nodes', LIMIT_NODES + 1),
+        ('source_budget.each_yaml_budget#4194304 expanded bytes', 'scalar_bytes', LIMIT_SCALAR),
+        ('source_budget.each_yaml_budget#4194305 expanded bytes', 'scalar_bytes', LIMIT_SCALAR + 1),
+        ('source_budget.each_yaml_budget#expanded depth 64', 'depth', 64),
+        ('source_budget.each_yaml_budget#expanded depth 65', 'depth', 65),
+    )
+
+    @classmethod
+    def setUpClass(cls):
+        cls.docs = dict(run('f2'))
+
+    def test_each_limit_document_measures_exactly_the_size_the_contract_test_puts_it_at(self):
+        for label, dimension, expected in self.EXACT:
+            with self.subTest(label=label):
+                self.assertEqual(measure(self.docs[label])[dimension], expected)
+
+    def test_the_tag_budget_documents_sit_below_at_and_above_the_shared_allowance(self):
+        below, at, over = (measure(self.docs['f2_decoder_contract.tag_bytes#' + name])['tag_bytes'] for name in ('below', 'at', 'over'))
+        self.assertEqual((below < LIMIT_TAG, at == LIMIT_TAG, over > LIMIT_TAG), (True, True, True))
+
+    def test_the_tag_budget_refusal_document_carries_exactly_twice_the_tag_allowance(self):
+        self.assertEqual(measure(self.docs['f2_decoder_contract.a_tag_budget_refusal#0'])['tag_bytes'], 2 * LIMIT_TAG)
+
+    def test_the_alias_bomb_expands_past_the_node_budget_from_under_one_kilobyte(self):
+        bomb = self.docs['f2_decoder_contract.an_alias_bomb#0']
+        self.assertEqual((len(bomb) < 1024, measure(bomb)['nodes'] > 100 * LIMIT_NODES), (True, True))
+
+    def test_the_depth_bomb_opens_far_more_flow_sequences_than_any_depth_limit_and_closes_every_one(self):
+        # 20,000 deep against limits of 64 and 128: a reader that recurses overflows its stack before it can refuse.
+        bomb = self.docs['source_budget.the_depth_bomb#0'].decode('utf-8')
+        self.assertEqual((bomb.count('['), bomb.count(']'), bomb.startswith('[' * 20_000)), (20_000, 20_000, True))
+
+    def test_the_unknown_config_at_its_cap_is_exactly_64_kib(self):
+        self.assertEqual(len(self.docs['import_preflight_compat.unknown_config_is_inert#at']), 65_536)
+
+    def test_the_budget_and_file_kind_document_is_one_byte_over_a_mebibyte(self):
+        self.assertEqual(len(self.docs['import_preflight_compat.budgets_and_file_kind#config comment']), LIMIT_BYTES + 1)
+
+
+class F2Documents(unittest.TestCase):
+    """The structure each f2 test relies on, checked against what the Rust test enumerates rather than the recipe's own code."""
+
+    NONPRINTABLE = ('\u0080', '\u0084', '\u0086', '\u009f', '\ufffe', '\uffff')
+
+    @classmethod
+    def setUpClass(cls):
+        cls.docs = dict(run('f2'))
+        cls.stems = group(run('f2'), pattern=r'#.*')
+
+    def labelled(self, prefix):
+        return {label: doc.decode('utf-8') for label, doc in self.docs.items() if label.startswith(prefix)}
+
+    def test_each_enumerating_test_yields_the_number_of_documents_its_table_has(self):
+        # 15 boundary documents, 8 organization conversions, 3 line endings, 6 written entities, 10 budget cases, 2 big tasks,
+        # 120 BOM matrix rows (5 styles x key/value x single/multi-line x offsets), 41 BOM controls and their 6 unmarked repairs.
+        wanted = {'f2_parity_readers.boundary': 15, 'f2_parity_readers.org_conversion': 8, 'f2_parity_readers.line_endings': 3,
+                  'f2_parity_readers.written': 6, 'source_budget.each_yaml_budget': 10, 'project_with_big_task': 2,
+                  'f2_parity_readers.e50_scalar_bom_matrix': 120, 'f2_parity_readers.e50_bom_controls': 41,
+                  'f2_parity_readers.e50_bom_controls.unmarked': 6, 'f2_parity_readers.every_stream_shape': 55}
+        self.assertEqual({stem: self.stems[stem] for stem in wanted}, wanted)
+
+    def test_the_bom_matrix_has_every_style_in_equal_number_and_each_document_carries_exactly_one_bom(self):
+        matrix = self.labelled('f2_parity_readers.e50_scalar_bom_matrix#')
+        styles = {}
+        for label in matrix:
+            style = label.split('#')[1].split('/')[0]
+            styles[style] = styles.get(style, 0) + 1
+        self.assertEqual((styles, {doc.count('\ufeff') for doc in matrix.values()}),
+                         ({'double': 24, 'single': 24, 'plain': 24, 'literal': 24, 'folded': 24}, {1}))
+
+    def test_the_unmarked_bom_repairs_hold_no_bom_at_all(self):
+        self.assertEqual({doc.count('\ufeff') for doc in self.labelled('f2_parity_readers.e50_bom_controls.unmarked#').values()}, {0})
+
+    def test_each_raw_non_printable_character_appears_once_per_document_in_four_spellings_and_never_in_its_escaped_twin(self):
+        raw = self.labelled('f2_parity_readers.raw_nonprintable#')
+        escaped = self.labelled('f2_parity_readers.raw_nonprintable.escaped#')
+        per_char = {c: sum(doc.count(c) for doc in raw.values()) for c in self.NONPRINTABLE}
+        self.assertEqual((per_char, {sum(doc.count(c) for c in self.NONPRINTABLE) for doc in raw.values()},
+                          sum(doc.count(c) for doc in escaped.values() for c in self.NONPRINTABLE), len(escaped)),
+                         ({c: 4 for c in self.NONPRINTABLE}, {1}, 0, 6))
+
+    def test_the_three_line_ending_documents_are_one_text_written_with_lf_crlf_and_cr(self):
+        endings = self.labelled('f2_parity_readers.line_endings#')
+        texts = {doc.replace('\r\n', '\n').replace('\r', '\n') for doc in endings.values()}
+        lines = endings['f2_parity_readers.line_endings#"\\n"'].count('\n')
+        self.assertEqual((len(texts), sorted((doc.count('\r\n'), doc.count('\r') - doc.count('\r\n')) for doc in endings.values())),
+                         (1, [(0, 0), (0, lines), (lines, 0)]))
+
+    def test_the_written_entities_hold_anchor_and_directive_looking_text_only_inside_a_quoted_or_literal_scalar(self):
+        # The documents exist to show that text such as `&first` and `*first` written by the 1.0 writer creates no alias.
+        bare = re.compile(r'^(?:[^:]+:|\s*-)\s+[&*%]', re.MULTILINE)
+        written = self.labelled('f2_parity_readers.written#')
+        # Every entity but the plain agent (which has no prose) carries the look-alike text.
+        self.assertEqual(({label for label, doc in written.items() if bare.search(doc)}, [label for label, doc in written.items() if '&first' not in doc]),
+                         (set(), ['f2_parity_readers.written#agt_plain.yml']))
+
+    def test_the_big_task_documents_cost_four_bytes_per_label_plus_a_fixed_204_and_nodes_per_label_plus_a_fixed_count(self):
+        small, large = (self.docs['project_with_big_task#%d' % n].decode('utf-8') for n in (1000, 190_000))
+        fixed = measure(small)['nodes'] - 1000
+        self.assertEqual((len(small), len(large), small.count('\n- x'), large.count('\n- x'), measure(large)['nodes'] - 190_000),
+                         (4 * 1000 + 204, 4 * 190_000 + 204, 1000, 190_000, fixed))
+
+    def test_a_big_task_of_190000_labels_is_the_largest_multiple_of_ten_thousand_within_the_node_budget(self):
+        fixed = measure(self.docs['project_with_big_task#1000'])['nodes'] - 1000
+        self.assertEqual((190_000 + fixed <= LIMIT_NODES, 200_000 + fixed <= LIMIT_NODES, 190_000 * 4 + 204 <= LIMIT_BYTES),
+                         (True, False, True))
+
+    def test_the_big_task_is_an_ordinary_task_whose_only_unusual_field_is_its_label_list(self):
+        keys = re.findall(r'^([a-z_]+):', self.docs['project_with_big_task#1000'].decode('utf-8'), re.MULTILINE)
+        self.assertEqual(keys, ['id', 'title', 'status', 'priority', 'labels', 'created_at', 'updated_at', 'attempts', 'max_attempts',
+                                'description'])
+
+
+class F2Emit(unittest.TestCase):
+    """f2's own port of the repository writer (`fs_utils::write_yaml`) against hand-derived libyaml output, and against the
+    same port in `_infra_emit`, which another family already proves."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.f2 = importlib.import_module('f2')
+        cls.infra = importlib.import_module('_infra_emit')
+
+    def one(self, value):
+        return self.f2._f2_to_yaml({'k': value})
+
+    VALUES = ['', '~', 'null', 'true', 'FALSE', '1', '-12', '0x1F', '012', '1.5', '.inf', 'inf', 'hello', 'v1', "it's", 'a: b', 'a #b',
+              ' a', 'a ', '- a', '@x', '*x', '%x', 'a:', '"x"', 'a\nb', 'a\nb\n', 'a\n\n', ' a\nb', 'a\x01b', 'a\tb', 'a\u0085b',
+              '\ufeffa', 'h\u00e9llo \u4e16\u754c', 'w ' * 200 + 'w', '2025-01-01', '2025-01-01T00:00:00Z', '1e3', '1_000', '-0', 'yes',
+              '<<', '&x', '?', '? x', '|', 'a,b', '[a]', '\U0001f600', 'x' * 200, 'a\r\nb', '1:2', 'a\u0080b']
+
+    def test_a_string_that_would_read_back_as_null_a_bool_or_a_number_is_single_quoted(self):
+        values = ['', '~', 'null', 'Null', 'true', 'FALSE', '1', '-12', '0x1F', '012', '1.5', '.inf', '-.inf']
+        self.assertEqual([self.one(v) for v in values], ["k: '%s'\n" % v for v in values])
+
+    def test_a_word_that_only_looks_like_a_number_is_left_plain(self):
+        self.assertEqual([self.one(v) for v in ('inf', 'hello', 'v1')], ['k: inf\n', 'k: hello\n', 'k: v1\n'])
+
+    def test_a_string_with_a_colon_space_a_space_hash_or_an_indicator_start_is_single_quoted(self):
+        values = ['a: b', 'a #b', ' a', 'a ', '- a', '@x', '*x', '%x', 'a:']
+        self.assertEqual([self.one(v) for v in values], ["k: '%s'\n" % v for v in values])
+
+    def test_a_multi_line_string_is_a_literal_block_whose_chomping_follows_its_trailing_line_feeds(self):
+        self.assertEqual([self.one(v) for v in ('a\nb', 'a\nb\n', 'a\n\n', ' a\nb')],
+                         ['k: |-\n  a\n  b\n', 'k: |\n  a\n  b\n', 'k: |+\n  a\n\n', 'k: |2-\n   a\n  b\n'])
+
+    def test_a_control_character_a_tab_a_nel_and_a_bom_force_a_double_quoted_scalar_with_libyamls_escape(self):
+        self.assertEqual([self.one(v) for v in ('a\x01b', 'a\tb', 'a\u0085b', '\ufeffa')],
+                         ['k: "a\\x01b"\n', 'k: "a\\tb"\n', 'k: "a\\Nb"\n', 'k: "\\uFEFFa"\n'])
+
+    def test_a_long_plain_text_is_never_wrapped(self):
+        self.assertEqual(self.one('w ' * 200 + 'w'), 'k: ' + 'w ' * 200 + 'w\n')
+
+    def test_the_writer_quotes_a_plain_text_a_yaml_one_one_reader_takes_for_a_timestamp_and_to_string_does_not(self):
+        self.assertEqual((self.one('2025-01-01'), self.f2._f2_write_yaml({'k': '2025-01-01'})), ('k: 2025-01-01\n', "k: '2025-01-01'\n"))
+
+    def test_a_key_of_128_characters_is_a_simple_key_and_one_of_129_is_not(self):
+        self.assertEqual((self.f2._f2_to_yaml({'x' * 128: 1}), self.f2._f2_to_yaml({'x' * 129: 1})),
+                         ('x' * 128 + ': 1\n', '? ' + 'x' * 129 + '\n: 1\n'))
+
+    def test_a_sequence_in_a_mapping_is_not_indented_and_a_nested_mapping_is_indented_two_spaces(self):
+        self.assertEqual(self.f2._f2_to_yaml({'a': [], 'b': {}, 'c': [{'x': 1, 'y': [1, 2]}], 'd': {'e': {'f': 'g'}}}),
+                         'a: []\nb: {}\nc:\n- x: 1\n  y:\n  - 1\n  - 2\nd:\n  e:\n    f: g\n')
+
+    def test_printable_follows_libyamls_ranges_with_unicode_on(self):
+        self.assertEqual([self.f2._f2_is_printable(chr(c)) for c in (0x09, 0x0A, 0x7E, 0x7F, 0x85, 0x9F, 0xA0, 0xD7FF, 0xFEFF, 0xFFFD, 0xFFFE, 0x10000)],
+                         [False, True, True, False, False, False, True, True, False, True, False, True])
+
+    def test_the_port_writes_what_the_infra_port_writes_for_every_value_at_the_root_in_a_mapping_and_in_a_sequence(self):
+        shapes = (lambda v: v, lambda v: {'k': v}, lambda v: [v], lambda v: {'a': [{'b': v}], 'c': {'d': v}})
+        differing = [(v, i) for v in self.VALUES for i, shape in enumerate(shapes)
+                     if self.f2._f2_to_yaml(shape(v)) != self.infra.to_string(shape(v))]
+        self.assertEqual(differing, [])
+
+    def test_the_port_writes_what_the_infra_writer_writes_for_every_value(self):
+        differing = [v for v in self.VALUES if self.f2._f2_write_yaml({'a': [{'b': v}], 'c': {'d': v}}) != self.infra.write_yaml({'a': [{'b': v}], 'c': {'d': v}})]
+        self.assertEqual(differing, [])
+
+
+class F2Repository(unittest.TestCase):
+    """f2 reads the tracked `fixtures/storage/index-recovery` tree of the checkout it runs in (as the Rust test does); the corpus
+    keeps public copies of those task files, and nothing else is read."""
+
+    ROOT = HERE.parents[3]
+    TREE = Path('fixtures') / 'storage' / 'index-recovery'
+    CASES = ('index-absent', 'index-absent-update-order', 'index-disagrees', 'index-malformed', 'index-null', 'index-object')
+
+    @staticmethod
+    def labels(root):
+        return dict(importlib.import_module('f2').generate(root))
+
+    def first_task(self, root, case):
+        base = root / self.TREE / case
+        expected = json.loads((base / 'expected.json').read_text(encoding='utf-8'))
+        identity = expected['importer_1_1']['task_order'][0]
+        return Path(os.path.normpath(base / expected['source'] / '.orchestry' / 'tasks' / (identity + '.yml')))
+
+    def test_the_default_root_is_the_checkout_this_directory_sits_in(self):
+        self.assertEqual(self.labels(self.ROOT), dict(run('f2')))
+
+    def test_the_first_task_file_of_each_damaged_index_case_is_byte_equal_to_its_public_fixture_copy(self):
+        for case in self.CASES:
+            with self.subTest(case=case):
+                path = self.first_task(self.ROOT, case)
+                copy = HERE / 'fixtures' / '__'.join(path.relative_to(self.ROOT).parts)
+                self.assertEqual(path.read_bytes(), copy.read_bytes())
+
+    def test_a_changed_task_file_changes_only_the_document_built_from_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # the damaged-index cases and the storage-v1 trees some of them point at (`../../../storage-v1/...`)
+            for tree in (self.TREE, Path('fixtures') / 'storage-v1'):
+                shutil.copytree(self.ROOT / tree, root / tree)
+            target = self.first_task(root, 'index-malformed')
+            target.write_text(target.read_text(encoding='utf-8').replace('"title": "', '"title": "Altered ', 1), encoding='utf-8')
+            changed = self.labels(root)
+        base = dict(run('f2'))
+        self.assertEqual(sorted(label for label in base if changed[label] != base[label]),
+                         ['import_index_reference.a_changed_payload_or_membership_is_caught#index-malformed'])
+
+    def test_a_checkout_without_the_tree_fails_loudly_instead_of_yielding_fewer_documents(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(FileNotFoundError):
+                self.labels(Path(tmp))
+
+    CODE = ('import hashlib, sys\nsys.path.insert(0, sys.argv[1])\nimport f2\n'
+            'docs = list(f2.generate())\n'
+            'ids = sorted({hashlib.sha256(d).hexdigest() for _l, d in docs})\n'
+            'ordered = hashlib.sha256("".join(l + chr(0) + hashlib.sha256(d).hexdigest() + chr(10) for l, d in docs).encode())\n'
+            'print(len(docs), len(ids), hashlib.sha256("".join(i + chr(10) for i in ids).encode()).hexdigest(), ordered.hexdigest())\n')
+
+    def generate_in(self, cwd, env):
+        done = subprocess.run([sys.executable, '-B', '-s', '-c', self.CODE, str(RECIPES)], cwd=cwd, env=env,
+                              capture_output=True, text=True, check=False)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        outputs, documents, identity, ordered = done.stdout.split()
+        return int(outputs), int(documents), identity, ordered
+
+    def test_the_documents_and_their_order_are_the_same_under_different_hash_seeds_time_zones_locales_and_directories(self):
+        docs = run('f2')
+        ordered = hashlib.sha256(''.join('%s\0%s\n' % (label, hashlib.sha256(data).hexdigest()) for label, data in docs).encode()).hexdigest()
+        with tempfile.TemporaryDirectory() as cwd:
+            seen = {self.generate_in(cwd, {'PATH': os.environ.get('PATH', ''), 'PYTHONHASHSEED': seed, 'TZ': tz, 'LC_ALL': locale, 'HOME': cwd})
+                    for seed, tz, locale in (('0', 'UTC', 'C'), ('1', 'Pacific/Auckland', 'C.UTF-8'), ('31337', 'America/St_Johns', 'C'))}
+        self.assertEqual(seen, {(*pinned()['f2'][:2], pinned()['f2'][2], ordered)})
+
+
+class Controls(unittest.TestCase):
+    """`controls.tsv`: the 284 explicit-limit rows (key, document sha256, entry, variant, parameters) that follow the default rows
+    of the plans. The values of a control are the frozen limits the capture's reader ran with, so what is checked here is that
+    each row is well formed, names a document the recipes generate, and (for the f2 boundary documents) sits where the Rust
+    test that made it puts its limit: at the document's size and one under."""
+
+    KINDS = {('shared', 'with'): 75, ('shared', 'scratch'): 58, ('organization', 'scratch'): 40, ('strict', 'scratch'): 78,
+             ('importer_check', 'with'): 31, ('importer_decode', 'with'): 2}
+    PARAMETERS = {('shared', 'with'): ('source_bytes', 'nodes', 'scalar_bytes', 'tag_bytes', 'depth', 'aliases'),
+                  ('shared', 'scratch'): ('source_bytes', 'nodes', 'scalar_bytes', 'tag_bytes', 'depth', 'aliases', 'ledger'),
+                  ('organization', 'scratch'): ('walk', 'read'), ('strict', 'scratch'): ('walk', 'read'),
+                  ('importer_check', 'with'): ('bytes', 'depth', 'nodes', 'aliases', 'expanded_bytes'),
+                  ('importer_decode', 'with'): ('bytes', 'depth', 'nodes', 'aliases', 'expanded_bytes')}
+    FAMILIES = ('core_lib', 'e47', 'infra_lib', 'e48', 'f2')
+    DEFAULTS = {'source_bytes': LIMIT_BYTES, 'nodes': LIMIT_NODES, 'scalar_bytes': LIMIT_SCALAR, 'tag_bytes': LIMIT_TAG, 'depth': 128,
+                'aliases': 64}
+
+    @classmethod
+    def setUpClass(cls):
+        text = (HERE / 'controls.tsv').read_text(encoding='utf-8')
+        cls.text = text
+        cls.rows = [line.split('\t') for line in text.split('\n')[:-1]]
+        cls.generated = {}
+        for family in cls.FAMILIES:
+            for label, data in run(family):
+                cls.generated.setdefault(hashlib.sha256(data).hexdigest(), (family, label))
+
+    @staticmethod
+    def parameters(row):
+        return dict((name, int(value)) for name, value in (part.split('=') for part in row[4].split(';')))
+
+    def test_the_file_ends_with_a_line_feed_and_every_row_has_five_tab_separated_fields(self):
+        self.assertEqual((self.text.endswith('\n'), '\r' in self.text, {len(row) for row in self.rows}), (True, False, {5}))
+
+    def test_there_are_284_controls_split_75_58_40_78_31_and_2_by_entry_and_variant(self):
+        counts = {}
+        for row in self.rows:
+            counts[(row[2], row[3])] = counts.get((row[2], row[3]), 0) + 1
+        self.assertEqual((len(self.rows), counts), (284, self.KINDS))
+
+    def test_every_key_is_unique_and_so_is_its_ordinal(self):
+        self.assertEqual((len({row[0] for row in self.rows}), len({int(row[0].split(':')[1]) for row in self.rows})), (284, 284))
+
+    def test_a_key_is_c_ordinal_the_first_twelve_hex_digits_of_its_document_and_the_reader_the_row_drives(self):
+        # The importer readers are named for the function the importer calls.
+        names = {'importer_check': 'importer.check_yaml', 'importer_decode': 'importer.decode_yaml'}
+        bad = [row[0] for row in self.rows
+               if not re.fullmatch(r'C:[0-9]+:%s:%s' % (row[1][:12], re.escape(names.get(row[2], '%s.%s' % (row[2], row[3])))), row[0])]
+        self.assertEqual(bad, [])
+
+    def test_every_document_digest_is_a_full_lower_case_sha256(self):
+        self.assertEqual([row[0] for row in self.rows if not re.fullmatch(r'[0-9a-f]{64}', row[1])], [])
+
+    def test_each_kind_of_control_carries_exactly_its_own_parameters_in_order_and_each_value_is_an_unsigned_64_bit_integer(self):
+        bad = []
+        for row in self.rows:
+            names = tuple(part.split('=')[0] for part in row[4].split(';'))
+            values = [part.split('=')[1] for part in row[4].split(';')]
+            if names != self.PARAMETERS[(row[2], row[3])] or not all(v.isdigit() and v == str(int(v)) and int(v) < 2**64 for v in values):
+                bad.append(row[0])
+        self.assertEqual(bad, [])
+
+    def test_every_control_names_a_document_the_recipes_of_this_series_generate(self):
+        self.assertEqual([row[0] for row in self.rows if row[1] not in self.generated], [])
+
+    # the f2 boundary documents (BOUNDARY_DOCS order) and the dimension each tests, with its size worked out by hand:
+    # `a: 1\nb: 2` is 9 bytes (no final line feed); `a: é\n` 6; `a: &x [1, 2]\nb: *x\n` 9 nodes; `a: &x [1]\nb: &y [*x, *x]\nc: *y\n`
+    # 16 nodes (root, 3 keys, 2 for a, 5 for b, 5 for c's alias of b); `ab: cd\n` and `é: ü\n` 4 scalar bytes; `a: &x abc\nb: *x\nc: *x\n`
+    # 12 (3 keys + 3 copies of abc); the escaped `a: "éé"` 5 (a + 2 x 2); `a: [1]\n` depth 2; `a: &x [1]\nb: [*x]\n` depth 3;
+    # two and one aliases; `a: !abc x\n` 4 tag bytes and, because a tag costs the shared reader one more node, 4 nodes;
+    # `a: &y !abc x\nb: *y\n` 8 tag bytes (two copies).
+    BOUNDARY = {0: (('source_bytes', 9),), 1: (('source_bytes', 6),), 3: (('nodes', 9),), 4: (('nodes', 16),),
+                5: (('scalar_bytes', 4),), 6: (('scalar_bytes', 4),), 7: (('scalar_bytes', 12),), 8: (('scalar_bytes', 5),),
+                9: (('depth', 2),), 10: (('depth', 3),), 11: (('aliases', 2),), 12: (('aliases', 1),),
+                13: (('tag_bytes', 4), ('nodes', 4)), 14: (('tag_bytes', 8),)}
+
+    def test_the_hand_worked_sizes_of_the_boundary_documents_match_the_hand_counter(self):
+        docs = dict(run('f2'))
+        names = {'source_bytes': 'bytes'}
+        wrong = []
+        for index, limits in self.BOUNDARY.items():
+            for dimension, size in limits:
+                counted = measure(docs['f2_parity_readers.boundary#%d' % index])
+                # a tag costs the shared reader one node more than the value alone; the counter counts the value only
+                expected = size - 1 if (index, dimension) == (13, 'nodes') else size
+                if counted[names.get(dimension, dimension)] != expected:
+                    wrong.append((index, dimension))
+        self.assertEqual(wrong, [])
+
+    def test_each_f2_boundary_document_has_as_many_controls_at_its_size_as_one_under_it_in_the_dimension_it_tests(self):
+        docs = dict(run('f2'))
+        by_document = {}
+        for row in self.rows:
+            if (row[2], row[3]) == ('shared', 'with'):
+                by_document.setdefault(row[1], []).append(self.parameters(row))
+        wrong = []
+        for index, limits in self.BOUNDARY.items():
+            document = hashlib.sha256(docs['f2_parity_readers.boundary#%d' % index]).hexdigest()
+            for dimension, size in limits:
+                # the contract default and the strict preset's own values (tag_bytes 0, depth 64) are not probes of this document
+                ignored = {self.DEFAULTS[dimension], {'tag_bytes': 0, 'depth': 64}.get(dimension, self.DEFAULTS[dimension])}
+                seen = {}
+                for params in by_document.get(document, []):
+                    if params[dimension] not in ignored:
+                        seen[params[dimension]] = seen.get(params[dimension], 0) + 1
+                if set(seen) != {size - 1, size} or seen[size - 1] != seen[size]:
+                    wrong.append((index, dimension, seen))
+        self.assertEqual(wrong, [])
+
+    def test_a_boundary_control_varies_one_dimension_and_leaves_the_others_at_the_contract_or_the_strict_preset(self):
+        docs = dict(run('f2'))
+        tested = {hashlib.sha256(docs['f2_parity_readers.boundary#%d' % i]).hexdigest(): {d for d, _s in limits}
+                  for i, limits in self.BOUNDARY.items()}
+        stray = []
+        for row in self.rows:
+            if (row[2], row[3]) == ('shared', 'with') and row[1] in tested:
+                params = self.parameters(row)
+                moved = {name for name, value in params.items() if value != self.DEFAULTS[name]}
+                # the strict preset is `tag_bytes = 0, depth = 64`; anything else off the default must be the tested dimension
+                if params['tag_bytes'] == 0:
+                    moved -= {'tag_bytes'} | ({'depth'} if params['depth'] == 64 else set())
+                if not moved <= tested[row[1]]:
+                    stray.append(row[0])
+        self.assertEqual(stray, [])
+
+
 def header_of(path):
     return ast.get_docstring(ast.parse(path.read_text(encoding='utf-8')), clean=False) or ''
 
@@ -735,6 +1301,24 @@ class Provenance(unittest.TestCase):
                 pinned_paths = {r['path'] for r in pin_rows() if r['recipe'] == recipe}
                 self.assertEqual((sorted(named - pinned_paths), sorted(pinned_paths - named)), ([], []))
 
+    def test_every_rust_file_the_f2_header_names_has_a_pin_row_and_every_item_a_row_lists_is_named_in_the_header(self):
+        # The f2 header names its sources by file name (the directory is the row's path) and lists the items it ports.
+        header = header_of(RECIPES / 'f2.py')
+        rows = [row for row in pin_rows() if row['recipe'] == 'f2']
+        words = set(re.findall(r'[A-Za-z0-9_]+', header))
+        self.assertEqual((sorted(set(re.findall(r'\b[a-z0-9_]+\.rs\b', header)) - {os.path.basename(r['path']) for r in rows}),
+                          sorted({os.path.basename(r['path']) for r in rows} - set(re.findall(r'\b[a-z0-9_]+\.rs\b', header))),
+                          sorted(item for r in rows for item in r['items'].split(',') if item not in words)), ([], [], []))
+
+    def test_the_f2_header_defines_project_with_big_task_itself_and_pins_no_row_for_it(self):
+        items = {item for row in pin_rows() if row['recipe'] == 'f2' for item in row['items'].split(',')}
+        self.assertEqual(('project_with_big_task' in header_of(RECIPES / 'f2.py'), 'project_with_big_task' in items), (True, False))
+
+    def test_the_f2_pin_rows_are_the_slice_four_rows_in_the_accepted_order_between_the_emitter_and_infra_lib_rows(self):
+        recipes = [row['recipe'] for row in pin_rows()]
+        first, last = recipes.index('f2'), len(recipes) - 1 - recipes[::-1].index('f2')
+        self.assertEqual((recipes[first - 1], recipes[last + 1], last - first + 1), ('_infra_emit', 'infra_lib', 10))
+
     def test_the_core_lib_header_cites_the_same_blobs_the_pin_rows_do(self):
         inline = dict(re.findall(r'(crates/[A-Za-z0-9_./-]+\.rs)(?: \(mod tests\))?\s+([0-9a-f]{40})',
                                  header_of(RECIPES / 'core_lib.py')))
@@ -746,6 +1330,10 @@ class Provenance(unittest.TestCase):
         for module in ('_e48_libyaml.py', '_e48_writer.py', '_infra_emit.py'):
             with self.subTest(module=module):
                 self.assertIn(module, notices)
+
+    def test_the_f2_emitter_and_writer_sections_are_named_in_the_third_party_notices(self):
+        notices = NOTICES.read_text(encoding='utf-8')
+        self.assertEqual((notices.count('the emitter section of `f2.py`'), notices.count('the writer section of `f2.py`')), (1, 1))
 
     def test_the_registry_crates_the_emitter_port_names_are_the_ones_the_public_cargo_lock_pins(self):
         lock = (HERE.parents[3] / 'Cargo.lock').read_text(encoding='utf-8')
