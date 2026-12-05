@@ -271,6 +271,7 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
         Err(_) => return outcome(2, "cannot inspect destination"),
     };
     let options = preflight::Options {
+        scratch_exclusions: vec![resolved_dest],
         assume_stopped: request.assume_stopped.iter().cloned().collect(),
         cancel: cancel.clone(),
         ..Default::default()
@@ -494,7 +495,7 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
         result.detail = "writer shutdown failed; import unfinished".into();
     }
     if result.detail.is_empty() {
-        result.detail = "supported native rows retained; import unfinished: state, other entity families, events, attachments, R121 and R125 are not implemented".into();
+        result.detail = "supported native rows retained; import unfinished: state, events, attachments, R121 and R125 are not implemented".into();
     }
     // `storage.close` has drained before these held guards leave scope.
     drop(storage);

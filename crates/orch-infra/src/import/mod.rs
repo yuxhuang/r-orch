@@ -2,7 +2,9 @@
 //! and typed inputs for native unfinished batches. Completion remains unimplemented.
 pub(crate) mod document;
 pub(crate) mod event;
+mod legacy_run;
 pub mod preflight;
+mod run_plan;
 
 #[cfg(test)]
 mod tests;
@@ -19,6 +21,8 @@ pub(crate) mod index;
 pub struct ImportRow {
     pub entity: orch_core::store::Entity,
     pub source_sha256: String,
+    /// Directory bootstrap metadata; absent for other native families.
+    pub run: Option<ImportRun>,
 }
 
 /// Immutable input retained until the writer's durability receipt has been drained.
@@ -33,3 +37,12 @@ pub struct ImportBatch {
 /// A resume may append after retained rows, but may not silently reorder them.
 pub type ImportInventory =
     std::collections::BTreeMap<(orch_core::store::EntityKind, String), (String, Option<u64>)>;
+
+/// Q1 bootstrap metadata, separate from the unchanged source Run payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportRun {
+    pub number: u64,
+    pub position: u64,
+    pub attempt: Option<u32>,
+    pub branch: Option<String>,
+}

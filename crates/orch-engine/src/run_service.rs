@@ -81,6 +81,7 @@ impl RunService {
             workspace_path: input.workspace_path,
             prompt: input.prompt,
             pid: None,
+            process_start: None,
             error: None,
             error_kind: None,
             tokens: None,

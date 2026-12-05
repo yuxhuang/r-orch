@@ -590,6 +590,7 @@ async fn run_attempt(
             task.id, task.attempts
         ),
         pid: None,
+        process_start: None,
         error: None,
         error_kind: None,
         tokens: None,

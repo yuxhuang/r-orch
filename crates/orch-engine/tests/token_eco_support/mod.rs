@@ -352,6 +352,7 @@ pub fn failed_run(id: &str, task_id: &str, agent_id: &str, finished_at: &str, er
         workspace_path: "/tmp/ws".into(),
         prompt: "p".into(),
         pid: None,
+        process_start: None,
         error: Some(error.into()),
         error_kind: None,
         tokens: None,

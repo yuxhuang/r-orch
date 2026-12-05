@@ -94,6 +94,7 @@ pub fn make_run() -> Run {
         workspace_path: "/tmp/ws".into(),
         prompt: "do stuff".into(),
         pid: None,
+        process_start: None,
         error: None,
         error_kind: None,
         tokens: None,

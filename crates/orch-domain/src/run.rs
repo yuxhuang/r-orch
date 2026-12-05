@@ -77,6 +77,8 @@ pub struct Run {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_start: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_kind: Option<crate::AdapterErrorKind>,
@@ -307,6 +309,7 @@ mod tests {
             workspace_path: "/abs/path".into(),
             prompt: "p".into(),
             pid: Some(360_135),
+            process_start: None,
             error: None,
             error_kind: None,
             tokens: None,
