@@ -273,6 +273,18 @@ const LEDGER: &[(&str, Verdict)] = &[
         ),
     ),
     (
+        "crates/orch-infra/src/import/event.rs",
+        Verdict::Scoped(
+            "the cfg(test) calibration child reads only this process's own \
+             /proc/self/status (status() at :763, VmRSS and VmHWM) around trees it decodes \
+             itself. It measures anything only when the integration-test parent \
+             crates/orch-infra/tests/b1_calibration.rs starts it, one fresh process per \
+             shape and one after another, with ORCH_E38_CALIBRATION_SHAPE set; started \
+             bare by nextest it returns at once. The parent reads no /proc, so a neighbour \
+             cannot be mistaken for the child's own memory. It is the file's only match",
+        ),
+    ),
+    (
         "crates/orch-infra/src/process/gate/observation.rs",
         Verdict::PerProcess(
             "the REGISTRY the SERIAL at :315 serialises is a process-global \

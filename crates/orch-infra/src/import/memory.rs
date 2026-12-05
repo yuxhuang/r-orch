@@ -207,6 +207,36 @@ impl Reservation {
     pub fn bytes(&self) -> u64 {
         self.bytes
     }
+    /// Move `other`'s charge into this guard without touching the ledger, so a
+    /// per-item guard can become part of the batch that now owns the item. Both
+    /// guards must belong to one budget and one mechanism; otherwise `other` is
+    /// handed back unchanged.
+    pub fn absorb(&mut self, mut other: Reservation) -> Result<(), Reservation> {
+        if !Arc::ptr_eq(&self.budget.state, &other.budget.state)
+            || self.mechanism != other.mechanism
+        {
+            return Err(other);
+        }
+        match self.bytes.checked_add(other.bytes) {
+            Some(total) => {
+                self.bytes = total;
+                other.bytes = 0;
+                Ok(())
+            }
+            None => Err(other),
+        }
+    }
+    /// Split `bytes` of this guard into one of its own. The ledger is unchanged:
+    /// the total charged stays the same until either guard drops. `None` when
+    /// this guard holds fewer bytes.
+    pub fn split_off(&mut self, bytes: u64) -> Option<Reservation> {
+        self.bytes = self.bytes.checked_sub(bytes)?;
+        Some(Reservation {
+            budget: self.budget.clone(),
+            bytes,
+            mechanism: self.mechanism,
+        })
+    }
     pub fn grow(&mut self, additional: u64) -> Result<(), MemoryFailure> {
         let total = self
             .bytes
@@ -332,6 +362,37 @@ mod tests {
         assert!(new.grow(u64::MAX).unwrap_err().observed.is_none());
         drop(new);
         assert_eq!(b.remaining().unwrap(), 20);
+    }
+    #[test]
+    fn absorb_and_split_move_a_charge_without_changing_the_ledger() {
+        let b = budget(10);
+        let mut a = b.reserve(Mechanism::Orch, 3).unwrap();
+        let c = b.reserve(Mechanism::Orch, 4).unwrap();
+        a.absorb(c).unwrap();
+        assert_eq!((a.bytes(), b.remaining().unwrap()), (7, 3));
+        let part = a.split_off(5).unwrap();
+        assert_eq!((a.bytes(), part.bytes(), b.remaining().unwrap()), (2, 5, 3));
+        assert!(a.split_off(3).is_none());
+        assert_eq!(a.bytes(), 2, "a refused split leaves the guard whole");
+        drop(part);
+        assert_eq!(b.remaining().unwrap(), 8);
+        drop(a);
+        assert_eq!(b.remaining().unwrap(), 10);
+    }
+    #[test]
+    fn absorb_refuses_another_ledger_or_mechanism() {
+        let (b, other) = (budget(10), budget(10));
+        let mut a = b.reserve(Mechanism::Orch, 1).unwrap();
+        let foreign = other.reserve(Mechanism::Orch, 2).unwrap();
+        let foreign = a.absorb(foreign).unwrap_err();
+        assert_eq!((a.bytes(), foreign.bytes()), (1, 2));
+        let fixed = b.reserve(Mechanism::Fixed, 2).unwrap();
+        let fixed = a.absorb(fixed).unwrap_err();
+        drop((a, foreign, fixed));
+        assert_eq!(
+            (b.remaining().unwrap(), other.remaining().unwrap()),
+            (10, 10)
+        );
     }
     #[test]
     fn checked_required_overflow_is_unknown() {
