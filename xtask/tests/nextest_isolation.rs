@@ -104,6 +104,13 @@ const PORT_REUSE_HELPERS: &[&str] = &["free_loopback_port()"];
 /// stale and fails, so a deleted or fixed pattern cannot leave a lie behind.
 const LEDGER: &[(&str, Verdict)] = &[
     (
+        "crates/orch-daemon/src/import.rs",
+        Verdict::PerProcess(
+            "the SERIAL mutex only keeps the process-global work counters of in-process imports apart \
+             under a threaded runner; nextest gives each test its own process and counters",
+        ),
+    ),
+    (
         "crates/orch-cli/tests/import_full_family/task_staging.rs",
         Verdict::PerProcess(
             "ONE_AT_A_TIME only serialises the in-process import timings under a threaded runner; \

@@ -59,11 +59,15 @@ pub struct Options {
     /// Canonical destination boundaries excluded from anonymous planner scratch.
     /// The source/project boundary is always added by this module.
     pub scratch_exclusions: Vec<PathBuf>,
+    /// Catalogue admission ledger; the offline facade binds its selected ledger
+    /// when the memory integration slice is composed.
+    pub budget: super::memory::Budget,
 }
 
 impl Default for Options {
     fn default() -> Self {
         Self {
+            budget: super::memory::Budget::new(Default::default()),
             entry_limit: ENTRY_LIMIT,
             scratch_exclusions: Vec::new(),
             assume_stopped: BTreeSet::new(),
@@ -83,6 +87,8 @@ pub enum PreflightError {
     Io(#[from] std::io::Error),
     #[error("the check was cancelled")]
     Cancelled,
+    #[error("import memory budget exhausted")]
+    Memory(super::memory::MemoryFailure),
 }
 
 /// Runs the whole-source check of the 1.0 project directory `project` on a blocking
@@ -159,12 +165,102 @@ pub struct PreparedImport {
     legacy: Option<crate::data_dir::LegacyGuard>,
     templates: Vec<TemplateSource>,
     native: Vec<NativeSource>,
+    native_index:
+        Option<super::memory::AdmittedCatalogue<(orch_core::store::EntityKind, String), usize>>,
     config: ConfigSource,
     cancel: Arc<AtomicBool>,
     scratch: Option<Arc<std::fs::File>>,
     task_inventory: Vec<[u8; 32]>,
+    state: Arc<super::StatePlan>,
 }
 impl PreparedImport {
+    pub fn state_plan(&self) -> Arc<super::StatePlan> {
+        self.state.clone()
+    }
+
+    /// Recheck exact presence, descriptor identity, size and original bytes,
+    /// including ignored former-daemon metadata. Never hash the effective view.
+    pub fn verify_state_source(&self) -> Result<(), PreflightError> {
+        self.verify_state_source_inner(true)
+    }
+    /// The locked invocation retains its authenticated state plan. Between full
+    /// fixed-point checks, bind the file by descriptor identity and size only.
+    pub fn verify_state_identity(&self) -> Result<(), PreflightError> {
+        self.verify_state_source_inner(false)
+    }
+    fn verify_state_source_inner(&self, hash_bytes: bool) -> Result<(), PreflightError> {
+        use crate::data_dir::confined::{ConfinedError, FileAccess};
+        self.verify_source()?;
+        let pin = &self.state.source;
+        if identity(&self.root)? != pin.root || identity(&self.orch)? != pin.directory {
+            return Err(PreflightError::Source(
+                "state directory identity changed".into(),
+            ));
+        }
+        match (
+            pin.file,
+            self.orch.open_file("state.json", FileAccess::Untrusted),
+        ) {
+            (None, Err(ConfinedError::Io(error)))
+                if error.kind() == std::io::ErrorKind::NotFound =>
+            {
+                Ok(())
+            }
+            (Some(expected), Ok(file))
+                if identity(&file)? == expected && file.metadata()?.len() == pin.bytes =>
+            {
+                if !hash_bytes {
+                    return Ok(());
+                }
+                super::work::add(super::work::Counter::StateSourceBytesHashed, pin.bytes);
+                let hash = hash_bounded(
+                    CancelableRead {
+                        inner: file,
+                        cancel: &self.cancel,
+                    },
+                    super::document::Limits::JSON.bytes,
+                )
+                .map_err(|_| PreflightError::Source("state source load refused".into()))?;
+                if hash == pin.sha256 {
+                    Ok(())
+                } else {
+                    Err(PreflightError::Source("state source bytes changed".into()))
+                }
+            }
+            _ => Err(PreflightError::Source(
+                "state source presence, identity or size changed".into(),
+            )),
+        }
+    }
+
+    pub fn load_state_group(&self, group: usize) -> Result<Vec<super::ImportRow>, PreflightError> {
+        self.verify_state_source()?;
+        self.load_state_group_in_session(group)
+    }
+    pub fn load_state_group_in_session(
+        &self,
+        group: usize,
+    ) -> Result<Vec<super::ImportRow>, PreflightError> {
+        self.verify_state_identity()?;
+        self.state
+            .group_changes(group)
+            .iter()
+            .map(|change| {
+                super::work::add(
+                    super::work::Counter::StateIndexKeyBytes,
+                    (change.id.len() + 2) as u64,
+                );
+                let index = self
+                    .native_index
+                    .as_ref()
+                    .and_then(|index| index.get_key(&(change.kind, change.id.as_str())))
+                    .copied()
+                    .ok_or_else(|| PreflightError::Source("state group source missing".into()))?;
+                self.load_row(self.templates.len() + index)
+            })
+            .collect()
+    }
+
     /// Full checked inventory, independent of the bounded report preview.
     pub fn inventory(&self) -> super::ImportInventory {
         use orch_core::store::EntityKind;
@@ -549,6 +645,7 @@ async fn prepare_inner(
             native,
             config,
             scratch,
+            state,
         } = check::run_on(&orch, &options, probe.as_ref())?;
         use sha2::{Digest, Sha256};
         let mut digest = Sha256::new();
@@ -591,8 +688,49 @@ async fn prepare_inner(
             }
             task_inventory.push(digest.clone().finalize().into());
         }
+        let mut state = state.unwrap_or_else(|| super::StatePlan {
+            fingerprint: None,
+            index: None,
+            source: super::StateSource {
+                root: (0, 0),
+                directory: (0, 0),
+                file: None,
+                bytes: 0,
+                sha256: String::new(),
+            },
+            changes: Vec::new(),
+            groups: 0,
+            retries: Vec::new(),
+            totals: std::array::from_fn(|_| (String::new(), 0)),
+            onboarding: false,
+            onboarding_position: 1,
+        });
+        state.source.root = identity(&root)?;
+        let catalogue_error = |error| match error {
+            super::memory::CatalogueError::Memory(failure) => PreflightError::Memory(failure),
+            _ => PreflightError::Source("invalid state/native index".into()),
+        };
+        state
+            .index_selected(&options.budget)
+            .map_err(catalogue_error)?;
+        let native_index = if native.is_empty() || report.refused() {
+            None
+        } else {
+            Some(
+                super::memory::AdmittedCatalogue::build_projected(
+                    &options.budget,
+                    native
+                        .iter()
+                        .enumerate()
+                        .map(|(i, n)| ((native_kind(n.store), n.id.as_str()), i)),
+                )
+                .map_err(catalogue_error)?,
+            )
+        };
         Ok(PreparedImport {
+            state: Arc::new(state),
             task_inventory,
+            native_index,
             report,
             orch,
             root,
@@ -620,6 +758,33 @@ fn native_kind(store: &str) -> orch_core::store::EntityKind {
         "messages" => EntityKind::Message,
         "context" => EntityKind::Context,
         _ => unreachable!("native source family"),
+    }
+}
+
+fn hash_bounded(mut reader: impl std::io::Read, limit: usize) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    let mut buffer = [0; 8192];
+    let mut remaining = limit;
+    while remaining > 0 {
+        let request = remaining.min(buffer.len());
+        match reader.read(&mut buffer[..request]) {
+            Ok(0) => return Ok(format!("{:x}", hash.finalize())),
+            Ok(count) => {
+                hash.update(&buffer[..count]);
+                remaining -= count;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    loop {
+        match reader.read(&mut buffer[..1]) {
+            Ok(0) => return Ok(format!("{:x}", hash.finalize())),
+            Ok(_) => return Err(std::io::Error::other("source exceeded byte bound")),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
     }
 }
 

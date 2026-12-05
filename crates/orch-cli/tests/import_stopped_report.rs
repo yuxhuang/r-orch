@@ -2,9 +2,10 @@
 #![cfg(target_os = "linux")]
 
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
+use std::path::PathBuf;
 use std::process::Command;
 
 const RUNS: usize = 1001;
@@ -12,32 +13,109 @@ const RUNS: usize = 1001;
 fn fixture() -> (tempfile::TempDir, Vec<String>) {
     let root = tempfile::tempdir().unwrap();
     let source = root.path().join("source/.orchestry");
-    fs::create_dir_all(&source).unwrap();
-    let ids: Vec<_> = (0..RUNS).map(|i| format!("local_{i:04}")).collect();
-    let running: serde_json::Map<_, _> = ids
-        .iter()
-        .map(|id| {
-            (
-                id.clone(),
-                json!({
-                    "run_id": id,
-                    "task_id": format!("task_{id}"),
-                    "agent_id": "synthetic_agent",
-                    // Linux limits process ids to at most 2^22. Both the
-                    // process and group probes must therefore report ESRCH.
-                    "pid": i32::MAX,
-                    "started_at": "2025-01-01T00:00:00.000Z",
-                    "last_event_at": "2025-01-01T00:00:00.000Z"
-                }),
-            )
+    for directory in ["tasks", "runs", "agents"] {
+        fs::create_dir_all(source.join(directory)).unwrap();
+    }
+    // A shared idle agent has no conflicting current task. Every state entry
+    // still refers to a distinct, real Task and Run with matching identities.
+    fs::write(
+        source.join("agents/synthetic_agent.yml"),
+        json!({
+            "id":"synthetic_agent", "name":"synthetic", "adapter":"shell",
+            "status":"idle", "config":{"approval_policy":"manual"},
+            "stats":{"tasks_completed":0,"tasks_failed":0,"total_runs":0,"total_runtime_ms":0}
         })
-        .collect();
+        .to_string(),
+    )
+    .unwrap();
+    let ids: Vec<_> = (0..RUNS).map(|i| format!("run_local_{i:04}")).collect();
+    let running: serde_json::Map<_, _> =
+        ids.iter()
+            .map(|id| {
+                let task = format!("task_{id}");
+                fs::write(source.join(format!("tasks/{task}.yml")), json!({
+                "id":task,"title":task,"description":"synthetic R119 fixture",
+                "status":"in_progress","priority":2,"attempts":1,"max_attempts":3,
+                "created_at":"2025-01-01T00:00:00.000Z","updated_at":"2025-01-01T00:00:00.000Z"
+            }).to_string()).unwrap();
+                fs::write(
+                    source.join(format!("runs/{id}.json")),
+                    json!({
+                        "id":id,"task_id":task,"agent_id":"synthetic_agent","attempt":1,
+                        "status":"running","started_at":"2025-01-01T00:00:00.000Z",
+                    "workspace_path":"/never/open", "prompt":"synthetic",
+                        "pid":i32::MAX
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+                (
+                    task.clone(),
+                    json!({
+                        "run_id": id,
+                        "task_id": task,
+                        "agent_id": "synthetic_agent",
+                        // Linux limits process ids to at most 2^22. Both the
+                        // process and group probes must therefore report ESRCH.
+                        "pid": i32::MAX,
+                        "started_at": "2025-01-01T00:00:00.000Z",
+                        "last_event_at": "2025-01-01T00:00:00.000Z"
+                    }),
+                )
+            })
+            .collect();
     fs::write(
         source.join("state.json"),
         serde_json::to_vec(&json!({"version": 1, "running": running})).unwrap(),
     )
     .unwrap();
     (root, ids)
+}
+
+fn source_bytes(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    fn walk(base: &Path, path: &Path, rows: &mut BTreeMap<PathBuf, Vec<u8>>) {
+        for entry in fs::read_dir(path).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(base, &path, rows);
+            } else {
+                rows.insert(
+                    path.strip_prefix(base).unwrap().to_owned(),
+                    fs::read(path).unwrap(),
+                );
+            }
+        }
+    }
+    let base = root.join("source");
+    let mut rows = BTreeMap::new();
+    walk(&base, &base, &mut rows);
+    rows
+}
+
+fn destination_rows(root: &Path) -> Value {
+    let database = fs::read_dir(root.join("data"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path().join("orch.db"))
+        .find(|path| path.is_file())
+        .unwrap();
+    let output = Command::new("/usr/bin/python3")
+        .env_clear()
+        .env("HOME", root.join("home"))
+        .env("TMPDIR", root)
+        .args([
+            "-I",
+            "-c",
+            r#"import sqlite3,sys,json
+c=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True)
+tables=[r[0] for r in c.execute("SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name")]
+s={t:sorted(c.execute('SELECT * FROM "'+t+'"').fetchall(),key=repr) for t in tables}
+print(json.dumps(s,default=lambda v: {'bytes':v.hex()}))"#,
+        ])
+        .arg(database)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    serde_json::from_slice(&output.stdout).unwrap()
 }
 
 fn run(root: &Path, ids: &[String], args: &[&str], exit: i32) -> Value {
@@ -69,6 +147,9 @@ fn run(root: &Path, ids: &[String], args: &[&str], exit: i32) -> Value {
 
 fn assert_complete_report(value: &Value, ids: &[String]) {
     let report = &value["preflight"];
+    assert_eq!(report["counts"]["tasks"], RUNS);
+    assert_eq!(report["counts"]["runs"], RUNS);
+    assert_eq!(report["counts"]["agents"], 1);
     assert_eq!(report["counts"]["running"], RUNS);
     assert_eq!(report["counts"]["in_flight_to_close"], RUNS);
     assert_eq!(report["refusals"]["listed"], json!([]));
@@ -86,18 +167,20 @@ fn every_assumed_stopped_local_run_is_reported_above_the_preview_limit() {
     let (root, ids) = fixture();
     let state = root.path().join("source/.orchestry/state.json");
     let before = fs::read(&state).unwrap();
+    let source_before = source_bytes(root.path());
     let dry = run(root.path(), &ids, &["--dry-run"], 0);
     assert_complete_report(&dry, &ids);
     assert_eq!(dry["imported"], 0);
     assert_eq!(dry["unfinished"], false);
     assert!(!root.path().join("data").exists());
 
-    // This command still retains only the supported native families. Its
-    // unfinished result does not claim durable closure of these state entries.
+    // State recovery is durable, but events/attachments and completion still
+    // keep the overall import unfinished.
     let write = run(root.path(), &ids, &[], 1);
     assert_complete_report(&write, &ids);
     assert_eq!(write["unfinished"], true);
     assert_eq!(write["preflight"], dry["preflight"]);
+    let destination_before = destination_rows(root.path());
     let resumed_dry = run(root.path(), &ids, &["--resume", "--dry-run"], 0);
     assert_complete_report(&resumed_dry, &ids);
     assert_eq!(resumed_dry["imported"], 0);
@@ -106,6 +189,12 @@ fn every_assumed_stopped_local_run_is_reported_above_the_preview_limit() {
     assert_eq!(resumed["unfinished"], true);
     assert_eq!(resumed["preflight"], dry["preflight"]);
     assert_eq!(fs::read(state).unwrap(), before);
+    assert_eq!(source_bytes(root.path()), source_before);
+    assert_eq!(
+        destination_rows(root.path()),
+        destination_before,
+        "unchanged replay must preserve all native rows"
+    );
     assert!(!root.path().join("source/.orch-project").exists());
 }
 
@@ -113,6 +202,7 @@ fn every_assumed_stopped_local_run_is_reported_above_the_preview_limit() {
 fn an_unknown_assumption_beyond_the_preview_limit_refuses_without_writes() {
     let (root, mut ids) = fixture();
     ids.push("unknown_local_run".into());
+    let source_before = source_bytes(root.path());
     for args in [&["--dry-run"][..], &[][..]] {
         let value = run(root.path(), &ids, args, 2);
         let report = &value["preflight"];
@@ -130,6 +220,7 @@ fn an_unknown_assumption_beyond_the_preview_limit_refuses_without_writes() {
         assert_eq!(value["imported"], 0);
         assert_eq!(value["unfinished"], false);
         assert!(!root.path().join("data").exists());
+        assert_eq!(source_bytes(root.path()), source_before);
         assert!(!root.path().join("source/.orch-project").exists());
     }
 }

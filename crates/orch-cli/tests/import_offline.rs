@@ -1,4 +1,5 @@
 //! Synthetic command-level contract for the bounded, unfinished first caller.
+use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -8,6 +9,53 @@ use std::process::{Command, Output};
 // the inert legacy.config row adds one, and the fixture has one template.
 const DEFAULT_CONFIG_ROWS: usize = 19;
 const FIXTURE_ROWS: usize = DEFAULT_CONFIG_ROWS + 1;
+// Completion provenance is not an imported source entity. Even an absent
+// state.json has one signed manifest row, hashing the empty source bytes.
+const STATE_MANIFEST_ROWS: usize = 1;
+
+fn assert_fixture_manifest(rows: &serde_json::Value, templates: &[(&str, &str)]) {
+    let config_hash = format!("{:x}", Sha256::digest(b"missing config.yml"));
+    let mut expected = Vec::new();
+    for key in [
+        "project.name",
+        "project.description",
+        "defaults.agent.adapter",
+        "defaults.agent.approval_policy",
+        "defaults.agent.max_turns",
+        "defaults.agent.timeout_ms",
+        "defaults.agent.stall_timeout_ms",
+        "defaults.agent.workspace_mode",
+        "defaults.agent.prompt_mode",
+        "defaults.task.max_attempts",
+        "defaults.task.priority",
+        "scheduling.poll_interval_ms",
+        "run_cap",
+        "scheduling.retry_base_delay_ms",
+        "scheduling.retry_max_delay_ms",
+        "prompt",
+        "peer.name",
+        "peer.listen",
+        "legacy.config",
+    ] {
+        expected.push(serde_json::json!(["config", key, config_hash]));
+    }
+    expected.push(serde_json::json!([
+        "state",
+        "state.json",
+        format!("{:x}", Sha256::digest(b""))
+    ]));
+    for (name, body) in templates {
+        expected.push(serde_json::json!([
+            "template",
+            name,
+            format!("{:x}", Sha256::digest(body.as_bytes()))
+        ]));
+    }
+    let mut actual = rows.as_array().unwrap().clone();
+    expected.sort_by_key(serde_json::Value::to_string);
+    actual.sort_by_key(serde_json::Value::to_string);
+    assert_eq!(actual, expected);
+}
 
 fn run(root: &Path, args: &[&str]) -> Output {
     run_at_home(root, args, &root.join("data"))
@@ -493,7 +541,9 @@ c=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True)
 print(json.dumps({
  'templates':c.execute('SELECT name,body,position,revision FROM templates ORDER BY position').fetchall(),
  'manifest':c.execute('SELECT entity,entity_id,source_sha256 FROM import_manifest ORDER BY entity_id').fetchall(),
- 'progress':c.execute("SELECT key,value,revision FROM daemon_config WHERE key LIKE 'import:%' ORDER BY key").fetchall()}))
+ 'config':c.execute('SELECT key,value,position,revision FROM project_config ORDER BY key').fetchall(),
+ 'counters':c.execute('SELECT * FROM counters ORDER BY project_id,name').fetchall(),
+ 'progress':c.execute("SELECT key,value,revision FROM daemon_config WHERE key LIKE 'import:%' OR key LIKE 'import-state:%' ORDER BY key").fetchall()}))
 c.close()"#,
     )
 }
@@ -509,7 +559,8 @@ fn native_command_resume_checks_all_retained_hashes_before_admitting_new_rows() 
         serde_json::json!([["z", "synthetic body", 1, 1]])
     );
     let manifest = first["manifest"].as_array().unwrap();
-    assert_eq!(manifest.len(), FIXTURE_ROWS);
+    assert_eq!(manifest.len(), FIXTURE_ROWS + STATE_MANIFEST_ROWS);
+    assert_fixture_manifest(&first["manifest"], &[("z", "synthetic body")]);
     assert_eq!(
         manifest.iter().filter(|row| row[0] == "config").count(),
         DEFAULT_CONFIG_ROWS
@@ -517,8 +568,17 @@ fn native_command_resume_checks_all_retained_hashes_before_admitting_new_rows() 
     let template = manifest.iter().find(|row| row[0] == "template").unwrap();
     assert_eq!(template[1], "z");
     assert_eq!(template[2].as_str().unwrap().len(), 64);
-    let progress: serde_json::Value =
-        serde_json::from_str(first["progress"][0][1].as_str().unwrap()).unwrap();
+    let progress: serde_json::Value = serde_json::from_str(
+        first["progress"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row[0].as_str().unwrap().starts_with("import:"))
+            .unwrap()[1]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(progress["status"], "unfinished");
     assert_eq!(
         progress["source"],
@@ -528,6 +588,10 @@ fn native_command_resume_checks_all_retained_hashes_before_admitting_new_rows() 
     let resumed = logical(root.path());
     assert_eq!(resumed["templates"], first["templates"]);
     assert_eq!(resumed["manifest"], first["manifest"]);
+    assert_eq!(
+        resumed, first,
+        "unchanged replay must preserve every observed row"
+    );
     // A new earlier name must not commit before a changed/missing retained one.
     std::fs::write(templates.join("a.md"), "new row").unwrap();
     std::fs::write(templates.join("z.md"), "changed body").unwrap();
@@ -542,10 +606,67 @@ fn native_command_resume_checks_all_retained_hashes_before_admitting_new_rows() 
     assert_eq!(restored["templates"].as_array().unwrap().len(), 2);
     assert_eq!(
         restored["manifest"].as_array().unwrap().len(),
-        FIXTURE_ROWS + 1
+        FIXTURE_ROWS + STATE_MANIFEST_ROWS + 1
+    );
+    assert_fixture_manifest(
+        &restored["manifest"],
+        &[("z", "synthetic body"), ("a", "new row")],
     );
     assert_eq!(restored["templates"][0], first["templates"][0]);
     assert!(!root.path().join("source/.orch-project").exists());
+}
+
+#[test]
+fn retained_state_provenance_drift_refuses_before_an_appended_template() {
+    for damage in ["hash", "missing", "onboarding", "source"] {
+        let root = fixture();
+        assert_eq!(run(root.path(), &[]).status.code(), Some(1));
+        assert_fixture_manifest(&logical(root.path())["manifest"], &[("", "synthetic body")]);
+        match damage {
+            "hash" => {
+                sql(
+                    root.path(),
+                    r#"import sqlite3,sys
+c=sqlite3.connect(sys.argv[1]);c.execute("UPDATE import_manifest SET source_sha256=? WHERE entity='state'",('0'*64,));c.commit();c.close();print('null')"#,
+                );
+            }
+            "missing" => {
+                sql(
+                    root.path(),
+                    r#"import sqlite3,sys
+c=sqlite3.connect(sys.argv[1]);c.execute("DELETE FROM import_manifest WHERE entity='state'");c.commit();c.close();print('null')"#,
+                );
+            }
+            "onboarding" => {
+                sql(
+                    root.path(),
+                    r#"import sqlite3,sys
+c=sqlite3.connect(sys.argv[1]);c.execute("UPDATE project_config SET value='true' WHERE key='onboarding_completed'");c.commit();c.close();print('null')"#,
+                );
+            }
+            "source" => {
+                std::fs::write(root.path().join("source/.orchestry/state.json"), "{}").unwrap()
+            }
+            _ => unreachable!(),
+        }
+        std::fs::write(
+            root.path().join("source/.orchestry/templates/a.md"),
+            "new row",
+        )
+        .unwrap();
+        let before = logical(root.path());
+        let output = run(root.path(), &["--resume"]);
+        assert_eq!(output.status.code(), Some(1), "{damage}: {output:?}");
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["imported"], 0, "{damage}: {report}");
+        assert_eq!(report["unfinished"], true);
+        assert_eq!(logical(root.path()), before, "{damage}");
+        assert_eq!(
+            std::fs::read(root.path().join("source/.orchestry/templates/a.md")).unwrap(),
+            b"new row"
+        );
+        assert!(!root.path().join("source/.orch-project").exists());
+    }
 }
 
 #[test]
@@ -717,7 +838,13 @@ sys.stdin.readline();c.rollback();c.close()"#,
     assert!(!root.path().join("source/.orch-project").exists());
     let rows = logical(root.path());
     assert_eq!(rows["templates"].as_array().unwrap().len(), 1);
-    assert_eq!(rows["manifest"].as_array().unwrap().len(), FIXTURE_ROWS);
+    assert_eq!(
+        rows["manifest"].as_array().unwrap().len(),
+        FIXTURE_ROWS + STATE_MANIFEST_ROWS
+    );
+    assert_fixture_manifest(&rows["manifest"], &[("", "synthetic body")]);
+    assert_eq!(run(root.path(), &["--resume"]).status.code(), Some(1));
+    assert_eq!(logical(root.path()), rows);
 }
 
 #[test]
@@ -796,6 +923,7 @@ fn existing_destination_with_an_aliased_parent_resumes_on_the_native_writer() {
     std::fs::create_dir_all(root.path().join("real/home")).unwrap();
     std::os::unix::fs::symlink(root.path().join("real"), root.path().join("alias")).unwrap();
     let destination = root.path().join("alias/home/destination");
+    let mut first = None;
     for args in [&[][..], &["--resume"][..]] {
         let output = command_at_home(root.path(), args, &root.path().join("data-home"))
             .env("ORCH_DATA_DIR", &destination)
@@ -805,13 +933,32 @@ fn existing_destination_with_an_aliased_parent_resumes_on_the_native_writer() {
         let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(value["imported"], FIXTURE_ROWS, "{value}");
         assert_eq!(value["unfinished"], true);
+        let output = python(root.path()).args(["-c", r#"import sqlite3,sys,json
+c=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True)
+print(json.dumps({t:c.execute('SELECT * FROM '+t+' ORDER BY 1,2').fetchall() for t in ['templates','import_manifest','daemon_config','project_config','counters']}))"#])
+            .arg(destination.join("orch.db")).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let rows: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        if let Some(first) = &first {
+            assert_eq!(&rows, first);
+        } else {
+            first = Some(rows);
+        }
     }
-    let output = python(root.path()).args(["-c", "import sqlite3,sys,json; c=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True); print(json.dumps([c.execute('SELECT count(*),min(revision),max(revision) FROM templates').fetchone(),c.execute('SELECT count(*) FROM import_manifest').fetchone()])); c.close()"])
+    let output = python(root.path()).args(["-c", "import sqlite3,sys,json; c=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True); print(json.dumps([c.execute('SELECT count(*),min(revision),max(revision) FROM templates').fetchone(),c.execute('SELECT entity,entity_id,source_sha256 FROM import_manifest ORDER BY entity,entity_id').fetchall()])); c.close()"])
         .arg(root.path().join("real/home/destination/orch.db")).output().unwrap();
     assert!(output.status.success(), "{output:?}");
+    let rows: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(rows[0], serde_json::json!([1, 1, 1]));
     assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
-        serde_json::json!([[1, 1, 1], [FIXTURE_ROWS]])
+        rows[1].as_array().unwrap().len(),
+        FIXTURE_ROWS + STATE_MANIFEST_ROWS
+    );
+    assert_fixture_manifest(&rows[1], &[("", "synthetic body")]);
+    assert!(!root.path().join("source/.orch-project").exists());
+    assert_eq!(
+        std::fs::read(root.path().join("source/.orchestry/templates/.md")).unwrap(),
+        b"synthetic body"
     );
 }
 

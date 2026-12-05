@@ -1,9 +1,40 @@
 //! Signed Q3 representability checks, performed before any destination mutation.
 use super::check::Check;
 use super::names::short;
+use crate::import::memory::Catalogue;
 use orch_domain::OrchestratorState;
 use serde_json::{Value, value::RawValue};
-use std::collections::BTreeMap;
+
+/// Select the last top-level retry_queue without retaining or ordering unrelated
+/// source keys. serde still parses all values; the whole-document bounds have
+/// already been checked. Raw queue elements preserve byte identity for Q3.
+struct RetrySource(Option<Box<RawValue>>);
+impl<'de> serde::Deserialize<'de> for RetrySource {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Fields;
+        impl<'de> serde::de::Visitor<'de> for Fields {
+            type Value = RetrySource;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a state object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut queue = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "retry_queue" {
+                        queue = Some(map.next_value::<Box<RawValue>>()?);
+                    } else {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(RetrySource(queue))
+            }
+        }
+        deserializer.deserialize_map(Fields)
+    }
+}
 
 impl Check<'_> {
     pub(super) fn state_values(&mut self, bytes: &[u8], raw: &Value, state: &OrchestratorState) {
@@ -58,9 +89,9 @@ impl Check<'_> {
         if state.retry_queue.is_empty() {
             return;
         }
-        let source = serde_json::from_slice::<BTreeMap<String, Box<RawValue>>>(bytes)
+        let source = serde_json::from_slice::<RetrySource>(bytes)
             .ok()
-            .and_then(|mut fields| fields.remove("retry_queue"))
+            .and_then(|fields| fields.0)
             .and_then(|queue| serde_json::from_str::<Vec<Box<RawValue>>>(queue.get()).ok());
         let Some(source) = source.filter(|entries| entries.len() == state.retry_queue.len()) else {
             self.refuse(
@@ -72,14 +103,18 @@ impl Check<'_> {
             );
             return;
         };
-        let mut seen = BTreeMap::new();
+        let mut seen = Catalogue::new();
         let mut duplicates = 0u64;
         for (position, (entry, original)) in state.retry_queue.iter().zip(&source).enumerate() {
             if entry.attempt == 0 || entry.task_id.is_empty() {
                 self.refuse(path, "state_retry_attempt", None, None,
                     &format!("retry task {} at queue position {position} requires a nonempty task and a positive attempt", short(&entry.task_id)));
             }
-            if let Some(&(first, bytes)) = seen.get(entry.task_id.as_str()) {
+            crate::import::work::add(
+                crate::import::work::Counter::StateIndexKeyBytes,
+                (entry.task_id.len() + 1) as u64,
+            );
+            if let Some(&(first, bytes)) = seen.get_key(entry.task_id.as_str()) {
                 if bytes == original.get() && entry.attempt > 0 {
                     duplicates += 1;
                     self.counts().retry_duplicate_entries += 1;
@@ -89,7 +124,7 @@ impl Check<'_> {
                 }
                 continue;
             }
-            seen.insert(entry.task_id.as_str(), (position, original.get()));
+            seen.insert(entry.task_id.clone(), (position, original.get()));
             let conversion = match deadline(&entry.due_at) {
                 Ok(Deadline::Exact(_)) => continue,
                 Ok(Deadline::Rounded(_)) => (
@@ -126,14 +161,14 @@ impl Check<'_> {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum Deadline {
+pub(super) enum Deadline {
     Unparseable,
     BeforeEpoch,
     Exact(i64),
     Rounded(i64),
 }
 
-fn deadline(text: &str) -> Result<Deadline, ()> {
+pub(super) fn deadline(text: &str) -> Result<Deadline, ()> {
     let Some((whole, fraction)) = instant(text) else {
         return Ok(Deadline::Unparseable);
     };

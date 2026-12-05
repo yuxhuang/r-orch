@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn command(root: &Path, destination: &str, resume: bool) -> Command {
+pub(super) fn command(root: &Path, destination: &str, resume: bool) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_orch"));
     command
         .env_clear()
@@ -85,7 +85,7 @@ fn run(root: &Path, destination: &str, resume: bool) -> Vec<u64> {
     assert_eq!(value["unfinished"], true);
     assert_eq!(
         value["detail"],
-        "supported native rows retained; import unfinished: state, events, attachments, R121 and R125 are not implemented",
+        "supported native rows retained; import unfinished: events, attachments, R121 and R125 are not implemented",
         "{value}"
     );
     assert_eq!(value["preflight"]["counts"]["tasks"], 1);
@@ -245,7 +245,7 @@ mod work_evidence {
     const BASE_TASKS: usize = 64;
     /// A single in-process import may not outlive the E55 300 s ceiling.
     const CAP: Duration = Duration::from_secs(300);
-    const STAGED_DETAIL: &str = "supported native rows retained; import unfinished: state, events, attachments, R121 and R125 are not implemented";
+    const STAGED_DETAIL: &str = "supported native rows retained; import unfinished: events, attachments, R121 and R125 are not implemented";
 
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
     fn exclusive() -> MutexGuard<'static, ()> {
