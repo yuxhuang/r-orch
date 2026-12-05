@@ -12,7 +12,9 @@ the generator conventions and the first recipe families (`core_lib`, then `e47` 
 | `recipes/<family>.py` | one module per family; `generate()` yields `(label, document-bytes)` deterministically |
 | `recipes/rust_source_pins.tsv` | one row per (recipe, Rust file): where the public source of a port lives, by git blob id |
 | `family_identities.tsv` | one row per family: `family`, `outputs` (documents yielded), `documents` (distinct), `identity` |
+| `fixtures/` | 95 verbatim copies of tracked public YAML files and `INDEX.tsv` (name, SHA-256, `<path>@<ref>`) |
 | `test_recipes.py` | determinism, the pinned identities, the structure each family's Rust test relies on, provenance, privacy |
+| `test_fixtures.py` | the fixture copies: index digest, file set, per-file digests, citations, and (with a clone) the public bytes |
 
 A document's identity is the lower-case hex SHA-256 of its bytes. A family's `identity` is the SHA-256 of its
 distinct document identities, sorted, each followed by a line feed. The pinned value is the one the 1.0-era
@@ -63,10 +65,21 @@ E54_SOURCE_REPO=<path of a clone of the public repository> python3 -I scripts/ci
 `RustSources` then reads each row from that clone: the blob must be the blob at the cited path in the cited commit, and
 every listed item must be defined in it. Without the variable that class is skipped and the run says so.
 
+## Public fixture copies
+
+`fixtures/` holds documents the readers' tests take from tracked files of this repository: the
+organization templates, the examples, the `storage-v1` and `storage/generated` trees, the index-recovery sources and
+the three `f2_decoder` task files. Each is a byte-for-byte copy; `INDEX.tsv` names its source (`main`, or for the
+`f2_decoder` files the head commit of the open PR 631, where they are public until it merges: land this slice after or
+with that PR, or re-cite them on `main`). `infra_lib` (a later slice) reads these copies, not the live tree, so a
+change to a tracked file does not move a document. `test_fixtures.py` pins the digest of `INDEX.tsv`, so editing a copy
+and its row together fails; with `E54_SOURCE_REPO` it also compares every copy with the public bytes.
+
 ## Run
 
 ```
 python3 -I scripts/ci/t21-e54/corpus/test_recipes.py
+python3 -I scripts/ci/t21-e54/corpus/test_fixtures.py
 ```
 
 The tests take a few seconds and write nothing.
