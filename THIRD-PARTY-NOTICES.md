@@ -21,6 +21,8 @@ and [`deny.toml`](deny.toml) limits which licences they may use. See [Rust crate
 | One Dark (colour values) | [joshdick/onedark.vim](https://github.com/joshdick/onedark.vim) | MIT | `crates/orch-tui/src/theme.rs` (`ONE_DARK`) |
 | Solarized (colour values) | [altercation/solarized](https://github.com/altercation/solarized) | MIT | `crates/orch-tui/src/theme.rs` (`SOLARIZED_DARK` and `SOLARIZED_LIGHT`) |
 | Tokyo Night (colour values) | [tokyo-night/tokyo-night-vscode-theme](https://github.com/tokyo-night/tokyo-night-vscode-theme) | MIT | `crates/orch-tui/src/theme.rs` (`TOKYO_NIGHT`) |
+| libyaml (as transpiled by `unsafe-libyaml` 0.2.11) | [yaml/libyaml](https://github.com/yaml/libyaml), [dtolnay/unsafe-libyaml](https://github.com/dtolnay/unsafe-libyaml) | MIT | `scripts/ci/t21-e54/corpus/recipes/_e48_libyaml.py`, `_infra_emit.py`, and the emitter section of `f2.py` (Python ports of the emitter, for the test-corpus generator only) |
+| `serde_yaml_ng` 0.10.0 | [acatton/serde-yaml-ng](https://github.com/acatton/serde-yaml-ng) | MIT | `scripts/ci/t21-e54/corpus/recipes/_infra_emit.py`, `_e48_libyaml.py`, `_e48_writer.py` and the writer section of `f2.py` (Python ports of its scalar-style and `to_string` logic, for the test-corpus generator only) |
 
 When you add material that originates outside this project, add a row and a section here in the same PR. Add a
 line to `NOTICE` only when the material's licence requires one (for example, it comes with its own Apache-2.0
@@ -428,6 +430,84 @@ NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
 LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
 WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+```
+
+## libyaml, unsafe-libyaml and serde_yaml_ng (emitter ports)
+
+The test-corpus generator under `scripts/ci/t21-e54/corpus/` reproduces, in Python, the bytes that
+`serde_yaml_ng::to_string` writes, so that its documents equal the ones the Rust tests feed to the YAML readers. It
+does so by porting, function for function, the libyaml emitter that `serde_yaml_ng` drives and the scalar-style
+choice of `serde_yaml_ng`'s serializer. The ports are adaptations of third-party source, so their licences apply
+to the files below. They are test tooling: no `orch` binary contains them.
+
+- **Upstream:** `unsafe-libyaml` 0.2.11, `src/emitter.rs` (https://github.com/dtolnay/unsafe-libyaml; the crate
+  as published on crates.io), itself a mechanical translation to Rust of the C library libyaml
+  (https://github.com/yaml/libyaml, `src/emitter.c`); and `serde_yaml_ng` 0.10.0, `src/ser.rs`, `src/de.rs` and
+  `src/libyaml/emitter.rs` (https://github.com/acatton/serde-yaml-ng; the crate as published on crates.io).
+  The two crates are the versions pinned in `Cargo.lock`.
+- **Licence:** MIT, for each of libyaml, `unsafe-libyaml` and `serde_yaml_ng` (the `license` field of both crates and
+  libyaml's `License` file).
+- **Copyright:** libyaml: Copyright (c) 2017-2020 Ingy döt Net, Copyright (c) 2006-2016 Kirill Simonov.
+  `unsafe-libyaml`: David Tolnay (its published `LICENSE-MIT` carries the licence text without a copyright line, and
+  its `Cargo.toml` names David Tolnay as author). `serde_yaml_ng`: Copyright 2024 Antoine Catton, Copyright
+  2016-2024 David Tolnay.
+- **Files:** `scripts/ci/t21-e54/corpus/recipes/_e48_libyaml.py` and `_infra_emit.py` (the emitter ports),
+  `_e48_writer.py` (the repository's own writer built on the port), and the emitter and scalar-style section of
+  `scripts/ci/t21-e54/corpus/recipes/f2.py`. Each module header names the upstream functions it ports. The
+  Python source is r-orch's own expression of that logic and is distributed under r-orch's Apache-2.0 licence
+  together with the notices below.
+
+libyaml (also the licence of its transpilation, `unsafe-libyaml`, which ships the same text without a copyright
+line):
+
+```text
+Copyright (c) 2017-2020 Ingy döt Net
+Copyright (c) 2006-2016 Kirill Simonov
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies
+of the Software, and to permit persons to whom the Software is furnished to do
+so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+`unsafe-libyaml` (David Tolnay) and `serde_yaml_ng`:
+
+```text
+MIT License
+
+Copyright 2024 Antoine Catton
+Copyright 2016-2024 David Tolnay
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies
+of the Software, and to permit persons to whom the Software is furnished to do
+so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 ```
 
 ## Rust crate dependencies
