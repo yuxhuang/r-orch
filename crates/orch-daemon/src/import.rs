@@ -328,6 +328,10 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
         result.detail = "bounded caller has no supported rows to import".into();
         return result;
     }
+    if prepared.verify_state_source().is_err() {
+        result.detail = "state source changed before writing".into();
+        return result;
+    }
     // Perform the first verified second read before creating the destination.
     let input = prepared.clone();
     let first = match tokio::task::spawn_blocking(move || input.load_row(0)).await {
@@ -339,6 +343,10 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
     };
     if cancelled(&cancel) {
         result.detail = "cancelled before writing".into();
+        return result;
+    }
+    if prepared.verify_state_source().is_err() {
+        result.detail = "state source changed before writing".into();
         return result;
     }
     // Only a successful mkdir or holder publication crosses the write boundary.
@@ -411,6 +419,31 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
         }
         return result;
     }
+    let state_plan = prepared.state_plan();
+    let state_status = match storage
+        .check_import_state(
+            caller.clone(),
+            source.to_string_lossy().into_owned(),
+            state_plan.clone(),
+        )
+        .await
+    {
+        Ok((attempt, status))
+            if attempt.outcome == WriteOutcome::Committed && attempt.result.is_ok() =>
+        {
+            status
+        }
+        _ => {
+            result.detail = "native state prefix check refused resume; import unfinished".into();
+            let _ = storage.close().await;
+            return result;
+        }
+    };
+    if prepared.verify_state_source().is_err() {
+        result.detail = "state source changed; import unfinished".into();
+        let _ = storage.close().await;
+        return result;
+    }
     // Validate every retained payload before admitting any newly added source row.
     // Each load remains bounded and the source guards survive every awaited receipt.
     for index in 0..prepared.row_count() {
@@ -424,7 +457,20 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
                 break;
             }
         };
-        let checked = if matches!(row.entity, orch_core::store::Entity::Task(_)) {
+        let recovered = state_plan
+            .group_for(&row.entity)
+            .is_some_and(|group| group < state_status.0)
+            && state_plan.target(&row.entity) != row.entity;
+        let checked = if recovered {
+            storage
+                .validate_recovered_import_row(
+                    caller.clone(),
+                    source.to_string_lossy().into_owned(),
+                    state_plan.clone(),
+                    row,
+                )
+                .await
+        } else if matches!(row.entity, orch_core::store::Entity::Task(_)) {
             storage
                 .stage_import_task(
                     caller.clone(),
@@ -479,6 +525,15 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
             result.detail =
                 "cancelled, source guard changed or disk below floor; import unfinished".into();
             break;
+        }
+        if state_plan
+            .group_for(&row.entity)
+            .is_some_and(|group| group < state_status.0)
+            && state_plan.target(&row.entity) != row.entity
+        {
+            // Every retained row was verified against this exact prefix above.
+            result.imported += 1;
+            continue;
         }
         if matches!(row.entity, orch_core::store::Entity::Task(_)) {
             let current = row;
@@ -550,11 +605,77 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
         }
     }
 
+    if result.detail.is_empty() {
+        loop {
+            if cancelled(&cancel)
+                || prepared.verify_state_source().is_err()
+                || disk_floor(&data).is_err()
+            {
+                result.detail =
+                    "state source changed, cancelled or disk below floor; import unfinished".into();
+                break;
+            }
+            let status = match storage
+                .check_import_state(
+                    caller.clone(),
+                    source.to_string_lossy().into_owned(),
+                    state_plan.clone(),
+                )
+                .await
+            {
+                Ok((attempt, status))
+                    if attempt.outcome == WriteOutcome::Committed && attempt.result.is_ok() =>
+                {
+                    status
+                }
+                _ => {
+                    result.detail =
+                        "native state prefix check refused resume; import unfinished".into();
+                    break;
+                }
+            };
+            if status.2 {
+                break;
+            }
+            let rows = if status.0 < state_plan.groups {
+                let input = prepared.clone();
+                match tokio::task::spawn_blocking(move || input.load_state_group(status.0)).await {
+                    Ok(Ok(rows)) => rows,
+                    _ => {
+                        result.detail = "state group source changed; import unfinished".into();
+                        break;
+                    }
+                }
+            } else {
+                Vec::new()
+            };
+            if cancelled(&cancel) || prepared.verify_state_source().is_err() {
+                result.detail = "state source changed or cancelled; import unfinished".into();
+                break;
+            }
+            match storage
+                .import_state_step(
+                    caller.clone(),
+                    source.to_string_lossy().into_owned(),
+                    state_plan.clone(),
+                    rows,
+                )
+                .await
+            {
+                Ok(attempt)
+                    if attempt.outcome == WriteOutcome::Committed && attempt.result.is_ok() => {}
+                _ => {
+                    result.detail = "native state batch did not confirm success; import unfinished, no automatic retry".into();
+                    break;
+                }
+            }
+        }
+    }
     if storage.close().await.is_err() {
         result.detail = "writer shutdown failed; import unfinished".into();
     }
     if result.detail.is_empty() {
-        result.detail = "supported native rows retained; import unfinished: state, events, attachments, R121 and R125 are not implemented".into();
+        result.detail = "supported native rows retained; import unfinished: events, attachments, R121 and R125 are not implemented".into();
     }
     // `storage.close` has drained before these held guards leave scope.
     drop(storage);

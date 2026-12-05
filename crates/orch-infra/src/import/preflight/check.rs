@@ -253,6 +253,7 @@ pub(super) struct CheckedSources {
     pub(super) native: Vec<super::NativeSource>,
     pub(super) config: super::ConfigSource,
     pub(super) scratch: Option<std::sync::Arc<File>>,
+    pub(super) state: Option<crate::import::state::StatePlan>,
 }
 
 pub(super) fn run_on(
@@ -280,6 +281,8 @@ pub(super) fn run_on(
         native: Vec::new(),
         run_plan: crate::import::run_plan::Planner::new(options.scratch_exclusions.clone()),
         config: super::ConfigSource::default(),
+        identities: Default::default(),
+        state_plan: None,
     };
     if let Some(plan) = check.plan(orch)? {
         check.examine(orch, plan)?;
@@ -317,6 +320,7 @@ pub(super) fn run_on(
         native: check.native,
         config: check.config,
         scratch: check.run_plan.file(),
+        state: check.state_plan,
     })
 }
 
@@ -325,11 +329,13 @@ pub(super) struct Check<'a> {
     pub(super) probe: &'a dyn ProcessProbe,
     runtime: &'a tokio::runtime::Runtime,
     pub(super) report: Report,
+    pub(super) identities: crate::import::state::Identities,
+    pub(super) state_plan: Option<crate::import::state::StatePlan>,
     listed: u64,
     templates: Vec<super::TemplateSource>,
     native: Vec<super::NativeSource>,
     run_plan: crate::import::run_plan::Planner,
-    config: super::ConfigSource,
+    pub(super) config: super::ConfigSource,
     /// One fold key for each task id of the listing (R117): fold key to the id.
     tasks: BTreeMap<Vec<u8>, Vec<u8>>,
     auto_agent: bool,
@@ -872,10 +878,26 @@ impl Check<'_> {
                     {
                         self.run_plan.branch(&d.id, branch)?;
                     }
-                    task.map(|d| d.id)
+                    task.map(|d| {
+                        if d.id.as_bytes() == stem {
+                            self.identities.tasks.insert(d.id.clone(), d.status);
+                        }
+                        d.id
+                    })
                 }
                 Store::Agents => serde_yaml_ng::from_value::<orch_domain::Agent>(value).map(|d| {
                     agent_policy = Some(d.config.approval_policy);
+                    if d.id.as_bytes() == stem {
+                        self.identities.agents.insert(
+                            d.id.clone(),
+                            (
+                                d.current_task
+                                    .as_deref()
+                                    .map(crate::import::state::identity),
+                                d.remote.is_some(),
+                            ),
+                        );
+                    }
                     d.id
                 }),
                 Store::Goals => serde_yaml_ng::from_value::<orch_domain::Goal>(value).map(|d| d.id),
@@ -905,6 +927,7 @@ impl Check<'_> {
                         }
                         if run.id.as_bytes() == stem {
                             self.run_plan.run(&run)?;
+                            self.identities.runs.insert(run.id.clone(), (crate::import::state::identity(&run.task_id), crate::import::state::identity(&run.agent_id), run.status));
                         }
                         Ok(run.id)
                     }

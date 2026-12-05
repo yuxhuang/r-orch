@@ -7,6 +7,7 @@
 #![cfg(target_os = "linux")]
 
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
@@ -655,7 +656,8 @@ for table in ['tasks','agents','goals','messages','context_entries','templates']
 s['project_config']={k:json.loads(v) for k,v in c.execute('SELECT key,value FROM project_config')}
 s['config_revisions']=list(c.execute('SELECT key,revision FROM project_config ORDER BY key'))
 s['manifest']=list(c.execute('SELECT entity,entity_id,source_sha256 FROM import_manifest ORDER BY entity,entity_id'))
-s['progress']=list(c.execute("SELECT key,value,revision FROM daemon_config WHERE key LIKE 'import:%' ORDER BY key"))
+s['state_progress']=list(c.execute("SELECT key,value,revision FROM daemon_config WHERE key LIKE 'import-state:%' ORDER BY key"))
+s['progress']=list(c.execute("SELECT key,value,revision FROM daemon_config WHERE key LIKE 'import:%' OR key LIKE 'import-state:%' ORDER BY key"))
 print(json.dumps(s));c.close()"#,
     )
 }
@@ -714,14 +716,77 @@ fn native_values_and_dense_positions_survive_writer_shutdown_and_unchanged_resum
     assert_eq!(first["goals"][0]["title"], "b");
     assert_eq!(first["messages"][0]["body"], "m");
     assert_eq!(first["context_entries"][0]["value"], "b");
-    assert_eq!(first["manifest"].as_array().unwrap().len(), 35);
+    // 19 frozen config rows + 5 families of 3 + one template remain
+    // 35 imported entities; state completion adds exactly one provenance row.
+    let manifest = first["manifest"].as_array().unwrap();
+    assert_eq!(manifest.len(), 35 + 1);
+    let config_hash = format!("{:x}", Sha256::digest(b"missing config.yml"));
+    let mut expected = Vec::new();
+    for key in [
+        "project.name",
+        "project.description",
+        "defaults.agent.adapter",
+        "defaults.agent.approval_policy",
+        "defaults.agent.max_turns",
+        "defaults.agent.timeout_ms",
+        "defaults.agent.stall_timeout_ms",
+        "defaults.agent.workspace_mode",
+        "defaults.agent.prompt_mode",
+        "defaults.task.max_attempts",
+        "defaults.task.priority",
+        "scheduling.poll_interval_ms",
+        "run_cap",
+        "scheduling.retry_base_delay_ms",
+        "scheduling.retry_max_delay_ms",
+        "prompt",
+        "peer.name",
+        "peer.listen",
+        "legacy.config",
+    ] {
+        expected.push(json!(["config", key, config_hash]));
+    }
+    for (store, family) in [
+        ("tasks", "task"),
+        ("agents", "agent"),
+        ("goals", "goal"),
+        ("messages", "message"),
+        ("context", "context"),
+    ] {
+        for id in ["a", "b", "c"] {
+            let extension = if matches!(store, "messages" | "context") {
+                "json"
+            } else {
+                "yml"
+            };
+            let bytes = fs::read(
+                root.path()
+                    .join(format!("source/.orchestry/{store}/{id}.{extension}")),
+            )
+            .unwrap();
+            expected.push(json!([family, id, format!("{:x}", Sha256::digest(bytes))]));
+        }
+    }
+    expected.push(json!([
+        "template",
+        "probe",
+        format!("{:x}", Sha256::digest(b"synthetic template"))
+    ]));
+    expected.push(json!([
+        "state",
+        "state.json",
+        format!("{:x}", Sha256::digest(b""))
+    ]));
+    expected.sort_by_key(Value::to_string);
+    let mut actual = manifest.clone();
+    actual.sort_by_key(Value::to_string);
+    assert_eq!(actual, expected);
+    assert_eq!(first["project_config"]["onboarding_completed"], false);
     assert_eq!(run(root.path(), &["--resume"], 1)["imported"], 35);
-    let mut resumed = observe(root.path());
-    let mut expected = first;
-    // Replaying retained rows advances unfinished progress revisions, not entities.
-    resumed.as_object_mut().unwrap().remove("progress");
-    expected.as_object_mut().unwrap().remove("progress");
-    assert_eq!(resumed, expected);
+    let resumed = observe(root.path());
+    assert_eq!(
+        resumed, first,
+        "unchanged replay must preserve entities and both checkpoints"
+    );
     assert_eq!(snapshot(&root.path().join("source"), true), before);
 }
 #[test]

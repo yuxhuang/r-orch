@@ -35,7 +35,40 @@ fn state_with_run(pid: u32) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     let orch = dir.path().join(".orchestry");
     fs::create_dir(&orch).unwrap();
-    let entry = json!({"run_id": "r1", "agent_id": "agt_a", "task_id": "tsk_r1", "pid": pid,
+    for directory in ["tasks", "runs", "agents"] {
+        fs::create_dir(orch.join(directory)).unwrap();
+    }
+    fs::write(
+        orch.join("tasks/tsk_r1.yml"),
+        json!({
+            "id":"tsk_r1","title":"synthetic R119 task","description":"fixture",
+            "status":"in_progress","priority":2,"attempts":1,"max_attempts":3,
+            "created_at":"2025-01-01T00:00:00.000Z","updated_at":"2025-01-01T00:00:00.000Z"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        orch.join("runs/run_r1.json"),
+        json!({
+            "id":"run_r1","task_id":"tsk_r1","agent_id":"agt_a","attempt":1,
+            "status":"running","started_at":"2025-01-01T00:00:00.000Z","pid":pid,
+            "workspace_path":"/never/open", "prompt":"synthetic"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        orch.join("agents/agt_a.yml"),
+        json!({
+            "id":"agt_a","name":"synthetic","adapter":"shell","status":"running",
+            "current_task":"tsk_r1","config":{"approval_policy":"manual"},
+            "stats":{"tasks_completed":0,"tasks_failed":0,"total_runs":0,"total_runtime_ms":0}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let entry = json!({"run_id": "run_r1", "agent_id": "agt_a", "task_id": "tsk_r1", "pid": pid,
         "started_at": "2025-01-01T00:00:00.000Z", "last_event_at": "2025-01-01T00:00:00.000Z"});
     fs::write(
         orch.join("state.json"),
@@ -46,13 +79,38 @@ fn state_with_run(pid: u32) -> tempfile::TempDir {
 }
 
 async fn check(dir: &tempfile::TempDir) -> orch_infra::import::preflight::Report {
-    preflight(
+    let before: Vec<_> = [
+        "state.json",
+        "tasks/tsk_r1.yml",
+        "runs/run_r1.json",
+        "agents/agt_a.yml",
+    ]
+    .iter()
+    .map(|path| {
+        (
+            path,
+            fs::read(dir.path().join(".orchestry").join(path)).unwrap(),
+        )
+    })
+    .collect();
+    let report = preflight(
         dir.path().to_owned(),
         Options::default(),
         Arc::new(SystemProbe),
     )
     .await
-    .unwrap()
+    .unwrap();
+    for (path, bytes) in before {
+        assert_eq!(
+            fs::read(dir.path().join(".orchestry").join(path)).unwrap(),
+            bytes
+        );
+    }
+    assert!(!dir.path().join(".orch-project").exists());
+    assert_eq!(report.counts.tasks, 1);
+    assert_eq!(report.counts.runs, 1);
+    assert_eq!(report.counts.agents, 1);
+    report
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -75,7 +133,7 @@ async fn refuses_while_a_recorded_process_exists() {
         .collect();
     assert_eq!(found, [("state.json", "in_flight_live")]);
     let detail = &report.refusals.listed[0].detail;
-    assert!(detail.contains("run r1; task tsk_r1"), "{detail}");
+    assert!(detail.contains("run run_r1; task tsk_r1"), "{detail}");
     assert!(detail.contains(&format!("pid {}", live.0.id())), "{detail}");
     assert!(
         detail.contains("the process and its process group were found"),

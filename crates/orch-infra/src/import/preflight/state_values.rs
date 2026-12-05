@@ -126,14 +126,14 @@ impl Check<'_> {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum Deadline {
+pub(super) enum Deadline {
     Unparseable,
     BeforeEpoch,
     Exact(i64),
     Rounded(i64),
 }
 
-fn deadline(text: &str) -> Result<Deadline, ()> {
+pub(super) fn deadline(text: &str) -> Result<Deadline, ()> {
     let Some((whole, fraction)) = instant(text) else {
         return Ok(Deadline::Unparseable);
     };

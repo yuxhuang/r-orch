@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn command(root: &Path, destination: &str, resume: bool) -> Command {
+pub(super) fn command(root: &Path, destination: &str, resume: bool) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_orch"));
     command
         .env_clear()
@@ -85,7 +85,7 @@ fn run(root: &Path, destination: &str, resume: bool) -> Vec<u64> {
     assert_eq!(value["unfinished"], true);
     assert_eq!(
         value["detail"],
-        "supported native rows retained; import unfinished: state, events, attachments, R121 and R125 are not implemented",
+        "supported native rows retained; import unfinished: events, attachments, R121 and R125 are not implemented",
         "{value}"
     );
     assert_eq!(value["preflight"]["counts"]["tasks"], 1);
