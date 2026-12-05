@@ -62,9 +62,9 @@ fn real_cli_persists_q1_tuples_without_changing_source_positions_or_observations
     }
     let dry = run(root.path(), &["--dry-run"], 0);
     assert!(!root.path().join("data").exists());
-    let write = run(root.path(), &[], 1);
+    let write = run(root.path(), &[], 0);
     assert_eq!(dry["preflight"], write["preflight"]);
-    assert_eq!(write["unfinished"], true);
+    assert_eq!(write["unfinished"], false);
     let first = observe(root.path());
     let rows = first["runs"].as_array().unwrap();
     assert_eq!(rows.len(), 6, "all checked Runs must persist");
@@ -100,8 +100,8 @@ fn real_cli_persists_q1_tuples_without_changing_source_positions_or_observations
     assert_eq!(first["task_epochs"][0]["next_epoch"], 7);
     assert!(first["leases"].as_array().unwrap().is_empty());
     assert!(first["intents"].as_array().unwrap().is_empty());
-    let resumed = run(root.path(), &["--resume"], 1);
-    assert_eq!(resumed["preflight"], dry["preflight"]);
+    let resumed = run(root.path(), &["--resume"], 0);
+    assert!(resumed["preflight"].is_null());
     assert_eq!(observe(root.path()), first);
 }
 
@@ -123,7 +123,7 @@ fn retained_run_source_tuple_branch_and_counter_drift_refuse_before_new_work() {
     ] {
         let root = tempfile::tempdir().unwrap();
         put(root.path(), "run_z", "opaque", 3);
-        run(root.path(), &[], 1);
+        super::legacy_runs::unfinished(root.path(), &[]);
         sql(
             root.path(),
             &format!(
@@ -140,7 +140,7 @@ fn retained_run_source_tuple_branch_and_counter_drift_refuse_before_new_work() {
     }
     let root = tempfile::tempdir().unwrap();
     put(root.path(), "run_z", "opaque", 3);
-    run(root.path(), &[], 1);
+    super::legacy_runs::unfinished(root.path(), &[]);
     let before = observe(root.path());
     put(root.path(), "run_a", "before", 0);
     // Drift in an ignored field still changes the original source hash.
@@ -171,12 +171,12 @@ fn recorded_proof_branch_is_exact_and_only_on_q1_final_run() {
         serde_yaml_ng::to_string(&task).unwrap(),
     )
     .unwrap();
-    run(root.path(), &[], 1);
+    run(root.path(), &[], 0);
     let rows = observe(root.path());
     assert_eq!(rows["runs"][0]["id"], "run_a");
     assert_eq!(rows["runs"][0]["branch"], "feature/opaque-é\n");
     assert!(rows["runs"][1]["branch"].is_null());
-    run(root.path(), &["--resume"], 1);
+    run(root.path(), &["--resume"], 0);
     assert_eq!(observe(root.path()), rows);
 }
 
@@ -189,7 +189,7 @@ fn real_cli_retains_all_runs_beyond_preview_limit_and_resumes_without_revisions(
     let dry = run(root.path(), &["--dry-run"], 0);
     assert_eq!(dry["preflight"]["counts"]["runs"], 1001);
     assert!(!root.path().join("data").exists());
-    let write = run(root.path(), &[], 1);
+    let write = run(root.path(), &[], 0);
     assert_eq!(write["preflight"], dry["preflight"]);
     let before = observe(root.path());
     let rows = before["runs"].as_array().unwrap();
@@ -198,7 +198,7 @@ fn real_cli_retains_all_runs_beyond_preview_limit_and_resumes_without_revisions(
     assert_eq!(rows.last().unwrap()["position"], 1001);
     assert!(rows.iter().all(|r| r["revision"] == 1));
     assert_eq!(before["task_epochs"][0]["next_epoch"], 1002);
-    run(root.path(), &["--resume"], 1);
+    run(root.path(), &["--resume"], 0);
     assert_eq!(observe(root.path()), before);
 }
 
@@ -206,17 +206,17 @@ fn real_cli_retains_all_runs_beyond_preview_limit_and_resumes_without_revisions(
 fn larger_valid_watermarks_survive_resume_and_new_source_runs_keep_source_positions() {
     let root = tempfile::tempdir().unwrap();
     put(root.path(), "run_a", "opaque", 0);
-    run(root.path(), &[], 1);
+    super::legacy_runs::unfinished(root.path(), &[]);
     sql(
         root.path(),
         r#"import sqlite3,sys
 c=sqlite3.connect(sys.argv[1]);c.execute("UPDATE counters SET value=42 WHERE name='position:run' OR name LIKE 'claimed_run:%'");c.execute('UPDATE task_epochs SET next_epoch=43');c.commit();print('null')"#,
     );
     let retained = observe(root.path());
-    run(root.path(), &["--resume"], 1);
+    super::legacy_runs::unfinished(root.path(), &[]);
     assert_eq!(observe(root.path()), retained);
     put(root.path(), "run_z", "zzzz", 5);
-    run(root.path(), &["--resume"], 1);
+    run(root.path(), &["--resume"], 0);
     let appended = observe(root.path());
     assert_eq!(appended["runs"][0], retained["runs"][0]);
     assert_eq!(appended["runs"][1]["position"], 2);
@@ -261,7 +261,7 @@ fn non_rfc3339_offset_bounds_remain_opaque_and_valid_extreme_offsets_keep_instan
         )
         .unwrap();
         let dry = run(root.path(), &["--dry-run"], 0);
-        let write = run(root.path(), &[], 1);
+        let write = run(root.path(), &[], 0);
         assert_eq!(dry["preflight"], write["preflight"]);
         let observed = observe(root.path());
         let rows = observed["runs"].as_array().unwrap();
@@ -285,7 +285,7 @@ fn non_rfc3339_offset_bounds_remain_opaque_and_valid_extreme_offsets_keep_instan
                 .filter(|r| r["run_no"] != 3)
                 .all(|r| r["branch"].is_null())
         );
-        run(root.path(), &["--resume"], 1);
+        run(root.path(), &["--resume"], 0);
         assert_eq!(observe(root.path()), observed);
     }
 }
@@ -339,7 +339,7 @@ fn long_common_prefixes_and_large_final_branch_survive_real_cli_write_and_resume
     .unwrap();
     let dry = run(root.path(), &["--dry-run"], 0);
     assert!(!root.path().join("data").exists());
-    let write = run(root.path(), &[], 1);
+    let write = run(root.path(), &[], 0);
     assert_eq!(dry["preflight"], write["preflight"]);
     let before = observe(root.path());
     let observed = before["runs"].as_array().unwrap();
@@ -401,6 +401,6 @@ print(json.dumps(result))"#,
         );
     }
     assert_eq!(dry["preflight"]["counts"]["uncounted_runs"], 3);
-    run(root.path(), &["--resume"], 1);
+    run(root.path(), &["--resume"], 0);
     assert_eq!(observe(root.path()), before);
 }

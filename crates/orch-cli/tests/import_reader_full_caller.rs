@@ -1,6 +1,6 @@
 //! Issue 146: reviewed reader vectors extended to persisted native rows.
-//! Synthetic inputs only. The candidate remains unfinished; this does not prove
-//! state/events/attachments, policy activation, R66, R121 or R125 acceptance.
+//! Synthetic inputs only. Completion and read-only replay here do not establish
+//! T21 acceptance or release qualification.
 //! Retained-payload validation-loop isolation belongs to the infra unit test
 //! `prewrite_validation_detects_native_drift_and_never_creates_unseen_rows`;
 //! this file checks observable refusal and couples its EIO fault to read count.
@@ -50,21 +50,74 @@ fn run(root: &Path, args: &[&str], exit: i32) -> Value {
     assert!(output.stderr.is_empty(), "{output:?}");
     let value: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(value["exit_code"], exit);
+    if exit == 0 {
+        assert_eq!(value["unfinished"], false);
+    }
     value
 }
 
-// Same observer contract as import_offline: observe file bytes with O_NOATIME;
-// complete directory listing before recording metadata. Source access times are
-// excluded, since ordinary source reads may advance them. Destination metadata
-// includes access time. Never repair a timestamp to make a check pass.
+// Stop the real importer at its final transaction. All retained rows and the
+// unfinished marker are produced by the importer, including its source baseline.
+// This fixture deliberately does not manufacture a completed import then erase it.
+fn unfinished(root: &Path, args: &[&str]) -> Value {
+    let destination = root
+        .join("data")
+        .join(orch_infra::data_dir::paths::default_name(&root.join("source")).unwrap());
+    unfinished_at(root, &destination, || {
+        let mut arguments = args.to_vec();
+        arguments.push("--resume");
+        run(root, &arguments, 1)
+    })
+}
+
+fn unfinished_at(root: &Path, destination: &Path, import: impl FnOnce() -> Value) -> Value {
+    let destination = destination.to_owned();
+    std::thread::spawn(move || {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            use orch_infra::data_dir::{DataDir, Holder, LockKind};
+            use orch_infra::sqlite::{SqliteStorage, StorageOptions};
+            use std::os::unix::fs::PermissionsExt;
+            let data_home = destination.parent().unwrap();
+            fs::create_dir_all(data_home).unwrap();
+            fs::set_permissions(data_home, fs::Permissions::from_mode(0o700)).unwrap();
+            let data = std::sync::Arc::new(DataDir::acquire(&destination, &Holder {
+                kind: LockKind::Import,
+                pid: std::process::id(),
+                started_at: "synthetic".into(),
+                binary_version: "test".into(),
+                executable: "unfinished import fixture".into(),
+            }).unwrap());
+            SqliteStorage::open(data, StorageOptions::default()).unwrap().close().await.unwrap();
+            destination.join("orch.db")
+        })
+    }).join().map(|database| {
+        let sql = |statement: &str| {
+            let output = Command::new("/usr/bin/python3").env_clear()
+                .env("HOME", root.join("home")).env("TMPDIR", root)
+                .args(["-I", "-c", "import sqlite3,sys;c=sqlite3.connect(sys.argv[1]);c.executescript(sys.argv[2]);c.commit()"])
+                .arg(&database).arg(statement).output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+        };
+        sql("CREATE TRIGGER hold_import_completion BEFORE DELETE ON daemon_config WHEN OLD.key LIKE 'import:%' BEGIN SELECT RAISE(ABORT,'synthetic completion interruption'); END");
+        let result = import();
+        assert_eq!(result["unfinished"], true, "{result}");
+        assert_eq!(result["detail"], "completion transaction did not confirm success; retry with --resume", "fixture must reach the final transaction");
+        sql("DROP TRIGGER hold_import_completion");
+        result
+    }).unwrap()
+}
+
+// Observe bytes with O_NOATIME and finish listing before recording metadata.
+// ADR 0025 excludes source and destination access times: ordinary read-only
+// validation may advance them. Preserve every byte and all other metadata.
 type Snapshot = BTreeMap<PathBuf, (Vec<u8>, Vec<i128>)>;
-fn snapshot(root: &Path, source: bool) -> Snapshot {
-    fn walk(base: &Path, path: &Path, source: bool, out: &mut Snapshot) {
+fn snapshot(root: &Path) -> Snapshot {
+    fn walk(base: &Path, path: &Path, out: &mut Snapshot) {
         let mut bytes = Vec::new();
         let kind = fs::symlink_metadata(path).unwrap().file_type();
         if kind.is_dir() {
             for entry in fs::read_dir(path).unwrap() {
-                walk(base, &entry.unwrap().path(), source, out);
+                walk(base, &entry.unwrap().path(), out);
             }
         } else if kind.is_file() {
             fs::OpenOptions::new()
@@ -88,8 +141,6 @@ fn snapshot(root: &Path, source: bool) -> Snapshot {
                     m.uid() as i128,
                     m.gid() as i128,
                     m.size() as i128,
-                    if source { 0 } else { m.atime() as i128 },
-                    if source { 0 } else { m.atime_nsec() as i128 },
                     m.mtime() as i128,
                     m.mtime_nsec() as i128,
                     m.ctime() as i128,
@@ -100,14 +151,25 @@ fn snapshot(root: &Path, source: bool) -> Snapshot {
     }
     let mut out = BTreeMap::new();
     if root.exists() {
-        walk(root, root, source, &mut out);
+        walk(root, root, &mut out);
     }
     out
 }
 
+// Publishing the pointer changes the project directory's size and times.
+// Its identity, permissions and every pre-existing entry must remain unchanged.
+fn assert_completed_source(mut actual: Snapshot, expected: &Snapshot) {
+    assert!(actual.remove(Path::new(".orch-project")).is_some());
+    let mut expected = expected.clone();
+    let actual_root = actual.remove(Path::new("")).unwrap();
+    let expected_root = expected.remove(Path::new("")).unwrap();
+    assert_eq!(&actual_root.1[..6], &expected_root.1[..6]);
+    assert_eq!(actual, expected);
+}
+
 fn refusal_parity(root: &Path, existing: bool) -> Value {
-    let source = snapshot(&root.join("source"), true);
-    let destination = snapshot(&root.join("data"), false);
+    let source = snapshot(&root.join("source"));
+    let destination = destination_snapshot(&root.join("data"));
     let mut report = None;
     let modes: &[&[&str]] = if existing {
         &[&["--resume", "--dry-run"], &["--resume"]]
@@ -118,8 +180,12 @@ fn refusal_parity(root: &Path, existing: bool) -> Value {
         let value = run(root, args, 2);
         assert_eq!(value["imported"], 0);
         assert_eq!(value["unfinished"], false);
-        assert_eq!(snapshot(&root.join("source"), true), source);
-        assert_eq!(snapshot(&root.join("data"), false), destination);
+        assert_eq!(snapshot(&root.join("source")), source);
+        assert_destination_eq(
+            destination_snapshot(&root.join("data")),
+            &destination,
+            &root.join("data"),
+        );
         if !existing {
             assert!(!root.join("data").exists());
         }
@@ -135,7 +201,7 @@ fn refusal_parity(root: &Path, existing: bool) -> Value {
 fn prepare(existing: bool) -> tempfile::TempDir {
     let root = fixture();
     if existing {
-        assert_eq!(run(root.path(), &[], 1)["imported"], 20);
+        assert_eq!(unfinished(root.path(), &[])["imported"], 20);
     }
     root
 }
@@ -209,10 +275,10 @@ fn c_v1_v7_v8_v14_defaults_and_explicit_caps_are_persisted() {
         if let Some(input) = input {
             put(root.path(), "config.yml", input);
         }
-        let before = snapshot(&root.path().join("source"), true);
+        let before = snapshot(&root.path().join("source"));
         let dry = run(root.path(), &["--dry-run"], 0);
         assert!(!root.path().join("data").exists());
-        let write = run(root.path(), &[], 1);
+        let write = run(root.path(), &[], 0);
         assert_eq!(dry["preflight"], write["preflight"]);
         assert_eq!(dry["preflight"]["run_cap"], cap);
         assert_eq!(
@@ -235,8 +301,8 @@ fn c_v1_v7_v8_v14_defaults_and_explicit_caps_are_persisted() {
         assert_eq!(settings["project.description"], Value::Null);
         assert_eq!(settings["legacy.config"], json!({}));
         assert!(settings.get("scheduling.max_concurrent_agents").is_none());
-        assert_eq!(write["unfinished"], true);
-        assert_eq!(snapshot(&root.path().join("source"), true), before);
+        assert_eq!(write["unfinished"], false);
+        assert_completed_source(snapshot(&root.path().join("source")), &before);
     }
 }
 
@@ -351,10 +417,10 @@ fn x_v1_to_v3_v8_to_v11_index_order_is_persisted_in_every_family() {
             if let Some(input) = input {
                 put(root.path(), &format!("{store}/_index.json"), input);
             }
-            let before = snapshot(&root.path().join("source"), true);
+            let before = snapshot(&root.path().join("source"));
             let dry = run(root.path(), &["--dry-run"], 0);
             assert!(!root.path().join("data").exists());
-            let write = run(root.path(), &[], 1);
+            let write = run(root.path(), &[], 0);
             assert_eq!(dry["preflight"], write["preflight"]);
             let report = &dry["preflight"];
             let order: Vec<_> = report["order"]["listed"]
@@ -369,7 +435,7 @@ fn x_v1_to_v3_v8_to_v11_index_order_is_persisted_in_every_family() {
                 notes(report, "index_unreadable").count(),
                 usize::from(unreadable)
             );
-            assert_eq!(snapshot(&root.path().join("source"), true), before);
+            assert_completed_source(snapshot(&root.path().join("source")), &before);
             assert_eq!(write["imported"], 23);
             assert_family(root.path(), store, &expected);
         }
@@ -405,13 +471,13 @@ fn r111_adjacent_blank_and_malformed_lines_form_one_gap_in_both_mode_reports() {
             "runs/run_synthetic.jsonl",
             format!("{event}\r\n{blank}\r\n{blank}\r\ninvalid\r\n{event}\r\n"),
         );
-        let before = snapshot(&root.path().join("source"), true);
+        let before = snapshot(&root.path().join("source"));
         let dry = run(root.path(), &["--dry-run"], 0);
-        let write = run(root.path(), &[], 1);
+        let write = run(root.path(), &[], 0);
         assert_eq!(dry["preflight"], write["preflight"]);
         assert_eq!(dry["preflight"]["counts"]["run_events"], 2);
         assert_eq!(dry["preflight"]["counts"]["run_event_gaps"], 1);
-        assert_eq!(snapshot(&root.path().join("source"), true), before);
+        assert_completed_source(snapshot(&root.path().join("source")), &before);
     }
 }
 
@@ -448,14 +514,14 @@ fn x_v14_symlinks_fifos_and_hard_links_are_terminal_prewrite_refusals() {
                 "fifo" => nix::unistd::mkfifo(&index, nix::sys::stat::Mode::S_IRUSR).unwrap(),
                 _ => unreachable!(),
             }
-            let target_before = snapshot(&target, false);
+            let target_before = snapshot(&target);
             let report = refusal_parity(root.path(), existing);
             assert_eq!(
                 finding(&report, "file_kind")["path"],
                 ".orchestry/tasks/_index.json"
             );
             assert_eq!(notes(&report, "index_unreadable").count(), 0);
-            assert_eq!(snapshot(&target, false), target_before);
+            assert_eq!(snapshot(&target), target_before);
         }
     }
 }
@@ -527,7 +593,7 @@ fn terminal_index_open_error_is_io_and_never_an_unreadable_index() {
         // The snapshot cannot read the intentionally unreadable file. Keep the
         // metadata and inode separately, and use the kernel error as the input.
         let meta = fs::metadata(&index).unwrap();
-        let before = snapshot(&root.path().join("data"), false);
+        let before = destination_snapshot(&root.path().join("data"));
         let dry_args: &[&str] = if existing {
             &["--resume", "--dry-run"]
         } else {
@@ -542,7 +608,11 @@ fn terminal_index_open_error_is_io_and_never_an_unreadable_index() {
             ".orchestry/tasks/_index.json"
         );
         assert_eq!(notes(&dry["preflight"], "index_unreadable").count(), 0);
-        assert_eq!(snapshot(&root.path().join("data"), false), before);
+        assert_destination_eq(
+            destination_snapshot(&root.path().join("data")),
+            &before,
+            &root.path().join("data"),
+        );
         assert_eq!(dry["imported"], 0);
         assert_eq!(write["unfinished"], false);
         let after = fs::metadata(&index).unwrap();
@@ -561,7 +631,7 @@ fn auto_policy_requires_owner_confirmation_before_either_mode_can_write() {
     let mut agent = entity("agents", "a");
     agent["config"]["approval_policy"] = json!("auto");
     put(root.path(), "agents/a.yml", agent.to_string());
-    let before = snapshot(&root.path().join("source"), true);
+    let before = snapshot(&root.path().join("source"));
     for (args, exit, detail) in [
         (&["--dry-run"][..], 0, "dry run; no import batches admitted"),
         (&[][..], 2, "owner confirmation"),
@@ -581,7 +651,7 @@ fn auto_policy_requires_owner_confirmation_before_either_mode_can_write() {
         assert_eq!(result["unfinished"], false);
         assert!(!root.path().join("data").exists());
         assert!(!root.path().join("source/.orch-project").exists());
-        assert_eq!(snapshot(&root.path().join("source"), true), before);
+        assert_eq!(snapshot(&root.path().join("source")), before);
     }
 }
 
@@ -704,8 +774,8 @@ fn full_fixture() -> tempfile::TempDir {
 #[test]
 fn native_values_and_dense_positions_survive_writer_shutdown_and_unchanged_resume() {
     let root = full_fixture();
-    let before = snapshot(&root.path().join("source"), true);
-    assert_eq!(run(root.path(), &[], 1)["imported"], 35);
+    let before = snapshot(&root.path().join("source"));
+    assert_eq!(run(root.path(), &[], 0)["imported"], 35);
     for store in STORES {
         assert_family(root.path(), store, &["b", "a", "c"]);
     }
@@ -717,9 +787,9 @@ fn native_values_and_dense_positions_survive_writer_shutdown_and_unchanged_resum
     assert_eq!(first["messages"][0]["body"], "m");
     assert_eq!(first["context_entries"][0]["value"], "b");
     // 19 frozen config rows + 5 families of 3 + one template remain
-    // 35 imported entities; state completion adds exactly one provenance row.
+    // 35 imported entities, one state row and five legacy index digests.
     let manifest = first["manifest"].as_array().unwrap();
-    assert_eq!(manifest.len(), 35 + 1);
+    assert_eq!(manifest.len(), 35 + 1 + STORES.len());
     let config_hash = format!("{:x}", Sha256::digest(b"missing config.yml"));
     let mut expected = Vec::new();
     for key in [
@@ -776,18 +846,29 @@ fn native_values_and_dense_positions_survive_writer_shutdown_and_unchanged_resum
         "state.json",
         format!("{:x}", Sha256::digest(b""))
     ]));
+    for store in STORES {
+        let path = format!("{store}/_index.json");
+        let bytes = fs::read(root.path().join("source/.orchestry").join(&path)).unwrap();
+        expected.push(json!([
+            "legacy_file_v1",
+            serde_json::to_string(&json!([path, bytes.len()])).unwrap(),
+            format!("{:x}", Sha256::digest(bytes))
+        ]));
+    }
     expected.sort_by_key(Value::to_string);
     let mut actual = manifest.clone();
     actual.sort_by_key(Value::to_string);
     assert_eq!(actual, expected);
     assert_eq!(first["project_config"]["onboarding_completed"], false);
-    assert_eq!(run(root.path(), &["--resume"], 1)["imported"], 35);
+    let replay = run(root.path(), &["--resume"], 0);
+    assert_eq!(replay["imported"], 0);
+    assert!(replay["preflight"].is_null());
     let resumed = observe(root.path());
     assert_eq!(
         resumed, first,
         "unchanged replay must preserve entities and both checkpoints"
     );
-    assert_eq!(snapshot(&root.path().join("source"), true), before);
+    assert_completed_source(snapshot(&root.path().join("source")), &before);
 }
 #[test]
 fn known_config_values_keep_json_types_and_unknown_policy_keys_stay_inert() {
@@ -797,10 +878,10 @@ fn known_config_values_keep_json_types_and_unknown_policy_keys_stay_inert() {
         "config.yml",
         "project: {name: synthetic, description: retained}\nscheduling: {max_concurrent_agents: 2, poll_interval_ms: 1234}\ndefaults: {agent: {max_turns: 7}, task: {priority: 1}}\nprompt: {template: custom, extension: inert}\npreapproval: true\nrun_cap: 999\ncustom: {values: [true, null, 42]}\n",
     );
-    let before = snapshot(&root.path().join("source"), true);
+    let before = snapshot(&root.path().join("source"));
     let dry = run(root.path(), &["--dry-run"], 0);
     assert!(!root.path().join("data").exists());
-    let write = run(root.path(), &[], 1);
+    let write = run(root.path(), &[], 0);
     assert_eq!(dry["preflight"], write["preflight"]);
     let db = observe(root.path());
     let config = &db["project_config"];
@@ -815,20 +896,36 @@ fn known_config_values_keep_json_types_and_unknown_policy_keys_stay_inert() {
         config["legacy.config"],
         json!({"preapproval":true,"run_cap":999,"prompt":{"extension":"inert"},"custom":{"values":[true,null,42]}})
     );
-    assert!(!config.as_object().unwrap().contains_key("preapproval"));
+    assert_eq!(
+        config["preapproval"], false,
+        "the legacy unknown key grants no policy authority"
+    );
+    assert!(
+        db["config_revisions"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(["preapproval", 1]))
+    );
     assert!(
         !config
             .as_object()
             .unwrap()
             .contains_key("scheduling.max_concurrent_agents")
     );
-    assert_eq!(snapshot(&root.path().join("source"), true), before);
+    assert_completed_source(snapshot(&root.path().join("source")), &before);
+    let replay = run(root.path(), &["--resume"], 0);
+    assert!(replay["preflight"].is_null());
+    assert_eq!(
+        observe(root.path()),
+        db,
+        "completed replay preserves policy and native rows"
+    );
 }
 #[test]
 fn changed_retained_order_or_native_payload_refuses_resume_before_new_rows() {
     for changed in ["order", "native", "source"] {
         let root = full_fixture();
-        run(root.path(), &[], 1);
+        unfinished(root.path(), &[]);
         put(
             root.path(),
             "tasks/zz_new.yml",
@@ -855,28 +952,36 @@ c=sqlite3.connect(sys.argv[1]);c.execute("UPDATE project_config SET value='999' 
             _ => unreachable!(),
         }
         let before = observe(root.path());
-        let source = snapshot(&root.path().join("source"), true);
-        assert_eq!(run(root.path(), &["--resume"], 1)["imported"], 0);
+        let source = snapshot(&root.path().join("source"));
+        assert_eq!(
+            run(
+                root.path(),
+                &["--resume"],
+                if changed == "order" { 2 } else { 1 }
+            )["imported"],
+            0
+        );
         assert_eq!(observe(root.path()), before);
-        assert_eq!(snapshot(&root.path().join("source"), true), source);
+        assert_eq!(snapshot(&root.path().join("source")), source);
     }
 }
 #[test]
 fn resumed_append_matches_uninterrupted_logical_entities_and_manifest_hashes() {
     let root = full_fixture();
-    run(root.path(), &[], 1);
+    unfinished(root.path(), &[]);
     put(
         root.path(),
         "tasks/zz_new.yml",
         entity("tasks", "zz_new").to_string(),
     );
-    run(root.path(), &["--resume"], 1);
+    run(root.path(), &["--resume"], 0);
     assert_family(root.path(), "tasks", &["b", "a", "c", "zz_new"]);
     let resumed = observe(root.path());
     // Re-run the same immutable source at the same canonical path into another
     // private destination. Project identity and imported source hashes then agree.
     fs::rename(root.path().join("data"), root.path().join("resumed-data")).unwrap();
-    run(root.path(), &[], 1);
+    fs::remove_file(root.path().join("source/.orch-project")).unwrap();
+    run(root.path(), &[], 0);
     let fresh = observe(root.path());
     for table in [
         "tasks",
@@ -895,7 +1000,7 @@ fn resumed_append_matches_uninterrupted_logical_entities_and_manifest_hashes() {
 #[test]
 fn committed_entities_and_manifest_rollback_together_when_manifest_insert_fails() {
     let root = full_fixture();
-    run(root.path(), &[], 1);
+    unfinished(root.path(), &[]);
     put(
         root.path(),
         "tasks/zz_new.yml",
@@ -935,7 +1040,7 @@ c=sqlite3.connect(sys.argv[1]);c.execute("CREATE TRIGGER fail_manifest BEFORE IN
         root.path(),
         "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute('DROP TRIGGER fail_manifest'); c.commit(); c.close(); print('null')",
     );
-    run(root.path(), &["--resume"], 1);
+    run(root.path(), &["--resume"], 0);
     assert_family(root.path(), "tasks", &["b", "a", "c", "zz_new"]);
 }
 
@@ -987,7 +1092,7 @@ ssize_t read(int fd,void *buf,size_t count) {
         .expect("Linux terminal-read regression requires cc");
     assert!(compiled.status.success(), "{compiled:?}");
     let marker = root.path().join("faulted");
-    let source = snapshot(&root.path().join("source"), true);
+    let source = snapshot(&root.path().join("source"));
     let output = Command::new(env!("CARGO_BIN_EXE_orch"))
         .env_clear()
         .env("HOME", root.path().join("home"))
@@ -1038,11 +1143,12 @@ ssize_t read(int fd,void *buf,size_t count) {
             .any(|r| r[0] == "task" && r[1] == "b")
     );
     assert!(!root.path().join("source/.orch-project").exists());
-    assert_eq!(snapshot(&root.path().join("source"), true), source);
-    assert_eq!(run(root.path(), &["--resume"], 1)["imported"], 35);
+    assert_eq!(snapshot(&root.path().join("source")), source);
+    assert_eq!(run(root.path(), &["--resume"], 0)["imported"], 35);
     let resumed = observe(root.path());
     fs::rename(root.path().join("data"), root.path().join("resumed-data")).unwrap();
-    run(root.path(), &[], 1);
+    fs::remove_file(root.path().join("source/.orch-project")).unwrap();
+    run(root.path(), &[], 0);
     let fresh = observe(root.path());
     for table in [
         "tasks",
@@ -1057,7 +1163,7 @@ ssize_t read(int fd,void *buf,size_t count) {
     ] {
         assert_eq!(resumed[table], fresh[table], "{table}");
     }
-    assert_eq!(snapshot(&root.path().join("source"), true), source);
+    assert_completed_source(snapshot(&root.path().join("source")), &source);
 }
 
 #[test]
@@ -1085,9 +1191,78 @@ fn durable_order_includes_entities_beyond_the_thousand_row_report_preview() {
         1000
     );
     assert_eq!(dry["preflight"]["order"]["more"], 2);
-    let write = run(root.path(), &[], 1);
+    let write = run(root.path(), &[], 0);
     assert_eq!(dry["preflight"], write["preflight"]);
     assert_eq!(write["imported"], 1022);
     let expected: Vec<_> = ids.iter().map(String::as_str).collect();
     assert_family(root.path(), "context", &expected);
+}
+
+// Only the computed destination's exact WAL/SHM may undergo SQLite housekeeping.
+// Read every table in one transaction, including committed WAL rows. Keep the
+// ordinary file snapshot intact until comparison so directory changes are
+// allowed only when one of these two entries was created or removed.
+fn destination_snapshot(root: &Path) -> (Snapshot, serde_json::Value) {
+    let name =
+        orch_infra::data_dir::paths::default_name(&root.parent().unwrap().join("source")).unwrap();
+    let db = root.join(name).join("orch.db");
+    let rows = if db.exists() {
+        let output = std::process::Command::new("/usr/bin/python3")
+            .env_clear()
+            .args(["-I", "-c", r#"
+import sqlite3,json,sys
+c=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True)
+c.execute('BEGIN')
+out={}
+for (name,) in c.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").fetchall():
+    quoted='"'+name.replace('"','""')+'"'
+    rows=[[{'blob':v.hex()} if isinstance(v,bytes) else v for v in row] for row in c.execute('SELECT * FROM '+quoted)]
+    out[name]=sorted(rows,key=lambda r:json.dumps(r,sort_keys=True))
+print(json.dumps(out,sort_keys=True))
+"#])
+            .arg(db).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice(&output.stdout).unwrap()
+    } else {
+        serde_json::Value::Null
+    };
+    (snapshot(root), rows)
+}
+
+#[track_caller]
+fn assert_destination_eq(
+    actual: (Snapshot, serde_json::Value),
+    expected: &(Snapshot, serde_json::Value),
+    root: &Path,
+) {
+    assert_eq!(actual.1, expected.1, "destination logical rows changed");
+    let mut actual = actual.0;
+    let mut expected = expected.0.clone();
+    let parent = std::path::PathBuf::from(
+        orch_infra::data_dir::paths::default_name(&root.parent().unwrap().join("source")).unwrap(),
+    );
+    if expected.contains_key(&parent.join("orch.db")) {
+        let mut inventory_changed = false;
+        for name in ["orch.db-wal", "orch.db-shm"] {
+            let path = parent.join(name);
+            let a = actual.remove(&path);
+            let e = expected.remove(&path);
+            // Housekeeping never authorizes a symlink, directory or hard link.
+            for entry in [&a, &e].into_iter().flatten() {
+                assert_eq!(
+                    entry.1[2] & nix::libc::S_IFMT as i128,
+                    nix::libc::S_IFREG as i128
+                );
+                assert_eq!(entry.1[3], 1);
+            }
+            inventory_changed |= a.is_some() != e.is_some();
+        }
+        if inventory_changed {
+            // Only this directory's size/write times can reflect sidecar entries;
+            // retain its device, inode, mode, link count, uid and gid.
+            actual.get_mut(&parent).unwrap().1[6..].fill(0);
+            expected.get_mut(&parent).unwrap().1[6..].fill(0);
+        }
+    }
+    assert_eq!(actual, expected, "destination files or metadata changed");
 }

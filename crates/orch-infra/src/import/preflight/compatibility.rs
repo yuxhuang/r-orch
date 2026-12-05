@@ -40,7 +40,21 @@ impl Check<'_> {
                 plan.stopped = true;
                 return Ok(plan);
             };
-            match self.index_read(file, &path)? {
+            let file_id = super::super::identity(&file)?;
+            let directory = super::super::identity(&level.dir)?;
+            let Some(bytes) = self.read(&file, Limits::JSON.bytes, &path)? else {
+                plan.stopped = true;
+                return Ok(plan);
+            };
+            self.legacy_pins.push(crate::import::completion::LegacyPin {
+                path: path.clone(),
+                root: (0, 0),
+                directory: Some(directory),
+                file: Some(file_id),
+                size: bytes.len() as u64,
+                sha256: format!("{:x}", Sha256::digest(&bytes)),
+            });
+            match self.index_bytes(&bytes, &path) {
                 IndexRead::Value(value) => Some(value),
                 IndexRead::Unreadable => None,
                 IndexRead::Stopped => {
@@ -101,27 +115,32 @@ impl Check<'_> {
         Ok(plan)
     }
 
+    #[cfg(test)]
     fn index_read(&mut self, reader: impl Read, path: &str) -> Result<IndexRead, PreflightError> {
         let Some(bytes) = self.read(reader, Limits::JSON.bytes, path)? else {
             return Ok(IndexRead::Stopped);
         };
-        match check_json(&bytes, Limits::JSON) {
+        Ok(self.index_bytes(&bytes, path))
+    }
+
+    fn index_bytes(&mut self, bytes: &[u8], path: &str) -> IndexRead {
+        match check_json(bytes, Limits::JSON) {
             Ok(()) => {
                 self.counts().indexes += 1;
                 if bytes.iter().copied().find(|b| !b.is_ascii_whitespace()) != Some(b'[') {
-                    return Ok(IndexRead::Unreadable);
+                    return IndexRead::Unreadable;
                 }
-                let entries = serde_json::from_slice::<Vec<Box<RawValue>>>(&bytes)
+                let entries = serde_json::from_slice::<Vec<Box<RawValue>>>(bytes)
                     .expect("JSON budget pass checked an array's syntax");
-                Ok(IndexRead::Value(entries))
+                IndexRead::Value(entries)
             }
             Err(r) if r.rule == "parse" => {
                 self.counts().indexes += 1;
-                Ok(IndexRead::Unreadable)
+                IndexRead::Unreadable
             }
             Err(r) => {
                 self.refusal(path, r);
-                Ok(IndexRead::Stopped)
+                IndexRead::Stopped
             }
         }
     }
@@ -357,6 +376,7 @@ mod tests {
                 report: Report::default(),
                 identities: Default::default(),
                 state_plan: None,
+                legacy_pins: Vec::new(),
                 listed: 0,
                 tasks: BTreeMap::new(),
                 auto_agent: false,

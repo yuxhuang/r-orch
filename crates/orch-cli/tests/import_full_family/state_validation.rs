@@ -26,6 +26,24 @@ fn snapshot(root: &Path) -> BTreeMap<std::path::PathBuf, Vec<u8>> {
     files
 }
 
+// The owner's destination-only exception allows SQLite WAL housekeeping;
+// preserve every other file and compare all logical rows as well.
+fn destination_snapshot(root: &Path) -> (BTreeMap<std::path::PathBuf, Vec<u8>>, Value) {
+    let mut files = snapshot(root);
+    let database = files
+        .keys()
+        .find(|p| p.file_name().is_some_and(|n| n == "orch.db"))
+        .cloned();
+    let rows = if let Some(db) = database {
+        files.remove(&db.with_extension("db-wal"));
+        files.remove(&db.with_extension("db-shm"));
+        super::completion::all_rows(&root.join(db))
+    } else {
+        Value::Null
+    };
+    (files, rows)
+}
+
 #[test]
 fn signed_q3_refusals_have_dry_write_parity_and_preserve_fresh_and_retained_destinations() {
     for retained in [false, true] {
@@ -56,13 +74,13 @@ fn signed_q3_refusals_have_dry_write_parity_and_preserve_fresh_and_retained_dest
             fs::create_dir_all(orch.join("templates")).unwrap();
             fs::write(orch.join("templates/plain.md"), "original template").unwrap();
             if retained {
-                run(root.path(), &[], 1);
+                super::legacy_runs::unfinished(root.path(), &[]);
                 fs::write(orch.join("templates/new.md"), "must never persist").unwrap();
             }
             let bytes = serde_json::to_vec(&state).unwrap();
             fs::write(orch.join("state.json"), &bytes).unwrap();
             let source_before = snapshot(&orch);
-            let data_before = snapshot(&root.path().join("data"));
+            let data_before = destination_snapshot(&root.path().join("data"));
             let dry = run(root.path(), &["--dry-run", "--resume"], 2);
             let write = run(root.path(), &["--resume"], 2);
             assert_eq!(dry["preflight"], write["preflight"]);
@@ -81,7 +99,7 @@ fn signed_q3_refusals_have_dry_write_parity_and_preserve_fresh_and_retained_dest
                     .contains("private body")
             );
             assert_eq!(snapshot(&orch), source_before);
-            assert_eq!(snapshot(&root.path().join("data")), data_before);
+            assert_eq!(destination_snapshot(&root.path().join("data")), data_before);
             if !retained {
                 assert!(!root.path().join("data").exists());
             }

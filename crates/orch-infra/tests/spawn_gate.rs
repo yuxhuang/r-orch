@@ -47,6 +47,11 @@ const EXCEPTIONS: &[(&str, usize, &str)] = &[
         "cfg(test) ETXTBSY-safe version-probe script writer",
     ),
     (
+        "orch-infra/src/data_dir/confined.rs",
+        1,
+        "cfg(test) exact crash-child re-exec with a cleared environment and private fixture; parent waits for exit 73",
+    ),
+    (
         "orch-infra/src/data_dir/spool.rs",
         1,
         "cfg(test) synthetic SIGKILL child; parent reaps it before fixture cleanup",

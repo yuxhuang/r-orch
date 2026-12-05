@@ -1313,3 +1313,51 @@ async fn attachments_use_listed_names_and_recheck_identity_size_and_raw_hash() {
     fs::write(&path, loaded.bytes).unwrap();
     assert!(prepared.load_attachment(0).is_err());
 }
+
+#[tokio::test]
+async fn legacy_baseline_pins_discarded_indexes_and_absence() {
+    let root = tempfile::tempdir().unwrap();
+    let tasks = root.path().join(".orchestry/tasks");
+    fs::create_dir_all(&tasks).unwrap();
+    fs::write(tasks.join("_index.json"), b"not json").unwrap();
+    let prepared = prepare(
+        root.path().to_owned(),
+        Options::default(),
+        Arc::new(SystemProbe),
+    )
+    .await
+    .unwrap();
+    assert!(!prepared.report.refused());
+    prepared.verify_legacy_sources().unwrap();
+    let pins = prepared.legacy_pins();
+    assert_eq!(pins.len(), 6);
+    let index = pins.iter().find(|p| p.path == "tasks/_index.json").unwrap();
+    assert_eq!(index.size, 8);
+    assert_eq!(index.manifest().unwrap().sha256.len(), 64);
+    fs::write(tasks.join("_index.json"), b"bad json").unwrap();
+    assert!(prepared.verify_legacy_sources().is_err());
+    fs::write(tasks.join("_index.json"), b"not json").unwrap();
+    prepared.verify_legacy_sources().unwrap();
+    fs::write(root.path().join(".orchestry/state.json"), b"{}").unwrap();
+    assert!(prepared.verify_legacy_sources().is_err());
+}
+
+#[test]
+fn completed_repair_guard_pins_existing_and_absent_legacy_locks() {
+    for existing in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let orch = root.path().join(".orchestry");
+        fs::create_dir(&orch).unwrap();
+        let lock = orch.join(".daemon-owner.lock");
+        if existing {
+            fs::write(&lock, b"original owner").unwrap();
+        }
+        let guard = RepairGuard::acquire(root.path().to_owned()).unwrap();
+        guard.verify().unwrap();
+        if existing {
+            fs::rename(&lock, orch.join("old-owner")).unwrap();
+        }
+        fs::write(&lock, b"new owner").unwrap();
+        assert!(guard.verify().is_err());
+    }
+}

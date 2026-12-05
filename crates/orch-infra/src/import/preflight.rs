@@ -26,9 +26,8 @@
 //! Left to the slices that wire what they depend on, and listed here so that nothing
 //! reads this module as a finished importer:
 //! - preflight creates no destination database, blob, pointer or resume record.
-//! - the offline daemon facade retains this check for its bounded template writer;
-//!   config and indexed-family loading now share that guard. Full import completion
-//!   and final integrated #146/#192 qualification remain separate obligations.
+//! - the offline facade retains these guards through native batches and completion;
+//!   final integrated #146/#192 qualification remains a separate obligation.
 mod check;
 mod inflight;
 mod names;
@@ -161,9 +160,78 @@ struct TemplateSource {
     hash: String,
 }
 
+/// Source exclusion for pointer-only replay. It deliberately reads no legacy
+/// payload, but retains and rechecks the same owner lock used by full imports.
+pub struct RepairGuard {
+    project: PathBuf,
+    root: crate::data_dir::confined::ConfinedDir,
+    orch: Option<crate::data_dir::confined::ConfinedDir>,
+    legacy: Option<crate::data_dir::LegacyGuard>,
+}
+impl RepairGuard {
+    pub fn acquire(project: PathBuf) -> Result<Self, PreflightError> {
+        use crate::data_dir::confined::{ConfinedDir, ConfinedError};
+        let root = ConfinedDir::open(&project)
+            .map_err(|_| PreflightError::Source("source directory unavailable".into()))?;
+        let orch = match root.open_dir(".orchestry") {
+            Ok(dir) => Some(dir),
+            Err(ConfinedError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => {
+                return Err(PreflightError::Source(
+                    "source state directory unavailable".into(),
+                ));
+            }
+        };
+        let legacy = match &orch {
+            Some(dir) => crate::data_dir::LegacyGuard::acquire_from(dir)
+                .map_err(|_| PreflightError::Source("cannot acquire source owner lock".into()))?,
+            None => None,
+        };
+        let guard = Self {
+            project,
+            root,
+            orch,
+            legacy,
+        };
+        guard.verify()?;
+        Ok(guard)
+    }
+    pub fn root(&self) -> &crate::data_dir::confined::ConfinedDir {
+        &self.root
+    }
+    pub fn procedural_exclusion(&self) -> bool {
+        self.legacy.is_none()
+    }
+    pub fn verify(&self) -> Result<(), PreflightError> {
+        use crate::data_dir::confined::{ConfinedDir, ConfinedError, FileAccess};
+        let changed = || PreflightError::Source("source repair guard changed".into());
+        let named = ConfinedDir::open(&self.project).map_err(|_| changed())?;
+        if identity(&named)? != identity(&self.root)? {
+            return Err(changed());
+        }
+        match (&self.orch, named.open_dir(".orchestry")) {
+            (None, Err(ConfinedError::Io(e))) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            (Some(original), Ok(current)) if identity(original)? == identity(&current)? => {
+                if let Some(legacy) = &self.legacy {
+                    legacy.verify(&current).map_err(|_| changed())
+                } else {
+                    match current.open_file(".daemon-owner.lock", FileAccess::Untrusted) {
+                        Err(ConfinedError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                            Ok(())
+                        }
+                        _ => Err(changed()),
+                    }
+                }
+            }
+            _ => Err(changed()),
+        }
+    }
+}
+
 /// A check and its confined source, retained until all admitted work drains.
 /// Templates, config, teams and the five indexed families are loadable one row at a time.
 pub struct PreparedImport {
+    legacy_pins: Vec<super::completion::LegacyPin>,
     pub report: Report,
     orch: crate::data_dir::confined::ConfinedDir,
     root: crate::data_dir::confined::ConfinedDir,
@@ -180,6 +248,86 @@ pub struct PreparedImport {
     state: Arc<super::StatePlan>,
 }
 impl PreparedImport {
+    pub fn legacy_pins(&self) -> Vec<super::completion::LegacyPin> {
+        self.legacy_pins.clone()
+    }
+    pub fn project_identity(&self) -> Result<(u64, u64), PreflightError> {
+        identity(&self.root)
+    }
+    /// Re-list fixed names through retained directory descriptors, never tuple paths.
+    pub fn verify_legacy_sources(&self) -> Result<(), PreflightError> {
+        use crate::data_dir::confined::{ConfinedError, FileAccess};
+        use sha2::{Digest, Sha256};
+        self.verify_source()?;
+        for (path, pin) in super::completion::LEGACY_PATHS
+            .iter()
+            .zip(&self.legacy_pins)
+        {
+            if identity(&self.root)? != pin.root {
+                return Err(PreflightError::Source(
+                    "legacy root identity changed".into(),
+                ));
+            }
+            let (directory, name) = if *path == "state.json" {
+                (None, "state.json")
+            } else {
+                let (directory, name) = path.split_once('/').expect("fixed legacy index path");
+                (Some(directory), name)
+            };
+            let dir = match directory {
+                Some(name) => match self.orch.open_dir(name) {
+                    Ok(dir) => dir,
+                    Err(ConfinedError::Io(e))
+                        if e.kind() == std::io::ErrorKind::NotFound && pin.directory.is_none() =>
+                    {
+                        continue;
+                    }
+                    _ => return Err(PreflightError::Source("legacy directory changed".into())),
+                },
+                None => self
+                    .root
+                    .open_dir(".orchestry")
+                    .map_err(|_| PreflightError::Source("legacy directory changed".into()))?,
+            };
+            if Some(identity(&dir)?) != pin.directory {
+                return Err(PreflightError::Source(
+                    "legacy directory identity changed".into(),
+                ));
+            }
+            let listing = source::list_bounded(&dir, ENTRY_LIMIT)?;
+            if listing.over || listing.names.iter().any(|entry| entry == name) != pin.file.is_some()
+            {
+                return Err(PreflightError::Source(
+                    "legacy source inventory changed".into(),
+                ));
+            }
+            match (pin.file, dir.open_file(name, FileAccess::Untrusted)) {
+                (None, Err(ConfinedError::Io(e))) if e.kind() == std::io::ErrorKind::NotFound => (),
+                (Some(id), Ok(file))
+                    if identity(&file)? == id && file.metadata()?.len() == pin.size =>
+                {
+                    let bytes = super::document::read_bounded(
+                        CancelableRead {
+                            inner: file,
+                            cancel: &self.cancel,
+                        },
+                        super::document::Limits::JSON.bytes,
+                    )
+                    .map_err(|_| PreflightError::Source("legacy source read refused".into()))?;
+                    if format!("{:x}", Sha256::digest(&bytes)) != pin.sha256 {
+                        return Err(PreflightError::Source("legacy source bytes changed".into()));
+                    }
+                }
+                _ => {
+                    return Err(PreflightError::Source(
+                        "legacy source presence or identity changed".into(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn state_plan(&self) -> Arc<super::StatePlan> {
         self.state.clone()
     }
@@ -626,6 +774,7 @@ async fn prepare_inner(
         let mut options = options;
         options.scratch_exclusions.push(project.canonicalize()?);
         let check::CheckedSources {
+            mut legacy_pins,
             report,
             templates,
             events,
@@ -680,7 +829,50 @@ async fn prepare_inner(
             onboarding_position: 1,
         });
         state.source.root = identity(&root)?;
+        for path in super::completion::LEGACY_PATHS {
+            if path == "state.json" {
+                legacy_pins.push(super::completion::LegacyPin {
+                    path: path.into(),
+                    root: identity(&root)?,
+                    directory: Some(state.source.directory),
+                    file: state.source.file,
+                    size: state.source.bytes,
+                    sha256: if state.source.file.is_some() {
+                        state.source.sha256.clone()
+                    } else {
+                        String::new()
+                    },
+                });
+            } else if !legacy_pins.iter().any(|pin| pin.path == path) {
+                let directory = path.split_once('/').expect("fixed legacy index path").0;
+                let directory = match orch.open_dir(directory) {
+                    Ok(dir) => Some(identity(&dir)?),
+                    Err(crate::data_dir::confined::ConfinedError::Io(e))
+                        if e.kind() == std::io::ErrorKind::NotFound =>
+                    {
+                        None
+                    }
+                    Err(_) if report.refused() => None,
+                    Err(_) => {
+                        return Err(PreflightError::Source("legacy directory changed".into()));
+                    }
+                };
+                legacy_pins.push(super::completion::LegacyPin {
+                    path: path.into(),
+                    root: identity(&root)?,
+                    directory,
+                    file: None,
+                    size: 0,
+                    sha256: String::new(),
+                });
+            }
+        }
+        for pin in &mut legacy_pins {
+            pin.root = identity(&root)?;
+        }
+        legacy_pins.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(PreparedImport {
+            legacy_pins,
             state: Arc::new(state),
             task_inventory,
             report,

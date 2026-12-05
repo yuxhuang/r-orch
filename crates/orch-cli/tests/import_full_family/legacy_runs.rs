@@ -34,6 +34,61 @@ pub(super) fn run(root: &Path, args: &[&str], exit: i32) -> Value {
     assert!(output.stderr.is_empty(), "{output:?}");
     serde_json::from_slice(&output.stdout).unwrap()
 }
+// Stop the real importer at its final transaction. All retained rows and the
+// unfinished marker are produced by the importer, including its source baseline.
+// This fixture deliberately does not manufacture a completed import then erase it.
+pub(super) fn unfinished(root: &Path, args: &[&str]) -> Value {
+    let destination = root
+        .join("data")
+        .join(orch_infra::data_dir::paths::default_name(&root.join("source")).unwrap());
+    unfinished_at(root, &destination, || {
+        let mut arguments = args.to_vec();
+        arguments.push("--resume");
+        run(root, &arguments, 1)
+    })
+}
+
+pub(super) fn unfinished_at(
+    root: &Path,
+    destination: &Path,
+    import: impl FnOnce() -> Value,
+) -> Value {
+    let destination = destination.to_owned();
+    std::thread::spawn(move || {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            use orch_infra::data_dir::{DataDir, Holder, LockKind};
+            use orch_infra::sqlite::{SqliteStorage, StorageOptions};
+            use std::os::unix::fs::PermissionsExt;
+            let data_home = destination.parent().unwrap();
+            fs::create_dir_all(data_home).unwrap();
+            fs::set_permissions(data_home, fs::Permissions::from_mode(0o700)).unwrap();
+            let data = std::sync::Arc::new(DataDir::acquire(&destination, &Holder {
+                kind: LockKind::Import,
+                pid: std::process::id(),
+                started_at: "synthetic".into(),
+                binary_version: "test".into(),
+                executable: "unfinished import fixture".into(),
+            }).unwrap());
+            SqliteStorage::open(data, StorageOptions::default()).unwrap().close().await.unwrap();
+            destination.join("orch.db")
+        })
+    }).join().map(|database| {
+        let sql = |statement: &str| {
+            let output = Command::new("/usr/bin/python3").env_clear()
+                .env("HOME", root.join("home")).env("TMPDIR", root)
+                .args(["-I", "-c", "import sqlite3,sys;c=sqlite3.connect(sys.argv[1]);c.executescript(sys.argv[2]);c.commit()"])
+                .arg(&database).arg(statement).output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+        };
+        sql("CREATE TRIGGER hold_import_completion BEFORE DELETE ON daemon_config WHEN OLD.key LIKE 'import:%' BEGIN SELECT RAISE(ABORT,'synthetic completion interruption'); END");
+        let result = import();
+        assert_eq!(result["unfinished"], true, "{result}");
+        assert_eq!(result["detail"], "completion transaction did not confirm success; retry with --resume", "fixture must reach the final transaction");
+        sql("DROP TRIGGER hold_import_completion");
+        result
+    }).unwrap()
+}
+
 #[test]
 fn legacy_process_start_is_reported_and_ignored_in_dry_write_and_resume() {
     for identity in [
@@ -53,9 +108,9 @@ fn legacy_process_start_is_reported_and_ignored_in_dry_write_and_resume() {
         put(root.path(), &bytes);
         let dry = run(root.path(), &["--dry-run"], 0);
         assert!(!root.path().join("data").exists());
-        let write = run(root.path(), &[], 1);
-        let resumed = run(root.path(), &["--resume"], 1);
-        for report in [&dry, &write, &resumed] {
+        let write = run(root.path(), &[], 0);
+        let resumed = run(root.path(), &["--resume"], 0);
+        for report in [&dry, &write] {
             assert_eq!(report["preflight"]["counts"]["runs"], 1);
             let notes = report["preflight"]["notes"]["listed"].as_array().unwrap();
             assert_eq!(
@@ -68,14 +123,14 @@ fn legacy_process_start_is_reported_and_ignored_in_dry_write_and_resume() {
             );
         }
         assert_eq!(dry["preflight"], write["preflight"]);
-        assert_eq!(write["preflight"], resumed["preflight"]);
-        assert_eq!(write["unfinished"], true);
-        assert_eq!(resumed["unfinished"], true);
+        assert!(resumed["preflight"].is_null());
+        assert_eq!(write["unfinished"], false);
+        assert_eq!(resumed["unfinished"], false);
         assert_eq!(
             fs::read(root.path().join("source/.orchestry/runs/run_legacy.json")).unwrap(),
             bytes
         );
-        assert!(!root.path().join("source/.orch-project").exists());
+        assert!(root.path().join("source/.orch-project").exists());
     }
 }
 #[test]

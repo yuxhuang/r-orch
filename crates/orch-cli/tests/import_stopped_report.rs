@@ -174,28 +174,28 @@ fn every_assumed_stopped_local_run_is_reported_above_the_preview_limit() {
     assert_eq!(dry["unfinished"], false);
     assert!(!root.path().join("data").exists());
 
-    // State recovery is durable, but events/attachments and completion still
-    // keep the overall import unfinished.
-    let write = run(root.path(), &ids, &[], 1);
+    let write = run(root.path(), &ids, &[], 0);
     assert_complete_report(&write, &ids);
-    assert_eq!(write["unfinished"], true);
+    assert_eq!(write["unfinished"], false);
     assert_eq!(write["preflight"], dry["preflight"]);
     let destination_before = destination_rows(root.path());
     let resumed_dry = run(root.path(), &ids, &["--resume", "--dry-run"], 0);
-    assert_complete_report(&resumed_dry, &ids);
+    assert!(resumed_dry["preflight"].is_null());
     assert_eq!(resumed_dry["imported"], 0);
-    let resumed = run(root.path(), &ids, &["--resume"], 1);
-    assert_complete_report(&resumed, &ids);
-    assert_eq!(resumed["unfinished"], true);
-    assert_eq!(resumed["preflight"], dry["preflight"]);
+    let resumed = run(root.path(), &ids, &["--resume"], 0);
+    assert!(resumed["preflight"].is_null());
+    assert_eq!(resumed["unfinished"], false);
+    assert_eq!(resumed["imported"], 0);
     assert_eq!(fs::read(state).unwrap(), before);
-    assert_eq!(source_bytes(root.path()), source_before);
+    let mut source_after = source_bytes(root.path());
+    assert!(source_after.remove(Path::new(".orch-project")).is_some());
+    assert_eq!(source_after, source_before);
     assert_eq!(
         destination_rows(root.path()),
         destination_before,
         "unchanged replay must preserve all native rows"
     );
-    assert!(!root.path().join("source/.orch-project").exists());
+    assert!(root.path().join("source/.orch-project").exists());
 }
 
 #[test]

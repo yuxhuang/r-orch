@@ -104,6 +104,20 @@ const PORT_REUSE_HELPERS: &[&str] = &["free_loopback_port()"];
 /// stale and fails, so a deleted or fixed pattern cannot leave a lie behind.
 const LEDGER: &[(&str, Verdict)] = &[
     (
+        "crates/orch-daemon/src/import.rs",
+        Verdict::PerProcess(
+            "the cfg(test) COMPLETION_PAUSE mutex is local to each nextest process; \
+             the hook takes the pause only for its test's temporary destination",
+        ),
+    ),
+    (
+        "crates/orch-infra/src/data_dir/confined.rs",
+        Verdict::Scoped(
+            "publication addresses only its own staging descriptor through /proc/self/fd; \
+             the cfg(test) crash fixture re-executes and observes only its own child and private directory",
+        ),
+    ),
+    (
         "crates/orch-cli/src/serve/logger.rs",
         Verdict::Production("reads this process's own /proc/self/status for its log"),
     ),

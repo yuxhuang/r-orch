@@ -20,3 +20,5 @@ mod attachments;
 mod source_safety;
 
 mod resources;
+
+mod completion;
