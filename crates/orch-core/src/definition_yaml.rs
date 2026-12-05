@@ -16,6 +16,8 @@ mod line_separator_tests;
 mod line_separators;
 mod prepared;
 #[cfg(test)]
+mod refused_prefix_tests;
+#[cfg(test)]
 mod source_limit_tests;
 pub use line_breaks::{canonical_line_breaks, has_line_separator};
 pub use line_separators::{
@@ -202,6 +204,7 @@ fn separate_version_comments(text: &str) -> Cow<'_, str> {
 
 /// The refusal for a second leading byte-order mark ([`prepare_text`]).
 const DOUBLE_BOM: &str = "a byte-order mark may begin the source once and nowhere else";
+const UNKNOWN_DIRECTIVE: &str = "unknown YAML directive";
 
 /// The refusal for a column-zero `...` before the first document ([`prepare_text`], and the
 /// lexer for the same marker after comments and blank lines). libyaml reads `...` only to end a
@@ -272,6 +275,19 @@ impl std::fmt::Display for AnchorFault {
 impl std::error::Error for AnchorFault {}
 
 impl AnchorFault {
+    /// Whether a reader of text that holds a raw LS or PS refuses with this fault's own rule and
+    /// words, as it does without one. The faults of the document's own anchors, names and
+    /// directives and its misplaced byte-order mark are. The others (a control character, a tab
+    /// indent, a document-end marker) stay `line_break`: the correction refuses them first, as it
+    /// does a character libyaml's reader refuses, and nothing recorded names them.
+    pub fn is_reported_under_line_separators(&self) -> bool {
+        match self {
+            Self::Repeated { .. } | Self::Name | Self::Directive => true,
+            Self::Syntax(message) => *message == DOUBLE_BOM || *message == UNKNOWN_DIRECTIVE,
+            Self::Unaligned => false,
+        }
+    }
+
     /// The importer-style rule that names this fault: its limit and the count it
     /// found. The anchor name itself is never part of it.
     pub fn refusal(&self) -> BudgetRefusal {
@@ -696,7 +712,7 @@ impl<'t> AnchorNames<'t> {
                         return Err(AnchorFault::Directive);
                     }
                     if name != "YAML" {
-                        return Err(AnchorFault::Syntax("unknown YAML directive"));
+                        return Err(AnchorFault::Syntax(UNKNOWN_DIRECTIVE));
                     }
                     yaml_directive_version(&self.text[begin + 1 + name.len()..self.byte])
                         .map_err(AnchorFault::Syntax)?;
@@ -1161,8 +1177,6 @@ pub const SEPARATOR_REFUSAL: &str = "rule line_break: a raw line separator (U+20
 fn separator_error(path: &Path, refusal: BudgetRefusal) -> Error {
     let message = if refusal.rule == LINE_BREAK_RULE {
         format!("{}: {SEPARATOR_REFUSAL}", path.display())
-    } else if refusal.rule == "directive" {
-        format!("{}: {}", path.display(), AnchorFault::Directive)
     } else {
         format!(
             "{} is over the live-byte allowance for reading a raw LS, PS or NEL: {refusal}",
@@ -1263,8 +1277,13 @@ async fn parse_yaml_bytes_scratch_inner(
     // The source ceiling was applied above to the bytes as they arrived. Correction may spell them
     // longer, so the constructor is told the original length rather than measure its own text.
     let source_bytes = content.len();
-    let content = line_separators::read_text(text, limits.depth, scratch)
-        .map_err(|refusal| separator_error(path, refusal))?;
+    let content =
+        line_separators::read_text(text, limits.depth, scratch).map_err(
+            |refusal| match &refusal.fault {
+                Some(fault) => fault_error(path, fault),
+                None => separator_error(path, refusal.budget),
+            },
+        )?;
     // Keep the preliminary check: it refuses expansions before building the
     // temporary arena. Its state is dropped before the blocking constructor.
     content

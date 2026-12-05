@@ -95,8 +95,10 @@ async fn parse_document_with(
             let (event, _, _) = event.map_err(|e| {
                 if let EventError::Policy(fault) = &e {
                     // Preserve the shared reader's existing refusal and diagnostic while
-                    // enforcing its policy here, before this preliminary pass uses a node.
-                    if !separator || matches!(fault, AnchorFault::Directive) {
+                    // enforcing its policy here, before this preliminary pass uses a node. A raw
+                    // LS or PS in the text keeps the diagnostic of every fault the shared
+                    // reader names under one.
+                    if !separator || fault.is_reported_under_line_separators() {
                         return match fault {
                             AnchorFault::Name | AnchorFault::Directive => Error::serde(
                                 format!("{}: {fault}: {}", path.display(), fault.refusal()),
@@ -833,6 +835,8 @@ pub async fn init_bundle(destination: &Path, bundle: &Bundle) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+mod refused_prefix_tests;
 #[cfg(test)]
 mod tests;
 

@@ -1073,9 +1073,12 @@ async fn e53_organization_preserves_the_raw_separator_policy_cause() {
         BudgetRefusal, SEPARATOR_REFUSAL, SeparatorLedger, SeparatorTerm,
     };
 
-    // Existing frozen organization fixture: a policy refusal in the preliminary walk must
-    // retain the shared reader's structured separator cause, without starting that reader.
-    let text = "k0:\n  n0: &x \"\\e\u{2029}a\"\nk1: |+\n    xa:\nk2: &x \"\r\"\n";
+    // A policy fault the shared reader does not name under a raw LS or PS (a control character the
+    // 1.0 reader refuses) must retain the shared reader's structured separator cause, without
+    // starting that reader. The faults it does name (a repeated or invalid anchor name, an unknown
+    // or `%TAG` directive, a misplaced byte-order mark) keep their own diagnostic: see
+    // `refused_prefix_tests`.
+    let text = "k: 'a\u{2029}\u{1}b'\n";
     let path = Path::new("doc.yml");
     let mut walk = SeparatorLedger::for_source(text.len());
     let mut read = SeparatorLedger::for_source(text.len());
