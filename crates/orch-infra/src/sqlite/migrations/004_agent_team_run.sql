@@ -230,3 +230,5 @@ CREATE UNIQUE INDEX runs_seq ON runs (project_id,task_id_form,task_id,run_no);
 CREATE UNIQUE INDEX runs_attempt ON runs (project_id,task_id_form,task_id,attempt_no);
 CREATE INDEX runs_by_agent ON runs (project_id,agent_id_form,agent_id,started_at DESC);
 CREATE INDEX runs_by_task_attempt ON runs (project_id,task_id_form,task_id,attempt DESC,id_form,id);
+-- Import allocation checks descend the project maximum without scanning its prefix.
+CREATE INDEX runs_by_position ON runs (project_id,position);
