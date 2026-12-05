@@ -1,0 +1,1536 @@
+{
+  "format": 1,
+  "recorded_on": {
+    "commit": "private line, not in this repository",
+    "tree": "private line, not in this repository",
+    "decoder": "the baseline: the serde_yaml_ng-based budgeted decoder, no vendor tree"
+  },
+  "documents": {
+    "fixtures/storage-v1/every-kind/.orchestry/agents/agt_b.yml": {
+      "sha256": "e6898fb1aed3138f40ca68926ecbd8aa1a31a26a3043bc27ab45b9565cae6e6f",
+      "bytes": 324,
+      "origin": "hand-written invented conformance corpus (spec O10, entry step B)",
+      "kind": "agent",
+      "readers": {
+        "shared": {
+          "outcome": "value",
+          "value": {
+            "id": "agt_b",
+            "name": "agt_b",
+            "adapter": "shell",
+            "config": {
+              "approval_policy": "auto",
+              "max_turns": 50,
+              "timeout_ms": 3600000,
+              "stall_timeout_ms": 300000
+            },
+            "status": "idle",
+            "stats": {
+              "tasks_completed": 0,
+              "tasks_failed": 0,
+              "total_runs": 0,
+              "total_runtime_ms": 0
+            }
+          }
+        },
+        "strict": {
+          "outcome": "value",
+          "value": {
+            "id": "agt_b",
+            "name": "agt_b",
+            "adapter": "shell",
+            "config": {
+              "approval_policy": "auto",
+              "max_turns": 50,
+              "timeout_ms": 3600000,
+              "stall_timeout_ms": 300000
+            },
+            "status": "idle",
+            "stats": {
+              "tasks_completed": 0,
+              "tasks_failed": 0,
+              "total_runs": 0,
+              "total_runtime_ms": 0
+            }
+          }
+        },
+        "organization": {
+          "outcome": "value",
+          "value": {
+            "id": "agt_b",
+            "name": "agt_b",
+            "adapter": "shell",
+            "config": {
+              "approval_policy": "auto",
+              "max_turns": 50,
+              "timeout_ms": 3600000,
+              "stall_timeout_ms": 300000
+            },
+            "status": "idle",
+            "stats": {
+              "tasks_completed": 0,
+              "tasks_failed": 0,
+              "total_runs": 0,
+              "total_runtime_ms": 0
+            }
+          }
+        },
+        "importer": {
+          "outcome": "accepted"
+        }
+      },
+      "typed": {
+        "id": "agt_b",
+        "name": "agt_b",
+        "adapter": "shell",
+        "config": {
+          "approval_policy": "auto",
+          "max_turns": 50,
+          "timeout_ms": 3600000,
+          "stall_timeout_ms": 300000
+        },
+        "status": "idle",
+        "stats": {
+          "tasks_completed": 0,
+          "tasks_failed": 0,
+          "total_runs": 0,
+          "total_runtime_ms": 0
+        }
+      }
+    },
+    "fixtures/storage-v1/every-kind/.orchestry/config.yml": {
+      "sha256": "a42f7f071d2e5d42debbc4e8f1b1526a53c80f03f770693769aceefabf839f5f",
+      "bytes": 27,
+      "origin": "hand-written invented conformance corpus (spec O10, entry step B)",
+      "kind": "config",
+      "readers": {
+        "shared": {
+          "outcome": "value",
+          "value": {
+            "project": {
+              "name": "synthetic"
+            }
+          }
+        },
+        "strict": {
+          "outcome": "value",
+          "value": {
+            "project": {
+              "name": "synthetic"
+            }
+          }
+        },
+        "organization": {
+          "outcome": "value",
+          "value": {
+            "project": {
+              "name": "synthetic"
+            }
+          }
+        },
+        "importer": {
+          "outcome": "accepted"
+        }
+      },
+      "typed": null
+    },
+    "fixtures/storage-v1/every-kind/.orchestry/goals/goal_b.yml": {
+      "sha256": "11ac528067ce89ff18a049cbaa17d70acbd611d934ba37df94502efbb31d84db",
+      "bytes": 187,
+      "origin": "hand-written invented conformance corpus (spec O10, entry step B)",
+      "kind": "goal",
+      "readers": {
+        "shared": {
+          "outcome": "value",
+          "value": {
+            "id": "goal_b",
+            "title": "goal_b",
+            "description": "Synthetic goal",
+            "status": "active",
+            "created_at": "2025-01-01T00:00:00.000Z",
+            "updated_at": "2025-01-01T00:00:00.000Z"
+          }
+        },
+        "strict": {
+          "outcome": "value",
+          "value": {
+            "id": "goal_b",
+            "title": "goal_b",
+            "description": "Synthetic goal",
+            "status": "active",
+            "created_at": "2025-01-01T00:00:00.000Z",
+            "updated_at": "2025-01-01T00:00:00.000Z"
+          }
+        },
+        "organization": {
+          "outcome": "value",
+          "value": {
+            "id": "goal_b",
+            "title": "goal_b",
+            "description": "Synthetic goal",
+            "status": "active",
+            "created_at": "2025-01-01T00:00:00.000Z",
+            "updated_at": "2025-01-01T00:00:00.000Z"
+          }
+        },
+        "importer": {
+          "outcome": "accepted"
+        }
+      },
+      "typed": {
+        "id": "goal_b",
+        "title": "goal_b",
+        "description": "Synthetic goal",
+        "status": "active",
+        "created_at": "2025-01-01T00:00:00.000Z",
+        "updated_at": "2025-01-01T00:00:00.000Z"
+      }
+    },
+    "fixtures/storage-v1/every-kind/.orchestry/tasks/tsk_b.yml": {
+      "sha256": "b87f449521dde1d127966fab2abc22f4d30364aa311d7b33f0b8a3802d69ddeb",
+      "bytes": 309,
+      "origin": "hand-written invented conformance corpus (spec O10, entry step B)",
+      "kind": "task",
+      "readers": {
+        "shared": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_b",
+            "title": "Test task",
+            "description": "desc",
+            "status": "done",
+            "priority": 3,
+            "labels": [],
+            "depends_on": [],
+            "created_at": "2025-01-01T00:00:00Z",
+            "updated_at": "2025-01-01T00:00:00.000Z",
+            "attempts": 0,
+            "max_attempts": 3,
+            "assignee": "agt_b",
+            "goalId": "goal_b"
+          }
+        },
+        "strict": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_b",
+            "title": "Test task",
+            "description": "desc",
+            "status": "done",
+            "priority": 3,
+            "labels": [],
+            "depends_on": [],
+            "created_at": "2025-01-01T00:00:00Z",
+            "updated_at": "2025-01-01T00:00:00.000Z",
+            "attempts": 0,
+            "max_attempts": 3,
+            "assignee": "agt_b",
+            "goalId": "goal_b"
+          }
+        },
+        "organization": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_b",
+            "title": "Test task",
+            "description": "desc",
+            "status": "done",
+            "priority": 3,
+            "labels": [],
+            "depends_on": [],
+            "created_at": "2025-01-01T00:00:00Z",
+            "updated_at": "2025-01-01T00:00:00.000Z",
+            "attempts": 0,
+            "max_attempts": 3,
+            "assignee": "agt_b",
+            "goalId": "goal_b"
+          }
+        },
+        "importer": {
+          "outcome": "accepted"
+        }
+      },
+      "typed": {
+        "id": "tsk_b",
+        "title": "Test task",
+        "description": "desc",
+        "status": "done",
+        "priority": 3,
+        "assignee": "agt_b",
+        "labels": [],
+        "depends_on": [],
+        "created_at": "2025-01-01T00:00:00Z",
+        "updated_at": "2025-01-01T00:00:00.000Z",
+        "attempts": 0,
+        "max_attempts": 3,
+        "goalId": "goal_b"
+      }
+    },
+    "fixtures/storage-v1/every-kind/.orchestry/teams/team_b.yml": {
+      "sha256": "49433708eafa9319bb9fa4ba46e08bf22b1d23a9777f8b2359bd576eab5cd2ee",
+      "bytes": 414,
+      "origin": "hand-written invented conformance corpus (spec O10, entry step B)",
+      "kind": "team",
+      "readers": {
+        "shared": {
+          "outcome": "value",
+          "value": {
+            "id": "team_b",
+            "name": "team_b",
+            "status": "active",
+            "members": [
+              {
+                "agent_id": "agt_b",
+                "role": "lead",
+                "joined_at": "2025-01-01T00:00:00.000Z"
+              }
+            ],
+            "task_pool": [
+              "tsk_b"
+            ],
+            "lead_agent_id": "agt_b",
+            "created_at": "2025-01-01T00:00:00.000Z",
+            "updated_at": "2025-01-01T00:00:00.000Z",
+            "config": {
+              "auto_claim": true,
+              "message_ttl_ms": 86400000
+            }
+          }
+        },
+        "strict": {
+          "outcome": "value",
+          "value": {
+            "id": "team_b",
+            "name": "team_b",
+            "status": "active",
+            "members": [
+              {
+                "agent_id": "agt_b",
+                "role": "lead",
+                "joined_at": "2025-01-01T00:00:00.000Z"
+              }
+            ],
+            "task_pool": [
+              "tsk_b"
+            ],
+            "lead_agent_id": "agt_b",
+            "created_at": "2025-01-01T00:00:00.000Z",
+            "updated_at": "2025-01-01T00:00:00.000Z",
+            "config": {
+              "auto_claim": true,
+              "message_ttl_ms": 86400000
+            }
+          }
+        },
+        "organization": {
+          "outcome": "value",
+          "value": {
+            "id": "team_b",
+            "name": "team_b",
+            "status": "active",
+            "members": [
+              {
+                "agent_id": "agt_b",
+                "role": "lead",
+                "joined_at": "2025-01-01T00:00:00.000Z"
+              }
+            ],
+            "task_pool": [
+              "tsk_b"
+            ],
+            "lead_agent_id": "agt_b",
+            "created_at": "2025-01-01T00:00:00.000Z",
+            "updated_at": "2025-01-01T00:00:00.000Z",
+            "config": {
+              "auto_claim": true,
+              "message_ttl_ms": 86400000
+            }
+          }
+        },
+        "importer": {
+          "outcome": "accepted"
+        }
+      },
+      "typed": {
+        "id": "team_b",
+        "name": "team_b",
+        "status": "active",
+        "members": [
+          {
+            "agent_id": "agt_b",
+            "role": "lead",
+            "joined_at": "2025-01-01T00:00:00.000Z"
+          }
+        ],
+        "task_pool": [
+          "tsk_b"
+        ],
+        "lead_agent_id": "agt_b",
+        "created_at": "2025-01-01T00:00:00.000Z",
+        "updated_at": "2025-01-01T00:00:00.000Z",
+        "config": {
+          "auto_claim": true,
+          "message_ttl_ms": 86400000
+        }
+      }
+    },
+    "fixtures/storage-v1/in-flight/.orchestry/agents/agt_a.yml": {
+      "sha256": "ee2972287bfd73b643a3288428290f332469d6e622f0f6786ba490c85d7a0a84",
+      "bytes": 354,
+      "origin": "hand-written invented conformance corpus (spec O10, entry step B)",
+      "kind": "agent",
+      "readers": {
+        "shared": {
+          "outcome": "value",
+          "value": {
+            "id": "agt_a",
+            "name": "agt_a",
+            "adapter": "shell",
+            "config": {
+              "approval_policy": "auto",
+              "max_turns": 50,
+              "timeout_ms": 3600000,
+              "stall_timeout_ms": 300000
+            },
+            "status": "running",
+            "stats": {
+              "tasks_completed": 0,
+              "tasks_failed": 0,
+              "total_runs": 0,
+              "total_runtime_ms": 0
+            },
+            "current_task": "tsk_a"
+          }
+        },
+        "strict": {
+          "outcome": "value",
+          "value": {
+            "id": "agt_a",
+            "name": "agt_a",
+            "adapter": "shell",
+            "config": {
+              "approval_policy": "auto",
+              "max_turns": 50,
+              "timeout_ms": 3600000,
+              "stall_timeout_ms": 300000
+            },
+            "status": "running",
+            "stats": {
+              "tasks_completed": 0,
+              "tasks_failed": 0,
+              "total_runs": 0,
+              "total_runtime_ms": 0
+            },
+            "current_task": "tsk_a"
+          }
+        },
+        "organization": {
+          "outcome": "value",
+          "value": {
+            "id": "agt_a",
+            "name": "agt_a",
+            "adapter": "shell",
+            "config": {
+              "approval_policy": "auto",
+              "max_turns": 50,
+              "timeout_ms": 3600000,
+              "stall_timeout_ms": 300000
+            },
+            "status": "running",
+            "stats": {
+              "tasks_completed": 0,
+              "tasks_failed": 0,
+              "total_runs": 0,
+              "total_runtime_ms": 0
+            },
+            "current_task": "tsk_a"
+          }
+        },
+        "importer": {
+          "outcome": "accepted"
+        }
+      },
+      "typed": {
+        "id": "agt_a",
+        "name": "agt_a",
+        "adapter": "shell",
+        "config": {
+          "approval_policy": "auto",
+          "max_turns": 50,
+          "timeout_ms": 3600000,
+          "stall_timeout_ms": 300000
+        },
+        "status": "running",
+        "current_task": "tsk_a",
+        "stats": {
+          "tasks_completed": 0,
+          "tasks_failed": 0,
+          "total_runs": 0,
+          "total_runtime_ms": 0
+        }
+      }
+    },
+    "fixtures/storage-v1/in-flight/.orchestry/agents/agt_b.yml": {
+      "sha256": "d8a2ba174c8da6eae2f529eceadd0caaf6740b208764118bfb048d8f3ef5acd4",
+      "bytes": 354,
+      "origin": "hand-written invented conformance corpus (spec O10, entry step B)",
+      "kind": "agent",
+      "readers": {
+        "shared": {
+          "outcome": "value",
+          "value": {
+            "id": "agt_b",
+            "name": "agt_b",
+            "adapter": "shell",
+            "config": {
+              "approval_policy": "auto",
+              "max_turns": 50,
+              "timeout_ms": 3600000,
+              "stall_timeout_ms": 300000
+            },
+            "status": "running",
+            "stats": {
+              "tasks_completed": 0,
+              "tasks_failed": 0,
+              "total_runs": 0,
+              "total_runtime_ms": 0
+            },
+            "current_task": "tsk_b"
+          }
+        },
+        "strict": {
+          "outcome": "value",
+          "value": {
+            "id": "agt_b",
+            "name": "agt_b",
+            "adapter": "shell",
+            "config": {
+              "approval_policy": "auto",
+              "max_turns": 50,
+              "timeout_ms": 3600000,
+              "stall_timeout_ms": 300000
+            },
+            "status": "running",
+            "stats": {
+              "tasks_completed": 0,
+              "tasks_failed": 0,
+              "total_runs": 0,
+              "total_runtime_ms": 0
+            },
+            "current_task": "tsk_b"
+          }
+        },
+        "organization": {
+          "outcome": "value",
+          "value": {
+            "id": "agt_b",
+            "name": "agt_b",
+            "adapter": "shell",
+            "config": {
+              "approval_policy": "auto",
+              "max_turns": 50,
+              "timeout_ms": 3600000,
+              "stall_timeout_ms": 300000
+            },
+            "status": "running",
+            "stats": {
+              "tasks_completed": 0,
+              "tasks_failed": 0,
+              "total_runs": 0,
+              "total_runtime_ms": 0
+            },
+            "current_task": "tsk_b"
+          }
+        },
+        "importer": {
+          "outcome": "accepted"
+        }
+      },
+      "typed": {
+        "id": "agt_b",
+        "name": "agt_b",
+        "adapter": "shell",
+        "config": {
+          "approval_policy": "auto",
+          "max_turns": 50,
+          "timeout_ms": 3600000,
+          "stall_timeout_ms": 300000
+        },
+        "status": "running",
+        "current_task": "tsk_b",
+        "stats": {
+          "tasks_completed": 0,
+          "tasks_failed": 0,
+          "total_runs": 0,
+          "total_runtime_ms": 0
+        }
+      }
+    },
+    "fixtures/storage-v1/in-flight/.orchestry/config.yml": {
+      "sha256": "a42f7f071d2e5d42debbc4e8f1b1526a53c80f03f770693769aceefabf839f5f",
+      "bytes": 27,
+      "origin": "hand-written invented conformance corpus (spec O10, entry step B)",
+      "kind": "config",
+      "readers": {
+        "shared": {
+          "outcome": "value",
+          "value": {
+            "project": {
+              "name": "synthetic"
+            }
+          }
+        },
+        "strict": {
+          "outcome": "value",
+          "value": {
+            "project": {
+              "name": "synthetic"
+            }
+          }
+        },
+        "organization": {
+          "outcome": "value",
+          "value": {
+            "project": {
+              "name": "synthetic"
+            }
+          }
+        },
+        "importer": {
+          "outcome": "accepted"
+        }
+      },
+      "typed": null
+    },
+    "fixtures/storage-v1/in-flight/.orchestry/tasks/tsk_a.yml": {
+      "sha256": "a5dbc48ddfab74b0bf5df503eb4d27ba58dfe63230a1fc8629268ce04bf058ae",
+      "bytes": 271,
+      "origin": "hand-written invented conformance corpus (spec O10, entry step B)",
+      "kind": "task",
+      "readers": {
+        "shared": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_a",
+            "title": "Test task",
+            "description": "desc",
+            "status": "in_progress",
+            "priority": 3,
+            "labels": [],
+            "depends_on": [],
+            "created_at": "2025-01-01T00:00:00Z",
+            "updated_at": "2025-01-01T00:00:00.000Z",
+            "attempts": 0,
+            "max_attempts": 3
+          }
+        },
+        "strict": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_a",
+            "title": "Test task",
+            "description": "desc",
+            "status": "in_progress",
+            "priority": 3,
+            "labels": [],
+            "depends_on": [],
+            "created_at": "2025-01-01T00:00:00Z",
+            "updated_at": "2025-01-01T00:00:00.000Z",
+            "attempts": 0,
+            "max_attempts": 3
+          }
+        },
+        "organization": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_a",
+            "title": "Test task",
+            "description": "desc",
+            "status": "in_progress",
+            "priority": 3,
+            "labels": [],
+            "depends_on": [],
+            "created_at": "2025-01-01T00:00:00Z",
+            "updated_at": "2025-01-01T00:00:00.000Z",
+            "attempts": 0,
+            "max_attempts": 3
+          }
+        },
+        "importer": {
+          "outcome": "accepted"
+        }
+      },
+      "typed": {
+        "id": "tsk_a",
+        "title": "Test task",
+        "description": "desc",
+        "status": "in_progress",
+        "priority": 3,
+        "labels": [],
+        "depends_on": [],
+        "created_at": "2025-01-01T00:00:00Z",
+        "updated_at": "2025-01-01T00:00:00.000Z",
+        "attempts": 0,
+        "max_attempts": 3
+      }
+    },
+    "fixtures/storage-v1/in-flight/.orchestry/tasks/tsk_b.yml": {
+      "sha256": "6e414aaec24d1bebab86c6149231df0b836b338f11bae450f9198a9bb86f68f0",
+      "bytes": 271,
+      "origin": "hand-written invented conformance corpus (spec O10, entry step B)",
+      "kind": "task",
+      "readers": {
+        "shared": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_b",
+            "title": "Test task",
+            "description": "desc",
+            "status": "in_progress",
+            "priority": 3,
+            "labels": [],
+            "depends_on": [],
+            "created_at": "2025-01-01T00:00:00Z",
+            "updated_at": "2025-01-01T00:00:00.000Z",
+            "attempts": 0,
+            "max_attempts": 3
+          }
+        },
+        "strict": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_b",
+            "title": "Test task",
+            "description": "desc",
+            "status": "in_progress",
+            "priority": 3,
+            "labels": [],
+            "depends_on": [],
+            "created_at": "2025-01-01T00:00:00Z",
+            "updated_at": "2025-01-01T00:00:00.000Z",
+            "attempts": 0,
+            "max_attempts": 3
+          }
+        },
+        "organization": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_b",
+            "title": "Test task",
+            "description": "desc",
+            "status": "in_progress",
+            "priority": 3,
+            "labels": [],
+            "depends_on": [],
+            "created_at": "2025-01-01T00:00:00Z",
+            "updated_at": "2025-01-01T00:00:00.000Z",
+            "attempts": 0,
+            "max_attempts": 3
+          }
+        },
+        "importer": {
+          "outcome": "accepted"
+        }
+      },
+      "typed": {
+        "id": "tsk_b",
+        "title": "Test task",
+        "description": "desc",
+        "status": "in_progress",
+        "priority": 3,
+        "labels": [],
+        "depends_on": [],
+        "created_at": "2025-01-01T00:00:00Z",
+        "updated_at": "2025-01-01T00:00:00.000Z",
+        "attempts": 0,
+        "max_attempts": 3
+      }
+    },
+    "fixtures/storage-v1/in-flight/.orchestry/tasks/tsk_claimed.yml": {
+      "sha256": "ff67d41b170d583a21bf545b5386d79a5c39cde04c49b5356e2073495570cce7",
+      "bytes": 270,
+      "origin": "hand-written invented conformance corpus (spec O10, entry step B)",
+      "kind": "task",
+      "readers": {
+        "shared": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_claimed",
+            "title": "Test task",
+            "description": "desc",
+            "status": "todo",
+            "priority": 3,
+            "labels": [],
+            "depends_on": [],
+            "created_at": "2025-01-01T00:00:00Z",
+            "updated_at": "2025-01-01T00:00:00.000Z",
+            "attempts": 0,
+            "max_attempts": 3
+          }
+        },
+        "strict": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_claimed",
+            "title": "Test task",
+            "description": "desc",
+            "status": "todo",
+            "priority": 3,
+            "labels": [],
+            "depends_on": [],
+            "created_at": "2025-01-01T00:00:00Z",
+            "updated_at": "2025-01-01T00:00:00.000Z",
+            "attempts": 0,
+            "max_attempts": 3
+          }
+        },
+        "organization": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_claimed",
+            "title": "Test task",
+            "description": "desc",
+            "status": "todo",
+            "priority": 3,
+            "labels": [],
+            "depends_on": [],
+            "created_at": "2025-01-01T00:00:00Z",
+            "updated_at": "2025-01-01T00:00:00.000Z",
+            "attempts": 0,
+            "max_attempts": 3
+          }
+        },
+        "importer": {
+          "outcome": "accepted"
+        }
+      },
+      "typed": {
+        "id": "tsk_claimed",
+        "title": "Test task",
+        "description": "desc",
+        "status": "todo",
+        "priority": 3,
+        "labels": [],
+        "depends_on": [],
+        "created_at": "2025-01-01T00:00:00Z",
+        "updated_at": "2025-01-01T00:00:00.000Z",
+        "attempts": 0,
+        "max_attempts": 3
+      }
+    },
+    "fixtures/storage-v1/in-flight/.orchestry/tasks/tsk_retry_a.yml": {
+      "sha256": "c008f6d0f4f7d5a87d615db0204e541da139071a5c2952fa2ee99b3f49739d7b",
+      "bytes": 274,
+      "origin": "hand-written invented conformance corpus (spec O10, entry step B)",
+      "kind": "task",
+      "readers": {
+        "shared": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_retry_a",
+            "title": "Test task",
+            "description": "desc",
+            "status": "retrying",
+            "priority": 3,
+            "labels": [],
+            "depends_on": [],
+            "created_at": "2025-01-01T00:00:00Z",
+            "updated_at": "2025-01-01T00:00:00.000Z",
+            "attempts": 0,
+            "max_attempts": 3
+          }
+        },
+        "strict": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_retry_a",
+            "title": "Test task",
+            "description": "desc",
+            "status": "retrying",
+            "priority": 3,
+            "labels": [],
+            "depends_on": [],
+            "created_at": "2025-01-01T00:00:00Z",
+            "updated_at": "2025-01-01T00:00:00.000Z",
+            "attempts": 0,
+            "max_attempts": 3
+          }
+        },
+        "organization": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_retry_a",
+            "title": "Test task",
+            "description": "desc",
+            "status": "retrying",
+            "priority": 3,
+            "labels": [],
+            "depends_on": [],
+            "created_at": "2025-01-01T00:00:00Z",
+            "updated_at": "2025-01-01T00:00:00.000Z",
+            "attempts": 0,
+            "max_attempts": 3
+          }
+        },
+        "importer": {
+          "outcome": "accepted"
+        }
+      },
+      "typed": {
+        "id": "tsk_retry_a",
+        "title": "Test task",
+        "description": "desc",
+        "status": "retrying",
+        "priority": 3,
+        "labels": [],
+        "depends_on": [],
+        "created_at": "2025-01-01T00:00:00Z",
+        "updated_at": "2025-01-01T00:00:00.000Z",
+        "attempts": 0,
+        "max_attempts": 3
+      }
+    },
+    "fixtures/storage-v1/in-flight/.orchestry/tasks/tsk_retry_b.yml": {
+      "sha256": "106f386f5d7a6b8eb418e83b637f2e3513ec004a4f5b69cae9be35bf199b7460",
+      "bytes": 274,
+      "origin": "hand-written invented conformance corpus (spec O10, entry step B)",
+      "kind": "task",
+      "readers": {
+        "shared": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_retry_b",
+            "title": "Test task",
+            "description": "desc",
+            "status": "retrying",
+            "priority": 3,
+            "labels": [],
+            "depends_on": [],
+            "created_at": "2025-01-01T00:00:00Z",
+            "updated_at": "2025-01-01T00:00:00.000Z",
+            "attempts": 0,
+            "max_attempts": 3
+          }
+        },
+        "strict": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_retry_b",
+            "title": "Test task",
+            "description": "desc",
+            "status": "retrying",
+            "priority": 3,
+            "labels": [],
+            "depends_on": [],
+            "created_at": "2025-01-01T00:00:00Z",
+            "updated_at": "2025-01-01T00:00:00.000Z",
+            "attempts": 0,
+            "max_attempts": 3
+          }
+        },
+        "organization": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_retry_b",
+            "title": "Test task",
+            "description": "desc",
+            "status": "retrying",
+            "priority": 3,
+            "labels": [],
+            "depends_on": [],
+            "created_at": "2025-01-01T00:00:00Z",
+            "updated_at": "2025-01-01T00:00:00.000Z",
+            "attempts": 0,
+            "max_attempts": 3
+          }
+        },
+        "importer": {
+          "outcome": "accepted"
+        }
+      },
+      "typed": {
+        "id": "tsk_retry_b",
+        "title": "Test task",
+        "description": "desc",
+        "status": "retrying",
+        "priority": 3,
+        "labels": [],
+        "depends_on": [],
+        "created_at": "2025-01-01T00:00:00Z",
+        "updated_at": "2025-01-01T00:00:00.000Z",
+        "attempts": 0,
+        "max_attempts": 3
+      }
+    },
+    "fixtures/storage-v1/index-disagrees/.orchestry/tasks/tsk_b.yml": {
+      "sha256": "8ccd88faf132d9cf3bcb499fe5e9f7615fef431b82e256bbb177713f61995990",
+      "bytes": 272,
+      "origin": "hand-written invented conformance corpus (spec O10, entry step B)",
+      "kind": "task",
+      "readers": {
+        "shared": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_b",
+            "title": "Entity file title",
+            "description": "desc",
+            "status": "todo",
+            "priority": 3,
+            "labels": [],
+            "depends_on": [],
+            "created_at": "2025-01-01T00:00:00Z",
+            "updated_at": "2025-01-01T00:00:00.000Z",
+            "attempts": 0,
+            "max_attempts": 3
+          }
+        },
+        "strict": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_b",
+            "title": "Entity file title",
+            "description": "desc",
+            "status": "todo",
+            "priority": 3,
+            "labels": [],
+            "depends_on": [],
+            "created_at": "2025-01-01T00:00:00Z",
+            "updated_at": "2025-01-01T00:00:00.000Z",
+            "attempts": 0,
+            "max_attempts": 3
+          }
+        },
+        "organization": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_b",
+            "title": "Entity file title",
+            "description": "desc",
+            "status": "todo",
+            "priority": 3,
+            "labels": [],
+            "depends_on": [],
+            "created_at": "2025-01-01T00:00:00Z",
+            "updated_at": "2025-01-01T00:00:00.000Z",
+            "attempts": 0,
+            "max_attempts": 3
+          }
+        },
+        "importer": {
+          "outcome": "accepted"
+        }
+      },
+      "typed": {
+        "id": "tsk_b",
+        "title": "Entity file title",
+        "description": "desc",
+        "status": "todo",
+        "priority": 3,
+        "labels": [],
+        "depends_on": [],
+        "created_at": "2025-01-01T00:00:00Z",
+        "updated_at": "2025-01-01T00:00:00.000Z",
+        "attempts": 0,
+        "max_attempts": 3
+      }
+    },
+    "fixtures/storage-v1/index-disagrees/.orchestry/tasks/tsk_orphan.yml": {
+      "sha256": "77d011301c849173b07f3f4ee36b947badec512079bce9b041a526b37f979cf7",
+      "bytes": 269,
+      "origin": "hand-written invented conformance corpus (spec O10, entry step B)",
+      "kind": "task",
+      "readers": {
+        "shared": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_orphan",
+            "title": "File only",
+            "description": "desc",
+            "status": "todo",
+            "priority": 3,
+            "labels": [],
+            "depends_on": [],
+            "created_at": "2025-01-01T00:00:00Z",
+            "updated_at": "2025-01-01T00:00:00.000Z",
+            "attempts": 0,
+            "max_attempts": 3
+          }
+        },
+        "strict": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_orphan",
+            "title": "File only",
+            "description": "desc",
+            "status": "todo",
+            "priority": 3,
+            "labels": [],
+            "depends_on": [],
+            "created_at": "2025-01-01T00:00:00Z",
+            "updated_at": "2025-01-01T00:00:00.000Z",
+            "attempts": 0,
+            "max_attempts": 3
+          }
+        },
+        "organization": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_orphan",
+            "title": "File only",
+            "description": "desc",
+            "status": "todo",
+            "priority": 3,
+            "labels": [],
+            "depends_on": [],
+            "created_at": "2025-01-01T00:00:00Z",
+            "updated_at": "2025-01-01T00:00:00.000Z",
+            "attempts": 0,
+            "max_attempts": 3
+          }
+        },
+        "importer": {
+          "outcome": "accepted"
+        }
+      },
+      "typed": {
+        "id": "tsk_orphan",
+        "title": "File only",
+        "description": "desc",
+        "status": "todo",
+        "priority": 3,
+        "labels": [],
+        "depends_on": [],
+        "created_at": "2025-01-01T00:00:00Z",
+        "updated_at": "2025-01-01T00:00:00.000Z",
+        "attempts": 0,
+        "max_attempts": 3
+      }
+    },
+    "fixtures/storage-v1/merge-config/.orchestry/config.yml": {
+      "sha256": "1901fb182cac2253b80aacf774fdac8ae78b4b1e3e9564cec74d688b939b063b",
+      "bytes": 234,
+      "origin": "hand-written invented conformance corpus (spec O10, entry step B)",
+      "kind": "config",
+      "readers": {
+        "shared": {
+          "outcome": "value",
+          "value": {
+            "project": {
+              "name": "synthetic-merge"
+            },
+            "scheduling_defaults": {
+              "max_concurrent_agents": 3,
+              "poll_interval_ms": 4321
+            },
+            "scheduling": {
+              "max_concurrent_agents": 3,
+              "poll_interval_ms": 4321
+            },
+            "legacy_extension": {
+              "keep": [
+                "alpha",
+                "beta"
+              ],
+              "nested": {
+                "enabled": true
+              }
+            }
+          }
+        },
+        "strict": {
+          "outcome": "value",
+          "value": {
+            "project": {
+              "name": "synthetic-merge"
+            },
+            "scheduling_defaults": {
+              "max_concurrent_agents": 3,
+              "poll_interval_ms": 4321
+            },
+            "scheduling": {
+              "max_concurrent_agents": 3,
+              "poll_interval_ms": 4321
+            },
+            "legacy_extension": {
+              "keep": [
+                "alpha",
+                "beta"
+              ],
+              "nested": {
+                "enabled": true
+              }
+            }
+          }
+        },
+        "organization": {
+          "outcome": "value",
+          "value": {
+            "project": {
+              "name": "synthetic-merge"
+            },
+            "scheduling_defaults": {
+              "max_concurrent_agents": 3,
+              "poll_interval_ms": 4321
+            },
+            "scheduling": {
+              "max_concurrent_agents": 3,
+              "poll_interval_ms": 4321
+            },
+            "legacy_extension": {
+              "keep": [
+                "alpha",
+                "beta"
+              ],
+              "nested": {
+                "enabled": true
+              }
+            }
+          }
+        },
+        "importer": {
+          "outcome": "accepted"
+        }
+      },
+      "typed": null
+    },
+    "fixtures/storage-v1/small/.orchestry/agents/agt_b.yml": {
+      "sha256": "e6898fb1aed3138f40ca68926ecbd8aa1a31a26a3043bc27ab45b9565cae6e6f",
+      "bytes": 324,
+      "origin": "hand-written invented conformance corpus (spec O10, entry step B)",
+      "kind": "agent",
+      "readers": {
+        "shared": {
+          "outcome": "value",
+          "value": {
+            "id": "agt_b",
+            "name": "agt_b",
+            "adapter": "shell",
+            "config": {
+              "approval_policy": "auto",
+              "max_turns": 50,
+              "timeout_ms": 3600000,
+              "stall_timeout_ms": 300000
+            },
+            "status": "idle",
+            "stats": {
+              "tasks_completed": 0,
+              "tasks_failed": 0,
+              "total_runs": 0,
+              "total_runtime_ms": 0
+            }
+          }
+        },
+        "strict": {
+          "outcome": "value",
+          "value": {
+            "id": "agt_b",
+            "name": "agt_b",
+            "adapter": "shell",
+            "config": {
+              "approval_policy": "auto",
+              "max_turns": 50,
+              "timeout_ms": 3600000,
+              "stall_timeout_ms": 300000
+            },
+            "status": "idle",
+            "stats": {
+              "tasks_completed": 0,
+              "tasks_failed": 0,
+              "total_runs": 0,
+              "total_runtime_ms": 0
+            }
+          }
+        },
+        "organization": {
+          "outcome": "value",
+          "value": {
+            "id": "agt_b",
+            "name": "agt_b",
+            "adapter": "shell",
+            "config": {
+              "approval_policy": "auto",
+              "max_turns": 50,
+              "timeout_ms": 3600000,
+              "stall_timeout_ms": 300000
+            },
+            "status": "idle",
+            "stats": {
+              "tasks_completed": 0,
+              "tasks_failed": 0,
+              "total_runs": 0,
+              "total_runtime_ms": 0
+            }
+          }
+        },
+        "importer": {
+          "outcome": "accepted"
+        }
+      },
+      "typed": {
+        "id": "agt_b",
+        "name": "agt_b",
+        "adapter": "shell",
+        "config": {
+          "approval_policy": "auto",
+          "max_turns": 50,
+          "timeout_ms": 3600000,
+          "stall_timeout_ms": 300000
+        },
+        "status": "idle",
+        "stats": {
+          "tasks_completed": 0,
+          "tasks_failed": 0,
+          "total_runs": 0,
+          "total_runtime_ms": 0
+        }
+      }
+    },
+    "fixtures/storage-v1/small/.orchestry/config.yml": {
+      "sha256": "a42f7f071d2e5d42debbc4e8f1b1526a53c80f03f770693769aceefabf839f5f",
+      "bytes": 27,
+      "origin": "hand-written invented conformance corpus (spec O10, entry step B)",
+      "kind": "config",
+      "readers": {
+        "shared": {
+          "outcome": "value",
+          "value": {
+            "project": {
+              "name": "synthetic"
+            }
+          }
+        },
+        "strict": {
+          "outcome": "value",
+          "value": {
+            "project": {
+              "name": "synthetic"
+            }
+          }
+        },
+        "organization": {
+          "outcome": "value",
+          "value": {
+            "project": {
+              "name": "synthetic"
+            }
+          }
+        },
+        "importer": {
+          "outcome": "accepted"
+        }
+      },
+      "typed": null
+    },
+    "fixtures/storage-v1/small/.orchestry/tasks/tsk_a.yml": {
+      "sha256": "aa18332c51775f529689af027a0a1aee4f77d88ec88f4a53b3933daeb6d9ebfa",
+      "bytes": 264,
+      "origin": "hand-written invented conformance corpus (spec O10, entry step B)",
+      "kind": "task",
+      "readers": {
+        "shared": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_a",
+            "title": "Test task",
+            "description": "desc",
+            "status": "todo",
+            "priority": 3,
+            "labels": [],
+            "depends_on": [],
+            "created_at": "2025-01-01T00:00:00Z",
+            "updated_at": "2025-01-01T00:00:00.000Z",
+            "attempts": 0,
+            "max_attempts": 3
+          }
+        },
+        "strict": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_a",
+            "title": "Test task",
+            "description": "desc",
+            "status": "todo",
+            "priority": 3,
+            "labels": [],
+            "depends_on": [],
+            "created_at": "2025-01-01T00:00:00Z",
+            "updated_at": "2025-01-01T00:00:00.000Z",
+            "attempts": 0,
+            "max_attempts": 3
+          }
+        },
+        "organization": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_a",
+            "title": "Test task",
+            "description": "desc",
+            "status": "todo",
+            "priority": 3,
+            "labels": [],
+            "depends_on": [],
+            "created_at": "2025-01-01T00:00:00Z",
+            "updated_at": "2025-01-01T00:00:00.000Z",
+            "attempts": 0,
+            "max_attempts": 3
+          }
+        },
+        "importer": {
+          "outcome": "accepted"
+        }
+      },
+      "typed": {
+        "id": "tsk_a",
+        "title": "Test task",
+        "description": "desc",
+        "status": "todo",
+        "priority": 3,
+        "labels": [],
+        "depends_on": [],
+        "created_at": "2025-01-01T00:00:00Z",
+        "updated_at": "2025-01-01T00:00:00.000Z",
+        "attempts": 0,
+        "max_attempts": 3
+      }
+    },
+    "fixtures/storage-v1/small/.orchestry/tasks/tsk_b.yml": {
+      "sha256": "3ea155fa0ffba6e819c8ee5be7b5691724ab7922d48e7422b5b09500568c2130",
+      "bytes": 264,
+      "origin": "hand-written invented conformance corpus (spec O10, entry step B)",
+      "kind": "task",
+      "readers": {
+        "shared": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_b",
+            "title": "Test task",
+            "description": "desc",
+            "status": "todo",
+            "priority": 3,
+            "labels": [],
+            "depends_on": [],
+            "created_at": "2025-01-01T00:00:00Z",
+            "updated_at": "2025-01-01T00:00:00.000Z",
+            "attempts": 0,
+            "max_attempts": 3
+          }
+        },
+        "strict": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_b",
+            "title": "Test task",
+            "description": "desc",
+            "status": "todo",
+            "priority": 3,
+            "labels": [],
+            "depends_on": [],
+            "created_at": "2025-01-01T00:00:00Z",
+            "updated_at": "2025-01-01T00:00:00.000Z",
+            "attempts": 0,
+            "max_attempts": 3
+          }
+        },
+        "organization": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_b",
+            "title": "Test task",
+            "description": "desc",
+            "status": "todo",
+            "priority": 3,
+            "labels": [],
+            "depends_on": [],
+            "created_at": "2025-01-01T00:00:00Z",
+            "updated_at": "2025-01-01T00:00:00.000Z",
+            "attempts": 0,
+            "max_attempts": 3
+          }
+        },
+        "importer": {
+          "outcome": "accepted"
+        }
+      },
+      "typed": {
+        "id": "tsk_b",
+        "title": "Test task",
+        "description": "desc",
+        "status": "todo",
+        "priority": 3,
+        "labels": [],
+        "depends_on": [],
+        "created_at": "2025-01-01T00:00:00Z",
+        "updated_at": "2025-01-01T00:00:00.000Z",
+        "attempts": 0,
+        "max_attempts": 3
+      }
+    }
+  },
+  "trees": {
+    "fixtures/storage-v1/empty": {
+      "counts": {
+        "tasks": 0,
+        "agents": 0,
+        "goals": 0,
+        "teams": 0
+      },
+      "run_cap": 6,
+      "legacy_config_bytes": 2,
+      "preapproval_requires_confirmation": false,
+      "refusals": [],
+      "refusals_more": 0
+    },
+    "fixtures/storage-v1/every-kind": {
+      "counts": {
+        "tasks": 1,
+        "agents": 1,
+        "goals": 1,
+        "teams": 1
+      },
+      "run_cap": 6,
+      "legacy_config_bytes": 2,
+      "preapproval_requires_confirmation": true,
+      "refusals": [],
+      "refusals_more": 0
+    },
+    "fixtures/storage-v1/index-disagrees": {
+      "counts": {
+        "tasks": 2,
+        "agents": 0,
+        "goals": 0,
+        "teams": 0
+      },
+      "run_cap": 6,
+      "legacy_config_bytes": 2,
+      "preapproval_requires_confirmation": false,
+      "refusals": [],
+      "refusals_more": 0
+    },
+    "fixtures/storage-v1/merge-config": {
+      "counts": {
+        "tasks": 0,
+        "agents": 0,
+        "goals": 0,
+        "teams": 0
+      },
+      "run_cap": 3,
+      "legacy_config_bytes": 146,
+      "preapproval_requires_confirmation": false,
+      "refusals": [],
+      "refusals_more": 0
+    },
+    "fixtures/storage-v1/small": {
+      "counts": {
+        "tasks": 2,
+        "agents": 1,
+        "goals": 0,
+        "teams": 0
+      },
+      "run_cap": 6,
+      "legacy_config_bytes": 2,
+      "preapproval_requires_confirmation": true,
+      "refusals": [],
+      "refusals_more": 0
+    }
+  }
+}
