@@ -5,7 +5,7 @@ expected rows. This directory holds the generators for those documents, so the c
 instead of being shipped as a capture. It is landed in slices, each independently checkable; this one carries
 the generator conventions, the recipe families `core_lib`, `e47`, `e48`, `infra_lib` and `f2`, which stack on one another,
 the explicit-limit rows `controls.tsv`, and `tail`, the engine-fixture family that no public generator can reproduce
-(templates, their rows and the renderer; the source audit of its retained text is the next slice, see "Tail").
+(templates, their rows, the renderer and the source audit of its retained text, see "Tail").
 
 ## Layout
 
@@ -16,6 +16,10 @@ the explicit-limit rows `controls.tsv`, and `tail`, the engine-fixture family th
 | `recipes/tail_templates.jsonl.xz` | xz-compressed JSON lines, one per `tail` template: `t` the document text with slots, `s` the shape of each slot |
 | `recipes/tail_docs.tsv` | one row per `tail` document: template index and seed (the seed is the row number from 0) |
 | `recipes/_tail_render.py` | turns (template, seed) into the document bytes; private to `tail` |
+| `audit_tail.py` | the positive audit of the text the `tail` templates retain: `check` verifies the map (and, with a clone, every cited line), `write` rebuilds it for a pinned commit |
+| `recipes/tail_sources.tsv` | the source map: one row per distinct retained fragment, its rule and the (path, line) of every piece |
+| `recipes/tail_template_sources.tsv` | per template, the fragments it retains |
+| `recipes/tail_source_pins.tsv` | every cited path pinned to its git blob in one public commit |
 | `controls.tsv` | the 284 explicit-limit rows that follow the default rows of the plans: key, document SHA-256, entry, variant, parameters |
 | `family_identities.tsv` | one row per family: `family`, `outputs` (documents yielded), `documents` (distinct), `identity` |
 | `fixtures/` | 95 verbatim copies of tracked public YAML files and `INDEX.tsv` (name, SHA-256, `<path>@<ref>`) |
@@ -127,12 +131,69 @@ letter or digit of an original token), that every document is its template with 
 rules, the stamp order, that no document of an earlier family is also a `tail` document, and that the order and identity do
 not depend on the hash seed, the time zone, the locale or the files around the recipes directory.
 
-**What this slice does not show.** The text between slots is retained, so it is the part that has to be public. A
-positive audit of every retained fragment against a pinned public commit (`audit_tail.py`, `recipes/tail_sources.tsv`,
-`recipes/tail_template_sources.tsv` and `recipes/tail_source_pins.tsv`) is the next slice; this slice carries no such proof,
-and the docstring of `tail.py` names those files. Until that slice is in, a reviewer cannot check from this tree alone that no
-retained byte is private, and the two slices land together. The tests here fail on a machine path or a private citation in a
-template, not on every private word.
+### Every retained byte has a public source, except small counters
+
+The text between slots is *retained*, so it is the part that has to be public. A scan for known private strings
+cannot show that, and the capture manifest cannot either (it names a test for only some of these documents), so the
+proof is positive: `audit_tail.py` splits every template into lines, a line into key and value, a value into
+fragments at the slots, and explains each fragment from the public sources of one pinned commit
+(`recipes/tail_source_pins.tsv`):
+
+| Rule | Fragment |
+|---|---|
+| `structure` | punctuation and white space only (no letter, no digit) |
+| `pair` | the whole value of a `key: <digits>` line, whatever its width: the same key and the same number stand together on one line of a source file (`"retry_base_delay_ms"] = json!(100)`, `max_attempts: 3`), with only quotes, brackets, `:`, `=` or `json!(` between them |
+| `verbatim` | occurs word-bounded in a source file |
+| `composed` | built from word-bounded source pieces of two files or fewer, plus counters of up to 3 digits (the 13 of a `worker-{i}` format string) |
+| `assembled` | the same from three or more files (JSON serializer output, prompt lines built from helpers) |
+| `stamp` | an ISO instant equal to a source instant or epoch literal plus whole seconds (the fixed test clock, plus 5 s) |
+| `external` | text of a tool the tests run, with its upstream file and line (two git messages) |
+
+`recipes/tail_sources.tsv` is the source map: one row per distinct fragment, with its rule and the (path, line) of
+every piece. `recipes/tail_template_sources.tsv` lists, per template, the fragments it retains.
+`recipes/tail_source_pins.tsv` pins every cited path to its git blob. A fragment no rule explains fails the audit, so
+a runtime identifier (`tsk_` plus seven random characters of any class, a process id, a measured run time of any width,
+an instant of a generator seed) cannot stay in a template: it must become a slot. A plain number is never audited
+alone (the digits of `105` are in some source file whatever they stand for): it is audited together with its key, and a
+number that no source line pairs with its key is a slot. The only retained numbers are those the sources themselves
+write beside that key (a default such as `max_attempts: 3`, a counter such as `total_runs: 1`, the zero of
+`total_runtime_ms: 0`). This audit found, and the templates now slot,
+the runtime identifiers that the earlier mixed-class heuristic kept (all-lower-case, all-upper-case and trailing
+`-` bodies), the process ids in the worker-collector messages, the measured `total_runtime_ms` values (including the 37 distinct values of one to three digits that an earlier
+"at most 3 characters" rule kept as structure), the other numbers no source pairs with their key (`max_turns: 13`,
+`stall_timeout_ms: 500`, `max_attempts: 9`, a `Priority: 2` prompt line, the `1` and `2` of one config list), and a few
+instants and ids of tests that are not on `main`.
+
+### Counters inside composed fragments
+
+The `composed` rule lets a run of at most three digits stand without a source (a counter, not a name). 383 fragments
+have one, in 18 families (the fragment with the counter replaced by `#`). Ten families are a complete run of
+consecutive integers from 0 or 1 (a loop index looks like that), and `worker-#` is a subset of the loop `0..32`.
+Eleven families are the output of a public `format!` loop on `main` (file:line at f01282a8, `crates/` unless noted;
+the numbers are documents):
+
+| Family | Documents | Range | Public loop |
+|---|---|---|---|
+| `burst #` | 100 | 0..99 | `orch-daemon/tests/daemon_dispatch_wake.rs:397` |
+| `traffic #` | 30 | 0..29 | `orch-daemon/tests/daemon_dispatch_wake.rs:425` |
+| `orig #`, `edited #` | 40 + 40 | 0..39 | `orch-daemon/tests/daemon_engine.rs:422`, `:428` |
+| `scan #` | 2 | 0..1 | `orch-daemon/tests/daemon_lifecycle.rs:268` |
+| `task #` | 12 | 0..11 | `orch-engine/tests/sync_bridge.rs:136` |
+| `goal_#`, `team_#` | 1 + 103 | 0..99 | `orch-engine/tests/storage_contract/mod.rs:761`, `:763` (`{n:03}`) |
+| `worker-#` | 30 | 0..9, 30, 31 (of the loop `0..32`) | `orch-cli/tests/remote_peers.rs:2858` |
+| `scope-worker-#` | 2 | 1..2 | `orch-engine/tests/scope_index_e2e.rs:69` |
+| `synthetic-seed-#` | 1 | 2 | `xtask/src/fixture_gen/script.rs:232` |
+
+The seven other families are not tied to a public line, and the claim for them is weaker: `new-worker-#` (14, 0..9) and
+`exec:large-#` (2, 0..1) are built from public words, but no public source has those names; `Title of tsk_#` (2, 2..3),
+`cancelled by controller C#` (1), `remote:C#` (1), `agt_#` (1, 0) and `goal_#_` (1, 7) have a public stem and one
+counter. No counter is a duration, size, port, process id or other measured value (the `N` slots take those): the
+largest is 99, and a `{n:03}` family writes it three characters wide (`team_007`).
+
+```
+python3 -I scripts/ci/t21-e54/corpus/audit_tail.py check [<git-dir>]       # map vs templates; with a clone, every cited line
+python3 -I scripts/ci/t21-e54/corpus/audit_tail.py write <git-dir> <commit> # rebuild the map for a new pinned commit
+```
 
 ## Public fixture copies
 

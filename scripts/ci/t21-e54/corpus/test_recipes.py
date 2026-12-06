@@ -1555,6 +1555,56 @@ class TailProvenance(unittest.TestCase):
                 self.assertEqual(imported - allowed, set())
 
 
+def audit(corpus, *arguments):
+    environment = {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'HOME': str(corpus), 'TMPDIR': str(corpus)}
+    return subprocess.run([sys.executable, '-I', '-B', str(corpus / 'audit_tail.py'), *arguments],
+                          capture_output=True, text=True, env=environment, cwd=corpus)
+
+
+class TailSourceMap(unittest.TestCase):
+    def test_the_audit_accepts_the_committed_map_of_every_template(self):
+        self.assertEqual(audit(HERE, 'check').returncode, 0)
+
+    def test_the_per_template_map_has_one_row_for_each_template_in_order(self):
+        rows = (RECIPES / 'tail_template_sources.tsv').read_text(encoding='utf-8').split('\n')[:-1]
+        self.assertEqual([r.split('\t')[0] for r in rows], [str(i) for i in range(2510)])
+
+    def test_the_pin_table_names_one_full_commit_and_a_full_blob_for_every_cited_path(self):
+        head, *rows = (RECIPES / 'tail_source_pins.tsv').read_text(encoding='utf-8').split('\n')[:-1]
+        self.assertEqual((re.fullmatch(r'# commit [0-9a-f]{40}', head) is not None,
+                          all(re.fullmatch(r'[^\t]+\t[0-9a-f]{40}', r) for r in rows), len(rows)), (True, True, 203))
+
+    @unittest.skipUnless(os.environ.get('E54_SOURCE_REPO'), 'E54_SOURCE_REPO names no clone: the cited lines are not checked')
+    def test_every_cited_line_is_in_the_blob_of_the_pinned_public_commit(self):
+        self.assertEqual(audit(HERE, 'check', os.environ['E54_SOURCE_REPO']).returncode, 0)
+
+    def refused(self, name, old, new, *arguments):
+        """stderr of `audit_tail.py check` on a copy of the corpus in which `old` is replaced by `new` in recipes/<name>."""
+        with tempfile.TemporaryDirectory() as scratch:
+            corpus = Path(scratch) / 'corpus'
+            shutil.copytree(HERE, corpus, ignore=shutil.ignore_patterns('fixtures', '__pycache__'))
+            path = corpus / 'recipes' / name
+            data = path.read_bytes()
+            data = lzma.decompress(data) if name.endswith('.xz') else data
+            self.assertIn(old, data)
+            data = data.replace(old, new, 1)
+            path.write_bytes(lzma.compress(data) if name.endswith('.xz') else data)
+            result = audit(corpus, 'check', *arguments)
+        return result.stderr if result.returncode else 'ACCEPTED'
+
+    def test_a_template_that_retains_an_unexplained_word_fails_the_audit(self):
+        self.assertIn('template 0: a retained fragment is not in the source map', self.refused('tail_templates.jsonl.xz', b'"t": "', b'"t": "zq-unlisted '))
+
+    def test_a_per_template_row_that_differs_from_its_template_fails_the_audit(self):
+        self.assertIn('template 0: per-template source map differs', self.refused('tail_template_sources.tsv', b'0\t910,', b'0\t911,'))
+
+    def test_a_cited_path_without_a_pin_fails_the_audit(self):
+        self.assertIn('cited path .github/workflows/ci.yml has no pin', self.refused('tail_source_pins.tsv', b'.github/workflows/ci.yml\t', b'.github/workflows/ci.yml.x\t'))
+
+    @unittest.skipUnless(os.environ.get('E54_SOURCE_REPO'), 'E54_SOURCE_REPO names no clone: the cited lines are not checked')
+    def test_a_cited_line_that_does_not_contain_its_fragment_fails_the_audit_against_a_clone(self):
+        self.assertIn('.github/workflows/ci.yml:319 does not contain', self.refused('tail_sources.tsv', b'ci.yml",318]', b'ci.yml",319]', os.environ['E54_SOURCE_REPO']))
+
 def header_of(path):
     return ast.get_docstring(ast.parse(path.read_text(encoding='utf-8')), clean=False) or ''
 
