@@ -7,17 +7,30 @@
 //! and an **implicit key** may not contain one. No rewrite of the source that is blind to those
 //! contexts is exact (see [`super::line_breaks`]).
 //!
+//! Before these passes, E50 prepares column-zero quoted block mapping values in a
+//! length-nonincreasing private view (`prepared`). Its adapter supplies libyaml values
+//! and C-coordinate spans; a repaired scalar is a forced edit even without LS/PS.
+//! All policy checks and output slices still read canonical C, never the private view.
+//!
 //! This module is the context-aware correction the owner authorised (E48):
 //!
-//! 1. Two extra passes over the safe parser's own events (the first measures, the second builds;
+//! 1. Charged passes over the safe parser's own events (measuring first, then building;
 //!    see the accounting below), only for a text that holds an LS or PS. The scalar events and their
 //!    spans say where each raw LS or PS stands.
 //! 2. A raw LS or PS inside a quoted or block scalar **value** is read by [`flow_scalar`] or
 //!    [`block_scalar`], which follow libyaml's scanner (`yaml_parser_scan_flow_scalar` and
 //!    `yaml_parser_scan_block_scalar`) over that scalar's source, and must end exactly where the
 //!    safe parser ended it. The libyaml value replaces the scalar's source as a double-quoted
-//!    scalar in which every LS, PS, quote, backslash and control character is an escape, so the
-//!    shared reader parses a text that spells 1.0's value. Everything outside the replaced scalars
+//!    scalar in which every LS, PS, quote, backslash and control character is an escape. If
+//!    that spelling would exhaust the signed default at the final parser, a further measuring
+//!    pass selects shorter single quotes for printable values with no folding characters.
+//!    The pinned parser reads their LS/PS literally; the source emulation already handled
+//!    surrounding whitespace. If neither spelling fits, validation finishes without building
+//!    either output; the existing nonexpanding parser view survives and an event adapter reuses
+//!    the same scalar emulation after policy admission. Its actual parser view and a reusable
+//!    worst-case scalar workspace are reserved before guard and construction. No corrected
+//!    values are retained across events except those the consumer owns and budgets separately.
+//!    All three representations give the shared reader 1.0's value. Everything outside the replaced scalars
 //!    is copied byte for byte.
 //! 3. Anything this cannot prove is refused with the named rule [`RULE`] (`line_break`, the importer's
 //!    rule): an LS or PS anywhere but in a corrected value (a plain scalar, a key, a comment, a
@@ -42,7 +55,8 @@
 //! | [`Term::Scalar`] | [`scalar_bytes`]: libyaml's value and its working strings, each allocated once at a fixed capacity from the scalar's span and its lookahead, never grown | one scalar |
 //! | [`Term::Output`] | the corrected text, allocated once at its exact length, at most twice the source | until the reader consumes it |
 //!
-//! The correction makes **two** event passes. The first measures the corrected text (every scalar is
+//! The correction normally makes **two** event passes (three when selecting compact spelling).
+//! The first measures the corrected text (every scalar is
 //! read and its rendered length summed, nothing is kept), so the second can allocate the output once,
 //! at its exact length, with no growth, no edit list and no value held across scalars. Each pass
 //! charges and releases its own parser, frames and scalar scratch, so they are never live together
@@ -98,7 +112,8 @@
 //! same parser, that the reader's guard and decoder go on to parse; the figure is theirs to reuse.
 
 use super::BudgetRefusal;
-use saphyr_parser::{Event, Parser, ScalarStyle};
+use super::prepared::{self, Prepared};
+use saphyr_parser::{Event, ScalarStyle};
 use std::borrow::Cow;
 
 /// The rule an ordinary reader names when it cannot read a raw LS or PS as orch 1.0 reads it.
@@ -199,13 +214,6 @@ fn is_separator(c: char) -> bool {
     c == LS || c == PS
 }
 
-/// What libyaml's reader accepts as a character of the source (`yaml_parser_update_buffer`).
-fn printable(c: char) -> bool {
-    matches!(c, '\t' | '\n' | '\r' | ' '..='\u{7e}' | '\u{85}' | '\u{a0}'..='\u{d7ff}')
-        || ('\u{e000}'..='\u{fffd}').contains(&c)
-        || c >= '\u{10000}'
-}
-
 /// A line break to libyaml: CR, LF, NEL, LS and PS.
 fn is_break(c: char) -> bool {
     matches!(c, '\n' | '\r' | '\u{85}' | LS | PS)
@@ -271,12 +279,18 @@ impl Ledger {
         self.limit
     }
 
-    /// The allowance for a source of `source_bytes`, the length of the text actually read: the
-    /// worst the terms can sum to for a text that long (see the module docs).
+    /// The allowance for the length actually read. Correction can render up to twice that
+    /// length; its final parser needs a reservation for the rendered text, after correction's
+    /// parser and scalar scratch have ended. E52 permits growing the default for that second
+    /// source-length parser term only within 15,610,460 bytes. Preserve larger existing defaults
+    /// (and the E50.3 allowance at 20,011 bytes) without growth. Explicit ledgers are unchanged.
     pub fn allowance(source_bytes: usize) -> usize {
-        source_bytes
+        let original = source_bytes
             .saturating_mul(ALLOWANCE_PER_SOURCE_BYTE)
-            .saturating_add(ALLOWANCE_FIXED_BYTES)
+            .saturating_add(ALLOWANCE_FIXED_BYTES);
+        let corrected =
+            original.saturating_add(source_bytes.saturating_mul(PARSER_BYTES_PER_SOURCE_BYTE));
+        original.max(corrected.min(15_610_460))
     }
 
     fn slot(term: Term) -> usize {
@@ -328,6 +342,12 @@ impl Ledger {
         }
     }
 
+    /// What the live terms may still grow by before a charge is refused.
+    pub(super) fn spare(&self) -> usize {
+        self.total()
+            .map_or(0, |live| self.limit.saturating_sub(live))
+    }
+
     /// The most the live terms ever summed to.
     pub fn peak(&self) -> usize {
         self.peak
@@ -352,6 +372,44 @@ impl Ledger {
     pub fn end_walk(&mut self) {
         self.release(Term::Canonical, self.live_of(Term::Canonical));
         self.release(Term::Parser, self.live_of(Term::Parser));
+        self.release(Term::Output, self.live_of(Term::Output));
+        self.release(Term::Frames, self.live_of(Term::Frames));
+        self.release(Term::Scalar, self.live_of(Term::Scalar));
+    }
+}
+
+/// Why an ordinary reader's text could not be read: the budget-style refusal that names its rule,
+/// and, if the document's own fault is the cause, that fault, whose words the reader refuses with
+/// ([`super::AnchorFault`]). Reads as its [`BudgetRefusal`].
+#[derive(Debug)]
+pub(super) struct Refusal {
+    pub(super) budget: BudgetRefusal,
+    pub(super) fault: Option<super::AnchorFault>,
+}
+
+impl From<BudgetRefusal> for Refusal {
+    fn from(budget: BudgetRefusal) -> Self {
+        Self {
+            budget,
+            fault: None,
+        }
+    }
+}
+
+impl From<super::AnchorFault> for Refusal {
+    fn from(fault: super::AnchorFault) -> Self {
+        Self {
+            budget: fault.refusal(),
+            fault: Some(fault),
+        }
+    }
+}
+
+impl std::ops::Deref for Refusal {
+    type Target = BudgetRefusal;
+
+    fn deref(&self) -> &BudgetRefusal {
+        &self.budget
     }
 }
 
@@ -390,37 +448,67 @@ fn charged_canonical<'t>(
 /// the LF libyaml reads it as ([`super::canonical_line_breaks`]) and each raw LS or PS corrected
 /// as orch 1.0 reads it, or refused with [`RULE`].
 ///
-/// A text without an LS or PS pays one owned copy and nothing else (a NEL copy becomes that copy,
-/// it is not made twice). `depth` is the reader's depth limit, so that the event pass cannot be made
-/// to hold more frames than the reader would. A text with one that the safe parser refuses is
-/// refused with [`RULE`] too: the document holds an LS or PS that is not provably read as 1.0 reads
-/// it, whatever else is wrong with it.
+/// Without an E50 region, a text without LS/PS pays the existing one owned copy.
+/// With a region, the private view and an owned C copy survive through construction;
+/// both capacities are charged as Output. E48 normally replaces them with its corrected
+/// output after the event passes. If neither output spelling fits, the validated source
+/// and private view survive for event correction instead. `depth` bounds the E48 collection frames.
 pub(super) fn read_text(
     text: &str,
     depth: u64,
     ledger: &mut Ledger,
-) -> Result<String, BudgetRefusal> {
-    let canonical = charged_canonical(text.len(), text, ledger)?;
-    // A later byte-order mark is the guarded parse's to refuse, with its own words.
-    if !super::has_line_separator(&canonical) || super::strip_bom(&canonical).is_none() {
-        return match canonical {
-            Cow::Owned(copy) => {
-                // The NEL copy is the text the reader keeps: the same buffer, charged as output.
-                ledger.release(Term::Canonical, ledger.live_of(Term::Canonical));
-                ledger.charge(Term::Output, copy.capacity())?;
-                Ok(copy)
-            }
-            Cow::Borrowed(text) => {
-                ledger.charge(Term::Output, text.len())?;
-                let copy = text.to_owned();
-                ledger.hold(Term::Output, copy.capacity())?;
-                Ok(copy)
-            }
-        };
+) -> Result<Prepared<'static>, Refusal> {
+    let entry_output = ledger.live_of(Term::Output);
+    let result = read_text_inner(text, depth, ledger);
+    if result.is_err() {
+        // All outputs allocated by this call have been dropped on its error path.
+        ledger.release(Term::Output, ledger.live_of(Term::Output) - entry_output);
     }
-    let corrected = correct(&canonical, depth, ledger)?;
+    result
+}
+
+fn read_text_inner(
+    text: &str,
+    depth: u64,
+    ledger: &mut Ledger,
+) -> Result<Prepared<'static>, Refusal> {
+    let canonical = charged_canonical(text.len(), text, ledger)?;
+    let prepared = prepared::prepare(canonical, ledger)?;
+    // A text the preparation refused is the guarded parse's to refuse, with its own words.
+    if prepared.text_fault().is_some() || !super::has_line_separator(prepared.canonical()) {
+        return Ok(prepared.into_owned(ledger)?);
+    }
+    let old_output = prepared.view_capacity();
+    let Some(corrected) = correct(&prepared, text.len(), depth, ledger)? else {
+        return Ok(prepared.with_deferred_correction().into_owned(ledger)?);
+    };
+    drop(prepared);
     ledger.release(Term::Canonical, ledger.live_of(Term::Canonical));
-    Ok(corrected)
+    ledger.release(Term::Output, old_output);
+    Ok(Prepared::identity(Cow::Owned(corrected)))
+}
+
+/// [`read_text`] without its E50 preparation pass, for the one reader that can refuse a
+/// document on its first events ([`Prepared::prefix_events`]): the same text and the same
+/// charges as `read_text` makes when there is no region and no raw LS or PS to correct.
+///
+/// `None` when the text holds a raw LS or PS that the correction would read, which needs the
+/// prepared view. The ledger has then been charged and the caller must restore it before
+/// calling [`read_text`].
+pub(super) fn read_text_unprepared(
+    text: &str,
+    ledger: &mut Ledger,
+) -> Result<Option<Prepared<'static>>, BudgetRefusal> {
+    let canonical = charged_canonical(text.len(), text, ledger)?;
+    let (canonical, fault) = prepared::text_prepared(canonical, ledger)?;
+    if fault.is_none() && super::has_line_separator(&canonical) {
+        return Ok(None);
+    }
+    let prepared = match fault {
+        Some(reason) => Prepared::refused(canonical, reason),
+        None => Prepared::identity(canonical),
+    };
+    prepared.into_owned(ledger).map(Some)
 }
 
 /// A walk's view of `text` (a preliminary pass of the strict or organization reader; `source` is
@@ -431,10 +519,11 @@ pub(super) fn walk_text<'t>(
     source: usize,
     text: &'t str,
     ledger: &mut Ledger,
-) -> Result<Cow<'t, str>, BudgetRefusal> {
+) -> Result<Prepared<'t>, BudgetRefusal> {
     let canonical = charged_canonical(source, text, ledger)?;
-    ledger.charge(Term::Parser, parser_bytes(canonical.len()))?;
-    Ok(canonical)
+    let prepared = prepared::prepare(canonical, ledger)?;
+    prepared.charge_events(ledger)?;
+    Ok(prepared)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -480,41 +569,69 @@ impl<'t> Cursor<'t> {
 /// with every raw LS and PS corrected as orch 1.0 reads it, or `Err` if one cannot be proven, the
 /// safe parser refuses the text, or the correction is over its allowance.
 ///
-/// Two passes of [`pass`]: the first measures the corrected text, the second builds it in a string
-/// allocated once at that length.
-fn correct(text: &str, depth: u64, ledger: &mut Ledger) -> Result<String, BudgetRefusal> {
-    let (bom, body) = match text.strip_prefix('\u{feff}') {
-        Some(rest) => ("\u{feff}", rest),
-        None => ("", text),
-    };
-    let measured = pass(body, bom.len(), depth, ledger, None)?;
+/// Measure the escaped spelling first. If its final-parser charge would exceed the signed
+/// default, measure the compact spelling too. The final pass builds the selected spelling in
+/// a string allocated once at that exact length. All passes use the same charged workspace.
+/// None selects event correction on the retained nonexpanding view when neither text fits;
+/// both measuring passes must have validated the entire source before that choice.
+fn correct(
+    text: &Prepared<'_>,
+    source_bytes: usize,
+    depth: u64,
+    ledger: &mut Ledger,
+) -> Result<Option<String>, Refusal> {
+    let mut spelling = Spelling::Escaped;
+    let mut measured = pass(text, 0, depth, ledger, None, spelling)?;
+    // Keep the established spelling and exact-budget diagnostics whenever its final
+    // parser fits the signed default. This decision uses the source-derived default,
+    // never the caller's selected limit or the ledger's remaining capacity.
+    let final_charge = source_bytes
+        .saturating_add(measured)
+        .saturating_add(parser_bytes(measured));
+    if final_charge > Ledger::allowance(source_bytes) {
+        spelling = Spelling::Compact;
+        measured = pass(text, 0, depth, ledger, None, spelling)?;
+        if source_bytes
+            .saturating_add(measured)
+            .saturating_add(parser_bytes(measured))
+            > Ledger::allowance(source_bytes)
+        {
+            // Neither spelling fits. Both measuring passes have already validated
+            // the complete source. Keep the nonexpanding parser view and emulate
+            // its admitted scalar events instead of retaining an expanding output.
+            return Ok(None);
+        }
+    }
     ledger.charge(Term::Output, measured)?;
     let mut out = String::with_capacity(measured);
-    ledger.hold(Term::Output, out.capacity())?;
-    out.push_str(bom);
-    let built = pass(body, bom.len(), depth, ledger, Some(&mut out))?;
+    // Reconcile this allocation, preserving every other live Output (in particular
+    // Prepared's private view). charge checks both the term and aggregate sums.
+    ledger.charge(Term::Output, out.capacity() - measured)?;
+    let built = pass(text, 0, depth, ledger, Some(&mut out), spelling)?;
     // The passes read the same text with the same parser: they cannot differ, and a text that
     // does not come out as measured is not one this module proved.
-    if built != measured || out.len() != measured || out.capacity() != ledger.live_of(Term::Output)
-    {
-        return Err(unprovable());
+    if built != measured || out.len() != measured || out.capacity() != measured {
+        return Err(unprovable().into());
     }
-    Ok(out)
+    Ok(Some(out))
 }
 
 /// One event pass over `body`: the length of the corrected text (the byte-order mark `bom_len`
 /// included), and, if `sink` is given, the corrected text pushed to it, which must have the capacity
 /// for it already.
 fn pass(
-    body: &str,
+    prepared: &Prepared<'_>,
     bom_len: usize,
     depth: u64,
     ledger: &mut Ledger,
     mut sink: Option<&mut String>,
-) -> Result<usize, BudgetRefusal> {
+    spelling: Spelling,
+) -> Result<usize, Refusal> {
+    let body = prepared.canonical();
     let total = body.chars().filter(|c| is_separator(*c)).count();
     let frame_cap = usize::try_from(depth).map_or(FRAMES_MAX, |d| d.min(FRAMES_MAX));
-    ledger.charge(Term::Parser, parser_bytes(body.len()))?;
+    prepared.charge_events(ledger)?;
+    let reserved_scalar = ledger.live_of(Term::Scalar);
     ledger.charge(Term::Frames, frame_cap * FRAME_BYTES)?;
     let mut frames: Vec<Frame> = Vec::with_capacity(frame_cap);
     let mut length = bom_len;
@@ -525,10 +642,16 @@ fn pass(
     // ended: what a block scalar's header line holds before it, such as a key, ends here.
     let mut floor = 0usize;
 
-    for event in Parser::new_from_str(body) {
-        let Ok((event, span)) = event else {
-            return Err(unprovable());
-        };
+    for event in prepared.checked_events() {
+        // A policy fault that names itself is the refusal this text would meet without a raw LS
+        // or PS: its own rule and words, not `line_break`. Any other error is a break libyaml
+        // reads and the safe parser does not, or a fault this module cannot prove.
+        let (event, span, repaired) = event.map_err(|error| match error {
+            super::EventError::Policy(fault) if fault.is_reported_under_line_separators() => {
+                Refusal::from(fault)
+            }
+            _ => Refusal::from(unprovable()),
+        })?;
         match event {
             Event::DocumentStart(_) => frames.clear(),
             Event::MappingStart(..) | Event::SequenceStart(..) => {
@@ -538,7 +661,8 @@ fn pass(
                         rule: "depth",
                         limit: frame_cap as u64,
                         observed: frames.len() as u64 + 1,
-                    });
+                    }
+                    .into());
                 }
                 frames.push(Frame {
                     mapping: matches!(event, Event::MappingStart(..)),
@@ -553,14 +677,15 @@ fn pass(
                 note_child(&mut frames);
                 floor = floor.max(cursor.byte_of(span.end.index()).ok_or_else(unprovable)?);
             }
-            Event::Scalar(_, style, _, _) => {
+            Event::Scalar(value, style, _, _) => {
+                drop(value);
                 let key = note_child(&mut frames);
                 let (from, to) = (span.start.index(), span.end.index());
                 if to <= from {
                     continue;
                 }
                 let (Some(start), Some(end)) = (cursor.byte_of(from), cursor.byte_of(to)) else {
-                    return Err(unprovable());
+                    return Err(unprovable().into());
                 };
                 // A block scalar's span starts at its content, so the key (and any text that
                 // is not in a span) before its header is what the previous event ended with.
@@ -570,18 +695,18 @@ fn pass(
                     .chars()
                     .filter(|c| is_separator(*c))
                     .count();
-                if inside == 0 {
+                if inside == 0 && !repaired {
                     continue;
                 }
                 // An implicit key may not span a line to libyaml, and an LS or PS is one. A plain
                 // scalar ends at it (see below). Neither has a value this module can prove.
                 if key {
-                    return Err(unprovable());
+                    return Err(unprovable().into());
                 }
                 // A quoted scalar starts in column 0 only as a bare document or a key; keep
                 // the proof to values that sit right of their collection.
                 if span.start.col() == 0 {
-                    return Err(unprovable());
+                    return Err(unprovable().into());
                 }
                 let edit = match style {
                     ScalarStyle::SingleQuoted | ScalarStyle::DoubleQuoted => {
@@ -596,7 +721,7 @@ fn pass(
                         before,
                         ledger,
                     )?,
-                    ScalarStyle::Plain => return Err(unprovable()),
+                    ScalarStyle::Plain => return Err(unprovable().into()),
                 };
                 let Edit {
                     from,
@@ -607,38 +732,43 @@ fn pass(
                 } = edit;
                 // libyaml's reader refuses a character that is not printable anywhere in the
                 // source. Replacing a region must not hide one that the guarded parse would see.
-                if from < copied || !body[from..to].chars().all(printable) {
-                    return Err(unprovable());
+                if from < copied || !body[from..to].chars().all(super::source_printable) {
+                    return Err(unprovable().into());
                 }
-                length += from - copied + rendered_len(&value) + usize::from(line_end);
+                let single = spelling.single_len(&value);
+                let rendered = single.unwrap_or_else(|| rendered_len(&value));
+                length += from - copied + rendered + usize::from(line_end);
                 if let Some(out) = sink.as_deref_mut() {
                     let before = out.len();
-                    if before + (from - copied) + rendered_len(&value) + usize::from(line_end)
-                        > out.capacity()
+                    if before + (from - copied) + rendered + usize::from(line_end) > out.capacity()
                     {
-                        return Err(unprovable());
+                        return Err(unprovable().into());
                     }
                     out.push_str(&body[copied..from]);
-                    push_double_quoted(out, &value);
+                    if single.is_some() {
+                        push_single_quoted(out, &value);
+                    } else {
+                        push_double_quoted(out, &value);
+                    }
                     if line_end {
                         out.push('\n');
                     }
                 }
                 copied = to;
                 handled += seps;
-                ledger.release(Term::Scalar, ledger.live_of(Term::Scalar));
+                ledger.hold(Term::Scalar, reserved_scalar)?;
             }
             _ => {}
         }
     }
     if handled != total {
         // An LS or PS outside every corrected value: a comment, a directive, a key, a header.
-        return Err(unprovable());
+        return Err(unprovable().into());
     }
     length += body.len() - copied;
     if let Some(out) = sink {
         if out.len() + (body.len() - copied) > out.capacity() {
-            return Err(unprovable());
+            return Err(unprovable().into());
         }
         out.push_str(&body[copied..]);
     }
@@ -646,6 +776,86 @@ fn pass(
     ledger.release(Term::Frames, ledger.live_of(Term::Frames));
     ledger.release(Term::Scalar, ledger.live_of(Term::Scalar));
     Ok(length)
+}
+
+/// Replay the already validated correction without an expanding parser spelling.
+/// Policy and E50 projection run in `events` before this adapter sees an event.
+/// No value or edit survives a yield except the scalar supplied to the consumer.
+pub(super) fn correct_events<'t>(
+    body: &'t str,
+    enabled: bool,
+    mut events: impl Iterator<Item = Result<(Event<'t>, saphyr_parser::Span, bool), super::EventError>>,
+) -> impl Iterator<Item = Result<(Event<'t>, saphyr_parser::Span, bool), super::EventError>> {
+    let mut cursor = Cursor::new(body);
+    let mut floor = 0;
+    let mut done = false;
+    std::iter::from_fn(move || {
+        if done {
+            return None;
+        }
+        let item = events.next()?;
+        if !enabled {
+            return Some(item);
+        }
+        let result = item.and_then(|(mut event, span, repaired)| {
+            let before = floor;
+            if matches!(
+                event,
+                Event::Scalar(..) | Event::Alias(_) | Event::MappingEnd | Event::SequenceEnd
+            ) {
+                let end = cursor.byte_of(span.end.index()).ok_or_else(|| {
+                    saphyr_parser::ScanError::new_str(span.start, "invalid corrected scalar span")
+                })?;
+                floor = floor.max(end);
+            }
+            if let Event::Scalar(value, style, _, _) = &mut event {
+                let start = cursor.byte_of(span.start.index()).ok_or_else(|| {
+                    saphyr_parser::ScanError::new_str(span.start, "invalid corrected scalar span")
+                })?;
+                let end = cursor.byte_of(span.end.index()).ok_or_else(|| {
+                    saphyr_parser::ScanError::new_str(span.start, "invalid corrected scalar span")
+                })?;
+                if end > start && (repaired || body[start..end].chars().any(is_separator)) {
+                    // E50 may have supplied an owned emulated value. Release it
+                    // before using the same precharged scalar workspace again.
+                    *value = Cow::Borrowed("");
+                    let edit = match style {
+                        ScalarStyle::SingleQuoted | ScalarStyle::DoubleQuoted => {
+                            quoted_edit_reserved(
+                                body,
+                                start,
+                                end,
+                                *style == ScalarStyle::SingleQuoted,
+                            )
+                        }
+                        ScalarStyle::Literal | ScalarStyle::Folded => block_edit_reserved(
+                            body,
+                            start,
+                            end,
+                            span.start.col(),
+                            *style == ScalarStyle::Literal,
+                            before,
+                        ),
+                        ScalarStyle::Plain => Err(unprovable()),
+                    }
+                    .map_err(|_| {
+                        saphyr_parser::ScanError::new_str(
+                            span.start,
+                            "invalid corrected scalar span",
+                        )
+                    })?;
+                    // The arena may retain this value across later events. Discard
+                    // window-sized spare capacity before handing it off. Scanner
+                    // scratch is gone; old+new shrink buffers fit the held scalar
+                    // reservation even alongside earlier exact-sized values.
+                    *value = Cow::Owned(edit.value.into_boxed_str().into_string());
+                }
+            }
+            Ok((event, span, repaired))
+        });
+        done = result.is_err();
+        Some(result)
+    })
 }
 
 /// Count `event` as a child of the collection it stands in, and say whether it is a mapping key.
@@ -680,7 +890,23 @@ pub(super) fn quoted_edit(
 ) -> Result<Edit, BudgetRefusal> {
     // Charged for the window before the scanner allocates for it; the scanner reads nothing past it.
     let window = window(body, start, end).ok_or_else(unprovable)?;
-    ledger.hold(Term::Scalar, scalar_bytes(window.len(), true))?;
+    ledger.hold(
+        Term::Scalar,
+        ledger
+            .live_of(Term::Scalar)
+            .max(scalar_bytes(window.len(), true)),
+    )?;
+    quoted_edit_reserved(body, start, end, single)
+}
+
+// The caller reserved scalar_bytes for this window before opening the event stream.
+fn quoted_edit_reserved(
+    body: &str,
+    start: usize,
+    end: usize,
+    single: bool,
+) -> Result<Edit, BudgetRefusal> {
+    let window = window(body, start, end).ok_or_else(unprovable)?;
     let scanned = flow_scalar(window, single).ok_or_else(unprovable)?;
     // The closing quote must lie inside what the safe parser took as the scalar: what follows it
     // in the span is trailing blanks and a comment, which an LS or PS may not touch.
@@ -718,6 +944,19 @@ pub(super) fn block_edit(
     let header = block_header(body, start, literal, floor).ok_or_else(unprovable)?;
     let window = window(body, header, end).ok_or_else(unprovable)?;
     ledger.hold(Term::Scalar, scalar_bytes(window.len(), false))?;
+    block_edit_reserved(body, start, end, column, literal, floor)
+}
+
+fn block_edit_reserved(
+    body: &str,
+    start: usize,
+    end: usize,
+    column: usize,
+    literal: bool,
+    floor: usize,
+) -> Result<Edit, BudgetRefusal> {
+    let header = block_header(body, start, literal, floor).ok_or_else(unprovable)?;
+    let window = window(body, header, end).ok_or_else(unprovable)?;
     let scanned = block_scalar(window, literal, column).ok_or_else(unprovable)?;
     // Both parsers must resume at the same place, or one of them reads the rest as another
     // token: the text after the scalar is then a different document to each.
@@ -1274,6 +1513,47 @@ fn escape_of(c: char) -> Option<Escape> {
     })
 }
 
+/// The compact spelling is private to the safe parser. Its single-quote scanner
+/// treats LS/PS as literal characters; libyaml would fold the surrounding blanks
+/// again, so this spelling must never be sent back through the source correction.
+#[derive(Clone, Copy)]
+enum Spelling {
+    Escaped,
+    Compact,
+}
+
+impl Spelling {
+    fn single_len(self, value: &str) -> Option<usize> {
+        if matches!(self, Self::Escaped) {
+            return None;
+        }
+        let mut length = 2usize;
+        for c in value.chars() {
+            // No folding, escape interpretation, byte-order mark or reader-invalid
+            // character can be hidden by selecting the literal representation.
+            if c < ' '
+                || ('\u{7f}'..='\u{9f}').contains(&c)
+                || matches!(c, '\u{feff}' | '\u{fffe}' | '\u{ffff}')
+            {
+                return None;
+            }
+            length += c.len_utf8() + usize::from(c == '\'');
+        }
+        (length < rendered_len(value)).then_some(length)
+    }
+}
+
+fn push_single_quoted(out: &mut String, value: &str) {
+    out.push('\'');
+    for c in value.chars() {
+        out.push(c);
+        if c == '\'' {
+            out.push('\'');
+        }
+    }
+    out.push('\'');
+}
+
 fn rendered_len(value: &str) -> usize {
     2 + value
         .chars()
@@ -1290,4 +1570,315 @@ fn push_double_quoted(out: &mut String, value: &str) {
         }
     }
     out.push('"');
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn compact_ineligible_values_keep_ordinary_admission() {
+        let path = std::path::Path::new("doc.yml");
+        for tail in ["\tend", "\n\n  end", "\u{feff}end"] {
+            let body = format!("k: '{}{tail}\u{2028}b'\n", "\"".repeat(30_000));
+            let legacy: serde_yaml_ng::Value = serde_yaml_ng::from_str(&body).unwrap();
+            let mut measured = Ledger::new(usize::MAX);
+            let value = super::super::parse_yaml_bytes_scratch(
+                path,
+                body.as_bytes(),
+                &super::super::YamlLimits::SHARED,
+                &mut measured,
+            )
+            .await
+            .unwrap();
+            assert_eq!(value, legacy);
+            assert!(measured.peak() <= Ledger::allowance(body.len()), "{tail:?}");
+            for (limit, accepted) in [
+                (Ledger::allowance(body.len()), true),
+                (measured.peak(), true),
+                (measured.peak() - 1, false),
+            ] {
+                let mut ledger = Ledger::new(limit);
+                let result = super::super::parse_yaml_bytes_scratch(
+                    path,
+                    body.as_bytes(),
+                    &super::super::YamlLimits::SHARED,
+                    &mut ledger,
+                )
+                .await;
+                assert_eq!(result.is_ok(), accepted, "{tail:?} {result:?}");
+                if let Ok(again) = result {
+                    assert_eq!(again, legacy);
+                } else {
+                    assert_eq!(ledger.refused_at(), Some(Term::Scalar));
+                }
+                assert_eq!(ledger.live_of(Term::Output), 0);
+            }
+            let mut ledger = Ledger::for_source(body.len());
+            let prepared = read_text(&body, 128, &mut ledger).unwrap();
+            assert!(prepared.parser_text().len() <= body.len());
+            prepared.charge_events(&mut ledger).unwrap();
+            assert_eq!(
+                ledger.live_of(Term::Parser),
+                parser_bytes(prepared.parser_text().len())
+            );
+        }
+    }
+
+    #[test]
+    fn deferred_correction_hands_off_exact_capacity_values() {
+        let body = format!("k: '{}\tend\u{2028}b'\n", "\"".repeat(30_000));
+        let mut ledger = Ledger::for_source(body.len());
+        let prepared = read_text(&body, 128, &mut ledger).unwrap();
+        prepared.charge_events(&mut ledger).unwrap();
+        let mut large = 0;
+        for item in prepared.checked_events() {
+            if let Event::Scalar(Cow::Owned(value), _, _, _) = item.unwrap().0
+                && value.len() > 30_000
+            {
+                assert_eq!(value.capacity(), value.len());
+                large += 1;
+            }
+        }
+        assert_eq!(large, 1);
+    }
+
+    #[tokio::test]
+    async fn compact_ineligible_source_keeps_shared_and_strict_ceilings() {
+        let path = std::path::Path::new("doc.yml");
+        for len in [600_012, super::super::MAX_YAML_READ_SIZE] {
+            let empty = "k: '\tx\u{2028}b'\n";
+            let body = format!("k: '{}\tx\u{2028}b'\n", "\"".repeat(len - empty.len()));
+            assert_eq!(body.len(), len);
+            let expected: serde_yaml_ng::Value = serde_yaml_ng::from_str(&body).unwrap();
+            let value = super::super::parse_yaml_bytes(path, body.as_bytes())
+                .await
+                .unwrap();
+            assert_eq!(value, expected);
+            let strict = super::super::parse_definition_yaml_bytes(path, body.as_bytes())
+                .await
+                .unwrap();
+            assert_eq!(strict, serde_json::to_value(&expected).unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn deferred_correction_preserves_block_flow_and_projected_values() {
+        let quotes = "\"".repeat(30_000);
+        let large = format!("'{quotes}\tmid\u{2028}end'");
+        let escaped = r#""\0\a\b\t\n\v\f\r\e\x7f\x80\N\uFEFF\uFFFE\uFFFF\L""#;
+        let cases = [
+            format!("k: [{large}, {escaped}]\n"),
+            format!("outer:\n  k: '{quotes}\n\u{2028}\n    end\t'\n"),
+            format!("outer:\n  k: |+\n    {quotes}\tmid\u{2028}    end\n\n"),
+            format!("outer:\n  k: >-\n    {quotes}\tmid\u{2029}    end\n    next\n"),
+            format!("\u{feff}k: {large}\n"),
+            format!("k: '{quotes}\t\u{85}\n  end\tmid\u{2028}'\n"),
+            format!("k: &v {large}\na: *v\n"),
+        ];
+        for (case, body) in cases.into_iter().enumerate() {
+            let expected: serde_yaml_ng::Value =
+                serde_yaml_ng::from_str(&body).unwrap_or_else(|e| panic!("case {case}: {e}"));
+            let mut ledger = Ledger::for_source(body.len());
+            let prepared = read_text(&body, 128, &mut ledger).unwrap();
+            assert!(prepared.parser_text().len() <= body.len());
+            prepared.charge_events(&mut ledger).unwrap();
+            assert_eq!(
+                ledger.live_of(Term::Parser),
+                parser_bytes(prepared.parser_text().len())
+            );
+            assert_eq!(
+                ledger.live_of(Term::Scalar),
+                scalar_bytes(prepared.canonical().len(), true)
+            );
+            let value = super::super::parse_yaml_bytes_with(
+                std::path::Path::new("doc.yml"),
+                body.as_bytes(),
+                &super::super::YamlLimits::SHARED,
+            )
+            .await
+            .unwrap();
+            assert_eq!(value, expected);
+        }
+    }
+
+    #[test]
+    fn deferred_correction_stops_at_the_admitted_policy_error() {
+        let mut polls = 0;
+        let events = std::iter::from_fn(|| {
+            polls += 1;
+            assert_eq!(polls, 1);
+            Some(Err(super::super::EventError::Policy(
+                super::super::AnchorFault::Syntax("policy before scalar correction"),
+            )))
+        });
+        let mut corrected = correct_events("k: 'a\u{2028}b'", true, events);
+        assert!(matches!(
+            corrected.next(),
+            Some(Err(super::super::EventError::Policy(_)))
+        ));
+        assert!(corrected.next().is_none());
+        assert!(corrected.next().is_none());
+    }
+
+    #[test]
+    fn a_large_expanding_scalar_has_a_nonexpanding_final_parser_view() {
+        let body = format!("k: '{}\u{2028}b'\n", "\"".repeat(30_000));
+        let mut ledger = Ledger::for_source(body.len());
+        let prepared = read_text(&body, 128, &mut ledger).unwrap();
+        assert!(prepared.parser_text().len() <= body.len());
+        prepared.charge_events(&mut ledger).unwrap();
+        assert_eq!(
+            ledger.live_of(Term::Parser),
+            parser_bytes(prepared.parser_text().len())
+        );
+    }
+
+    #[test]
+    fn compact_spelling_is_literal_under_the_pinned_parser() {
+        // Spaces next to LS/PS must survive: these values have already been emulated.
+        // Syntax, apostrophes and backslashes must remain content of one scalar.
+        for tail in [
+            " \u{2028}  \u{2029} ",
+            "'\"\\[]{}:#&*!<>|%@`---...",
+            "café日\u{a0}\u{2028}e\u{301}",
+        ] {
+            let value = format!("{}{tail}", "\"".repeat(100));
+            let measured = Spelling::Compact.single_len(&value).unwrap();
+            let mut rendered = String::with_capacity(measured);
+            push_single_quoted(&mut rendered, &value);
+            assert_eq!(rendered.len(), measured);
+            let scalars = saphyr_parser::Parser::new_from_str(&rendered)
+                .map(|event| event.unwrap().0)
+                .filter_map(|event| match event {
+                    Event::Scalar(value, _, _, _) => Some(value.into_owned()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(scalars, [value]);
+        }
+        // Those characters would fold, be canonicalized, or violate source policy.
+        for c in (0u8..=0x9f)
+            .map(char::from)
+            .chain(['\u{feff}', '\u{fffe}', '\u{ffff}'])
+        {
+            if c < ' '
+                || ('\u{7f}'..='\u{9f}').contains(&c)
+                || matches!(c, '\u{feff}' | '\u{fffe}' | '\u{ffff}')
+            {
+                let value = format!("{}{c}", "\"".repeat(100));
+                assert_eq!(Spelling::Compact.single_len(&value), None, "{c:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn compact_selection_preserves_values_and_explicit_exact_budgets() {
+        let path = std::path::Path::new("doc.yml");
+        // Many individually small scalars must select the compact spelling as a whole
+        // document too; the decision is independent of scalar and explicit ledger size.
+        let scalar = format!("{}''\\ : [a] \u{2028}  tail", "\"".repeat(300));
+        let body = (0..100)
+            .map(|n| format!("k{n}: '{scalar}'\n"))
+            .collect::<String>();
+        let mut measured = Ledger::new(usize::MAX);
+        let value = super::super::parse_yaml_bytes_scratch(
+            path,
+            body.as_bytes(),
+            &super::super::YamlLimits::SHARED,
+            &mut measured,
+        )
+        .await
+        .unwrap();
+        let legacy: serde_yaml_ng::Value = serde_yaml_ng::from_str(&body).unwrap();
+        assert_eq!(value, legacy);
+        let peak = measured.peak();
+        for (limit, accepted) in [(peak, true), (peak - 1, false)] {
+            let mut ledger = Ledger::new(limit);
+            let result = super::super::parse_yaml_bytes_scratch(
+                path,
+                body.as_bytes(),
+                &super::super::YamlLimits::SHARED,
+                &mut ledger,
+            )
+            .await;
+            assert_eq!(result.is_ok(), accepted);
+            if let Ok(again) = result {
+                assert_eq!(again, value);
+                assert_eq!(ledger.peak(), peak);
+            } else {
+                assert_eq!(ledger.refused_at(), Some(Term::Scalar));
+            }
+            assert_eq!(ledger.live_of(Term::Output), 0);
+        }
+    }
+
+    #[test]
+    fn both_correction_passes_admit_directives_before_later_events() {
+        let body = "%TAG !e! tag:example.com,2000:\n---\nk: 'a\u{2028}b'\n";
+        // Invoke measuring and building passes independently, without a long prefix or any tag uses.
+        for building in [false, true] {
+            let mut ledger = Ledger::for_source(body.len());
+            let mut output = String::with_capacity(128);
+            let prepared = Prepared::identity(Cow::Borrowed(body));
+            let result = pass(
+                &prepared,
+                0,
+                64,
+                &mut ledger,
+                building.then_some(&mut output),
+                Spelling::Escaped,
+            );
+            assert_eq!(result.unwrap_err().rule, "directive");
+            assert!(output.is_empty());
+        }
+    }
+}
+
+#[cfg(test)]
+mod output_custody_tests {
+    use super::*;
+
+    #[test]
+    fn e51_correction_preserves_simultaneous_view_and_sibling_output() {
+        // The signed E48 own_line_col0 shape needs both elision and LS correction.
+        let text = "k: 'a\n\u{2028}\n  b'\n";
+        let mut ledger = Ledger::for_source(text.len());
+        ledger.charge(Term::Output, 37).unwrap();
+        let prepared = prepared::prepare(Cow::Borrowed(text), &mut ledger).unwrap();
+        let view = prepared.parser_text().len();
+        assert_ne!(view, text.len());
+        assert_eq!(ledger.live_of(Term::Output), 37 + view);
+        let out = correct(&prepared, text.len(), 64, &mut ledger)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ledger.live_of(Term::Output), 37 + view + out.capacity());
+        assert_eq!(ledger.peak_of(Term::Output), 37 + view + out.capacity());
+        drop(out);
+    }
+
+    #[test]
+    fn e51_read_releases_only_its_dropped_view() {
+        let text = "k: 'a\n\u{2028}\n  b'\n";
+        let mut ledger = Ledger::for_source(text.len());
+        ledger.charge(Term::Output, 37).unwrap();
+        let out = read_text(text, 64, &mut ledger).unwrap();
+        assert_eq!(ledger.live_of(Term::Output), 37 + out.capacity());
+        assert!(ledger.peak_of(Term::Output) > ledger.live_of(Term::Output));
+    }
+
+    #[test]
+    fn e51_refusal_releases_output_allocations_but_preserves_siblings() {
+        let text = "k: 'a\n\u{2028}\n  b'\n";
+        let mut full = Ledger::for_source(text.len());
+        full.charge(Term::Output, 37).unwrap();
+        read_text(text, 64, &mut full).unwrap();
+        let mut ledger = Ledger::new(full.peak() - 1);
+        ledger.charge(Term::Output, 37).unwrap();
+        assert_eq!(
+            read_text(text, 64, &mut ledger).unwrap_err().rule,
+            MEMORY_RULE
+        );
+        assert_eq!(ledger.live_of(Term::Output), 37);
+    }
 }

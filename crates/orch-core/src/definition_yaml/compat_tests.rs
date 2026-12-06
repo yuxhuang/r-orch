@@ -190,11 +190,10 @@ async fn a_raw_nel_is_a_line_break_as_it_is_to_1_0() {
         "a: \"x y\"\n".to_owned(),
     ];
     all_agree(&cases, true).await;
-    // A quoted scalar whose next line starts at column zero is one the safe parser refuses in
-    // an LF spelling too, a recorded difference from 1.0 (the manual's "Continuations at
-    // column zero can be refused"). A raw NEL is that LF, so these are refused, and never
-    // read with the NEL left in the value.
-    for text in [
+    // A quoted scalar whose next line starts at column zero under a block mapping value is one the
+    // safe parser refuses in an LF spelling too. E50 reads it as 1.0 does (`elision_tests`), so a
+    // raw NEL, which is that LF, reads as 1.0 reads it and as its LF twin does.
+    let column_zero = [
         format!("a: \"x{NEL}y\"\n"),
         format!("a: 'x{NEL}y'\n"),
         format!("a: \"x{NEL}{NEL}y\"\n"),
@@ -202,25 +201,24 @@ async fn a_raw_nel_is_a_line_break_as_it_is_to_1_0() {
         format!("a: \"x{NEL}\r\ny\"\n"),
         format!("a: \"x\\N{NEL}y\"\n"),
         format!("{BOM}a: \"x{NEL}y\"\n"),
-    ] {
-        assert_ne!(legacy(&text), Outcome::Refused, "1.0 reads {text:?}");
-        for reader in [shared(&text).await, strict(&text).await] {
-            assert_eq!(reader, Outcome::Refused, "{text:?}");
-        }
+    ];
+    for text in &column_zero {
+        assert_ne!(legacy(text), Outcome::Refused, "1.0 reads {text:?}");
         if !text.contains('\r') {
             let twin = text.replace(NEL, "\n");
             assert_eq!(
                 legacy(&twin),
-                legacy(&text),
+                legacy(text),
                 "1.0 reads the twin of {text:?}"
             );
             assert_eq!(
                 shared(&twin).await,
-                Outcome::Refused,
+                shared(text).await,
                 "the twin of {text:?}"
             );
         }
     }
+    all_agree(&column_zero, true).await;
     let value = parse_yaml_bytes(Path::new("doc.yml"), format!("a: \"x{NEL}  y\"").as_bytes())
         .await
         .unwrap();
@@ -653,7 +651,13 @@ fn the_prepared_text_is_borrowed_unless_a_repair_needs_a_copy() {
     );
     assert_eq!(prepare_text(&format!("{BOM}%a")).unwrap(), " %a");
     assert!(prepare_text(&format!("{BOM}...")).is_err());
-    assert!(prepare_text(&format!("{BOM}a{BOM}")).is_err());
+    // Only a second mark right after the first is refused here. A later one is scalar data to
+    // libyaml; the policy lexer judges it with the scalar spans (`a_raw_mark_inside_a_scalar_is_data`).
+    assert!(prepare_text(&format!("{BOM}{BOM}a")).is_err());
+    assert_eq!(
+        prepare_text(&format!("{BOM}a{BOM}")).unwrap(),
+        format!(" a{BOM}")
+    );
 }
 
 // ---- R1: a first line that opens a block collection, after a byte-order mark ------------
@@ -782,5 +786,45 @@ async fn a_tab_after_a_mark_is_read_as_1_0_reads_it() {
     for text in &cases[..3] {
         assert_eq!(legacy(text), Outcome::Refused, "1.0 on {text:?}");
         assert_eq!(shared(text).await, Outcome::Refused, "{text:?}");
+    }
+}
+
+// ---- E50: a raw mark inside a scalar is data -------------------------------------------
+
+/// A raw byte-order mark that is not the first character is scalar data to libyaml, wherever a
+/// scalar can hold it: the readers keep it, as 1.0 does. (An earlier slice refused every later
+/// mark; the policy lexer now tells a scalar's span from source syntax.)
+#[tokio::test]
+async fn a_raw_mark_inside_a_scalar_is_data() {
+    let kept = [
+        format!("a: \"x{BOM}y\"\n"),
+        format!("a: 'x{BOM}y'\n"),
+        format!("a: x{BOM}y\n"),
+        format!("a: x{BOM}\n"),
+        format!("a: |\n  x{BOM}y\n"),
+        format!("a: |\n  {BOM}x\n"),
+        format!("a: >\n  x{BOM}y\n  z\n"),
+        format!("\"k{BOM}j\": 1\n"),
+        format!("k{BOM}j: 1\n"),
+        format!("- x{BOM}\n- \"{BOM}\"\n"),
+        format!("a: [x{BOM}y, 'p{BOM}q']\n"),
+        format!("{BOM}\na: \"x{BOM}y\"\n"),
+    ];
+    all_agree(&kept, true).await;
+    for text in &kept {
+        assert_ne!(shared(text).await, Outcome::Refused, "{text:?}");
+    }
+    // Source syntax is not scalar data: a second leading mark, a mark in a comment and a mark
+    // that starts a later line are refused by name, as the signed mark rule always did (1.0 reads
+    // some of these, which the manual records).
+    for text in [
+        format!("a: 1\n{BOM}b: 2\n"),
+        format!("a: 1 # c{BOM}\n"),
+        format!("{BOM}{BOM}a: 1\n"),
+        format!("a: 1\n{BOM}\n"),
+        format!("a:\n  - 1\n{BOM}- 2\n"),
+    ] {
+        assert_eq!(shared(&text).await, Outcome::Refused, "{text:?}");
+        assert_eq!(strict(&text).await, Outcome::Refused, "{text:?}");
     }
 }

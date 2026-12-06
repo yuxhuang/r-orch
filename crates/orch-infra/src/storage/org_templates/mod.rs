@@ -65,7 +65,8 @@ async fn parse_document_with(
     walk: &mut SeparatorLedger,
     read: &mut SeparatorLedger,
 ) -> Result<Value> {
-    use saphyr_parser::{Event, Parser};
+    use orch_core::definition_yaml::{AnchorFault, EventError};
+    use saphyr_parser::Event;
     if bytes.is_empty() || bytes.len() > MAX_DOCUMENT_BYTES {
         return Err(invalid(format!(
             "{}: expected 1–{MAX_DOCUMENT_BYTES} bytes",
@@ -80,55 +81,94 @@ async fn parse_document_with(
     // copy at the source's length: charged, with the walk's parser, to the walk's ledger before
     // either is made, and ended below before the shared reader charges its own, so the two are
     // never held together.
-    let canonical = orch_core::definition_yaml::walk_text(bytes.len(), text, walk)
-        .map_err(|refusal| invalid(format!("{}: {refusal}", path.display())))?;
-    let prepared = orch_core::definition_yaml::prepare_text(&canonical)
-        .map_err(|reason| invalid(format!("{}: {reason}", path.display())))?;
-    let mut depth = 0usize;
-    let separator = orch_core::definition_yaml::has_line_separator(&prepared);
-    for event in Parser::new_from_str(&prepared) {
-        let (event, _) = event.map_err(|e| {
-            if separator {
-                // The parse may be failing at the very break libyaml reads and the safe parser
-                // does not: refuse by name, as the shared reader does.
-                invalid(format!(
-                    "{}: {}",
-                    path.display(),
-                    orch_core::definition_yaml::SEPARATOR_REFUSAL
-                ))
-            } else {
-                invalid(format!("{}: {e}", path.display()))
-            }
-        })?;
-        match event {
-            Event::MappingStart(_, tag) | Event::SequenceStart(_, tag) => {
-                if tag.is_some() {
+    let checked = (|| -> Result<()> {
+        let prepared = orch_core::definition_yaml::walk_text(bytes.len(), text, walk)
+            .map_err(|refusal| invalid(format!("{}: {refusal}", path.display())))?;
+        if let Some(reason) = prepared.text_fault() {
+            return Err(invalid(format!("{}: {reason}", path.display())));
+        }
+        let mut depth = 0usize;
+        let separator = orch_core::definition_yaml::has_line_separator(prepared.canonical());
+        // The prepared events carry a private repair for a column-zero quoted block value (E50); a
+        // raw `Parser` over the canonical text would refuse what the shared reader below admits.
+        for event in prepared.checked_events() {
+            let (event, _, _) = event.map_err(|e| {
+                if let EventError::Policy(fault) = &e {
+                    // Preserve the shared reader's existing refusal and diagnostic while
+                    // enforcing its policy here, before this preliminary pass uses a node. A raw
+                    // LS or PS in the text keeps the diagnostic of every fault the shared
+                    // reader names under one.
+                    if !separator || fault.is_reported_under_line_separators() {
+                        return match fault {
+                            AnchorFault::Name | AnchorFault::Directive => Error::serde(
+                                format!("{}: {fault}: {}", path.display(), fault.refusal()),
+                                path,
+                                fault.refusal(),
+                            ),
+                            _ => Error::other(format!("{}: {fault}", path.display())),
+                        };
+                    }
+                    // This walk now rejects the policy event before the shared correction
+                    // pass can report it. Keep that pass's structured separator cause and
+                    // the organization caller's literal context/source chain.
+                    let refusal = orch_core::definition_yaml::BudgetRefusal {
+                        rule: orch_core::definition_yaml::LINE_BREAK_RULE,
+                        limit: 0,
+                        observed: 1,
+                    };
+                    return Error::serde(
+                        format!(
+                            "{}: {}: {refusal}",
+                            path.display(),
+                            orch_core::definition_yaml::SEPARATOR_REFUSAL
+                        ),
+                        path,
+                        refusal,
+                    );
+                }
+                if separator {
+                    // The parse may be failing at the very break libyaml reads and the safe parser
+                    // does not: refuse by name, as the shared reader does.
+                    invalid(format!(
+                        "{}: {}",
+                        path.display(),
+                        orch_core::definition_yaml::SEPARATOR_REFUSAL
+                    ))
+                } else {
+                    invalid(format!("{}: {e}", path.display()))
+                }
+            })?;
+            match event {
+                Event::MappingStart(_, tag) | Event::SequenceStart(_, tag) => {
+                    if tag.is_some() {
+                        return Err(invalid(format!(
+                            "{}: explicit YAML tags are forbidden",
+                            path.display()
+                        )));
+                    }
+                    depth += 1;
+                    if depth > 64 {
+                        return Err(invalid(format!(
+                            "{}: structural depth exceeds 64",
+                            path.display()
+                        )));
+                    }
+                }
+                Event::MappingEnd | Event::SequenceEnd => depth = depth.saturating_sub(1),
+                Event::Scalar(_, _, _, Some(_)) => {
                     return Err(invalid(format!(
                         "{}: explicit YAML tags are forbidden",
                         path.display()
                     )));
                 }
-                depth += 1;
-                if depth > 64 {
-                    return Err(invalid(format!(
-                        "{}: structural depth exceeds 64",
-                        path.display()
-                    )));
-                }
+                _ => {}
             }
-            Event::MappingEnd | Event::SequenceEnd => depth = depth.saturating_sub(1),
-            Event::Scalar(_, _, _, Some(_)) => {
-                return Err(invalid(format!(
-                    "{}: explicit YAML tags are forbidden",
-                    path.display()
-                )));
-            }
-            _ => {}
         }
-    }
-    drop(prepared);
-    drop(canonical);
+        drop(prepared);
+        Ok(())
+    })();
     walk.end_walk();
+    checked?;
     // The strict ceilings (no tag, depth 64 as expanded through aliases), not the shared
     // reader's: the event pass above sees only the source's own depth.
     let yaml = parse_yaml_bytes_scratch(path, bytes, &YamlLimits::STRICT, read)
@@ -795,6 +835,8 @@ pub async fn init_bundle(destination: &Path, bundle: &Bundle) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+mod refused_prefix_tests;
 #[cfg(test)]
 mod tests;
 

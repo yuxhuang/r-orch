@@ -129,9 +129,13 @@ async fn a_raw_nel_is_a_line_break_in_an_organization_document() {
         );
         assert!(serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&text).is_err());
     }
-    // Never the NEL kept in the value.
+    // Never the NEL kept in the value: a quoted scalar that goes on at column zero is read as 1.0
+    // reads it (E50), and as its LF twin is.
     let text = format!("a: \"x{nel}y\"\n");
-    assert!(parse_document(path, text.as_bytes()).await.is_err());
+    let value = parse_document(path, text.as_bytes()).await.unwrap();
+    assert_eq!(value, json!({"a": "x y"}));
+    let legacy: serde_yaml_ng::Value = serde_yaml_ng::from_str(&text).unwrap();
+    assert_eq!(serde_json::to_value(&legacy).unwrap(), value);
 }
 
 /// The three other compatibility changes of the budgeted decoder reach this reader too: a
@@ -1060,5 +1064,77 @@ async fn a_raw_ls_or_ps_is_read_as_1_0_reads_it_or_refused_by_name() {
                 "{template:?}: {err:#}"
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn e53_organization_preserves_the_raw_separator_policy_cause() {
+    use orch_core::definition_yaml::{
+        BudgetRefusal, SEPARATOR_REFUSAL, SeparatorLedger, SeparatorTerm,
+    };
+
+    // A policy fault the shared reader does not name under a raw LS or PS (a control character the
+    // 1.0 reader refuses) must retain the shared reader's structured separator cause, without
+    // starting that reader. The faults it does name (a repeated or invalid anchor name, an unknown
+    // or `%TAG` directive, a misplaced byte-order mark) keep their own diagnostic: see
+    // `refused_prefix_tests`.
+    let text = "k: 'a\u{2029}\u{1}b'\n";
+    let path = Path::new("doc.yml");
+    let mut walk = SeparatorLedger::for_source(text.len());
+    let mut read = SeparatorLedger::for_source(text.len());
+    let error = parse_document_scratch(path, text.as_bytes(), &mut walk, &mut read)
+        .await
+        .unwrap_err();
+    let Error::Serde {
+        context,
+        path: got_path,
+        source,
+    } = error
+    else {
+        panic!("expected structured separator refusal, got {error:#}");
+    };
+    assert_eq!(got_path.as_deref(), Some(path));
+    assert_eq!(
+        source.downcast_ref::<BudgetRefusal>(),
+        Some(&BudgetRefusal {
+            rule: "line_break",
+            limit: 0,
+            observed: 1
+        })
+    );
+    assert_eq!(
+        context,
+        format!("doc.yml: {SEPARATOR_REFUSAL}: line_break: limit 0, observed at least 1")
+    );
+    assert_eq!(
+        source.to_string(),
+        "line_break: limit 0, observed at least 1"
+    );
+    assert_eq!(walk.live_of(SeparatorTerm::Output), 0);
+    assert_eq!(read.peak(), 0);
+}
+
+#[tokio::test]
+async fn e51_organization_checks_policy_in_the_preliminary_pass_and_releases_view() {
+    use orch_core::definition_yaml::{SeparatorLedger, SeparatorTerm};
+    for text in [
+        "%TAG !e! tag:example.com,2000:\n---\nk: 'a\nb'\n",
+        "k: &a.b 'a\nb'\n",
+    ] {
+        let mut walk = SeparatorLedger::for_source(text.len());
+        let mut read = SeparatorLedger::for_source(text.len());
+        let error = parse_document_scratch(
+            std::path::Path::new("fixture.yml"),
+            text.as_bytes(),
+            &mut walk,
+            &mut read,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("directive") || error.to_string().contains("anchor_name")
+        );
+        assert_eq!(walk.live_of(SeparatorTerm::Output), 0);
+        assert_eq!(read.peak(), 0, "the shared pass must never be reached");
     }
 }
