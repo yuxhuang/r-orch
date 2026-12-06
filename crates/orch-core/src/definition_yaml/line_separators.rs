@@ -333,6 +333,12 @@ impl Ledger {
         }
     }
 
+    /// What the live terms may still grow by before a charge is refused.
+    pub(super) fn spare(&self) -> usize {
+        self.total()
+            .map_or(0, |live| self.limit.saturating_sub(live))
+    }
+
     /// The most the live terms ever summed to.
     pub fn peak(&self) -> usize {
         self.peak
@@ -360,6 +366,41 @@ impl Ledger {
         self.release(Term::Output, self.live_of(Term::Output));
         self.release(Term::Frames, self.live_of(Term::Frames));
         self.release(Term::Scalar, self.live_of(Term::Scalar));
+    }
+}
+
+/// Why an ordinary reader's text could not be read: the budget-style refusal that names its rule,
+/// and, if the document's own fault is the cause, that fault, whose words the reader refuses with
+/// ([`super::AnchorFault`]). Reads as its [`BudgetRefusal`].
+#[derive(Debug)]
+pub(super) struct Refusal {
+    pub(super) budget: BudgetRefusal,
+    pub(super) fault: Option<super::AnchorFault>,
+}
+
+impl From<BudgetRefusal> for Refusal {
+    fn from(budget: BudgetRefusal) -> Self {
+        Self {
+            budget,
+            fault: None,
+        }
+    }
+}
+
+impl From<super::AnchorFault> for Refusal {
+    fn from(fault: super::AnchorFault) -> Self {
+        Self {
+            budget: fault.refusal(),
+            fault: Some(fault),
+        }
+    }
+}
+
+impl std::ops::Deref for Refusal {
+    type Target = BudgetRefusal;
+
+    fn deref(&self) -> &BudgetRefusal {
+        &self.budget
     }
 }
 
@@ -406,7 +447,7 @@ pub(super) fn read_text(
     text: &str,
     depth: u64,
     ledger: &mut Ledger,
-) -> Result<Prepared<'static>, BudgetRefusal> {
+) -> Result<Prepared<'static>, Refusal> {
     let entry_output = ledger.live_of(Term::Output);
     let result = read_text_inner(text, depth, ledger);
     if result.is_err() {
@@ -420,14 +461,12 @@ fn read_text_inner(
     text: &str,
     depth: u64,
     ledger: &mut Ledger,
-) -> Result<Prepared<'static>, BudgetRefusal> {
-    let body = super::strip_bom(text).unwrap_or(text);
-    let canonical = charged_canonical(text.len(), body, ledger)?;
+) -> Result<Prepared<'static>, Refusal> {
+    let canonical = charged_canonical(text.len(), text, ledger)?;
     let prepared = prepared::prepare(canonical, ledger)?;
-    if !super::has_line_separator(prepared.canonical())
-        || super::strip_bom(prepared.canonical()).is_none()
-    {
-        return prepared.into_owned(ledger);
+    // A text the preparation refused is the guarded parse's to refuse, with its own words.
+    if prepared.text_fault().is_some() || !super::has_line_separator(prepared.canonical()) {
+        return Ok(prepared.into_owned(ledger)?);
     }
     let old_output = prepared.view_capacity();
     let corrected = correct(&prepared, depth, ledger)?;
@@ -435,6 +474,29 @@ fn read_text_inner(
     ledger.release(Term::Canonical, ledger.live_of(Term::Canonical));
     ledger.release(Term::Output, old_output);
     Ok(Prepared::identity(Cow::Owned(corrected)))
+}
+
+/// [`read_text`] without its E50 preparation pass, for the one reader that can refuse a
+/// document on its first events ([`Prepared::prefix_events`]): the same text and the same
+/// charges as `read_text` makes when there is no region and no raw LS or PS to correct.
+///
+/// `None` when the text holds a raw LS or PS that the correction would read, which needs the
+/// prepared view. The ledger has then been charged and the caller must restore it before
+/// calling [`read_text`].
+pub(super) fn read_text_unprepared(
+    text: &str,
+    ledger: &mut Ledger,
+) -> Result<Option<Prepared<'static>>, BudgetRefusal> {
+    let canonical = charged_canonical(text.len(), text, ledger)?;
+    let (canonical, fault) = prepared::text_prepared(canonical, ledger)?;
+    if fault.is_none() && super::has_line_separator(&canonical) {
+        return Ok(None);
+    }
+    let prepared = match fault {
+        Some(reason) => Prepared::refused(canonical, reason),
+        None => Prepared::identity(canonical),
+    };
+    prepared.into_owned(ledger).map(Some)
 }
 
 /// A walk's view of `text` (a preliminary pass of the strict or organization reader; `source` is
@@ -497,7 +559,7 @@ impl<'t> Cursor<'t> {
 ///
 /// Two passes of [`pass`]: the first measures the corrected text, the second builds it in a string
 /// allocated once at that length.
-fn correct(text: &Prepared<'_>, depth: u64, ledger: &mut Ledger) -> Result<String, BudgetRefusal> {
+fn correct(text: &Prepared<'_>, depth: u64, ledger: &mut Ledger) -> Result<String, Refusal> {
     let measured = pass(text, 0, depth, ledger, None)?;
     ledger.charge(Term::Output, measured)?;
     let mut out = String::with_capacity(measured);
@@ -508,7 +570,7 @@ fn correct(text: &Prepared<'_>, depth: u64, ledger: &mut Ledger) -> Result<Strin
     // The passes read the same text with the same parser: they cannot differ, and a text that
     // does not come out as measured is not one this module proved.
     if built != measured || out.len() != measured || out.capacity() != measured {
-        return Err(unprovable());
+        return Err(unprovable().into());
     }
     Ok(out)
 }
@@ -522,7 +584,7 @@ fn pass(
     depth: u64,
     ledger: &mut Ledger,
     mut sink: Option<&mut String>,
-) -> Result<usize, BudgetRefusal> {
+) -> Result<usize, Refusal> {
     let body = prepared.canonical();
     let total = body.chars().filter(|c| is_separator(*c)).count();
     let frame_cap = usize::try_from(depth).map_or(FRAMES_MAX, |d| d.min(FRAMES_MAX));
@@ -539,9 +601,14 @@ fn pass(
     let mut floor = 0usize;
 
     for event in prepared.checked_events() {
+        // A policy fault that names itself is the refusal this text would meet without a raw LS
+        // or PS: its own rule and words, not `line_break`. Any other error is a break libyaml
+        // reads and the safe parser does not, or a fault this module cannot prove.
         let (event, span, repaired) = event.map_err(|error| match error {
-            super::EventError::Policy(fault @ super::AnchorFault::Directive) => fault.refusal(),
-            _ => unprovable(),
+            super::EventError::Policy(fault) if fault.is_reported_under_line_separators() => {
+                Refusal::from(fault)
+            }
+            _ => Refusal::from(unprovable()),
         })?;
         match event {
             Event::DocumentStart(_) => frames.clear(),
@@ -552,7 +619,8 @@ fn pass(
                         rule: "depth",
                         limit: frame_cap as u64,
                         observed: frames.len() as u64 + 1,
-                    });
+                    }
+                    .into());
                 }
                 frames.push(Frame {
                     mapping: matches!(event, Event::MappingStart(..)),
@@ -575,7 +643,7 @@ fn pass(
                     continue;
                 }
                 let (Some(start), Some(end)) = (cursor.byte_of(from), cursor.byte_of(to)) else {
-                    return Err(unprovable());
+                    return Err(unprovable().into());
                 };
                 // A block scalar's span starts at its content, so the key (and any text that
                 // is not in a span) before its header is what the previous event ended with.
@@ -591,12 +659,12 @@ fn pass(
                 // An implicit key may not span a line to libyaml, and an LS or PS is one. A plain
                 // scalar ends at it (see below). Neither has a value this module can prove.
                 if key {
-                    return Err(unprovable());
+                    return Err(unprovable().into());
                 }
                 // A quoted scalar starts in column 0 only as a bare document or a key; keep
                 // the proof to values that sit right of their collection.
                 if span.start.col() == 0 {
-                    return Err(unprovable());
+                    return Err(unprovable().into());
                 }
                 let edit = match style {
                     ScalarStyle::SingleQuoted | ScalarStyle::DoubleQuoted => {
@@ -611,7 +679,7 @@ fn pass(
                         before,
                         ledger,
                     )?,
-                    ScalarStyle::Plain => return Err(unprovable()),
+                    ScalarStyle::Plain => return Err(unprovable().into()),
                 };
                 let Edit {
                     from,
@@ -623,7 +691,7 @@ fn pass(
                 // libyaml's reader refuses a character that is not printable anywhere in the
                 // source. Replacing a region must not hide one that the guarded parse would see.
                 if from < copied || !body[from..to].chars().all(super::source_printable) {
-                    return Err(unprovable());
+                    return Err(unprovable().into());
                 }
                 length += from - copied + rendered_len(&value) + usize::from(line_end);
                 if let Some(out) = sink.as_deref_mut() {
@@ -631,7 +699,7 @@ fn pass(
                     if before + (from - copied) + rendered_len(&value) + usize::from(line_end)
                         > out.capacity()
                     {
-                        return Err(unprovable());
+                        return Err(unprovable().into());
                     }
                     out.push_str(&body[copied..from]);
                     push_double_quoted(out, &value);
@@ -648,12 +716,12 @@ fn pass(
     }
     if handled != total {
         // An LS or PS outside every corrected value: a comment, a directive, a key, a header.
-        return Err(unprovable());
+        return Err(unprovable().into());
     }
     length += body.len() - copied;
     if let Some(out) = sink {
         if out.len() + (body.len() - copied) > out.capacity() {
-            return Err(unprovable());
+            return Err(unprovable().into());
         }
         out.push_str(&body[copied..]);
     }

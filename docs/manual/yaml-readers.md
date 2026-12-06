@@ -20,8 +20,16 @@ parser event to this check before using it or asking for the next event. The inp
 first event that carries the directive or name, before any later event is read and before orch builds
 a node, tag, alias or value for the document. The pinned YAML parser still scans up to and including
 that event first, and that work counts against the reader's memory limit.
-When the document also holds a raw LS or PS, the strict definition reader reports any such refusal
-as `line_break` rather than naming the directive or name (issue 636); it is refused either way.
+When the document also holds a raw LS or PS, the shared and organization readers still name an invalid
+anchor or alias name (`anchor_name`), a repeated anchor, a `%TAG` directive (`directive`), an unknown `%`
+directive and a byte-order mark that is not first in the source, with the same words as without it. Each is
+named at the event that carries it, so a raw LS or PS the correction cannot read that comes after it
+is not reported. One that comes before it is reported as `line_break` by the shared reader; the
+organization reader, which checks the events before it reads the text, names the fault. The strict definition reader reports any such
+refusal as `line_break` rather than naming the directive or name (issue 636); it is refused either way.
+A text with a raw LS or PS that the correction cannot read, or whose source policy faults are not
+named above (a control character, for example), is refused as `line_break`. Budget, tag, document-count and
+shape errors keep their own rules and words.
 One UTF-8 BOM at byte offset zero is skipped and counts toward the source-byte limit; a second
 leading BOM is refused. Raw U+FEFF inside an otherwise accepted scalar is data, as described below.
 All ordinary readers and the importer refuse a

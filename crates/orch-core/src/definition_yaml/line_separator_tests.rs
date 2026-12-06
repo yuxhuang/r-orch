@@ -47,10 +47,9 @@ impl Outcome {
     }
 }
 
-/// The 1.0 reader (libyaml) on `text` without its leading byte-order mark (every reader here
-/// strips it first): the value after merge keys, or a refusal.
+/// The 1.0 reader (libyaml) on the original `text`, including its leading byte-order mark:
+/// the value after merge keys, or a refusal.
 fn legacy(text: &str) -> Outcome {
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let parsed = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(text).and_then(|mut v| {
         v.apply_merge()?;
         Ok(v)
@@ -304,7 +303,7 @@ fn the_header_is_chosen_after_the_previous_events_source_and_proved_from_what_le
 async fn the_corrected_text_keeps_a_byte_order_mark_a_nel_and_every_other_byte() {
     // The BOM and a NEL beside the break; escapes and a tag; a second pair after the scalar.
     for text in [
-        format!("\u{feff}k: 'a{LS}b'\nj: 'c{NEL}  d'\n"),
+        format!("\u{feff}\nk: 'a{LS}b'\nj: 'c{NEL}  d'\n"),
         format!("k: 'a{LS}b' # a comment\nj:{NEL}  1\n"),
         format!("k: \"a\\x41\\u00e9\\n{PS} b\"\nj: |\n  l{NEL}  m\n"),
         format!("a: !!str 'p{LS} q'\nb: [\"x{PS}y\"]\n"),
@@ -312,6 +311,25 @@ async fn the_corrected_text_keeps_a_byte_order_mark_a_nel_and_every_other_byte()
         let want = legacy(&text);
         assert!(matches!(want, Outcome::Value(_)), "{text:?}");
         assert_eq!(shared(&text).await, want, "{text:?}");
+    }
+}
+
+// E63 also applies when correction is needed: no BOM stripping in the 1.0 reference, and
+// a mark alone on its line keeps the positive correction case above.
+#[tokio::test]
+async fn a_first_line_mark_keeps_the_legacy_refusal_after_separator_correction() {
+    for separator in [LS, PS] {
+        for end in ["\n", NEL] {
+            let text = format!("\u{feff}k: 'a{separator}b'{end}j: 1\n");
+            assert_eq!(legacy(&text), Outcome::Refused, "{text:?}");
+            assert_eq!(shared(&text).await, Outcome::Refused, "{text:?}");
+            assert_eq!(strict(&text).await, Outcome::Refused, "{text:?}");
+            let control = text.replacen('\u{feff}', "\u{feff}\n", 1);
+            let want = legacy(&control);
+            assert!(matches!(want, Outcome::Value(_)), "{control:?}");
+            assert_eq!(shared(&control).await, want, "{control:?}");
+            assert_eq!(strict(&control).await, want, "{control:?}");
+        }
     }
 }
 
@@ -838,10 +856,14 @@ async fn generated_documents_read_as_1_0_reads_them_or_are_refused() {
         "{counts:?}"
     );
     assert!(named > 1_000, "{named}");
-    // E50 admits further column-zero values. Every additional difference still has
-    // the exact Q2 leaf/path and separator-free control proved above.
-    assert_eq!(dispositions.len(), 47, "{counts:?}");
-    for (reader, n) in [("shared", 27), ("strict", 20)] {
+    // The corpus is deterministic. The lower slices leave 26 signed Q2 shapes (14 shared, 12
+    // strict). E50 admits further column-zero values: 12 more (8 shared, 4 strict), each with the
+    // exact Q2 leaf/path and separator-free control proved above. Nine more that an earlier
+    // spelling of E50 listed (5 shared, 4 strict) are not here: each starts with a mark and a
+    // first-line block collection that continues at column 0, which 1.0 refuses (E63), so both
+    // readers refuse it too and the document is no difference.
+    assert_eq!(dispositions.len(), 38, "{counts:?}");
+    for (reader, n) in [("shared", 22), ("strict", 16)] {
         assert_eq!(
             dispositions.iter().filter(|d| d.reader == reader).count(),
             n,
@@ -1296,16 +1318,22 @@ fn a_text_without_ls_or_ps_pays_the_source_and_one_copy_and_never_the_parser() {
     ] {
         let mut ledger = Ledger::new(2 * text.len());
         let read = read_text(text, 128, &mut ledger).unwrap();
-        assert_eq!(read.canonical(), super::strip_bom(text).unwrap());
-        assert_eq!(
-            ledger.peak(),
-            text.len() + super::strip_bom(text).unwrap().len(),
-            "{text:?}"
-        );
+        // A leading mark is one column of the first line, so its text is a copy with a space for
+        // the mark ([`super::prepare_text`]): charged as the canonical copy while it is made, and
+        // then kept as the output. No other text is copied.
+        let marked = text.starts_with('\u{feff}');
+        let kept = if marked { text.len() - 2 } else { text.len() };
+        assert_eq!(read.canonical(), if marked { " a: 1\n" } else { text });
+        assert_eq!(ledger.peak(), text.len() + kept, "{text:?}");
         assert_eq!(read.capacity(), ledger.live_of(Term::Output));
-        for term in [Term::Parser, Term::Frames, Term::Scalar, Term::Canonical] {
+        for term in [Term::Parser, Term::Frames, Term::Scalar] {
             assert_eq!(ledger.peak_of(term), 0, "{term:?}");
         }
+        assert_eq!(
+            ledger.peak_of(Term::Canonical),
+            if marked { kept } else { 0 }
+        );
+        assert_eq!(ledger.live_of(Term::Canonical), 0, "{text:?}");
     }
 }
 
