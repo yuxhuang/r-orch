@@ -1,0 +1,13 @@
+{
+  "purpose": "Proposed replacement of the three file digests in scripts/ci/t21-e54/contract.json once the synthetic public package is accepted. Counts, controls, entry coverage and every other contract field stay unchanged.",
+  "base_contract_files": {
+    "plan.tsv": "280cd1e56561c1da51203ec526255ffba15b0022341ce7aacd006448dae95c92",
+    "plan-importer.tsv": "667c93da85c8a004fb1c4dcbfdea832b8ddf8924d438ecd7ac1c071abed4376b",
+    "expected-rows.tsv": "451bc28597e795c0fb39d363c9bf759665e1760f19b7f8b64dbc902786e5ff1f"
+  },
+  "files": {
+    "plan.tsv": "f1ea5e1706660db3f7951e1c5549dd9756b155460c658df985d77a2df349c2b7",
+    "plan-importer.tsv": "cfd104d7542719e319477d58203f7639f7d28b6c2b64a1fda1f082020975d9f4",
+    "expected-rows.tsv": "b884bb021b9e99358bcf8bd7dae1709b6e75a31ec0a7af0558917834d7f759d0"
+  }
+}
