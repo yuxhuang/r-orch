@@ -27,7 +27,7 @@ use orch_core::process::{
 };
 use orch_daemon::DispatchMode;
 use orch_daemon::testing::DaemonHarness;
-use orch_domain::OrchestratorEvent;
+use orch_domain::{OrchestratorEvent, TaskStatus};
 use orch_engine::events::EventSubscription;
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -44,6 +44,10 @@ use support::{Raw, TestClock, ok};
 const POLL_MS: u64 = 60_000;
 /// How long a wake may take in these vectors: 500 ms plus scheduling slack.
 const WAKE_BOUND: Duration = Duration::from_secs(5);
+/// The deadline of each observed step of a real-time vector on a loaded host.
+/// It must stay well under [`POLL_MS`]: only then is a step reached inside it
+/// the wake's doing.
+const TICK_BOUND: Duration = Duration::from_secs(30);
 
 // ---------------------------------------------------------------------------
 // A fake process manager that records launches and holds exits
@@ -675,19 +679,48 @@ async fn writes_during_the_wake_tick_cause_at_most_one_follow_up_tick() {
     }
     // Unlike Fx::next_tick, do not drain already queued tick events: opening
     // the probe may complete the in-flight tick before this future is polled.
-    async fn completed_tick(fx: &mut Fx, why: &str) -> Instant {
-        tokio::time::timeout(WAKE_BOUND, async {
-            loop {
-                if let Some(event) = fx.bus.recv().await
-                    && is_tick(&event)
-                {
-                    fx.seen += 1;
-                    return Instant::now();
-                }
+    //
+    // A tick that is late is not a wake that is missing, and one `no tick
+    // within 5 s` cannot tell them apart. The wait therefore walks the
+    // observable milestones in order, each with its own finite deadline
+    // counted from the previous one, and names the first that never came.
+    // The deadline is far above the 500 ms wake yet below the 60 s poll, so a
+    // milestone reached inside it was caused by the wake, not by the poll.
+    type Milestone<'a> = (&'a str, &'a dyn Fn(&OrchestratorEvent) -> bool);
+    async fn completed_tick(fx: &mut Fx, why: &str, milestones: &[Milestone<'_>]) -> Instant {
+        let mut reached = 0;
+        let mut since = Instant::now();
+        loop {
+            let next = milestones
+                .get(reached)
+                .map_or("the tick's completion", |m| m.0);
+            let event = tokio::time::timeout_at(since + TICK_BOUND, fx.bus.recv())
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "{why}: {next} never came within {TICK_BOUND:?} of {}",
+                        if reached == 0 {
+                            "the wait began"
+                        } else {
+                            milestones[reached - 1].0
+                        },
+                    )
+                })
+                .unwrap_or_else(|| panic!("{why}: the event bus closed"));
+            if is_tick(&event) {
+                assert_eq!(
+                    reached,
+                    milestones.len(),
+                    "{why}: a tick completed before {next}"
+                );
+                fx.seen += 1;
+                return Instant::now();
             }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("{why}: no tick within {WAKE_BOUND:?}"))
+            if milestones.get(reached).is_some_and(|m| m.1(&event)) {
+                reached += 1;
+                since = Instant::now();
+            }
+        }
     }
 
     async fn quiet(fx: &mut Fx, why: &str) {
@@ -765,15 +798,39 @@ async fn writes_during_the_wake_tick_cause_at_most_one_follow_up_tick() {
         "the first tick must remain in flight until all writers acknowledge"
     );
     fx.pm.open_gate();
-    let completed = completed_tick(&mut fx, "in-flight tick completion").await;
+    let launched = |event: &OrchestratorEvent| matches!(event, OrchestratorEvent::AgentStarted { task_id, .. } if *task_id == id);
+    let completed = completed_tick(
+        &mut fx,
+        "in-flight tick completion",
+        &[("the launch of the queued task", &launched)],
+    )
+    .await;
     assert_eq!(fx.pm.launches_of(&id), 1, "exactly one launch");
-    let follow_up = completed_tick(&mut fx, "one follow-up for in-flight commits").await;
+    let follow_up = completed_tick(&mut fx, "one follow-up for in-flight commits", &[]).await;
     println!("follow-up latency: {:?}", follow_up - completed);
     assert_eq!(fx.seen - base, 2, "the wake tick and exactly one follow-up");
     quiet(&mut fx, "in-flight commits").await;
 
     fx.pm.release(&id);
-    completed_tick(&mut fx, "collector completion wake").await;
+    // The collector's commit, then the wake tick it causes. That tick picks up
+    // the queued tasks the writers left, so a later launch shows it started.
+    let committed = |event: &OrchestratorEvent| {
+        matches!(
+            event,
+            OrchestratorEvent::TaskStatusChanged { task_id, to: TaskStatus::Done, .. }
+                if *task_id == id
+        )
+    };
+    let woke = |event: &OrchestratorEvent| matches!(event, OrchestratorEvent::AgentStarted { task_id, .. } if *task_id != id);
+    completed_tick(
+        &mut fx,
+        "collector completion wake",
+        &[
+            ("the collector's completion commit", &committed),
+            ("the wake tick's next launch", &woke),
+        ],
+    )
+    .await;
     assert_eq!(
         fx.seen - base,
         3,
