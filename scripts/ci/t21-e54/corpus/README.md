@@ -3,7 +3,8 @@
 The E54 replay feeds the YAML readers a fixed set of documents and compares what each reader does with frozen
 expected rows. This directory holds the generators for those documents, so the corpus is built from public bytes
 instead of being shipped as a capture. It is landed in slices, each independently checkable; this one carries
-the generator conventions and the recipe families `core_lib`, `e47`, `e48` and `infra_lib`, which stack on one another.
+the generator conventions, the recipe families `core_lib`, `e47`, `e48`, `infra_lib` and `f2`, which stack on one another,
+and the explicit-limit rows `controls.tsv`.
 
 ## Layout
 
@@ -11,6 +12,7 @@ the generator conventions and the recipe families `core_lib`, `e47`, `e48` and `
 |---|---|
 | `recipes/<family>.py` | one module per family; `generate()` yields `(label, document-bytes)` deterministically |
 | `recipes/rust_source_pins.tsv` | one row per (recipe, Rust file): where the public source of a port lives, by git blob id |
+| `controls.tsv` | the 284 explicit-limit rows that follow the default rows of the plans: key, document SHA-256, entry, variant, parameters |
 | `family_identities.tsv` | one row per family: `family`, `outputs` (documents yielded), `documents` (distinct), `identity` |
 | `fixtures/` | 95 verbatim copies of tracked public YAML files and `INDEX.tsv` (name, SHA-256, `<path>@<ref>`) |
 | `test_recipes.py` | determinism, the pinned identities, the structure each family's Rust test relies on, provenance, privacy |
@@ -29,12 +31,13 @@ it reads like the Rust test it ports.
 | `e47` | 7,951 | 7,924 | `e47_line_breaks.rs`, `e47_import_shapes.rs` and `line_breaks.rs` (rows `e47` of `recipes/rust_source_pins.tsv`) |
 | `e48` | 3,323 | 2,676 | `e48_line_separators.rs` (rows `e48`) |
 | `infra_lib` | 46,175 | 45,729 | the `orch-infra` library tests: the seeded 40,000-round matrix, the line-break matrices, the 1.0-writer shapes, import preflight, anchors, org templates (rows `infra_lib`) |
+| `f2` | 563 | 530 | the `orch-infra` reader tests: `f2_parity_readers`, `f2_decoder_contract`, the E50 BOM matrix, `source_budget`, import preflight and index recovery (rows `f2`) |
 
 `e47` and `e48` also use two private modules, `_e48_writer.py` (the repository's own task-file writer, from
 `fs_utils.rs` and `task.rs`) and `_e48_libyaml.py` (the emitter that `serde_yaml_ng::to_string` drives). `infra_lib`
 uses a third, `_infra_emit.py`: a wider port of the same emitter (block sequences, nested and flow collections, the style
 `serde_yaml_ng` infers for a string that would read back as a number, a bool or null) with the repository's writer on top
-(rows `_infra_emit`). They are Python ports of third-party code and are listed in `THIRD-PARTY-NOTICES.md`.
+(rows `_infra_emit`); `f2.py` carries its own copy of that writer. They are Python ports of third-party code and are listed in `THIRD-PARTY-NOTICES.md`.
 
 No module reads a clock, the environment or the network. `e47` and `e48` import only the private helper modules above and the
 standard library; `infra_lib` also reads the verbatim copies in `fixtures/` (the 27 authored `a-team` agent definitions that
@@ -47,7 +50,28 @@ it. `e47` yields 177 documents that `core_lib` yields; `e48` yields 502 that `co
 7,747 documents first yielded by `e47`, and 2,174 by `e48`. The capture assigns 2,142 to `e48`: `infra_lib`, which orders
 after `e48`, yields 32 of those 2,174 first. `infra_lib` itself yields 195 documents that `core_lib` yields and 309 more
 that `e47` yields, which leaves the 45,225 of its 45,729 distinct documents that the capture assigned to it.
-`test_recipes.py` pins the shared counts (`SharedDocuments`).
+`f2` (the last family of this slice) yields 41 documents of earlier families (25 `core_lib`, 14 `infra_lib`, 2 `e48`) and 489 of its
+own; the capture assigns 487 of those to `f2`, and the other two (the 1 MiB + 1 byte `import_preflight_compat` and `source_budget`
+cases) are named by no plan row, so `generate.py` will count and drop them. `test_recipes.py` pins the shared counts
+(`SharedDocuments`, `F2SharedDocuments`).
+
+`f2` is the one family that reads a file outside this directory: the `import_index_reference` cases are the tracked task files
+of `fixtures/storage/index-recovery` (and the `storage-v1` trees they point at) in the checkout it runs in, as the Rust test
+reads them. They are not embedded; `F2Repository` checks that they equal the public copies in `fixtures/`, that a changed file
+changes only the document built from it, and that a checkout without the tree fails instead of yielding fewer documents.
+Two `f2` documents, `project_with_big_task#1000` and `#190000`, have no public Rust definition and are defined in `f2.py`
+(`_f2_big_task`) from public facts only: the public `Task` fields, the fixed public test instant, and the public 1 MiB and
+200,000-node bounds.
+
+## Controls
+
+`controls.tsv` has one row per explicit-limit run: `C:<ordinal>:<first 12 hex digits of the document>:<reader>`, the document's
+SHA-256, the entry (`shared`, `strict`, `organization`, `importer_check`, `importer_decode`), the variant (`with` or `scratch`) and
+the limits as `name=value` pairs. There are 284: shared.with 75, shared.scratch 58, organization.scratch 40, strict.scratch 78,
+importer_check.with 31, importer_decode.with 2. Every control names a document that the five families of this slice generate.
+The limits are the frozen ones the capture ran with; `Controls` checks the row grammar and, for the 15 `f2` boundary documents,
+that each tested dimension has a control at the document's size (worked out by hand and by an independent counter) and one under it.
+The expected result of each key is in `expected-rows.tsv.xz`, which a later slice carries.
 
 ## Rust source lineage
 
@@ -89,5 +113,6 @@ and its row together fails; with `E54_SOURCE_REPO` it also compares every copy w
 python3 -I scripts/ci/t21-e54/corpus/test_recipes.py
 python3 -I scripts/ci/t21-e54/corpus/test_fixtures.py
 ```
+`test_recipes.py` takes about 15 seconds. `f2` reads a tracked tree (above), so run the tests from a checkout or an archive of one.
 
-The tests take a few seconds and write nothing.
+The tests write nothing outside a private temporary directory.
