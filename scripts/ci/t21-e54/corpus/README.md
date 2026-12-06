@@ -122,16 +122,16 @@ the numbers are documents):
 | `orig #`, `edited #` | 40 + 40 | 0..39 | `orch-daemon/tests/daemon_engine.rs:422`, `:428` |
 | `scan #` | 2 | 0..1 | `orch-daemon/tests/daemon_lifecycle.rs:268` |
 | `task #` | 12 | 0..11 | `orch-engine/tests/sync_bridge.rs:136` |
-| `goal_#`, `team_#` | 1 + 103 | 0..99 | `orch-engine/tests/storage_contract/mod.rs:761`, `:763` (`{n:03}`) |
-| `worker-#` | 30 | 0..9, 30, 31 (of the loop `0..32`) | `orch-cli/tests/remote_peers.rs:2858` |
+| `goal_#`, `team_#` | 1 + 103 | goal 0; team 0..102 (the loop is `0..103`) | `orch-engine/tests/storage_contract/mod.rs:761`, `:763` (`{n:03}`) |
+| `worker-#` | 30 | 0 and 3..31 (of the loop `0..32`; `worker-1` and `worker-2` are public strings, not counters) | `orch-cli/tests/remote_peers.rs:2858` |
 | `scope-worker-#` | 2 | 1..2 | `orch-engine/tests/scope_index_e2e.rs:69` |
 | `synthetic-seed-#` | 1 | 2 | `xtask/src/fixture_gen/script.rs:232` |
 
-The seven other families are not tied to a public line, and the claim for them is weaker: `new-worker-#` (14, 0..9) and
+The seven other families are not tied to a public line, and the claim for them is weaker: `new-worker-#` (14, 0 and 3..15) and
 `exec:large-#` (2, 0..1) are built from public words, but no public source has those names; `Title of tsk_#` (2, 2..3),
 `cancelled by controller C#` (1), `remote:C#` (1), `agt_#` (1, 0) and `goal_#_` (1, 7) have a public stem and one
 counter. No counter is a duration, size, port, process id or other measured value (the `N` slots take those): the
-largest is 99, and a `{n:03}` family writes it three characters wide (`team_007`).
+largest is 102, and a `{n:03}` family writes it three characters wide (`team_007`).
 
 ```
 python3 -I scripts/ci/t21-e54/corpus/audit_tail.py check [<git-dir>]       # map vs templates; with a clone, every cited line
