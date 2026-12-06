@@ -619,7 +619,11 @@ async fn empty_task_history_still_propagates_io_after_corrupt_summaries() {
         "fixture must encounter malformed metadata before I/O"
     );
     let execution = daemon.engine().orchestrator.execution_history().await;
+    // A correctly propagated I/O error also refuses orderly stop. Remove
+    // only the synthetic injection to quiesce, then restore it before restart.
+    std::fs::remove_dir(&unreadable).unwrap();
     let project = daemon.quiesce().await.unwrap();
+    std::fs::create_dir(&unreadable).unwrap();
     let restart = DaemonHarness::builder()
         .maintenance_timer(false)
         .on_socket()
