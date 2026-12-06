@@ -37,7 +37,10 @@ mod source;
 mod state_values;
 
 pub use probe::{ProcessProbe, SystemProbe};
-pub use report::{Capped, Confirmation, Counts, Finding, REPORT_LIMIT, Report};
+pub use report::{
+    Capped, Confirmation, Counts, Finding, MEMORY_RULE, REPORT_LIMIT, Report,
+    TERMINAL_RESERVE_BYTES,
+};
 
 mod attachments;
 mod event_auth;
@@ -63,20 +66,31 @@ pub struct Options {
     /// Canonical destination boundaries excluded from anonymous planner scratch.
     /// The source/project boundary is always added by this module.
     pub scratch_exclusions: Vec<PathBuf>,
-    /// Catalogue admission ledger; the offline facade binds its selected ledger
-    /// when the memory integration slice is composed.
+    /// The invocation's one selected ledger. Every owner the check and the event
+    /// stream create is reserved on it before it allocates, and a clone of it
+    /// reaches every site that will join (`Check`, `PreparedImport`, the stream).
     pub budget: super::memory::Budget,
 }
 
-impl Default for Options {
-    fn default() -> Self {
+impl Options {
+    /// The production constructor: the caller's ledger, never a new one.
+    pub fn new(budget: super::memory::Budget) -> Self {
         Self {
-            budget: super::memory::Budget::new(Default::default()),
             entry_limit: ENTRY_LIMIT,
             scratch_exclusions: Vec::new(),
             assume_stopped: BTreeSet::new(),
             cancel: Arc::new(AtomicBool::new(false)),
+            budget,
         }
+    }
+}
+
+/// Only for callers that have no invocation (tests, integration checks): the
+/// default 1 GiB selection on a ledger of its own. The offline importer never
+/// uses it; it passes its own budget to `Options::new`.
+impl Default for Options {
+    fn default() -> Self {
+        Self::new(super::memory::Budget::new(Default::default()))
     }
 }
 
@@ -91,6 +105,8 @@ pub enum PreflightError {
     Io(#[from] std::io::Error),
     #[error("the check was cancelled")]
     Cancelled,
+    /// The invocation's selected memory budget refused a reservation. Distinct from
+    /// every refusal of the source: the source may be fine and the limit too low.
     #[error("import memory budget exhausted")]
     Memory(super::memory::MemoryFailure),
 }
@@ -108,6 +124,8 @@ pub async fn preflight(
         .map_err(|e| PreflightError::Io(std::io::Error::other(e)))?
 }
 
+#[cfg(test)]
+mod ledger_tests;
 #[cfg(test)]
 mod native_tests;
 #[cfg(test)]
@@ -257,6 +275,7 @@ pub struct PreparedImport {
     scratch: Option<Arc<std::fs::File>>,
     task_inventory: Vec<[u8; 32]>,
     state: Arc<super::StatePlan>,
+    budget: super::memory::Budget,
 }
 impl PreparedImport {
     pub fn legacy_pins(&self) -> Vec<super::completion::LegacyPin> {
@@ -1015,6 +1034,7 @@ async fn prepare_inner(
             config,
             cancel: options.cancel,
             scratch,
+            budget: options.budget,
         })
     })
     .await

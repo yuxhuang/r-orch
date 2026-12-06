@@ -8,7 +8,8 @@ use crate::data_dir::confined::{ConfinedDir, ConfinedError, FileAccess};
 use crate::import::document::{
     Limits, Refusal, check_json, decode_json, decode_yaml, read_bounded,
 };
-use crate::import::event::{EventItem, EventStream};
+use crate::import::event::{EventError, EventItem, EventStream};
+use crate::import::memory::{Budget, MemoryFailure, Phase};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -195,10 +196,13 @@ impl<R: Read> Read for Cancelable<'_, R> {
 
 /// Streams an event file to its end, holding one line at a time, and counts the events
 /// and the gaps (R111).
-fn count_events(reader: impl Read) -> Result<(u64, u64), Refusal> {
+fn count_events(reader: impl Read, budget: &Budget) -> Result<(u64, u64), EventError> {
     let (mut events, mut gaps) = (0u64, 0u64);
-    for item in EventStream::<_, orch_domain::run::RunEvent>::new(reader, Limits::EVENT) {
-        match item? {
+    for item in
+        EventStream::<_, orch_domain::run::RunEvent>::with_budget(reader, Limits::EVENT, budget)?
+    {
+        // The row is only counted, so its charge is released with it.
+        match item?.item {
             EventItem::Event { .. } => events += 1,
             EventItem::Gap { .. } => gaps += 1,
         }
@@ -283,7 +287,7 @@ pub(super) fn run_on(
         events: Vec::new(),
         attachments: Vec::new(),
         attachment_names: BTreeMap::new(),
-        event_auth: super::event_auth::Index::new(options.cancel.clone()),
+        event_auth: super::event_auth::Index::new(options.cancel.clone(), options.budget.clone()),
         templates: Vec::new(),
         native: Vec::new(),
         run_plan: crate::import::run_plan::Planner::new(options.scratch_exclusions.clone()),
@@ -292,8 +296,13 @@ pub(super) fn run_on(
         state_plan: None,
         legacy_pins: Vec::new(),
     };
-    if let Some(plan) = check.plan(orch)? {
-        check.examine(orch, plan)?;
+    match check.scan(orch) {
+        Ok(()) => (),
+        // The finding is already in the report, retained past a full list
+        // (`Report::memory_refusal`). Nothing is built from a scan that
+        // stopped, and the report is refused, so no caller writes from it.
+        Err(PreflightError::Memory(_)) => return Ok(check.into_sources()),
+        Err(error) => return Err(error),
     }
     check.event_auth.finish()?;
     let runs = check.run_plan.finish()?;
@@ -323,17 +332,7 @@ pub(super) fn run_on(
         rank += 1;
         row.position = rank;
     }
-    Ok(CheckedSources {
-        legacy_pins: check.legacy_pins,
-        events: check.events,
-        attachments: check.attachments,
-        report: check.report,
-        templates: check.templates,
-        native: check.native,
-        config: check.config,
-        scratch: check.run_plan.file(),
-        state: check.state_plan,
-    })
+    Ok(check.into_sources())
 }
 
 pub(super) struct Check<'a> {
@@ -360,6 +359,27 @@ pub(super) struct Check<'a> {
 }
 
 impl Check<'_> {
+    fn scan(&mut self, orch: &ConfinedDir) -> Result<(), PreflightError> {
+        if let Some(plan) = self.plan(orch)? {
+            self.examine(orch, plan)?;
+        }
+        Ok(())
+    }
+
+    fn into_sources(self) -> CheckedSources {
+        CheckedSources {
+            legacy_pins: self.legacy_pins,
+            events: self.events,
+            attachments: self.attachments,
+            report: self.report,
+            templates: self.templates,
+            native: self.native,
+            config: self.config,
+            scratch: self.run_plan.file(),
+            state: self.state_plan,
+        }
+    }
+
     pub(super) fn cancelled(&self) -> Result<(), PreflightError> {
         if self.options.cancel.load(Ordering::Relaxed) {
             Err(PreflightError::Cancelled)
@@ -386,6 +406,8 @@ impl Check<'_> {
             limit,
             observed,
             detail: bounded(detail),
+            mechanism: None,
+            phase: None,
         });
     }
 
@@ -397,6 +419,8 @@ impl Check<'_> {
             limit: None,
             observed: None,
             detail,
+            mechanism: None,
+            phase: None,
         });
     }
 
@@ -413,6 +437,8 @@ impl Check<'_> {
             limit: None,
             observed,
             detail: bounded(detail),
+            mechanism: None,
+            phase: None,
         });
     }
 
@@ -420,10 +446,31 @@ impl Check<'_> {
         self.refuse(path, "io", None, None, &error.to_string());
     }
 
+    /// The selected budget refused a reservation before any write (preflight never
+    /// writes). The detail is fixed text: no content, SQL or library message.
+    pub(super) fn memory_refusal(&mut self, path: &str, failure: MemoryFailure) {
+        self.report.refuse_memory(Finding {
+            path: path.to_owned(),
+            rule: super::report::MEMORY_RULE,
+            limit: Some(failure.limit),
+            observed: failure.observed.map(|bytes| bytes.to_string()),
+            detail: "the selected import memory limit cannot admit this work; raise --memory-limit-bytes"
+                .into(),
+            mechanism: Some(failure.mechanism),
+            phase: Some(Phase::PreWrite),
+        });
+    }
+
     pub(super) fn refusal(&mut self, path: &str, refusal: Refusal) {
         let (rule, limit, observed) = match refusal.rule {
             "parse" | "type" => ("unreadable", None, None),
             "io" => ("io", None, None),
+            // The observed value is the physical line, a position and not content.
+            crate::import::readback::RULE => (
+                crate::import::readback::RULE,
+                None,
+                Some(refusal.observed.to_string()),
+            ),
             rule => (
                 rule,
                 Some(refusal.limit),
@@ -1114,12 +1161,26 @@ impl Check<'_> {
             },
             &mut self.event_auth,
         ));
-        let (events, gaps) = match count_events(&mut reader) {
+        let (events, gaps) = match count_events(&mut reader, &self.options.budget) {
             Ok(counted) => counted,
-            Err(refusal) => {
+            Err(EventError::Refusal(refusal)) => {
                 self.cancelled()?;
+                // An authentication record the ledger refused surfaces as a read
+                // error; the ledger holds the typed failure.
+                if refusal.rule == "io"
+                    && let Some(failure) = self.options.budget.failure()
+                {
+                    self.memory_refusal(path, failure);
+                    return Err(PreflightError::Memory(failure));
+                }
                 self.refusal(path, refusal);
                 return Ok(());
+            }
+            Err(EventError::Memory(failure)) => {
+                self.cancelled()?;
+                // The scan ends here: the report keeps what it has and says why.
+                self.memory_refusal(path, failure);
+                return Err(PreflightError::Memory(failure));
             }
         };
         let hash = reader.hash();
@@ -1293,8 +1354,16 @@ mod tests {
         let mut text = event.to_vec();
         text.extend_from_slice(b"\n");
         let leaked: &'static [u8] = Box::leak(text.into_boxed_slice());
-        let refusal = count_events(Fails(leaked)).unwrap_err();
+        let budget = Budget::new(Default::default());
+        let Err(EventError::Refusal(refusal)) = count_events(Fails(leaked), &budget) else {
+            panic!("expected the read error as a refusal");
+        };
         assert_eq!(refusal.rule, "io");
-        assert_eq!(count_events(leaked).unwrap(), (1, 0));
+        assert_eq!(count_events(leaked, &budget).unwrap(), (1, 0));
+        assert_eq!(
+            budget.remaining().unwrap(),
+            budget.limit().bytes(),
+            "released"
+        );
     }
 }

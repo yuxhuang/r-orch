@@ -1,0 +1,1 @@
+Offline import now refuses an event line that the stored-event readers would not read back as the source value, naming only its line, and reads the reserved raw-value key as ordinary event data. Event lines are decoded and compared with their stored form one at a time against the import's memory ledger, so a long event file no longer builds a second copy of each event.
