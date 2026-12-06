@@ -125,10 +125,29 @@ fn place(
 
 /// Iterative event fold. Anchors memoize counts and heights, never expanded trees.
 /// Uses the same maintained event parser as the guarded 1.0 reader.
+///
+/// The fold reads the text the constructor builds from, not the bytes as they arrived: the
+/// leading byte-order mark prepared with its first-line column and each raw NEL read as LF, so a line
+/// break the reader ends a comment at is one here too. The byte limit and the caller's hash
+/// stay on the original bytes. A raw LS or PS is refused by name, whole: libyaml keeps it as data
+/// where the safe parser's events do not agree about it, and the reader would otherwise correct
+/// some of them into a value the 1.0 writer's file does not read back as.
 pub(crate) fn check_yaml(bytes: &[u8], limits: Limits) -> Result<()> {
+    use orch_core::definition_yaml::{
+        LINE_BREAK_RULE, SeparatorLedger, has_line_separator, prepare_text, walk_text,
+    };
     use saphyr_parser::{Event, Parser};
     within("bytes", bytes.len() as u64, limits.bytes as u64)?;
-    let text = std::str::from_utf8(bytes).map_err(|e| Refusal::invalid("parse", e))?;
+    let source = std::str::from_utf8(bytes).map_err(|e| Refusal::invalid("parse", e))?;
+    if has_line_separator(source) {
+        // Neither the separator's place nor the text around it is reported.
+        return Err(Refusal::budget(LINE_BREAK_RULE, 0, 1));
+    }
+    let mut ledger = SeparatorLedger::for_source(bytes.len());
+    let walked = walk_text(bytes.len(), source, &mut ledger)
+        .map_err(|refusal| Refusal::budget(refusal.rule, refusal.limit, refusal.observed))?;
+    let prepared = prepare_text(&walked).map_err(|reason| Refusal::invalid("parse", reason))?;
+    let text = prepared.as_ref();
     let mut anchors = HashMap::new();
     let mut frames: Vec<(usize, Count)> = Vec::new();
     let mut total = Count::default();
@@ -203,7 +222,7 @@ pub(crate) fn check_yaml(bytes: &[u8], limits: Limits) -> Result<()> {
         // line, and 1.0's scanner refuses it (C-V5). Only a stream that 1.0 also
         // scans is a stream of no document. `IgnoredAny` builds no tree and follows
         // no alias, so this scan costs one linear pass whatever the stream holds.
-        serde_yaml_ng::from_str::<serde::de::IgnoredAny>(text)
+        serde_yaml_ng::from_str::<serde::de::IgnoredAny>(source)
             .map_err(|e| Refusal::invalid("parse", e))?;
     }
     if documents != 1 {
@@ -231,10 +250,42 @@ pub(crate) async fn parse_yaml<T: DeserializeOwned>(
 /// acquires a file off the async executor can still decode the bytes it measured.
 pub(crate) async fn decode_yaml<T: DeserializeOwned>(bytes: &[u8], limits: Limits) -> Result<T> {
     check_yaml(bytes, limits)?;
-    let value = orch_core::definition_yaml::parse_yaml_bytes(Path::new("<source>"), bytes)
-        .await
-        .map_err(|e| Refusal::invalid("parse", e))?;
+    let value = build_yaml(bytes, limits).await?;
     serde_yaml_ng::from_value(value).map_err(|e| Refusal::invalid("type", e))
+}
+
+/// The reader's value of `bytes` under the ceilings the check enforced, and no tag whatever the
+/// shared defaults allow. Both read the same canonical text; this one's refusals are its own, so
+/// the check is not the only place the importer's policy is enforced.
+async fn build_yaml(bytes: &[u8], limits: Limits) -> Result<serde_yaml_ng::Value> {
+    orch_core::definition_yaml::parse_yaml_bytes_with(
+        Path::new("<source>"),
+        bytes,
+        &construction_limits(limits),
+    )
+    .await
+    .map_err(|e| match &e {
+        orch_core::error::Error::Serde { source, .. } => source
+            .downcast_ref::<orch_core::definition_yaml::BudgetRefusal>()
+            .map_or_else(
+                || Refusal::invalid("parse", &e),
+                |r| Refusal::budget(r.rule, r.limit, r.observed),
+            ),
+        _ => Refusal::invalid("parse", &e),
+    })
+}
+
+/// The ceilings the YAML reader builds under for an import's `limits`: the importer's own, with
+/// every tag refused, so what the check admits is what is constructed and no more.
+fn construction_limits(limits: Limits) -> orch_core::definition_yaml::YamlLimits {
+    orch_core::definition_yaml::YamlLimits {
+        source_bytes: limits.bytes,
+        nodes: limits.nodes,
+        scalar_bytes: limits.expanded_bytes,
+        tag_bytes: 0,
+        depth: limits.depth,
+        aliases: usize::try_from(limits.aliases).unwrap_or(usize::MAX),
+    }
 }
 
 // serde_json exposes a recursive visitor but no iterative parse-event API.
@@ -392,3 +443,288 @@ pub(crate) fn decode_json<T: DeserializeOwned>(bytes: &[u8], limits: Limits) -> 
 #[cfg(test)]
 #[path = "tests/arithmetic.rs"]
 mod arithmetic_tests;
+
+/// The importer reads the representation its limits are checked on (T21 #620 repair).
+#[cfg(test)]
+mod reader_tests {
+    use super::*;
+    use serde_yaml_ng::Value;
+
+    const NEL: char = '\u{85}';
+    const LS: char = '\u{2028}';
+    const PS: char = '\u{2029}';
+
+    async fn decode(text: &str, limits: Limits) -> std::result::Result<Value, Refusal> {
+        decode_yaml::<Value>(text.as_bytes(), limits).await
+    }
+
+    fn rule(result: std::result::Result<impl fmt::Debug, Refusal>) -> (&'static str, u64, u64) {
+        let refusal = result.unwrap_err();
+        (refusal.rule, refusal.limit, refusal.observed)
+    }
+
+    #[tokio::test]
+    async fn the_import_check_and_constructor_share_directive_and_marker_repairs() {
+        for text in [
+            "%YAML 1.2#c\n---\na: 1\n",
+            "# before\u{85}%YAML 1.1#c\u{85}---\u{85}a: 1\n",
+            "\u{feff}--- a",
+            "\u{feff}--- a: 1",
+        ] {
+            let expected: Value = serde_yaml_ng::from_str(text).unwrap();
+            let limits = Limits {
+                bytes: text.len(),
+                ..Limits::YAML
+            };
+            check_yaml(text.as_bytes(), limits).unwrap();
+            assert_eq!(decode(text, limits).await.unwrap(), expected, "{text:?}");
+            assert_eq!(
+                rule(
+                    decode(
+                        text,
+                        Limits {
+                            bytes: text.len() - 1,
+                            ..limits
+                        }
+                    )
+                    .await
+                ),
+                ("bytes", text.len() as u64 - 1, text.len() as u64),
+            );
+        }
+        for text in [
+            "\u{feff}---\na: 1\n",
+            "\u{feff}%YAML 1.2\n---\na: 1\n",
+            "...\n",
+        ] {
+            assert!(serde_yaml_ng::from_str::<Value>(text).is_err());
+            assert!(decode(text, Limits::YAML).await.is_err(), "{text:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_import_check_and_constructor_keep_the_first_line_mark_refusal() {
+        for end in ["\n", "\r\n", "\r", "\u{85}"] {
+            let text = format!("\u{feff}a: 1{end}b: 2\n");
+            assert!(serde_yaml_ng::from_str::<Value>(&text).is_err());
+            assert!(
+                check_yaml(text.as_bytes(), Limits::YAML).is_err(),
+                "{text:?}"
+            );
+            assert!(
+                build_yaml(text.as_bytes(), Limits::YAML).await.is_err(),
+                "{text:?}"
+            );
+            assert!(decode(&text, Limits::YAML).await.is_err(), "{text:?}");
+            let control = text.replacen('\u{feff}', "\u{feff}\n", 1);
+            let expected = serde_yaml_ng::from_str::<Value>(&control).unwrap();
+            let limits = Limits {
+                bytes: control.len(),
+                ..Limits::YAML
+            };
+            assert_eq!(decode(&control, limits).await.unwrap(), expected);
+            assert_eq!(
+                rule(
+                    decode(
+                        &control,
+                        Limits {
+                            bytes: control.len() - 1,
+                            ..limits
+                        }
+                    )
+                    .await
+                ),
+                ("bytes", control.len() as u64 - 1, control.len() as u64),
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_nel_after_a_comment_cannot_hide_a_tag_from_the_check() {
+        // libyaml and the reader end the comment at the NEL; so must the check.
+        let text = format!("a: 1 #{NEL}b: !t x\n");
+        assert_eq!(
+            rule(check_yaml(text.as_bytes(), Limits::YAML)),
+            ("tag", 0, 1)
+        );
+        assert_eq!(rule(decode(&text, Limits::YAML).await), ("tag", 0, 1));
+        // The same text with an LF is the control: both refuse it.
+        let lf = text.replace(NEL, "\n");
+        assert_eq!(rule(decode(&lf, Limits::YAML).await), ("tag", 0, 1));
+    }
+
+    #[tokio::test]
+    async fn a_nel_after_a_comment_cannot_hide_depth_from_the_check() {
+        let nest =
+            |levels: usize| format!("# c{NEL}{}1{}\n", "[".repeat(levels), "]".repeat(levels));
+        decode(&nest(64), Limits::YAML).await.unwrap();
+        assert_eq!(rule(decode(&nest(65), Limits::YAML).await).0, "depth");
+        let lf = nest(65).replace(NEL, "\n");
+        assert_eq!(rule(decode(&lf, Limits::YAML).await).0, "depth");
+    }
+
+    #[tokio::test]
+    async fn the_constructor_reads_with_the_limits_the_check_enforced() {
+        // The constructor's ceilings are the importer's, none looser: every field maps over, and no
+        // tag is admitted whatever the check did.
+        let yaml = construction_limits(Limits::YAML);
+        assert_eq!(yaml, orch_core::definition_yaml::YamlLimits::STRICT);
+        let tight = Limits {
+            bytes: 7,
+            depth: 3,
+            nodes: 5,
+            aliases: 2,
+            expanded_bytes: 11,
+        };
+        let limits = construction_limits(tight);
+        assert_eq!(
+            (
+                limits.source_bytes,
+                limits.depth,
+                limits.nodes,
+                limits.aliases
+            ),
+            (7, 3, 5, 2)
+        );
+        assert_eq!((limits.scalar_bytes, limits.tag_bytes), (11, 0));
+    }
+
+    #[tokio::test]
+    async fn the_constructor_enforces_the_importer_policy_without_the_check() {
+        // `build_yaml` alone, on text the check would refuse first: the reader itself refuses
+        // a tag and a collection past the importer's depth, which the shared defaults allow.
+        let tagged = "a: !t x\n";
+        assert_eq!(
+            build_yaml(tagged.as_bytes(), Limits::YAML)
+                .await
+                .unwrap_err()
+                .rule,
+            "tag"
+        );
+        let deep = format!("{}1{}\n", "[".repeat(65), "]".repeat(65));
+        assert_eq!(
+            build_yaml(deep.as_bytes(), Limits::YAML)
+                .await
+                .unwrap_err()
+                .rule,
+            "depth"
+        );
+        let nel_deep = format!("# c{NEL}{deep}");
+        assert_eq!(
+            build_yaml(nel_deep.as_bytes(), Limits::YAML)
+                .await
+                .unwrap_err()
+                .rule,
+            "depth"
+        );
+        // The shared defaults would have built all three.
+        for text in [tagged.to_owned(), deep, nel_deep] {
+            orch_core::definition_yaml::parse_yaml_bytes(Path::new("<source>"), text.as_bytes())
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_raw_ls_or_ps_is_refused_by_name_without_quoting_it() {
+        for separator in [LS, PS] {
+            for text in [
+                format!("k: 'a{separator}b'\n"),
+                format!("k: |\n  a{separator}b\n"),
+                format!("k: 1 # {separator}\n"),
+                format!("{separator}k: 1\n"),
+            ] {
+                let refusal = decode(&text, Limits::YAML).await.unwrap_err();
+                assert_eq!(
+                    (refusal.rule, refusal.limit, refusal.observed),
+                    ("line_break", 0, 1),
+                    "{text:?}"
+                );
+                assert_eq!(
+                    refusal.to_string(),
+                    "line_break: limit 0, observed at least 1",
+                    "{text:?}"
+                );
+            }
+        }
+        let two = format!("k: 'a{LS}{PS}'\n");
+        assert_eq!(
+            rule(check_yaml(two.as_bytes(), Limits::YAML)),
+            ("line_break", 0, 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_nel_is_read_as_libyaml_reads_it() {
+        let text = format!("a: x{NEL}b: y{NEL}");
+        let value = decode(&text, Limits::YAML).await.unwrap();
+        assert_eq!(value, serde_yaml_ng::from_str::<Value>(&text).unwrap());
+        assert_eq!(value["b"], Value::from("y"));
+    }
+
+    #[tokio::test]
+    async fn the_byte_limit_is_the_length_read_not_the_length_of_what_is_built() {
+        // Each NEL is two bytes and one canonical byte: the limit is inclusive on the two.
+        let text = format!("a: x{NEL}b: y{NEL}");
+        let len = text.len();
+        let at = Limits {
+            bytes: len,
+            ..Limits::YAML
+        };
+        decode(&text, at).await.unwrap();
+        let under = Limits {
+            bytes: len - 1,
+            ..Limits::YAML
+        };
+        assert_eq!(
+            rule(decode(&text, under).await),
+            ("bytes", len as u64 - 1, len as u64)
+        );
+    }
+
+    #[tokio::test]
+    async fn nodes_and_expanded_bytes_are_inclusive_on_the_text_that_is_built() {
+        let sequence = |scalars: usize| format!("[{}]\n", vec!["a"; scalars].join(","));
+        // The collection and its scalars: 200,000 nodes in all.
+        decode(&sequence(199_999), Limits::YAML).await.unwrap();
+        assert_eq!(
+            rule(decode(&sequence(200_000), Limits::YAML).await).0,
+            "expanded_nodes"
+        );
+
+        // One scalar and seven aliases of it, and one more scalar: exactly 4 MiB of scalar text.
+        let body = "b".repeat(524_287);
+        let aliased = |tail: usize| {
+            format!(
+                "[&x {body}{}, \"{}\"]\n",
+                ", *x".repeat(7),
+                "t".repeat(tail)
+            )
+        };
+        decode(&aliased(8), Limits::YAML).await.unwrap();
+        assert_eq!(
+            rule(decode(&aliased(9), Limits::YAML).await).0,
+            "expanded_bytes"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_leading_byte_order_mark_is_not_part_of_the_first_scalar() {
+        // The mark counts toward the byte limit but not toward the scalar bytes it precedes.
+        let text = "\u{feff}k: abcd\n";
+        let exact = Limits {
+            expanded_bytes: 5,
+            ..Limits::YAML
+        };
+        decode(text, exact).await.unwrap();
+        let over = Limits {
+            expanded_bytes: 4,
+            ..Limits::YAML
+        };
+        assert_eq!(rule(decode(text, over).await).0, "expanded_bytes");
+        assert_eq!(
+            rule(decode("\u{feff}\u{feff}k: 1\n", Limits::YAML).await).0,
+            "parse"
+        );
+    }
+}

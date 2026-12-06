@@ -923,3 +923,142 @@ async fn root_guard_preserves_parent_aliases_and_parent_components() {
         b"name: lead\nrole: Via parent alias\n"
     );
 }
+
+// A raw NEL (U+0085) is a line break to the 1.0 reader (libyaml). The preliminary event walk
+// must read the same NEL-as-LF text as the shared reader that follows it, after a byte-order
+// mark too, or the walk refuses (or counts) what that reader reads.
+
+/// The 1.0 reader (libyaml) on the original text, including a leading byte-order mark.
+fn legacy(text: &str) -> Option<Value> {
+    let mut value: serde_yaml_ng::Value = serde_yaml_ng::from_str(text).ok()?;
+    value.apply_merge().ok()?;
+    serde_json::to_value(&value).ok()
+}
+
+fn lf_twin(text: &str) -> String {
+    text.replace("\r\n", "\u{1}")
+        .replace(['\r', '\u{85}'], "\n")
+        .replace('\u{1}', "\r\n")
+}
+
+#[tokio::test]
+async fn a_raw_nel_between_pairs_reads_as_1_0_reads_it_with_and_without_a_bom() {
+    // A marker on the BOM's own line is scalar text to 1.0, even before a NEL.
+    for marked in [
+        "\u{feff}---\u{85}a: 1\n",
+        "\u{feff}a: 1\u{85}b: 2\n",
+        "\u{feff}a: 1\r\u{85}b: 2\r\nc: 3\n",
+    ] {
+        assert!(legacy(marked).is_none(), "{marked:?}");
+        assert!(
+            parse_document(Path::new("org.yml"), marked.as_bytes())
+                .await
+                .is_err(),
+            "{marked:?}"
+        );
+    }
+    for text in [
+        "a: 1\u{85}b: 2\n",
+        "\u{feff}\u{85}a: 1\u{85}b: 2\n",
+        "# c\u{85}a: 1\n",
+        "a: [1,\u{85}  2]\n",
+        "a: 1\u{85}\u{85}b: |\u{85}  x\u{85}  y\u{85}",
+        "\u{feff}\na: 1\r\u{85}b: 2\r\nc: 3\n",
+    ] {
+        let want = legacy(text).unwrap_or_else(|| panic!("1.0 refuses {text:?}"));
+        let got = parse_document(Path::new("org.yml"), text.as_bytes())
+            .await
+            .unwrap_or_else(|e| panic!("{text:?}: {e}"));
+        assert_eq!(got, want, "{text:?}");
+        // Exactly what the LF twin reads.
+        assert_eq!(
+            got,
+            parse_document(Path::new("org.yml"), lf_twin(text).as_bytes())
+                .await
+                .unwrap(),
+            "{text:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_preliminary_walk_applies_its_tag_and_depth_rules_to_a_nel_document() {
+    // The refusals are the rules' own, because the walk reads the structure as the LF twin
+    // has it, not the parse error a raw NEL (a plain-scalar character to the safe parser) gives.
+    async fn refusal(text: &str) -> String {
+        parse_document(Path::new("org.yml"), text.as_bytes())
+            .await
+            .unwrap_err()
+            .to_string()
+    }
+    let message = refusal("\u{feff}\u{85}a: 1\u{85}b: !!str x\n").await;
+    assert!(
+        message.contains("explicit YAML tags are forbidden"),
+        "{message}"
+    );
+    let nested = |levels: usize| {
+        let mut text = String::new();
+        for level in 0..levels {
+            text.push_str(&format!("{}k{level}:\u{85}", " ".repeat(level)));
+        }
+        text.push_str(&format!("{}v\n", " ".repeat(levels)));
+        text
+    };
+    let message = refusal(&nested(66)).await;
+    assert!(message.contains("structural depth exceeds 64"), "{message}");
+    // A shallow document of the same shape is not refused for a depth it does not have.
+    parse_document(Path::new("org.yml"), nested(8).as_bytes())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn an_escape_is_data_and_is_not_a_break_in_the_organization_reader() {
+    for text in [
+        "k: \"a\\Nb\"\n",
+        "k: \"a\\Lb\"\n",
+        "k: \"a\\Pb\"\n",
+        "k: \"a\\Nb\u{85}  c\"\n",
+        "\u{feff}k: \"a\\Nb\"\n",
+    ] {
+        let want = legacy(text).unwrap_or_else(|| panic!("1.0 refuses {text:?}"));
+        let got = parse_document(Path::new("org.yml"), text.as_bytes()).await;
+        assert_eq!(got.unwrap(), want, "{text:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_raw_ls_or_ps_is_read_as_1_0_reads_it_or_refused_by_name() {
+    // A quoted or block value is read as libyaml (orch 1.0) reads it: the blanks beside the break
+    // are dropped, and nothing folds. Elsewhere the reader cannot prove it and says so.
+    for b in ["\u{2028}", "\u{2029}"] {
+        for template in [
+            "k: 'a{B} b'\n",
+            "k: \"a {B}b\"\n",
+            "k: |-\n  a{B}  b\nj: 1\n",
+            "\u{feff}k: 'a{B}b'\n",
+        ] {
+            let text = template.replace("{B}", b);
+            let got = parse_document(Path::new("org.yml"), text.as_bytes())
+                .await
+                .unwrap_or_else(|e| panic!("{template:?}: {e}"));
+            let old: serde_yaml_ng::Value =
+                serde_yaml_ng::from_str(text.strip_prefix('\u{feff}').unwrap_or(&text)).unwrap();
+            assert_eq!(got, serde_json::to_value(old).unwrap(), "{template:?}");
+        }
+        for template in [
+            "k: a{B}b\n",
+            "# c{B}d\nk: 1\n",
+            "'a{B}b': 1\n",
+            "k: 'a'\n# c{B}\n",
+        ] {
+            let err = parse_document(Path::new("org.yml"), template.replace("{B}", b).as_bytes())
+                .await
+                .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("line_break"),
+                "{template:?}: {err:#}"
+            );
+        }
+    }
+}

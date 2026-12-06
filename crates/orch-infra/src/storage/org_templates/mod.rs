@@ -16,9 +16,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::fs_utils::{atomic_write_with_mode, owner_only};
-use orch_core::definition_yaml::{
-    YamlLimits, canonical_line_breaks, parse_yaml_bytes_with, prepare_text,
-};
+use orch_core::definition_yaml::{SeparatorLedger, YamlLimits, parse_yaml_bytes_scratch};
 
 fn invalid(message: impl Into<String>) -> Error {
     Error::invalid_arguments(message)
@@ -37,10 +35,36 @@ pub async fn parse_document(path: &Path, bytes: &[u8]) -> Result<Value> {
     parse_document_inner(path, bytes, false).await
 }
 
+/// [`parse_document`] with the ledger of its preliminary walk and the ledger of the shared read that
+/// follows (the two are never live together), so a test can give either any allowance and read what
+/// it held.
+pub async fn parse_document_scratch(
+    path: &Path,
+    bytes: &[u8],
+    walk: &mut SeparatorLedger,
+    read: &mut SeparatorLedger,
+) -> Result<Value> {
+    parse_document_with(path, bytes, false, walk, read).await
+}
+
 // Identity recovery must not interpret an invalid nullable field elsewhere in
 // a parseable org object as permission to change its name/schema. Null is
 // accepted only in this read-only old-root projection; candidates stay strict.
 async fn parse_document_inner(path: &Path, bytes: &[u8], allow_null: bool) -> Result<Value> {
+    // Each allowance is what the correction can hold for a text this long, not for the longest
+    // the reader takes.
+    let mut walk = SeparatorLedger::for_source(bytes.len());
+    let mut read = SeparatorLedger::for_source(bytes.len());
+    parse_document_with(path, bytes, allow_null, &mut walk, &mut read).await
+}
+
+async fn parse_document_with(
+    path: &Path,
+    bytes: &[u8],
+    allow_null: bool,
+    walk: &mut SeparatorLedger,
+    read: &mut SeparatorLedger,
+) -> Result<Value> {
     use saphyr_parser::{Event, Parser};
     if bytes.is_empty() || bytes.len() > MAX_DOCUMENT_BYTES {
         return Err(invalid(format!(
@@ -50,45 +74,64 @@ async fn parse_document_inner(path: &Path, bytes: &[u8], allow_null: bool) -> Re
     }
     let text = std::str::from_utf8(bytes)
         .map_err(|_| invalid(format!("{}: expected UTF-8", path.display())))?;
-    // The walk reads the text the shared read below parses: a raw NEL as the LF libyaml reads
-    // it as. Its copy ends with this block, so it is never held beside the shared read's.
-    {
-        let text = canonical_line_breaks(text);
-        let text = prepare_text(&text)
-            .map_err(|reason| invalid(format!("{}: {reason}", path.display())))?;
-        let mut depth = 0usize;
-        for event in Parser::new_from_str(&text) {
-            let (event, _) = event.map_err(|e| invalid(format!("{}: {e}", path.display())))?;
-            match event {
-                Event::MappingStart(_, tag) | Event::SequenceStart(_, tag) => {
-                    if tag.is_some() {
-                        return Err(invalid(format!(
-                            "{}: explicit YAML tags are forbidden",
-                            path.display()
-                        )));
-                    }
-                    depth += 1;
-                    if depth > 64 {
-                        return Err(invalid(format!(
-                            "{}: structural depth exceeds 64",
-                            path.display()
-                        )));
-                    }
-                }
-                Event::MappingEnd | Event::SequenceEnd => depth = depth.saturating_sub(1),
-                Event::Scalar(_, _, _, Some(_)) => {
+    // The walk reads the same NEL-as-LF text as the shared reader below, so the two cannot see
+    // different line structure. A raw LS or PS is left as it stands: the walk reads the same events
+    // either way, and the shared reader below corrects it or refuses it. A NEL makes this an owned
+    // copy at the source's length: charged, with the walk's parser, to the walk's ledger before
+    // either is made, and ended below before the shared reader charges its own, so the two are
+    // never held together.
+    let canonical = orch_core::definition_yaml::walk_text(bytes.len(), text, walk)
+        .map_err(|refusal| invalid(format!("{}: {refusal}", path.display())))?;
+    let prepared = orch_core::definition_yaml::prepare_text(&canonical)
+        .map_err(|reason| invalid(format!("{}: {reason}", path.display())))?;
+    let mut depth = 0usize;
+    let separator = orch_core::definition_yaml::has_line_separator(&prepared);
+    for event in Parser::new_from_str(&prepared) {
+        let (event, _) = event.map_err(|e| {
+            if separator {
+                // The parse may be failing at the very break libyaml reads and the safe parser
+                // does not: refuse by name, as the shared reader does.
+                invalid(format!(
+                    "{}: {}",
+                    path.display(),
+                    orch_core::definition_yaml::SEPARATOR_REFUSAL
+                ))
+            } else {
+                invalid(format!("{}: {e}", path.display()))
+            }
+        })?;
+        match event {
+            Event::MappingStart(_, tag) | Event::SequenceStart(_, tag) => {
+                if tag.is_some() {
                     return Err(invalid(format!(
                         "{}: explicit YAML tags are forbidden",
                         path.display()
                     )));
                 }
-                _ => {}
+                depth += 1;
+                if depth > 64 {
+                    return Err(invalid(format!(
+                        "{}: structural depth exceeds 64",
+                        path.display()
+                    )));
+                }
             }
+            Event::MappingEnd | Event::SequenceEnd => depth = depth.saturating_sub(1),
+            Event::Scalar(_, _, _, Some(_)) => {
+                return Err(invalid(format!(
+                    "{}: explicit YAML tags are forbidden",
+                    path.display()
+                )));
+            }
+            _ => {}
         }
     }
+    drop(prepared);
+    drop(canonical);
+    walk.end_walk();
     // The strict ceilings (no tag, depth 64 as expanded through aliases), not the shared
     // reader's: the event pass above sees only the source's own depth.
-    let yaml = parse_yaml_bytes_with(path, bytes, &YamlLimits::STRICT)
+    let yaml = parse_yaml_bytes_scratch(path, bytes, &YamlLimits::STRICT, read)
         .await
         .map_err(|err| match err {
             Error::Serde {

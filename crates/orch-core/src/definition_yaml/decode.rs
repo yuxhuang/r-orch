@@ -404,11 +404,33 @@ pub(super) struct Charged {
     pub(super) tag_bytes: u64,
 }
 
+#[cfg(test)]
 pub(super) fn decode_value(text: &str, limits: &YamlLimits) -> Result<Value, Fault> {
     decode_charged(text, limits).0
 }
 
+// Only raw-source tests use this entry. Production passes the admitted original length
+// separately: LS/PS correction can grow the text and has its own scratch ledger.
+#[cfg(test)]
 pub(super) fn decode_charged(text: &str, limits: &YamlLimits) -> (Result<Value, Fault>, Charged) {
+    decode_source_charged(text, text.len(), limits)
+}
+
+/// Builds the value of `text`, which may be the corrected spelling of the source, under the
+/// source-byte limit applied to `source_bytes`, the length of the bytes the reader was given.
+pub(super) fn decode_corrected_value(
+    text: &str,
+    source_bytes: usize,
+    limits: &YamlLimits,
+) -> Result<Value, Fault> {
+    decode_source_charged(text, source_bytes, limits).0
+}
+
+fn decode_source_charged(
+    text: &str,
+    source_bytes: usize,
+    limits: &YamlLimits,
+) -> (Result<Value, Fault>, Charged) {
     let make_budget = || Budget {
         limits,
         nodes: Cell::new(0),
@@ -420,11 +442,11 @@ pub(super) fn decode_charged(text: &str, limits: &YamlLimits) -> (Result<Value, 
     let construction = make_budget();
     let mut constructing = false;
     let result = (|| {
-        if text.len() > limits.source_bytes {
+        if source_bytes > limits.source_bytes {
             return Err(staging.refuse(BudgetRefusal {
                 rule: "bytes",
                 limit: limits.source_bytes as u64,
-                observed: text.len() as u64,
+                observed: source_bytes as u64,
             }));
         }
         let text = super::prepare_text(text).map_err(invalid)?;
