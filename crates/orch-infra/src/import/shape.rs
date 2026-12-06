@@ -27,6 +27,7 @@ struct Slot {
     flow: bool,
     indent: usize,
     explicit_empty: bool,
+    empty_key_seen: bool,
     key: Option<(Span, usize, bool, bool)>,
 }
 
@@ -100,6 +101,7 @@ impl<'t> Shapes<'t> {
             indent: span.start.col(),
             // A flow-sequence explicit pair's MappingStart consumes '?'.
             explicit_empty: mapping && self.text[begin..self.node_end].starts_with('?'),
+            empty_key_seen: false,
             key,
         });
         layout.then_some("parse")
@@ -168,7 +170,6 @@ impl<'t> Shapes<'t> {
         // A synthetic empty value can span the next explicit-key marker. Keep
         // that evidence for the empty-key check without changing the existing
         // full-token key boundaries or their source cursor.
-        let empty_explicit = self.empty_explicit;
         self.empty_explicit = style == ScalarStyle::Plain
             && value.is_empty()
             && !self.is_key()
@@ -190,12 +191,19 @@ impl<'t> Shapes<'t> {
             && value.is_empty()
             && self.is_key()
             && !explicit
-            && !empty_explicit
             && !self
                 .slots
                 .last()
                 .is_some_and(|slot| slot.children == 0 && slot.explicit_empty)
             && start == self.node_end;
+        // A synthetic empty scalar is a null key. The event check must refuse a
+        // second one just as construction does, without retaining key values.
+        let duplicate_empty = if style == ScalarStyle::Plain && value.is_empty() && self.is_key() {
+            let slot = self.slots.last_mut()?;
+            std::mem::replace(&mut slot.empty_key_seen, true)
+        } else {
+            false
+        };
         let flow_colon = style == ScalarStyle::Plain
             && !value.is_empty()
             && self.flow_plain(begin, self.node_end);
@@ -203,7 +211,7 @@ impl<'t> Shapes<'t> {
             Some("parse")
         } else if empty_key {
             Some("implicit_key")
-        } else if flow_colon {
+        } else if flow_colon || duplicate_empty {
             Some("parse")
         } else {
             match style {
@@ -455,7 +463,10 @@ impl<'t> Shapes<'t> {
     fn prefix(&mut self, span: Span) -> (usize, bool, bool) {
         let start_byte = self.byte_of(span.start.index());
         let mut key_start = start_byte;
-        let mut explicit = false;
+        // A synthetic empty value may consume the next key's '?' in its span.
+        // Carry that marker to the next node, including a collection-valued key.
+        let mut explicit = self.empty_explicit && self.is_key();
+        self.empty_explicit = false;
         let mut comment = false;
         let mut anchor_byte = start_byte;
         if self.node_end <= start_byte {
