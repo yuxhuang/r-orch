@@ -1,0 +1,1980 @@
+{
+  "format": 1,
+  "recorded_on": {
+    "commit": "private line, not in this repository",
+    "tree": "private line, not in this repository",
+    "decoder": "the baseline: the serde_yaml_ng-based budgeted decoder, no vendor tree"
+  },
+  "documents": {
+    "fixtures/storage/generated/small/.orchestry/agents/agt_BneL5Al.yml": {
+      "sha256": "751c087b72272f7c299c3dfb2d102cf84f3f25159d7de8ef26b66fa61f95205c",
+      "bytes": 443,
+      "origin": "orch-1.0-file-backend: `cargo xtask fixture-gen` (spec R90, O10), seed 1; invented content written through the real 1.0 file stores",
+      "kind": "agent",
+      "readers": {
+        "shared": {
+          "outcome": "value",
+          "value": {
+            "id": "agt_BneL5Al",
+            "name": "alpha",
+            "adapter": "claude",
+            "role": "Synthetic claude worker for generated fixtures.",
+            "config": {
+              "command": "synthetic-claude",
+              "model": "synthetic-model",
+              "approval_policy": "suggest",
+              "max_turns": 46,
+              "timeout_ms": 652000
+            },
+            "status": "idle",
+            "stats": {
+              "tasks_completed": 3,
+              "tasks_failed": 2,
+              "total_runs": 6,
+              "total_runtime_ms": 360000,
+              "tokens_used": 86349
+            },
+            "last_error": {
+              "message": "synthetic timeout",
+              "kind": "timeout",
+              "timestamp": "2025-01-01T00:02:45.596Z"
+            }
+          }
+        },
+        "strict": {
+          "outcome": "value",
+          "value": {
+            "id": "agt_BneL5Al",
+            "name": "alpha",
+            "adapter": "claude",
+            "role": "Synthetic claude worker for generated fixtures.",
+            "config": {
+              "command": "synthetic-claude",
+              "model": "synthetic-model",
+              "approval_policy": "suggest",
+              "max_turns": 46,
+              "timeout_ms": 652000
+            },
+            "status": "idle",
+            "stats": {
+              "tasks_completed": 3,
+              "tasks_failed": 2,
+              "total_runs": 6,
+              "total_runtime_ms": 360000,
+              "tokens_used": 86349
+            },
+            "last_error": {
+              "message": "synthetic timeout",
+              "kind": "timeout",
+              "timestamp": "2025-01-01T00:02:45.596Z"
+            }
+          }
+        },
+        "organization": {
+          "outcome": "value",
+          "value": {
+            "id": "agt_BneL5Al",
+            "name": "alpha",
+            "adapter": "claude",
+            "role": "Synthetic claude worker for generated fixtures.",
+            "config": {
+              "command": "synthetic-claude",
+              "model": "synthetic-model",
+              "approval_policy": "suggest",
+              "max_turns": 46,
+              "timeout_ms": 652000
+            },
+            "status": "idle",
+            "stats": {
+              "tasks_completed": 3,
+              "tasks_failed": 2,
+              "total_runs": 6,
+              "total_runtime_ms": 360000,
+              "tokens_used": 86349
+            },
+            "last_error": {
+              "message": "synthetic timeout",
+              "kind": "timeout",
+              "timestamp": "2025-01-01T00:02:45.596Z"
+            }
+          }
+        },
+        "importer": {
+          "outcome": "accepted"
+        }
+      },
+      "typed": {
+        "id": "agt_BneL5Al",
+        "name": "alpha",
+        "adapter": "claude",
+        "role": "Synthetic claude worker for generated fixtures.",
+        "config": {
+          "command": "synthetic-claude",
+          "model": "synthetic-model",
+          "approval_policy": "suggest",
+          "max_turns": 46,
+          "timeout_ms": 652000
+        },
+        "status": "idle",
+        "stats": {
+          "tasks_completed": 3,
+          "tasks_failed": 2,
+          "total_runs": 6,
+          "total_runtime_ms": 360000,
+          "tokens_used": 86349
+        },
+        "last_error": {
+          "message": "synthetic timeout",
+          "kind": "timeout",
+          "timestamp": "2025-01-01T00:02:45.596Z"
+        }
+      }
+    },
+    "fixtures/storage/generated/small/.orchestry/agents/agt_Nsf31rn.yml": {
+      "sha256": "e903be27a76e5524efbebc11f8a635689aaedb8ef98521e3afc6432d4cfb2fbb",
+      "bytes": 460,
+      "origin": "orch-1.0-file-backend: `cargo xtask fixture-gen` (spec R90, O10), seed 1; invented content written through the real 1.0 file stores",
+      "kind": "agent",
+      "readers": {
+        "shared": {
+          "outcome": "value",
+          "value": {
+            "id": "agt_Nsf31rn",
+            "name": "cedar",
+            "adapter": "opencode",
+            "role": "Synthetic opencode worker for generated fixtures.",
+            "config": {
+              "command": "synthetic-opencode",
+              "model": "synthetic-model",
+              "approval_policy": "manual",
+              "max_turns": 38,
+              "timeout_ms": 602000
+            },
+            "status": "idle",
+            "stats": {
+              "tasks_completed": 1,
+              "tasks_failed": 2,
+              "total_runs": 3,
+              "total_runtime_ms": 180000,
+              "tokens_used": 27834
+            },
+            "last_error": {
+              "message": "synthetic process crash",
+              "kind": "process_crash",
+              "timestamp": "2025-01-01T00:02:31.977Z"
+            }
+          }
+        },
+        "strict": {
+          "outcome": "value",
+          "value": {
+            "id": "agt_Nsf31rn",
+            "name": "cedar",
+            "adapter": "opencode",
+            "role": "Synthetic opencode worker for generated fixtures.",
+            "config": {
+              "command": "synthetic-opencode",
+              "model": "synthetic-model",
+              "approval_policy": "manual",
+              "max_turns": 38,
+              "timeout_ms": 602000
+            },
+            "status": "idle",
+            "stats": {
+              "tasks_completed": 1,
+              "tasks_failed": 2,
+              "total_runs": 3,
+              "total_runtime_ms": 180000,
+              "tokens_used": 27834
+            },
+            "last_error": {
+              "message": "synthetic process crash",
+              "kind": "process_crash",
+              "timestamp": "2025-01-01T00:02:31.977Z"
+            }
+          }
+        },
+        "organization": {
+          "outcome": "value",
+          "value": {
+            "id": "agt_Nsf31rn",
+            "name": "cedar",
+            "adapter": "opencode",
+            "role": "Synthetic opencode worker for generated fixtures.",
+            "config": {
+              "command": "synthetic-opencode",
+              "model": "synthetic-model",
+              "approval_policy": "manual",
+              "max_turns": 38,
+              "timeout_ms": 602000
+            },
+            "status": "idle",
+            "stats": {
+              "tasks_completed": 1,
+              "tasks_failed": 2,
+              "total_runs": 3,
+              "total_runtime_ms": 180000,
+              "tokens_used": 27834
+            },
+            "last_error": {
+              "message": "synthetic process crash",
+              "kind": "process_crash",
+              "timestamp": "2025-01-01T00:02:31.977Z"
+            }
+          }
+        },
+        "importer": {
+          "outcome": "accepted"
+        }
+      },
+      "typed": {
+        "id": "agt_Nsf31rn",
+        "name": "cedar",
+        "adapter": "opencode",
+        "role": "Synthetic opencode worker for generated fixtures.",
+        "config": {
+          "command": "synthetic-opencode",
+          "model": "synthetic-model",
+          "approval_policy": "manual",
+          "max_turns": 38,
+          "timeout_ms": 602000
+        },
+        "status": "idle",
+        "stats": {
+          "tasks_completed": 1,
+          "tasks_failed": 2,
+          "total_runs": 3,
+          "total_runtime_ms": 180000,
+          "tokens_used": 27834
+        },
+        "last_error": {
+          "message": "synthetic process crash",
+          "kind": "process_crash",
+          "timestamp": "2025-01-01T00:02:31.977Z"
+        }
+      }
+    },
+    "fixtures/storage/generated/small/.orchestry/agents/agt__AKo7jx.yml": {
+      "sha256": "2682345f7913618c843c88481437474ebfd4ded748d0d119acfffc961427940f",
+      "bytes": 341,
+      "origin": "orch-1.0-file-backend: `cargo xtask fixture-gen` (spec R90, O10), seed 1; invented content written through the real 1.0 file stores",
+      "kind": "agent",
+      "readers": {
+        "shared": {
+          "outcome": "value",
+          "value": {
+            "id": "agt__AKo7jx",
+            "name": "bravo",
+            "adapter": "codex",
+            "role": "Synthetic codex worker for generated fixtures.",
+            "config": {
+              "command": "synthetic-codex",
+              "model": "synthetic-model",
+              "approval_policy": "manual",
+              "max_turns": 10,
+              "timeout_ms": 902000
+            },
+            "status": "idle",
+            "stats": {
+              "tasks_completed": 1,
+              "tasks_failed": 0,
+              "total_runs": 1,
+              "total_runtime_ms": 60000,
+              "tokens_used": 14188
+            }
+          }
+        },
+        "strict": {
+          "outcome": "value",
+          "value": {
+            "id": "agt__AKo7jx",
+            "name": "bravo",
+            "adapter": "codex",
+            "role": "Synthetic codex worker for generated fixtures.",
+            "config": {
+              "command": "synthetic-codex",
+              "model": "synthetic-model",
+              "approval_policy": "manual",
+              "max_turns": 10,
+              "timeout_ms": 902000
+            },
+            "status": "idle",
+            "stats": {
+              "tasks_completed": 1,
+              "tasks_failed": 0,
+              "total_runs": 1,
+              "total_runtime_ms": 60000,
+              "tokens_used": 14188
+            }
+          }
+        },
+        "organization": {
+          "outcome": "value",
+          "value": {
+            "id": "agt__AKo7jx",
+            "name": "bravo",
+            "adapter": "codex",
+            "role": "Synthetic codex worker for generated fixtures.",
+            "config": {
+              "command": "synthetic-codex",
+              "model": "synthetic-model",
+              "approval_policy": "manual",
+              "max_turns": 10,
+              "timeout_ms": 902000
+            },
+            "status": "idle",
+            "stats": {
+              "tasks_completed": 1,
+              "tasks_failed": 0,
+              "total_runs": 1,
+              "total_runtime_ms": 60000,
+              "tokens_used": 14188
+            }
+          }
+        },
+        "importer": {
+          "outcome": "accepted"
+        }
+      },
+      "typed": {
+        "id": "agt__AKo7jx",
+        "name": "bravo",
+        "adapter": "codex",
+        "role": "Synthetic codex worker for generated fixtures.",
+        "config": {
+          "command": "synthetic-codex",
+          "model": "synthetic-model",
+          "approval_policy": "manual",
+          "max_turns": 10,
+          "timeout_ms": 902000
+        },
+        "status": "idle",
+        "stats": {
+          "tasks_completed": 1,
+          "tasks_failed": 0,
+          "total_runs": 1,
+          "total_runtime_ms": 60000,
+          "tokens_used": 14188
+        }
+      }
+    },
+    "fixtures/storage/generated/small/.orchestry/agents/agt_cXM1BY8.yml": {
+      "sha256": "217df5851c52384c98294c285be184571ad7f9ac74c847daeb41030375e3d3e9",
+      "bytes": 452,
+      "origin": "orch-1.0-file-backend: `cargo xtask fixture-gen` (spec R90, O10), seed 1; invented content written through the real 1.0 file stores",
+      "kind": "agent",
+      "readers": {
+        "shared": {
+          "outcome": "value",
+          "value": {
+            "id": "agt_cXM1BY8",
+            "name": "delta",
+            "adapter": "shell",
+            "role": "Synthetic shell worker for generated fixtures.",
+            "config": {
+              "command": "synthetic-shell",
+              "model": "synthetic-model",
+              "approval_policy": "manual",
+              "max_turns": 43,
+              "timeout_ms": 3314000
+            },
+            "status": "idle",
+            "stats": {
+              "tasks_completed": 2,
+              "tasks_failed": 3,
+              "total_runs": 5,
+              "total_runtime_ms": 300000,
+              "tokens_used": 63251
+            },
+            "last_error": {
+              "message": "synthetic process crash",
+              "kind": "process_crash",
+              "timestamp": "2025-01-01T00:02:17.917Z"
+            }
+          }
+        },
+        "strict": {
+          "outcome": "value",
+          "value": {
+            "id": "agt_cXM1BY8",
+            "name": "delta",
+            "adapter": "shell",
+            "role": "Synthetic shell worker for generated fixtures.",
+            "config": {
+              "command": "synthetic-shell",
+              "model": "synthetic-model",
+              "approval_policy": "manual",
+              "max_turns": 43,
+              "timeout_ms": 3314000
+            },
+            "status": "idle",
+            "stats": {
+              "tasks_completed": 2,
+              "tasks_failed": 3,
+              "total_runs": 5,
+              "total_runtime_ms": 300000,
+              "tokens_used": 63251
+            },
+            "last_error": {
+              "message": "synthetic process crash",
+              "kind": "process_crash",
+              "timestamp": "2025-01-01T00:02:17.917Z"
+            }
+          }
+        },
+        "organization": {
+          "outcome": "value",
+          "value": {
+            "id": "agt_cXM1BY8",
+            "name": "delta",
+            "adapter": "shell",
+            "role": "Synthetic shell worker for generated fixtures.",
+            "config": {
+              "command": "synthetic-shell",
+              "model": "synthetic-model",
+              "approval_policy": "manual",
+              "max_turns": 43,
+              "timeout_ms": 3314000
+            },
+            "status": "idle",
+            "stats": {
+              "tasks_completed": 2,
+              "tasks_failed": 3,
+              "total_runs": 5,
+              "total_runtime_ms": 300000,
+              "tokens_used": 63251
+            },
+            "last_error": {
+              "message": "synthetic process crash",
+              "kind": "process_crash",
+              "timestamp": "2025-01-01T00:02:17.917Z"
+            }
+          }
+        },
+        "importer": {
+          "outcome": "accepted"
+        }
+      },
+      "typed": {
+        "id": "agt_cXM1BY8",
+        "name": "delta",
+        "adapter": "shell",
+        "role": "Synthetic shell worker for generated fixtures.",
+        "config": {
+          "command": "synthetic-shell",
+          "model": "synthetic-model",
+          "approval_policy": "manual",
+          "max_turns": 43,
+          "timeout_ms": 3314000
+        },
+        "status": "idle",
+        "stats": {
+          "tasks_completed": 2,
+          "tasks_failed": 3,
+          "total_runs": 5,
+          "total_runtime_ms": 300000,
+          "tokens_used": 63251
+        },
+        "last_error": {
+          "message": "synthetic process crash",
+          "kind": "process_crash",
+          "timestamp": "2025-01-01T00:02:17.917Z"
+        }
+      }
+    },
+    "fixtures/storage/generated/small/.orchestry/config.yml": {
+      "sha256": "4a73388ec62d4323c749fee5b42907b85d12b8f35165daa93d4a8db5e33518e1",
+      "bytes": 514,
+      "origin": "orch-1.0-file-backend: `cargo xtask fixture-gen` (spec R90, O10), seed 1; invented content written through the real 1.0 file stores",
+      "kind": "config",
+      "readers": {
+        "shared": {
+          "outcome": "value",
+          "value": {
+            "project": {
+              "name": "synthetic-seed-1",
+              "description": "Generated by cargo xtask fixture-gen; invented content."
+            },
+            "defaults": {
+              "agent": {
+                "adapter": "claude",
+                "approval_policy": "auto",
+                "max_turns": 50,
+                "timeout_ms": 3600000,
+                "stall_timeout_ms": 600000,
+                "workspace_mode": "worktree",
+                "prompt_mode": "normal"
+              },
+              "task": {
+                "max_attempts": 3,
+                "priority": 3
+              }
+            },
+            "scheduling": {
+              "poll_interval_ms": 10000,
+              "max_concurrent_agents": 6,
+              "retry_base_delay_ms": 10000,
+              "retry_max_delay_ms": 300000
+            },
+            "x_synthetic": {
+              "note": "an unknown key, kept as written"
+            }
+          }
+        },
+        "strict": {
+          "outcome": "value",
+          "value": {
+            "project": {
+              "name": "synthetic-seed-1",
+              "description": "Generated by cargo xtask fixture-gen; invented content."
+            },
+            "defaults": {
+              "agent": {
+                "adapter": "claude",
+                "approval_policy": "auto",
+                "max_turns": 50,
+                "timeout_ms": 3600000,
+                "stall_timeout_ms": 600000,
+                "workspace_mode": "worktree",
+                "prompt_mode": "normal"
+              },
+              "task": {
+                "max_attempts": 3,
+                "priority": 3
+              }
+            },
+            "scheduling": {
+              "poll_interval_ms": 10000,
+              "max_concurrent_agents": 6,
+              "retry_base_delay_ms": 10000,
+              "retry_max_delay_ms": 300000
+            },
+            "x_synthetic": {
+              "note": "an unknown key, kept as written"
+            }
+          }
+        },
+        "organization": {
+          "outcome": "value",
+          "value": {
+            "project": {
+              "name": "synthetic-seed-1",
+              "description": "Generated by cargo xtask fixture-gen; invented content."
+            },
+            "defaults": {
+              "agent": {
+                "adapter": "claude",
+                "approval_policy": "auto",
+                "max_turns": 50,
+                "timeout_ms": 3600000,
+                "stall_timeout_ms": 600000,
+                "workspace_mode": "worktree",
+                "prompt_mode": "normal"
+              },
+              "task": {
+                "max_attempts": 3,
+                "priority": 3
+              }
+            },
+            "scheduling": {
+              "poll_interval_ms": 10000,
+              "max_concurrent_agents": 6,
+              "retry_base_delay_ms": 10000,
+              "retry_max_delay_ms": 300000
+            },
+            "x_synthetic": {
+              "note": "an unknown key, kept as written"
+            }
+          }
+        },
+        "importer": {
+          "outcome": "accepted"
+        }
+      },
+      "typed": null
+    },
+    "fixtures/storage/generated/small/.orchestry/goals/goal_4QPvvMS.yml": {
+      "sha256": "7b613bb13423d9ab999f7fa7b6928c69dc8d7dfa96fbc2a373f0014e9ce965ef",
+      "bytes": 177,
+      "origin": "orch-1.0-file-backend: `cargo xtask fixture-gen` (spec R90, O10), seed 1; invented content written through the real 1.0 file stores",
+      "kind": "goal",
+      "readers": {
+        "shared": {
+          "outcome": "value",
+          "value": {
+            "id": "goal_4QPvvMS",
+            "title": "Synthetic goal 2",
+            "description": "Invented goal number 2 for generated fixtures.",
+            "status": "paused",
+            "assignee": "agt__AKo7jx",
+            "created_at": "2025-01-01T00:00:17.529Z"
+          }
+        },
+        "strict": {
+          "outcome": "value",
+          "value": {
+            "id": "goal_4QPvvMS",
+            "title": "Synthetic goal 2",
+            "description": "Invented goal number 2 for generated fixtures.",
+            "status": "paused",
+            "assignee": "agt__AKo7jx",
+            "created_at": "2025-01-01T00:00:17.529Z"
+          }
+        },
+        "organization": {
+          "outcome": "value",
+          "value": {
+            "id": "goal_4QPvvMS",
+            "title": "Synthetic goal 2",
+            "description": "Invented goal number 2 for generated fixtures.",
+            "status": "paused",
+            "assignee": "agt__AKo7jx",
+            "created_at": "2025-01-01T00:00:17.529Z"
+          }
+        },
+        "importer": {
+          "outcome": "accepted"
+        }
+      },
+      "typed": {
+        "id": "goal_4QPvvMS",
+        "title": "Synthetic goal 2",
+        "description": "Invented goal number 2 for generated fixtures.",
+        "status": "paused",
+        "assignee": "agt__AKo7jx",
+        "created_at": "2025-01-01T00:00:17.529Z"
+      }
+    },
+    "fixtures/storage/generated/small/.orchestry/goals/goal_B4eWz60.yml": {
+      "sha256": "03607773559e43037f96a21626868df1b0a0f245b56a008b4016830bec20d4d0",
+      "bytes": 216,
+      "origin": "orch-1.0-file-backend: `cargo xtask fixture-gen` (spec R90, O10), seed 1; invented content written through the real 1.0 file stores",
+      "kind": "goal",
+      "readers": {
+        "shared": {
+          "outcome": "value",
+          "value": {
+            "id": "goal_B4eWz60",
+            "title": "Synthetic goal 1",
+            "description": "Invented goal number 1 for generated fixtures.",
+            "status": "active",
+            "assignee": "agt_BneL5Al",
+            "created_at": "2025-01-01T00:00:03.633Z",
+            "updated_at": "2025-01-01T00:00:08.633Z"
+          }
+        },
+        "strict": {
+          "outcome": "value",
+          "value": {
+            "id": "goal_B4eWz60",
+            "title": "Synthetic goal 1",
+            "description": "Invented goal number 1 for generated fixtures.",
+            "status": "active",
+            "assignee": "agt_BneL5Al",
+            "created_at": "2025-01-01T00:00:03.633Z",
+            "updated_at": "2025-01-01T00:00:08.633Z"
+          }
+        },
+        "organization": {
+          "outcome": "value",
+          "value": {
+            "id": "goal_B4eWz60",
+            "title": "Synthetic goal 1",
+            "description": "Invented goal number 1 for generated fixtures.",
+            "status": "active",
+            "assignee": "agt_BneL5Al",
+            "created_at": "2025-01-01T00:00:03.633Z",
+            "updated_at": "2025-01-01T00:00:08.633Z"
+          }
+        },
+        "importer": {
+          "outcome": "accepted"
+        }
+      },
+      "typed": {
+        "id": "goal_B4eWz60",
+        "title": "Synthetic goal 1",
+        "description": "Invented goal number 1 for generated fixtures.",
+        "status": "active",
+        "assignee": "agt_BneL5Al",
+        "created_at": "2025-01-01T00:00:03.633Z",
+        "updated_at": "2025-01-01T00:00:08.633Z"
+      }
+    },
+    "fixtures/storage/generated/small/.orchestry/tasks/tsk_-2wg0aj.yml": {
+      "sha256": "d64f249b7bf2aa326d74e6073194975b89d18ef9f0e65a1839686dfd804616a0",
+      "bytes": 303,
+      "origin": "orch-1.0-file-backend: `cargo xtask fixture-gen` (spec R90, O10), seed 1; invented content written through the real 1.0 file stores",
+      "kind": "task",
+      "readers": {
+        "shared": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_-2wg0aj",
+            "title": "Pack the steady bridge",
+            "description": "Invented work item 6; nothing here describes a real project.",
+            "status": "todo",
+            "priority": 2,
+            "labels": [
+              "chore"
+            ],
+            "depends_on": [],
+            "created_at": "2025-01-01T00:01:36.831Z",
+            "updated_at": "2025-01-01T00:01:36.831Z",
+            "attempts": 0,
+            "max_attempts": 3,
+            "goalId": "goal_B4eWz60"
+          }
+        },
+        "strict": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_-2wg0aj",
+            "title": "Pack the steady bridge",
+            "description": "Invented work item 6; nothing here describes a real project.",
+            "status": "todo",
+            "priority": 2,
+            "labels": [
+              "chore"
+            ],
+            "depends_on": [],
+            "created_at": "2025-01-01T00:01:36.831Z",
+            "updated_at": "2025-01-01T00:01:36.831Z",
+            "attempts": 0,
+            "max_attempts": 3,
+            "goalId": "goal_B4eWz60"
+          }
+        },
+        "organization": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_-2wg0aj",
+            "title": "Pack the steady bridge",
+            "description": "Invented work item 6; nothing here describes a real project.",
+            "status": "todo",
+            "priority": 2,
+            "labels": [
+              "chore"
+            ],
+            "depends_on": [],
+            "created_at": "2025-01-01T00:01:36.831Z",
+            "updated_at": "2025-01-01T00:01:36.831Z",
+            "attempts": 0,
+            "max_attempts": 3,
+            "goalId": "goal_B4eWz60"
+          }
+        },
+        "importer": {
+          "outcome": "accepted"
+        }
+      },
+      "typed": {
+        "id": "tsk_-2wg0aj",
+        "title": "Pack the steady bridge",
+        "description": "Invented work item 6; nothing here describes a real project.",
+        "status": "todo",
+        "priority": 2,
+        "labels": [
+          "chore"
+        ],
+        "depends_on": [],
+        "created_at": "2025-01-01T00:01:36.831Z",
+        "updated_at": "2025-01-01T00:01:36.831Z",
+        "attempts": 0,
+        "max_attempts": 3,
+        "goalId": "goal_B4eWz60"
+      }
+    },
+    "fixtures/storage/generated/small/.orchestry/tasks/tsk_-8biszr.yml": {
+      "sha256": "db2f76442731aaa160d6ad31d514e73ab63ff3aeee9f0b19eccbfeb79d07807c",
+      "bytes": 333,
+      "origin": "orch-1.0-file-backend: `cargo xtask fixture-gen` (spec R90, O10), seed 1; invented content written through the real 1.0 file stores",
+      "kind": "task",
+      "readers": {
+        "shared": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_-8biszr",
+            "title": "Tally the steady harbor",
+            "description": "Invented work item 1; nothing here describes a real project.",
+            "status": "done",
+            "priority": 4,
+            "assignee": "agt_Nsf31rn",
+            "labels": [
+              "synthetic"
+            ],
+            "depends_on": [],
+            "created_at": "2025-01-01T00:00:21.066Z",
+            "updated_at": "2025-01-01T00:00:38.083Z",
+            "attempts": 2,
+            "max_attempts": 3,
+            "attachments": [
+              "note.txt"
+            ]
+          }
+        },
+        "strict": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_-8biszr",
+            "title": "Tally the steady harbor",
+            "description": "Invented work item 1; nothing here describes a real project.",
+            "status": "done",
+            "priority": 4,
+            "assignee": "agt_Nsf31rn",
+            "labels": [
+              "synthetic"
+            ],
+            "depends_on": [],
+            "created_at": "2025-01-01T00:00:21.066Z",
+            "updated_at": "2025-01-01T00:00:38.083Z",
+            "attempts": 2,
+            "max_attempts": 3,
+            "attachments": [
+              "note.txt"
+            ]
+          }
+        },
+        "organization": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_-8biszr",
+            "title": "Tally the steady harbor",
+            "description": "Invented work item 1; nothing here describes a real project.",
+            "status": "done",
+            "priority": 4,
+            "assignee": "agt_Nsf31rn",
+            "labels": [
+              "synthetic"
+            ],
+            "depends_on": [],
+            "created_at": "2025-01-01T00:00:21.066Z",
+            "updated_at": "2025-01-01T00:00:38.083Z",
+            "attempts": 2,
+            "max_attempts": 3,
+            "attachments": [
+              "note.txt"
+            ]
+          }
+        },
+        "importer": {
+          "outcome": "accepted"
+        }
+      },
+      "typed": {
+        "id": "tsk_-8biszr",
+        "title": "Tally the steady harbor",
+        "description": "Invented work item 1; nothing here describes a real project.",
+        "status": "done",
+        "priority": 4,
+        "assignee": "agt_Nsf31rn",
+        "labels": [
+          "synthetic"
+        ],
+        "depends_on": [],
+        "created_at": "2025-01-01T00:00:21.066Z",
+        "updated_at": "2025-01-01T00:00:38.083Z",
+        "attempts": 2,
+        "max_attempts": 3,
+        "attachments": [
+          "note.txt"
+        ]
+      }
+    },
+    "fixtures/storage/generated/small/.orchestry/tasks/tsk_5XZAuwm.yml": {
+      "sha256": "b3c9df0ddd9ef5602cb16699c95747c546c5a13b5afa64c83d383372de566431",
+      "bytes": 307,
+      "origin": "orch-1.0-file-backend: `cargo xtask fixture-gen` (spec R90, O10), seed 1; invented content written through the real 1.0 file stores",
+      "kind": "task",
+      "readers": {
+        "shared": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_5XZAuwm",
+            "title": "Sort the quiet compass",
+            "description": "Invented work item 3; nothing here describes a real project.",
+            "status": "retrying",
+            "priority": 2,
+            "assignee": "agt_BneL5Al",
+            "labels": [
+              "docs"
+            ],
+            "depends_on": [],
+            "created_at": "2025-01-01T00:00:57.994Z",
+            "updated_at": "2025-01-01T00:01:09.835Z",
+            "attempts": 1,
+            "max_attempts": 3
+          }
+        },
+        "strict": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_5XZAuwm",
+            "title": "Sort the quiet compass",
+            "description": "Invented work item 3; nothing here describes a real project.",
+            "status": "retrying",
+            "priority": 2,
+            "assignee": "agt_BneL5Al",
+            "labels": [
+              "docs"
+            ],
+            "depends_on": [],
+            "created_at": "2025-01-01T00:00:57.994Z",
+            "updated_at": "2025-01-01T00:01:09.835Z",
+            "attempts": 1,
+            "max_attempts": 3
+          }
+        },
+        "organization": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_5XZAuwm",
+            "title": "Sort the quiet compass",
+            "description": "Invented work item 3; nothing here describes a real project.",
+            "status": "retrying",
+            "priority": 2,
+            "assignee": "agt_BneL5Al",
+            "labels": [
+              "docs"
+            ],
+            "depends_on": [],
+            "created_at": "2025-01-01T00:00:57.994Z",
+            "updated_at": "2025-01-01T00:01:09.835Z",
+            "attempts": 1,
+            "max_attempts": 3
+          }
+        },
+        "importer": {
+          "outcome": "accepted"
+        }
+      },
+      "typed": {
+        "id": "tsk_5XZAuwm",
+        "title": "Sort the quiet compass",
+        "description": "Invented work item 3; nothing here describes a real project.",
+        "status": "retrying",
+        "priority": 2,
+        "assignee": "agt_BneL5Al",
+        "labels": [
+          "docs"
+        ],
+        "depends_on": [],
+        "created_at": "2025-01-01T00:00:57.994Z",
+        "updated_at": "2025-01-01T00:01:09.835Z",
+        "attempts": 1,
+        "max_attempts": 3
+      }
+    },
+    "fixtures/storage/generated/small/.orchestry/tasks/tsk_7iefwwT.yml": {
+      "sha256": "b963345d3668d98f46444933d00ec82e772e20d12d6a9b60a0774bdce7303f22",
+      "bytes": 319,
+      "origin": "orch-1.0-file-backend: `cargo xtask fixture-gen` (spec R90, O10), seed 1; invented content written through the real 1.0 file stores",
+      "kind": "task",
+      "readers": {
+        "shared": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_7iefwwT",
+            "title": "Sort the hollow kettle",
+            "description": "Invented work item 2; nothing here describes a real project.",
+            "status": "failed",
+            "priority": 1,
+            "assignee": "agt_cXM1BY8",
+            "labels": [
+              "backend"
+            ],
+            "depends_on": [
+              "tsk_-8biszr"
+            ],
+            "created_at": "2025-01-01T00:00:38.083Z",
+            "updated_at": "2025-01-01T00:00:57.994Z",
+            "attempts": 2,
+            "max_attempts": 2
+          }
+        },
+        "strict": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_7iefwwT",
+            "title": "Sort the hollow kettle",
+            "description": "Invented work item 2; nothing here describes a real project.",
+            "status": "failed",
+            "priority": 1,
+            "assignee": "agt_cXM1BY8",
+            "labels": [
+              "backend"
+            ],
+            "depends_on": [
+              "tsk_-8biszr"
+            ],
+            "created_at": "2025-01-01T00:00:38.083Z",
+            "updated_at": "2025-01-01T00:00:57.994Z",
+            "attempts": 2,
+            "max_attempts": 2
+          }
+        },
+        "organization": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_7iefwwT",
+            "title": "Sort the hollow kettle",
+            "description": "Invented work item 2; nothing here describes a real project.",
+            "status": "failed",
+            "priority": 1,
+            "assignee": "agt_cXM1BY8",
+            "labels": [
+              "backend"
+            ],
+            "depends_on": [
+              "tsk_-8biszr"
+            ],
+            "created_at": "2025-01-01T00:00:38.083Z",
+            "updated_at": "2025-01-01T00:00:57.994Z",
+            "attempts": 2,
+            "max_attempts": 2
+          }
+        },
+        "importer": {
+          "outcome": "accepted"
+        }
+      },
+      "typed": {
+        "id": "tsk_7iefwwT",
+        "title": "Sort the hollow kettle",
+        "description": "Invented work item 2; nothing here describes a real project.",
+        "status": "failed",
+        "priority": 1,
+        "assignee": "agt_cXM1BY8",
+        "labels": [
+          "backend"
+        ],
+        "depends_on": [
+          "tsk_-8biszr"
+        ],
+        "created_at": "2025-01-01T00:00:38.083Z",
+        "updated_at": "2025-01-01T00:00:57.994Z",
+        "attempts": 2,
+        "max_attempts": 2
+      }
+    },
+    "fixtures/storage/generated/small/.orchestry/tasks/tsk_DG6Hjmw.yml": {
+      "sha256": "9053f7d7dcc93b6d9e7bab5338da6f8e2fe931eb12584bedc2c4f170deacdfe6",
+      "bytes": 328,
+      "origin": "orch-1.0-file-backend: `cargo xtask fixture-gen` (spec R90, O10), seed 1; invented content written through the real 1.0 file stores",
+      "kind": "task",
+      "readers": {
+        "shared": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_DG6Hjmw",
+            "title": "Weigh the hollow bridge",
+            "description": "Invented work item 10; nothing here describes a real project.",
+            "status": "failed",
+            "priority": 4,
+            "assignee": "agt_BneL5Al",
+            "labels": [
+              "docs"
+            ],
+            "depends_on": [],
+            "created_at": "2025-01-01T00:02:20.755Z",
+            "updated_at": "2025-01-01T00:02:45.596Z",
+            "attempts": 2,
+            "max_attempts": 2,
+            "goalId": "goal_4QPvvMS"
+          }
+        },
+        "strict": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_DG6Hjmw",
+            "title": "Weigh the hollow bridge",
+            "description": "Invented work item 10; nothing here describes a real project.",
+            "status": "failed",
+            "priority": 4,
+            "assignee": "agt_BneL5Al",
+            "labels": [
+              "docs"
+            ],
+            "depends_on": [],
+            "created_at": "2025-01-01T00:02:20.755Z",
+            "updated_at": "2025-01-01T00:02:45.596Z",
+            "attempts": 2,
+            "max_attempts": 2,
+            "goalId": "goal_4QPvvMS"
+          }
+        },
+        "organization": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_DG6Hjmw",
+            "title": "Weigh the hollow bridge",
+            "description": "Invented work item 10; nothing here describes a real project.",
+            "status": "failed",
+            "priority": 4,
+            "assignee": "agt_BneL5Al",
+            "labels": [
+              "docs"
+            ],
+            "depends_on": [],
+            "created_at": "2025-01-01T00:02:20.755Z",
+            "updated_at": "2025-01-01T00:02:45.596Z",
+            "attempts": 2,
+            "max_attempts": 2,
+            "goalId": "goal_4QPvvMS"
+          }
+        },
+        "importer": {
+          "outcome": "accepted"
+        }
+      },
+      "typed": {
+        "id": "tsk_DG6Hjmw",
+        "title": "Weigh the hollow bridge",
+        "description": "Invented work item 10; nothing here describes a real project.",
+        "status": "failed",
+        "priority": 4,
+        "assignee": "agt_BneL5Al",
+        "labels": [
+          "docs"
+        ],
+        "depends_on": [],
+        "created_at": "2025-01-01T00:02:20.755Z",
+        "updated_at": "2025-01-01T00:02:45.596Z",
+        "attempts": 2,
+        "max_attempts": 2,
+        "goalId": "goal_4QPvvMS"
+      }
+    },
+    "fixtures/storage/generated/small/.orchestry/tasks/tsk_O4T0dQu.yml": {
+      "sha256": "5ea88af290766a5fc450ee6903d46cf35267537b57272fbdfb8e7d2bbc3fc102",
+      "bytes": 341,
+      "origin": "orch-1.0-file-backend: `cargo xtask fixture-gen` (spec R90, O10), seed 1; invented content written through the real 1.0 file stores",
+      "kind": "task",
+      "readers": {
+        "shared": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_O4T0dQu",
+            "title": "Index the bright kettle",
+            "description": "Invented work item 9; nothing here describes a real project.",
+            "status": "done",
+            "priority": 1,
+            "assignee": "agt_cXM1BY8",
+            "labels": [
+              "synthetic"
+            ],
+            "depends_on": [
+              "tsk_uAetqJG"
+            ],
+            "created_at": "2025-01-01T00:02:04.699Z",
+            "updated_at": "2025-01-01T00:02:20.755Z",
+            "attempts": 2,
+            "max_attempts": 3,
+            "goalId": "goal_4QPvvMS"
+          }
+        },
+        "strict": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_O4T0dQu",
+            "title": "Index the bright kettle",
+            "description": "Invented work item 9; nothing here describes a real project.",
+            "status": "done",
+            "priority": 1,
+            "assignee": "agt_cXM1BY8",
+            "labels": [
+              "synthetic"
+            ],
+            "depends_on": [
+              "tsk_uAetqJG"
+            ],
+            "created_at": "2025-01-01T00:02:04.699Z",
+            "updated_at": "2025-01-01T00:02:20.755Z",
+            "attempts": 2,
+            "max_attempts": 3,
+            "goalId": "goal_4QPvvMS"
+          }
+        },
+        "organization": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_O4T0dQu",
+            "title": "Index the bright kettle",
+            "description": "Invented work item 9; nothing here describes a real project.",
+            "status": "done",
+            "priority": 1,
+            "assignee": "agt_cXM1BY8",
+            "labels": [
+              "synthetic"
+            ],
+            "depends_on": [
+              "tsk_uAetqJG"
+            ],
+            "created_at": "2025-01-01T00:02:04.699Z",
+            "updated_at": "2025-01-01T00:02:20.755Z",
+            "attempts": 2,
+            "max_attempts": 3,
+            "goalId": "goal_4QPvvMS"
+          }
+        },
+        "importer": {
+          "outcome": "accepted"
+        }
+      },
+      "typed": {
+        "id": "tsk_O4T0dQu",
+        "title": "Index the bright kettle",
+        "description": "Invented work item 9; nothing here describes a real project.",
+        "status": "done",
+        "priority": 1,
+        "assignee": "agt_cXM1BY8",
+        "labels": [
+          "synthetic"
+        ],
+        "depends_on": [
+          "tsk_uAetqJG"
+        ],
+        "created_at": "2025-01-01T00:02:04.699Z",
+        "updated_at": "2025-01-01T00:02:20.755Z",
+        "attempts": 2,
+        "max_attempts": 3,
+        "goalId": "goal_4QPvvMS"
+      }
+    },
+    "fixtures/storage/generated/small/.orchestry/tasks/tsk_lCRlmiI.yml": {
+      "sha256": "a7667eaa76513052e30861832ffdb36464da30fed839fe06395d61baf2f8975d",
+      "bytes": 329,
+      "origin": "orch-1.0-file-backend: `cargo xtask fixture-gen` (spec R90, O10), seed 1; invented content written through the real 1.0 file stores",
+      "kind": "task",
+      "readers": {
+        "shared": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_lCRlmiI",
+            "title": "Index the narrow meadow",
+            "description": "Invented work item 12; nothing here describes a real project.",
+            "status": "done",
+            "priority": 1,
+            "assignee": "agt_BneL5Al",
+            "labels": [
+              "backend"
+            ],
+            "depends_on": [],
+            "created_at": "2025-01-01T00:03:01.840Z",
+            "updated_at": "2025-01-01T00:03:16.632Z",
+            "attempts": 1,
+            "max_attempts": 3,
+            "goalId": "goal_B4eWz60"
+          }
+        },
+        "strict": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_lCRlmiI",
+            "title": "Index the narrow meadow",
+            "description": "Invented work item 12; nothing here describes a real project.",
+            "status": "done",
+            "priority": 1,
+            "assignee": "agt_BneL5Al",
+            "labels": [
+              "backend"
+            ],
+            "depends_on": [],
+            "created_at": "2025-01-01T00:03:01.840Z",
+            "updated_at": "2025-01-01T00:03:16.632Z",
+            "attempts": 1,
+            "max_attempts": 3,
+            "goalId": "goal_B4eWz60"
+          }
+        },
+        "organization": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_lCRlmiI",
+            "title": "Index the narrow meadow",
+            "description": "Invented work item 12; nothing here describes a real project.",
+            "status": "done",
+            "priority": 1,
+            "assignee": "agt_BneL5Al",
+            "labels": [
+              "backend"
+            ],
+            "depends_on": [],
+            "created_at": "2025-01-01T00:03:01.840Z",
+            "updated_at": "2025-01-01T00:03:16.632Z",
+            "attempts": 1,
+            "max_attempts": 3,
+            "goalId": "goal_B4eWz60"
+          }
+        },
+        "importer": {
+          "outcome": "accepted"
+        }
+      },
+      "typed": {
+        "id": "tsk_lCRlmiI",
+        "title": "Index the narrow meadow",
+        "description": "Invented work item 12; nothing here describes a real project.",
+        "status": "done",
+        "priority": 1,
+        "assignee": "agt_BneL5Al",
+        "labels": [
+          "backend"
+        ],
+        "depends_on": [],
+        "created_at": "2025-01-01T00:03:01.840Z",
+        "updated_at": "2025-01-01T00:03:16.632Z",
+        "attempts": 1,
+        "max_attempts": 3,
+        "goalId": "goal_B4eWz60"
+      }
+    },
+    "fixtures/storage/generated/small/.orchestry/tasks/tsk_qZF9Fuw.yml": {
+      "sha256": "7e1f1c08da70fdf46771b89d0bba6eed689d239c51ea38f509afa2cd26f7f41a",
+      "bytes": 337,
+      "origin": "orch-1.0-file-backend: `cargo xtask fixture-gen` (spec R90, O10), seed 1; invented content written through the real 1.0 file stores",
+      "kind": "task",
+      "readers": {
+        "shared": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_qZF9Fuw",
+            "title": "Trim the plain lantern",
+            "description": "Invented work item 5; nothing here describes a real project.",
+            "status": "cancelled",
+            "priority": 3,
+            "assignee": "agt_BneL5Al",
+            "labels": [
+              "frontend"
+            ],
+            "depends_on": [
+              "tsk_5XZAuwm",
+              "tsk_7iefwwT"
+            ],
+            "created_at": "2025-01-01T00:01:20.407Z",
+            "updated_at": "2025-01-01T00:01:36.831Z",
+            "attempts": 1,
+            "max_attempts": 3
+          }
+        },
+        "strict": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_qZF9Fuw",
+            "title": "Trim the plain lantern",
+            "description": "Invented work item 5; nothing here describes a real project.",
+            "status": "cancelled",
+            "priority": 3,
+            "assignee": "agt_BneL5Al",
+            "labels": [
+              "frontend"
+            ],
+            "depends_on": [
+              "tsk_5XZAuwm",
+              "tsk_7iefwwT"
+            ],
+            "created_at": "2025-01-01T00:01:20.407Z",
+            "updated_at": "2025-01-01T00:01:36.831Z",
+            "attempts": 1,
+            "max_attempts": 3
+          }
+        },
+        "organization": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_qZF9Fuw",
+            "title": "Trim the plain lantern",
+            "description": "Invented work item 5; nothing here describes a real project.",
+            "status": "cancelled",
+            "priority": 3,
+            "assignee": "agt_BneL5Al",
+            "labels": [
+              "frontend"
+            ],
+            "depends_on": [
+              "tsk_5XZAuwm",
+              "tsk_7iefwwT"
+            ],
+            "created_at": "2025-01-01T00:01:20.407Z",
+            "updated_at": "2025-01-01T00:01:36.831Z",
+            "attempts": 1,
+            "max_attempts": 3
+          }
+        },
+        "importer": {
+          "outcome": "accepted"
+        }
+      },
+      "typed": {
+        "id": "tsk_qZF9Fuw",
+        "title": "Trim the plain lantern",
+        "description": "Invented work item 5; nothing here describes a real project.",
+        "status": "cancelled",
+        "priority": 3,
+        "assignee": "agt_BneL5Al",
+        "labels": [
+          "frontend"
+        ],
+        "depends_on": [
+          "tsk_5XZAuwm",
+          "tsk_7iefwwT"
+        ],
+        "created_at": "2025-01-01T00:01:20.407Z",
+        "updated_at": "2025-01-01T00:01:36.831Z",
+        "attempts": 1,
+        "max_attempts": 3
+      }
+    },
+    "fixtures/storage/generated/small/.orchestry/tasks/tsk_t1ufLsm.yml": {
+      "sha256": "b7f8ac1b2529e9e3210154ed618283bdc126ca04494e609489f4568cd7fb7c8a",
+      "bytes": 308,
+      "origin": "orch-1.0-file-backend: `cargo xtask fixture-gen` (spec R90, O10), seed 1; invented content written through the real 1.0 file stores",
+      "kind": "task",
+      "readers": {
+        "shared": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_t1ufLsm",
+            "title": "Pack the hollow kettle",
+            "description": "Invented work item 8; nothing here describes a real project.",
+            "status": "done",
+            "priority": 3,
+            "assignee": "agt_BneL5Al",
+            "labels": [
+              "synthetic"
+            ],
+            "depends_on": [],
+            "created_at": "2025-01-01T00:01:51.153Z",
+            "updated_at": "2025-01-01T00:02:04.699Z",
+            "attempts": 1,
+            "max_attempts": 3
+          }
+        },
+        "strict": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_t1ufLsm",
+            "title": "Pack the hollow kettle",
+            "description": "Invented work item 8; nothing here describes a real project.",
+            "status": "done",
+            "priority": 3,
+            "assignee": "agt_BneL5Al",
+            "labels": [
+              "synthetic"
+            ],
+            "depends_on": [],
+            "created_at": "2025-01-01T00:01:51.153Z",
+            "updated_at": "2025-01-01T00:02:04.699Z",
+            "attempts": 1,
+            "max_attempts": 3
+          }
+        },
+        "organization": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_t1ufLsm",
+            "title": "Pack the hollow kettle",
+            "description": "Invented work item 8; nothing here describes a real project.",
+            "status": "done",
+            "priority": 3,
+            "assignee": "agt_BneL5Al",
+            "labels": [
+              "synthetic"
+            ],
+            "depends_on": [],
+            "created_at": "2025-01-01T00:01:51.153Z",
+            "updated_at": "2025-01-01T00:02:04.699Z",
+            "attempts": 1,
+            "max_attempts": 3
+          }
+        },
+        "importer": {
+          "outcome": "accepted"
+        }
+      },
+      "typed": {
+        "id": "tsk_t1ufLsm",
+        "title": "Pack the hollow kettle",
+        "description": "Invented work item 8; nothing here describes a real project.",
+        "status": "done",
+        "priority": 3,
+        "assignee": "agt_BneL5Al",
+        "labels": [
+          "synthetic"
+        ],
+        "depends_on": [],
+        "created_at": "2025-01-01T00:01:51.153Z",
+        "updated_at": "2025-01-01T00:02:04.699Z",
+        "attempts": 1,
+        "max_attempts": 3
+      }
+    },
+    "fixtures/storage/generated/small/.orchestry/tasks/tsk_ts6X2d2.yml": {
+      "sha256": "c5240c4913e3a9e2d9de4d2f58981b4b1ceae97a01a9d657472571ff1f85178c",
+      "bytes": 342,
+      "origin": "orch-1.0-file-backend: `cargo xtask fixture-gen` (spec R90, O10), seed 1; invented content written through the real 1.0 file stores",
+      "kind": "task",
+      "readers": {
+        "shared": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_ts6X2d2",
+            "title": "Pack the hollow meadow",
+            "description": "Invented work item 11; nothing here describes a real project.",
+            "status": "review",
+            "priority": 1,
+            "assignee": "agt_BneL5Al",
+            "labels": [
+              "frontend"
+            ],
+            "depends_on": [
+              "tsk_-2wg0aj"
+            ],
+            "created_at": "2025-01-01T00:02:45.596Z",
+            "updated_at": "2025-01-01T00:03:01.840Z",
+            "attempts": 1,
+            "max_attempts": 3,
+            "goalId": "goal_4QPvvMS"
+          }
+        },
+        "strict": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_ts6X2d2",
+            "title": "Pack the hollow meadow",
+            "description": "Invented work item 11; nothing here describes a real project.",
+            "status": "review",
+            "priority": 1,
+            "assignee": "agt_BneL5Al",
+            "labels": [
+              "frontend"
+            ],
+            "depends_on": [
+              "tsk_-2wg0aj"
+            ],
+            "created_at": "2025-01-01T00:02:45.596Z",
+            "updated_at": "2025-01-01T00:03:01.840Z",
+            "attempts": 1,
+            "max_attempts": 3,
+            "goalId": "goal_4QPvvMS"
+          }
+        },
+        "organization": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_ts6X2d2",
+            "title": "Pack the hollow meadow",
+            "description": "Invented work item 11; nothing here describes a real project.",
+            "status": "review",
+            "priority": 1,
+            "assignee": "agt_BneL5Al",
+            "labels": [
+              "frontend"
+            ],
+            "depends_on": [
+              "tsk_-2wg0aj"
+            ],
+            "created_at": "2025-01-01T00:02:45.596Z",
+            "updated_at": "2025-01-01T00:03:01.840Z",
+            "attempts": 1,
+            "max_attempts": 3,
+            "goalId": "goal_4QPvvMS"
+          }
+        },
+        "importer": {
+          "outcome": "accepted"
+        }
+      },
+      "typed": {
+        "id": "tsk_ts6X2d2",
+        "title": "Pack the hollow meadow",
+        "description": "Invented work item 11; nothing here describes a real project.",
+        "status": "review",
+        "priority": 1,
+        "assignee": "agt_BneL5Al",
+        "labels": [
+          "frontend"
+        ],
+        "depends_on": [
+          "tsk_-2wg0aj"
+        ],
+        "created_at": "2025-01-01T00:02:45.596Z",
+        "updated_at": "2025-01-01T00:03:01.840Z",
+        "attempts": 1,
+        "max_attempts": 3,
+        "goalId": "goal_4QPvvMS"
+      }
+    },
+    "fixtures/storage/generated/small/.orchestry/tasks/tsk_uAetqJG.yml": {
+      "sha256": "087a8b9d35de078bd61fbb783f96d1fc7b28400391019940e1a67742f819388d",
+      "bytes": 327,
+      "origin": "orch-1.0-file-backend: `cargo xtask fixture-gen` (spec R90, O10), seed 1; invented content written through the real 1.0 file stores",
+      "kind": "task",
+      "readers": {
+        "shared": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_uAetqJG",
+            "title": "Polish the bright meadow",
+            "description": "Invented work item 7; nothing here describes a real project.",
+            "status": "done",
+            "priority": 3,
+            "assignee": "agt__AKo7jx",
+            "labels": [
+              "chore"
+            ],
+            "depends_on": [],
+            "created_at": "2025-01-01T00:01:40.192Z",
+            "updated_at": "2025-01-01T00:01:51.153Z",
+            "attempts": 1,
+            "max_attempts": 3,
+            "goalId": "goal_B4eWz60"
+          }
+        },
+        "strict": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_uAetqJG",
+            "title": "Polish the bright meadow",
+            "description": "Invented work item 7; nothing here describes a real project.",
+            "status": "done",
+            "priority": 3,
+            "assignee": "agt__AKo7jx",
+            "labels": [
+              "chore"
+            ],
+            "depends_on": [],
+            "created_at": "2025-01-01T00:01:40.192Z",
+            "updated_at": "2025-01-01T00:01:51.153Z",
+            "attempts": 1,
+            "max_attempts": 3,
+            "goalId": "goal_B4eWz60"
+          }
+        },
+        "organization": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_uAetqJG",
+            "title": "Polish the bright meadow",
+            "description": "Invented work item 7; nothing here describes a real project.",
+            "status": "done",
+            "priority": 3,
+            "assignee": "agt__AKo7jx",
+            "labels": [
+              "chore"
+            ],
+            "depends_on": [],
+            "created_at": "2025-01-01T00:01:40.192Z",
+            "updated_at": "2025-01-01T00:01:51.153Z",
+            "attempts": 1,
+            "max_attempts": 3,
+            "goalId": "goal_B4eWz60"
+          }
+        },
+        "importer": {
+          "outcome": "accepted"
+        }
+      },
+      "typed": {
+        "id": "tsk_uAetqJG",
+        "title": "Polish the bright meadow",
+        "description": "Invented work item 7; nothing here describes a real project.",
+        "status": "done",
+        "priority": 3,
+        "assignee": "agt__AKo7jx",
+        "labels": [
+          "chore"
+        ],
+        "depends_on": [],
+        "created_at": "2025-01-01T00:01:40.192Z",
+        "updated_at": "2025-01-01T00:01:51.153Z",
+        "attempts": 1,
+        "max_attempts": 3,
+        "goalId": "goal_B4eWz60"
+      }
+    },
+    "fixtures/storage/generated/small/.orchestry/tasks/tsk_vRHqQcA.yml": {
+      "sha256": "14ccab7fedb8d9c0fb6b41168f5647a8b105c7cb918040a696ffc746ccd01b23",
+      "bytes": 332,
+      "origin": "orch-1.0-file-backend: `cargo xtask fixture-gen` (spec R90, O10), seed 1; invented content written through the real 1.0 file stores",
+      "kind": "task",
+      "readers": {
+        "shared": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_vRHqQcA",
+            "title": "Weigh the quiet orchard",
+            "description": "Invented work item 4; nothing here describes a real project.",
+            "status": "review",
+            "priority": 3,
+            "assignee": "agt_cXM1BY8",
+            "labels": [
+              "synthetic"
+            ],
+            "depends_on": [],
+            "created_at": "2025-01-01T00:01:09.835Z",
+            "updated_at": "2025-01-01T00:01:20.407Z",
+            "attempts": 1,
+            "max_attempts": 3,
+            "goalId": "goal_4QPvvMS"
+          }
+        },
+        "strict": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_vRHqQcA",
+            "title": "Weigh the quiet orchard",
+            "description": "Invented work item 4; nothing here describes a real project.",
+            "status": "review",
+            "priority": 3,
+            "assignee": "agt_cXM1BY8",
+            "labels": [
+              "synthetic"
+            ],
+            "depends_on": [],
+            "created_at": "2025-01-01T00:01:09.835Z",
+            "updated_at": "2025-01-01T00:01:20.407Z",
+            "attempts": 1,
+            "max_attempts": 3,
+            "goalId": "goal_4QPvvMS"
+          }
+        },
+        "organization": {
+          "outcome": "value",
+          "value": {
+            "id": "tsk_vRHqQcA",
+            "title": "Weigh the quiet orchard",
+            "description": "Invented work item 4; nothing here describes a real project.",
+            "status": "review",
+            "priority": 3,
+            "assignee": "agt_cXM1BY8",
+            "labels": [
+              "synthetic"
+            ],
+            "depends_on": [],
+            "created_at": "2025-01-01T00:01:09.835Z",
+            "updated_at": "2025-01-01T00:01:20.407Z",
+            "attempts": 1,
+            "max_attempts": 3,
+            "goalId": "goal_4QPvvMS"
+          }
+        },
+        "importer": {
+          "outcome": "accepted"
+        }
+      },
+      "typed": {
+        "id": "tsk_vRHqQcA",
+        "title": "Weigh the quiet orchard",
+        "description": "Invented work item 4; nothing here describes a real project.",
+        "status": "review",
+        "priority": 3,
+        "assignee": "agt_cXM1BY8",
+        "labels": [
+          "synthetic"
+        ],
+        "depends_on": [],
+        "created_at": "2025-01-01T00:01:09.835Z",
+        "updated_at": "2025-01-01T00:01:20.407Z",
+        "attempts": 1,
+        "max_attempts": 3,
+        "goalId": "goal_4QPvvMS"
+      }
+    },
+    "fixtures/storage/generated/small/.orchestry/teams/team_CGVprCM.yml": {
+      "sha256": "8deca2316812c4b3f9a154aca8f9c59abc50b7cf57840a3e7edfa727079ea081",
+      "bytes": 616,
+      "origin": "orch-1.0-file-backend: `cargo xtask fixture-gen` (spec R90, O10), seed 1; invented content written through the real 1.0 file stores",
+      "kind": "team",
+      "readers": {
+        "shared": {
+          "outcome": "value",
+          "value": {
+            "id": "team_CGVprCM",
+            "name": "synthetic-team",
+            "description": "Invented team.",
+            "status": "active",
+            "members": [
+              {
+                "agent_id": "agt_BneL5Al",
+                "role": "lead",
+                "joined_at": "2025-01-01T00:03:23.781Z"
+              },
+              {
+                "agent_id": "agt__AKo7jx",
+                "role": "member",
+                "joined_at": "2025-01-01T00:03:23.781Z"
+              },
+              {
+                "agent_id": "agt_Nsf31rn",
+                "role": "member",
+                "joined_at": "2025-01-01T00:03:23.781Z"
+              },
+              {
+                "agent_id": "agt_cXM1BY8",
+                "role": "member",
+                "joined_at": "2025-01-01T00:03:23.781Z"
+              }
+            ],
+            "task_pool": [
+              "tsk_-8biszr",
+              "tsk_7iefwwT",
+              "tsk_5XZAuwm"
+            ],
+            "lead_agent_id": "agt_BneL5Al",
+            "created_at": "2025-01-01T00:03:23.781Z",
+            "updated_at": "2025-01-01T00:03:23.781Z",
+            "config": {
+              "auto_claim": true,
+              "message_ttl_ms": 86400000
+            }
+          }
+        },
+        "strict": {
+          "outcome": "value",
+          "value": {
+            "id": "team_CGVprCM",
+            "name": "synthetic-team",
+            "description": "Invented team.",
+            "status": "active",
+            "members": [
+              {
+                "agent_id": "agt_BneL5Al",
+                "role": "lead",
+                "joined_at": "2025-01-01T00:03:23.781Z"
+              },
+              {
+                "agent_id": "agt__AKo7jx",
+                "role": "member",
+                "joined_at": "2025-01-01T00:03:23.781Z"
+              },
+              {
+                "agent_id": "agt_Nsf31rn",
+                "role": "member",
+                "joined_at": "2025-01-01T00:03:23.781Z"
+              },
+              {
+                "agent_id": "agt_cXM1BY8",
+                "role": "member",
+                "joined_at": "2025-01-01T00:03:23.781Z"
+              }
+            ],
+            "task_pool": [
+              "tsk_-8biszr",
+              "tsk_7iefwwT",
+              "tsk_5XZAuwm"
+            ],
+            "lead_agent_id": "agt_BneL5Al",
+            "created_at": "2025-01-01T00:03:23.781Z",
+            "updated_at": "2025-01-01T00:03:23.781Z",
+            "config": {
+              "auto_claim": true,
+              "message_ttl_ms": 86400000
+            }
+          }
+        },
+        "organization": {
+          "outcome": "value",
+          "value": {
+            "id": "team_CGVprCM",
+            "name": "synthetic-team",
+            "description": "Invented team.",
+            "status": "active",
+            "members": [
+              {
+                "agent_id": "agt_BneL5Al",
+                "role": "lead",
+                "joined_at": "2025-01-01T00:03:23.781Z"
+              },
+              {
+                "agent_id": "agt__AKo7jx",
+                "role": "member",
+                "joined_at": "2025-01-01T00:03:23.781Z"
+              },
+              {
+                "agent_id": "agt_Nsf31rn",
+                "role": "member",
+                "joined_at": "2025-01-01T00:03:23.781Z"
+              },
+              {
+                "agent_id": "agt_cXM1BY8",
+                "role": "member",
+                "joined_at": "2025-01-01T00:03:23.781Z"
+              }
+            ],
+            "task_pool": [
+              "tsk_-8biszr",
+              "tsk_7iefwwT",
+              "tsk_5XZAuwm"
+            ],
+            "lead_agent_id": "agt_BneL5Al",
+            "created_at": "2025-01-01T00:03:23.781Z",
+            "updated_at": "2025-01-01T00:03:23.781Z",
+            "config": {
+              "auto_claim": true,
+              "message_ttl_ms": 86400000
+            }
+          }
+        },
+        "importer": {
+          "outcome": "accepted"
+        }
+      },
+      "typed": {
+        "id": "team_CGVprCM",
+        "name": "synthetic-team",
+        "description": "Invented team.",
+        "status": "active",
+        "members": [
+          {
+            "agent_id": "agt_BneL5Al",
+            "role": "lead",
+            "joined_at": "2025-01-01T00:03:23.781Z"
+          },
+          {
+            "agent_id": "agt__AKo7jx",
+            "role": "member",
+            "joined_at": "2025-01-01T00:03:23.781Z"
+          },
+          {
+            "agent_id": "agt_Nsf31rn",
+            "role": "member",
+            "joined_at": "2025-01-01T00:03:23.781Z"
+          },
+          {
+            "agent_id": "agt_cXM1BY8",
+            "role": "member",
+            "joined_at": "2025-01-01T00:03:23.781Z"
+          }
+        ],
+        "task_pool": [
+          "tsk_-8biszr",
+          "tsk_7iefwwT",
+          "tsk_5XZAuwm"
+        ],
+        "lead_agent_id": "agt_BneL5Al",
+        "created_at": "2025-01-01T00:03:23.781Z",
+        "updated_at": "2025-01-01T00:03:23.781Z",
+        "config": {
+          "auto_claim": true,
+          "message_ttl_ms": 86400000
+        }
+      }
+    }
+  },
+  "trees": {
+    "fixtures/storage/generated/small": {
+      "counts": {
+        "tasks": 12,
+        "agents": 4,
+        "goals": 2,
+        "teams": 1
+      },
+      "run_cap": 6,
+      "legacy_config_bytes": 58,
+      "preapproval_requires_confirmation": false,
+      "refusals": [],
+      "refusals_more": 0
+    }
+  }
+}
