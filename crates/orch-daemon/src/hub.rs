@@ -1027,14 +1027,91 @@ mod tests {
             "idle controller over 5s: messages={} tasks={} remote={} all={} resyncs={resyncs}",
             counts[0], counts[1], counts[2], counts[3]
         );
-        assert_eq!((counts[0], counts[1], resyncs), (0, 0, 0));
-        assert!(
-            (4..=6).contains(&counts[2]),
-            "expected about 1Hz Remote heartbeat"
-        );
-        assert_eq!(counts[2], counts[3]);
+        if let Err(why) = idle_heartbeat_verdict(counts, resyncs) {
+            panic!("{why}");
+        }
         runtime.shutdown().await;
         worker_runtime.shutdown().await;
+    }
+
+    /// Remote heartbeats an idle controller may publish inside the five-second sample.
+    ///
+    /// The peer link polls once a second but only acts on its 250 ms tick, so a healthy
+    /// heartbeat lands every 1.25 s: with the sample anchored at one, exactly four fall in
+    /// five seconds. A lower bound of four therefore had no room for a single late poll, and a
+    /// loaded host delays polls (hosted runs saw publications at 0, 2.058 and 3.671 s, #481).
+    /// Three tolerates one late beat; two or fewer is a link that has stalled or slowed past
+    /// 2.5 s, and more than six is a publisher that ignores its one-second floor.
+    const IDLE_HEARTBEATS: std::ops::RangeInclusive<usize> = 3..=6;
+
+    /// The verdict on one idle-controller sample: `counts` are the events seen by the
+    /// messages, tasks, remote and all-stores subscriptions.
+    fn idle_heartbeat_verdict(counts: [usize; 4], resyncs: usize) -> Result<(), String> {
+        if (counts[0], counts[1], resyncs) != (0, 0, 0) {
+            return Err(format!(
+                "idle controller changed another store: messages={} tasks={} resyncs={resyncs}",
+                counts[0], counts[1]
+            ));
+        }
+        if !IDLE_HEARTBEATS.contains(&counts[2]) {
+            return Err(format!(
+                "expected about 1Hz Remote heartbeat ({IDLE_HEARTBEATS:?}), saw {}",
+                counts[2]
+            ));
+        }
+        if counts[2] != counts[3] {
+            return Err(format!(
+                "the remote and all-stores subscriptions disagree: {} vs {}",
+                counts[2], counts[3]
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn idle_heartbeat_verdict_accepts_the_nominal_cadence() {
+        for remote in [4, 5] {
+            assert_eq!(idle_heartbeat_verdict([0, 0, remote, remote], 0), Ok(()));
+        }
+    }
+
+    /// The hosted failure of #481: publications at 0, 2.058 and 3.671 s, the fourth only at
+    /// 5.591 s, outside the window.
+    #[test]
+    fn idle_heartbeat_verdict_accepts_one_late_heartbeat() {
+        assert_eq!(idle_heartbeat_verdict([0, 0, 3, 3], 0), Ok(()));
+    }
+
+    #[test]
+    fn idle_heartbeat_verdict_refuses_a_stalled_publisher() {
+        // Only the anchoring publication: nothing after it.
+        assert!(idle_heartbeat_verdict([0, 0, 1, 1], 0).is_err());
+        assert!(idle_heartbeat_verdict([0, 0, 0, 0], 0).is_err());
+    }
+
+    #[test]
+    fn idle_heartbeat_verdict_refuses_a_slow_publisher() {
+        // One beat every 2.5 s: the anchor and one more.
+        assert!(idle_heartbeat_verdict([0, 0, 2, 2], 0).is_err());
+    }
+
+    #[test]
+    fn idle_heartbeat_verdict_refuses_a_fast_publisher() {
+        // One beat every 250 ms, and one just over the ceiling.
+        assert!(idle_heartbeat_verdict([0, 0, 20, 20], 0).is_err());
+        assert!(idle_heartbeat_verdict([0, 0, 7, 7], 0).is_err());
+    }
+
+    #[test]
+    fn idle_heartbeat_verdict_refuses_a_change_in_another_store() {
+        assert!(idle_heartbeat_verdict([1, 0, 4, 4], 0).is_err());
+        assert!(idle_heartbeat_verdict([0, 1, 4, 4], 0).is_err());
+        assert!(idle_heartbeat_verdict([0, 0, 4, 4], 1).is_err());
+    }
+
+    #[test]
+    fn idle_heartbeat_verdict_refuses_subscriptions_that_disagree() {
+        assert!(idle_heartbeat_verdict([0, 0, 4, 5], 0).is_err());
     }
 
     #[tokio::test]
