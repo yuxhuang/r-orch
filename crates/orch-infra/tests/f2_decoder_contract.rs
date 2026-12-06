@@ -1113,12 +1113,23 @@ async fn a_tag_budget_refusal_names_the_tag_budget() {
 }
 
 #[tokio::test]
-async fn a_leading_bom_is_skipped_and_the_document_reads_as_without_it_on_every_path() {
-    // The baseline skips the BOM for a one-key document and misreports every other as
-    // "more than one document" (a libyaml quirk), and the importer fails a task with one.
+async fn a_leading_bom_is_one_column_of_the_first_line_on_every_path() {
+    // 1.0 reads the mark as one column of the first line: a block collection that opens there
+    // and continues at column 0 dedents and is refused, and `---` after the mark is no marker.
+    // Every path refuses these as 1.0 does.
     for text in ["a: 1\nb: 2\n", "- 1\n- 2\n", "---\na: 1\nb: 2\n"] {
+        let bom = [contract::BOM, text.as_bytes()].concat();
+        assert!(serde_yaml_ng::from_slice::<serde_yaml_ng::Value>(&bom).is_err());
+        for path in ALL_PATHS {
+            let out = run(path, &bom).await;
+            assert!(!out.accepted, "{text:?} {path:?}: {out:?}");
+        }
+    }
+    // The mark alone on its line reads as without the mark.
+    for text in ["\na: 1\nb: 2\n", "\n---\na: 1\nb: 2\n"] {
         let plain = run(Path3::Strict, text.as_bytes()).await.value.unwrap();
         let bom = [contract::BOM, text.as_bytes()].concat();
+        assert!(serde_yaml_ng::from_slice::<serde_yaml_ng::Value>(&bom).is_ok());
         for path in [Path3::Shared, Path3::Strict] {
             let out = run(path, &bom).await;
             assert!(
@@ -1127,7 +1138,10 @@ async fn a_leading_bom_is_skipped_and_the_document_reads_as_without_it_on_every_
             );
         }
     }
-    let task = [contract::BOM, BASE.as_bytes()].concat();
+    let refused = [contract::BOM, BASE.as_bytes()].concat();
+    let imp = run(Path3::Importer, &refused).await;
+    assert!(!imp.accepted, "{imp:?}");
+    let task = [contract::BOM, b"\n", BASE.as_bytes()].concat();
     let imp = run(Path3::Importer, &task).await;
     assert!(imp.accepted, "{imp:?}");
 }
@@ -1174,5 +1188,32 @@ async fn expanded_scalar_bytes_are_utf8_bytes_not_characters_on_the_shared_and_s
         assert!(run(path, at.as_bytes()).await.accepted, "at {path:?}");
         let out = run(path, over.as_bytes()).await;
         assert!(!out.accepted, "over {path:?}: {out:?}");
+    }
+}
+
+#[tokio::test]
+async fn newline_only_writer_tasks_preserve_values_on_every_reader() {
+    let mut template = writer_tasks().remove(0).1;
+    template.id = "tsk_a".into();
+    for text in ["\n", "\n\n", "\n\n\n"] {
+        for title in [false, true] {
+            let mut task = template.clone();
+            if title {
+                task.title = text.into();
+            } else {
+                task.description = text.into();
+            }
+            let bytes = written(&task).await;
+            let legacy: Task = serde_yaml_ng::from_slice(&bytes).unwrap();
+            assert_eq!(legacy, task);
+            for path in [Path3::Shared, Path3::Strict] {
+                let found = run(path, &bytes).await;
+                assert!(found.accepted, "{path:?} {text:?}: {found:?}");
+                let back: Task = serde_json::from_value(found.value.unwrap()).unwrap();
+                assert_eq!(back, task, "{path:?} {text:?}");
+            }
+            let found = importer(&bytes, "tasks/tsk_a.yml").await;
+            assert!(found.accepted, "{text:?} title={title}: {found:?}");
+        }
     }
 }

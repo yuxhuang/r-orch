@@ -217,3 +217,115 @@ async fn the_byte_limit_counts_the_original_bytes_of_a_nel_document() {
     let over = importer_refusal(text.as_bytes()).await.unwrap();
     assert_eq!(over.0, "bytes");
 }
+
+#[tokio::test]
+async fn newline_only_writer_fields_pass_whole_source_preflight() {
+    use orch_infra::storage::fs_utils::{read_yaml, write_yaml};
+    for text in ["\n", "\n\n", "\n\n\n"] {
+        for title in [false, true] {
+            let mut task: orch_domain::task::Task =
+                serde_yaml_ng::from_str(&task_yaml("t")).unwrap();
+            if title {
+                task.title = text.into();
+            } else {
+                task.description = text.into();
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("task.yml");
+            write_yaml(&path, &task).await.unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            let old: orch_domain::task::Task = serde_yaml_ng::from_slice(&bytes).unwrap();
+            let shared: orch_domain::task::Task = read_yaml(&path).await.unwrap().unwrap();
+            assert_eq!(old, task);
+            assert_eq!(shared, task);
+            assert_eq!(
+                importer_refusal(&bytes).await,
+                None,
+                "{text:?} title={title}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn anchored_and_alias_keys_obey_full_token_boundaries_in_preflight() {
+    for n in 1019..=1026 {
+        let name = "a".repeat(n);
+        for key in [
+            format!("{{&x {name}: 1}}"),
+            format!("{{&x '{name}': 1}}"),
+            format!("{{? &x {name} : 1}}"),
+            format!("{{&x é{name}: 1}}"),
+        ] {
+            let text = format!("{}extra: {key}\n", task_yaml("t"));
+            let old = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&text);
+            let refusal = importer_refusal(text.as_bytes()).await;
+            assert_eq!(refusal.is_none(), old.is_ok(), "n={n} {key}");
+            if let Some((rule, limit, observed, detail)) = refusal {
+                assert_eq!((rule.as_str(), limit, observed), ("implicit_key", 0, 1));
+                assert!(!detail.contains(&name));
+            }
+        }
+        for explicit in ["", "? "] {
+            let text = format!(
+                "{}extra: &{name} key\nother: {{{explicit}*{name} : 1}}\n",
+                task_yaml("t")
+            );
+            let old = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&text);
+            assert_eq!(
+                importer_refusal(text.as_bytes()).await.is_none(),
+                old.is_ok(),
+                "alias {n} {explicit}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn malformed_generated_layouts_refuse_before_typed_preflight() {
+    for (suffix, expected) in [
+        (": private-marker\n", "implicit_key"),
+        ("z: { : private-marker}\n", "implicit_key"),
+        ("z: [private-marker:, c]\n", "parse"),
+        ("z:\n  - \tprivate-marker\n", "parse"),
+        ("z: |\n  \tprivate-marker\n", "parse"),
+        ("z: x\n\t# private-marker\n", "parse"),
+    ] {
+        let text = format!("{}{suffix}", task_yaml("t"));
+        assert!(serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&text).is_err());
+        let (found, limit, observed, detail) = importer_refusal(text.as_bytes()).await.unwrap();
+        // Whole-source preflight maps parse/type failures to `unreadable`
+        // and omits budget fields; shape-specific refusals retain them.
+        let expected = if expected == "parse" {
+            ("unreadable", 0, 0)
+        } else {
+            (expected, 0, 1)
+        };
+        assert_eq!((found.as_str(), limit, observed), expected, "{text:?}");
+        assert!(!detail.contains("private-marker"), "{detail}");
+    }
+    for suffix in [
+        "?\n: value\n",
+        "z: ['colon:', c]\n",
+        "z: [x: , c]\n",
+        "z: |2\n  \tcontent\n",
+        "z: x\n \t\n",
+        "z: &x\t\n",
+    ] {
+        let text = format!("{}{suffix}", task_yaml("t"));
+        assert!(serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&text).is_ok());
+        assert!(passes_the_yaml_rules(&text).await, "{text:?}");
+    }
+}
+
+#[tokio::test]
+async fn synthetic_pair_collection_values_pass_whole_source_preflight() {
+    for value in ["[é]", "{é: [b]}", "[[é]]"] {
+        for pairs in [128, 256, 512] {
+            let sequence = format!("[{}]", format!("? k: {value},").repeat(pairs));
+            let text = format!("{}z: {sequence}\n", task_yaml("t"));
+            assert!(serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&text).is_ok());
+            assert_eq!(importer_refusal(text.as_bytes()).await, None);
+        }
+    }
+}
