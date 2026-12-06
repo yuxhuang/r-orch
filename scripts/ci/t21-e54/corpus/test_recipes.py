@@ -8,9 +8,11 @@ No Rust, network, clock or private input is used; every document comes from the 
 E54_SOURCE_REPO names one; without it that class is skipped, loudly.
 """
 import ast
+import datetime
 import hashlib
 import importlib
 import json
+import lzma
 import os
 from pathlib import Path
 import re
@@ -92,8 +94,8 @@ class Privacy(unittest.TestCase):
                 self.assertEqual(bad, [])
 
     def test_no_recipe_source_or_pinned_row_holds_a_machine_path(self):
-        files = [*RECIPES.glob('*.py'), RECIPES / 'rust_source_pins.tsv', HERE / 'family_identities.tsv', HERE / 'controls.tsv',
-                 HERE / 'README.md']
+        files = [*RECIPES.glob('*.py'), RECIPES / 'rust_source_pins.tsv', RECIPES / 'tail_docs.tsv', HERE / 'family_identities.tsv',
+                 HERE / 'controls.tsv', HERE / 'README.md']
         for path in files:
             with self.subTest(path=path.name):
                 self.assertIsNone(PRIVATE.search(path.read_bytes()))
@@ -177,7 +179,8 @@ class SharedDocuments(unittest.TestCase):
                          (177, 7747))
 
     def test_the_documents_e48_shares_with_core_lib_and_e47_leave_2174_of_which_infra_lib_yields_32_first(self):
-        # The capture assigns 2,142 to e48: infra_lib (slice 3b of this series, which orders after e48) yields 32 of the 2,174.
+        # The capture assigns 2,142 to e48: infra_lib is published in a later slice than e48 but precedes it in the complete
+        # generator's family order (core_lib, e47, infra_lib, e48, f2, tail), so it yields 32 of the 2,174 first.
         shared = self.ids('core_lib') | self.ids('e47')
         self.assertEqual((len(self.ids('e48') & shared), len(self.ids('e48') - shared)), (502, 2174))
 
@@ -1239,6 +1242,317 @@ class Controls(unittest.TestCase):
                 if not moved <= tested[row[1]]:
                     stray.append(row[0])
         self.assertEqual(stray, [])
+
+
+US = '\x1f'
+SLOT_CLASSES = {'U': 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'l': 'abcdefghijklmnopqrstuvwxyz', 'd': '0123456789', 'x': '0123456789abcdef'}
+
+
+def tail_templates():
+    """The (template, slots) pairs of tail_templates.jsonl.xz, read here and not through tail.py."""
+    text = lzma.decompress((RECIPES / 'tail_templates.jsonl.xz').read_bytes()).decode('utf-8')
+    return [(record['t'], record['s']) for record in map(json.loads, text.split('\n')[:-1])]
+
+
+def tail_rows():
+    """(template index, seed) of each row of tail_docs.tsv."""
+    return [tuple(map(int, line.split('\t'))) for line in (RECIPES / 'tail_docs.tsv').read_text(encoding='utf-8').split('\n')[:-1]]
+
+
+def slot_problems(template, slots, text):
+    """What is wrong with a rendered document, judged only from the template's text and each slot's declared shape.
+
+    Walks the document against the template: the text between slots must be there unchanged, every token must have the
+    length and the character classes of its shape (a shape letter U, l, d or x is a class; any other shape character is kept
+    as it is), a digit-run token never starts with 0, a stamp is a well-formed instant, and a slot used twice is rendered
+    the same both times. Returns (problems, {slot: token}).
+    """
+    problems, tokens, pos = [], {}, 0
+    parts = template.split(US)
+    for position, part in enumerate(parts):
+        if position % 2 == 0:
+            if not text.startswith(part, pos):
+                return problems + ['the text between slots changed at offset %d' % pos], tokens
+            pos += len(part)
+            continue
+        index = int(part)
+        kind, shape = slots[index].split(':', 1)
+        if kind == 'T':
+            _rank, frac = shape.split(':')
+            width = 20 + (int(frac) + 1 if int(frac) else 0)
+            token = text[pos:pos + width]
+            pattern = r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d' + (r'\.\d{%d}' % int(frac) if int(frac) else '') + 'Z'
+            if not re.fullmatch(pattern, token):
+                problems.append('slot %d: %r is not a stamp with %s fraction digits' % (index, token, frac))
+        else:
+            token = text[pos:pos + len(shape)]
+            for char, got in zip(shape, token):
+                if char in SLOT_CLASSES:
+                    if got not in SLOT_CLASSES[char]:
+                        problems.append('slot %d: %r is not of class %s' % (index, got, char))
+                elif got != char:
+                    problems.append('slot %d: %r is not the literal %r' % (index, got, char))
+            if len(token) != len(shape):
+                problems.append('slot %d: token %r is shorter than shape %r' % (index, token, shape))
+            if kind == 'N' and token[:1] == '0':
+                problems.append('slot %d: a digit run starts with 0' % index)
+        if tokens.setdefault(index, token) != token:
+            problems.append('slot %d is rendered two ways' % index)
+        pos += len(token)
+    if pos != len(text):
+        problems.append('%d characters follow the last part of the template' % (len(text) - pos))
+    return problems, tokens
+
+
+class TailRender(unittest.TestCase):
+    """_tail_render.py against vectors worked out from its documented rules, not copied from a document."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tail_render = importlib.import_module('_tail_render')
+
+    def test_a_shape_takes_one_character_per_letter_from_the_sha256_stream_of_seed_slot_and_block_zero(self):
+        # sha256(b'7/2/0') starts with the bytes 160, 145, 135, 171, 27 ...; 160 % 26 = 4 is E, 145 % 26 = 15 is p,
+        # 135 % 10 = 5 is 1 ... : U maps a byte to A-Z, l to a-z, d to 0-9, x to a hex digit, and a - _ / . stay as written.
+        self.assertEqual(self.tail_render.token('I:Ulldd-_x/.', 7, 2), 'Epf17-_b/.')
+
+    def test_a_shape_longer_than_one_digest_goes_on_with_the_stream_of_the_next_block(self):
+        # 32 bytes per block: characters 33 to 40 come from sha256(b'7/2/1'), so the 40 letters are not a repeat of the first 32.
+        token = self.tail_render.token('I:' + 'U' * 40, 7, 2)
+        self.assertEqual(token, 'EPFPBQQJGBFYUINMQFZLZUQRXGSKYYANQLNHKIDB')
+        self.assertNotEqual(token[32:], token[:8])
+
+    def test_a_uuid_shape_is_lower_case_hex_with_its_dashes_in_place(self):
+        self.assertEqual(self.tail_render.token('U:xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx', 1234, 0),
+                         '2e18f9e3-9323-44e5-2018-085d7038e211')
+
+    def test_a_digit_run_that_would_start_with_zero_starts_with_one_plus_that_digit_mod_nine(self):
+        # sha256(b'99/3/0') starts 110, 53, 100, 136, 55: the digits 0, 3, 0, 6, 5; the leading 0 becomes 1 + 0 % 9 = 1.
+        self.assertEqual(self.tail_render.token('N:ddddd', 99, 3), '13065')
+
+    def test_a_digit_run_never_starts_with_zero_and_keeps_its_length_for_any_seed_and_slot(self):
+        for seed in range(300):
+            for slot in range(3):
+                token = self.tail_render.token('N:dddd', seed, slot)
+                self.assertTrue(re.fullmatch(r'[1-9]\d{3}', token), (seed, slot, token))
+
+    def test_a_stamp_is_the_epoch_of_2025_plus_a_seeded_offset_and_sixty_seconds_per_rank_with_its_fraction(self):
+        # n = first four bytes of sha256(b'5/ts') = 695115163; n % 20,000,000 = 15,115,163 s after 2025-01-01T00:00:00,
+        # which is 2025-06-24T22:39:23; one rank later is a minute later; (n >> 3) % 1000 = 395 are the milliseconds.
+        self.assertEqual((self.tail_render.token('T:0:0', 5, 0), self.tail_render.token('T:1:3', 5, 0)),
+                         ('2025-06-24T22:39:23Z', '2025-06-24T22:40:23.395Z'))
+
+    def test_a_stamp_ignores_its_slot_number_so_two_slots_of_one_rank_are_the_same_instant(self):
+        self.assertEqual({self.tail_render.token('T:2:3', 5, slot) for slot in range(6)}, {'2025-06-24T22:41:23.395Z'})
+
+    def test_an_unknown_slot_kind_is_refused_instead_of_rendered_as_text(self):
+        with self.assertRaises(ValueError):
+            self.tail_render.token('Q:ddd', 0, 0)
+
+    def test_the_same_slot_is_the_same_token_and_a_different_slot_or_seed_is_another_one(self):
+        tokens = {(seed, slot): self.tail_render.token('I:' + 'l' * 12, seed, slot) for seed in range(4) for slot in range(4)}
+        self.assertEqual(len(set(tokens.values())), 16)
+        self.assertEqual(tokens[(2, 3)], self.tail_render.token('I:' + 'l' * 12, 2, 3))
+
+    def test_render_puts_each_slot_back_between_its_literal_text_and_encodes_the_document_as_utf_8(self):
+        template = 'caf\u00e9 ' + US + '0' + US + ' / ' + US + '1' + US + ' / ' + US + '0' + US + ' \u2713'
+        got = self.tail_render.render(template, ['I:Ulldd-_x/.', 'N:ddddd'], 7)
+        first = self.tail_render.token('I:Ulldd-_x/.', 7, 0)
+        second = self.tail_render.token('N:ddddd', 7, 1)
+        self.assertEqual(got, ('caf\u00e9 %s / %s / %s \u2713' % (first, second, first)).encode('utf-8'))
+
+    def test_a_template_without_a_slot_renders_to_its_own_bytes_whatever_the_seed(self):
+        template = 'id: tsk_1\ntitle: caf\u00e9\n'
+        self.assertEqual({self.tail_render.render(template, [], seed) for seed in (0, 1, 2658)}, {template.encode('utf-8')})
+
+
+class TailTemplates(unittest.TestCase):
+    """The shipped templates and rows, read without tail.py."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.templates = tail_templates()
+        cls.rows = tail_rows()
+
+    def test_there_are_2510_templates_and_2658_rows_of_which_582_use_a_template_without_a_slot(self):
+        slotless = {i for i, (text, _slots) in enumerate(self.templates) if US not in text}
+        self.assertEqual((len(self.templates), len(self.rows), len(slotless), sum(1 for index, _seed in self.rows if index in slotless)),
+                         (2510, 2658, 582, 582))
+
+    def test_the_slots_of_all_templates_are_3016_identifiers_706_paths_201_uuids_187_digit_runs_3175_stamps_and_one_file_name(self):
+        kinds = {}
+        for _text, slots in self.templates:
+            for slot in slots:
+                kinds[slot[0]] = kinds.get(slot[0], 0) + 1
+        self.assertEqual(kinds, {'I': 3016, 'P': 706, 'U': 201, 'N': 187, 'T': 3175, 'R': 1})
+
+    def test_row_n_has_seed_n_so_a_seed_names_its_document(self):
+        self.assertEqual([seed for _index, seed in self.rows], list(range(2658)))
+
+    def test_every_row_names_a_template_and_every_template_is_used_by_a_row(self):
+        used = {index for index, _seed in self.rows}
+        self.assertEqual((min(used), max(used), len(used)), (0, len(self.templates) - 1, len(self.templates)))
+
+    def test_every_template_alternates_literal_text_and_slot_numbers_that_are_exactly_the_slots_it_declares(self):
+        bad = []
+        for index, (text, slots) in enumerate(self.templates):
+            parts = text.split(US)
+            if len(parts) % 2 == 0 or not all(p.isdigit() for p in parts[1::2]) or {int(p) for p in parts[1::2]} != set(range(len(slots))):
+                bad.append(index)
+        self.assertEqual(bad, [])
+
+    def test_a_slot_shape_holds_only_class_letters_and_the_punctuation_of_a_path_so_no_original_character_is_kept(self):
+        # A shape character that is not a class letter is written into the document as it is. An identifier, a file
+        # name or a path may keep - _ . / and the wildcard *; a uuid keeps its dashes; a digit run, nothing; no letter or
+        # digit of an original token can be named by a shape.
+        allowed = {'I': set('Uld-_'), 'R': set('Ul.'), 'P': set('Uld-_./*'), 'U': set('x-'), 'N': set('d')}
+        bad = [(kind, shape) for _text, slots in self.templates for kind, shape in (s.split(':', 1) for s in slots)
+               if kind != 'T' and not set(shape) <= allowed[kind]]
+        self.assertEqual(bad, [])
+
+    def test_a_stamp_slot_names_a_rank_and_no_instant(self):
+        stamps = {slot for _text, slots in self.templates for slot in slots if slot[0] == 'T'}
+        self.assertTrue(all(re.fullmatch(r'T:\d+:[03]', s) for s in stamps), sorted(stamps)[:5])
+
+    def test_the_template_text_holds_no_machine_path_and_no_private_citation(self):
+        text = '\n'.join(template for template, _slots in self.templates)
+        self.assertEqual((PRIVATE.search(text.encode('utf-8')), Provenance.PRIVATE_CITATION.search(text)), (None, None))
+
+
+class TailDocuments(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.templates = tail_templates()
+        cls.rows = tail_rows()
+        cls.docs = run('tail')
+
+    def test_tail_yields_one_document_per_row_in_row_order_labelled_by_the_seed(self):
+        self.assertEqual([label for label, _data in self.docs], ['tail#%d' % seed for _index, seed in self.rows])
+
+    def test_the_document_of_a_row_is_its_template_rendered_with_the_seed_of_that_row(self):
+        render = importlib.import_module('_tail_render').render
+        wrong = [seed for (index, seed), (_label, data) in zip(self.rows, self.docs) if data != render(*self.templates[index], seed)]
+        self.assertEqual(wrong, [])
+
+    def test_every_document_is_its_template_with_each_slot_replaced_by_a_token_of_the_declared_length_and_classes(self):
+        bad = {}
+        for (index, seed), (_label, data) in zip(self.rows, self.docs):
+            template, slots = self.templates[index]
+            problems, _tokens = slot_problems(template, slots, data.decode('utf-8'))
+            if problems:
+                bad[seed] = problems[:2]
+        self.assertEqual(bad, {})
+
+    def test_a_document_of_a_template_without_slots_is_that_template_byte_for_byte(self):
+        mismatched = [seed for (index, seed), (_label, data) in zip(self.rows, self.docs)
+                      if US not in self.templates[index][0] and data != self.templates[index][0].encode('utf-8')]
+        self.assertEqual(mismatched, [])
+
+    def test_every_document_is_valid_utf_8_with_no_slot_delimiter_left_in_it(self):
+        undecodable = []
+        for label, data in self.docs:
+            try:
+                data.decode('utf-8')
+            except UnicodeDecodeError:
+                undecodable.append(label)
+        self.assertEqual((undecodable, [label for label, data in self.docs if US.encode() in data]), ([], []))
+
+    def test_slots_of_one_document_that_share_a_rank_and_fraction_are_one_instant_and_each_rank_is_a_minute_later(self):
+        bad = []
+        for (index, seed), (_label, data) in zip(self.rows, self.docs):
+            template, slots = self.templates[index]
+            _problems, tokens = slot_problems(template, slots, data.decode('utf-8'))
+            by_rank = {}
+            for slot, token in tokens.items():
+                kind, shape = slots[slot].split(':', 1)
+                if kind == 'T' and shape.endswith(':3'):
+                    by_rank.setdefault(int(shape.split(':')[0]), set()).add(token)
+            if any(len(stamps) != 1 for stamps in by_rank.values()):
+                bad.append((seed, 'two instants of one rank'))
+                continue
+            when = {rank: datetime.datetime.strptime(next(iter(stamps))[:19], '%Y-%m-%dT%H:%M:%S') for rank, stamps in by_rank.items()}
+            first = min(when, default=None)
+            if any(when[rank] - when[first] != datetime.timedelta(seconds=60 * (rank - first)) for rank in when):
+                bad.append((seed, 'ranks are not a minute apart'))
+        self.assertEqual(bad, [])
+
+    def test_distinct_identifier_slots_of_one_document_get_distinct_tokens(self):
+        checked, same = 0, []
+        for (index, seed), (_label, data) in zip(self.rows, self.docs):
+            template, slots = self.templates[index]
+            _problems, tokens = slot_problems(template, slots, data.decode('utf-8'))
+            long = [tokens[i] for i, slot in enumerate(slots) if slot.startswith('I:') and len(slot) >= 2 + 7]
+            checked += len(long)
+            if len(set(long)) != len(long):
+                same.append(seed)
+        self.assertEqual((same, checked > 1000), ([], True))
+
+    def test_tail_yields_no_document_that_an_earlier_family_yields_and_all_2658_of_its_documents_differ(self):
+        ids = lambda family: {hashlib.sha256(data).hexdigest() for _label, data in run(family)}
+        earlier = ids('core_lib') | ids('e47') | ids('infra_lib') | ids('e48') | ids('f2')
+        self.assertEqual((len(ids('tail')), len(ids('tail') & earlier)), (2658, 0))
+
+
+class TailIsolation(unittest.TestCase):
+    """tail reads nothing but its own directory: not the checkout around it, the clock, the environment or the hash seed."""
+
+    CODE = ('import hashlib, sys\nsys.path.insert(0, sys.argv[1])\nimport tail\n'
+            'docs = list(tail.generate())\n'
+            'ids = sorted({hashlib.sha256(d).hexdigest() for _l, d in docs})\n'
+            'ordered = hashlib.sha256("".join(l + chr(0) + hashlib.sha256(d).hexdigest() + chr(10) for l, d in docs).encode())\n'
+            'print(len(docs), len(ids), hashlib.sha256("".join(i + chr(10) for i in ids).encode()).hexdigest(), ordered.hexdigest())\n')
+
+    def generate_in(self, recipes, cwd, env):
+        done = subprocess.run([sys.executable, '-B', '-s', '-c', self.CODE, str(recipes)], cwd=cwd, env=env,
+                              capture_output=True, text=True, check=False)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        outputs, documents, identity, ordered = done.stdout.split()
+        return int(outputs), int(documents), identity, ordered
+
+    @staticmethod
+    def here():
+        docs = run('tail')
+        ordered = hashlib.sha256(''.join('%s\0%s\n' % (label, hashlib.sha256(data).hexdigest()) for label, data in docs).encode())
+        return (*pinned()['tail'], ordered.hexdigest())
+
+    def test_the_identity_and_the_order_are_the_same_under_different_hash_seeds_time_zones_and_locales(self):
+        with tempfile.TemporaryDirectory() as cwd:
+            seen = {self.generate_in(RECIPES, cwd, {'PATH': os.environ.get('PATH', ''), 'PYTHONHASHSEED': seed, 'TZ': tz,
+                                                    'LC_ALL': locale, 'HOME': cwd})
+                    for seed, tz, locale in (('0', 'UTC', 'C'), ('1', 'Pacific/Auckland', 'C.UTF-8'), ('31337', 'America/St_Johns', 'C'))}
+        self.assertEqual(seen, {self.here()})
+
+    def test_the_identity_and_the_order_are_the_same_from_a_copy_of_the_recipes_directory_alone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            copy = Path(tmp) / 'recipes'
+            shutil.copytree(RECIPES, copy, ignore=shutil.ignore_patterns('__pycache__'))
+            seen = self.generate_in(copy, tmp, {'PATH': os.environ.get('PATH', ''), 'HOME': tmp})
+        self.assertEqual(seen, self.here())
+
+    def test_a_changed_seed_in_the_row_file_changes_the_identity_so_the_family_really_reads_its_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            copy = Path(tmp) / 'recipes'
+            shutil.copytree(RECIPES, copy, ignore=shutil.ignore_patterns('__pycache__'))
+            rows = (copy / 'tail_docs.tsv').read_text(encoding='utf-8').split('\n')
+            rows[0] = '0\t99999'
+            (copy / 'tail_docs.tsv').write_text('\n'.join(rows), encoding='utf-8')
+            seen = self.generate_in(copy, tmp, {'PATH': os.environ.get('PATH', ''), 'HOME': tmp})
+        self.assertNotEqual(seen[2], pinned()['tail'][2])
+
+
+class TailProvenance(unittest.TestCase):
+    def test_tail_has_no_rust_pin_row_and_its_header_names_no_rust_file_because_no_public_generator_exists(self):
+        header = header_of(RECIPES / 'tail.py') + header_of(RECIPES / '_tail_render.py')
+        self.assertEqual(([r for r in pin_rows() if r['recipe'] in ('tail', '_tail_render')], re.findall(r'crates/\S+\.rs', header)), ([], []))
+
+    def test_the_two_tail_modules_import_nothing_but_the_standard_library_and_each_other(self):
+        allowed = {'datetime', 'hashlib', 'json', 'lzma', 'pathlib', '_tail_render'}
+        for name in ('tail.py', '_tail_render.py'):
+            with self.subTest(module=name):
+                tree = ast.parse((RECIPES / name).read_text(encoding='utf-8'))
+                imported = {a.name.split('.')[0] for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
+                imported |= {n.module.split('.')[0] for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)}
+                self.assertEqual(imported - allowed, set())
 
 
 def header_of(path):

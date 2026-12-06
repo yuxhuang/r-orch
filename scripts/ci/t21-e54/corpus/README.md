@@ -4,7 +4,8 @@ The E54 replay feeds the YAML readers a fixed set of documents and compares what
 expected rows. This directory holds the generators for those documents, so the corpus is built from public bytes
 instead of being shipped as a capture. It is landed in slices, each independently checkable; this one carries
 the generator conventions, the recipe families `core_lib`, `e47`, `e48`, `infra_lib` and `f2`, which stack on one another,
-and the explicit-limit rows `controls.tsv`.
+the explicit-limit rows `controls.tsv`, and `tail`, the engine-fixture family that no public generator can reproduce
+(templates, their rows and the renderer; the source audit of its retained text is the next slice, see "Tail").
 
 ## Layout
 
@@ -12,6 +13,9 @@ and the explicit-limit rows `controls.tsv`.
 |---|---|
 | `recipes/<family>.py` | one module per family; `generate()` yields `(label, document-bytes)` deterministically |
 | `recipes/rust_source_pins.tsv` | one row per (recipe, Rust file): where the public source of a port lives, by git blob id |
+| `recipes/tail_templates.jsonl.xz` | xz-compressed JSON lines, one per `tail` template: `t` the document text with slots, `s` the shape of each slot |
+| `recipes/tail_docs.tsv` | one row per `tail` document: template index and seed (the seed is the row number from 0) |
+| `recipes/_tail_render.py` | turns (template, seed) into the document bytes; private to `tail` |
 | `controls.tsv` | the 284 explicit-limit rows that follow the default rows of the plans: key, document SHA-256, entry, variant, parameters |
 | `family_identities.tsv` | one row per family: `family`, `outputs` (documents yielded), `documents` (distinct), `identity` |
 | `fixtures/` | 95 verbatim copies of tracked public YAML files and `INDEX.tsv` (name, SHA-256, `<path>@<ref>`) |
@@ -32,6 +36,7 @@ it reads like the Rust test it ports.
 | `e48` | 3,323 | 2,676 | `e48_line_separators.rs` (rows `e48`) |
 | `infra_lib` | 46,175 | 45,729 | the `orch-infra` library tests: the seeded 40,000-round matrix, the line-break matrices, the 1.0-writer shapes, import preflight, anchors, org templates (rows `infra_lib`) |
 | `f2` | 563 | 530 | the `orch-infra` reader tests: `f2_parity_readers`, `f2_decoder_contract`, the E50 BOM matrix, `source_budget`, import preflight and index recovery (rows `f2`) |
+| `tail` | 2,658 | 2,658 | none: engine, daemon, CLI and peer test files whose bytes no public generator reproduces (see "Tail") |
 
 `e47` and `e48` also use two private modules, `_e48_writer.py` (the repository's own task-file writer, from
 `fs_utils.rs` and `task.rs`) and `_e48_libyaml.py` (the emitter that `serde_yaml_ng::to_string` drives). `infra_lib`
@@ -39,21 +44,23 @@ uses a third, `_infra_emit.py`: a wider port of the same emitter (block sequence
 `serde_yaml_ng` infers for a string that would read back as a number, a bool or null) with the repository's writer on top
 (rows `_infra_emit`); `f2.py` carries its own copy of that writer. They are Python ports of third-party code and are listed in `THIRD-PARTY-NOTICES.md`.
 
-No module reads a clock, the environment or the network. `e47` and `e48` import only the private helper modules above and the
-standard library; `infra_lib` also reads the verbatim copies in `fixtures/` (the 27 authored `a-team` agent definitions that
+No module reads a clock, the environment or the network. `tail` reads `tail_templates.jsonl.xz` and `tail_docs.tsv` beside its
+recipe, and nothing else. `e47` and `e48` import only the private helper modules above and the standard library; `infra_lib` also reads the verbatim copies in `fixtures/` (the 27 authored `a-team` agent definitions that
 build the organization-template bundle) and no other file.
 
 ### Documents more than one family yields
 
 A document is one document whatever family yields it, and the capture assigned each to the first family that yielded
 it. `e47` yields 177 documents that `core_lib` yields; `e48` yields 502 that `core_lib` and `e47` yield. That leaves
-7,747 documents first yielded by `e47`, and 2,174 by `e48`. The capture assigns 2,142 to `e48`: `infra_lib`, which orders
-after `e48`, yields 32 of those 2,174 first. `infra_lib` itself yields 195 documents that `core_lib` yields and 309 more
+7,747 documents first yielded by `e47`, and 2,174 by `e48`. The capture assigns 2,142 to `e48`: `infra_lib`, which is published in a
+later slice than `e48` but precedes it in the complete generator's family order (`core_lib`, `e47`, `infra_lib`, `e48`, `f2`,
+`tail`), yields 32 of those 2,174 first. `infra_lib` itself yields 195 documents that `core_lib` yields and 309 more
 that `e47` yields, which leaves the 45,225 of its 45,729 distinct documents that the capture assigned to it.
 `f2` (the last family of this slice) yields 41 documents of earlier families (25 `core_lib`, 14 `infra_lib`, 2 `e48`) and 489 of its
 own; the capture assigns 487 of those to `f2`, and the other two (the 1 MiB + 1 byte `import_preflight_compat` and `source_budget`
-cases) are named by no plan row, so `generate.py` will count and drop them. `test_recipes.py` pins the shared counts
-(`SharedDocuments`, `F2SharedDocuments`).
+cases) are named by no plan row, so `generate.py` will count and drop them. `tail` shares no document with an earlier family:
+the capture assigns all 2,658 to it. `test_recipes.py` pins the shared counts (`SharedDocuments`, `F2SharedDocuments`,
+`TailDocuments`).
 
 `f2` is the one family that reads a file outside this directory: the `import_index_reference` cases are the tracked task files
 of `fixtures/storage/index-recovery` (and the `storage-v1` trees they point at) in the checkout it runs in, as the Rust test
@@ -96,6 +103,36 @@ E54_SOURCE_REPO=<path of a clone of the public repository> python3 -I scripts/ci
 
 `RustSources` then reads each row from that clone: the blob must be the blob at the cited path in the cited commit, and
 every listed item must be defined in it. Without the variable that class is skipped and the run says so.
+
+## Tail: the documents no public generator can reproduce
+
+The engine, daemon, CLI and peer tests write small agent, task, team, goal, config and peer-list files whose bytes carry
+machine paths, clock timestamps, random identifiers, process ids, measured run times, ephemeral ports and uuids. 2,658
+documents are of this kind. `recipes/tail_templates.jsonl.xz` holds each as a template in which every such token is a
+numbered slot (U+001F, the slot number, U+001F) with only a *shape*: one class letter per character (`U` upper case,
+`l` lower case, `d` digit, `x` lower-case hex digit) and the punctuation of a path or name (`-`, `_`, `.`, `/`, `*`) as it is,
+never the original characters. A digit run keeps its length and never starts with 0. A stamp keeps a rank (the order of a
+document's instants, one minute apart) and the number of fraction digits. `tail_docs.tsv` gives (template, seed), and
+`recipes/_tail_render.py` turns them into the document: every character of a token is a function of (seed, slot) only, so
+equal slots of one document are equal and a document is a pure function of (template, seed). Rendered tokens have the length
+and character classes of the token they stand for, so line and column positions, byte limits and YAML structure do not move.
+582 documents use a template without a slot: they are the deterministic fixtures of those tests, unchanged. The other 2,076
+are replaced; the capture's identity of each is therefore not the identity of the rendered document, and the frozen expected
+rows of those documents are re-keyed by a later slice.
+
+`TailTemplates`, `TailDocuments`, `TailRender` and `TailIsolation` in `test_recipes.py` check, without `tail.py`, that the
+rows and templates are consistent (2,510 templates, all used, slot numbers exactly the declared slots, shapes that can keep no
+letter or digit of an original token), that every document is its template with tokens of the declared length and classes
+(an independent walk of the template against the document), the renderer against hand-derived vectors of its documented
+rules, the stamp order, that no document of an earlier family is also a `tail` document, and that the order and identity do
+not depend on the hash seed, the time zone, the locale or the files around the recipes directory.
+
+**What this slice does not show.** The text between slots is retained, so it is the part that has to be public. A
+positive audit of every retained fragment against a pinned public commit (`audit_tail.py`, `recipes/tail_sources.tsv`,
+`recipes/tail_template_sources.tsv` and `recipes/tail_source_pins.tsv`) is the next slice; this slice carries no such proof,
+and the docstring of `tail.py` names those files. Until that slice is in, a reviewer cannot check from this tree alone that no
+retained byte is private, and the two slices land together. The tests here fail on a machine path or a private citation in a
+template, not on every private word.
 
 ## Public fixture copies
 
