@@ -27,7 +27,9 @@ named at the event that carries it, so a raw LS or PS the correction cannot read
 is not reported. One that comes before it is reported as `line_break` by the shared reader; the
 organization reader, which checks the events before it reads the text, names the fault. The strict definition reader reports any such
 refusal as `line_break` rather than naming the directive or name (issue 636); it is refused either way.
-Any other refusal of a text with a raw LS or PS, such as a control character, is `line_break`.
+A text with a raw LS or PS that the correction cannot read, or whose source policy faults are not
+named above (a control character, for example), is refused as `line_break`. Budget, tag, document-count and
+shape errors keep their own rules and words.
 One UTF-8 BOM at byte offset zero is skipped and counts toward the source-byte limit; a second
 leading BOM is refused. Raw U+FEFF inside an otherwise accepted scalar is data, as described below.
 All ordinary readers and the importer refuse a
