@@ -43,7 +43,11 @@ impl FileRunStore {
     }
 
     /// Newest first, by `started_at`.
-    async fn list_filtered(&self, keep: impl Fn(&Run) -> bool) -> Result<Vec<Run>> {
+    async fn list_filtered(
+        &self,
+        keep: impl Fn(&Run) -> bool,
+        skip_corrupt: bool,
+    ) -> Result<Vec<Run>> {
         ensure_dir(&self.paths.runs_dir()).await?;
         let files = list_files(&self.paths.runs_dir(), Some(".json")).await?;
 
@@ -55,7 +59,14 @@ impl FileRunStore {
                 reads.push(self.read_run(id));
             }
             for run in futures::future::join_all(reads).await {
-                if let Some(run) = run?
+                let run = match run {
+                    Err(err @ Error::Serde { .. }) if skip_corrupt => {
+                        tracing::warn!(error = %err, path = ?err.path(), "skipping corrupt run summary in task-filtered execution history");
+                        continue;
+                    }
+                    result => result?,
+                };
+                if let Some(run) = run
                     && keep(&run)
                 {
                     runs.push(run);
@@ -88,15 +99,16 @@ impl RunStore for FileRunStore {
     }
 
     async fn list_all(&self) -> Result<Vec<Run>> {
-        self.list_filtered(|_| true).await
+        self.list_filtered(|_| true, false).await
     }
 
     async fn list_for_task(&self, task_id: &str) -> Result<Vec<Run>> {
-        self.list_filtered(|run| run.task_id == task_id).await
+        self.list_filtered(|run| run.task_id == task_id, true).await
     }
 
     async fn list_for_agent(&self, agent_id: &str) -> Result<Vec<Run>> {
-        self.list_filtered(|run| run.agent_id == agent_id).await
+        self.list_filtered(|run| run.agent_id == agent_id, false)
+            .await
     }
 
     async fn append_event(&self, run_id: &str, event: &RunEvent) -> Result<()> {
@@ -411,6 +423,31 @@ mod tests {
 
         // Malformed JSON is an error; only a missing file is tolerated.
         assert!(store.list_all().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn task_history_skips_parse_errors_but_propagates_io_errors() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = store(temp.path());
+        store.save(&make_run()).await.unwrap();
+        let broken = store.paths.runs_dir().join("broken.json");
+        atomic_write(&broken, "{not json").await.unwrap();
+        assert_eq!(store.list_for_task("tsk_test1").await.unwrap().len(), 1);
+        assert!(matches!(
+            store.get("broken").await,
+            Err(Error::Serde { .. })
+        ));
+        assert!(matches!(store.list_all().await, Err(Error::Serde { .. })));
+        assert!(matches!(
+            store.list_for_agent("agt_test1").await,
+            Err(Error::Serde { .. })
+        ));
+        tokio::fs::remove_file(&broken).await.unwrap();
+        tokio::fs::create_dir(&broken).await.unwrap();
+        assert!(matches!(
+            store.list_for_task("tsk_test1").await,
+            Err(Error::Io { .. })
+        ));
     }
 
     #[tokio::test]

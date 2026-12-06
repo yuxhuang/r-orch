@@ -55,8 +55,9 @@ async fn storage_recovery_releases_the_claim_without_repeating_the_attempt() {
     let runs = daemon.project_root().join(".orchestry/runs");
     std::fs::create_dir_all(&runs).unwrap();
     let broken = runs.join("unreadable.json");
-    std::fs::write(&broken, b"invalid json").unwrap();
+    std::fs::create_dir(&broken).unwrap();
 
+    // A directory at a summary path injects an I/O read failure.
     // Both the recorder and its error-path release read the same broken
     // store. The claim and back-off are visible after the launch returns.
     daemon.step_dispatch().await.unwrap();
@@ -66,7 +67,7 @@ async fn storage_recovery_releases_the_claim_without_repeating_the_attempt() {
     let reply = raw.request(1_101, "task.get", json!({"id": id})).await;
     assert_eq!(ok(&reply)["attempts"], 1);
 
-    std::fs::remove_file(broken).unwrap();
+    std::fs::remove_dir(broken).unwrap();
     daemon.step_dispatch().await.unwrap();
     let after = state(&daemon);
     assert!(
@@ -106,7 +107,7 @@ async fn maintenance_releases_pending_preparation_with_dispatch_off() {
     let runs = daemon.project_root().join(".orchestry/runs");
     std::fs::create_dir_all(&runs).unwrap();
     let broken = runs.join("unreadable.json");
-    std::fs::write(&broken, b"invalid json").unwrap();
+    std::fs::create_dir(&broken).unwrap();
     daemon.step_dispatch().await.unwrap();
     let before = state(&daemon);
     assert!(before.claimed.contains(&id));
@@ -114,7 +115,7 @@ async fn maintenance_releases_pending_preparation_with_dispatch_off() {
         ok(&raw.request(1_201, "task.get", json!({"id": id})).await)["attempts"],
         1
     );
-    std::fs::remove_file(broken).unwrap();
+    std::fs::remove_dir(broken).unwrap();
     // No tick and no dispatch-mode change after the failed release.
     tokio::time::timeout(std::time::Duration::from_secs(4), async {
         loop {

@@ -26,7 +26,7 @@ Reorder cancellation preflight before its task write. Annotate subsequent failur
 
 ## Status
 
-T1 reproduction preserved (two failing socket cases). T2–T4 pending.
+T1 reproduction preserved (two failing socket cases). T2–T3 partially implemented; local verification in progress. End-to-end startup remains held for approval of the additional container startup scan path; the existing orchestrator startup scope alone does not cover that scan. T4 pending.
 
 ## Test plan
 

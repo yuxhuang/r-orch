@@ -227,6 +227,46 @@ impl Orchestrator {
     }
 
     pub(super) async fn daemon_cancel_task(&self, task_id: &str, strict: bool) -> Result<()> {
+        let mut attempted = false;
+        let result = self
+            .daemon_cancel_task_inner(task_id, strict, &mut attempted)
+            .await;
+        match result {
+            Err(mut error) if attempted => {
+                // A store can commit the entity and then fail its index write.
+                // Read back even when cancel_record itself returned an error.
+                let readback = self
+                    .deps()
+                    .events
+                    .operation_boundary()
+                    .run(false, self.deps().task_store.get(task_id))
+                    .await
+                    .value;
+                let status = match readback {
+                    Ok(Some(task)) => format!("persisted task status is {}", task.status),
+                    Ok(None) => "task record is absent".to_owned(),
+                    Err(read_error) => {
+                        format!("persisted task status could not be read: {read_error}")
+                    }
+                };
+                let message =
+                    format!("Task {task_id} cancellation returned an error; {status}: {error}");
+                match &mut error {
+                    Error::Io { context, .. } | Error::Serde { context, .. } => *context = message,
+                    _ => return Err(Error::other(message)),
+                }
+                Err(error)
+            }
+            result => result,
+        }
+    }
+
+    async fn daemon_cancel_task_inner(
+        &self,
+        task_id: &str,
+        strict: bool,
+        attempted: &mut bool,
+    ) -> Result<()> {
         let boundary = self.deps().events.operation_boundary();
         let (entry, preparing_runs) = boundary.run(false, async {
             let mut slot = self.inner.state.lock().await;
@@ -242,6 +282,9 @@ impl Orchestrator {
             if let Some(entry) = &entry && self.worker_signal_unverified(entry).await {
                 return Err(Error::other("Worker execution ownership cannot verify; not signalled; reservation retained"));
             }
+            let preparing_runs = self.deps().run_store.list_for_task(task_id).await?.into_iter()
+                .filter(|run| run.status == RunStatus::Preparing).map(|run| run.id).collect::<Vec<_>>();
+            *attempted = true;
             let cancelled = self.deps().task_service.cancel_record(task_id).await;
             if strict { cancelled?; }
             self.take_cancel(task_id).await;
@@ -249,8 +292,6 @@ impl Orchestrator {
                 state.claimed.shift_remove(task_id);
             }
             state.retry_queue.retain(|retry| retry.task_id != task_id);
-            let preparing_runs = self.deps().run_store.list_for_task(task_id).await?.into_iter()
-                .filter(|run| run.status == RunStatus::Preparing).map(|run| run.id).collect::<Vec<_>>();
             self.save_state(state).await?;
             Ok::<_, Error>((entry, preparing_runs))
         }).await.value?;
