@@ -23,3 +23,8 @@ ORCHESTRY_GLOBAL_CONFIG_PATH = { value = "target/test-global/global.yml", relati
 
 # SQLite state in cargo-driven tests must never default to the real home.
 ORCH_DATA_HOME = { value = "target/test-daemons", relative = true }
+
+# Import memory accounting needs each SQLite page-cache page to be its own
+# allocation, so the bundled SQLite is built without a bulk page-cache slab.
+# `sqlite::heap` refuses to install its limit when the option is missing.
+LIBSQLITE3_FLAGS = { value = "-DSQLITE_DEFAULT_PCACHE_INITSZ=0", force = true }

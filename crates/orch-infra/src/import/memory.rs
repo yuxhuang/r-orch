@@ -261,6 +261,32 @@ impl Drop for Reservation {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeapLimiter {
+    MemoryBudget,
+    ExportLimit,
+}
+/// Shared T23 helper only. The consumer must retain a reservation before opening
+/// SQLite. Zero refuses; equality belongs to memory_budget. No export consumer
+/// or native-import activation is implied by this helper.
+pub fn export_heap_allowance(budget: &Budget) -> Result<(u64, HeapLimiter), MemoryFailure> {
+    let remaining = budget.remaining()?;
+    if remaining == 0 {
+        let error = budget.error(Mechanism::SqliteHeap, budget.limit.bytes().checked_add(1));
+        if let Ok(mut state) = budget.state.lock() {
+            state.failure.get_or_insert(error);
+        }
+        return Err(error);
+    }
+    Ok((
+        remaining.min(268_435_456),
+        if remaining <= 268_435_456 {
+            HeapLimiter::MemoryBudget
+        } else {
+            HeapLimiter::ExportLimit
+        },
+    ))
+}
 impl fmt::Display for MemoryLimit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.fmt(f)
@@ -415,6 +441,30 @@ mod tests {
             assert_eq!(b.remaining().unwrap(), 0);
         });
         assert_eq!(b.remaining().unwrap(), 7);
+    }
+    #[test]
+    fn export_clamp_zero_equality_and_independent_limit() {
+        for (bytes, expected) in [
+            (1, 1),
+            (268_435_455, 268_435_455),
+            (268_435_456, 268_435_456),
+            (268_435_457, 268_435_456),
+        ] {
+            let b = budget(bytes);
+            let (cap, mechanism) = export_heap_allowance(&b).unwrap();
+            assert_eq!(cap, expected);
+            assert_eq!(
+                mechanism,
+                if bytes > 268_435_456 {
+                    HeapLimiter::ExportLimit
+                } else {
+                    HeapLimiter::MemoryBudget
+                }
+            );
+        }
+        let b = budget(1);
+        let _a = b.reserve(Mechanism::Fixed, 1).unwrap();
+        assert_eq!(export_heap_allowance(&b).unwrap_err().observed, Some(2));
     }
     #[test]
     fn poisoned_ledger_fails_closed() {
@@ -1113,9 +1163,11 @@ impl<K: CatalogueKey + Clone, V: CatalogueValue> AdmittedCatalogue<K, V> {
     pub fn keys(&self) -> impl Iterator<Item = &K> {
         self.iter().map(|(k, _)| k)
     }
-    #[cfg(test)]
     pub(crate) fn uses_budget(&self, budget: &Budget) -> bool {
         Arc::ptr_eq(&self.entries._reservation.budget.state, &budget.state)
+    }
+    pub(crate) fn as_catalogue(&self) -> &Catalogue<K, V> {
+        &self.entries.catalogue
     }
     #[cfg(test)]
     fn work(&self) -> u64 {

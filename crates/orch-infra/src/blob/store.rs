@@ -197,6 +197,44 @@ impl DiskBlobStore {
         Ok(bytes)
     }
 
+    /// Compare retained importer bytes without materializing a second payload.
+    /// Still validate the entire saved object's hash even after a byte mismatch.
+    pub(crate) fn matches(&self, hash: &BlobHash, expected: &[u8]) -> Result<(bool, u64)> {
+        let (ab, cd, name) = names(hash);
+        let mut file = self
+            .shard(&ab, &cd)
+            .and_then(|dir| dir.open_file(&name, FileAccess::Read))
+            .map_err(|e| missing(hash, e))?;
+        let mut digest = Sha256::new();
+        let mut buffer = [0u8; 65_536];
+        let mut seen = 0usize;
+        let mut equal = true;
+        loop {
+            // At the limit, probe one byte without allocating or over-reading.
+            let remaining = (MAX_BLOB_BYTES as usize + 1 - seen).min(buffer.len());
+            let n = match file.read(&mut buffer[..remaining]) {
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            };
+            if n == 0 {
+                break;
+            }
+            if seen + n > MAX_BLOB_BYTES as usize {
+                return Err(BlobError::TooLarge {
+                    limit: MAX_BLOB_BYTES,
+                });
+            }
+            equal &= expected.get(seen..seen + n) == Some(&buffer[..n]);
+            digest.update(&buffer[..n]);
+            seen += n;
+        }
+        if BlobHash::from_digest(digest.finalize().into()) != *hash {
+            return Err(BlobError::Corrupt(*hash));
+        }
+        Ok((equal && seen == expected.len(), seen as u64))
+    }
+
     /// Deletes a blob's file; an absent blob is success (the `blob.delete` intent is repeated). Returns
     /// whether a file was removed. A link or special file at the name is refused and left in place.
     pub fn remove(&self, hash: &BlobHash) -> Result<bool> {

@@ -6,12 +6,17 @@ use std::sync::{
 };
 
 fn grow(writer: &mut crate::sqlite::ConnectionHandle<'_>, rows: usize) {
-    let tx = writer.transaction().unwrap();
-    for _ in 0..rows {
-        tx.execute("INSERT INTO sample VALUES(zeroblob(1048576))", [])
-            .unwrap();
+    // The admission input installs a 128 MiB global heap and disables spill.
+    // Build the same backlog using bounded durable transactions; the pinned
+    // reader still sees zero rows throughout all commits.
+    for first in (0..rows).step_by(32) {
+        let tx = writer.transaction().unwrap();
+        for _ in first..rows.min(first + 32) {
+            tx.execute("INSERT INTO sample VALUES(zeroblob(1048576))", [])
+                .unwrap();
+        }
+        tx.commit().unwrap();
     }
-    tx.commit().unwrap();
 }
 
 #[test]

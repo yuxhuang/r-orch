@@ -183,6 +183,9 @@ impl RetainedWrite {
             .await
             .map_err(|_| backend("SQLite receipt worker failed"))?;
         self.pending.take();
+        if let Err(error) = &result {
+            self.storage.owner.shared.memory.observe(error);
+        }
         if let Some(payload) = result
             .as_ref()
             .err()
@@ -197,6 +200,7 @@ impl RetainedWrite {
             &result,
             Err(SqliteError::Overloaded
                 | SqliteError::WriterClosed
+                | SqliteError::Memory(_)
                 | SqliteError::StorageUnavailable(_))
         );
         let rebuild = !terminal

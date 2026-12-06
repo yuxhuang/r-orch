@@ -62,6 +62,7 @@ impl<'a, 'conn> ReadView<'a, 'conn> {
     }
     pub(super) fn observed<T>(&self, result: Result<T>) -> Result<T> {
         if let Err(e) = &result {
+            self.shared.memory.observe(e);
             self.shared.state.observe(FailureSource::Reader, e);
         }
         result
@@ -153,6 +154,7 @@ impl<'a, 'conn> Unit<'a, 'conn> {
             None => result,
         };
         if let Err(error) = &result {
+            self.shared.memory.observe(error);
             self.shared.state.observe(FailureSource::Writer, error);
         }
         public_result(&self.shared.state, port(result))
@@ -161,6 +163,9 @@ impl<'a, 'conn> Unit<'a, 'conn> {
         #[cfg(test)]
         if let Some(probe) = &self.shared.completion_probe {
             probe();
+        }
+        if let Some(error) = self.shared.memory.budget().failure() {
+            return Err(error.into());
         }
         self.router.ensure_committable()?;
         self.native.ensure_committable().map_err(Into::into)

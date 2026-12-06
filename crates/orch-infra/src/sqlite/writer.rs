@@ -47,7 +47,7 @@
 pub(super) mod contain;
 pub(super) mod failure;
 pub(super) mod policy;
-use super::{ConnectionHandle, ConnectionRole, Result, SqliteError, Synchronous, open_connection};
+use super::{ConnectionHandle, ConnectionRole, Result, SqliteError, Synchronous};
 use crate::data_dir::DataDir;
 #[cfg(test)]
 use contain::contain;
@@ -93,7 +93,7 @@ struct Schedule<T> {
 impl<T> Schedule<T> {
     fn new(capacity: usize) -> Self {
         Self {
-            entries: Vec::new(),
+            entries: Vec::with_capacity(capacity),
             capacity,
         }
     }
@@ -240,6 +240,7 @@ fn execute_episode<T>(
     // the next attempt. No statement runs concurrently on the sole writer.
     let mut transaction = loop {
         episode.check(now())?;
+        connection.admit_growth()?;
         match Transaction::new_unchecked(connection, rusqlite::TransactionBehavior::Immediate) {
             Ok(transaction) => break transaction,
             Err(error) => {
@@ -334,6 +335,16 @@ fn execute_episode<T>(
     }
     transaction.set_drop_behavior(DropBehavior::Ignore);
     loop {
+        if let Err(error) = connection.admit_commit_growth() {
+            return Err(finish_abandoned(
+                connection,
+                gate,
+                state,
+                episode,
+                transaction,
+                error,
+            ));
+        }
         episode.mark_commit_attempted();
         gate.committing.store(true, Ordering::SeqCst);
         // Do not consume Transaction: a documented BUSY keeps exactly this
@@ -505,6 +516,7 @@ pub struct Writer<'a> {
     gate: Arc<Gate>,
     shared: Arc<Shared>,
     state: FailureState,
+    _queue_reservation: crate::import::memory::Reservation,
 }
 
 #[derive(Clone)]
@@ -581,10 +593,32 @@ impl<'a> Writer<'a> {
         capacity: usize,
         state: FailureState,
     ) -> Result<(Self, WriterHandle)> {
+        let memory = super::SqliteMemory::compatibility()?;
+        Self::open_with_state_and_memory(data, sync, capacity, state, &memory)
+    }
+    pub fn open_with_state_and_memory(
+        data: &'a DataDir,
+        sync: Synchronous,
+        capacity: usize,
+        state: FailureState,
+        memory: &super::SqliteMemory,
+    ) -> Result<(Self, WriterHandle)> {
         if capacity == 0 {
             return Err(SqliteError::InvalidCapacity);
         }
-        let mut connection = open_connection(data, ConnectionRole::Writer, sync)?;
+        let bytes = capacity
+            .checked_mul(std::mem::size_of::<Entry<Job>>())
+            .and_then(|n| n.checked_add(std::mem::size_of::<Shared>()))
+            .ok_or_else(|| {
+                memory
+                    .budget()
+                    .overflow(crate::import::memory::Mechanism::Orch)
+            })?;
+        let queue_reservation = memory
+            .budget()
+            .reserve(crate::import::memory::Mechanism::Orch, bytes as u64)?;
+        let mut connection =
+            super::open_connection_with_memory(data, ConnectionRole::Writer, sync, memory)?;
         let gate = Gate::install(&mut connection)?;
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
@@ -608,6 +642,7 @@ impl<'a> Writer<'a> {
                 gate,
                 shared,
                 state,
+                _queue_reservation: queue_reservation,
             },
             handle,
         ))

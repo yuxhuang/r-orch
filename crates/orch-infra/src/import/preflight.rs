@@ -268,7 +268,6 @@ impl PreparedImport {
     /// Re-list fixed names through retained directory descriptors, never tuple paths.
     pub fn verify_legacy_sources(&self) -> Result<(), PreflightError> {
         use crate::data_dir::confined::{ConfinedError, FileAccess};
-        use sha2::{Digest, Sha256};
         self.verify_source()?;
         for (path, pin) in super::completion::LEGACY_PATHS
             .iter()
@@ -305,9 +304,9 @@ impl PreparedImport {
                     "legacy directory identity changed".into(),
                 ));
             }
-            let listing = source::list_bounded(&dir, ENTRY_LIMIT)?;
-            if listing.over || listing.names.iter().any(|entry| entry == name) != pin.file.is_some()
-            {
+            let (present, over) =
+                source::contains_bounded(&dir, std::ffi::OsStr::new(name), ENTRY_LIMIT)?;
+            if over || present != pin.file.is_some() {
                 return Err(PreflightError::Source(
                     "legacy source inventory changed".into(),
                 ));
@@ -322,15 +321,18 @@ impl PreparedImport {
                         // state-source passes so the evidence stays honest.
                         super::work::add(super::work::Counter::StateSourceBytesHashed, pin.size);
                     }
-                    let bytes = super::document::read_bounded(
-                        CancelableRead {
-                            inner: file,
-                            cancel: &self.cancel,
-                        },
-                        super::document::Limits::JSON.bytes,
+                    use std::io::Read;
+                    let mut reader = events::HashRead::new(CancelableRead {
+                        inner: file,
+                        cancel: &self.cancel,
+                    });
+                    let ceiling = super::document::Limits::JSON.bytes as u64;
+                    let count = std::io::copy(
+                        &mut (&mut reader).take(ceiling + 1),
+                        &mut std::io::sink(),
                     )
                     .map_err(|_| PreflightError::Source("legacy source read refused".into()))?;
-                    if format!("{:x}", Sha256::digest(&bytes)) != pin.sha256 {
+                    if count > ceiling || reader.hash() != pin.sha256 {
                         return Err(PreflightError::Source("legacy source bytes changed".into()));
                     }
                 }
@@ -434,11 +436,19 @@ impl PreparedImport {
     /// Full checked inventory, independent of the bounded report preview.
     pub fn inventory(&self) -> super::ImportInventory {
         use orch_core::store::EntityKind;
-        let mut result: super::ImportInventory = self
-            .template_inventory()
-            .into_iter()
-            .map(|(id, hash)| ((EntityKind::Template, id), (hash, None)))
-            .collect();
+        let mut result = super::ImportInventory::new();
+        for input in &self.templates {
+            if let Some(name) = input
+                .name
+                .to_str()
+                .and_then(|name| name.strip_suffix(".md"))
+            {
+                result.insert(
+                    (EntityKind::Template, name.to_owned()),
+                    (input.hash.clone(), None),
+                );
+            }
+        }
         let mut family = "";
         let mut rank = 0;
         for input in &self.native {
@@ -459,6 +469,50 @@ impl PreparedImport {
             );
         }
         result
+    }
+
+    /// Catalogue-specific selected producer. Borrow authenticated source fields
+    /// until complete node/entry/String admission; retain source owners separately.
+    pub fn inventory_with_budget(
+        &self,
+        budget: &super::memory::Budget,
+    ) -> Result<super::AdmittedImportInventory, super::memory::CatalogueError> {
+        use orch_core::store::EntityKind;
+        let templates = self.templates.iter().filter_map(|input| {
+            input
+                .name
+                .to_str()
+                .and_then(|name| name.strip_suffix(".md"))
+                .map(|name| ((EntityKind::Template, name), (input.hash.as_str(), None)))
+        });
+        let native = self.native.iter().scan(("", 0u64), |state, input| {
+            if input.store != state.0 {
+                state.0 = input.store;
+                state.1 = 0;
+            }
+            state.1 += 1;
+            Some((
+                (native_kind(input.store), input.id.as_str()),
+                (input.hash.as_str(), Some(state.1)),
+            ))
+        });
+        // SHA-256 of the fixed missing-config identity; no temporary String
+        // allocation before the catalogue guard. The compatibility hash test
+        // pins equality with the existing source authentication recipe.
+        let hash = self
+            .config
+            .hash
+            .as_deref()
+            .unwrap_or("62dc47002a541d8a90c4d6b97b5b48ba026a1d3572752c4d83ee3f094d7348ba");
+        let config = self
+            .config
+            .rows
+            .iter()
+            .map(|row| ((EntityKind::Config, row.key.as_str()), (hash, None)));
+        super::AdmittedImportInventory::build_projected(
+            budget,
+            templates.chain(native).chain(config),
+        )
     }
 
     fn config_hash(&self) -> String {
@@ -501,7 +555,7 @@ impl PreparedImport {
                 (None, Err(crate::data_dir::confined::ConfinedError::Io(e)))
                     if e.kind() == std::io::ErrorKind::NotFound => {}
                 (Some(expected), Ok(file)) => {
-                    let bytes = read_bounded(
+                    let hash = hash_bounded(
                         CancelableRead {
                             inner: file,
                             cancel: &self.cancel,
@@ -509,7 +563,7 @@ impl PreparedImport {
                         Limits::YAML.bytes,
                     )
                     .map_err(|_| PreflightError::Source("config load refused".into()))?;
-                    if format!("{:x}", Sha256::digest(&bytes)) != *expected {
+                    if hash != *expected {
                         return Err(PreflightError::Source(
                             "config changed since preflight".into(),
                         ));
@@ -699,6 +753,8 @@ impl PreparedImport {
 
     /// Bounded names and hashes already measured by whole-source preflight.
     pub fn template_inventory(&self) -> std::collections::BTreeMap<String, String> {
+        #[cfg(test)]
+        allocation_tests::template_map();
         self.templates
             .iter()
             .filter_map(|input| {
@@ -979,6 +1035,8 @@ fn native_kind(store: &str) -> orch_core::store::EntityKind {
     }
 }
 
+/// Hash-only reloads keep no source payload. Each read requests at most 8 KiB,
+/// with a separate one-byte probe so an exact-limit input needs no growth.
 fn hash_bounded(mut reader: impl std::io::Read, limit: usize) -> std::io::Result<String> {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
@@ -1016,6 +1074,195 @@ impl<R: std::io::Read> std::io::Read for CancelableRead<'_, R> {
         if self.cancel.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(std::io::Error::other("cancelled"));
         }
+        #[cfg(test)]
+        allocation_tests::read_request(buffer.len());
         self.inner.read(buffer)
+    }
+}
+
+#[cfg(test)]
+mod allocation_tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::fs;
+
+    // Thread-local observations cover only the synchronous operation under test.
+    thread_local! {
+        static MAX_READ: Cell<usize> = const { Cell::new(0) };
+        static TEMPLATE_MAPS: Cell<usize> = const { Cell::new(0) };
+    }
+    pub(super) fn read_request(bytes: usize) {
+        MAX_READ.set(MAX_READ.get().max(bytes));
+    }
+    pub(super) fn template_map() {
+        TEMPLATE_MAPS.set(TEMPLATE_MAPS.get() + 1);
+    }
+    async fn prepared(path: &std::path::Path) -> PreparedImport {
+        let value = prepare(path.into(), Options::default(), Arc::new(SystemProbe))
+            .await
+            .unwrap();
+        assert!(!value.report.refused(), "{:?}", value.report);
+        value
+    }
+
+    #[tokio::test]
+    async fn state_hash_reload_has_fixed_read_requests() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join(".orchestry");
+        fs::create_dir(&dir).unwrap();
+        let mut bytes = b"{}".to_vec();
+        bytes.resize(super::super::document::Limits::JSON.bytes, b' ');
+        fs::write(dir.join("state.json"), &bytes).unwrap();
+        let value = prepared(root.path()).await;
+        MAX_READ.set(0);
+        value.verify_state_source().unwrap();
+        assert!(MAX_READ.get() > 0);
+        assert!(MAX_READ.get() <= 8192, "request {}", MAX_READ.get());
+        bytes[0] = b' ';
+        fs::write(dir.join("state.json"), &bytes).unwrap();
+        assert!(value.verify_state_source().is_err());
+    }
+
+    #[tokio::test]
+    async fn config_hash_reload_has_fixed_read_requests() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join(".orchestry");
+        fs::create_dir(&dir).unwrap();
+        let mut bytes = b"{} #".to_vec();
+        bytes.resize(super::super::document::Limits::YAML.bytes, b' ');
+        fs::write(dir.join("config.yml"), &bytes).unwrap();
+        let value = prepared(root.path()).await;
+        MAX_READ.set(0);
+        let row = value.load_row(0).unwrap();
+        assert!(matches!(row.entity, orch_core::store::Entity::Config(_)));
+        assert!(MAX_READ.get() > 0);
+        assert!(MAX_READ.get() <= 8192, "request {}", MAX_READ.get());
+        bytes[0] = b' ';
+        fs::write(dir.join("config.yml"), &bytes).unwrap();
+        assert!(value.load_row(0).is_err());
+    }
+
+    #[tokio::test]
+    async fn combined_inventory_builds_no_intermediate_template_map() {
+        use orch_core::store::EntityKind;
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join(".orchestry")).unwrap();
+        let mut value = prepared(root.path()).await;
+        // Include duplicate stems and rejected names to preserve the old map semantics.
+        value.templates = vec![
+            TemplateSource {
+                name: "b.md".into(),
+                hash: "first".into(),
+            },
+            TemplateSource {
+                name: "a.md".into(),
+                hash: "a hash".into(),
+            },
+            TemplateSource {
+                name: "b.md".into(),
+                hash: "last".into(),
+            },
+            TemplateSource {
+                name: "ignored.txt".into(),
+                hash: "ignored".into(),
+            },
+        ];
+        let expected = value.template_inventory();
+        TEMPLATE_MAPS.set(0);
+        let all = value.inventory();
+        assert_eq!(TEMPLATE_MAPS.get(), 0, "intermediate template map");
+        let actual: std::collections::BTreeMap<_, _> = all
+            .into_iter()
+            .filter_map(|((kind, id), (hash, rank))| {
+                if kind == EntityKind::Template {
+                    assert_eq!(rank, None);
+                    Some((id, hash))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn hash_stream_matches_digest_at_boundaries_and_reads_only_one_probe() {
+        use sha2::{Digest, Sha256};
+        use std::io::{Cursor, Read};
+        for limit in [0, 1, 8191, 8192, 8193, 65536] {
+            for size in [0, limit, limit + 1, limit + 2] {
+                let bytes = vec![b'x'; size];
+                let mut reader = Cursor::new(&bytes);
+                let result = hash_bounded(&mut reader, limit);
+                assert_eq!(reader.position() as usize, size.min(limit + 1));
+                if size <= limit {
+                    assert_eq!(result.unwrap(), format!("{:x}", Sha256::digest(&bytes)));
+                } else {
+                    assert!(result.is_err());
+                }
+            }
+        }
+        struct InterruptedShort<'a> {
+            bytes: &'a [u8],
+            interrupt: bool,
+        }
+        impl Read for InterruptedShort<'_> {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                self.interrupt = !self.interrupt;
+                if self.interrupt {
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                let count = out.len().min(3);
+                self.bytes.read(&mut out[..count])
+            }
+        }
+        let bytes = b"short reads and interrupted probe";
+        for limit in [bytes.len(), bytes.len() + 1] {
+            assert_eq!(
+                hash_bounded(
+                    InterruptedShort {
+                        bytes,
+                        interrupt: false
+                    },
+                    limit
+                )
+                .unwrap(),
+                format!("{:x}", Sha256::digest(bytes))
+            );
+        }
+    }
+
+    #[test]
+    fn hash_stream_propagates_io_and_midstream_cancellation() {
+        use std::io::Read;
+        struct Failed;
+        impl Read for Failed {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            }
+        }
+        for limit in [0, 8192] {
+            assert_eq!(
+                hash_bounded(Failed, limit).unwrap_err().kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+        }
+        struct CancelAfterRead<'a>(&'a AtomicBool);
+        impl Read for CancelAfterRead<'_> {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                out.fill(b'x');
+                self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+                Ok(out.len())
+            }
+        }
+        for limit in [8192, 16384] {
+            let cancel = AtomicBool::new(false);
+            let reader = CancelableRead {
+                inner: CancelAfterRead(&cancel),
+                cancel: &cancel,
+            };
+            assert!(hash_bounded(reader, limit).is_err());
+            assert!(cancel.load(std::sync::atomic::Ordering::Relaxed));
+        }
     }
 }

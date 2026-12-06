@@ -32,6 +32,7 @@ pub(super) const SESSION: &[&str] = &[
     "ORCH_REMOTE_ENV_PASSTHROUGH",
 ];
 pub(super) const SET: &[&str] = &[
+    "LIBSQLITE3_FLAGS",
     "HOME",
     "PATH",
     "CARGO_HOME",
@@ -41,6 +42,15 @@ pub(super) const SET: &[&str] = &[
     "XTASK_GATE_WITNESS_DIR",
     "XTASK_GATE_WITNESS_WRITER",
 ];
+
+/// The one build define the SQLite heap policy cannot run without
+/// (`sqlite::heap` refuses to install when the linked library lacks it).
+/// `.cargo/config.toml` declares it too, but Cargo reads config from the
+/// invocation directory upward and the folded build runs from an outside `cwd`,
+/// so that entry never reaches it; the gate supplies this value itself. Fixed,
+/// never inherited: `hermetic::tests` keeps it equal to the repository's entry.
+pub(super) const SQLITE_FLAGS: (&str, &str) =
+    ("LIBSQLITE3_FLAGS", "-DSQLITE_DEFAULT_PCACHE_INITSZ=0");
 
 // No TOML dependency is authorized in this slice. This is a fail-closed reader
 // of env *names*, not a TOML parser: accept the repository's simple [env] table,
@@ -195,6 +205,7 @@ impl Hermetic {
                 .context("PATH required")?,
         ));
         for (key, value) in [
+            (SQLITE_FLAGS.0, SQLITE_FLAGS.1.into()),
             ("HOME", home.clone().into_os_string()),
             ("PATH", std::env::join_paths(paths)?),
             ("CARGO_HOME", cargo_home),
@@ -386,6 +397,149 @@ mod tests {
             text.push_str(&format!("orch_var={}\n", name.to_string_lossy()));
         }
         files::write(&Path::new(&directory).join("witness.txt"), text.as_bytes()).unwrap();
+    }
+    fn outside_environment(extra: &[(&str, &str)]) -> BTreeMap<OsString, OsString> {
+        let home = std::env::var_os("HOME").expect("HOME");
+        let or_home = |name: &str, fallback: &str| {
+            std::env::var_os(name).unwrap_or_else(|| Path::new(&home).join(fallback).into())
+        };
+        let mut env: BTreeMap<OsString, OsString> = [
+            ("HOME".into(), home.clone()),
+            ("PATH".into(), std::env::var_os("PATH").expect("PATH")),
+            ("CARGO_HOME".into(), or_home("CARGO_HOME", ".cargo")),
+            ("RUSTUP_HOME".into(), or_home("RUSTUP_HOME", ".rustup")),
+        ]
+        .into();
+        env.extend(extra.iter().map(|(k, v)| ((*k).into(), (*v).into())));
+        env
+    }
+    fn declared_sqlite_flags() -> String {
+        let config = include_str!("../../../.cargo/config.toml");
+        let lines: Vec<_> = config
+            .lines()
+            .filter(|l| l.starts_with(&format!("{} = ", SQLITE_FLAGS.0)))
+            .collect();
+        assert_eq!(lines.len(), 1, "one repository declaration expected");
+        lines[0]
+            .split_once("value = \"")
+            .and_then(|(_, rest)| rest.split('"').next())
+            .expect("declared value")
+            .to_owned()
+    }
+    /// The gate, not an inherited name, supplies the SQLite build define, and
+    /// it is the same define the repository declares for direct builds.
+    #[test]
+    fn folded_environment_supplies_the_trusted_sqlite_define_not_an_inherited_one() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        assert_eq!(declared_sqlite_flags(), SQLITE_FLAGS.1);
+        for inherited in [
+            None,
+            Some("-DSQLITE_DEFAULT_PCACHE_INITSZ=20 -DSQLITE_OMIT_WAL"),
+        ] {
+            let parent = tempfile::tempdir().unwrap();
+            let extra: Vec<_> = inherited.map(|v| (SQLITE_FLAGS.0, v)).into_iter().collect();
+            let h = Hermetic::new(
+                repo,
+                &parent.path().join("target"),
+                parent.path(),
+                outside_environment(&extra),
+            )
+            .unwrap();
+            let command = h.command(repo);
+            let flags: Vec<_> = command
+                .get_envs()
+                .filter(|(k, _)| *k == SQLITE_FLAGS.0)
+                .collect();
+            assert_eq!(
+                flags,
+                [(
+                    std::ffi::OsStr::new(SQLITE_FLAGS.0),
+                    Some(std::ffi::OsStr::new(SQLITE_FLAGS.1))
+                )]
+            );
+            let names = h.environment();
+            assert!(
+                names
+                    .lines()
+                    .any(|l| l == format!("set {}", SQLITE_FLAGS.0))
+            );
+            assert!(
+                !names
+                    .lines()
+                    .any(|l| l == format!("removed {}", SQLITE_FLAGS.0))
+            );
+            assert!(!names.contains("OMIT_WAL") && !names.contains("-D"));
+        }
+    }
+    /// A build from the folded gate's outside `cwd` links SQLite without the bulk
+    /// page-cache slab, and the same build without the define does not: the probe
+    /// discriminates, so a regression of the delivery cannot pass unnoticed.
+    #[test]
+    fn folded_outside_cwd_build_links_sqlite_with_the_required_compile_option() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let lock = std::fs::read_to_string(repo.join("Cargo.lock")).unwrap();
+        let version = lock
+            .split("[[package]]")
+            .find(|p| p.trim_start().starts_with("name = \"rusqlite\"\n"))
+            .and_then(|p| p.lines().find_map(|l| l.strip_prefix("version = \"")))
+            .and_then(|v| v.strip_suffix('"'))
+            .expect("rusqlite in Cargo.lock");
+        let scratch = tempfile::tempdir().unwrap();
+        let probe = scratch.path().join("probe");
+        std::fs::create_dir_all(probe.join("src")).unwrap();
+        // The workspace's exact locked SQLite, nothing else of the repository.
+        std::fs::write(probe.join("Cargo.lock"), &lock).unwrap();
+        std::fs::write(
+            probe.join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"sqlite-probe\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n[workspace]\n\n[dependencies]\nrusqlite = {{ version = \"={version}\", default-features = false, features = [\"bundled\"] }}\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            probe.join("src/main.rs"),
+            "fn main() {\n    let c = rusqlite::Connection::open_in_memory().unwrap();\n    let v: i64 = c.query_row(\"SELECT sqlite_compileoption_used('DEFAULT_PCACHE_INITSZ=0')\", [], |r| r.get(0)).unwrap();\n    println!(\"compile-option {v}\");\n}\n",
+        )
+        .unwrap();
+        let h = Hermetic::new(
+            repo,
+            &scratch.path().join("target"),
+            scratch.path(),
+            outside_environment(&[]),
+        )
+        .unwrap();
+        let observed = |remove: bool| {
+            let mut command = h.command(repo);
+            command
+                .args(["run", "--offline", "--quiet", "--manifest-path"])
+                .arg(probe.join("Cargo.toml"));
+            if remove {
+                // The pre-repair folded environment: nothing supplied the define.
+                command.env_remove(SQLITE_FLAGS.0);
+            }
+            let output = command.output().unwrap();
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(output.status.success(), "probe build/run failed: {text}");
+            text.lines()
+                .find_map(|l| l.strip_prefix("compile-option "))
+                .unwrap_or_else(|| panic!("no probe output: {text}"))
+                .to_owned()
+        };
+        assert_eq!(observed(false), "1", "folded build must link the define");
+        assert_eq!(
+            observed(true),
+            "0",
+            "negative control: missing define is seen"
+        );
+        assert_eq!(
+            observed(false),
+            "1",
+            "restoring the define restores the option"
+        );
     }
     #[test]
     fn unknown_opt_in_refuses_names_without_values() {

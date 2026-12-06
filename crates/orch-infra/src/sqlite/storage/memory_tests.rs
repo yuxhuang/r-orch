@@ -1,0 +1,211 @@
+use super::*;
+use crate::import::memory::{Budget, Mechanism};
+use orch_core::store::{Lane, Principal, StorageExt};
+
+fn owner() -> Caller {
+    Caller {
+        project: "p".into(),
+        principal: Principal::Owner {
+            identity: "synthetic".into(),
+        },
+    }
+}
+fn team(id: &str) -> Entity {
+    Entity::Team(Box::new(serde_json::from_value(serde_json::json!({"id":id,"name":id,"status":"active","members":[],"task_pool":[],"lead_agent_id":"a","created_at":"opaque","updated_at":"opaque","config":{"auto_claim":false}})).unwrap()))
+}
+#[tokio::test]
+async fn memory_refusal_rolls_back_caught_error_and_preserves_durable_prefix() {
+    let (_temp, data) = crate::sqlite::test_data();
+    let data = Arc::new(data);
+    let budget = Budget::new(Default::default());
+    let memory = SqliteMemory::new(budget.clone()).unwrap();
+    let storage =
+        SqliteStorage::open_with_memory(data.clone(), StorageOptions::default(), memory).unwrap();
+    storage
+        .transaction(owner(), Lane::Entities, |u| u.create(team("kept")))
+        .await
+        .unwrap();
+    let captured = budget.clone();
+    let result = storage
+        .transaction(owner(), Lane::Entities, move |u| {
+            u.create(team("partial"))?;
+            // Even a producer that catches its own refusal cannot publish a partial
+            // transaction. This is a real shared-ledger failure, not a SQL mock.
+            assert!(captured.reserve(Mechanism::Orch, u64::MAX).is_err());
+            Ok(())
+        })
+        .await;
+    assert!(result.is_err());
+    assert_eq!(budget.failure().unwrap().mechanism, Mechanism::Orch);
+    storage.close().await.unwrap();
+    let read = rusqlite::Connection::open(data.database_path()).unwrap();
+    assert_eq!(
+        read.query_row("SELECT count(*) FROM teams", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn low_budget_preopen_refuses_without_creating_database() {
+    let (_temp, data) = crate::sqlite::test_data();
+    let budget = Budget::new(Default::default());
+    let memory = SqliteMemory::new(budget.clone()).unwrap();
+    let _held = budget
+        .reserve(Mechanism::Fixed, budget.remaining().unwrap())
+        .unwrap();
+    assert!(!data.database_path().exists());
+    assert!(matches!(
+        super::super::open_connection_with_memory(
+            &data,
+            ConnectionRole::Writer,
+            Synchronous::Normal,
+            &memory
+        ),
+        Err(SqliteError::Memory(_))
+    ));
+    assert!(!data.database_path().exists());
+}
+
+#[tokio::test]
+async fn selected_catalogues_refuse_another_ledger_before_any_import_write() {
+    use crate::import::{
+        AdmittedAttachmentInventory, AdmittedEventInventory, AdmittedImportInventory,
+    };
+    let (_temp, data) = crate::sqlite::test_data();
+    let data = Arc::new(data);
+    let budget = Budget::new(Default::default());
+    let memory = SqliteMemory::new(budget.clone()).unwrap();
+    let storage =
+        SqliteStorage::open_with_memory(data.clone(), StorageOptions::default(), memory).unwrap();
+    let foreign = Budget::new(Default::default());
+    let entities = AdmittedImportInventory::build_projected(
+        &foreign,
+        std::iter::empty::<((store::EntityKind, &str), (&str, Option<u64>))>(),
+    )
+    .unwrap();
+    let events =
+        AdmittedEventInventory::build_projected(&foreign, std::iter::empty::<(&str, &str)>())
+            .unwrap();
+    let attachments = AdmittedAttachmentInventory::build_projected(
+        &foreign,
+        std::iter::empty::<((&str, &str), &str)>(),
+    )
+    .unwrap();
+    let source = "/synthetic/source".to_owned();
+    assert!(
+        storage
+            .check_import_source_with_inventory(owner(), source.clone(), entities)
+            .await
+            .is_err()
+    );
+    assert!(
+        storage
+            .check_import_events_with_inventory(owner(), source.clone(), events)
+            .await
+            .is_err()
+    );
+    assert!(
+        storage
+            .check_import_attachments_with_inventory(owner(), source.clone(), attachments)
+            .await
+            .is_err()
+    );
+    assert!(budget.failure().is_none());
+    // A correctly shared empty catalogue validates without creating a manifest.
+    let entities = AdmittedImportInventory::build_projected(
+        &budget,
+        std::iter::empty::<((store::EntityKind, &str), (&str, Option<u64>))>(),
+    )
+    .unwrap();
+    assert!(
+        storage
+            .check_import_source_with_inventory(owner(), source, entities)
+            .await
+            .is_ok()
+    );
+    storage.close().await.unwrap();
+    let read = rusqlite::Connection::open(data.database_path()).unwrap();
+    assert_eq!(
+        read.query_row("SELECT count(*) FROM import_manifest", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn a_commit_retry_is_admitted_again_and_a_late_log_refusal_keeps_the_durable_prefix() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let (_temp, data) = crate::sqlite::test_data();
+    let data = Arc::new(data);
+    let wal = data.database_path().with_file_name("orch.db-wal");
+    let before = Arc::new(AtomicU64::new(u64::MAX));
+    let (probe_wal, probe_before) = (wal.clone(), before.clone());
+    let mut busy = true;
+    let budget = Budget::new(Default::default());
+    let memory = SqliteMemory::new(budget.clone()).unwrap();
+    let options = StorageOptions {
+        // The second transaction's first COMMIT is busy (and keeps its transaction);
+        // meanwhile the log grows past what the allowance admits, so the retry's
+        // own admission, not the one before BEGIN, must refuse.
+        writer_commit_probe: Some(Box::new(move |tx| {
+            let teams: i64 = tx
+                .query_row("SELECT count(*) FROM teams", [], |r| r.get(0))
+                .unwrap();
+            if teams < 2 || !busy {
+                return None;
+            }
+            busy = false;
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&probe_wal)
+                .unwrap();
+            probe_before.store(file.metadata().unwrap().len(), Ordering::SeqCst);
+            file.set_len(super::super::growth::ALLOWANCE + 1).unwrap();
+            Some(Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(5),
+                None,
+            )))
+        })),
+        ..StorageOptions::default()
+    };
+    let storage = SqliteStorage::open_with_memory(data.clone(), options, memory).unwrap();
+    storage
+        .transaction(owner(), Lane::Entities, |u| u.create(team("kept")))
+        .await
+        .unwrap();
+    let refused = storage
+        .transaction(owner(), Lane::Entities, |u| u.create(team("partial")))
+        .await;
+    assert!(
+        matches!(refused, Err(ref e) if e.to_string().to_ascii_lowercase().contains("overload")),
+        "{refused:?}"
+    );
+    assert_ne!(
+        before.load(Ordering::SeqCst),
+        u64::MAX,
+        "the busy commit ran"
+    );
+    // The log returns to its real length; nothing was left half applied.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&wal)
+        .unwrap()
+        .set_len(before.load(Ordering::SeqCst))
+        .unwrap();
+    storage
+        .transaction(owner(), Lane::Entities, |u| u.create(team("after")))
+        .await
+        .unwrap();
+    storage.close().await.unwrap();
+    let read = rusqlite::Connection::open(data.database_path()).unwrap();
+    let ids: Vec<String> = read
+        .prepare("SELECT id FROM teams ORDER BY id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<std::result::Result<_, _>>()
+        .unwrap();
+    assert_eq!(ids, ["after", "kept"]);
+}

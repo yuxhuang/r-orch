@@ -3,11 +3,19 @@
 mod connection;
 mod finish;
 pub mod import_integrity;
+mod memory;
+pub use memory::SqliteMemory;
+mod growth;
+pub(crate) mod heap;
 pub mod migrations;
-pub use connection::{ConnectionHandle, ConnectionRole, Synchronous, open_connection};
+pub use connection::{
+    ConnectionHandle, ConnectionRole, Synchronous, open_connection, open_connection_with_memory,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum SqliteError {
+    #[error(transparent)]
+    Memory(#[from] crate::import::memory::MemoryFailure),
     #[error("snapshot_expired")]
     SnapshotExpired,
     #[error("stored task {task} failed {check} at {locator}")]

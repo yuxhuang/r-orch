@@ -352,6 +352,8 @@ fn daemon_linked_process_constructions_are_gated_or_explicitly_excluded() {
             ("orch-infra/src/storage/remote.rs".into(), 1),
             // cfg(test): the fresh child that probes SQLite's heap-limit refusal.
             ("orch-infra/src/sqlite/import_integrity.rs".into(), 1),
+            // cfg(test) fresh-process heap fixture; it waits after the gate ends.
+            ("orch-infra/src/sqlite/heap.rs".into(), 1),
         ])
     );
 }

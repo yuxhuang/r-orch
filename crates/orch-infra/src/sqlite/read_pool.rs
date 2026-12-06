@@ -9,7 +9,7 @@ pub(in crate::sqlite) use active::ActiveReads;
 pub use active::CheckpointObservation;
 
 use super::writer::failure::{FailureSource, FailureState};
-use super::{ConnectionHandle, ConnectionRole, Result, SqliteError, Synchronous, open_connection};
+use super::{ConnectionHandle, ConnectionRole, Result, SqliteError, Synchronous};
 use crate::data_dir::DataDir;
 use rusqlite::Transaction;
 use std::sync::{
@@ -20,6 +20,7 @@ use std::time::Instant;
 
 pub struct ReadPool<'a> {
     data: &'a DataDir,
+    memory: super::SqliteMemory,
     sync: Synchronous,
     // Each vector element is one FREE slot; None is a slot whose failed
     // connection must be reopened, not permission to grow the pool.
@@ -29,6 +30,7 @@ pub struct ReadPool<'a> {
     pub(in crate::sqlite) active: Arc<ActiveReads>,
     #[cfg(test)]
     progress_probe: Option<ProgressProbe>,
+    _slots: crate::import::memory::Reservation,
 }
 
 #[cfg(test)]
@@ -50,15 +52,43 @@ impl<'a> ReadPool<'a> {
         size: usize,
         state: FailureState,
     ) -> Result<Self> {
+        let memory = super::SqliteMemory::compatibility()?;
+        Self::open_with_state_and_memory(data, sync, size, state, &memory)
+    }
+    pub fn open_with_state_and_memory(
+        data: &'a DataDir,
+        sync: Synchronous,
+        size: usize,
+        state: FailureState,
+        memory: &super::SqliteMemory,
+    ) -> Result<Self> {
         if size == 0 {
             return Err(SqliteError::InvalidCapacity);
         }
-        let mut free = Vec::new();
+        let bytes = size
+            .checked_mul(std::mem::size_of::<Option<ConnectionHandle<'_>>>())
+            .and_then(|n| n.checked_mul(2))
+            .ok_or_else(|| {
+                memory
+                    .budget()
+                    .overflow(crate::import::memory::Mechanism::Orch)
+            })?;
+        let _slots = memory
+            .budget()
+            .reserve(crate::import::memory::Mechanism::Orch, bytes as u64)?;
+        let mut free = Vec::with_capacity(size);
         for _ in 0..size {
-            free.push(Some(open_connection(data, ConnectionRole::Reader, sync)?));
+            free.push(Some(super::open_connection_with_memory(
+                data,
+                ConnectionRole::Reader,
+                sync,
+                memory,
+            )?));
         }
         Ok(Self {
             data,
+            memory: memory.clone(),
+            _slots,
             sync,
             free: Mutex::new(free),
             available: Condvar::new(),
@@ -105,7 +135,8 @@ impl<'a> ReadPool<'a> {
     /// Run a passive checkpoint and retire only readers over both R127 limits.
     /// T15 owns scheduling and repeat/backlog reporting; this call starts no job.
     pub fn checkpoint(&self) -> Result<CheckpointObservation> {
-        self.active.checkpoint(self.data, self.sync, &self.state)
+        self.active
+            .checkpoint_with_memory(self.data, self.sync, &self.state, &self.memory)
     }
 
     pub(in crate::sqlite) fn read_tracked<T>(
@@ -118,10 +149,11 @@ impl<'a> ReadPool<'a> {
         let observed = self.state.fatal_observations();
         let result = (|| {
             if lease.connection.is_none() {
-                lease.connection = Some(open_connection(
+                lease.connection = Some(super::open_connection_with_memory(
                     self.data,
                     ConnectionRole::Reader,
                     self.sync,
+                    &self.memory,
                 )?);
             }
             // sqlite3_interrupt is immediate for running SQL, but has no effect
@@ -158,6 +190,7 @@ impl<'a> ReadPool<'a> {
                 // Preserve any raw error before the typed retirement result.
                 // Concurrent expiry must never hide newly observed corruption.
                 if let Err(error) = &result {
+                    self.memory.observe(error);
                     self.state.observe(FailureSource::Reader, error);
                 }
                 if self.state.fatal_observations() != observed {
@@ -170,6 +203,7 @@ impl<'a> ReadPool<'a> {
             Ok(value)
         })();
         if let Err(error) = &result {
+            self.memory.observe(error);
             // The error is classified here, before the caller converts it. The
             // connection is opened afresh on its next use, fatal or not.
             self.state.observe(FailureSource::Reader, error);

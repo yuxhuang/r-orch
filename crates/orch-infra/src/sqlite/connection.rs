@@ -1,6 +1,7 @@
-use super::{Result, SqliteError};
+use super::{Result, SqliteError, SqliteMemory};
 use crate::data_dir::DataDir;
 use crate::data_dir::confined::{ConfinedError, FileAccess};
+use crate::import::memory::{Mechanism, Reservation};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use std::ops::Deref;
 
@@ -29,6 +30,9 @@ pub enum Synchronous {
 pub struct ConnectionHandle<'a> {
     connection: Connection,
     directory: &'a DataDir,
+    _heap: Option<super::heap::HeapPolicy>,
+    memory: SqliteMemory,
+    _reservation: Reservation,
 }
 impl Deref for ConnectionHandle<'_> {
     type Target = Connection;
@@ -48,6 +52,45 @@ impl ConnectionHandle<'_> {
         Ok(())
     }
 
+    pub(super) fn memory(&self) -> &SqliteMemory {
+        &self.memory
+    }
+    fn physical_wal(&self) -> Result<u64> {
+        use nix::{fcntl::AtFlags, sys::stat::fstatat};
+        match fstatat(
+            self.directory.root(),
+            "orch.db-wal",
+            AtFlags::AT_SYMLINK_NOFOLLOW,
+        ) {
+            Ok(stat) => u64::try_from(stat.st_size)
+                .map_err(|_| self.memory.budget().overflow(Mechanism::Log).into()),
+            Err(nix::errno::Errno::ENOENT) => Ok(0),
+            Err(e) => Err(std::io::Error::from(e).into()),
+        }
+    }
+    pub(super) fn admit_growth(&self) -> Result<()> {
+        if !self.memory.is_offline() {
+            return Ok(());
+        }
+        self.memory.admit(self.directory.root())?;
+        super::growth::admit(
+            &self.connection,
+            || self.physical_wal(),
+            super::growth::ALLOWANCE,
+        )
+    }
+    pub(super) fn admit_commit_growth(&self) -> Result<()> {
+        if !self.memory.is_offline() {
+            return Ok(());
+        }
+        self.memory.admit(self.directory.root())?;
+        super::growth::admit_commit(
+            &self.connection,
+            || self.physical_wal(),
+            super::growth::ALLOWANCE,
+        )
+    }
+
     /// The transaction's borrow keeps this handle and its directory lock alive.
     pub fn transaction(&mut self) -> rusqlite::Result<rusqlite::Transaction<'_>> {
         self.connection.transaction()
@@ -65,6 +108,21 @@ pub fn open_connection(
     role: ConnectionRole,
     sync: Synchronous,
 ) -> Result<ConnectionHandle<'_>> {
+    let memory = SqliteMemory::compatibility()?;
+    open_connection_with_memory(data, role, sync, &memory)
+}
+
+/// All connections participating in an offline invocation share this context.
+pub fn open_connection_with_memory<'a>(
+    data: &'a DataDir,
+    role: ConnectionRole,
+    sync: Synchronous,
+    memory: &SqliteMemory,
+) -> Result<ConnectionHandle<'a>> {
+    let reservation = memory.budget().reserve(
+        Mechanism::Orch,
+        std::mem::size_of::<ConnectionHandle<'_>>() as u64,
+    )?;
     // SQLite opens these fixed names itself. Inspect without opening/closing
     // them: an outside close would release SQLite's POSIX locks. The locked
     // 0700 root is the protection against replacement between check and open.
@@ -80,6 +138,12 @@ pub fn open_connection(
             Err(e) => return Err(e.into()),
         }
     }
+    memory.admit(data.root())?;
+    let heap = if memory.is_offline() {
+        Some(super::heap::HeapPolicy::install_with_memory(memory)?)
+    } else {
+        None
+    };
     if role != ConnectionRole::Reader {
         match data.root().create_file("orch.db") {
             Ok(_) => (),
@@ -96,6 +160,9 @@ pub fn open_connection(
         data.database_path(),
         flags | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
+    if memory.is_offline() {
+        super::heap::HeapPolicy::early_connection(&conn)?;
+    }
     let version = conn.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))? as usize;
     if version > super::migrations::SCHEMA_VERSION {
         return Err(SqliteError::NewerSchema {
@@ -103,10 +170,13 @@ pub fn open_connection(
             binary: super::migrations::SCHEMA_VERSION,
         });
     }
-    configure(&mut conn, role, sync)?;
+    configure(&mut conn, role, sync, memory.is_offline())?;
     Ok(ConnectionHandle {
         connection: conn,
         directory: data,
+        _heap: heap,
+        memory: memory.clone(),
+        _reservation: reservation,
     })
 }
 
@@ -114,6 +184,7 @@ pub(super) fn configure(
     conn: &mut Connection,
     role: ConnectionRole,
     sync: Synchronous,
+    offline: bool,
 ) -> Result<()> {
     conn.busy_timeout(std::time::Duration::from_millis(5000))?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
@@ -134,6 +205,9 @@ pub(super) fn configure(
     check(conn, "busy_timeout", 5000)?;
     if role != ConnectionRole::Reader {
         set_and_check(conn, "wal_autocheckpoint", 0)?;
+        if offline {
+            set_and_check(conn, "cache_spill", 0)?;
+        }
         set_and_check(conn, "fullfsync", 1)?;
         set_and_check(conn, "checkpoint_fullfsync", 1)?;
         conn.set_transaction_behavior(TransactionBehavior::Immediate);
