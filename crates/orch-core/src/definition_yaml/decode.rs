@@ -274,15 +274,26 @@ fn scalar(text: &str, style: ScalarStyle, tag: Option<&saphyr_parser::Tag>) -> D
     Ok(Value::String(text.to_owned()))
 }
 
+/// An explicit `!!float`: the grammar of the 1.0 reader's own `parse_f64`
+/// (serde_yaml_ng 0.10 `de.rs`), spelling for spelling. A `+` may precede a number or
+/// `.inf` only, and no second sign may follow it; `-.inf` and `.nan` are the only
+/// spellings of their kind, so `+-.inf`, `+-1.5` and `+.nan` stay refused.
 fn float(text: &str) -> Option<f64> {
-    let positive = text.strip_prefix('+').unwrap_or(text);
-    match positive {
-        ".inf" | ".Inf" | ".INF" => Some(f64::INFINITY),
-        "-.inf" | "-.Inf" | "-.INF" => Some(f64::NEG_INFINITY),
-        ".nan" | ".NaN" | ".NAN" => Some(f64::NAN),
-        _ if !positive.starts_with('+') => positive.parse::<f64>().ok().filter(|f| f.is_finite()),
-        _ => None,
+    let unpositive = if let Some(unpositive) = text.strip_prefix('+') {
+        if unpositive.starts_with(['+', '-']) {
+            return None;
+        }
+        unpositive
+    } else {
+        text
+    };
+    match (unpositive, text) {
+        (".inf" | ".Inf" | ".INF", _) => return Some(f64::INFINITY),
+        (_, "-.inf" | "-.Inf" | "-.INF") => return Some(f64::NEG_INFINITY),
+        (_, ".nan" | ".NaN" | ".NAN") => return Some(f64::NAN.copysign(1.0)),
+        _ => {}
     }
+    unpositive.parse::<f64>().ok().filter(|f| f.is_finite())
 }
 
 fn construct(
@@ -402,13 +413,11 @@ pub(super) fn decode_value(text: &str, limits: &YamlLimits) -> Result<Value, Fau
 // separately: LS/PS correction can grow the text and has its own scratch ledger.
 #[cfg(test)]
 pub(super) fn decode_charged(text: &str, limits: &YamlLimits) -> (Result<Value, Fault>, Charged) {
-    decode_source_charged(
-        &Prepared::identity(Cow::Borrowed(super::strip_bom(text).unwrap_or(text))),
-        text.len(),
-        limits,
-    )
+    decode_source_charged(&Prepared::ready(text), text.len(), limits)
 }
 
+/// Builds the value of `text`, which may be the corrected spelling of the source, under the
+/// source-byte limit applied to `source_bytes`, the length of the bytes the reader was given.
 pub(super) fn decode_corrected_value(
     text: &Prepared<'_>,
     source_bytes: usize,
@@ -440,7 +449,9 @@ fn decode_source_charged(
                 observed: source_bytes as u64,
             }));
         }
-        super::strip_bom(prepared.canonical()).ok_or_else(|| invalid(super::DOUBLE_BOM))?;
+        if let Some(reason) = prepared.text_fault() {
+            return Err(invalid(reason));
+        }
         let nodes = arena(prepared, &staging)?;
         constructing = true;
         if nodes.is_empty() {

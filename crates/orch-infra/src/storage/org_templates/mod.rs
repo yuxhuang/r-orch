@@ -75,12 +75,6 @@ async fn parse_document_with(
     }
     let text = std::str::from_utf8(bytes)
         .map_err(|_| invalid(format!("{}: expected UTF-8", path.display())))?;
-    let text = orch_core::definition_yaml::strip_bom(text).ok_or_else(|| {
-        invalid(format!(
-            "{}: a byte-order mark may begin the source once and nowhere else",
-            path.display()
-        ))
-    })?;
     // The walk reads the same NEL-as-LF text as the shared reader below, so the two cannot see
     // different line structure. A raw LS or PS is left as it stands: the walk reads the same events
     // either way, and the shared reader below corrects it or refuses it. A NEL makes this an owned
@@ -90,6 +84,9 @@ async fn parse_document_with(
     let checked = (|| -> Result<()> {
         let prepared = orch_core::definition_yaml::walk_text(bytes.len(), text, walk)
             .map_err(|refusal| invalid(format!("{}: {refusal}", path.display())))?;
+        if let Some(reason) = prepared.text_fault() {
+            return Err(invalid(format!("{}: {reason}", path.display())));
+        }
         let mut depth = 0usize;
         let separator = orch_core::definition_yaml::has_line_separator(prepared.canonical());
         // The prepared events carry a private repair for a column-zero quoted block value (E50); a
@@ -98,8 +95,10 @@ async fn parse_document_with(
             let (event, _, _) = event.map_err(|e| {
                 if let EventError::Policy(fault) = &e {
                     // Preserve the shared reader's existing refusal and diagnostic while
-                    // enforcing its policy here, before this preliminary pass uses a node.
-                    if !separator || matches!(fault, AnchorFault::Directive) {
+                    // enforcing its policy here, before this preliminary pass uses a node. A raw
+                    // LS or PS in the text keeps the diagnostic of every fault the shared
+                    // reader names under one.
+                    if !separator || fault.is_reported_under_line_separators() {
                         return match fault {
                             AnchorFault::Name | AnchorFault::Directive => Error::serde(
                                 format!("{}: {fault}: {}", path.display(), fault.refusal()),
@@ -837,6 +836,8 @@ pub async fn init_bundle(destination: &Path, bundle: &Bundle) -> Result<()> {
 }
 
 #[cfg(test)]
+mod refused_prefix_tests;
+#[cfg(test)]
 mod tests;
 
 /// Account for the actual storage encoding, including YAML-1.1 quoting.
@@ -856,11 +857,24 @@ pub fn validate_record_size(record: &orch_domain::Agent) -> Result<()> {
 mod parser_bom_tests {
     use super::*;
 
+    /// libyaml counts the mark as a column, so a `---` after it is not a marker: 1.0 refused
+    /// this document, and so does this reader. On the next line it is a marker.
     #[tokio::test]
-    async fn leading_bom_does_not_hide_the_document_marker() {
-        let value = parse_document(Path::new("org.yml"), "\u{feff}---\nname: team\n".as_bytes())
-            .await
-            .unwrap();
+    async fn a_marker_on_the_line_of_the_leading_bom_is_not_a_marker() {
+        assert!(
+            parse_document(Path::new("org.yml"), "\u{feff}---\nname: team\n".as_bytes())
+                .await
+                .is_err()
+        );
+        assert!(
+            serde_yaml_ng::from_str::<serde_yaml_ng::Value>("\u{feff}---\nname: team\n").is_err()
+        );
+        let value = parse_document(
+            Path::new("org.yml"),
+            "\u{feff}\n---\nname: team\n".as_bytes(),
+        )
+        .await
+        .unwrap();
         assert_eq!(value["name"], "team");
     }
 }

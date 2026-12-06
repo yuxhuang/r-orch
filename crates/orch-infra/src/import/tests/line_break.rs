@@ -800,6 +800,11 @@ async fn files_the_writer_made_read_back_whole_or_are_refused() {
                     read_back += 1;
                 }
                 Err(refusal) => {
+                    assert!(
+                        orch_core::definition_yaml::has_line_separator(source),
+                        "ordinary writer output refused: {text:?} {source} {refusal:?}"
+                    );
+                    assert_eq!(refusal.rule, "line_break");
                     *refused_rules.entry(refusal.rule).or_default() += 1;
                     refused += 1;
                 }
@@ -813,21 +818,8 @@ async fn files_the_writer_made_read_back_whole_or_are_refused() {
     }
     eprintln!("writer files: {read_back} read back, {refused} refused {refused_rules:?}");
     assert!(read_back > 100, "{read_back}");
-    // Only a rule this change makes, or one the safe parser already made, refuses a file.
-    for rule in refused_rules.keys() {
-        assert!(
-            matches!(
-                *rule,
-                "line_break"
-                    | "block_scalar_blank"
-                    | "block_scalar_root"
-                    | "block_scalar_eof"
-                    | "implicit_key"
-                    | "parse"
-            ),
-            "{rule}"
-        );
-    }
+    assert_eq!((read_back, refused), (164, 56));
+    assert_eq!(refused_rules.get("line_break"), Some(&56));
 }
 
 // ---------------------------------------------------------------------------------------
@@ -954,11 +946,16 @@ async fn generated(seed: u64, rounds: usize) -> Tally {
     tally
 }
 
-fn assert_no_other_value(tally: &Tally) {
+fn assert_no_new_or_other_value(tally: &Tally) {
     assert!(
         tally.other_value.is_empty(),
         "{:#?}",
         &tally.other_value[..tally.other_value.len().min(20)]
+    );
+    assert!(
+        tally.accepts_refused.is_empty(),
+        "{:#?}",
+        &tally.accepts_refused[..tally.accepts_refused.len().min(30)]
     );
 }
 
@@ -966,7 +963,7 @@ fn assert_no_other_value(tally: &Tally) {
 async fn generated_documents_are_never_read_as_another_value() {
     let tally = generated(0x9e37_79b9_7f4a_7c15, 40_000).await;
     eprintln!("generated: {}", tally.summary());
-    assert_no_other_value(&tally);
+    assert_no_new_or_other_value(&tally);
     assert!(tally.same.len() > 3_000, "{}", tally.summary());
 }
 
@@ -978,7 +975,7 @@ async fn generated_documents_soak() {
     for seed in 1..=25u64 {
         let tally = generated(seed.wrapping_mul(0x2545_f491_4f6c_dd1d), 40_000).await;
         eprintln!("soak {seed}: {}", tally.summary());
-        assert_no_other_value(&tally);
+        assert_no_new_or_other_value(&tally);
     }
 }
 
@@ -1002,6 +999,16 @@ async fn an_implicit_key_is_read_or_refused_at_the_length_1_0_draws() {
             format!("k: {{'{plain}': 1}}\n"),
             format!("? {plain}\n: 1\n"),
             format!("{{? {plain} : 1}}\n"),
+            format!("{{&x {plain}: 1}}\n"),
+            format!("{{[{plain}]: 1}}\n"),
+            format!("{{&x [{plain}]: 1}}\n"),
+            format!("{{? &x [{plain}]: 1}}\n"),
+            format!("{{{{{plain}: 0}}: 1}}\n"),
+            format!("{{&x '{plain}': 1}}\n"),
+            format!("{{&x\n {plain}: 1}}\n"),
+            format!("{{? &x {plain} : 1}}\n"),
+            format!("a: &{plain} key\nb: {{*{plain} : 1}}\n"),
+            format!("a: &{plain} key\nb: {{? *{plain} : 1}}\n"),
         ] {
             let (new, old) = (importer(&text).await, legacy(&text));
             match (&new, &old) {
@@ -1040,4 +1047,110 @@ fn a_document_of_eighty_thousand_keys_is_checked_in_one_linear_pass() {
     // The same with a NEL: one copy, then the same pass.
     let nel = block.replacen("\n", NEL, 1);
     check_yaml(nel.as_bytes(), Limits::YAML).unwrap();
+}
+
+#[tokio::test]
+async fn newline_only_writer_fields_preserve_typed_values() {
+    for text in ["\n", "\n\n", "\n\n\n"] {
+        for (description, title) in [(text, "t"), ("d", text)] {
+            let task = task_with(description, title);
+            let bytes = written(&task).await;
+            let old: orch_domain::task::Task = serde_yaml_ng::from_slice(&bytes).unwrap();
+            assert_eq!(old, task);
+            let new: orch_domain::task::Task = decode_yaml(&bytes, Limits::YAML)
+                .await
+                .unwrap_or_else(|r| panic!("{text:?} {} {r:?}", String::from_utf8_lossy(&bytes)));
+            assert_eq!(new, task);
+        }
+    }
+}
+
+#[tokio::test]
+async fn anchored_keys_keep_unicode_character_and_line_boundaries() {
+    for n in [
+        338, 339, 340, 341, 342, 508, 509, 510, 511, 512, 1018, 1019, 1020, 1021, 1022, 1023, 1024,
+        1025, 1026,
+    ] {
+        for c in ['a', 'é', '日'] {
+            let key = c.to_string().repeat(n);
+            for br in ["\n", "\r\n", "\r", "\u{85}"] {
+                for text in [
+                    format!("{{&x {key}: 1}}{br}"),
+                    format!("{{&x '{key}': 1}}{br}"),
+                    format!("{{&x{br} {key}: 1}}{br}"),
+                    format!("{{? &x{br} '{key}' : 1}}{br}"),
+                    format!("? &x{br} '{key}'{br}: 1{br}"),
+                ] {
+                    assert_eq!(
+                        importer(&text).await,
+                        legacy(&text),
+                        "n={n} c={c} br={br:?} {text}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn generated_syntax_boundaries_preserve_legacy_neighbors() {
+    let refused = [
+        ":",
+        ": value\n",
+        "{:}",
+        "{ : 1}",
+        "k: { : 1}\n",
+        "[x:, c]",
+        "[x:]",
+        "[:]\n",
+        "[x:?y]\n",
+        "-\tb",
+        "- \tb",
+        "a:\n \t# comment\n",
+        "''\n\t",
+        "a: |\n  \ta\n",
+        "a: |\n  a\n \t\n",
+    ];
+    let accepted = [
+        "?\n: value\n",
+        "{? : 1}\n",
+        "{? :}\n",
+        "[? : ]\n",
+        "'': value\n",
+        "{null: 1}\n",
+        "[x: , c]\n",
+        "['x:', c]\n",
+        "[\"x:\", c]\n",
+        "x:\n",
+        "- b\n",
+        "a: b\tc\n",
+        "a: \t\n",
+        "[\t a, \n\tb]\n",
+        "a: 'a\n \tb'\n",
+        "a: x\tb\n",
+        "a: |2\n  \ta\n",
+        "a: |\n  a\n  \t\n",
+        "# \tcomment\na: b\n",
+        "\n- &x\t",
+        "---\t\r #- '\n    \r\n---|",
+        "\u{85}  &x\t:",
+        "? \n  \n\n  \n a\n? #\n: >-\n   \n\n",
+        "a: x\n \t\n",
+    ];
+    let mut admissions = Vec::new();
+    for text in refused {
+        assert_eq!(legacy(text), Outcome::Refused, "negative fixture {text:?}");
+        if importer(text).await != Outcome::Refused {
+            admissions.push(text);
+        }
+    }
+    for text in accepted {
+        let old = legacy(text);
+        assert!(
+            matches!(old, Outcome::Value(_)),
+            "positive fixture {text:?}"
+        );
+        assert_eq!(importer(text).await, old, "positive fixture {text:?}");
+    }
+    assert!(admissions.is_empty(), "new admissions: {admissions:?}");
 }
