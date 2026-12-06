@@ -103,6 +103,21 @@ async fn restart_preserves_unrelated_corrupt_history_and_becomes_ready() {
         .await
         .unwrap();
     preserved(&runs);
+    let mut raw = Raw::session(&restarted, "cli", "normal").await;
+    for (op, args) in [
+        ("run.get", json!({"id": "run_broken"})),
+        ("run.list", json!({})),
+        ("run.history", json!({})),
+    ] {
+        let reply = raw.request(20, op, args).await;
+        assert!(
+            reply["err"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("run_broken.json"),
+            "{reply}"
+        );
+    }
     restarted.shutdown().await.unwrap();
     preserved(&runs);
 }
@@ -373,12 +388,14 @@ async fn restart_recovers_dead_corrupt_summary_without_inventing_outcome() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn invalid_pid_reservations_survive_ticks_cancel_and_restart_without_signals() {
+async fn live_and_invalid_pid_reservations_survive_ticks_cancel_and_restart_without_signals() {
     use std::sync::{Arc, atomic::Ordering};
-    for pid in [0, u32::MAX] {
+    for pid in [0, u32::MAX, 4321] {
         let (project, id, _) = seeded_reservation(pid).await;
         let processes = Arc::new(ReservedProcesses::default());
-        processes.dead.lock().unwrap().push(pid);
+        if pid != 4321 {
+            processes.dead.lock().unwrap().push(pid);
+        }
         for _ in 0..2 {
             let daemon = DaemonHarness::builder()
                 .processes(processes.clone())
@@ -416,4 +433,156 @@ async fn invalid_pid_reservations_survive_ticks_cancel_and_restart_without_signa
         }
         assert_eq!(processes.signals.load(Ordering::SeqCst), 0);
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn registered_remote_corrupt_reservation_survives_restart_and_maintenance() {
+    use std::sync::{Arc, atomic::Ordering};
+    let (project, id, _) = seeded_reservation(4321).await;
+    let root = project.project_root().join(".orchestry");
+    let mut state: orch_domain::OrchestratorState =
+        serde_json::from_slice(&std::fs::read(root.join("state.json")).unwrap()).unwrap();
+    let entry = state.running.get_mut(&id).unwrap();
+    entry.agent_id = "reserved@peer".into();
+    entry.remote = Some(orch_domain::RemoteRunRef::new("peer", "exec_reserved"));
+    std::fs::write(root.join("state.json"), serde_json::to_vec(&state).unwrap()).unwrap();
+    let registry = orch_infra::storage::remote::FileRemoteStore::new(
+        orch_infra::storage::Paths::new(project.project_root().to_path_buf()),
+    );
+    registry
+        .add(orch_domain::RemoteConfig {
+            alias: "peer".into(),
+            addr: "127.0.0.1:1".into(),
+            added_at: "2026-12-06T00:00:00Z".into(),
+        })
+        .await
+        .unwrap();
+    let processes = Arc::new(ReservedProcesses::default());
+    processes.dead.lock().unwrap().push(4321);
+    for _ in 0..2 {
+        let daemon = DaemonHarness::builder()
+            .processes(processes.clone())
+            .on_socket()
+            .maintenance_timer(false)
+            .start_in(project.project_root())
+            .await
+            .unwrap();
+        daemon.step_dispatch().await.unwrap();
+        daemon
+            .engine()
+            .orchestrator
+            .daemon_reconcile_dead_local_runs()
+            .await
+            .unwrap();
+        let state = daemon.engine().state.read().await.unwrap();
+        let entry = state.running.get(&id).expect("remote ownership retained");
+        assert_eq!(entry.run_id, "run_broken");
+        assert_eq!(
+            entry.remote.as_ref().unwrap().phase,
+            orch_domain::RemotePhase::Unknown
+        );
+        assert_eq!(
+            daemon
+                .engine()
+                .tasks
+                .get(&id)
+                .await
+                .unwrap()
+                .unwrap()
+                .feedback
+                .as_deref(),
+            Some("earlier feedback")
+        );
+        preserved(&root.join("runs"));
+        daemon.shutdown().await.unwrap();
+        preserved(&root.join("runs"));
+    }
+    assert_eq!(processes.signals.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn startup_propagates_summary_io_error_instead_of_publishing_ready() {
+    let daemon = DaemonHarness::builder()
+        .maintenance_timer(false)
+        .start()
+        .await
+        .unwrap();
+    let project = daemon.quiesce().await.unwrap();
+    let broken = project.project_root().join(".orchestry/runs/io.json");
+    std::fs::create_dir_all(&broken).unwrap();
+    let result = DaemonHarness::builder()
+        .maintenance_timer(false)
+        .on_socket()
+        .start_in(project.project_root())
+        .await;
+    match result {
+        Err(orch_daemon::DaemonError::Core(orch_core::Error::Io { path, .. })) => {
+            assert_eq!(path.as_deref(), Some(broken.as_path()))
+        }
+        Err(error) => panic!("expected distinct I/O failure: {error:?}"),
+        Ok(daemon) => {
+            daemon.shutdown().await.unwrap();
+            panic!("I/O failure must gate READY");
+        }
+    }
+}
+
+#[tokio::test]
+async fn failed_feedback_write_retains_durable_reservation_until_recovery() {
+    use std::sync::{Arc, atomic::Ordering};
+    let (project, id, _) = seeded_reservation(4321).await;
+    let root = project.project_root().join(".orchestry");
+    let index = root.join("tasks/_index.json");
+    let original = std::fs::read(&index).unwrap();
+    std::fs::remove_file(&index).unwrap();
+    std::fs::create_dir(&index).unwrap();
+    let processes = Arc::new(ReservedProcesses::default());
+    processes.dead.lock().unwrap().push(4321);
+    let result = DaemonHarness::builder()
+        .processes(processes.clone())
+        .maintenance_timer(false)
+        .on_socket()
+        .start_in(project.project_root())
+        .await;
+    assert!(matches!(
+        result,
+        Err(orch_daemon::DaemonError::Core(orch_core::Error::Io { .. }))
+    ));
+    let state: orch_domain::OrchestratorState =
+        serde_json::from_slice(&std::fs::read(root.join("state.json")).unwrap()).unwrap();
+    assert_eq!(state.running[&id].run_id, "run_broken");
+    preserved(&root.join("runs"));
+    std::fs::remove_dir(&index).unwrap();
+    std::fs::write(&index, original).unwrap();
+    let recovered = DaemonHarness::builder()
+        .processes(processes.clone())
+        .maintenance_timer(false)
+        .on_socket()
+        .start_in(project.project_root())
+        .await
+        .unwrap();
+    assert!(
+        !recovered
+            .engine()
+            .state
+            .read()
+            .await
+            .unwrap()
+            .running
+            .contains_key(&id)
+    );
+    let feedback = recovered
+        .engine()
+        .tasks
+        .get(&id)
+        .await
+        .unwrap()
+        .unwrap()
+        .feedback
+        .unwrap();
+    assert_eq!(feedback.matches("outcome unknown").count(), 1);
+    assert!(feedback.contains("run_broken") && feedback.contains("earlier feedback"));
+    recovered.shutdown().await.unwrap();
+    preserved(&root.join("runs"));
+    assert_eq!(processes.signals.load(Ordering::SeqCst), 0);
 }

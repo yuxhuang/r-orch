@@ -1,6 +1,6 @@
 # Corrupt run summary recovery
 
-status: approved contract; implementation pending
+status: implemented; qualification in progress
 owner: engine
 date: 2026-12-06
 spec: [requirements](../specs/2026-12-06-corrupt-run-recovery.md)
@@ -26,7 +26,7 @@ Reorder cancellation preflight before its task write. Annotate subsequent failur
 
 ## Status
 
-T1 reproduction preserved (two failing socket cases). T2–T3 partially implemented; local verification in progress. End-to-end startup remains held for approval of the additional container startup scan path; the existing orchestrator startup scope alone does not cover that scan. T4 pending.
+T1–T3 implemented. The approved startup integration uses execution history for the final run scan before READY; other startup store scans remain strict. Both original regressions and the extended socket cases pass (10 corrupt recovery, 2 preparation cleanup). T4 documentation updated; focused engine/infra, fast checks and independent code/security review precede publication qualification. Earlier failures and fixture corrections remain in the private receipts; no success is inferred from them.
 
 ## Test plan
 

@@ -919,6 +919,49 @@ mod tests {
     use orch_core::test_support::{make_run, make_task};
 
     #[tokio::test]
+    async fn corrupt_release_requires_current_entry_dead_pid_and_no_collector() {
+        let h = Harness::builder().build();
+        let mut state = state_running("tsk_reserved", "agt_reserved", "run_broken", 4321, NOW_ISO);
+        let entry = state.running["tsk_reserved"].clone();
+        h.processes.set_dead(4321);
+        assert!(
+            h.orchestrator
+                .corrupt_reservation_releasable(&state, "tsk_reserved", &entry)
+                .await
+        );
+        for collectors in [
+            &h.orchestrator.inner.active_collectors,
+            &h.orchestrator.inner.finishing_collectors,
+        ] {
+            collectors.lock().await.insert("tsk_reserved".into());
+            assert!(
+                !h.orchestrator
+                    .corrupt_reservation_releasable(&state, "tsk_reserved", &entry)
+                    .await
+            );
+            collectors.lock().await.clear();
+        }
+        h.processes.set_alive(4321);
+        assert!(
+            !h.orchestrator
+                .corrupt_reservation_releasable(&state, "tsk_reserved", &entry)
+                .await
+        );
+        h.processes.set_dead(4321);
+        state.running.get_mut("tsk_reserved").unwrap().run_id = "run_successor".into();
+        assert!(
+            !h.orchestrator
+                .corrupt_reservation_releasable(&state, "tsk_reserved", &entry)
+                .await
+        );
+        assert!(
+            !h.orchestrator
+                .corrupt_reservation_releasable(&state, "another_task", &entry)
+                .await
+        );
+    }
+
+    #[tokio::test]
     async fn daemon_worker_quarantine_keeps_its_missing_agent_policy() {
         for alive in [true, false] {
             let h = Harness::builder()

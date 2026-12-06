@@ -1,6 +1,6 @@
 # Corrupt run summary recovery
 
-status: approved contract; implementation pending
+status: implemented; qualification in progress
 owner: engine
 date: 2026-12-06
 plan: [implementation plan](../plans/2026-12-06-corrupt-run-recovery.md)
@@ -33,7 +33,7 @@ Live incident cleanup, reconstructing summaries, changing retry transitions, dep
 
 Use existing file-backed ports and operations. No process signal is authorized by corrupt metadata. Execution snapshots can fall back to task-filtered history after a serialization failure; operator scans remain strict. No changes to stored run/event formats.
 
-Security: existing local owner socket exposure and file permissions remain; existing input bounds apply. Diagnostics include the original parse path. Saved run identifiers in durable feedback are bounded and escaped for display. No diagnostic becomes a shell argument; no child environment changes.
+Security: existing local owner socket exposure and file permissions remain; existing input bounds apply. Diagnostics include the original parse path. Saved run identifiers in durable feedback are escaped for display. No diagnostic becomes a shell argument; no child environment changes.
 
 ## Verification environment
 
@@ -45,4 +45,4 @@ None within this contract. Additional product paths or contract changes require 
 
 ## Verification
 
-Pending implementation; preserved reproduction ran twice: 0 passed, 2 failed before the repair.
+Preserved original reproduction: 0 passed, 2 failed before the repair. Linux focused socket suites: 10 corrupt-recovery tests and 2 preparation-cleanup tests passed. These cover independent dispatch, strict operator reads, truthful cancellation, dead/live/invalid PID and registered remote reservations, repeated recovery/restart, evidence preservation and startup I/O refusal. The engine suite also checks active/finishing collector and current-entry guards. Focused engine/infra and development fast results are recorded in the PR; hosted Linux check/test and independent code/security review remain required.

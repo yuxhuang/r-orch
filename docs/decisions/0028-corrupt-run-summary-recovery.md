@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted contract, 2026-12-06; implementation pending.
+Accepted and implemented, 2026-12-06; review and hosted qualification pending.
 
 ## Context
 
