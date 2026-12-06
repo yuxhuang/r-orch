@@ -410,10 +410,7 @@ fn check_lease(
 fn encode(event: &RunEvent) -> Result<(i64, &'static str, String)> {
     let payload = serde_json::to_string(event)
         .map_err(|e| invalid(&format!("event cannot be stored as JSON: {e}")))?;
-    let at = event
-        .timestamp
-        .parse::<jiff::Timestamp>()
-        .map_or(0, |t| t.as_millisecond());
+    let at = event_at(event);
     Ok((at, event.event_type.as_str(), payload))
 }
 
@@ -511,19 +508,37 @@ fn decode_all(
     let mut events = Vec::new();
     for row in rows {
         let (seq, kind, payload) = row?;
-        let seq = unsigned(seq, "event sequence")?;
-        let payload = load_payload(conn, project, &payload, disk)?;
-        let event: RunEvent = serde_json::from_str(&payload).map_err(|e| {
-            EventsError::Corrupt(format!("event {seq}: payload is not an event: {e}"))
-        })?;
-        if kind.parse::<RunEventType>() != Ok(event.event_type) {
-            return Err(EventsError::Corrupt(format!(
-                "event {seq}: type column {kind:?} disagrees with its payload"
-            )));
-        }
-        events.push(SequencedEvent { seq, event });
+        events.push(decode_one(conn, project, disk, seq, &kind, &payload)?);
     }
     Ok(events)
+}
+
+/// Same single-row decoder for normal event reads and locked completion.
+pub(in crate::sqlite) fn decode_one(
+    conn: &Connection,
+    project: &str,
+    disk: Option<&DiskBlobStore>,
+    seq: i64,
+    kind: &str,
+    payload: &str,
+) -> Result<SequencedEvent> {
+    let seq = unsigned(seq, "event sequence")?;
+    let payload = load_payload(conn, project, payload, disk)?;
+    let event: RunEvent = serde_json::from_str(&payload)
+        .map_err(|e| EventsError::Corrupt(format!("event {seq}: payload is not an event: {e}")))?;
+    if kind.parse::<RunEventType>() != Ok(event.event_type) {
+        return Err(EventsError::Corrupt(format!(
+            "event {seq}: type column {kind:?} disagrees with its payload"
+        )));
+    }
+    Ok(SequencedEvent { seq, event })
+}
+
+pub(in crate::sqlite) fn event_at(event: &RunEvent) -> i64 {
+    event
+        .timestamp
+        .parse::<jiff::Timestamp>()
+        .map_or(0, |t| t.as_millisecond())
 }
 
 fn unsigned(value: i64, what: &str) -> Result<u64> {

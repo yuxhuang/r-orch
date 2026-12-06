@@ -48,7 +48,7 @@ impl Hooks for Direct {
 /// `blobs/sha256/` and `blobs/tmp/` of one data directory, held by descriptor.
 pub struct DiskBlobStore {
     sha256: ConfinedDir,
-    tmp: ConfinedDir,
+    tmp: Option<ConfinedDir>,
     hooks: Box<dyn Hooks>,
     #[cfg(test)]
     fail_stream_read: std::sync::atomic::AtomicBool,
@@ -81,6 +81,24 @@ impl DiskBlobStore {
         Self::with_hooks(data_root, Box::new(Direct))
     }
 
+    /// Opens existing object directories without creating or syncing anything.
+    /// This capability refuses every mutation, including deduplication syncs.
+    pub(crate) fn open_read_only(data_root: &ConfinedDir) -> Result<Self> {
+        Ok(Self {
+            sha256: data_root.open_dir("blobs")?.open_dir("sha256")?,
+            tmp: None,
+            hooks: Box::new(Direct),
+            #[cfg(test)]
+            fail_stream_read: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    fn writable_tmp(&self) -> Result<&ConfinedDir> {
+        self.tmp
+            .as_ref()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::PermissionDenied).into())
+    }
+
     pub(crate) fn with_hooks(data_root: &ConfinedDir, hooks: Box<dyn Hooks>) -> Result<Self> {
         let blobs = data_root.ensure_dir("blobs")?;
         let sha256 = blobs.ensure_dir("sha256")?;
@@ -89,7 +107,7 @@ impl DiskBlobStore {
         data_root.sync()?;
         Ok(Self {
             sha256,
-            tmp,
+            tmp: Some(tmp),
             hooks,
             #[cfg(test)]
             fail_stream_read: std::sync::atomic::AtomicBool::new(false),
@@ -105,6 +123,7 @@ impl DiskBlobStore {
     /// Stores the bytes and returns their hash; a blob already stored, and intact, is not written again.
     /// When this returns the bytes are durable under their name, so a row may name them.
     pub fn put(&self, bytes: &[u8]) -> Result<BlobHash> {
+        self.writable_tmp()?;
         if bytes.len() as u64 > MAX_BLOB_BYTES {
             return Err(BlobError::TooLarge {
                 limit: MAX_BLOB_BYTES,
@@ -123,13 +142,13 @@ impl DiskBlobStore {
         let result = self.publish(bytes, &tmp_name, &ab, &cd, &name);
         if result.is_err() {
             // The temporary file is ours; best effort, the sweep removes what this leaves.
-            let _ = self.tmp.remove_file(&tmp_name);
+            let _ = self.writable_tmp()?.remove_file(&tmp_name);
         }
         result.map(|()| hash)
     }
 
     fn publish(&self, bytes: &[u8], tmp_name: &str, ab: &str, cd: &str, name: &str) -> Result<()> {
-        let mut file = self.tmp.create_file(tmp_name)?;
+        let mut file = self.writable_tmp()?.create_file(tmp_name)?;
         self.hooks
             .run(Step::WriteTmp, &mut || Ok(file.write_all(bytes)?))?;
         self.hooks
@@ -137,7 +156,7 @@ impl DiskBlobStore {
         let (ab_dir, _) = open_or_create(&self.sha256, ab)?;
         let (cd_dir, _) = open_or_create(&ab_dir, cd)?;
         self.hooks.run(Step::Publish, &mut || {
-            Ok(self.tmp.rename(tmp_name, &cd_dir, name)?)
+            Ok(self.writable_tmp()?.rename(tmp_name, &cd_dir, name)?)
         })?;
         self.sync_name(ab, cd, name)
     }
@@ -151,7 +170,7 @@ impl DiskBlobStore {
             // Sync ancestors even if created by a previous failed put.
             ab_dir.sync()?;
             self.sha256.sync()?;
-            self.tmp.sync()?;
+            self.writable_tmp()?.sync()?;
             Ok(())
         })
     }
@@ -181,6 +200,7 @@ impl DiskBlobStore {
     /// Deletes a blob's file; an absent blob is success (the `blob.delete` intent is repeated). Returns
     /// whether a file was removed. A link or special file at the name is refused and left in place.
     pub fn remove(&self, hash: &BlobHash) -> Result<bool> {
+        self.writable_tmp()?;
         let (ab, cd, name) = names(hash);
         match self.shard(&ab, &cd).and_then(|dir| dir.remove_file(&name)) {
             Ok(()) => Ok(true),
@@ -585,5 +605,27 @@ mod retry_stream_tests {
             ),
             Err(RetryStreamError::Corrupt)
         ));
+    }
+}
+
+#[cfg(test)]
+mod read_only_tests {
+    use super::*;
+    #[test]
+    fn existing_object_reader_never_creates_or_repairs_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = ConfinedDir::open(temp.path()).unwrap();
+        assert!(DiskBlobStore::open_read_only(&root).is_err());
+        assert!(!temp.path().join("blobs").exists());
+        let store = DiskBlobStore::open(&root).unwrap();
+        let hash = store.put(b"synthetic").unwrap();
+        drop(store);
+        std::fs::remove_dir(temp.path().join("blobs/tmp")).unwrap();
+        let read = DiskBlobStore::open_read_only(&root).unwrap();
+        assert_eq!(read.get(&hash).unwrap(), b"synthetic");
+        assert!(read.put(b"synthetic").is_err());
+        assert!(read.remove(&hash).is_err());
+        assert!(!temp.path().join("blobs/tmp").exists());
+        assert_eq!(read.get(&hash).unwrap(), b"synthetic");
     }
 }

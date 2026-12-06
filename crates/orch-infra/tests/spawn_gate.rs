@@ -47,6 +47,11 @@ const EXCEPTIONS: &[(&str, usize, &str)] = &[
         "cfg(test) ETXTBSY-safe version-probe script writer",
     ),
     (
+        "orch-infra/src/data_dir/confined.rs",
+        1,
+        "cfg(test) exact crash-child re-exec with a cleared environment and private fixture; parent waits for exit 73",
+    ),
+    (
         "orch-infra/src/data_dir/spool.rs",
         1,
         "cfg(test) synthetic SIGKILL child; parent reaps it before fixture cleanup",
@@ -340,6 +345,8 @@ fn daemon_linked_process_constructions_are_gated_or_explicitly_excluded() {
             ("orch-infra/src/process/manager.rs".into(), 1),
             ("orch-infra/src/models/discovery.rs".into(), 1),
             ("orch-infra/src/storage/remote.rs".into(), 1),
+            // cfg(test): the fresh child that probes SQLite's heap-limit refusal.
+            ("orch-infra/src/sqlite/import_integrity.rs".into(), 1),
         ])
     );
 }

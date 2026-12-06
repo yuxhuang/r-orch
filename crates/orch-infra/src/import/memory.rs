@@ -80,6 +80,10 @@ pub struct MemoryFailure {
 #[derive(Debug, Default)]
 struct Ledger {
     used: u64,
+    // Retained for the entire invocation: a lower global readback cannot erase
+    // pages allocated earlier under a larger cap. Count this global heap once,
+    // regardless of the number of participating connections or contexts.
+    heap: Option<u64>,
     failure: Option<MemoryFailure>,
 }
 #[derive(Debug, Clone)]
@@ -158,6 +162,34 @@ impl Budget {
             state.failure.get_or_insert(error);
         }
         error
+    }
+    /// Reserve one invocation-wide SQLite heap. Retained until all budget
+    /// owners drop; a later context may tighten but cannot release its history.
+    pub fn sqlite_heap(&self, maximum: u64) -> Result<u64, MemoryFailure> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| self.error(Mechanism::SqliteHeap, None))?;
+        if let Some(heap) = state.heap {
+            return Ok(heap.min(maximum));
+        }
+        let remaining = self
+            .limit
+            .bytes()
+            .checked_sub(state.used)
+            .ok_or_else(|| self.error(Mechanism::SqliteHeap, None))?;
+        let heap = maximum.min(remaining);
+        if heap == 0 {
+            let error = self.error(Mechanism::SqliteHeap, state.used.checked_add(1));
+            state.failure.get_or_insert(error);
+            return Err(error);
+        }
+        state.used = state
+            .used
+            .checked_add(heap)
+            .ok_or_else(|| self.error(Mechanism::SqliteHeap, None))?;
+        state.heap = Some(heap);
+        Ok(heap)
     }
 }
 
@@ -289,6 +321,25 @@ mod tests {
         assert_eq!(b.remaining().unwrap(), 4);
         drop(c);
         assert_eq!(b.remaining().unwrap(), 10);
+    }
+    #[test]
+    fn the_sqlite_heap_is_charged_once_and_kept_for_the_whole_invocation() {
+        let b = budget(100);
+        assert_eq!(b.sqlite_heap(30).unwrap(), 30);
+        assert_eq!(b.remaining().unwrap(), 70);
+        // Later contexts share the one charge. A smaller cap does not return it
+        // and a larger one cannot raise the heap above what is already retained.
+        assert_eq!(b.clone().sqlite_heap(30).unwrap(), 30);
+        assert_eq!(b.sqlite_heap(10).unwrap(), 10);
+        assert_eq!(b.sqlite_heap(50).unwrap(), 30);
+        assert_eq!(b.remaining().unwrap(), 70);
+        // With nothing left the heap is refused, and the refusal is remembered.
+        let full = budget(20);
+        let _held = full.reserve(Mechanism::Orch, 20).unwrap();
+        let error = full.sqlite_heap(5).unwrap_err();
+        assert_eq!(error.mechanism, Mechanism::SqliteHeap);
+        assert_eq!(full.failure(), Some(error));
+        assert_eq!(full.remaining().unwrap(), 0);
     }
     #[test]
     fn growth_reserves_before_reallocation_and_drop_releases_exactly_once() {

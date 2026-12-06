@@ -55,11 +55,7 @@ impl EncodedEvent {
         let payload = String::from_utf8(out.bytes).ok()?.into_boxed_str();
         Some(Self {
             seq: row.seq,
-            at: row
-                .event
-                .timestamp
-                .parse::<jiff::Timestamp>()
-                .map_or(0, |t| t.as_millisecond()),
+            at: event_at(&row.event),
             kind: row.event.event_type.as_str(),
             payload,
         })
