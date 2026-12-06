@@ -176,9 +176,12 @@ fn the_source_limit_counts_a_leading_bom_and_the_documents_are_read_without_it()
         refusal(&err),
         refused("bytes", text.len() as u64 - 1, text.len() as u64)
     );
-    // A marker after the mark is still a marker (saphyr alone would read the mark
-    // as scalar text).
-    assert!(walk("\u{feff}---\na: 1\n", &YamlLimits::SHARED).is_ok());
+    // libyaml counts the mark as a column, so `---` after it is not a marker: the first line
+    // is a plain scalar that begins with it, and `---` then a mapping is a refusal. A marker
+    // on a later line is one.
+    assert!(walk("\u{feff}--- a\n", &YamlLimits::SHARED).is_ok());
+    assert!(walk("\u{feff}---\na: 1\n", &YamlLimits::SHARED).is_err());
+    assert!(walk("\u{feff}\n---\na: 1\n", &YamlLimits::SHARED).is_ok());
     // One mark only: libyaml would drop a second, saphyr would read it, so both refuse.
     assert!(decode::decode_value("\u{feff}\u{feff}a: 1\n", &YamlLimits::SHARED).is_err());
     let err = walk("\u{feff}\u{feff}a: 1\n", &YamlLimits::SHARED).unwrap_err();
@@ -484,9 +487,22 @@ async fn the_strict_reader_names_the_rule_it_refused_under() {
             .unwrap_err();
         assert!(err.to_string().contains(needle), "{doc:?}: {err}");
     }
-    let ok =
+    // The mark is a column of the first line (libyaml), so a second key at column 0 is a
+    // dedent and a refusal, as in 1.0; the mark alone on its line, or one key, reads.
+    assert!(
         parse_definition_yaml_bytes(Path::new("d.yml"), "\u{feff}a: 1\r\nb: [x]\r\n".as_bytes())
             .await
-            .unwrap();
+            .is_err()
+    );
+    let ok = parse_definition_yaml_bytes(
+        Path::new("d.yml"),
+        "\u{feff}\r\na: 1\r\nb: [x]\r\n".as_bytes(),
+    )
+    .await
+    .unwrap();
     assert_eq!(ok["a"], 1);
+    let ok = parse_definition_yaml_bytes(Path::new("d.yml"), "\u{feff}a: [x]\r\n".as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(ok["a"][0], "x");
 }

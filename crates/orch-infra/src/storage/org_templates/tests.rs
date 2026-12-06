@@ -1,4 +1,5 @@
 use super::*;
+use serde_json::json;
 
 async fn assert_parse_failure_reason(bytes: &[u8], reason: &str) {
     let path = Path::new("input.yml");
@@ -84,6 +85,193 @@ async fn strict_documents_reject_hostile_shapes() {
             .await
             .is_err()
     );
+}
+
+/// A raw NEL is the line break it is to orch 1.0 (libyaml): a key ends at it, a quoted
+/// scalar folds across it, and a comment ends at it.
+#[tokio::test]
+async fn a_raw_nel_is_a_line_break_in_an_organization_document() {
+    let nel = "\u{85}";
+    let path = Path::new("input.yml");
+    for (text, expected) in [
+        (format!("a: 1{nel}b: 2\n"), json!({"a": 1, "b": 2})),
+        (format!("a: x{nel}  y\n"), json!({"a": "x y"})),
+        (format!("a: \"x{nel}  y\"\n"), json!({"a": "x y"})),
+        (format!("a: 1 # note{nel}b: 2\n"), json!({"a": 1, "b": 2})),
+        (format!("a: |\n  x{nel}  y\n"), json!({"a": "x\ny\n"})),
+        // after a byte-order mark alone on its line (the mark is a column of the first line)
+        (
+            format!("\u{feff}{nel}a: 1{nel}b: 2\n"),
+            json!({"a": 1, "b": 2}),
+        ),
+    ] {
+        let value = parse_document(path, text.as_bytes())
+            .await
+            .unwrap_or_else(|e| panic!("{text:?}: {e}"));
+        assert_eq!(value, expected, "{text:?}");
+        let legacy: serde_yaml_ng::Value = serde_yaml_ng::from_str(&text).unwrap();
+        assert_eq!(
+            serde_json::to_value(&legacy).unwrap(),
+            expected,
+            "1.0 on {text:?}"
+        );
+    }
+    // A NEL after `a: 1` on the line of the mark is a dedent, refused by 1.0 and here alike.
+    let text = format!("\u{feff}a: 1{nel}b: 2\n");
+    assert!(parse_document(path, text.as_bytes()).await.is_err());
+    assert!(serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&text).is_err());
+    // As a plain scalar's line, the next line at column zero is not a continuation: refused
+    // by 1.0 and here alike, with the NEL's LF twin.
+    for text in [format!("a: x{nel}y\n"), "a: x\ny\n".to_owned()] {
+        assert!(
+            parse_document(path, text.as_bytes()).await.is_err(),
+            "{text:?}"
+        );
+        assert!(serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&text).is_err());
+    }
+    // Never the NEL kept in the value.
+    let text = format!("a: \"x{nel}y\"\n");
+    assert!(parse_document(path, text.as_bytes()).await.is_err());
+}
+
+/// The three other compatibility changes of the budgeted decoder reach this reader too: a
+/// `%YAML` version, a byte-order mark followed by a column-zero `...`, and (shared reader
+/// only) an explicit float.
+#[tokio::test]
+async fn an_organization_document_keeps_1_0_directive_and_marker_rules() {
+    let path = Path::new("input.yml");
+    for version in ["1.1", "1.2"] {
+        let text = format!("%YAML {version}\n---\na: 1\n");
+        assert_eq!(
+            parse_document(path, text.as_bytes()).await.unwrap(),
+            json!({"a": 1}),
+            "{text:?}"
+        );
+    }
+    for version in ["1.3", "1.0", "2.0", "1.10", "x"] {
+        let text = format!("%YAML {version}\n---\na: 1\n");
+        assert!(
+            parse_document(path, text.as_bytes()).await.is_err(),
+            "{text:?}"
+        );
+        assert!(serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&text).is_err());
+    }
+    for text in ["\u{feff}...\n", "\u{feff}...", "\u{feff}... # note\n"] {
+        let err = parse_document(path, text.as_bytes()).await.unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("input.yml"), "{message}");
+        assert!(
+            message.contains("a document-end marker cannot come before the first document"),
+            "{message}"
+        );
+    }
+    // A comment glued to the version is a comment, as 1.0 reads it; the first line after a
+    // mark is not a marker or a directive; a document end before any document is refused.
+    for text in [
+        "%YAML 1.2#c\n---\na: 1\n",
+        "%YAML 1.1#c\r\n---\r\na: 1\r\n",
+        "# note\n%YAML 1.2#c\n---\na: 1\n",
+        "\u{feff}\n%YAML 1.2#c\n---\na: 1\n",
+        "\u{feff}\n---\na: 1\n",
+    ] {
+        assert_eq!(
+            parse_document(path, text.as_bytes()).await.unwrap(),
+            json!({"a": 1}),
+            "{text:?}"
+        );
+        assert!(serde_yaml_ng::from_str::<serde_yaml_ng::Value>(text).is_ok());
+    }
+    assert_eq!(
+        parse_document(path, "\u{feff}--- a: 1\n".as_bytes())
+            .await
+            .unwrap(),
+        json!({"--- a": 1})
+    );
+    for text in [
+        "\u{feff}---\na: 1\n",
+        "\u{feff}%YAML 1.2\n---\na: 1\n",
+        "\u{feff}\n...\n",
+        "...\n",
+        "\n...\n",
+        "# note\n...\n",
+        "...\n---\na: 1\n",
+        "...\na: 1\n",
+    ] {
+        assert!(
+            parse_document(path, text.as_bytes()).await.is_err(),
+            "{text:?}"
+        );
+        assert!(serde_yaml_ng::from_str::<serde_yaml_ng::Value>(text).is_err());
+    }
+}
+
+/// E63 (R1): a leading mark is a column of the first line, so a first line that opens a block
+/// collection going on at column 0 is a refusal here as in 1.0, for a mapping, a sequence and
+/// an explicit key; the controls that 1.0 reads are read, with the same value.
+#[tokio::test]
+async fn a_first_line_block_collection_after_a_mark_is_refused_as_1_0_refuses_it() {
+    let path = Path::new("input.yml");
+    for (name, text) in [
+        ("mapping", "\u{feff}a: 1\nb: 2\n"),
+        ("mapping, CRLF", "\u{feff}a: 1\r\nb: 2\r\n"),
+        ("sequence", "\u{feff}- a\n- b\n"),
+        ("explicit key", "\u{feff}? a\n: b\n"),
+        ("anchored mapping", "\u{feff}&x a: 1\nb: *x\n"),
+    ] {
+        assert!(
+            serde_yaml_ng::from_str::<serde_yaml_ng::Value>(text).is_err(),
+            "1.0 on {name}"
+        );
+        assert!(
+            parse_document(path, text.as_bytes()).await.is_err(),
+            "{name}"
+        );
+        // Without the mark it is a document.
+        let bare = text.trim_start_matches('\u{feff}');
+        assert!(serde_yaml_ng::from_str::<serde_yaml_ng::Value>(bare).is_ok());
+        // (An organization document is a mapping, so a bare sequence is refused for that.)
+        if name != "sequence" {
+            assert!(
+                parse_document(path, bare.as_bytes()).await.is_ok(),
+                "{name} without the mark"
+            );
+        }
+    }
+    for (name, text, expected) in [
+        ("one key", "\u{feff}a: 1\n", json!({"a": 1})),
+        (
+            "mark alone, two keys",
+            "\u{feff}\na: 1\nb: 2\n",
+            json!({"a": 1, "b": 2}),
+        ),
+        (
+            "comment first, two keys",
+            "\u{feff}# note\na: 1\nb: 2\n",
+            json!({"a": 1, "b": 2}),
+        ),
+        (
+            "explicit start, two keys",
+            "\u{feff}\n---\na: 1\nb: 2\n",
+            json!({"a": 1, "b": 2}),
+        ),
+        (
+            "second line at the first line's column",
+            "\u{feff} a: 1\n  b: 2\n",
+            json!({"a": 1, "b": 2}),
+        ),
+    ] {
+        let legacy: serde_yaml_ng::Value = serde_yaml_ng::from_str(text).unwrap();
+        assert_eq!(
+            serde_json::to_value(&legacy).unwrap(),
+            expected,
+            "1.0 on {name}"
+        );
+        assert_eq!(
+            parse_document(path, text.as_bytes()).await.unwrap(),
+            expected,
+            "{name}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -740,10 +928,8 @@ async fn root_guard_preserves_parent_aliases_and_parent_components() {
 // must read the same NEL-as-LF text as the shared reader that follows it, after a byte-order
 // mark too, or the walk refuses (or counts) what that reader reads.
 
-/// The 1.0 reader (libyaml) on `text` without its leading byte-order mark, which every reader
-/// here strips before parsing.
+/// The 1.0 reader (libyaml) on the original text, including a leading byte-order mark.
 fn legacy(text: &str) -> Option<Value> {
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut value: serde_yaml_ng::Value = serde_yaml_ng::from_str(text).ok()?;
     value.apply_merge().ok()?;
     serde_json::to_value(&value).ok()
@@ -757,14 +943,27 @@ fn lf_twin(text: &str) -> String {
 
 #[tokio::test]
 async fn a_raw_nel_between_pairs_reads_as_1_0_reads_it_with_and_without_a_bom() {
+    // A marker on the BOM's own line is scalar text to 1.0, even before a NEL.
+    for marked in [
+        "\u{feff}---\u{85}a: 1\n",
+        "\u{feff}a: 1\u{85}b: 2\n",
+        "\u{feff}a: 1\r\u{85}b: 2\r\nc: 3\n",
+    ] {
+        assert!(legacy(marked).is_none(), "{marked:?}");
+        assert!(
+            parse_document(Path::new("org.yml"), marked.as_bytes())
+                .await
+                .is_err(),
+            "{marked:?}"
+        );
+    }
     for text in [
         "a: 1\u{85}b: 2\n",
-        "\u{feff}a: 1\u{85}b: 2\n",
-        "\u{feff}---\u{85}a: 1\n",
+        "\u{feff}\u{85}a: 1\u{85}b: 2\n",
         "# c\u{85}a: 1\n",
         "a: [1,\u{85}  2]\n",
         "a: 1\u{85}\u{85}b: |\u{85}  x\u{85}  y\u{85}",
-        "\u{feff}a: 1\r\u{85}b: 2\r\nc: 3\n",
+        "\u{feff}\na: 1\r\u{85}b: 2\r\nc: 3\n",
     ] {
         let want = legacy(text).unwrap_or_else(|| panic!("1.0 refuses {text:?}"));
         let got = parse_document(Path::new("org.yml"), text.as_bytes())
@@ -792,7 +991,7 @@ async fn the_preliminary_walk_applies_its_tag_and_depth_rules_to_a_nel_document(
             .unwrap_err()
             .to_string()
     }
-    let message = refusal("\u{feff}a: 1\u{85}b: !!str x\n").await;
+    let message = refusal("\u{feff}\u{85}a: 1\u{85}b: !!str x\n").await;
     assert!(
         message.contains("explicit YAML tags are forbidden"),
         "{message}"

@@ -47,10 +47,9 @@ impl Outcome {
     }
 }
 
-/// The 1.0 reader (libyaml) on `text` without its leading byte-order mark (every reader here
-/// strips it first): the value after merge keys, or a refusal.
+/// The 1.0 reader (libyaml) on the original `text`, including its leading byte-order mark:
+/// the value after merge keys, or a refusal.
 fn legacy(text: &str) -> Outcome {
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let parsed = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(text).and_then(|mut v| {
         v.apply_merge()?;
         Ok(v)
@@ -304,7 +303,7 @@ fn the_header_is_chosen_after_the_previous_events_source_and_proved_from_what_le
 async fn the_corrected_text_keeps_a_byte_order_mark_a_nel_and_every_other_byte() {
     // The BOM and a NEL beside the break; escapes and a tag; a second pair after the scalar.
     for text in [
-        format!("\u{feff}k: 'a{LS}b'\nj: 'c{NEL}  d'\n"),
+        format!("\u{feff}\nk: 'a{LS}b'\nj: 'c{NEL}  d'\n"),
         format!("k: 'a{LS}b' # a comment\nj:{NEL}  1\n"),
         format!("k: \"a\\x41\\u00e9\\n{PS} b\"\nj: |\n  l{NEL}  m\n"),
         format!("a: !!str 'p{LS} q'\nb: [\"x{PS}y\"]\n"),
@@ -312,6 +311,25 @@ async fn the_corrected_text_keeps_a_byte_order_mark_a_nel_and_every_other_byte()
         let want = legacy(&text);
         assert!(matches!(want, Outcome::Value(_)), "{text:?}");
         assert_eq!(shared(&text).await, want, "{text:?}");
+    }
+}
+
+// E63 also applies when correction is needed: no BOM stripping in the 1.0 reference, and
+// a mark alone on its line keeps the positive correction case above.
+#[tokio::test]
+async fn a_first_line_mark_keeps_the_legacy_refusal_after_separator_correction() {
+    for separator in [LS, PS] {
+        for end in ["\n", NEL] {
+            let text = format!("\u{feff}k: 'a{separator}b'{end}j: 1\n");
+            assert_eq!(legacy(&text), Outcome::Refused, "{text:?}");
+            assert_eq!(shared(&text).await, Outcome::Refused, "{text:?}");
+            assert_eq!(strict(&text).await, Outcome::Refused, "{text:?}");
+            let control = text.replacen('\u{feff}', "\u{feff}\n", 1);
+            let want = legacy(&control);
+            assert!(matches!(want, Outcome::Value(_)), "{control:?}");
+            assert_eq!(shared(&control).await, want, "{control:?}");
+            assert_eq!(strict(&control).await, want, "{control:?}");
+        }
     }
 }
 
@@ -835,9 +853,10 @@ async fn generated_documents_read_as_1_0_reads_them_or_are_refused() {
         "{counts:?}"
     );
     assert!(named > 1_000, "{named}");
-    // The corpus is deterministic: these are all of them, 15 documents on each reader.
-    assert_eq!(dispositions.len(), 30, "{counts:?}");
-    for (reader, n) in [("shared", 16), ("strict", 14)] {
+    // The corpus is deterministic. E63 restores the BOM refusals; the remaining differences
+    // are exactly the signed Q2 shapes, 14 shared and 12 strict.
+    assert_eq!(dispositions.len(), 26, "{counts:?}");
+    for (reader, n) in [("shared", 14), ("strict", 12)] {
         assert_eq!(
             dispositions.iter().filter(|d| d.reader == reader).count(),
             n,
