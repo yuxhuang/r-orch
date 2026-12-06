@@ -116,6 +116,19 @@ impl Orchestrator {
         .await;
 
         for (index, (task_id, entry)) in entries.iter().enumerate() {
+            match self
+                .recover_corrupt_reservation(state, task_id, entry)
+                .await
+            {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(error) => {
+                    // A read failure supplies no authority for generic crash
+                    // handling. Retain this entry and report it independently.
+                    self.emit_error(error, format!("reconcile run evidence {task_id}"));
+                    continue;
+                }
+            }
             let task = tasks
                 .get(index)
                 .and_then(|result| result.as_ref().ok())
@@ -301,6 +314,12 @@ impl Orchestrator {
             .map(|(id, entry)| (id.clone(), entry.clone()))
             .collect();
         for (task_id, entry) in entries {
+            if self
+                .recover_corrupt_reservation(state, &task_id, &entry)
+                .await?
+            {
+                continue;
+            }
             let active = self.inner.active_collectors.lock().await;
             let finishing = self.inner.finishing_collectors.lock().await;
             let collected = active.contains(&task_id) || finishing.contains(&task_id);

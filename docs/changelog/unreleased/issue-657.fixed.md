@@ -1,0 +1,1 @@
+Preserve corrupt run summaries and event logs while allowing unrelated execution, report cancellation state truthfully, and reconcile dead local reservations without signalling unverified processes (#657).

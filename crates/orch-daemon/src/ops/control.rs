@@ -698,7 +698,11 @@ impl ServiceHandler {
                             .list(&Default::default())
                             .await
                             .map_err(service_error)?,
-                        engine.run_service.list_all().await.map_err(service_error)?,
+                        engine
+                            .orchestrator
+                            .execution_history()
+                            .await
+                            .map_err(service_error)?,
                         engine.state.read().await.map_err(service_error)?,
                     ))
                 })

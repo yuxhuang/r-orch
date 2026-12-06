@@ -2002,3 +2002,27 @@ manually: different projects, prompts and attachments can share their bytes. Ref
 belongs to the maintenance implementation; this adapter does not start a sweep. Failed directory syncs
 are errors, and retries re-sync even an intact file before returning its hash. Reverting T11 requires no
 schema rollback or data migration and leaves the active file backend unchanged.
+
+
+## A corrupt run summary blocks recovery (#657)
+
+A malformed or empty `runs/<run-id>.json` remains an error for direct run
+lookup and unfiltered operator history. Task-filtered execution history skips
+malformed summaries and emits a warning containing the summary path; I/O failures
+still propagate. Keep the original summary and JSONL events for investigation.
+Do not infer the final outcome from an empty summary or overwrite it with a
+fabricated record.
+
+Dispatch-off maintenance can reconcile a current local reservation after its
+valid saved PID is observed dead and no active or finishing collector owns it.
+Before release, task feedback records the original run identity and that the
+outcome is unknown. No signal is authorized by corruption or PID liveness. Live,
+invalid-PID and unverified remote reservations remain subject to their ownership
+rules. Repeated maintenance leaves the original run evidence untouched. A task
+cancelled by this recovery can be retried separately with `orch task retry` after
+the owner checks the interrupted work.
+
+Queued cancellation preflights its history reads. If cancellation subsequently
+fails, the error reports the task state read back from storage alongside the
+failure; inspect that state before repeating the operation. A failed reply does
+not necessarily mean that the task write failed.

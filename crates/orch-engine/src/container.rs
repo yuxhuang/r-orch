@@ -165,7 +165,7 @@ impl FullEngine {
             .run(false, async {
                 self.tasks.list(&Default::default()).await?;
                 self.agents.list().await?;
-                self.runs.list_all().await?;
+                self.orchestrator.execution_history().await?;
                 self.goals.list(&Default::default()).await?;
                 self.teams.list().await?;
                 self.messages.list().await?;

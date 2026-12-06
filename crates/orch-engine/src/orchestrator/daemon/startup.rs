@@ -55,7 +55,7 @@ impl Orchestrator {
                 self.invalidate_caches().await;
                 let state = slot.as_mut().expect("state loaded");
                 self.cleanup_stale_running_entries(state).await?;
-                let runs = self.deps().run_store.list_all().await?;
+                let runs = self.execution_history().await?;
                 let orphaned = runs
                     .into_iter()
                     .filter(|run| {

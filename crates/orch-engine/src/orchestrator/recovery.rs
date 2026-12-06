@@ -14,6 +14,138 @@ use super::Orchestrator;
 const REMOTE_CANCEL_DRAIN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(3);
 
 impl Orchestrator {
+    /// Execution-only fallback. Operator history stays strict, and only a
+    /// serialization failure permits task-filtered reads through the same port.
+    pub async fn execution_history(&self) -> Result<Vec<orch_domain::Run>> {
+        match self.deps().run_store.list_all().await {
+            Ok(runs) => Ok(runs),
+            Err(err @ Error::Serde { .. }) => {
+                self.emit_error(
+                    &err,
+                    "execution history: corrupt summary; using task-filtered history",
+                );
+                let tasks = self.deps().task_store.list(&Default::default()).await?;
+                if tasks.is_empty() {
+                    // The frozen port's tolerant scan is task-filtered. Even
+                    // without tasks, complete a scan so a parse failure cannot
+                    // hide a later I/O error. Orphan runs remain omitted.
+                    self.deps().run_store.list_for_task("").await?;
+                }
+                let mut runs = Vec::new();
+                for task in tasks {
+                    runs.extend(self.deps().run_store.list_for_task(&task.id).await?);
+                }
+                runs.sort_by(|a, b| b.started_at.cmp(&a.started_at));
+                Ok(runs)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// A malformed summary proves neither outcome nor signal ownership. The
+    /// state lock is held by callers; collector ownership is checked again
+    /// after the required durable task write and immediately before release.
+    pub(super) async fn recover_corrupt_reservation(
+        &self,
+        state: &mut OrchestratorState,
+        task_id: &str,
+        entry: &orch_domain::RunningEntry,
+    ) -> Result<bool> {
+        if entry.remote.is_some() || entry.agent_id.contains('@') {
+            return Ok(false);
+        }
+        let error = match self.deps().run_store.get(&entry.run_id).await {
+            Err(err @ Error::Serde { .. }) => err,
+            Ok(_) => return Ok(false),
+            Err(err) => return Err(err),
+        };
+        self.emit_error(
+            &error,
+            format!("corrupt run recovery: task {task_id}; not signalled"),
+        );
+        if !self
+            .corrupt_reservation_releasable(state, task_id, entry)
+            .await
+        {
+            return Ok(true);
+        }
+        let Some(mut task) = self.deps().task_store.get(task_id).await? else {
+            // No task exists in which to durably record the unknown outcome.
+            return Ok(true);
+        };
+        if task
+            .labels
+            .iter()
+            .any(|label| label.starts_with("remote-ctl:"))
+        {
+            // Worker-mirror recovery retains its separate ownership rules.
+            return Ok(true);
+        }
+        let diagnostic = format!(
+            "Run {:?} summary corrupt; outcome unknown; PID {} observed dead; not signalled; original summary and events preserved",
+            entry.run_id, entry.pid,
+        );
+        if !task
+            .feedback
+            .as_deref()
+            .is_some_and(|feedback| feedback.starts_with(&diagnostic))
+        {
+            task.feedback = Some(match task.feedback {
+                Some(previous) => format!("{diagnostic}\n{previous}"),
+                None => diagnostic,
+            });
+        }
+        if !is_terminal(task.status) {
+            task.status = TaskStatus::Cancelled;
+        }
+        task.updated_at = self.deps().clock.now_iso();
+        self.deps().task_store.save(&task).await?;
+        if !self
+            .corrupt_reservation_releasable(state, task_id, entry)
+            .await
+        {
+            return Ok(true);
+        }
+        // Agent writes must succeed before dropping durable ownership. On
+        // failure the same task diagnostic can be persisted and retried.
+        if let Some(mut agent) = self.deps().agent_store.get(&entry.agent_id).await? {
+            agent.status = AgentStatus::Idle;
+            agent.current_task = None;
+            self.deps().agent_store.save(&agent).await?;
+        }
+        if !self
+            .corrupt_reservation_releasable(state, task_id, entry)
+            .await
+        {
+            return Ok(true);
+        }
+        state.running.shift_remove(task_id);
+        state.claimed.shift_remove(task_id);
+        state.retry_queue.retain(|retry| retry.task_id != task_id);
+        self.save_state(state).await?;
+        Ok(true)
+    }
+
+    async fn corrupt_reservation_releasable(
+        &self,
+        state: &OrchestratorState,
+        task_id: &str,
+        entry: &orch_domain::RunningEntry,
+    ) -> bool {
+        if entry.pid == 0 || entry.pid > i32::MAX as u32 || entry.task_id != task_id {
+            return false;
+        }
+        let active = self.inner.active_collectors.lock().await;
+        let finishing = self.inner.finishing_collectors.lock().await;
+        !active.contains(task_id)
+            && !finishing.contains(task_id)
+            && state
+                .running
+                .get(task_id)
+                .is_some_and(|current| current == entry)
+            && !self.deps().processes.is_alive(entry.pid)
+    }
+
     /// A running entry may only be a reservation for a saved, unverified PID.
     /// Missing records cannot turn lost ownership into permission to signal.
     pub(super) async fn worker_signal_unverified(&self, entry: &orch_domain::RunningEntry) -> bool {
@@ -197,7 +329,7 @@ impl Orchestrator {
         state: &mut OrchestratorState,
     ) -> Result<std::collections::HashSet<String>> {
         let tasks = self.deps().task_store.list(&Default::default()).await?;
-        let runs = self.deps().run_store.list_all().await?;
+        let runs = self.execution_history().await?;
         let mirrors: Vec<_> = tasks
             .iter()
             .filter(|task| {
@@ -253,6 +385,20 @@ impl Orchestrator {
         &self,
         state: &mut OrchestratorState,
     ) -> Result<()> {
+        let entries: Vec<_> = state
+            .running
+            .iter()
+            .map(|(id, entry)| (id.clone(), entry.clone()))
+            .collect();
+        let mut corrupt = std::collections::HashSet::new();
+        for (task_id, entry) in entries {
+            if self
+                .recover_corrupt_reservation(state, &task_id, &entry)
+                .await?
+            {
+                corrupt.insert(task_id);
+            }
+        }
         let mirrored = match self.quarantine_worker_mirrors(state).await {
             Ok(mirrored) => mirrored,
             Err(err) => {
@@ -291,9 +437,12 @@ impl Orchestrator {
         let dead: Vec<(String, orch_domain::RunningEntry)> = state
             .running
             .iter()
-            .filter(|(_, entry)| match &entry.remote {
-                Some(remote) => !kept(remote),
-                None => !self.deps().processes.is_alive(entry.pid),
+            .filter(|(task_id, entry)| {
+                !corrupt.contains(*task_id)
+                    && match &entry.remote {
+                        Some(remote) => !kept(remote),
+                        None => !self.deps().processes.is_alive(entry.pid),
+                    }
             })
             .map(|(task_id, entry)| (task_id.clone(), entry.clone()))
             .collect();
@@ -427,7 +576,7 @@ impl Orchestrator {
         state: &OrchestratorState,
         mirrored: &std::collections::HashSet<String>,
     ) -> Result<()> {
-        let all_runs = match self.deps().run_store.list_all().await {
+        let all_runs = match self.execution_history().await {
             Ok(runs) => runs,
             Err(err) => {
                 self.emit_error(&err, "startup cleanup: cleanupOrphanedPreparingRuns");
@@ -506,7 +655,7 @@ impl Orchestrator {
         &self,
         state: &OrchestratorState,
     ) -> Result<()> {
-        let all_runs = match self.deps().run_store.list_all().await {
+        let all_runs = match self.execution_history().await {
             Ok(runs) => runs,
             Err(err) => {
                 self.emit_error(err, "startup cleanup: cleanupOrphanedRunningRuns");
@@ -774,6 +923,49 @@ mod tests {
     use super::*;
     use crate::orchestrator::tests::harness::{Harness, NOW_ISO, state_running};
     use orch_core::test_support::{make_run, make_task};
+
+    #[tokio::test]
+    async fn corrupt_release_requires_current_entry_dead_pid_and_no_collector() {
+        let h = Harness::builder().build();
+        let mut state = state_running("tsk_reserved", "agt_reserved", "run_broken", 4321, NOW_ISO);
+        let entry = state.running["tsk_reserved"].clone();
+        h.processes.set_dead(4321);
+        assert!(
+            h.orchestrator
+                .corrupt_reservation_releasable(&state, "tsk_reserved", &entry)
+                .await
+        );
+        for collectors in [
+            &h.orchestrator.inner.active_collectors,
+            &h.orchestrator.inner.finishing_collectors,
+        ] {
+            collectors.lock().await.insert("tsk_reserved".into());
+            assert!(
+                !h.orchestrator
+                    .corrupt_reservation_releasable(&state, "tsk_reserved", &entry)
+                    .await
+            );
+            collectors.lock().await.clear();
+        }
+        h.processes.set_alive(4321);
+        assert!(
+            !h.orchestrator
+                .corrupt_reservation_releasable(&state, "tsk_reserved", &entry)
+                .await
+        );
+        h.processes.set_dead(4321);
+        state.running.get_mut("tsk_reserved").unwrap().run_id = "run_successor".into();
+        assert!(
+            !h.orchestrator
+                .corrupt_reservation_releasable(&state, "tsk_reserved", &entry)
+                .await
+        );
+        assert!(
+            !h.orchestrator
+                .corrupt_reservation_releasable(&state, "another_task", &entry)
+                .await
+        );
+    }
 
     #[tokio::test]
     async fn daemon_worker_quarantine_keeps_its_missing_agent_policy() {

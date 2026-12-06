@@ -105,7 +105,7 @@ impl Orchestrator {
                         state.running.shift_remove(&entry.task_id);
                     }
                 }
-                for run in self.deps().run_store.list_all().await? {
+                for run in self.execution_history().await? {
                     if run.status == RunStatus::Preparing
                         && !state.running.values().any(|entry| entry.run_id == run.id)
                     {
