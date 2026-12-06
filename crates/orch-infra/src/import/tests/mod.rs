@@ -652,4 +652,53 @@ async fn landed_generated_documents_pass_budgets_without_changing_source() {
     );
 }
 
+/// The lower slice prepares the text (mark as a column, NEL as LF, policy before the events) and
+/// the importer's shape lexer reads that text: a mark that stands alone on its line changes
+/// no rule, and a stream with no document is refused by the 1.0 scanner's verdict, not by policy
+/// that has not finished reading it.
+#[test]
+fn the_shape_and_policy_checks_read_the_prepared_text_after_a_leading_mark() {
+    let rule = |text: &str| {
+        check_yaml(text.as_bytes(), Limits::YAML)
+            .err()
+            .map(|r| r.rule)
+    };
+    for (text, want) in [
+        ("k: |\n  \n", Some("block_scalar_blank")),
+        ("k: |\n  text", Some("block_scalar_eof")),
+        ("{'a\n b': 1}\n", Some("implicit_key")),
+        ("a: &x 1\nb: &x 2\n", Some("anchor_repeat")),
+        ("a: !t x\n", Some("tag")),
+        ("a: \"b\"\u{85}c: 1\n", None),
+        ("a: 1\nb: [2, 3]\n", None),
+    ] {
+        let marked = format!("\u{feff}\n{text}");
+        assert_eq!(rule(text), want, "{text:?}");
+        assert_eq!(rule(&marked), want, "{marked:?}");
+    }
+    // A stream of no document says so only when 1.0's scanner reads it too; nothing in it
+    // reaches the shape lexer or a decoder.
+    for text in [
+        "",
+        "\n",
+        "# c\n",
+        "\u{feff}",
+        "\u{feff}\n",
+        "\u{feff}# c\n",
+        "%YAML 1.2\n",
+        "%TAG !e! tag:example.com,2000:\n",
+        "...\n",
+        "\t\n",
+        "a: 1\n...\n%YAML 1.2\n",
+    ] {
+        let legacy = serde_yaml_ng::from_str::<serde::de::IgnoredAny>(text).is_ok();
+        let got = check_yaml(text.as_bytes(), Limits::YAML).unwrap_err();
+        match (legacy, got.rule) {
+            (true, "documents") | (false, "parse") => {}
+            (_, rule) => panic!("{text:?}: 1.0 reads it: {legacy}; refused as {rule}"),
+        }
+    }
+}
+
 mod compatibility;
+mod line_break;
