@@ -11,7 +11,7 @@ Independent work proceeds despite malformed history, and owner maintenance safel
 
 ## Design
 
-Keep strict direct/unfiltered history. Task-filtered file scans warn on serialization errors only. Execution snapshots first use the normal history scan; after corruption they use task-filtered reads without changing a frozen port. This fallback costs one scan per task only while history remains corrupt, and cannot recover orphan summaries whose task was deleted. Preserve strict operator diagnostics so the owner can investigate the original files.
+Keep strict direct/unfiltered history. Task-filtered file scans warn on serialization errors only. Execution snapshots first use the normal history scan; after corruption they use task-filtered reads without changing a frozen port. This fallback costs one scan per task only while history remains corrupt, and cannot recover orphan summaries whose task was deleted. When no tasks exist, an unmatched task-filtered validation scan still propagates I/O failures; valid orphan runs remain omitted. Preserve strict operator diagnostics so the owner can investigate the original files.
 
 Reorder cancellation preflight before its task write. Annotate subsequent failures with persisted state. Use one corrupt-reservation recovery helper before generic mirror/crash handling, including startup and dispatch-off maintenance. Persist task cancellation with original run identity and unknown outcome before releasing a still-current dead local reservation. Never finish or save the corrupt run. Retain valid mirror and remote recovery policies.
 
@@ -26,7 +26,7 @@ Reorder cancellation preflight before its task write. Annotate subsequent failur
 
 ## Status
 
-T1–T3 implemented. The approved startup integration uses execution history for the final run scan before READY; other startup store scans remain strict. Both original regressions and the extended socket cases pass (10 corrupt recovery, 2 preparation cleanup). T4 documentation updated; focused engine/infra, fast checks and independent code/security review precede publication qualification. Earlier failures and fixture corrections remain in the private receipts; no success is inferred from them.
+T1–T3 implemented. The approved startup integration uses execution history for the final run scan before READY; other startup store scans remain strict. Both original regressions and the extended socket cases pass (11 corrupt recovery, 2 preparation cleanup). T4 documentation updated; focused engine/infra, fast checks and independent code/security review precede publication qualification. Earlier failures and fixture corrections remain in the private receipts; no success is inferred from them.
 
 ## Test plan
 

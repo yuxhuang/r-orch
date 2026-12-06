@@ -586,3 +586,64 @@ async fn failed_feedback_write_retains_durable_reservation_until_recovery() {
     preserved(&root.join("runs"));
     assert_eq!(processes.signals.load(Ordering::SeqCst), 0);
 }
+
+#[tokio::test]
+async fn empty_task_history_still_propagates_io_after_corrupt_summaries() {
+    let daemon = DaemonHarness::builder()
+        .maintenance_timer(false)
+        .start()
+        .await
+        .unwrap();
+    assert!(
+        daemon
+            .engine()
+            .tasks
+            .list(&Default::default())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let runs = daemon.project_root().join(".orchestry/runs");
+    std::fs::create_dir_all(&runs).unwrap();
+    // Multiple parse failures exercise validation beyond the first read batch.
+    for n in 0..32 {
+        std::fs::write(runs.join(format!("corrupt_{n}.json")), b"").unwrap();
+    }
+    let unreadable = runs.join("io.json");
+    std::fs::create_dir(&unreadable).unwrap();
+    assert!(
+        matches!(
+            daemon.engine().runs.list_all().await,
+            Err(orch_core::Error::Serde { .. })
+        ),
+        "fixture must encounter malformed metadata before I/O"
+    );
+    let execution = daemon.engine().orchestrator.execution_history().await;
+    let project = daemon.quiesce().await.unwrap();
+    let restart = DaemonHarness::builder()
+        .maintenance_timer(false)
+        .on_socket()
+        .start_in(project.project_root())
+        .await;
+    let refused = match restart {
+        Err(orch_daemon::DaemonError::Core(orch_core::Error::Io { path, .. })) => {
+            assert_eq!(path.as_deref(), Some(unreadable.as_path()));
+            true
+        }
+        Err(error) => panic!("expected I/O refusal: {error:?}"),
+        Ok(daemon) => {
+            daemon.shutdown().await.unwrap();
+            false
+        }
+    };
+    assert!(
+        matches!(execution, Err(orch_core::Error::Io { .. })) && refused,
+        "empty-task execution must still validate the remaining summaries before READY"
+    );
+    for n in 0..32 {
+        assert_eq!(
+            std::fs::read(runs.join(format!("corrupt_{n}.json"))).unwrap(),
+            b""
+        );
+    }
+}

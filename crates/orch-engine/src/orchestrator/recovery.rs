@@ -25,6 +25,12 @@ impl Orchestrator {
                     "execution history: corrupt summary; using task-filtered history",
                 );
                 let tasks = self.deps().task_store.list(&Default::default()).await?;
+                if tasks.is_empty() {
+                    // The frozen port's tolerant scan is task-filtered. Even
+                    // without tasks, complete a scan so a parse failure cannot
+                    // hide a later I/O error. Orphan runs remain omitted.
+                    self.deps().run_store.list_for_task("").await?;
+                }
                 let mut runs = Vec::new();
                 for task in tasks {
                     runs.extend(self.deps().run_store.list_for_task(&task.id).await?);
