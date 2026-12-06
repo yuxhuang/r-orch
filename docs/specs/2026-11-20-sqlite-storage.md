@@ -8977,18 +8977,31 @@ unbounded allocation. Include partial typed/JSON conversions, merge scratch, dia
 state in simultaneous resource accounting. End the strict reader's preliminary name-table lifetime before
 decoding. Replace/reset document name storage without unaccounted repeated high-capacity clears.
 
-**Lexical compatibility.** Refuse a line-initial `%TAG` directive before either parser. Recognize directive
-lines at the start of the input and after LF, CRLF, CR, NEL (U+0085), LS (U+2028) or PS (U+2029), which the
-YAML library also treats as line breaks; allow one UTF-8 BOM only at byte offset zero, refuse a second one, and
+**Lexical compatibility (validation-order amendment approved 2026-12-05).** Every reader hands each
+event to the directive/name policy (`AnchorNames`) before using it or requesting the next event. This
+applies to shared, strict, organization including its preliminary pass, importer, guard/arena and both
+LS/PS correction passes. The organization preliminary pass must comply or be shown never to receive
+refused input first. Refuse a line-initial `%TAG` directive or an invalid anchor/alias name at the first
+event that carries it, before requesting any later event and before any orch-side node, tag, alias or
+decoded-value allocation for the document. Recognize directive lines at the start of the input and after
+LF, CRLF, CR, NEL (U+0085), LS (U+2028) or PS (U+2029), which the YAML library also treats as line breaks; allow one UTF-8 BOM only at byte offset zero, refuse a second one, and
 include it in the source-byte limit. A BOM does not hide a directive. Directive-looking text inside quoted
 or block scalars is scalar data, not a directive. Anchor and alias names must match `[0-9A-Za-z_-]+`
-exactly (nonempty, ASCII, case-sensitive); refuse invalid names before either parser can interpret a
-shorter name. Give each anchor name at most one definition per document. Reset identity storage at each
-document start; this permits the same spelling in a different document but does not admit a second
+exactly (nonempty, ASCII, case-sensitive). Give each anchor name at most one definition per document.
+Reset identity storage at each document start; this permits the same spelling in a different document but does not admit a second
 document where the reader already refuses one. `%YAML` handling is unchanged. Preserve existing empty/null/default behavior per reader;
 the importer still requires exactly one document. This amendment does not add explicit tags to strict or
 importer inputs or relax their depth/scalar/document checks. Alias target integrity needs independent
 source proof and review even when construction costs are bounded.
+
+Only the pinned dependency's own scanner/parser work up to and including the carrying event may precede
+refusal, including scanner lookahead, directive-token storage and parser construction. Count that work
+against the enforced memory limit; it is not zero prefix work. Do not copy prefixes per tagged event in
+orch code before refusal. Every reader needs refused-prefix tests for `%TAG`, `%YAML` where already
+refused, and each invalid name form, preserving recorded refusals and diagnostics and measuring peak
+memory within the selected limit. This validation-order amendment authorizes no new refusal or newly
+admitted input; stop and return any changed recorded outcome to the supervisor. Independent delta review
+must affirm that implementation and wording agree.
 
 **Refusal and migration (C1).** Never return a partial value, rewrite a source, silently truncate input or
 retry in a different parser after refusal. The importer retains structured `path`, `rule`, `limit` and

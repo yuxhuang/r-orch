@@ -5,6 +5,8 @@ use saphyr_parser::{Event, Span};
 
 #[cfg(test)]
 mod budget_tests;
+#[cfg(test)]
+mod compat_tests;
 mod decode;
 #[cfg(test)]
 mod elision_tests;
@@ -12,7 +14,13 @@ mod line_breaks;
 #[cfg(test)]
 mod line_separator_tests;
 mod line_separators;
+#[cfg(test)]
+mod prefix_tests;
 mod prepared;
+#[cfg(test)]
+mod refused_prefix_tests;
+#[cfg(test)]
+mod source_limit_tests;
 pub use line_breaks::{canonical_line_breaks, has_line_separator};
 pub use line_separators::{
     ALLOWANCE_FIXED_BYTES, ALLOWANCE_PER_SOURCE_BYTE, FRAMES_MAX, Ledger as SeparatorLedger,
@@ -20,6 +28,7 @@ pub use line_separators::{
     RULE as LINE_BREAK_RULE, Term as SeparatorTerm, parser_bytes, scalar_bytes,
 };
 pub use prepared::{EventError, Prepared};
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 
@@ -60,24 +69,149 @@ const MAX_YAML_EXPANDED_NODES: u64 = 200_000;
 /// is one the lexer has lost step with the parser on ([`AnchorFault::Unaligned`]).
 const MAX_PENDING_ANCHORS: usize = 8;
 
-/// `text` without one leading UTF-8 byte-order mark.
+/// `text` with one leading UTF-8 byte-order mark removed, or `None` for a second initial mark.
 ///
-/// libyaml drops a leading mark before it scans; `saphyr-parser` does not and reads
-/// it as the first character of the first scalar, where it hides a directive or a
-/// `---` marker. Every reader strips it once and hands both parsers (and
-/// [`AnchorNames`]) the same text. The mark still counts toward the source-byte
-/// limit, which is checked on the bytes as they were read.
-///
-/// `None` for a second initial mark. Later marks are admitted only as scalar
-/// data by [`AnchorNames`], which distinguishes their spans from source syntax.
-/// An escaped mark in scalar data is decoded normally.
+/// Only a mark that follows the permitted initial one is source syntax here. A later mark is
+/// admitted as scalar data, or refused, by [`AnchorNames`], which tells scalar spans from syntax.
+/// An escaped mark in scalar data is decoded normally. [`prepare_text`] is what the readers
+/// call: it keeps the first line's column that libyaml gives the leading mark.
 pub fn strip_bom(text: &str) -> Option<&str> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     (!text.starts_with('\u{feff}')).then_some(text)
 }
 
-/// The refusal for a second leading byte-order mark ([`strip_bom`]).
+/// The text both parsers read, made to read as libyaml (the 1.0 reader) reads the same bytes.
+/// Every reader calls it once, after [`canonical_line_breaks`], and hands the result to both
+/// parsers and to [`AnchorNames`], so the three see one text. The leading mark still counts
+/// toward the source-byte limit, which is checked on the bytes as they were read. The text is
+/// borrowed unless one of the repairs below needs a copy: a text with a leading mark always does,
+/// and one without is rarely copied.
+///
+/// `Err` with the reason if the text cannot be read:
+///
+/// * a second mark follows the permitted initial mark at once ([`DOUBLE_BOM`]). A raw mark later
+///   in the text is not judged here: [`AnchorNames`] refuses it as source syntax and admits it as
+///   scalar data, as libyaml reads it. An escaped mark in scalar data is decoded normally; or
+/// * the mark is followed at once by a document-end marker, `...` and then a space, a tab,
+///   a line break or the end of the text ([`DOCUMENT_END_FIRST`], R-DOCEND-B).
+///
+/// **The mark.** libyaml does not drop a leading mark: it steps over it and counts it as a
+/// column, so the first line begins at column 1. `saphyr-parser` reads the mark as the first
+/// character of the first scalar, which hides a directive or a `---` marker, so the text is
+/// handed over without it. That puts the first line at column 0, where a `---` or `%` that
+/// libyaml read as scalar text (or refused) becomes a marker or a directive, and where a block
+/// collection that begins on the first line and goes on at column 0 reads as well formed,
+/// though 1.0 refused it (its second line dedents). The mark is therefore replaced by the one
+/// space of column it takes, whatever the first line holds: `BOM--- a` reads as the string
+/// `--- a`, `BOM%YAML 1.2` and `BOM---` followed by a mapping stay refused, `BOMa: 1` followed
+/// by `b: 2` at column 0 is refused, and a mark alone on its line, or one entry, reads as it
+/// did. A first line that begins `%TAG` is the exception: it is left unshifted so the lexer
+/// refuses it by name, as it does without a mark.
+///
+/// **A comment glued to the version.** libyaml reads `%YAML 1.2#c` and `%YAML 1.2 #c` alike;
+/// `saphyr-parser` refuses the glued form. A space is put between the version and the `#` of
+/// a directive in the lines before the document, which are comments, blank lines and
+/// directives and nothing else. The comment is a comment either way.
+pub fn prepare_text(text: &str) -> std::result::Result<Cow<'_, str>, &'static str> {
+    let Some(rest) = text.strip_prefix('\u{feff}') else {
+        return Ok(separate_version_comments(text));
+    };
+    if rest.starts_with('\u{feff}') {
+        return Err(DOUBLE_BOM);
+    }
+    // libyaml reads a `...` after the mark as the plain scalar "...", where the safe parser
+    // reads the end of a document and, here, nothing: a different value without a word.
+    // This one case is refused by name (R-DOCEND-B).
+    if starts_with_marker(rest, "...") {
+        return Err(DOCUMENT_END_FIRST);
+    }
+    // A `%TAG` is refused by name wherever it stands, which the lexer does at the start of the
+    // line, as it is without a mark; 1.0 refuses it here too, so it is read unshifted.
+    if rest.starts_with("%TAG") {
+        return Ok(separate_version_comments(rest));
+    }
+    // The mark is one column of the first line, whatever the line holds. Without it a block
+    // collection that begins on that line and goes on at column 0 would read as well formed,
+    // where 1.0 refuses it (its first line begins one column in, and the second dedents).
+    let mut shifted = String::with_capacity(rest.len() + 1);
+    shifted.push(' ');
+    shifted.push_str(rest);
+    let separated = match separate_version_comments(&shifted) {
+        Cow::Owned(copy) => Some(copy),
+        Cow::Borrowed(_) => None,
+    };
+    Ok(Cow::Owned(separated.unwrap_or(shifted)))
+}
+
+/// Whether `text` begins with `marker` (`---` or `...`) as libyaml reads a marker: followed by
+/// a blank, a line break or the end of the text.
+fn starts_with_marker(text: &str, marker: &str) -> bool {
+    text.strip_prefix(marker).is_some_and(|after| {
+        after
+            .chars()
+            .next()
+            .is_none_or(|c| matches!(c, ' ' | '\t' | '\n' | '\r'))
+    })
+}
+
+/// `text` with a space between the version and the comment of each `%YAML` directive that has
+/// none, in the lines before the first line of the document. A copy only if one was found.
+fn separate_version_comments(text: &str) -> Cow<'_, str> {
+    let mut at = Vec::new();
+    let mut line_start = 0;
+    while line_start < text.len() {
+        let rest = &text[line_start..];
+        let end = rest.find(['\n', '\r']).unwrap_or(rest.len());
+        let line = &rest[..end];
+        if let Some(args) = line.strip_prefix("%YAML") {
+            // `major.minor` and then the `#`: the shape [`yaml_directive_version`] reads.
+            let blanks = args.len() - args.trim_start_matches([' ', '\t']).len();
+            let digits = |s: &str| s.bytes().take_while(u8::is_ascii_digit).count();
+            let args = &args[blanks..];
+            let major = digits(args);
+            if blanks > 0 && major > 0 && args[major..].starts_with('.') {
+                let minor = digits(&args[major + 1..]);
+                if minor > 0 && args[major + 1 + minor..].starts_with('#') {
+                    at.push(line_start + "%YAML".len() + blanks + major + 1 + minor);
+                }
+            }
+        } else {
+            let text = line.trim_start_matches([' ', '\t']);
+            if !(line.starts_with('%') || text.is_empty() || text.starts_with('#')) {
+                break;
+            }
+        }
+        line_start += end;
+        // One line break: LF, CR, or CR LF.
+        let tail = &text[line_start..];
+        line_start += if tail.starts_with("\r\n") {
+            2
+        } else {
+            usize::from(!tail.is_empty())
+        };
+    }
+    if at.is_empty() {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len() + at.len());
+    let mut from = 0;
+    for point in at {
+        out.push_str(&text[from..point]);
+        out.push(' ');
+        from = point;
+    }
+    out.push_str(&text[from..]);
+    Cow::Owned(out)
+}
+
+/// The refusal for a second leading byte-order mark ([`prepare_text`]).
 const DOUBLE_BOM: &str = "a byte-order mark may begin the source once and nowhere else";
+const UNKNOWN_DIRECTIVE: &str = "unknown YAML directive";
+
+/// The refusal for a column-zero `...` before the first document ([`prepare_text`], and the
+/// lexer for the same marker after comments and blank lines). libyaml reads `...` only to end a
+/// document that began, and refuses it where the first would stand.
+const DOCUMENT_END_FIRST: &str = "a document-end marker cannot come before the first document";
 
 /// Longest anchor name a diagnostic quotes, in characters. The name is the
 /// document's own text, so it is cut rather than echoed whole.
@@ -143,6 +277,19 @@ impl std::fmt::Display for AnchorFault {
 impl std::error::Error for AnchorFault {}
 
 impl AnchorFault {
+    /// Whether a reader of text that holds a raw LS or PS refuses with this fault's own rule and
+    /// words, as it does without one. The faults of the document's own anchors, names and
+    /// directives and its misplaced byte-order mark are. The others (a control character, a tab
+    /// indent, a document-end marker) stay `line_break`: the correction refuses them first, as it
+    /// does a character libyaml's reader refuses, and nothing recorded names them.
+    pub fn is_reported_under_line_separators(&self) -> bool {
+        match self {
+            Self::Repeated { .. } | Self::Name | Self::Directive => true,
+            Self::Syntax(message) => *message == DOUBLE_BOM || *message == UNKNOWN_DIRECTIVE,
+            Self::Unaligned => false,
+        }
+    }
+
     /// The importer-style rule that names this fault: its limit and the count it
     /// found. The anchor name itself is never part of it.
     pub fn refusal(&self) -> BudgetRefusal {
@@ -336,8 +483,8 @@ pub struct AnchorNames<'t> {
 }
 
 impl<'t> AnchorNames<'t> {
-    /// A lexer over the text the parser will read, which has had its byte-order
-    /// mark removed ([`strip_bom`]): spans are offsets into that same text.
+    /// A lexer over the text the parser will read, as [`prepare_text`] left it:
+    /// spans are offsets into that same text.
     pub fn new(text: &'t str) -> Self {
         Self {
             text,
@@ -541,20 +688,6 @@ impl<'t> AnchorNames<'t> {
                 '\t' if !self.document_started && self.line_indent && self.flow_depth == 0 => {
                     return Err(AnchorFault::Syntax("tabs cannot indent a YAML document"));
                 }
-                '.' if !self.document_started
-                    && (self.line_start()
-                        || (self.byte == '\u{feff}'.len_utf8()
-                            && self.prev == Some('\u{feff}')))
-                    && self.rest.strip_prefix("...").is_some_and(|rest| {
-                        rest.chars()
-                            .next()
-                            .is_none_or(|c| matches!(c, ' ' | '\t') || is_break(c))
-                    }) =>
-                {
-                    return Err(AnchorFault::Syntax(
-                        "a document-end marker cannot come before the first document",
-                    ));
-                }
                 // A comment needs whitespace (or the start of the text) before it.
                 '#' if self.line_start() || matches!(self.prev, Some(' ' | '\t')) => {
                     self.take_while(|c| !is_break(c));
@@ -562,6 +695,14 @@ impl<'t> AnchorNames<'t> {
                 // A directive. Only `%TAG` is refused here: this is text the scalars'
                 // spans do not cover, so a `%TAG` inside a quoted or block scalar is
                 // scalar data and never reaches this arm.
+                // libyaml ends a document with `...` and has none to end before the first, so
+                // there it is a refusal; the safe parser reads it as nothing at all.
+                '.' if self.line_start()
+                    && !self.document_started
+                    && starts_with_marker(self.rest, "...") =>
+                {
+                    return Err(AnchorFault::Syntax(DOCUMENT_END_FIRST));
+                }
                 '%' if self.line_start() => {
                     let begin = self.byte;
                     self.take_while(|c| !is_break(c));
@@ -573,8 +714,10 @@ impl<'t> AnchorNames<'t> {
                         return Err(AnchorFault::Directive);
                     }
                     if name != "YAML" {
-                        return Err(AnchorFault::Syntax("unknown YAML directive"));
+                        return Err(AnchorFault::Syntax(UNKNOWN_DIRECTIVE));
                     }
+                    yaml_directive_version(&self.text[begin + 1 + name.len()..self.byte])
+                        .map_err(AnchorFault::Syntax)?;
                 }
                 '&' if start => {
                     self.bump();
@@ -647,6 +790,33 @@ impl<'t> AnchorNames<'t> {
 /// union, which can only refuse more.
 fn is_break(c: char) -> bool {
     matches!(c, '\n' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}')
+}
+
+/// What follows `%YAML` on its line, judged as libyaml judges it: a version `major.minor`
+/// of one to nine digits each, then at most blanks and a comment, and only 1.1 or 1.2. The
+/// safe parser reads any version, and the 1.0 reader refuses every other one.
+fn yaml_directive_version(args: &str) -> std::result::Result<(), &'static str> {
+    const MALFORMED: &str = "the %YAML directive does not hold a version, `major.minor`";
+    const INCOMPATIBLE: &str = "found incompatible YAML document: the %YAML directive names a \
+                                version other than 1.1 or 1.2";
+    fn number(text: &str) -> Option<(u32, &str)> {
+        let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+        if !(1..=9).contains(&digits) {
+            return None;
+        }
+        Some((text[..digits].parse().ok()?, &text[digits..]))
+    }
+    let (major, rest) = number(args.trim_start_matches([' ', '\t'])).ok_or(MALFORMED)?;
+    let (minor, rest) = number(rest.strip_prefix('.').ok_or(MALFORMED)?).ok_or(MALFORMED)?;
+    let rest = rest.trim_start_matches([' ', '\t']);
+    if !(rest.is_empty() || rest.starts_with('#')) {
+        return Err(MALFORMED);
+    }
+    if major == 1 && matches!(minor, 1 | 2) {
+        Ok(())
+    } else {
+        Err(INCOMPATIBLE)
+    }
 }
 
 /// The anchor and alias names ORCH accepts: nonempty ASCII letters, digits, `_`
@@ -753,8 +923,25 @@ fn migration_notice(refusal: &BudgetRefusal) -> &'static str {
 /// wraps and nothing is built before the test. The sums are not refunded when a
 /// document is refused.
 fn guard_yaml(path: &Path, prepared: &Prepared<'_>, limits: &YamlLimits) -> Result<u64> {
-    use saphyr_parser::Event;
+    if let Some(reason) = prepared.text_fault() {
+        return Err(text_fault_error(path, reason));
+    }
+    let events = prepared.checked_events().map(|event| {
+        event
+            .map(|(event, _, _)| event)
+            .map_err(prepared::Stop::Fault)
+    });
+    let total = guard_events(path, events, limits)?;
+    Ok(total.expect("a prepared text never defers its preparation"))
+}
 
+/// [`guard_yaml`] over any stream of checked events. `Ok(None)` is a stream that stopped for
+/// [`prepared::Stop::Prepare`] before the guard refused or finished: it has judged nothing.
+fn guard_events<'t>(
+    path: &Path,
+    events: impl Iterator<Item = std::result::Result<Event<'t>, prepared::Stop>>,
+    limits: &YamlLimits,
+) -> Result<Option<u64>> {
     let refuse = |rule: &'static str, limit: u64, observed: u64, message: String| -> Error {
         Error::serde(
             message,
@@ -861,19 +1048,19 @@ fn guard_yaml(path: &Path, prepared: &Prepared<'_>, limits: &YamlLimits) -> Resu
     // Refuse a repeated anchor name before any alias is counted, let alone before
     // a value is built: the counts below are per anchor id, and the decoder that
     // builds the value resolves a repeated name differently.
-    strip_bom(prepared.canonical()).ok_or_else(|| {
-        Error::other(format!(
-            "{} is not valid YAML: {DOUBLE_BOM}",
-            path.display()
-        ))
-    })?;
-    for event in prepared.checked_events() {
-        let (event, _, _) = event.map_err(|error| match error {
-            EventError::Parser(error) => {
-                Error::other(format!("{} is not valid YAML: {error}", path.display()))
+    for event in events {
+        let event = match event {
+            Ok(event) => event,
+            Err(prepared::Stop::Prepare) => return Ok(None),
+            Err(prepared::Stop::Fault(error)) => {
+                return Err(match error {
+                    EventError::Parser(error) => {
+                        Error::other(format!("{} is not valid YAML: {error}", path.display()))
+                    }
+                    EventError::Policy(fault) => fault_error(path, &fault),
+                });
             }
-            EventError::Policy(fault) => fault_error(path, &fault),
-        })?;
+        };
         match event {
             Event::DocumentStart(_) => anchors = HashMap::new(),
             Event::Scalar(value, _, aid, tag) => {
@@ -955,7 +1142,12 @@ fn guard_yaml(path: &Path, prepared: &Prepared<'_>, limits: &YamlLimits) -> Resu
             _ => {}
         }
     }
-    Ok(total.nodes)
+    Ok(Some(total.nodes))
+}
+
+/// The refusal of a text that [`prepare_text`] refused.
+fn text_fault_error(path: &Path, reason: &str) -> Error {
+    Error::other(format!("{} is not valid YAML: {reason}", path.display()))
 }
 
 /// The refusal an [`AnchorFault`] becomes. A repeated or unmatched anchor keeps
@@ -1009,8 +1201,6 @@ pub const SEPARATOR_REFUSAL: &str = "rule line_break: a raw line separator (U+20
 fn separator_error(path: &Path, refusal: BudgetRefusal) -> Error {
     let message = if refusal.rule == LINE_BREAK_RULE {
         format!("{}: {SEPARATOR_REFUSAL}", path.display())
-    } else if refusal.rule == "directive" {
-        format!("{}: {}", path.display(), AnchorFault::Directive)
     } else {
         format!(
             "{} is over the live-byte allowance for reading a raw LS, PS or NEL: {refusal}",
@@ -1064,7 +1254,7 @@ pub async fn parse_yaml_bytes_scratch(
     scratch: &mut SeparatorLedger,
 ) -> Result<serde_yaml_ng::Value> {
     let entry_output = scratch.live_of(SeparatorTerm::Output);
-    let result = parse_yaml_bytes_scratch_inner(path, content, limits, scratch).await;
+    let result = parse_yaml_bytes_scratch_inner(path, content, limits, scratch, true).await;
     // Both a completed constructor and every early refusal have dropped their Prepared.
     scratch.release(
         SeparatorTerm::Output,
@@ -1073,11 +1263,14 @@ pub async fn parse_yaml_bytes_scratch(
     result
 }
 
+/// `prefix` is false only for a test that wants the full preparation first, the reference
+/// the first attempt ([`guard_prefix`]) must agree with.
 async fn parse_yaml_bytes_scratch_inner(
     path: &Path,
     content: &[u8],
     limits: &YamlLimits,
     scratch: &mut SeparatorLedger,
+    prefix: bool,
 ) -> Result<serde_yaml_ng::Value> {
     // Source size and a non-expanding event fold precede construction. The
     // constructor uses that same safe parser and separately budgets its arena
@@ -1100,7 +1293,8 @@ async fn parse_yaml_bytes_scratch_inner(
     }
     // One owned copy, with raw NEL read as the LF libyaml reads it as and a raw LS or PS read as
     // libyaml reads it, or refused ([`line_separators`]). The size limit above was checked on the
-    // bytes as they arrived; nothing below sees the NEL, the LS or the PS.
+    // bytes as they arrived. The private corrected spelling preserves their decoded semantics;
+    // a compact spelling may retain LS/PS as literal data for the safe parser.
     let text = std::str::from_utf8(content).map_err(|err| {
         Error::io(
             format!("read {}", path.display()),
@@ -1108,15 +1302,42 @@ async fn parse_yaml_bytes_scratch_inner(
             std::io::Error::new(std::io::ErrorKind::InvalidData, err),
         )
     })?;
+    // The source ceiling was applied above to the bytes as they arrived. Correction may spell them
+    // longer, so the constructor is told the original length rather than measure its own text.
     let source_bytes = content.len();
-    let content = line_separators::read_text(text, limits.depth, scratch)
-        .map_err(|refusal| separator_error(path, refusal))?;
-    // Keep the preliminary check: it refuses expansions before building the
-    // temporary arena. Its state is dropped before the blocking constructor.
-    content
-        .charge_events(scratch)
-        .map_err(|refusal| separator_error(path, refusal))?;
-    guard_yaml(path, &content, limits)?;
+    // A document the guard refuses on its first events, or accepts with no E50 region in it,
+    // is read without the preparation pass that would lex every byte after those events.
+    let ledger_before = scratch.clone();
+    // Only under the default allowance, which holds every charge the full preparation can make
+    // for a text this long, so that no memory refusal of the full preparation could have come
+    // before the guard's. A ledger with less spare than that reads as it always has.
+    let first = if prefix && scratch.spare() >= SeparatorLedger::allowance(text.len()) {
+        guard_prefix(path, text, limits, scratch)?
+    } else {
+        None
+    };
+    let content = match first {
+        Some(content) => content,
+        None => {
+            // Anything the first attempt could not settle (a region, a charge it could not
+            // make, a raw LS or PS) is read from the beginning, exactly as before it.
+            *scratch = ledger_before;
+            let content =
+                line_separators::read_text(text, limits.depth, scratch).map_err(|refusal| {
+                    match &refusal.fault {
+                        Some(fault) => fault_error(path, fault),
+                        None => separator_error(path, refusal.budget),
+                    }
+                })?;
+            // Keep the preliminary check: it refuses expansions before building the
+            // temporary arena. Its state is dropped before the blocking constructor.
+            content
+                .charge_events(scratch)
+                .map_err(|refusal| separator_error(path, refusal))?;
+            guard_yaml(path, &content, limits)?;
+            content
+        }
+    };
     // There is no timeout: blocking tasks cannot be cancelled. Bounds are
     // enforced by the decoder before it retains or expands source nodes.
     let owned_path = path.to_path_buf();
@@ -1170,6 +1391,34 @@ async fn parse_yaml_bytes_scratch_inner(
     Ok(value)
 }
 
+/// The shared reader's first attempt at `text`: its [`Prepared`] value if the guard accepted
+/// it on the parser's own reading, the guard's refusal if the guard refused it, and `None`
+/// if only the full preparation can judge it ([`prepared::Stop::Prepare`]).
+///
+/// The parser reads the canonical text and the E50 locator follows one event behind
+/// ([`Prepared::prefix_events`]), so a document refused at an early event is refused having
+/// lexed little past it. Every event that starts before the first region is the one the
+/// prepared adapter gives, so the refusal is the one the full preparation would reach.
+fn guard_prefix(
+    path: &Path,
+    text: &str,
+    limits: &YamlLimits,
+    scratch: &mut SeparatorLedger,
+) -> Result<Option<Prepared<'static>>> {
+    // A charge the text's own preparation would not make, or one it could not afford, is the
+    // full preparation's to judge: it makes the real ones, so no refusal is invented here.
+    let Ok(Some(content)) = line_separators::read_text_unprepared(text, scratch) else {
+        return Ok(None);
+    };
+    if content.charge_events(scratch).is_err() {
+        return Ok(None);
+    }
+    if let Some(reason) = content.text_fault() {
+        return Err(text_fault_error(path, reason));
+    }
+    Ok(guard_events(path, content.prefix_events(), limits)?.map(|_| content))
+}
+
 fn strict_yaml_error(path: &Path, err: &Error) -> Error {
     let invalid = |reason: &str| Error::invalid_arguments(format!("{}: {reason}", path.display()));
     match err {
@@ -1210,7 +1459,6 @@ pub async fn parse_definition_yaml_bytes_scratch(
         return Err(invalid("document exceeds 1 MiB"));
     }
     let text = std::str::from_utf8(content).map_err(|_| invalid("expected UTF-8"))?;
-    let text = strip_bom(text).ok_or_else(|| invalid(DOUBLE_BOM))?;
     // The preliminary walk's state (its name table above all) ends with this block,
     // before the decoder below builds anything: a strict read does not hold a table
     // sized by the document across the value it goes on to build.
@@ -1224,6 +1472,9 @@ pub async fn parse_definition_yaml_bytes_scratch(
         let text = walk_text(content.len(), text, walk)
             .map_err(|refusal| invalid(&refusal.to_string()))?;
         let prepared = text;
+        if let Some(reason) = prepared.text_fault() {
+            return Err(invalid(reason));
+        }
         let text = prepared.canonical();
         let mut depth = 0usize;
         let mut documents = 0usize;
@@ -1349,11 +1600,13 @@ mod tests {
             "...\r\n",
             "...\u{85}",
         ] {
+            // The lexer reads the canonical text, in which a raw NEL is the LF libyaml reads.
+            let canonical = canonical_line_breaks(input);
+            let lexed = AnchorNames::new(&canonical).lex_to(canonical.chars().count());
             assert!(
-                matches!(
-                    AnchorNames::new(input).lex_to(input.chars().count()),
-                    Err(AnchorFault::Syntax(_))
-                ),
+                // A leading mark is the readers' [`prepare_text`] to refuse, not the lexer's.
+                matches!(lexed, Err(AnchorFault::Syntax(_)))
+                    || (input.starts_with('\u{feff}') && prepare_text(&canonical).is_err()),
                 "lexer did not report syntax: {input:?}"
             );
             if parse_yaml_bytes(Path::new("doc.yml"), input.as_bytes())

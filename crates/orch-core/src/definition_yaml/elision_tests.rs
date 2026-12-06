@@ -22,7 +22,7 @@ async fn column_zero_mapping_values_preserve_legacy_folding() {
 
 fn prepared(text: &str) -> (Prepared<'_>, SeparatorLedger) {
     let mut ledger = SeparatorLedger::for_source(text.len());
-    let value = walk_text(text.len(), strip_bom(text).unwrap(), &mut ledger).unwrap();
+    let value = walk_text(text.len(), text, &mut ledger).unwrap();
     (value, ledger)
 }
 
@@ -130,7 +130,9 @@ async fn elision_keeps_tabs_folding_anchors_properties_and_separators() {
 fn adapter_spans_and_diagnostics_stay_in_canonical_coordinates() {
     use saphyr_parser::{Event, Parser, ScalarStyle};
     for newline in ["\n", "\r\n", "\u{85}"] {
-        for bom in ["", "\u{feff}"] {
+        // A mark is the column of the first line, so a block mapping on that line would end at
+        // column zero (refused as 1.0 refuses it): the mark stands alone on its line here.
+        for bom in ["", "\u{feff}\n"] {
             let text =
                 format!("{bom}note: 'a{newline}b'{newline}next: 'd{newline}e'   # c{newline}x: [");
             let (p, _) = prepared(&text);

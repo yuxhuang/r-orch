@@ -84,9 +84,11 @@ fn esc(s: &str) -> String {
         .collect()
 }
 
-/// 1.0's reading of `text`: its value with merge keys resolved, as JSON; or a refusal.
+/// 1.0's reading of `text`: its value with merge keys resolved, as JSON; or a refusal. The text
+/// is read as it is, a leading byte-order mark included: libyaml does not drop the mark, it counts
+/// it as one column of the first line (E63), so a block collection that opens on that line and
+/// goes on at column 0 is refused. Deleting the mark here would read another document.
 fn legacy(text: &str) -> Outcome {
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let parsed = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(text).and_then(|mut v| {
         v.apply_merge()?;
         Ok(v)
@@ -253,10 +255,22 @@ fn next_slot(open: &mut [Open]) -> Slot {
 /// document the safe parser refuses or one whose keys are not scalars: the generated documents are
 /// neither. (The same helpers are in orch-core's `line_separator_tests`.)
 fn whitespace_only_block_paths(doc: &str) -> Vec<String> {
-    use saphyr_parser::{Event, Parser, ScalarStyle};
-    // The text the readers' parsers see: a raw NEL is the LF libyaml reads it as.
+    // The text the readers' parsers see: a raw NEL is the LF libyaml reads it as, and a leading
+    // mark is the one column it takes on the first line (the readers put a space where it stood;
+    // they do not delete it, which would move the first line one column left and read `BOM--- |`
+    // as the start of a document rather than the plain string it is).
     let canonical = canonical_line_breaks(doc);
-    let body = canonical.strip_prefix('\u{feff}').unwrap_or(&canonical);
+    let body = match canonical.strip_prefix('\u{feff}') {
+        Some(rest) => format!(" {rest}"),
+        None => canonical.into_owned(),
+    };
+    block_paths_in(&body, doc)
+}
+
+/// [`whitespace_only_block_paths`] on `body`, the text the parser is given (`doc` only names the
+/// document in a panic).
+fn block_paths_in(body: &str, doc: &str) -> Vec<String> {
+    use saphyr_parser::{Event, Parser, ScalarStyle};
     let mut offsets: Vec<usize> = body.char_indices().map(|(at, _)| at).collect();
     offsets.push(body.len());
     let mut open: Vec<Open> = Vec::new();
@@ -900,22 +914,53 @@ async fn ls_and_ps_read_alike_and_every_refusal_of_them_is_named() {
             }
         }
     }
-    // The shared and strict readers name every one. The organization reader also refuses a
-    // document whose root is not a mapping, which an LS has nothing to do with.
-    assert!(!unnamed.contains_key(&Reader::Shared), "{unnamed:?}");
-    assert!(!unnamed.contains_key(&Reader::Strict), "{unnamed:?}");
-    let org = unnamed.remove(&Reader::Organization).unwrap_or_default();
-    assert_eq!(org.len(), 4, "{org:?}");
-    for name in &org {
-        let twin = rows
-            .iter()
-            .find(|r| r.case.name == name.replace(".LS", ".LF").replace(".PS", ".LF"))
-            .unwrap();
-        assert_eq!(
-            twin.got[&Reader::Organization],
-            Outcome::Refused { named: false },
-            "{name}"
-        );
+    // A refusal that does not say `line_break` is one the separator did not cause: the same reader
+    // refuses the LF twin of the document, unnamed, too. The strict reader names every one. The
+    // shared and organization readers also refuse `a: &x<LS>1` under the anchor-name rule of the
+    // landed readers (an LS is not a character an anchor name may hold; 1.0 refuses this document
+    // as well, at the `1` that stands in column 0, as it does for the LF twin), and the
+    // organization reader refuses a document whose root is not a mapping, which an LS has nothing
+    // to do with. Each set is pinned, so a new unnamed refusal fails by name.
+    let names = |reader: Reader| unnamed.get(&reader).cloned().unwrap_or_default();
+    assert!(names(Reader::Strict).is_empty(), "{unnamed:?}");
+    assert_eq!(
+        names(Reader::Shared),
+        ["structure.anchor.LS", "structure.anchor.PS"],
+        "{unnamed:?}"
+    );
+    assert_eq!(
+        names(Reader::Organization),
+        [
+            "single.value.in_sequence.LS",
+            "single.value.in_sequence.PS",
+            "double.value.in_sequence.LS",
+            "double.value.in_sequence.PS",
+            "structure.anchor.LS",
+            "structure.anchor.PS",
+        ],
+        "{unnamed:?}"
+    );
+    for (reader, cases) in &unnamed {
+        for name in cases {
+            let row = rows.iter().find(|r| &r.case.name == name).unwrap();
+            let twin = rows
+                .iter()
+                .find(|r| r.case.name == name.replace(".LS", ".LF").replace(".PS", ".LF"))
+                .unwrap();
+            assert_eq!(
+                twin.got[reader],
+                Outcome::Refused { named: false },
+                "{} {name}",
+                reader.label()
+            );
+            // Where 1.0 reads the document, only the organization reader's mapping-root rule
+            // refuses it; everywhere else 1.0 refuses it too.
+            assert!(
+                matches!(row.want, Outcome::Refused { .. }) || *reader == Reader::Organization,
+                "{} {name}",
+                reader.label()
+            );
+        }
     }
 }
 
@@ -1705,5 +1750,268 @@ async fn the_reported_documents_keep_their_whole_mapping() {
                 );
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// A leading byte-order mark (E63). 1.0 does not drop it: libyaml steps over it and counts it as
+// one column of the first line. The reference above therefore reads the original text, mark
+// included, and these tests pin that (they are the landed cases of orch-core's `compat_tests` and
+// `line_separator_tests`, here on the three ordinary readers and on the reference itself).
+
+const BOM: &str = "\u{feff}";
+
+/// Documents whose first line, after a leading mark, opens a block collection that goes on at
+/// column 0: 1.0 refuses each (the second line dedents from a first line that began one column in).
+const MARK_FIRST_LINE_REFUSED: &[(&str, &str)] = &[
+    ("mapping", concat!("\u{feff}", "a: 1\nb: 2\n")),
+    ("mapping, CRLF", concat!("\u{feff}", "a: 1\r\nb: 2\r\n")),
+    ("mapping, CR", concat!("\u{feff}", "a: 1\rb: 2\r")),
+    ("mapping, NEL", concat!("\u{feff}", "a: 1\u{85}b: 2\n")),
+    (
+        "mapping, nested value",
+        concat!("\u{feff}", "name: x\nitems:\n  - 1\n"),
+    ),
+    ("sequence", concat!("\u{feff}", "- a\n- b\n")),
+    ("explicit key", concat!("\u{feff}", "? a\n: b\n")),
+    ("anchored mapping", concat!("\u{feff}", "&x a: 1\nb: *x\n")),
+    ("indented mapping", concat!("\u{feff}", "  a: 1\n  b: 2\n")),
+    (
+        "one column in, second at column 1",
+        concat!("\u{feff}", " a: 1\n b: 2\n"),
+    ),
+];
+
+/// The marks 1.0 reads, because the mark is not what stops the document: a single entry, a first
+/// line that holds no collection, a mark alone on its line, and a second line at the column
+/// libyaml gives the first.
+const MARK_FIRST_LINE_ACCEPTED: &[(&str, &str)] = &[
+    ("one key", concat!("\u{feff}", "a: 1\n")),
+    (
+        "one key, nested",
+        concat!("\u{feff}", "a:\n  b: 1\n  c: 2\n"),
+    ),
+    ("one item", concat!("\u{feff}", "- a\n")),
+    ("one explicit key", concat!("\u{feff}", "? a\n")),
+    ("flow mapping", concat!("\u{feff}", "{a: 1, b: 2}\n")),
+    ("flow sequence over lines", concat!("\u{feff}", "[a,\nb]\n")),
+    ("quoted scalar", concat!("\u{feff}", "\"x\"\n")),
+    (
+        "mark alone on the line",
+        concat!("\u{feff}", "\na: 1\nb: 2\n"),
+    ),
+    (
+        "mark alone, then a sequence",
+        concat!("\u{feff}", "\n- a\n- b\n"),
+    ),
+    (
+        "mark alone, then an explicit key",
+        concat!("\u{feff}", "\n? a\n: b\n"),
+    ),
+    ("comment first", concat!("\u{feff}", "# note\na: 1\nb: 2\n")),
+    (
+        "explicit start on line 2",
+        concat!("\u{feff}", "\n---\na: 1\nb: 2\n"),
+    ),
+    ("start and a scalar", concat!("\u{feff}", "--- a\n")),
+    (
+        "the second line at the first line's column",
+        concat!("\u{feff}", " a: 1\n  b: 2\n"),
+    ),
+    (
+        "CRLF, mark alone",
+        concat!("\u{feff}", "\r\na: 1\r\nb: 2\r\n"),
+    ),
+];
+
+#[test]
+fn the_reference_counts_a_leading_mark_as_a_column_of_the_first_line() {
+    for (name, text) in MARK_FIRST_LINE_REFUSED {
+        assert!(
+            matches!(legacy(text), Outcome::Refused { .. }),
+            "1.0 on {name}: {}",
+            esc(text)
+        );
+        // Without the mark the same document is one 1.0 reads: the mark is what it refuses.
+        let bare = text.trim_start_matches(BOM);
+        assert!(
+            matches!(legacy(bare), Outcome::Value(_)),
+            "1.0 without the mark on {name}: {}",
+            esc(bare)
+        );
+    }
+    for (name, text) in MARK_FIRST_LINE_ACCEPTED {
+        assert!(
+            matches!(legacy(text), Outcome::Value(_)),
+            "1.0 on {name}: {}",
+            esc(text)
+        );
+    }
+}
+
+#[test]
+fn the_reference_reads_the_marked_text_and_not_the_text_without_its_mark() {
+    // `BOM--- a` is the string `--- a` (the mark is a column, so `---` is no marker); without the
+    // mark it is the explicit start of a document holding `a`.
+    let marked = format!("{BOM}--- a\n");
+    assert_eq!(legacy(&marked), Outcome::Value(serde_json::json!("--- a")));
+    assert_eq!(legacy("--- a\n"), Outcome::Value(serde_json::json!("a")));
+}
+
+#[tokio::test]
+async fn every_reader_refuses_a_first_line_collection_after_a_mark_as_1_0_does() {
+    for (name, text) in MARK_FIRST_LINE_REFUSED {
+        assert!(
+            matches!(legacy(text), Outcome::Refused { .. }),
+            "1.0 {name}"
+        );
+        for reader in READERS {
+            assert!(
+                matches!(read(reader, text.as_bytes()).await, Outcome::Refused { .. }),
+                "{} on {name}",
+                reader.label()
+            );
+            // The mark is what is refused: the same document without it reads as 1.0 reads it.
+            let bare = text.trim_start_matches(BOM);
+            let want = legacy(bare);
+            if reader == Reader::Organization && !matches!(&want, Outcome::Value(Json::Object(_))) {
+                continue; // the organization reader reads a mapping only
+            }
+            assert_eq!(
+                read(reader, bare.as_bytes()).await,
+                want,
+                "{} without the mark on {name}",
+                reader.label()
+            );
+        }
+    }
+}
+
+/// The entries of [`MARK_FIRST_LINE_ACCEPTED`] that the organization reader refuses whatever stands
+/// before them (its root must be a mapping, and it reads no null): it refuses each of them with the
+/// mark and without it, so the mark is not why.
+const ORGANIZATION_REFUSES: &[&str] = &[
+    "one item",
+    "one explicit key",
+    "flow sequence over lines",
+    "quoted scalar",
+    "mark alone, then a sequence",
+    "start and a scalar",
+];
+
+#[tokio::test]
+async fn every_reader_reads_a_marked_document_1_0_reads_with_1_0s_value() {
+    for (name, text) in MARK_FIRST_LINE_ACCEPTED {
+        let want = legacy(text);
+        assert!(matches!(want, Outcome::Value(_)), "1.0 on {name}");
+        for reader in READERS {
+            let got = read(reader, text.as_bytes()).await;
+            if reader == Reader::Organization && ORGANIZATION_REFUSES.contains(name) {
+                assert!(
+                    matches!(got, Outcome::Refused { .. }),
+                    "organization on {name}"
+                );
+                let bare = read(reader, text.trim_start_matches(BOM).as_bytes()).await;
+                assert!(
+                    matches!(bare, Outcome::Refused { .. }),
+                    "organization without the mark on {name}"
+                );
+            } else {
+                assert_eq!(got, want, "{} on {name}", reader.label());
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_first_line_mark_keeps_the_refusal_after_a_separator_is_corrected() {
+    for separator in [LS, PS] {
+        for end in ["\n", NEL] {
+            let text = format!("{BOM}k: 'a{separator}b'{end}j: 1\n");
+            assert!(
+                matches!(legacy(&text), Outcome::Refused { .. }),
+                "1.0 {}",
+                esc(&text)
+            );
+            for reader in READERS {
+                assert!(
+                    matches!(read(reader, text.as_bytes()).await, Outcome::Refused { .. }),
+                    "{} {}",
+                    reader.label(),
+                    esc(&text)
+                );
+            }
+            // The mark alone on its line is the positive control: 1.0 reads it, whole.
+            let control = text.replacen(BOM, &format!("{BOM}\n"), 1);
+            let want = legacy(&control);
+            assert!(matches!(want, Outcome::Value(_)), "1.0 {}", esc(&control));
+            for reader in READERS {
+                assert_eq!(
+                    read(reader, control.as_bytes()).await,
+                    want,
+                    "{} {}",
+                    reader.label(),
+                    esc(&control)
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_mark_beside_a_separator_that_is_corrected_reads_as_1_0_reads_it() {
+    for separator in [LS, PS] {
+        for text in [
+            format!("{BOM}\nk: 'a{separator}b'\nj: 'c{NEL}  d'\n"),
+            format!("{BOM}k: 'a{separator}b' # a comment\n"),
+            format!("{BOM}\nk: \"a\\x41\\u00e9\\n{separator} b\"\nj: |\n  l{NEL}  m\n"),
+        ] {
+            let want = legacy(&text);
+            assert!(matches!(want, Outcome::Value(_)), "1.0 {}", esc(&text));
+            for reader in READERS {
+                assert_eq!(
+                    read(reader, text.as_bytes()).await,
+                    want,
+                    "{} {}",
+                    reader.label(),
+                    esc(&text)
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_block_paths_of_a_marked_document_are_those_of_the_text_the_readers_parse() {
+    // The readers parse the mark as one column of the first line (a space where it stood); they do
+    // not delete it. The coordinates the Q2 proof uses are those of that text. A whitespace-only
+    // block is read as "\n" by the readers and "" by 1.0, so each path found is a leaf where the
+    // two values differ, and no other leaf differs.
+    for (doc, want) in [
+        (format!("{BOM}k: |\n  \n\n"), vec!["/k"]),
+        (format!("{BOM}\nk: |\n\n  \n\n"), vec!["/k"]),
+        (format!("{BOM}- >\n  \n\n"), vec!["/0"]),
+        (format!("{BOM}\n--- |\n  \n\n"), vec![""]),
+        // `BOM--- |` is the plain string `--- |` (1.0 reads it so, and so does every reader): no
+        // block scalar opens there, so no path.
+        (format!("{BOM}--- |\n  \n\n"), vec![]),
+    ] {
+        let found = whitespace_only_block_paths(&doc);
+        assert_eq!(found, want, "{}", esc(&doc));
+        // The same coordinates as on the text the product hands the parser.
+        let prepared = orch_core::definition_yaml::prepare_text(&doc).unwrap();
+        assert_eq!(
+            block_paths_in(&prepared, &doc),
+            want,
+            "prepared {}",
+            esc(&doc)
+        );
+        let (Outcome::Value(w), Outcome::Value(g)) =
+            (legacy(&doc), read(Reader::Shared, doc.as_bytes()).await)
+        else {
+            panic!("a document 1.0 and the shared reader read: {}", esc(&doc));
+        };
+        let differing = q2_whitespace_only_blocks(&w, &g);
+        assert_eq!(differing, Some(found), "{}", esc(&doc));
     }
 }
