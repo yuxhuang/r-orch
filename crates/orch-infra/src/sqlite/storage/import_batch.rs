@@ -4629,6 +4629,40 @@ impl SqliteStorage {
             .await
     }
 }
+/// What hydrating one stored Task needs while it is read: the detail text and the copy
+/// made of it to check and parse, a tree of the detail with the parser's scratch (up to
+/// three times the longest text, which is no longer than the detail), the long texts behind
+/// it (read as chunks, then assembled), the three text projections of the native row (at
+/// most 64 KiB each) and the Task itself.
+///
+/// The tree is bounded twice and the lesser bound is charged. A tree costs at most 192 bytes
+/// per byte of the text it is parsed from (the event path's rate), and at most
+/// [`TASK_TREE_BYTES_PER_NODE`] for each of its nodes. A Task comes from one YAML source
+/// document, whose nodes are bounded at the source (`Limits::YAML.nodes`, with room for the
+/// members the stored form adds), so a detail that is mostly text or white space is not
+/// charged as though every byte were a node. A source-based working bound, not a
+/// measurement of RSS.
+fn hydration_bytes(detail: u64, texts: u64) -> Option<u64> {
+    use crate::import::document::Limits;
+    use crate::import::event::charge::TREE_BYTES_PER_SOURCE_BYTE;
+    let per_byte = detail.checked_mul(TREE_BYTES_PER_SOURCE_BYTE)?;
+    let per_node = (Limits::YAML.nodes + TASK_STORED_NODES)
+        .checked_mul(TASK_TREE_BYTES_PER_NODE)?
+        .checked_add(detail)?;
+    detail
+        .checked_mul(2)?
+        .checked_add(per_byte.min(per_node))?
+        .checked_add(detail.checked_mul(3)?)?
+        .checked_add(texts.checked_mul(2)?)?
+        .checked_add(3 * crate::blob::INLINE_TEXT_MAX_BYTES as u64)?
+        .checked_add(std::mem::size_of::<orch_domain::Task>() as u64)
+}
+/// The most one node of a parsed `serde_json::Value` owns: an object of one member is two
+/// nodes and 516 bytes, an allocator block for the text of a scalar is at most 32 more.
+const TASK_TREE_BYTES_PER_NODE: u64 = 258 + 38;
+/// The members the stored form of a Task has beyond its source's nodes.
+const TASK_STORED_NODES: u64 = 1024;
+
 /// The attachment names one Task declares, hydrated once for the consecutive run
 /// of that Task's attachments inside one locked import invocation (IN-LOCK FAULT
 /// CLASS RULE: the importer may rely on what it wrote and read). The slot lives
@@ -4694,6 +4728,11 @@ impl Unit<'_, '_> {
             .is_some_and(|w| w.project == *project && w.task == task && w.revision == revision)
         {
             slot.witness = None;
+            // The stored Task is rebuilt from its detail row, the long texts behind it and
+            // a tree of the detail. That is admitted before any of it is read, and kept
+            // until the hydrated Task is gone, which is after the witness below holds its
+            // own, smaller reservation.
+            let _hydration = self.admit_hydration(task, budget)?;
             let record = self
                 .import_get(store::EntityKind::Task, task)?
                 .ok_or_else(|| backend("attachment task missing"))?;
@@ -4745,6 +4784,38 @@ impl Unit<'_, '_> {
             return Ok(());
         }
         Err(backend("attachment is not declared by its Task").into())
+    }
+    /// Reserve what hydrating the stored Task `task` needs, from the sizes the detail row
+    /// and its object references declare (the schema ties an inline detail's length to
+    /// its declared size). A Task that is not there costs nothing: `import_get` reports it.
+    fn admit_hydration(
+        &self,
+        task: &str,
+        budget: &crate::import::memory::Budget,
+    ) -> Result<crate::import::memory::Reservation> {
+        use crate::import::memory::Mechanism;
+        let project = &self.caller().project;
+        let sizes: Option<(i64, i64)> = self
+            .tx
+            .query_row(
+                "SELECT d.detail_bytes,
+                        COALESCE((SELECT SUM(r.size) FROM task_blob_refs r
+                                  WHERE r.project_id=d.project_id AND r.task_id=d.task_id), 0)
+                 FROM task_details d WHERE d.project_id=?1 AND d.task_id=?2",
+                params![project, task],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let (detail, texts) = sizes.unwrap_or((0, 0));
+        let need = u64::try_from(detail)
+            .ok()
+            .zip(u64::try_from(texts).ok())
+            .and_then(|(detail, texts)| hydration_bytes(detail, texts));
+        need.ok_or_else(|| budget.overflow(Mechanism::Orch))
+            .and_then(|bytes| budget.reserve(Mechanism::Orch, bytes))
+            // The typed failure is latched in the budget, as for every other storage
+            // reservation; the port keeps its bounded message.
+            .map_err(|_| backend("SQLite storage operation failed").into())
     }
     fn check_attachment_inventory(
         &mut self,
@@ -5402,6 +5473,7 @@ mod attachment_declaration_tests {
                         sha256: attachment.sha256.clone(),
                         declaration: wrong,
                         bytes: attachment.bytes.clone(),
+                        _custody: None,
                     },
                     false,
                 )
@@ -5418,6 +5490,117 @@ mod attachment_declaration_tests {
         fixture.import(1).await.unwrap();
         assert_eq!(fixture.work().0, before + 1);
         assert_eq!(fixture.rows(), 2);
+    }
+
+    /// Whether the second attachment imports with exactly `headroom` bytes left on the
+    /// ledger. With `warm` the Task's declaration is already held, by the first.
+    async fn imports_within(headroom: u64, warm: bool) -> bool {
+        use crate::import::memory::Mechanism;
+        let fixture = fixture(&[("one", names(2))]).await;
+        let budget = fixture.storage.owner.shared.memory.budget().clone();
+        if warm {
+            fixture.import(0).await.unwrap();
+        }
+        let held = budget
+            .reserve(Mechanism::Orch, budget.remaining().unwrap() - headroom)
+            .unwrap();
+        let free = budget.remaining().unwrap();
+        let outcome = fixture.import(1).await;
+        if outcome.is_err() {
+            assert_eq!(fixture.rows(), i64::from(warm), "a refusal stores nothing");
+            assert_eq!(
+                budget.remaining().unwrap(),
+                free,
+                "a refusal releases everything"
+            );
+            assert_eq!(fixture.work().0, u64::from(warm), "no hydration happened");
+        }
+        drop(held);
+        outcome.is_ok()
+    }
+
+    async fn least_headroom(warm: bool) -> u64 {
+        let (mut refused, mut admitted) = (0u64, 1u64 << 20);
+        assert!(imports_within(admitted, warm).await);
+        while refused + 1 < admitted {
+            let middle = refused + (admitted - refused) / 2;
+            if imports_within(middle, warm).await {
+                admitted = middle;
+            } else {
+                refused = middle;
+            }
+        }
+        admitted
+    }
+
+    #[tokio::test]
+    async fn hydrating_a_declared_task_is_admitted_exactly_and_overlaps_the_witness() {
+        let (cold, warm) = (least_headroom(false).await, least_headroom(true).await);
+
+        // What the stored rows declare, and what the witness holds once the Task is read.
+        let fixture = fixture(&[("one", names(2))]).await;
+        let budget = fixture.storage.owner.shared.memory.budget().clone();
+        let free = budget.remaining().unwrap();
+        fixture.import(0).await.unwrap();
+        let witness = free - budget.remaining().unwrap();
+        let (detail, texts): (i64, i64) = rusqlite::Connection::open(&fixture.db)
+            .unwrap()
+            .query_row(
+                "SELECT detail_bytes,
+                        (SELECT COALESCE(SUM(size), 0) FROM task_blob_refs) FROM task_details",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let need = hydration_bytes(detail as u64, texts as u64).unwrap();
+
+        // The cold import's peak is the declared envelope held beside the witness's own
+        // reservation, to the byte; a warm one hydrates nothing and needs only what
+        // the attachment itself holds.
+        assert!(witness > 0 && need > witness, "{need} {witness}");
+        assert_eq!(cold, need + witness);
+        assert!(warm < witness, "{warm} {witness}");
+    }
+
+    #[test]
+    fn the_hydration_envelope_grows_with_the_detail_and_refuses_an_overflow() {
+        let base = hydration_bytes(0, 0).unwrap();
+        assert_eq!(
+            hydration_bytes(1000, 0).unwrap() - base,
+            1000 * (2 + crate::import::event::charge::TREE_BYTES_PER_SOURCE_BYTE + 3)
+        );
+        assert_eq!(hydration_bytes(0, 500).unwrap() - base, 1000);
+        assert!(hydration_bytes(u64::MAX, 0).is_none());
+        assert!(hydration_bytes(0, u64::MAX).is_none());
+    }
+
+    #[test]
+    fn the_hydration_tree_is_charged_at_the_nodes_a_source_can_hold_not_at_every_byte() {
+        // A detail that the source's own limits admit (4 MiB of expanded YAML text) is far
+        // below the 1 GiB default, which a charge of 192 bytes for every byte would not be.
+        let detail = 4 * 1024 * 1024;
+        let capped = hydration_bytes(detail, 0).unwrap();
+        let per_byte = detail * crate::import::event::charge::TREE_BYTES_PER_SOURCE_BYTE;
+        assert!(
+            per_byte > (1 << 29),
+            "the per-byte rate alone is over half the default"
+        );
+        assert!(capped < (1 << 27), "{capped}");
+        // Both bounds cover the tree, so the lesser is charged: the per-byte bound still
+        // rules where it is the smaller.
+        let nodes = (crate::import::document::Limits::YAML.nodes + TASK_STORED_NODES)
+            * TASK_TREE_BYTES_PER_NODE;
+        assert_eq!(
+            hydration_bytes(detail, 0).unwrap() - hydration_bytes(0, 0).unwrap(),
+            detail * 6 + nodes
+        );
+        // The charge never shrinks as the detail grows.
+        let mut last = 0;
+        for detail in [0, 1, 1_000, 100_000, 1 << 20, 1 << 22, 1 << 24, 1 << 30] {
+            let need = hydration_bytes(detail, 0).unwrap();
+            assert!(need >= last, "{detail}: {need} < {last}");
+            last = need;
+        }
     }
 
     #[tokio::test]

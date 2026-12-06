@@ -3,7 +3,17 @@ use serde_json::{Value, value::RawValue};
 use std::collections::BTreeMap;
 
 /// A YAML-only ignored key cannot be represented in any JSON index entry.
-pub(super) struct DocumentContent(pub(super) Option<Box<RawValue>>, pub(super) String);
+///
+/// Beside the view and its hash it carries the nodes the document was counted at, which
+/// bound what comparing it with an index entry allocates, and the guard that keeps the
+/// view on the selected ledger for as long as it lives.
+#[allow(dead_code, reason = "the last field is held for its Drop")]
+pub(super) struct DocumentContent(
+    pub(super) Option<Box<RawValue>>,
+    pub(super) String,
+    pub(super) u64,
+    pub(super) Option<crate::import::memory::Reservation>,
+);
 
 impl DocumentContent {
     pub(super) fn matches(&self, index: &RawValue) -> bool {

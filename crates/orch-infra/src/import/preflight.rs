@@ -28,6 +28,7 @@
 //! - preflight creates no destination database, blob, pointer or resume record.
 //! - the offline facade retains these guards through native batches and completion;
 //!   final integrated #146/#192 qualification remains a separate obligation.
+mod admission;
 mod check;
 mod inflight;
 mod names;
@@ -130,6 +131,8 @@ pub async fn preflight(
 }
 
 #[cfg(test)]
+mod admission_tests;
+#[cfg(test)]
 mod ledger_tests;
 #[cfg(test)]
 mod metadata_tests;
@@ -142,6 +145,23 @@ mod tests;
 struct ConfigSource {
     hash: Option<String>,
     rows: Vec<orch_core::store::ConfigEntry>,
+}
+
+/// The state plan and the admission for it (its fixed text and its two collections).
+/// A check that stopped made no plan, and its report is refused: nothing uses the empty
+/// one that stands in. The reservation covers the plan for as long as any handle to it
+/// lives, so it is only ever dropped with the last one.
+struct HeldState {
+    plan: Arc<super::StatePlan>,
+    _hold: Option<super::memory::Reservation>,
+}
+
+/// The compatibility rows of `config.yml` and the admission for them. The two live and
+/// are released together: the reservation is the ledger's account of exactly these
+/// allocations, so neither outlives the other.
+struct ConfigRows {
+    rows: Vec<orch_core::store::ConfigEntry>,
+    _hold: Option<super::memory::Reservation>,
 }
 
 struct NativeSource {
@@ -277,13 +297,20 @@ pub struct PreparedImport {
     native: Vec<NativeSource>,
     native_index:
         Option<super::memory::AdmittedCatalogue<(orch_core::store::EntityKind, String), usize>>,
-    config: ConfigSource,
+    /// The source hash of `config.yml`, kept for the life of the prepared import.
+    config_hash: Option<String>,
+    /// How many compatibility rows `config.yml` makes. It is fixed when the check ends
+    /// and stays when the rows are released, so the row numbering never shifts.
+    config_count: usize,
+    /// The rows with their admission, until [`PreparedImport::release_config_rows`].
+    config: std::sync::Mutex<Option<ConfigRows>>,
     cancel: Arc<AtomicBool>,
     scratch: Option<Arc<std::fs::File>>,
     task_inventory: Vec<[u8; 32]>,
     /// Admission for `task_inventory`, held for as long as the vector lives.
     _task_inventory_hold: super::memory::Reservation,
-    state: Arc<super::StatePlan>,
+    /// The plan with its admission, until [`PreparedImport::release_state_plan`].
+    state: std::sync::Mutex<Option<HeldState>>,
     budget: super::memory::Budget,
     /// The listing metadata charge (`704 + 6 x name bytes` per listed entry). The names
     /// live on in the sources above, so the charge lives as long as this value does.
@@ -401,8 +428,41 @@ impl PreparedImport {
         Ok(())
     }
 
+    fn held_state(&self) -> std::sync::MutexGuard<'_, Option<HeldState>> {
+        // The guarded value is replaced whole, so a panic elsewhere leaves it consistent.
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn plan(&self) -> Result<Arc<super::StatePlan>, PreflightError> {
+        self.held_state()
+            .as_ref()
+            .map(|held| held.plan.clone())
+            .ok_or_else(|| PreflightError::Source("state plan released".into()))
+    }
+
+    /// The plan. A handle that outlives the import's use of it keeps the plan, and so its
+    /// admission, on the ledger: [`Self::release_state_plan`] says whether it could go.
     pub fn state_plan(&self) -> Arc<super::StatePlan> {
-        self.state.clone()
+        self.plan()
+            .expect("the state plan is read before it is released")
+    }
+
+    /// Drop the state plan together with its admission once no other handle to the plan
+    /// lives, and return whether it is gone. While a handle taken by [`Self::state_plan`]
+    /// is alive nothing is released: the plan is still allocated, so it stays charged.
+    /// Afterwards the state checks and group loads refuse and [`Self::state_plan`]
+    /// panics.
+    pub fn release_state_plan(&self) -> bool {
+        let mut held = self.held_state();
+        match held.as_ref() {
+            Some(state) if Arc::strong_count(&state.plan) > 1 => false,
+            _ => {
+                drop(held.take());
+                true
+            }
+        }
     }
 
     /// Recheck exact presence, descriptor identity, size and original bytes,
@@ -418,7 +478,8 @@ impl PreparedImport {
     fn verify_state_source_inner(&self, hash_bytes: bool) -> Result<(), PreflightError> {
         use crate::data_dir::confined::{ConfinedError, FileAccess};
         self.verify_source()?;
-        let pin = &self.state.source;
+        let plan = self.plan()?;
+        let pin = &plan.source;
         if identity(&self.root)? != pin.root || identity(&self.orch)? != pin.directory {
             return Err(PreflightError::Source(
                 "state directory identity changed".into(),
@@ -469,8 +530,8 @@ impl PreparedImport {
         group: usize,
     ) -> Result<Vec<super::ImportRow>, PreflightError> {
         self.verify_state_identity()?;
-        self.state
-            .group_changes(group)
+        let plan = self.plan()?;
+        plan.group_changes(group)
             .iter()
             .map(|change| {
                 super::work::add(
@@ -517,13 +578,34 @@ impl PreparedImport {
                 (input.hash.clone(), Some(rank)),
             );
         }
-        for row in &self.config.rows {
+        let config = self.config_rows();
+        let config = config
+            .as_ref()
+            .expect("the full inventory is read before the config rows are released");
+        for row in &config.rows {
             result.insert(
                 (EntityKind::Config, row.key.clone()),
                 (self.config_hash(), None),
             );
         }
         result
+    }
+
+    fn config_rows(&self) -> std::sync::MutexGuard<'_, Option<ConfigRows>> {
+        // The guarded value is replaced whole, so a panic elsewhere leaves it consistent.
+        self.config
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Drop the compatibility rows of `config.yml` together with their admission on the
+    /// ledger. Call it once the last consumer is done with them: the completion
+    /// inventory copies the keys it needs, and nothing reads the rows after that.
+    /// Afterwards [`Self::load_row`] of a config row and [`Self::inventory_with_budget`]
+    /// refuse, and [`Self::inventory`] panics, since they would otherwise answer
+    /// without the config rows.
+    pub fn release_config_rows(&self) {
+        drop(self.config_rows().take());
     }
 
     /// Catalogue-specific selected producer. Borrow authenticated source fields
@@ -555,12 +637,16 @@ impl PreparedImport {
         // allocation before the catalogue guard. The compatibility hash test
         // pins equality with the existing source authentication recipe.
         let hash = self
-            .config
-            .hash
+            .config_hash
             .as_deref()
             .unwrap_or("62dc47002a541d8a90c4d6b97b5b48ba026a1d3572752c4d83ee3f094d7348ba");
-        let config = self
-            .config
+        let config = self.config_rows();
+        // A released source has no config keys to authenticate; refuse as a key that
+        // cannot be authenticated, never answer without them.
+        let config = config
+            .as_ref()
+            .ok_or(super::memory::CatalogueError::InvalidKey)?;
+        let config = config
             .rows
             .iter()
             .map(|row| ((EntityKind::Config, row.key.as_str()), (hash, None)));
@@ -572,14 +658,13 @@ impl PreparedImport {
 
     fn config_hash(&self) -> String {
         use sha2::{Digest, Sha256};
-        self.config
-            .hash
+        self.config_hash
             .clone()
             .unwrap_or_else(|| format!("{:x}", Sha256::digest(b"missing config.yml")))
     }
 
     pub fn row_count(&self) -> usize {
-        self.templates.len() + self.native.len() + self.config.rows.len()
+        self.templates.len() + self.native.len() + self.config_count
     }
 
     /// One descriptor-relative, bounded second read. Never load report paths.
@@ -598,15 +683,25 @@ impl PreparedImport {
         self.verify_source()?;
         let native_index = index - self.templates.len();
         if native_index >= self.native.len() {
-            let row = self
-                .config
+            // Held across the load: the release waits for the row to be cloned.
+            let rows = self.config_rows();
+            let rows = rows
+                .as_ref()
+                .ok_or_else(|| PreflightError::Source("config rows released".into()))?;
+            let row = rows
                 .rows
                 .get(native_index - self.native.len())
                 .ok_or_else(|| PreflightError::Source("config index out of range".into()))?;
+            // The row is cloned and its source hash written out below: both stay with the
+            // returned row, so their admission does too.
+            let custody = admission::config_row(row)
+                .map(|bytes| self.budget.reserve(super::memory::Mechanism::Orch, bytes))
+                .unwrap_or_else(|| Err(self.budget.overflow(super::memory::Mechanism::Orch)))
+                .map_err(PreflightError::Memory)?;
             let file = self
                 .orch
                 .open_file(std::ffi::OsStr::new("config.yml"), FileAccess::Untrusted);
-            match (&self.config.hash, file) {
+            match (&self.config_hash, file) {
                 (None, Err(crate::data_dir::confined::ConfinedError::Io(e)))
                     if e.kind() == std::io::ErrorKind::NotFound => {}
                 (Some(expected), Ok(file)) => {
@@ -634,7 +729,7 @@ impl PreparedImport {
                 return Err(PreflightError::Cancelled);
             }
             return Ok(super::ImportRow {
-                _custody: None,
+                _custody: Some(std::sync::Arc::new(custody)),
                 entity: Entity::Config(row.clone()),
                 source_sha256: self.config_hash(),
                 run: None,
@@ -861,6 +956,7 @@ impl PreparedImport {
         use crate::data_dir::confined::FileAccess;
         use sha2::{Digest, Sha256};
         use std::sync::atomic::Ordering;
+        const LIMIT: u64 = 65_536;
         if self.cancel.load(Ordering::Relaxed) {
             return Err(PreflightError::Cancelled);
         }
@@ -878,8 +974,35 @@ impl PreparedImport {
             .map_err(|_| {
                 PreflightError::Source("template is no longer a plain singly linked file".into())
             })?;
-        let bytes = super::document::read_bounded(file, 65_536)
-            .map_err(|_| PreflightError::Source("template load exceeded its bound".into()))?;
+        // The block the file is read into, and the row that keeps it as its body, are
+        // admitted before the first byte is read. The read may take no more than was
+        // admitted.
+        let size = file.metadata()?.len();
+        let admitted = size.min(LIMIT);
+        let need = admission::template_row(admitted, input.name.len(), input.hash.len())
+            .ok_or_else(|| PreflightError::Source("template size overflow".into()))?;
+        let custody = self
+            .budget
+            .reserve(super::memory::Mechanism::Orch, need)
+            .map_err(PreflightError::Memory)?;
+        let ceiling = usize::try_from(admitted)
+            .map_err(|_| PreflightError::Source("template size overflow".into()))?;
+        let bytes = super::document::read_admitted(
+            CancelableRead {
+                inner: file,
+                cancel: &self.cancel,
+            },
+            ceiling,
+        )
+        .map_err(|refusal| {
+            // As for a native row: more than was admitted from a file that was within its
+            // limit when measured is a source that changed.
+            if refusal.rule == "bytes" && size <= LIMIT {
+                PreflightError::Source("template changed since preflight".into())
+            } else {
+                PreflightError::Source("template load exceeded its bound".into())
+            }
+        })?;
         let hash = format!("{:x}", Sha256::digest(&bytes));
         if hash != input.hash {
             return Err(PreflightError::Source(
@@ -897,7 +1020,7 @@ impl PreparedImport {
             return Err(PreflightError::Cancelled);
         }
         Ok(super::ImportRow {
-            _custody: None,
+            _custody: Some(std::sync::Arc::new(custody)),
             entity: orch_core::store::Entity::Template(orch_core::store::TemplateEntry {
                 name: name.into(),
                 body,
@@ -961,6 +1084,8 @@ async fn prepare_inner(
             scratch,
             state,
             metadata,
+            state_hold,
+            config_hold,
         } = check::run_on(&orch, &options, probe.as_ref())?;
         use sha2::{Digest, Sha256};
         let mut digest = Sha256::new();
@@ -1096,7 +1221,10 @@ async fn prepare_inner(
         legacy_pins.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(PreparedImport {
             legacy_pins,
-            state: Arc::new(state),
+            state: std::sync::Mutex::new(Some(HeldState {
+                plan: Arc::new(state),
+                _hold: state_hold,
+            })),
             task_inventory,
             native_index,
             _task_inventory_hold: task_inventory_hold,
@@ -1109,7 +1237,12 @@ async fn prepare_inner(
             events,
             attachments,
             native,
-            config,
+            config_hash: config.hash,
+            config_count: config.rows.len(),
+            config: std::sync::Mutex::new(Some(ConfigRows {
+                rows: config.rows,
+                _hold: config_hold,
+            })),
             cancel: options.cancel,
             scratch,
             budget: options.budget,
@@ -1216,7 +1349,13 @@ mod allocation_tests {
         TEMPLATE_MAPS.set(TEMPLATE_MAPS.get() + 1);
     }
     async fn prepared(path: &std::path::Path) -> PreparedImport {
-        let value = prepare(path.into(), Options::default(), Arc::new(SystemProbe))
+        prepared_within(path, Options::default().budget).await
+    }
+    async fn prepared_within(
+        path: &std::path::Path,
+        budget: super::super::memory::Budget,
+    ) -> PreparedImport {
+        let value = prepare(path.into(), Options::new(budget), Arc::new(SystemProbe))
             .await
             .unwrap();
         assert!(!value.report.refused(), "{:?}", value.report);
@@ -1231,7 +1370,11 @@ mod allocation_tests {
         let mut bytes = b"{}".to_vec();
         bytes.resize(super::super::document::Limits::JSON.bytes, b' ');
         fs::write(dir.join("state.json"), &bytes).unwrap();
-        let value = prepared(root.path()).await;
+        // A document at the byte ceiling is charged at the per-byte rates of its read,
+        // its Literal tree and its typed copy, as a dense one would be: more than the
+        // default selection, so the selection is the largest the ledger can state.
+        let largest = super::super::memory::Budget::new(i64::MAX.to_string().parse().unwrap());
+        let value = prepared_within(root.path(), largest).await;
         MAX_READ.set(0);
         value.verify_state_source().unwrap();
         assert!(MAX_READ.get() > 0);

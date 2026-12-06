@@ -603,17 +603,38 @@ async fn the_task_digest_chain_is_admitted_before_its_exact_allocation() {
     drop(prepared);
     assert_eq!(b.remaining().unwrap(), 1 << 30, "the guard returns on drop");
 
-    // A ledger that cannot admit the chain refuses before any allocation and keeps
-    // nothing: the refusal is the selected ledger's, not a source finding.
-    // The listing is admitted first and stays admitted, so the limit holds it and
-    // one byte less than the chain.
-    let limit = listing(&dir) + chain - 1;
-    let b = budget(limit);
-    let Err(PreflightError::Memory(failure)) = self::prepared(&dir, &b).await else {
-        panic!("expected a memory refusal");
-    };
-    assert_eq!((failure.limit, failure.mechanism), (limit, Mechanism::Orch));
-    assert_eq!(b.remaining().unwrap(), limit, "nothing leaked");
+    // The chain is admitted after the check, beside what the prepared import keeps. A
+    // ledger that is one byte short of the whole is refused by the selected ledger, not by
+    // a source finding, whichever owner it falls on, and keeps nothing.
+    let (mut refused, mut admitted) = (0u64, kept + chain);
+    while refused + 1 < admitted {
+        let middle = refused + (admitted - refused) / 2;
+        let b = budget(middle);
+        let outcome = self::prepared(&dir, &b).await;
+        if matches!(&outcome, Ok(p) if !p.report.refused()) {
+            admitted = middle;
+        } else {
+            refused = middle;
+        }
+        drop(outcome);
+        assert_eq!(b.remaining().unwrap(), middle, "nothing leaked");
+    }
+    let b = budget(admitted - 1);
+    match self::prepared(&dir, &b).await {
+        Err(PreflightError::Memory(failure)) => {
+            assert_eq!(
+                (failure.limit, failure.mechanism),
+                (admitted - 1, Mechanism::Orch)
+            );
+        }
+        Ok(prepared) => assert!(prepared.report.memory_refusal().is_some()),
+        Err(other) => panic!("expected a memory refusal: {other:?}"),
+    }
+    assert_eq!(b.remaining().unwrap(), admitted - 1, "nothing leaked");
+    assert!(
+        admitted >= listing(&dir) + chain,
+        "the chain is part of what is admitted"
+    );
 }
 
 /// `load_row` blocks on a private runtime, so it runs off the test's runtime.

@@ -11,10 +11,15 @@ pub(super) struct IndexPlan {
     usable: bool,
     stopped: bool,
     omitted: u64,
+    /// The entries and the maps built from them stay on the selected ledger for as long as
+    /// the plan does: until the store's files have been matched and `finish_index`.
+    _hold: Option<crate::import::memory::Reservation>,
 }
 
 enum IndexRead {
-    Value(Vec<Box<RawValue>>),
+    /// The entries, and the guard of what holding them and the identities taken from them
+    /// costs, with the part of it that outlives the plan's construction.
+    Value(Vec<Box<RawValue>>, crate::import::memory::Reservation, u64),
     Unreadable,
     Stopped,
 }
@@ -34,6 +39,7 @@ impl Check<'_> {
             usable: false,
             stopped: false,
             omitted: 0,
+            _hold: None,
         };
         let value = if level.names.iter().any(|n| n == name) {
             let Some(file) = self.acquire(&level.dir, name, &path) else {
@@ -42,7 +48,9 @@ impl Check<'_> {
             };
             let file_id = super::super::identity(&file)?;
             let directory = super::super::identity(&level.dir)?;
-            let Some(bytes) = self.read(&file, Limits::JSON.bytes, &path)? else {
+            let Some((bytes, _bytes_hold)) =
+                self.read_admitted(&file, Limits::JSON.bytes, &path)?
+            else {
                 plan.stopped = true;
                 return Ok(plan);
             };
@@ -54,8 +62,8 @@ impl Check<'_> {
                 size: bytes.len() as u64,
                 sha256: format!("{:x}", Sha256::digest(&bytes)),
             });
-            match self.index_bytes(&bytes, &path) {
-                IndexRead::Value(value) => Some(value),
+            match self.index_bytes(&bytes, &path)? {
+                IndexRead::Value(value, hold, kept) => Some((value, hold, kept)),
                 IndexRead::Unreadable => None,
                 IndexRead::Stopped => {
                     plan.stopped = true;
@@ -65,7 +73,7 @@ impl Check<'_> {
         } else {
             None
         };
-        let Some(entries) = value else {
+        let Some((entries, mut hold, kept)) = value else {
             self.note(
                 &path,
                 "index_unreadable",
@@ -112,6 +120,9 @@ impl Check<'_> {
                 (position as u64 + 1, entry),
             );
         }
+        // The identity list, the set of seen names and the parsing of one entry are gone.
+        // What stays is the map of entries and their text, which the matching consumes.
+        plan._hold = hold.split_off(kept);
         Ok(plan)
     }
 
@@ -120,27 +131,41 @@ impl Check<'_> {
         let Some(bytes) = self.read(reader, Limits::JSON.bytes, path)? else {
             return Ok(IndexRead::Stopped);
         };
-        Ok(self.index_bytes(&bytes, path))
+        self.index_bytes(&bytes, path)
     }
 
-    fn index_bytes(&mut self, bytes: &[u8], path: &str) -> IndexRead {
-        match check_json(bytes, Limits::JSON) {
-            Ok(()) => {
+    fn index_bytes(&mut self, bytes: &[u8], path: &str) -> Result<IndexRead, PreflightError> {
+        let pass = self.admit(
+            path,
+            crate::import::preflight::admission::json_pass(bytes.len() as u64),
+        )?;
+        let shape = shape_json(bytes, Limits::JSON);
+        drop(pass);
+        match shape {
+            Ok(shape) => {
                 self.counts().indexes += 1;
                 if bytes.iter().copied().find(|b| !b.is_ascii_whitespace()) != Some(b'[') {
-                    return IndexRead::Unreadable;
+                    return Ok(IndexRead::Unreadable);
                 }
+                // The entries (a box of each one's text, in a vector that grows by
+                // doubling), the identities read from them, the set that finds a repeat and
+                // the map the files are matched against are admitted before the first is
+                // built: all of it is bounded by the entries the structural pass counted.
+                let (working, retained) =
+                    crate::import::preflight::admission::index(bytes.len() as u64, &shape)
+                        .map_or((None, 0), |(working, retained)| (Some(working), retained));
+                let hold = self.admit(path, working)?;
                 let entries = serde_json::from_slice::<Vec<Box<RawValue>>>(bytes)
                     .expect("JSON budget pass checked an array's syntax");
-                IndexRead::Value(entries)
+                Ok(IndexRead::Value(entries, hold, retained))
             }
             Err(r) if r.rule == "parse" => {
                 self.counts().indexes += 1;
-                IndexRead::Unreadable
+                Ok(IndexRead::Unreadable)
             }
             Err(r) => {
                 self.refusal(path, r);
-                IndexRead::Stopped
+                Ok(IndexRead::Stopped)
             }
         }
     }
@@ -159,14 +184,25 @@ impl Check<'_> {
         plan: &mut IndexPlan,
         stem: &[u8],
         value: &DocumentContent,
-    ) -> Option<u64> {
+    ) -> Result<Option<u64>, PreflightError> {
         if plan.stopped {
-            return None;
+            return Ok(None);
         }
         let id = std::str::from_utf8(stem).expect("validated ASCII stem");
         let path = format!("{store}/_index.json");
         let position = match plan.entries.remove(id) {
             Some((position, entry)) => {
+                // Matching parses the document and its entry level by level into maps of
+                // owned names over borrowed members: admitted from what each holds.
+                let document = value.0.as_deref().map_or(0, |view| view.get().len() as u64);
+                let _compare = self.admit(
+                    &path,
+                    crate::import::preflight::admission::comparison(
+                        value.2,
+                        document,
+                        entry.get().len() as u64,
+                    ),
+                )?;
                 if !value.matches(&entry) {
                     self.note(
                         &path,
@@ -196,7 +232,7 @@ impl Check<'_> {
             plan.order.pop_last();
             plan.omitted += 1;
         }
-        Some(position)
+        Ok(Some(position))
     }
 
     pub(super) fn finish_index(&mut self, store: &'static str, plan: IndexPlan) {
@@ -369,34 +405,7 @@ mod tests {
             .build()
             .unwrap();
         for kind in [io::ErrorKind::Interrupted, io::ErrorKind::PermissionDenied] {
-            let mut check = Check {
-                options: &options,
-                probe: &probe,
-                runtime: &runtime,
-                report: Report::default(),
-                identities: Default::default(),
-                state_plan: None,
-                legacy_pins: Vec::new(),
-                listed: 0,
-                metadata: crate::import::preflight::source::Metadata::new(
-                    options.budget.clone(),
-                    options.metadata_limit,
-                ),
-                tasks: BTreeMap::new(),
-                auto_agent: false,
-                inherited_agent_policy: false,
-                events: Vec::new(),
-                attachments: Vec::new(),
-                attachment_names: BTreeMap::new(),
-                event_auth: crate::import::preflight::event_auth::Index::new(
-                    options.cancel.clone(),
-                    options.budget.clone(),
-                ),
-                templates: Vec::new(),
-                native: Vec::new(),
-                run_plan: crate::import::run_plan::Planner::default(),
-                config: crate::import::preflight::ConfigSource::default(),
-            };
+            let mut check = Check::new(&options, &probe, &runtime);
             let fault = Fault {
                 bytes: br#"[{"id":"b"}]"#,
                 offset: 0,
@@ -405,7 +414,7 @@ mod tests {
             };
             let result = check.index_read(fault, "tasks/_index.json").unwrap();
             if kind == io::ErrorKind::Interrupted {
-                assert!(matches!(result, IndexRead::Value(_)));
+                assert!(matches!(result, IndexRead::Value(..)));
                 assert!(!check.report.refused());
             } else {
                 assert!(matches!(result, IndexRead::Stopped));

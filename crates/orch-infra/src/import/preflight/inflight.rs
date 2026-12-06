@@ -6,11 +6,22 @@ use super::probe::{Found, ask};
 use super::report::Confirmation;
 use crate::import::document::Limits;
 use crate::import::literal::Literal;
+use crate::import::memory::{MemoryFailure, Reservation};
 use orch_domain::RunningEntry;
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 
 use crate::data_dir::confined::ConfinedDir;
+
+/// The decoded state while the plan is made from it, with the guards of what it owns.
+pub(super) struct Snapshot {
+    state: orch_domain::OrchestratorState,
+    file: (u64, u64),
+    bytes: Vec<u8>,
+    /// Admission for `bytes`, and for the typed `state`; each ends with its owner.
+    bytes_hold: Reservation,
+    state_hold: Reservation,
+}
 
 impl Check<'_> {
     pub(super) fn state(
@@ -18,23 +29,59 @@ impl Check<'_> {
         orch: &ConfinedDir,
         present: bool,
     ) -> Result<(), PreflightError> {
+        use super::admission::{json_growth, json_tree, state_need};
         let name = OsStr::new("state.json");
         let path = relative(&[name]);
         let mut snapshot = None;
         let mut entries = Vec::new();
+        let mut entries_hold = None;
         if present && let Some(file) = self.acquire(orch, name, &path) {
             let pin = super::identity(&file)?;
-            if let Some(bytes) = self.read(file, Limits::JSON.bytes, &path)?
-                && let Some(Literal(value)) = self.json::<Literal>(&bytes, &path)
+            // Every owner below is reserved on the selected ledger before it is
+            // allocated: the bytes, the Literal tree, the typed state and the running
+            // entries. A guard is held for as long as its owner lives. The tree is
+            // admitted from the shape the structural pass counted, not from the length
+            // of the file: a document is as large as what it holds.
+            if let Some((bytes, bytes_hold)) =
+                self.read_admitted(&file, Limits::JSON.bytes, &path)?
             {
-                let state = orch_domain::OrchestratorState::from_raw(Some(&value));
-                let counts = self.counts();
-                counts.claimed = state.claimed.len() as u64;
-                counts.retry_entries = state.retry_queue.len() as u64;
-                entries = self.running(&value, &path);
+                let literal = self.json::<Literal>(&bytes, &path, |shape| {
+                    json_tree(shape)
+                        .zip(json_growth(shape))
+                        .and_then(|(tree, growth)| tree.checked_add(growth))
+                })?;
+                if let Some((Literal(value), _literal_hold)) = literal {
+                    // `from_raw` decodes each collection from a clone of it, one at a
+                    // time. The largest clone is gone when it returns; the typed copy
+                    // stays, and so do the running entries decoded next, whose admission
+                    // is part of this one: the entries are admitted before anything is built.
+                    let need = state_need(&value);
+                    let mut state_hold = self.admit(
+                        &path,
+                        need.and_then(|need| {
+                            need.clone
+                                .checked_add(need.typed)?
+                                .checked_add(need.entries)
+                        }),
+                    )?;
+                    let (clone, entries_bytes) = need.map_or((0, 0), |n| (n.clone, n.entries));
+                    let state = orch_domain::OrchestratorState::from_raw(Some(&value));
+                    drop(state_hold.split_off(clone));
+                    entries_hold = state_hold.split_off(entries_bytes);
+                    let counts = self.counts();
+                    counts.claimed = state.claimed.len() as u64;
+                    counts.retry_entries = state.retry_queue.len() as u64;
+                    entries = self.running(&value, &path);
 
-                self.state_values(&bytes, &value, &state);
-                snapshot = Some((state, pin, bytes));
+                    self.state_values(&bytes, &value, &state);
+                    snapshot = Some(Snapshot {
+                        state,
+                        file: pin,
+                        bytes,
+                        bytes_hold,
+                        state_hold,
+                    });
+                }
             }
         }
         self.counts().running = entries.len() as u64;
@@ -42,6 +89,7 @@ impl Check<'_> {
         // authority for identity conversion or recovery planning.
         self.in_flight(&entries);
         drop(entries);
+        drop(entries_hold);
         if !self.report.refused() && (!present || snapshot.is_some()) {
             self.plan_state(orch, snapshot)?;
         }
@@ -66,7 +114,7 @@ impl Check<'_> {
         };
         let mut entries = Vec::with_capacity(map.len());
         for entry in map.values() {
-            match serde_json::from_value::<RunningEntry>(entry.clone()) {
+            match <RunningEntry as serde::Deserialize>::deserialize(entry) {
                 Ok(entry) => entries.push(entry),
                 Err(e) => {
                     self.refuse(
@@ -154,20 +202,44 @@ impl Check<'_> {
 }
 
 impl Check<'_> {
+    /// A refusal of the selected ledger while the plan is built ends the scan, as a
+    /// refusal for an event file does; the report keeps its finding.
+    fn plan_stopped(&mut self, failure: MemoryFailure) -> PreflightError {
+        self.memory_refusal("state.json", failure);
+        PreflightError::Memory(failure)
+    }
+
     fn plan_state(
         &mut self,
         orch: &ConfinedDir,
-        snapshot: Option<(orch_domain::OrchestratorState, (u64, u64), Vec<u8>)>,
+        snapshot: Option<Snapshot>,
     ) -> Result<(), PreflightError> {
+        use super::admission::{ChargedVec, id_set, state_plan_fixed};
         use crate::import::state::identity;
         use crate::import::{StateChange, StatePlan, StateSource};
         use orch_core::store::{EntityKind, retries::Retry};
         use orch_domain::{RunStatus, TaskStatus, is_terminal};
         use sha2::{Digest, Sha256};
-        let (state, file, bytes) = match snapshot {
-            Some((state, file, bytes)) => (state, Some(file), bytes),
-            None => (orch_domain::OrchestratorState::default(), None, Vec::new()),
+        let (state, file, bytes, bytes_hold, _state_hold) = match snapshot {
+            Some(Snapshot {
+                state,
+                file,
+                bytes,
+                bytes_hold,
+                state_hold,
+            }) => (state, Some(file), bytes, Some(bytes_hold), Some(state_hold)),
+            None => (
+                orch_domain::OrchestratorState::default(),
+                None,
+                Vec::new(),
+                None,
+                None,
+            ),
         };
+        let budget = self.options.budget.clone();
+        // The plan, its fixed text and the Arc that will own it stay on the ledger for
+        // as long as the plan does; its two collections join this guard below.
+        let mut plan_hold = self.admit("state.json", Some(state_plan_fixed()))?;
         let source = StateSource {
             // The project descriptor is added by prepare_inner, which owns it.
             root: (0, 0),
@@ -177,7 +249,48 @@ impl Check<'_> {
             sha256: format!("{:x}", Sha256::digest(&bytes)),
         };
         drop(bytes);
-        let mut changes = Vec::new();
+        drop(bytes_hold);
+        // The four working sets below hold ids the plan then drops: a running entry
+        // holds at most one id in each of three, and the in-progress Tasks the plan
+        // closes are bounded by the identities that were read, the retry queue's
+        // ids by its length. Reserved whole, before the first insert.
+        let running = state.running.len() as u64;
+        let (tasks, task_bytes) = if state.running.is_empty() {
+            (0, 0)
+        } else {
+            self.identities
+                .tasks
+                .iter()
+                .filter(|(_, status)| **status == TaskStatus::InProgress)
+                .fold((0u64, 0u64), |(count, bytes), (id, _)| {
+                    (count + 1, bytes + id.len() as u64)
+                })
+        };
+        let sum = |text: fn(&orch_domain::RunningEntry) -> usize| {
+            state.running.values().map(|e| text(e) as u64).sum::<u64>()
+        };
+        let sets = [
+            (running, sum(|e| e.run_id.len())),
+            (running + tasks, sum(|e| e.task_id.len()) + task_bytes),
+            (running, sum(|e| e.agent_id.len())),
+            (
+                state.retry_queue.len() as u64,
+                state
+                    .retry_queue
+                    .iter()
+                    .map(|e| e.task_id.len() as u64)
+                    .sum(),
+            ),
+        ];
+        let _sets_hold = self.admit(
+            "state.json",
+            sets.iter().try_fold(0u64, |total, (count, bytes)| {
+                total.checked_add(id_set(*count, *bytes)?)
+            }),
+        )?;
+        let mut changes =
+            ChargedVec::<StateChange>::new(&budget).map_err(|f| self.plan_stopped(f))?;
+        let mut retries = ChargedVec::<Retry>::new(&budget).map_err(|f| self.plan_stopped(f))?;
         let mut groups = 0;
         let mut represented = crate::import::memory::Catalogue::new();
         let mut closed = crate::import::memory::Catalogue::new();
@@ -244,22 +357,34 @@ impl Check<'_> {
             let task_status = *task.expect("checked");
             let run_status = run.expect("checked").2;
             let remote_agent = agent.expect("checked").1;
-            changes.push(StateChange {
+            // Each change owns a copy of its id, admitted just before it is made.
+            let agent_new = !remote_agent && !changed_agents.contains_key(&entry.agent_id);
+            changes
+                .admit(entry.task_id.len() as u64)
+                .map_err(|f| self.plan_stopped(f))?;
+            changes.store(StateChange {
                 kind: EntityKind::Task,
                 id: entry.task_id.clone(),
                 group: groups,
                 orphan_run: false,
                 preserve: is_terminal(task_status),
             });
-            changes.push(StateChange {
+            changes
+                .admit(entry.run_id.len() as u64)
+                .map_err(|f| self.plan_stopped(f))?;
+            changes.store(StateChange {
                 kind: EntityKind::Run,
                 id: entry.run_id.clone(),
                 group: groups,
                 orphan_run: false,
                 preserve: !matches!(run_status, RunStatus::Preparing | RunStatus::Running),
             });
-            if !remote_agent && changed_agents.insert(entry.agent_id.clone(), ()).is_none() {
-                changes.push(StateChange {
+            if agent_new {
+                changed_agents.insert(entry.agent_id.clone(), ());
+                changes
+                    .admit(entry.agent_id.len() as u64)
+                    .map_err(|f| self.plan_stopped(f))?;
+                changes.store(StateChange {
                     kind: EntityKind::Agent,
                     id: entry.agent_id.clone(),
                     group: groups,
@@ -270,10 +395,15 @@ impl Check<'_> {
             closed.insert(entry.task_id.clone(), ());
             groups += 1;
         }
+        let mut stopped = None;
         if !state.running.is_empty() {
             for (id, status) in &self.identities.tasks {
                 if *status == TaskStatus::InProgress && !state.running.contains_key(id) {
-                    changes.push(StateChange {
+                    if let Err(failure) = changes.admit(id.len() as u64) {
+                        stopped = Some(failure);
+                        break;
+                    }
+                    changes.store(StateChange {
                         kind: EntityKind::Task,
                         id: id.clone(),
                         group: groups,
@@ -285,40 +415,49 @@ impl Check<'_> {
                 }
             }
         }
-        for (id, (_, _, status)) in &self.identities.runs {
-            if *status == RunStatus::Preparing && !represented.contains_key(id) {
-                changes.push(StateChange {
-                    kind: EntityKind::Run,
-                    id: id.clone(),
-                    group: groups,
-                    orphan_run: true,
-                    preserve: false,
-                });
-                groups += 1;
+        if stopped.is_none() {
+            for (id, (_, _, status)) in &self.identities.runs {
+                if *status == RunStatus::Preparing && !represented.contains_key(id) {
+                    if let Err(failure) = changes.admit(id.len() as u64) {
+                        stopped = Some(failure);
+                        break;
+                    }
+                    changes.store(StateChange {
+                        kind: EntityKind::Run,
+                        id: id.clone(),
+                        group: groups,
+                        orphan_run: true,
+                        preserve: false,
+                    });
+                    groups += 1;
+                }
             }
         }
+        if let Some(failure) = stopped {
+            return Err(self.plan_stopped(failure));
+        }
         let mut seen = crate::import::memory::Catalogue::new();
-        let retries = state
-            .retry_queue
-            .iter()
-            .filter(|entry| {
-                seen.insert(entry.task_id.clone(), ()).is_none()
-                    && !closed.contains_key(&entry.task_id)
-            })
-            .map(|entry| {
-                use super::state_values::{Deadline, deadline};
-                let due_at = match deadline(&entry.due_at) {
-                    Ok(Deadline::Exact(value) | Deadline::Rounded(value)) => value,
-                    _ => 0, // Invalid range was refused by whole-queue admission.
-                };
-                Retry {
-                    task: entry.task_id.clone(),
-                    attempt: entry.attempt,
-                    due_at,
-                    error: entry.error.clone(),
-                }
-            })
-            .collect();
+        for entry in &state.retry_queue {
+            if seen.insert(entry.task_id.clone(), ()).is_some()
+                || closed.contains_key(&entry.task_id)
+            {
+                continue;
+            }
+            use super::state_values::{Deadline, deadline};
+            let due_at = match deadline(&entry.due_at) {
+                Ok(Deadline::Exact(value) | Deadline::Rounded(value)) => value,
+                _ => 0, // Invalid range was refused by whole-queue admission.
+            };
+            retries
+                .admit(entry.task_id.len() as u64 + entry.error.len() as u64)
+                .map_err(|f| self.plan_stopped(f))?;
+            retries.store(Retry {
+                task: entry.task_id.clone(),
+                attempt: entry.attempt,
+                due_at,
+                error: entry.error.clone(),
+            });
+        }
         let stats = &state.stats;
         let tokens = &stats.total_tokens;
         let totals = [
@@ -333,6 +472,14 @@ impl Check<'_> {
             ("total:tokens_cache_write", tokens.cache_write),
         ]
         .map(|(key, value)| (key.to_owned(), value));
+        let (changes, changes_hold) = changes.finish();
+        let (retries, retries_hold) = retries.finish();
+        let joined = |error| {
+            let _: crate::import::memory::Reservation = error;
+            PreflightError::Source("state plan accounting".into())
+        };
+        plan_hold.absorb(changes_hold).map_err(joined)?;
+        plan_hold.absorb(retries_hold).map_err(joined)?;
         self.state_plan = Some(StatePlan {
             fingerprint: None,
             index: None,
@@ -344,6 +491,241 @@ impl Check<'_> {
             onboarding: state.onboarding_completed == Some(true),
             onboarding_position: self.config.rows.len() as u64 + 1,
         });
+        self.state_hold = Some(plan_hold);
         Ok(())
+    }
+}
+
+/// The plan's own collections on the selected ledger (E67): what `plan_state` holds
+/// while it builds, what it keeps, and that nothing outlives its owner.
+#[cfg(test)]
+mod plan_tests {
+    use super::*;
+    use crate::import::StateChange;
+    use crate::import::memory::{Budget, MemoryLimit};
+    use crate::import::preflight::{Options, SystemProbe, admission::state_plan_fixed};
+    use crate::import::state::identity as digest;
+    use orch_core::store::retries::Retry;
+    use orch_domain::{RunStatus, TaskStatus};
+    use std::mem::size_of;
+
+    fn limited(bytes: u64) -> Options {
+        Options::new(Budget::new(
+            bytes.to_string().parse::<MemoryLimit>().unwrap(),
+        ))
+    }
+
+    fn check<'a>(
+        options: &'a Options,
+        probe: &'a SystemProbe,
+        runtime: &'a tokio::runtime::Runtime,
+    ) -> Check<'a> {
+        Check::new(options, probe, runtime)
+    }
+
+    /// `n` running entries whose Task, Run and Agent are known to the identities, each
+    /// id two bytes long, and a retry queue of `retries` entries with a one-byte error.
+    fn populated(check: &mut Check<'_>, running: usize, retries: usize) -> Snapshot {
+        let mut state = orch_domain::OrchestratorState::default();
+        for i in 0..running {
+            let (task, run, agent) = (format!("t{i}"), format!("r{i}"), format!("a{i}"));
+            check
+                .identities
+                .tasks
+                .insert(task.clone(), TaskStatus::InProgress);
+            check.identities.runs.insert(
+                run.clone(),
+                (digest(&task), digest(&agent), RunStatus::Running),
+            );
+            check.identities.agents.insert(agent.clone(), (None, false));
+            state.running.insert(
+                task.clone(),
+                RunningEntry {
+                    run_id: run,
+                    agent_id: agent,
+                    task_id: task,
+                    pid: 1,
+                    started_at: String::new(),
+                    last_event_at: String::new(),
+                    remote: None,
+                },
+            );
+        }
+        for i in 0..retries {
+            state.retry_queue.push(orch_domain::RetryEntry {
+                task_id: format!("q{i}"),
+                attempt: 1,
+                due_at: "2026-01-01T00:00:00Z".into(),
+                error: "e".into(),
+            });
+        }
+        let budget = check.options.budget.clone();
+        Snapshot {
+            state,
+            file: (0, 0),
+            bytes: Vec::new(),
+            // What the caller holds for the bytes and the typed state: nothing here, so
+            // the figures below are the plan's alone.
+            bytes_hold: budget
+                .reserve(crate::import::memory::Mechanism::Orch, 0)
+                .unwrap(),
+            state_hold: budget
+                .reserve(crate::import::memory::Mechanism::Orch, 0)
+                .unwrap(),
+        }
+    }
+
+    /// What is on the ledger once the check exists, before the plan is made.
+    fn standing(running: usize, retries: usize) -> u64 {
+        let options = limited(u64::MAX / 2);
+        let (probe, runtime) = (
+            SystemProbe,
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap(),
+        );
+        let mut c = check(&options, &probe, &runtime);
+        let _snapshot = populated(&mut c, running, retries);
+        u64::MAX / 2 - options.budget.remaining().unwrap()
+    }
+
+    fn plan(
+        limit: u64,
+        running: usize,
+        retries: usize,
+    ) -> (Result<(), PreflightError>, Check<'static>, u64) {
+        // The options and helpers must outlive the check; leaking them is fine in a test.
+        let options: &'static Options = Box::leak(Box::new(limited(limit)));
+        let probe: &'static SystemProbe = Box::leak(Box::new(SystemProbe));
+        let runtime: &'static tokio::runtime::Runtime = Box::leak(Box::new(
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap(),
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let orch = ConfinedDir::open(dir.path()).unwrap();
+        let mut c = check(options, probe, runtime);
+        let snapshot = populated(&mut c, running, retries);
+        let result = c.plan_state(&orch, Some(snapshot));
+        (result, c, limit)
+    }
+
+    #[test]
+    fn the_change_list_is_admitted_at_each_doubling_with_the_old_block_still_held() {
+        let (running, text) = (5usize, 2u64);
+        let slot = size_of::<StateChange>() as u64;
+        // Fifteen changes (a Task, a Run and an Agent for each entry) grow the list
+        // 4 → 8 → 16. The last growth is the peak: the eight slots and the text of the
+        // eight changes made so far, beside the sixteen new slots.
+        let sets = {
+            // Three times what a catalogue of that many ids needs to be built.
+            let set = |count, bytes| {
+                3 * crate::import::memory::AdmittedCatalogue::<String, usize>::working_bytes(
+                    count, bytes, 0,
+                )
+                .unwrap()
+            };
+            set(5, 5 * text) + set(10, 5 * text + 5 * text) + set(5, 5 * text)
+        };
+        let peak = standing(running, 0) + state_plan_fixed() + sets + 24 * slot + 8 * text;
+        let (result, c, _) = plan(peak, running, 0);
+        result.unwrap();
+        assert!(!c.report.refused());
+        let kept = state_plan_fixed() + 16 * slot + 15 * text;
+        let hold = c.state_hold.as_ref().expect("the plan keeps its charge");
+        assert_eq!(
+            hold.bytes(),
+            kept,
+            "the capacity, the fixed text and the text of each change"
+        );
+        assert_eq!(c.state_plan.as_ref().unwrap().changes.len(), 15);
+        assert_eq!(
+            c.options.budget.remaining().unwrap(),
+            peak - standing(running, 0) - kept,
+            "the working sets are gone; the plan's own charge and the entries remain"
+        );
+
+        let (result, c, limit) = plan(peak - 1, running, 0);
+        assert!(matches!(result, Err(PreflightError::Memory(_))));
+        let finding = &c.report.refusals.listed[0];
+        assert_eq!(
+            (finding.rule, finding.path.as_str(), finding.limit),
+            (
+                crate::import::preflight::report::MEMORY_RULE,
+                "state.json",
+                Some(limit)
+            )
+        );
+        assert!(c.state_plan.is_none() && c.state_hold.is_none());
+        assert_eq!(
+            c.options.budget.remaining().unwrap(),
+            limit - standing(running, 0),
+            "a refusal leaves nothing held but what stood before"
+        );
+    }
+
+    #[test]
+    fn the_retry_list_is_admitted_with_its_text_and_released_when_the_plan_is() {
+        let retries = 5usize;
+        let slot = size_of::<Retry>() as u64;
+        let text = 2 + 1; // the id and the error
+        // Five retries grow the list 4 → 8; no run is open, so only the retry queue's
+        // ids are a working set. The growth holds four slots, eight new slots and the
+        // text of the first four.
+        let sets = 3 * crate::import::memory::AdmittedCatalogue::<String, usize>::working_bytes(
+            5,
+            5 * 2,
+            0,
+        )
+        .unwrap();
+        let peak = standing(0, retries) + state_plan_fixed() + sets + 12 * slot + 4 * text;
+        let (result, mut c, limit) = plan(peak, 0, retries);
+        result.unwrap();
+        let kept = state_plan_fixed() + 8 * slot + 5 * text;
+        assert_eq!(c.state_hold.as_ref().unwrap().bytes(), kept);
+        assert_eq!(c.state_plan.as_ref().unwrap().retries.len(), 5);
+        let held = limit - c.options.budget.remaining().unwrap();
+        assert_eq!(held, standing(0, retries) + kept);
+        // Its owner ends it: the guard goes with the plan and nothing else holds it.
+        c.state_plan = None;
+        drop(c.state_hold.take());
+        assert_eq!(
+            limit - c.options.budget.remaining().unwrap(),
+            standing(0, retries),
+            "released exactly"
+        );
+
+        let (result, c, limit) = plan(peak - 1, 0, retries);
+        assert!(matches!(result, Err(PreflightError::Memory(_))));
+        assert_eq!(c.report.refusals.listed[0].limit, Some(limit));
+        assert_eq!(
+            c.options.budget.remaining().unwrap(),
+            limit - standing(0, retries)
+        );
+    }
+
+    #[test]
+    fn an_empty_state_plans_on_the_fixed_charge_alone() {
+        let options = limited(state_plan_fixed());
+        let (probe, runtime) = (
+            SystemProbe,
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap(),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let orch = ConfinedDir::open(dir.path()).unwrap();
+        let mut c = check(&options, &probe, &runtime);
+        let base = options.budget.limit().bytes() - options.budget.remaining().unwrap();
+        c.plan_state(&orch, None).unwrap();
+        assert_eq!(c.state_hold.as_ref().unwrap().bytes(), state_plan_fixed());
+        assert_eq!(base, 0);
+
+        let options = limited(state_plan_fixed() - 1);
+        let mut c = check(&options, &probe, &runtime);
+        assert!(matches!(
+            c.plan_state(&orch, None),
+            Err(PreflightError::Memory(_))
+        ));
     }
 }
