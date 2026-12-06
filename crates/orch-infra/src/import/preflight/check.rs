@@ -2,7 +2,7 @@
 use super::names::{escape, fold, is_id, relative};
 use super::probe::ProcessProbe;
 use super::report::{Counts, Finding, OrderedEntity, Report};
-use super::source::{kind, list_bounded};
+use super::source::{Admission, Listing, Metadata, kind, list_bounded};
 use super::{Options, PreflightError};
 use crate::data_dir::confined::{ConfinedDir, ConfinedError, FileAccess};
 use crate::import::document::{
@@ -173,7 +173,8 @@ enum Listed {
     Names(Vec<OsString>),
     /// An error was recorded as a finding and the directory is not read.
     Skipped,
-    /// The entry limit was passed and recorded; nothing more is listed or read.
+    /// The entry limit or the metadata maximum was passed and recorded; nothing more is
+    /// listed or read.
     TooMany,
 }
 
@@ -261,6 +262,8 @@ pub(super) struct CheckedSources {
     pub(super) config: super::ConfigSource,
     pub(super) scratch: Option<std::sync::Arc<File>>,
     pub(super) state: Option<crate::import::state::StatePlan>,
+    /// The listing metadata charge, held until the last owner of the listed names drops.
+    pub(super) metadata: Option<crate::import::memory::Reservation>,
 }
 
 pub(super) fn run_on(
@@ -281,6 +284,7 @@ pub(super) fn run_on(
         runtime: &runtime,
         report: Report::default(),
         listed: 0,
+        metadata: Metadata::new(options.budget.clone(), options.metadata_limit),
         tasks: BTreeMap::new(),
         auto_agent: false,
         inherited_agent_policy: false,
@@ -344,6 +348,7 @@ pub(super) struct Check<'a> {
     pub(super) identities: crate::import::state::Identities,
     pub(super) state_plan: Option<crate::import::state::StatePlan>,
     listed: u64,
+    metadata: Metadata,
     events: Vec<super::events::EventSource>,
     attachments: Vec<super::AttachmentSource>,
     attachment_names: BTreeMap<OsString, BTreeMap<OsString, Option<usize>>>,
@@ -377,6 +382,7 @@ impl Check<'_> {
             config: self.config,
             scratch: self.run_plan.file(),
             state: self.state_plan,
+            metadata: self.metadata.into_reservation(),
         }
     }
 
@@ -482,9 +488,30 @@ impl Check<'_> {
 
     // ---- Listing: no document is read until every directory has been listed.
 
-    fn list(&mut self, dir: &ConfinedDir, path: &str) -> Listed {
+    fn list(&mut self, dir: &ConfinedDir, path: &str) -> Result<Listed, PreflightError> {
         let budget = self.options.entry_limit.saturating_sub(self.listed);
-        match list_bounded(dir, budget) {
+        match list_bounded(dir, budget, &mut self.metadata) {
+            Ok(Listing {
+                refused: Some(Admission::Memory(failure)),
+                ..
+            }) => {
+                // The scan ends here: the report keeps what it has and says why.
+                self.memory_refusal(path, failure);
+                Err(PreflightError::Memory(failure))
+            }
+            Ok(Listing {
+                refused: Some(Admission::Maximum { observed }),
+                ..
+            }) => {
+                self.refuse(
+                    path,
+                    "listing_metadata",
+                    Some(self.options.metadata_limit),
+                    observed.map(|bytes| bytes.to_string()),
+                    "the listing metadata of the source exceeds its limit; no document was read",
+                );
+                Ok(Listed::TooMany)
+            }
             Ok(listing) if listing.over => {
                 let limit = self.options.entry_limit;
                 self.refuse(
@@ -494,15 +521,15 @@ impl Check<'_> {
                     Some(limit.saturating_add(1).to_string()),
                     "the listing of the source holds more entries than the limit; no document was read",
                 );
-                Listed::TooMany
+                Ok(Listed::TooMany)
             }
             Ok(listing) => {
                 self.listed += listing.names.len() as u64;
-                Listed::Names(listing.names)
+                Ok(Listed::Names(listing.names))
             }
             Err(e) => {
                 self.io(path, &e);
-                Listed::Skipped
+                Ok(Listed::Skipped)
             }
         }
     }
@@ -535,7 +562,7 @@ impl Check<'_> {
     }
 
     fn plan(&mut self, orch: &ConfinedDir) -> Result<Option<Plan>, PreflightError> {
-        let names = match self.list(orch, ".") {
+        let names = match self.list(orch, ".")? {
             Listed::Names(names) => names,
             Listed::TooMany => return Ok(None),
             Listed::Skipped => {
@@ -575,7 +602,7 @@ impl Check<'_> {
                     let Some(dir) = self.open_dir(orch, name, &path) else {
                         continue;
                     };
-                    match self.list(&dir, &path) {
+                    match self.list(&dir, &path)? {
                         Listed::Names(names) => plan.stores.push((store, Level { dir, names })),
                         Listed::Skipped => {}
                         Listed::TooMany => return Ok(None),
@@ -586,7 +613,7 @@ impl Check<'_> {
                     let Some(dir) = self.open_dir(orch, name, &path) else {
                         continue;
                     };
-                    match self.list(&dir, &path) {
+                    match self.list(&dir, &path)? {
                         Listed::Names(names) => plan.workspaces = names,
                         Listed::Skipped => {}
                         Listed::TooMany => return Ok(None),
@@ -596,7 +623,7 @@ impl Check<'_> {
                     let Some(dir) = self.open_dir(orch, name, &path) else {
                         continue;
                     };
-                    let tasks = match self.list(&dir, &path) {
+                    let tasks = match self.list(&dir, &path)? {
                         Listed::Names(tasks) => tasks,
                         Listed::Skipped => continue,
                         Listed::TooMany => return Ok(None),
@@ -613,7 +640,7 @@ impl Check<'_> {
                             });
                             continue;
                         };
-                        match self.list(&sub, &inner) {
+                        match self.list(&sub, &inner)? {
                             Listed::Names(files) => dirs.push(AttachDir {
                                 name: task,
                                 ok: true,
@@ -733,6 +760,13 @@ impl Check<'_> {
         self.cancelled()?;
         self.config(orch, plan.has_config)?;
         self.state(orch, plan.has_state)?;
+        // The retry validation reserves on the ledger; like an event file, a refusal
+        // ends the scan here and the report keeps its finding.
+        if self.report.refused()
+            && let Some(failure) = self.options.budget.failure()
+        {
+            return Err(PreflightError::Memory(failure));
+        }
         // State reconciliation is the last consumer of the source identities.
         drop(std::mem::take(&mut self.identities));
         if let Some((dir, attachments)) = &plan.attachments {

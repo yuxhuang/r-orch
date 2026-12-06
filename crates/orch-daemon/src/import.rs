@@ -1,15 +1,27 @@
 //! Offline bounded import. No daemon, protocol operation or storage handle escapes.
+#[cfg(test)]
+use native_tests::stage;
 use orch_core::store::{Caller, Principal};
 use orch_infra::data_dir::confined::{ConfinedDir, ConfinedError};
 use orch_infra::data_dir::{DataDir, Holder, ImportGuard, LockKind, paths};
-use orch_infra::import::memory::{Budget, Mechanism, MemoryFailure, MemoryLimit, Phase};
+use orch_infra::import::completion::{BudgetedCompletion, CompletionError};
+use orch_infra::import::memory::{
+    Budget, CatalogueError, Mechanism, MemoryFailure, MemoryLimit, Phase, Reservation,
+};
 use orch_infra::import::{ImportBatch, preflight};
-use orch_infra::sqlite::{SqliteError, SqliteStorage, StorageOptions, WriteOutcome};
+use orch_infra::sqlite::{SqliteError, SqliteMemory, SqliteStorage, StorageOptions, WriteOutcome};
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+
+/// Where a test may hold or latch a ledger charge at a named point of one invocation
+/// (keyed by its destination); production has no such point.
+#[cfg(not(test))]
+fn stage(_: &Path, _: &'static str, _: &Budget) -> Vec<Reservation> {
+    Vec::new()
+}
 
 /// Environment choices are captured by the CLI before entering the operation.
 pub struct ImportRequest {
@@ -22,6 +34,10 @@ pub struct ImportRequest {
     pub resume: bool,
     pub confirm_preapproval: bool,
     pub assume_stopped: Vec<String>,
+    /// The raw `--memory-limit-bytes` text. The importer's one grammar parses it
+    /// (1 through 9,223,372,036,854,775,807, ASCII decimal) before any other
+    /// access, and an invalid value is exit 2. `None` selects 1,073,741,824. A
+    /// resume is a new invocation and does not remember an earlier choice.
     pub memory_limit: Option<String>,
 }
 
@@ -90,6 +106,7 @@ fn outcome(exit_code: u8, detail: &str) -> ImportOutcome {
         detail: detail.into(),
     }
 }
+
 const PRE_WRITE_MEMORY: &str =
     "memory budget exhausted before any write; nothing was changed; raise --memory-limit-bytes";
 const POST_WRITE_MEMORY: &str = "memory budget exhausted after writes began; import unfinished; resume with a larger --memory-limit-bytes";
@@ -109,6 +126,12 @@ fn refusal_only(refusal: &MemoryRefusal) -> String {
     format!("{{\"memory_budget\":{}}}", refusal.json())
 }
 
+/// Room rendered after a report for the `memory_budget` member a later refusal adds
+/// in place. The escaped path is bounded by the report's path caps, so this exceeds
+/// the longest member; if it were ever too small the report is replaced rather than
+/// grown (a growth could move and double the live text).
+const REFUSAL_SPARE: usize = 4_096;
+
 /// Add the refusal as the last member of the rendered report, without allocating. A
 /// report that cannot take it is replaced by the refusal alone, which the terminal
 /// reserve always covers.
@@ -126,18 +149,76 @@ fn attach_refusal(result: &mut ImportOutcome, refusal: &MemoryRefusal) {
         *report = refusal_only(refusal);
     }
 }
+/// Whether the outcome's report already carries the `memory_budget` member: the first
+/// refusal is the one reported, and a later boundary must not add a second key.
+fn carries_refusal(result: &ImportOutcome) -> bool {
+    result.report_json.contains("\"memory_budget\":")
+}
+/// The E26 phase of a refusal after the destination was acquired: relative to the first
+/// destination table or row write of this invocation, not to the holder, a directory
+/// or an earlier invocation's prefix. A possible write, even an uncertain migration,
+/// is a write; a retained destination nothing has yet changed is not.
+fn phase_of(memory: &SqliteMemory) -> Phase {
+    if memory.destination_written() {
+        Phase::PostWrite
+    } else {
+        Phase::PreWrite
+    }
+}
 /// A memory refusal that keeps the source report the outcome already carries, so the
-/// refusal joins the report rather than replacing it.
+/// refusal joins the report rather than replacing it. Before the first write it is
+/// exit 2; after it the import is unfinished and resumable (exit 1).
 fn refuse_memory(mut result: ImportOutcome, failure: MemoryFailure, phase: Phase) -> ImportOutcome {
+    if carries_refusal(&result) {
+        return result;
+    }
     result.detail = match phase {
         Phase::PreWrite => PRE_WRITE_MEMORY,
         Phase::PostWrite => POST_WRITE_MEMORY,
     }
     .into();
+    match phase {
+        Phase::PreWrite => result.exit_code = 2,
+        Phase::PostWrite => {
+            result.exit_code = 1;
+            result.unfinished = true;
+        }
+    }
     attach_refusal(&mut result, &MemoryRefusal::new(failure, phase, ""));
     result
 }
-
+/// The end of an import that stopped with the writer drained. The selected budget's
+/// first failure, latched by any owner (a raw SQLite heap refusal no layer could
+/// carry included), outranks the generic text of the step that noticed it; `typed` is
+/// the failure that step itself saw. With none latched the ordinary detail stands. A
+/// failed shutdown is kept either way.
+fn finish_failure(
+    memory: &SqliteMemory,
+    mut result: ImportOutcome,
+    typed: Option<MemoryFailure>,
+    closed: bool,
+) -> ImportOutcome {
+    if let Some(failure) = memory.budget().failure().or(typed) {
+        result = refuse_memory(result, failure, phase_of(memory));
+    }
+    if !closed {
+        result.detail.push_str("; writer shutdown failed");
+    }
+    result
+}
+/// Stop an unfinished import once the writer is open: the writer is drained and
+/// closed before the outcome is returned, and the import stays resumable.
+async fn close_and_stop(
+    storage: &SqliteStorage,
+    memory: &SqliteMemory,
+    mut result: ImportOutcome,
+    detail: &str,
+    typed: Option<MemoryFailure>,
+) -> ImportOutcome {
+    result.detail = detail.into();
+    let closed = storage.close().await.is_ok();
+    finish_failure(memory, result, typed, closed)
+}
 fn cancelled(cancel: &AtomicBool) -> bool {
     cancel.load(Ordering::Relaxed)
 }
@@ -216,22 +297,174 @@ async fn no_listener(source: &Path, request: &ImportRequest) -> Result<(), ()> {
     Ok(())
 }
 
-fn render_report(report: &preflight::Report) -> Result<String, serde_json::Error> {
-    let mut value = serde_json::to_value(report)?;
-    for class in ["refusals", "notes"] {
-        if let Some(listed) = value
-            .get_mut(class)
-            .and_then(|v| v.get_mut("listed"))
-            .and_then(|v| v.as_array_mut())
-        {
-            for finding in listed {
-                if let Some(path) = finding.get("path").and_then(|v| v.as_str()) {
-                    finding["path"] = format!(".orchestry/{path}").into();
+// Borrow the source report throughout both passes. In particular, findings do
+// not need a Value tree or an owned copy of their prefixed path.
+struct RenderedReport<'a>(&'a preflight::Report);
+struct RenderedFindings<'a>(&'a preflight::Capped<preflight::Finding>);
+struct RenderedFinding<'a>(&'a preflight::Finding);
+struct ReportPath<'a>(&'a str);
+
+impl serde::Serialize for ReportPath<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(&format_args!(".orchestry/{}", self.0))
+    }
+}
+
+impl serde::Serialize for RenderedFinding<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let f = self.0;
+        let resource = usize::from(f.mechanism.is_some()) + usize::from(f.phase.is_some());
+        let mut value = serializer.serialize_struct("Finding", 5 + resource)?;
+        value.serialize_field("path", &ReportPath(&f.path))?;
+        value.serialize_field("rule", &f.rule)?;
+        value.serialize_field("limit", &f.limit)?;
+        value.serialize_field("observed", &f.observed)?;
+        value.serialize_field("detail", &f.detail)?;
+        if let Some(mechanism) = &f.mechanism {
+            value.serialize_field("mechanism", mechanism)?;
+        }
+        if let Some(phase) = &f.phase {
+            value.serialize_field("phase", phase)?;
+        }
+        value.end()
+    }
+}
+
+impl serde::Serialize for RenderedFindings<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{SerializeSeq, SerializeStruct};
+        struct Listed<'a>(&'a [preflight::Finding]);
+        impl serde::Serialize for Listed<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let mut list = serializer.serialize_seq(Some(self.0.len()))?;
+                for finding in self.0 {
+                    list.serialize_element(&RenderedFinding(finding))?;
                 }
+                list.end()
             }
         }
+        let mut value = serializer.serialize_struct("Capped", 2)?;
+        value.serialize_field("listed", &Listed(&self.0.listed))?;
+        value.serialize_field("more", &self.0.more)?;
+        value.end()
     }
-    serde_json::to_string(&value)
+}
+
+impl serde::Serialize for RenderedReport<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let r = self.0;
+        let mut value = serializer.serialize_struct("Report", 9)?;
+        value.serialize_field("counts", &r.counts)?;
+        value.serialize_field("order", &r.order)?;
+        value.serialize_field("run_cap", &r.run_cap)?;
+        value.serialize_field("legacy_config_bytes", &r.legacy_config_bytes)?;
+        value.serialize_field(
+            "preapproval_requires_confirmation",
+            &r.preapproval_requires_confirmation,
+        )?;
+        value.serialize_field("refusals", &RenderedFindings(&r.refusals))?;
+        value.serialize_field("notes", &RenderedFindings(&r.notes))?;
+        value.serialize_field("confirmations", &r.confirmations)?;
+        value.serialize_field("assumed_stopped", &r.assumed_stopped)?;
+        value.end()
+    }
+}
+
+#[derive(Default)]
+struct ReportSize(usize);
+impl std::io::Write for ReportSize {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_add(bytes.len())
+            .ok_or_else(|| std::io::Error::other("report size overflow"))?;
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn write_report(
+    report: &preflight::Report,
+    writer: impl std::io::Write,
+) -> Result<(), serde_json::Error> {
+    serde_json::to_writer(writer, &RenderedReport(report))
+}
+
+/// The uncharged rendering, for the buffer tests that compare it with the charged one.
+#[cfg(test)]
+fn render_report(report: &preflight::Report) -> Result<String, serde_json::Error> {
+    let mut size = ReportSize::default();
+    write_report(report, &mut size)?;
+    render_sized(report, size.0, 0)
+}
+
+#[derive(Debug)]
+enum RenderError {
+    Encode,
+    Memory(MemoryFailure),
+}
+
+/// The same rendering, with its exact output reserved on the invocation's ledger
+/// between the counting pass and the allocation. The guard is held while the text
+/// lives in the outcome.
+fn render_report_charged(
+    report: &preflight::Report,
+    budget: &Budget,
+) -> Result<(String, Reservation), RenderError> {
+    let mut size = ReportSize::default();
+    write_report(report, &mut size).map_err(|_| RenderError::Encode)?;
+    let bytes = size
+        .0
+        .checked_add(REFUSAL_SPARE)
+        .and_then(|bytes| u64::try_from(bytes).ok())
+        .ok_or_else(|| RenderError::Memory(budget.overflow(Mechanism::Orch)))?;
+    let held = budget
+        .reserve(Mechanism::Orch, bytes)
+        .map_err(RenderError::Memory)?;
+    let text = render_sized(report, size.0, REFUSAL_SPARE).map_err(|_| RenderError::Encode)?;
+    Ok((text, held))
+}
+
+fn render_sized(
+    report: &preflight::Report,
+    size: usize,
+    spare: usize,
+) -> Result<String, serde_json::Error> {
+    // Request the complete logical output before writing; the fixed slice below
+    // cannot reallocate. Allocator excess and failure-path residency are separate
+    // process-budget obligations, not established by try_reserve_exact.
+    let mut bytes = report_buffer_with_spare(size, spare)?;
+    let mut writer = std::io::Cursor::new(bytes.as_mut_slice());
+    write_report(report, &mut writer)?;
+    if u64::try_from(size).ok() != Some(writer.position()) {
+        return Err(serde_json::Error::io(std::io::Error::other(
+            "report size changed",
+        )));
+    }
+    String::from_utf8(bytes)
+        .map_err(|_| serde_json::Error::io(std::io::Error::other("report output was not UTF-8")))
+}
+
+#[cfg(test)]
+fn report_buffer(size: usize) -> Result<Vec<u8>, serde_json::Error> {
+    report_buffer_with_spare(size, 0)
+}
+
+/// `size` zeroed bytes with `spare` more in the same allocation.
+fn report_buffer_with_spare(size: usize, spare: usize) -> Result<Vec<u8>, serde_json::Error> {
+    let mut bytes = Vec::new();
+    let capacity = size
+        .checked_add(spare)
+        .ok_or_else(|| serde_json::Error::io(std::io::Error::other("report size overflow")))?;
+    bytes.try_reserve_exact(capacity).map_err(|_| {
+        serde_json::Error::io(std::io::Error::other("report output allocation failed"))
+    })?;
+    bytes.resize(size, 0);
+    Ok(bytes)
 }
 
 fn future_destination(path: &Path) -> std::io::Result<PathBuf> {
@@ -391,24 +624,56 @@ impl StartupStop {
     }
 }
 
+/// A stopped writer startup: the stage, and the typed memory failure when the open
+/// itself returned one.
+struct StartupFailure {
+    stop: StartupStop,
+    memory: Option<MemoryFailure>,
+}
+
+/// The invocation's one SQLite context, made when SQLite is first needed and then
+/// shared by every read, the migration and the writer. It charges the SQLite heap
+/// and log allowances to `budget`, the same ledger as every other owner: a context
+/// made from another budget would leave that work outside the selected limit.
+fn sqlite_memory(
+    budget: &Budget,
+    slot: &mut Option<SqliteMemory>,
+) -> Result<SqliteMemory, MemoryFailure> {
+    if let Some(memory) = slot {
+        return Ok(memory.clone());
+    }
+    match SqliteMemory::new(budget.clone()) {
+        Ok(memory) => Ok(slot.insert(memory).clone()),
+        Err(SqliteError::Memory(failure)) => Err(failure),
+        Err(_) => Err(budget
+            .failure()
+            .unwrap_or_else(|| budget.overflow(Mechanism::Fixed))),
+    }
+}
+
 async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutcome {
+    if std::env::var_os("ORCH_TASK_ID").is_some() || std::env::var_os("ORCH_AGENT_ID").is_some() {
+        return outcome(2, "import is an owner-only offline operation");
+    }
+    // The selection is checked before any source or destination access, and the
+    // invocation's one ledger is made here: every later owner reserves on it. The
+    // terminal reserve (report lists and the final diagnostic) comes first, so a
+    // refusal can always be reported and a limit too small for it is refused at once.
     let limit = match request
         .memory_limit
         .as_deref()
         .map(str::parse::<MemoryLimit>)
     {
         None => MemoryLimit::DEFAULT,
-        Some(Ok(n)) => n,
-        Some(Err(_)) => return outcome(2, "invalid --memory-limit-bytes"),
+        Some(Ok(limit)) => limit,
+        Some(Err(error)) => return outcome(2, &format!("invalid --memory-limit-bytes: {error}")),
     };
     let budget = Budget::new(limit);
-    let _terminal = match budget.reserve(Mechanism::Fixed, 65536) {
-        Ok(r) => r,
-        Err(e) => return memory_outcome(e),
+    let _terminal = match budget.reserve(Mechanism::Fixed, preflight::TERMINAL_RESERVE_BYTES) {
+        Ok(held) => held,
+        Err(failure) => return memory_outcome(failure),
     };
-    if std::env::var_os("ORCH_TASK_ID").is_some() || std::env::var_os("ORCH_AGENT_ID").is_some() {
-        return outcome(2, "import is an owner-only offline operation");
-    }
+    let mut sqlite = None;
     let source = match request.source.canonicalize() {
         Ok(p) => p,
         Err(_) => return outcome(2, "cannot resolve source project"),
@@ -510,18 +775,22 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
     if existing.is_some() {
         let destination = dest.clone();
         let id = project.clone();
-        let selected = budget.clone();
+        let memory = match sqlite_memory(&budget, &mut sqlite) {
+            Ok(memory) => memory,
+            Err(failure) => return memory_outcome(failure),
+        };
         // A cancelled async caller must not drop exclusion while its blocking
         // SQLite read still runs. Transfer the guard with the work, then retain
         // the same locked description for baseline checking and publication.
+        let _held = stage(&dest, "replay", &budget);
         let guard = existing.take().expect("existing destination guard");
         let completed = tokio::task::spawn_blocking(move || {
             #[cfg(test)]
             native_tests::pause_completion(&destination);
-            let result = orch_infra::import::completion::read_completion_with_budget(
+            let result = orch_infra::import::completion::read_completion_with_memory(
                 &destination,
                 &id,
-                &selected,
+                &memory,
             );
             (result, guard)
         })
@@ -534,8 +803,11 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
             Err(error) => Err(error),
         };
         match completed {
-            Ok(Ok(ref snapshot)) if snapshot.completion.is_some() => {
-                let (record, _files) = snapshot.completion.as_ref().expect("matched completion");
+            Ok(Err(CompletionError::Memory(failure))) => return memory_outcome(failure),
+            Ok(Ok(BudgetedCompletion {
+                completion: Some((record, _files)),
+                ..
+            })) => {
                 let guard = match preflight::RepairGuard::acquire(source.clone()) {
                     Ok(guard) => guard,
                     Err(_) => return outcome(2, "cannot acquire completed source owner guard"),
@@ -658,17 +930,23 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
                 }
                 return repair_outcome(0, "import already complete");
             }
-            Ok(Ok(_)) => (),
-            Ok(Err(_)) if budget.failure().is_some() => {
-                return memory_outcome(budget.failure().expect("checked budget failure"));
-            }
-            Ok(Err(reason)) if reason == orch_infra::import::completion::INCOMPATIBLE_SCHEMA => {
+            Ok(Err(CompletionError::Schema)) => {
                 return outcome(
                     2,
                     "incompatible destination schema; import refused before writing",
                 );
             }
-            _ => return outcome(2, "completed import snapshot is invalid"),
+            Ok(Ok(BudgetedCompletion {
+                completion: None, ..
+            })) => (),
+            // The read's own error is opaque: a refusal latched where SQLite hit its
+            // heap is a resource refusal, not an invalid snapshot.
+            _ => {
+                return match budget.failure() {
+                    Some(failure) => memory_outcome(failure),
+                    None => outcome(2, "completed import snapshot is invalid"),
+                };
+            }
         }
     }
     let project_root = match ConfinedDir::open(&source) {
@@ -684,17 +962,18 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
             );
         }
     }
-    let options = preflight::Options {
-        scratch_exclusions: vec![resolved_dest],
-        assume_stopped: request.assume_stopped.iter().cloned().collect(),
-        cancel: cancel.clone(),
-        ..Default::default()
-    };
+    let mut options = preflight::Options::new(budget.clone());
+    options.scratch_exclusions = vec![resolved_dest];
+    options.assume_stopped = request.assume_stopped.iter().cloned().collect();
+    options.cancel = cancel.clone();
     let prepared =
         match preflight::prepare_offline(source.clone(), options, Arc::new(preflight::SystemProbe))
             .await
         {
             Ok(prepared) => Arc::new(prepared),
+            Err(preflight::PreflightError::Memory(failure)) => {
+                return memory_outcome(failure);
+            }
             Err(_) => {
                 return outcome(
                     2,
@@ -719,30 +998,63 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
     if prepared.verify_source().is_err() {
         return outcome(2, "source owner guard or directory changed");
     }
-    result.report_json = match render_report(&prepared.report) {
-        Ok(text) => text,
-        Err(_) => return outcome(2, "cannot encode source report"),
+    let _rendered;
+    result.report_json = match render_report_charged(&prepared.report, &budget) {
+        Ok((text, held)) => {
+            _rendered = held;
+            text
+        }
+        Err(RenderError::Memory(failure)) => {
+            let mut refused = memory_outcome(failure);
+            refused.procedural_exclusion = result.procedural_exclusion;
+            return refused;
+        }
+        Err(RenderError::Encode) => return outcome(2, "cannot encode source report"),
     };
     if prepared.report.refused() || !prepared.report.confirmations.is_empty() {
         result.detail = "source refused; no import batches admitted".into();
+        if let Some(refusal) = report_memory_refusal(&prepared.report) {
+            result.detail = PRE_WRITE_MEMORY.into();
+            attach_refusal(&mut result, &refusal);
+        }
+        drop(stage(&dest, "refused", &budget));
         return result;
     }
     if cancelled(&cancel) {
         result.detail = "cancelled before writing".into();
         return result;
     }
-    if existing.is_some()
-        && SqliteStorage::check_import_baseline_at(
+    // Every mode, a dry run included, charges SQLite's heap and log allowances here,
+    // before the first destination write, so one selection refuses the same work
+    // whether or not the storage is opened below.
+    let memory = match sqlite_memory(&budget, &mut sqlite) {
+        Ok(memory) => memory,
+        Err(failure) => return refuse_memory(result, failure, Phase::PreWrite),
+    };
+    if existing.is_some() {
+        let _held = stage(&dest, "baseline", &budget);
+        match SqliteStorage::check_import_baseline_at_with_memory(
             &dest,
             &project,
             source.to_str().expect("validated UTF-8 source"),
             &prepared.legacy_pins(),
-            &request.tmp_dir,
-        )
-        .is_err()
-    {
-        result.detail = "legacy source baseline changed; resume refused before writing".into();
-        return result;
+            &memory,
+        ) {
+            Ok(()) => (),
+            Err(SqliteError::Memory(failure)) => {
+                return refuse_memory(result, failure, Phase::PreWrite);
+            }
+            // A raw SQLite refusal was latched where it happened and carries no
+            // typed error to this point.
+            Err(_) if let Some(failure) = budget.failure() => {
+                return refuse_memory(result, failure, Phase::PreWrite);
+            }
+            Err(_) => {
+                result.detail =
+                    "legacy source baseline changed; resume refused before writing".into();
+                return result;
+            }
+        }
     }
     if request.dry_run {
         result.exit_code = 0;
@@ -767,11 +1079,24 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
     }
     // Perform the first verified second read before creating the destination.
     let input = prepared.clone();
-    let first = match tokio::task::spawn_blocking(move || input.load_row(0)).await {
-        Ok(Ok(row)) => row,
-        _ => {
-            result.detail = "source changed or load was cancelled before writing".into();
-            return result;
+    let first = {
+        let _held = stage(&dest, "first_row", &budget);
+        match tokio::task::spawn_blocking(move || input.load_row(0)).await {
+            Ok(Ok(row)) => row,
+            // The selected ledger refused the row's read or decode: the source may be
+            // fine and the limit too low, and nothing has been written.
+            Ok(Err(preflight::PreflightError::Memory(failure))) => {
+                return refuse_memory(result, failure, Phase::PreWrite);
+            }
+            // A raw SQLite refusal or an owner whose error did not reach here typed
+            // was latched where it happened.
+            Ok(Err(_)) if let Some(failure) = budget.failure() => {
+                return refuse_memory(result, failure, Phase::PreWrite);
+            }
+            _ => {
+                result.detail = "source changed or load was cancelled before writing".into();
+                return result;
+            }
         }
     };
     if cancelled(&cancel) {
@@ -782,8 +1107,25 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
         result.detail = "state source changed before writing".into();
         return result;
     }
-    // Only a successful mkdir or holder publication crosses the write boundary.
-    // Unknown publication/startup outcomes remain conservatively unfinished.
+    // The storage owner's construction envelope is admitted before the destination
+    // is created or acquired, so a limit that cannot hold it refuses with nothing
+    // changed (a fresh path stays absent, a retained prefix stays as it was). The
+    // guard moves into the storage below and lives until its last worker stops.
+    let storage_options = StorageOptions::default();
+    let workers = {
+        let _held = stage(&dest, "workers", &budget);
+        match SqliteStorage::reserve_workers(&storage_options, &memory) {
+            Ok(workers) => workers,
+            Err(SqliteError::Memory(failure)) => {
+                return refuse_memory(result, failure, Phase::PreWrite);
+            }
+            Err(_) => return outcome(2, "cannot admit the storage workers"),
+        }
+    };
+    // Only a successful mkdir or holder publication makes the destination exist.
+    // Unknown publication/startup outcomes remain conservatively unfinished; whether a
+    // later memory refusal is pre- or post-write is decided by the first table or row
+    // write, which the storage records on `memory`.
     let data = {
         let home = request.data_home.clone();
         let create_home = request.data_dir.is_none();
@@ -819,20 +1161,36 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
     result.exit_code = 1;
     result.unfinished = true;
     let owned = data.clone();
+    let storage_memory = memory.clone();
     let storage = match tokio::task::spawn_blocking(move || {
-        disk_floor(&owned).map_err(|refusal| match refusal {
-            FloorRefusal::Below => StartupStop::FloorBelow,
-            FloorRefusal::Unreadable => StartupStop::FloorUnreadable,
+        disk_floor(&owned).map_err(|refusal| StartupFailure {
+            stop: match refusal {
+                FloorRefusal::Below => StartupStop::FloorBelow,
+                FloorRefusal::Unreadable => StartupStop::FloorUnreadable,
+            },
+            memory: None,
         })?;
-        SqliteStorage::open(owned, StorageOptions::default())
-            .map_err(|error| StartupStop::of_open(&error))
+        SqliteStorage::open_with_workers(owned, storage_options, storage_memory, workers).map_err(
+            |error| StartupFailure {
+                stop: StartupStop::of_open(&error),
+                memory: match error {
+                    SqliteError::Memory(failure) => Some(failure),
+                    _ => None,
+                },
+            },
+        )
     })
     .await
     {
         Ok(Ok(storage)) => storage,
-        Ok(Err(stop)) => {
-            result.detail = stop.detail().into();
-            return result;
+        // Startup stopped: the first failure on the ledger (a raw SQLite heap refusal
+        // from a connection or the migration, for one) is the cause, not the disk.
+        Ok(Err(stopped)) => {
+            result.detail = stopped.stop.detail().into();
+            return match memory.budget().failure().or(stopped.memory) {
+                Some(failure) => refuse_memory(result, failure, phase_of(&memory)),
+                None => result,
+            };
         }
         Err(_) => {
             result.detail = StartupStop::WorkerFailed.detail().into();
@@ -853,67 +1211,134 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
         )
         .await;
     if !matches!(pinned,Ok(ref a) if a.outcome==WriteOutcome::Committed && a.result.is_ok()) {
-        result.detail = "legacy baseline differs or is missing; import unfinished".into();
-        let _ = storage.close().await;
-        return result;
+        return close_and_stop(
+            &storage,
+            &memory,
+            result,
+            "legacy baseline differs or is missing; import unfinished",
+            None,
+        )
+        .await;
     }
+    let _held = stage(&dest, "pinned", &budget);
+    // The selected inventories are built on the invocation's ledger, from borrowed
+    // source fields, before any copy; the storage checks only consume them.
+    let inventory = match prepared.inventory_with_budget(&budget) {
+        Ok(inventory) => inventory,
+        Err(error) => {
+            return close_and_stop(
+                &storage,
+                &memory,
+                result,
+                "native source/manifest check refused resume; import unfinished",
+                match error {
+                    CatalogueError::Memory(failure) => Some(failure),
+                    _ => None,
+                },
+            )
+            .await;
+        }
+    };
     let checked = storage
-        .check_import_source(
+        .check_import_source_with_inventory(
             caller.clone(),
             source.to_string_lossy().into_owned(),
-            prepared.inventory(),
+            inventory,
         )
         .await;
     if !matches!(checked, Ok(ref attempt) if attempt.outcome == WriteOutcome::Committed && attempt.result.is_ok())
     {
-        result.detail = "native source/manifest check refused resume; import unfinished".into();
-        if storage.close().await.is_err() {
-            result.detail.push_str("; writer shutdown failed");
-        }
-        return result;
+        return close_and_stop(
+            &storage,
+            &memory,
+            result,
+            "native source/manifest check refused resume; import unfinished",
+            None,
+        )
+        .await;
     }
+    let inventory = match prepared.event_inventory_with_budget(&budget) {
+        Ok(inventory) => inventory,
+        Err(error) => {
+            return close_and_stop(
+                &storage,
+                &memory,
+                result,
+                "event source inventory refused resume; import unfinished",
+                match error {
+                    CatalogueError::Memory(failure) => Some(failure),
+                    _ => None,
+                },
+            )
+            .await;
+        }
+    };
     let event_check = storage
-        .check_import_events(
+        .check_import_events_with_inventory(
             caller.clone(),
             source.to_string_lossy().into_owned(),
-            prepared.event_inventory(),
+            inventory,
         )
         .await;
     if !matches!(event_check, Ok(ref a) if a.outcome == WriteOutcome::Committed && a.result.is_ok())
     {
-        result.detail = "event source inventory refused resume; import unfinished".into();
-        let _ = storage.close().await;
-        return result;
+        return close_and_stop(
+            &storage,
+            &memory,
+            result,
+            "event source inventory refused resume; import unfinished",
+            None,
+        )
+        .await;
     }
     for index in 0..prepared.event_file_count() {
-        if let Err(detail) =
+        if let Err(failure) =
             import_event_file(&prepared, &storage, &caller, &data, &cancel, index, true).await
         {
-            result.detail = detail;
-            let _ = storage.close().await;
-            return result;
+            failure.apply(&mut result, &memory);
+            let closed = storage.close().await.is_ok();
+            return finish_failure(&memory, result, None, closed);
         }
     }
+    let inventory = match prepared.attachment_inventory_with_budget(&budget) {
+        Ok(inventory) => inventory,
+        Err(error) => {
+            return close_and_stop(
+                &storage,
+                &memory,
+                result,
+                "attachment source inventory refused resume; import unfinished",
+                match error {
+                    CatalogueError::Memory(failure) => Some(failure),
+                    _ => None,
+                },
+            )
+            .await;
+        }
+    };
     let attachment_check = storage
-        .check_import_attachments(
+        .check_import_attachments_with_inventory(
             caller.clone(),
             source.to_string_lossy().into_owned(),
-            prepared.attachment_inventory(),
+            inventory,
         )
         .await;
     if !matches!(attachment_check, Ok(ref a) if a.outcome == WriteOutcome::Committed && a.result.is_ok())
     {
-        result.detail = "attachment source inventory refused resume; import unfinished".into();
-        let _ = storage.close().await;
-        return result;
+        return close_and_stop(
+            &storage,
+            &memory,
+            result,
+            "attachment source inventory refused resume; import unfinished",
+            None,
+        )
+        .await;
     }
     for index in 0..prepared.attachment_count() {
         if let Err(detail) =
             import_attachment(&prepared, &storage, &caller, &data, &cancel, index, true).await
         {
-            result.detail = detail;
-            let _ = storage.close().await;
-            return result;
+            return close_and_stop(&storage, &memory, result, &detail, None).await;
         }
     }
     // Observe the retained Tasks cold, once. The session then trusts that
@@ -928,12 +1353,19 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
             session
         }
         _ => {
-            result.detail = "native Task prefix check refused resume; import unfinished".into();
-            let _ = storage.close().await;
-            return result;
+            return close_and_stop(
+                &storage,
+                &memory,
+                result,
+                "native Task prefix check refused resume; import unfinished",
+                None,
+            )
+            .await;
         }
     };
     let state_plan = prepared.state_plan();
+    let mut completion_refusal = None;
+    let mut completion_unknown = false;
     let state_status = match storage
         .check_import_state(
             caller.clone(),
@@ -948,18 +1380,29 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
             status
         }
         _ => {
-            result.detail = "native state prefix check refused resume; import unfinished".into();
-            let _ = storage.close().await;
-            return result;
+            return close_and_stop(
+                &storage,
+                &memory,
+                result,
+                "native state prefix check refused resume; import unfinished",
+                None,
+            )
+            .await;
         }
     };
     if observe_state_bytes(&prepared, StateBoundary::AfterFirstValidation).is_err() {
-        result.detail = "state source changed; import unfinished".into();
-        let _ = storage.close().await;
-        return result;
+        return close_and_stop(
+            &storage,
+            &memory,
+            result,
+            "state source changed; import unfinished",
+            None,
+        )
+        .await;
     }
     // Validate every retained payload before admitting any newly added source row.
     // Each load remains bounded and the source guards survive every awaited receipt.
+    let _held = stage(&dest, "validation", &budget);
     for index in 0..prepared.row_count() {
         let input = prepared.clone();
         let row = match tokio::task::spawn_blocking(move || input.load_row(index)).await {
@@ -1007,10 +1450,8 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
         }
     }
     if !result.detail.is_empty() {
-        if storage.close().await.is_err() {
-            result.detail.push_str("; writer shutdown failed");
-        }
-        return result;
+        let closed = storage.close().await.is_ok();
+        return finish_failure(&memory, result, None, closed);
     }
     let mut first = Some(first);
     for index in 0..prepared.row_count() {
@@ -1216,10 +1657,10 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
 
     if result.detail.is_empty() {
         for index in 0..prepared.event_file_count() {
-            if let Err(detail) =
+            if let Err(failure) =
                 import_event_file(&prepared, &storage, &caller, &data, &cancel, index, false).await
             {
-                result.detail = detail;
+                failure.apply(&mut result, &memory);
                 break;
             }
         }
@@ -1253,30 +1694,67 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
             } else if disk_floor(&data).is_err() {
                 result.detail = "disk below floor before completion; import unfinished".into();
             } else {
-                let attempt = storage
-                    .finish_import(
-                        caller.clone(),
-                        orch_infra::import::completion::FinishImport {
-                            source: source.to_string_lossy().into_owned(),
-                            inventory: prepared.inventory(),
-                            state: state_plan.clone(),
-                            events: prepared.event_inventory(),
-                            attachments: prepared.attachment_inventory(),
-                            directory: root_identity,
-                            preapproval: prepared.report.preapproval_requires_confirmation,
-                        },
-                    )
-                    .await;
-                if !matches!(attempt,Ok(ref a) if a.outcome==WriteOutcome::Committed && a.result.is_ok())
-                {
-                    result.detail =
-                        "completion transaction did not confirm success; retry with --resume"
-                            .into();
+                // All three selected catalogues are admitted on the invocation's ledger
+                // before any is constructed, are charged together, and are held (here
+                // and in the retained write) until its terminal receipt, so a tight
+                // remainder refuses the whole set rather than the one that came last.
+                let _held = stage(&dest, "completion", &budget);
+                match admit_completion(&prepared, &budget) {
+                    Err(error) => {
+                        result.detail =
+                            "completion inventory refused; import unfinished, retry with --resume"
+                                .into();
+                        completion_refusal = match error {
+                            CatalogueError::Memory(failure) => Some(failure),
+                            _ => None,
+                        };
+                    }
+                    Ok((inventory, events, attachments)) => {
+                        let held = (inventory.clone(), events.clone(), attachments.clone());
+                        let attempt = storage
+                            .finish_import_with_inventory(
+                                caller.clone(),
+                                orch_infra::import::completion::AdmittedFinishImport {
+                                    source: source.to_string_lossy().into_owned(),
+                                    inventory,
+                                    state: state_plan.clone(),
+                                    events,
+                                    attachments,
+                                    directory: root_identity,
+                                    preapproval: prepared.report.preapproval_requires_confirmation,
+                                },
+                            )
+                            .await;
+                        drop(held);
+                        completion_unknown =
+                            matches!(&attempt, Ok(a) if a.outcome == WriteOutcome::Unknown);
+                        if !matches!(attempt,Ok(ref a) if a.outcome==WriteOutcome::Committed && a.result.is_ok())
+                        {
+                            result.detail =
+                                "completion transaction did not confirm success; retry with --resume"
+                                    .into();
+                        }
+                    }
                 }
             }
         }
     }
-    if storage.close().await.is_err() {
+    let closed = storage.close().await.is_ok();
+    // The writer is drained and closed; the ledger's first failure is consulted last, so
+    // a refusal that surfaced only in a receipt or in close is still reported. An outcome
+    // the writer could not confirm and a failed shutdown stay named beside it.
+    let latched = (!result.detail.is_empty() || !closed)
+        .then(|| memory.budget().failure().or(completion_refusal))
+        .flatten();
+    if let Some(failure) = latched {
+        result = refuse_memory(result, failure, phase_of(&memory));
+        if !closed {
+            result.detail.push_str("; writer shutdown failed");
+        }
+        if !closed || completion_unknown {
+            result.detail.push_str("; completion durability unknown");
+        }
+    } else if !closed {
         result.detail = "writer shutdown failed; completion durability unknown".into();
     }
     if result.detail.is_empty() {
@@ -1329,6 +1807,28 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
     result
 }
 
+/// The three selected catalogues of the completion transaction. Each is built on the
+/// invocation's ledger from borrowed source fields, which reserves its whole working
+/// set before it clones a byte; one that does not fit refuses the set, and the guards
+/// of those already built are released with it.
+fn admit_completion(
+    prepared: &orch_infra::import::preflight::PreparedImport,
+    budget: &Budget,
+) -> Result<
+    (
+        orch_infra::import::AdmittedImportInventory,
+        orch_infra::import::AdmittedEventInventory,
+        orch_infra::import::AdmittedAttachmentInventory,
+    ),
+    CatalogueError,
+> {
+    Ok((
+        prepared.inventory_with_budget(budget)?,
+        prepared.event_inventory_with_budget(budget)?,
+        prepared.attachment_inventory_with_budget(budget)?,
+    ))
+}
+
 async fn import_attachment(
     prepared: &Arc<orch_infra::import::preflight::PreparedImport>,
     storage: &SqliteStorage,
@@ -1362,6 +1862,36 @@ async fn import_attachment(
     Ok(())
 }
 
+/// Why one event file stopped. A memory refusal keeps its own variant so it is
+/// reported as one, with the item it implicates (a resume with a larger limit completes).
+enum EventFailure {
+    Detail(String),
+    Memory(MemoryFailure, String),
+}
+impl From<&str> for EventFailure {
+    fn from(detail: &str) -> Self {
+        Self::Detail(detail.to_owned())
+    }
+}
+impl EventFailure {
+    fn apply(self, result: &mut ImportOutcome, memory: &SqliteMemory) {
+        match self {
+            Self::Detail(detail) => result.detail = detail,
+            Self::Memory(failure, path) => {
+                let phase = phase_of(memory);
+                result.detail = match phase {
+                    Phase::PreWrite => PRE_WRITE_MEMORY,
+                    Phase::PostWrite => POST_WRITE_MEMORY,
+                }
+                .into();
+                // Exit 2 before the first destination write, 1 (unfinished) after it.
+                result.exit_code = if phase == Phase::PostWrite { 1 } else { 2 };
+                attach_refusal(result, &MemoryRefusal::new(failure, phase, &path));
+            }
+        }
+    }
+}
+
 async fn import_event_file(
     prepared: &Arc<orch_infra::import::preflight::PreparedImport>,
     storage: &SqliteStorage,
@@ -1370,12 +1900,16 @@ async fn import_event_file(
     cancel: &Arc<AtomicBool>,
     index: usize,
     check_only: bool,
-) -> Result<(), String> {
+) -> Result<(), EventFailure> {
     let input = prepared.clone();
-    let mut stream = tokio::task::spawn_blocking(move || input.open_events(index))
-        .await
-        .map_err(|_| "event open worker failed; import unfinished".to_owned())?
-        .map_err(|_| "event source changed; import unfinished".to_owned())?;
+    let mut stream = match tokio::task::spawn_blocking(move || input.open_events(index)).await {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(preflight::PreflightError::Memory(failure))) => {
+            return Err(EventFailure::Memory(failure, String::new()));
+        }
+        Ok(Err(_)) => return Err("event source changed; import unfinished".into()),
+        Err(_) => return Err("event open worker failed; import unfinished".into()),
+    };
     loop {
         if cancelled(cancel) || prepared.verify_source().is_err() || disk_floor(data).is_err() {
             return Err(
@@ -1387,26 +1921,55 @@ async fn import_event_file(
             (next, stream)
         })
         .await
-        .map_err(|_| "event read worker failed; import unfinished".to_owned())?;
+        .map_err(|_| EventFailure::from("event read worker failed; import unfinished"))?;
         stream = returned;
-        let Some(batch) =
-            next.map_err(|_| "event read failed or source changed; import unfinished".to_owned())?
-        else {
-            break;
+        let batch = match next {
+            Ok(Some(batch)) => batch,
+            Ok(None) => break,
+            Err(preflight::PreflightError::Memory(failure)) => {
+                return Err(EventFailure::Memory(failure, stream.path().to_owned()));
+            }
+            Err(_) => {
+                return Err("event read failed or source changed; import unfinished".into());
+            }
         };
         if cancelled(cancel) || prepared.verify_source().is_err() || disk_floor(data).is_err() {
             return Err(
                 "event source changed, cancelled or disk below floor; import unfinished".into(),
             );
         }
+        // The writer's own working set, reserved before it starts and held until its
+        // receipt: the batch itself is still charged by the stream (lent batch).
+        let step = stream
+            .reserve_writer_step()
+            .map_err(|failure| EventFailure::Memory(failure, stream.path().to_owned()))?;
         let attempt = storage
             .import_events(caller.clone(), batch, check_only)
             .await;
+        drop(step);
         if !matches!(attempt,Ok(ref a) if a.outcome==WriteOutcome::Committed && a.result.is_ok()) {
             return Err("event prefix or batch refused; import unfinished".into());
         }
     }
     Ok(())
+}
+
+/// The finding the check recorded when the selected budget refused its work. The
+/// report keeps the terminal one apart from its capped list, so a list that earlier
+/// findings filled still yields it; searching `refusals.listed` alone would lose it (E26).
+fn report_memory_refusal(report: &preflight::Report) -> Option<MemoryRefusal> {
+    let finding = report.memory_refusal()?;
+    Some(MemoryRefusal {
+        limit: finding.limit.unwrap_or_default(),
+        observed: finding.observed.clone(),
+        mechanism: finding.mechanism.unwrap_or(Mechanism::Orch),
+        phase: finding.phase.unwrap_or(Phase::PreWrite),
+        path: if finding.path.is_empty() {
+            String::new()
+        } else {
+            format!(".orchestry/{}", finding.path)
+        },
+    })
 }
 
 fn durable_completion(root: &ConfinedDir) -> Result<(), ()> {
@@ -1668,6 +2231,34 @@ mod native_tests {
         );
     }
 
+    /// A test's action at a named point of one invocation: it may latch a failure on
+    /// the ledger or hand back charges that the facade holds past the point.
+    type StageHook = Box<dyn FnMut(&str, &Budget) -> Vec<Reservation> + Send>;
+    static STAGES: std::sync::Mutex<Vec<(PathBuf, StageHook)>> = std::sync::Mutex::new(Vec::new());
+
+    pub(super) fn stage(
+        destination: &Path,
+        point: &'static str,
+        budget: &Budget,
+    ) -> Vec<Reservation> {
+        let mut hooks = STAGES.lock().unwrap();
+        match hooks.iter_mut().find(|(path, _)| path == destination) {
+            Some((_, hook)) => hook(point, budget),
+            None => Vec::new(),
+        }
+    }
+    /// Remove the hook with the test, even when it fails.
+    struct Staged(PathBuf);
+    impl Drop for Staged {
+        fn drop(&mut self) {
+            STAGES.lock().unwrap().retain(|(path, _)| *path != self.0);
+        }
+    }
+    fn staged(destination: PathBuf, hook: StageHook) -> Staged {
+        STAGES.lock().unwrap().push((destination.clone(), hook));
+        Staged(destination)
+    }
+
     #[tokio::test]
     async fn aborted_completion_caller_keeps_destination_locked_until_read_exits() {
         let root = tempfile::tempdir().unwrap();
@@ -1685,8 +2276,8 @@ mod native_tests {
             dry_run: true,
             resume: false,
             confirm_preapproval: false,
-            assume_stopped: Vec::new(),
             memory_limit: None,
+            assume_stopped: Vec::new(),
         };
         let mut initial = request();
         initial.dry_run = false;
@@ -1732,6 +2323,1316 @@ mod native_tests {
         .unwrap();
     }
 
+    /// One task and a run's event file, in a private temporary directory.
+    fn ledger_source(root: &Path, events: usize) -> PathBuf {
+        let source = root.join("source");
+        std::fs::create_dir_all(source.join(".orchestry/tasks")).unwrap();
+        std::fs::create_dir_all(source.join(".orchestry/runs")).unwrap();
+        std::fs::write(source.join(".orchestry/tasks/alpha.yml"), "id: alpha\ntitle: synthetic\ndescription: source file\nstatus: todo\npriority: 1\ncreated_at: '2025-01-01T00:00:00.000Z'\nupdated_at: '2025-01-01T00:00:00.000Z'\nattempts: 0\nmax_attempts: 3\n").unwrap();
+        std::fs::write(
+            source.join(".orchestry/tasks/_index.json"),
+            r#"[{"id":"alpha"}]"#,
+        )
+        .unwrap();
+        let line = "{\"timestamp\":\"2025-01-01T00:00:00.000Z\",\"type\":\"done\",\"data\":{\"k\":[1,2,3]}}\n";
+        std::fs::write(
+            source.join(".orchestry/runs/run_a.jsonl"),
+            line.repeat(events),
+        )
+        .unwrap();
+        std::fs::create_dir(root.join("tmp")).unwrap();
+        source
+    }
+    fn ledger_request(
+        root: &Path,
+        source: &Path,
+        limit: Option<&str>,
+        dry_run: bool,
+        resume: bool,
+    ) -> ImportRequest {
+        ImportRequest {
+            source: source.to_owned(),
+            data_home: root.join("unused"),
+            data_dir: Some(root.join("destination")),
+            tmp_dir: root.join("tmp"),
+            socket: None,
+            dry_run,
+            resume,
+            confirm_preapproval: false,
+            memory_limit: limit.map(str::to_owned),
+            assume_stopped: vec![],
+        }
+    }
+    fn refusal_of(result: &ImportOutcome) -> serde_json::Value {
+        let report: serde_json::Value = serde_json::from_str(&result.report_json).unwrap();
+        report
+            .get("memory_budget")
+            .cloned()
+            .expect("a memory refusal")
+    }
+    fn has_refusal(result: &ImportOutcome) -> bool {
+        serde_json::from_str::<serde_json::Value>(&result.report_json)
+            .is_ok_and(|report| report.get("memory_budget").is_some())
+    }
+    async fn run(request: ImportRequest) -> ImportOutcome {
+        import_offline(request, Arc::new(AtomicBool::new(false))).await
+    }
+
+    #[tokio::test]
+    async fn an_invalid_memory_limit_is_exit_2_before_any_access() {
+        let root = tempfile::tempdir().unwrap();
+        let source = ledger_source(root.path(), 1);
+        for bad in [
+            "",
+            "0",
+            "00",
+            "+1",
+            "-1",
+            " 1",
+            "1 ",
+            "1_000",
+            "1GB",
+            "1.5",
+            "1e9",
+            "0x10",
+            "9223372036854775808",
+            "18446744073709551616",
+        ] {
+            let result = run(ledger_request(
+                root.path(),
+                &source,
+                Some(bad),
+                false,
+                false,
+            ))
+            .await;
+            assert_eq!(result.exit_code, 2, "{bad:?}");
+            assert!(
+                result.detail.starts_with("invalid --memory-limit-bytes"),
+                "{bad:?}"
+            );
+            assert!(!has_refusal(&result), "{bad:?}");
+            assert!(!root.path().join("destination").exists(), "{bad:?}");
+        }
+        // The endpoints of the range are valid; this one only fails later for being small.
+        let result = run(ledger_request(root.path(), &source, Some("1"), true, false)).await;
+        assert_eq!(refusal_of(&result)["limit"], 1);
+        let result = run(ledger_request(
+            root.path(),
+            &source,
+            Some("9223372036854775807"),
+            true,
+            false,
+        ))
+        .await;
+        assert_eq!(result.exit_code, 0, "{}", result.detail);
+        assert!(!has_refusal(&result));
+    }
+
+    #[tokio::test]
+    async fn a_limit_below_the_fixed_reserve_is_refused_first_in_every_mode() {
+        let root = tempfile::tempdir().unwrap();
+        let source = ledger_source(root.path(), 1);
+        let reserve = preflight::TERMINAL_RESERVE_BYTES;
+        for (dry_run, resume) in [(true, false), (false, false), (false, true)] {
+            let limit = (reserve - 1).to_string();
+            let result = run(ledger_request(
+                root.path(),
+                &source,
+                Some(&limit),
+                dry_run,
+                resume,
+            ))
+            .await;
+            assert_eq!(result.exit_code, 2, "{dry_run} {resume}: {}", result.detail);
+            assert_eq!(result.report_json.matches("memory_budget").count(), 1);
+            assert!(!result.unfinished && result.imported == 0);
+            let refusal = refusal_of(&result);
+            assert_eq!(
+                refusal,
+                serde_json::json!({
+                    "limit": reserve - 1, "observed": reserve.to_string(),
+                    "mechanism": "fixed", "phase": "pre_write", "path": "",
+                })
+            );
+            assert!(!root.path().join("destination").exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_and_an_import_refuse_before_any_write_when_an_event_cannot_be_admitted() {
+        let root = tempfile::tempdir().unwrap();
+        let source = ledger_source(root.path(), 3);
+        // The fixed reserve and the rendered report (with its spare room) fit; the first
+        // event file's buffers (about 140 KB) do not.
+        let limit =
+            (preflight::TERMINAL_RESERVE_BYTES + u64::try_from(REFUSAL_SPARE).unwrap() + 20_000)
+                .to_string();
+        for dry_run in [true, false] {
+            let result = run(ledger_request(
+                root.path(),
+                &source,
+                Some(&limit),
+                dry_run,
+                false,
+            ))
+            .await;
+            assert_eq!(result.exit_code, 2, "{dry_run}: {}", result.detail);
+            assert!(!result.unfinished);
+            let refusal = refusal_of(&result);
+            assert_eq!(refusal["mechanism"], "orch");
+            assert_eq!(refusal["phase"], "pre_write");
+            assert_eq!(refusal["path"], ".orchestry/runs/run_a.jsonl");
+            assert_eq!(refusal["limit"], limit.parse::<u64>().unwrap());
+            assert!(
+                refusal["observed"]
+                    .as_str()
+                    .unwrap()
+                    .parse::<u64>()
+                    .unwrap()
+                    > 0
+            );
+            let report: serde_json::Value = serde_json::from_str(&result.report_json).unwrap();
+            let finding = &report["refusals"]["listed"][0];
+            assert_eq!(finding["rule"], "memory_budget");
+            assert_eq!(finding["phase"], "pre_write");
+            assert_ne!(finding["rule"], "event_readback");
+            assert!(
+                !root.path().join("destination").exists(),
+                "nothing was written"
+            );
+        }
+    }
+
+    /// The invocation's ledger as a hook saw it, kept to be read once the outcome is
+    /// back: a clone shares the invocation's accounting.
+    type SeenLedger = Arc<std::sync::Mutex<Option<Budget>>>;
+    fn capturing(seen: SeenLedger, mut inner: Option<StageHook>) -> StageHook {
+        Box::new(move |at, budget| {
+            *seen.lock().unwrap() = Some(budget.clone());
+            inner
+                .as_mut()
+                .map_or_else(Vec::new, |hook| hook(at, budget))
+        })
+    }
+    fn ledger_of(seen: &SeenLedger) -> Budget {
+        seen.lock().unwrap().clone().expect("the hook ran")
+    }
+
+    /// `ledger_source` plus `ordinary` run files whose stems fall outside the id
+    /// alphabet: each is an ordinary refusal that costs no read, so the capped list
+    /// fills before the ledger refuses the one valid event file.
+    fn ordinary_refusals_source(root: &Path, ordinary: usize) -> PathBuf {
+        let source = ledger_source(root, 2);
+        for n in 0..ordinary {
+            std::fs::write(
+                source
+                    .join(".orchestry/runs")
+                    .join(format!("run_ {n:04}.jsonl")),
+                "",
+            )
+            .unwrap();
+        }
+        source
+    }
+    /// The tightest limit at which the check of `source` still ends on the ledger: one
+    /// byte below the smallest limit that completes it. It is searched on the library's
+    /// own record of the refusal, which does not depend on the facade mapping under test,
+    /// with the terminal reserve held as the invocation holds it. The refusal then lies
+    /// after every ordinary finding was listed.
+    async fn tightest_refusing_limit(source: &Path) -> u64 {
+        let source = source.canonicalize().unwrap();
+        let probe = |limit: u64| {
+            let source = source.clone();
+            async move {
+                let budget = Budget::new(limit.to_string().parse::<MemoryLimit>().unwrap());
+                let _terminal = budget
+                    .reserve(Mechanism::Fixed, preflight::TERMINAL_RESERVE_BYTES)
+                    .unwrap();
+                match preflight::prepare_offline(
+                    source,
+                    preflight::Options::new(budget.clone()),
+                    Arc::new(preflight::SystemProbe),
+                )
+                .await
+                {
+                    Ok(prepared) => prepared.report.memory_refusal().is_some(),
+                    Err(preflight::PreflightError::Memory(_)) => true,
+                    Err(error) => panic!("{error}"),
+                }
+            }
+        };
+        let mut refusing =
+            preflight::TERMINAL_RESERVE_BYTES + u64::try_from(REFUSAL_SPARE).unwrap() + 20_000;
+        let mut passing = 64 * 1024 * 1024;
+        assert!(probe(refusing).await && !probe(passing).await);
+        while passing - refusing > 1 {
+            let middle = refusing + (passing - refusing) / 2;
+            if probe(middle).await {
+                refusing = middle;
+            } else {
+                passing = middle;
+            }
+        }
+        refusing
+    }
+    fn listed_rules(result: &ImportOutcome) -> Vec<String> {
+        let report: serde_json::Value = serde_json::from_str(&result.report_json).unwrap();
+        report["refusals"]["listed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|finding| finding["rule"].as_str().unwrap().to_owned())
+            .collect()
+    }
+    fn omitted_refusals(result: &ImportOutcome) -> u64 {
+        let report: serde_json::Value = serde_json::from_str(&result.report_json).unwrap();
+        report["refusals"]["more"].as_u64().unwrap()
+    }
+
+    /// E26 through the consuming facade: the terminal memory refusal reaches the outcome
+    /// whether or not earlier findings filled the report's capped list. The library test
+    /// of the retained finding does not pass through this mapping.
+    #[tokio::test]
+    async fn a_terminal_refusal_after_a_full_list_reaches_the_outcome_exactly_as_after_a_short_one()
+    {
+        const ORDINARY: usize = preflight::REPORT_LIMIT + 7;
+        for (ordinary, full) in [(3, false), (ORDINARY, true)] {
+            let root = tempfile::tempdir().unwrap();
+            let source = ordinary_refusals_source(root.path(), ordinary);
+            let dest = root.path().join("destination");
+            let tight = tightest_refusing_limit(&source).await;
+            for dry_run in [true, false] {
+                let seen = SeenLedger::default();
+                let result = {
+                    let _hook = staged(dest.clone(), capturing(seen.clone(), None));
+                    run(ledger_request(
+                        root.path(),
+                        &source,
+                        Some(&tight.to_string()),
+                        dry_run,
+                        false,
+                    ))
+                    .await
+                };
+                let context = format!("{ordinary} ordinary, dry run {dry_run}: {}", result.detail);
+                // Before any write: exit 2, the E26 guidance, the destination never made.
+                assert_eq!(result.exit_code, 2, "{context}");
+                assert!(!result.unfinished && result.imported == 0, "{context}");
+                assert_eq!(result.detail, PRE_WRITE_MEMORY, "{context}");
+                assert!(!dest.exists(), "{context}");
+                // The members of the signed diagnostic are the ledger's first failure.
+                let ledger = ledger_of(&seen);
+                let failure = ledger.failure().expect("the ledger latched its refusal");
+                let refusal = refusal_of(&result);
+                assert_eq!(refusal["limit"], tight, "{context}");
+                assert_eq!(refusal["limit"], failure.limit, "{context}");
+                assert_eq!(
+                    refusal["observed"],
+                    failure.observed.unwrap().to_string(),
+                    "{context}"
+                );
+                assert_eq!(refusal["mechanism"], "orch", "{context}");
+                assert_eq!(refusal["phase"], "pre_write", "{context}");
+                assert!(
+                    refusal["path"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with(".orchestry/runs/run_"),
+                    "{context}: {refusal}"
+                );
+                // The report keeps its ordinary lists: order, cap and the count of the rest.
+                let rules = listed_rules(&result);
+                if full {
+                    assert_eq!(rules.len(), preflight::REPORT_LIMIT, "{context}");
+                    assert!(rules.iter().all(|rule| rule == "id"), "{context}");
+                    assert_eq!(omitted_refusals(&result), 8, "{context}");
+                } else {
+                    assert_eq!(rules.len(), ordinary + 1, "{context}");
+                    assert_eq!(rules.last().unwrap(), "memory_budget", "{context}");
+                    assert_eq!(omitted_refusals(&result), 0, "{context}");
+                }
+                // The ledger is whole again: nothing the refused check held outlives it.
+                assert_eq!(
+                    ledger.remaining().unwrap(),
+                    ledger.limit().bytes(),
+                    "{context}"
+                );
+            }
+            // Control, no memory refusal: one byte more completes the check, so the
+            // ordinary refusals alone stop the import and no `memory_budget` is added.
+            let result = run(ledger_request(
+                root.path(),
+                &source,
+                Some(&(tight + 1).to_string()),
+                false,
+                false,
+            ))
+            .await;
+            assert_eq!(result.exit_code, 2, "{}", result.detail);
+            assert_eq!(result.detail, "source refused; no import batches admitted");
+            assert!(!has_refusal(&result));
+            assert_eq!(
+                listed_rules(&result).len(),
+                ordinary.min(preflight::REPORT_LIMIT)
+            );
+            assert!(!dest.exists());
+        }
+    }
+
+    /// M2: the ledger refuses the first native row's read or decode after the check
+    /// passed and before the destination is touched. The outcome keeps the signed fields
+    /// and guidance, for a fresh import and for a resume; a source that really changed
+    /// stays an ordinary refusal.
+    #[tokio::test]
+    async fn a_refused_first_native_load_is_a_pre_write_resource_refusal_fresh_and_resumed() {
+        let root = tempfile::tempdir().unwrap();
+        let source = ledger_source(root.path(), 3);
+        let dest = root.path().join("destination");
+        let default = MemoryLimit::DEFAULT.bytes();
+        let assert_refusal = |result: &ImportOutcome, ledger: &Budget, what: &str| {
+            assert_eq!(result.exit_code, 2, "{what}: {}", result.detail);
+            assert!(!result.unfinished && result.imported == 0, "{what}");
+            assert_eq!(result.detail, PRE_WRITE_MEMORY, "{what}");
+            let failure = ledger.failure().expect("the ledger latched its refusal");
+            let refusal = refusal_of(result);
+            assert_eq!(refusal["limit"], default, "{what}");
+            assert_eq!(
+                refusal["observed"],
+                failure.observed.unwrap().to_string(),
+                "{what}"
+            );
+            assert_eq!(refusal["mechanism"], "orch", "{what}");
+            assert_eq!(refusal["phase"], "pre_write", "{what}");
+            // The source report is kept and the refusal joins it.
+            let report: serde_json::Value = serde_json::from_str(&result.report_json).unwrap();
+            assert!(
+                report["counts"]["run_event_files"].as_u64().unwrap() >= 1,
+                "{what}"
+            );
+            // Everything is released but SQLite's invocation-wide heap of 128 MiB, retained by
+            // design (`Budget::sqlite_heap`).
+            assert_eq!(
+                ledger.remaining().unwrap(),
+                default - 128 * 1024 * 1024,
+                "{what}: released"
+            );
+        };
+
+        // Fresh: the destination is never made.
+        let seen = SeenLedger::default();
+        let fresh = {
+            let _hook = staged(
+                dest.clone(),
+                capturing(seen.clone(), Some(leave_at("first_row", 1))),
+            );
+            run(ledger_request(root.path(), &source, None, false, false)).await
+        };
+        assert_refusal(&fresh, &ledger_of(&seen), "fresh");
+        assert!(!dest.exists(), "a fresh destination stays absent");
+
+        // Resume: leave a prefix, refuse the first load again, and every byte stays.
+        let limit = (preflight::TERMINAL_RESERVE_BYTES
+            + sqlite_charge()
+            + storage_workers_charge()
+            + 12_000_000)
+            .to_string();
+        let first = run(ledger_request(
+            root.path(),
+            &source,
+            Some(&limit),
+            false,
+            false,
+        ))
+        .await;
+        assert_eq!(first.exit_code, 1, "{}", first.detail);
+        let before = fingerprint(&dest);
+        let seen = SeenLedger::default();
+        let resumed = {
+            let _hook = staged(
+                dest.clone(),
+                capturing(seen.clone(), Some(leave_at("first_row", 1))),
+            );
+            run(ledger_request(root.path(), &source, None, false, true)).await
+        };
+        assert_refusal(&resumed, &ledger_of(&seen), "resume");
+        assert_eq!(
+            fingerprint(&dest),
+            before,
+            "the retained destination is unchanged"
+        );
+
+        // A failure latched where it happened outranks the generic text of a load that
+        // failed as a source error; without it the same change stays an ordinary refusal.
+        let task_path = source.join(".orchestry/tasks/alpha.yml");
+        let original = std::fs::read(&task_path).unwrap();
+        let touch = |latch: bool| -> StageHook {
+            let task = task_path.clone();
+            Box::new(move |at, budget| {
+                if at == "first_row" {
+                    if latch {
+                        budget.opaque_heap_failure();
+                    }
+                    let mut text = std::fs::read(&task).unwrap();
+                    text.extend_from_slice(b"# changed\n");
+                    std::fs::write(&task, text).unwrap();
+                }
+                Vec::new()
+            })
+        };
+        let latched = {
+            let _hook = staged(dest.clone(), touch(true));
+            run(ledger_request(root.path(), &source, None, false, true)).await
+        };
+        assert_eq!(latched.exit_code, 2, "{}", latched.detail);
+        assert_eq!(refusal_of(&latched)["mechanism"], "sqlite_heap");
+        assert_eq!(refusal_of(&latched)["phase"], "pre_write");
+        assert_eq!(latched.detail, PRE_WRITE_MEMORY);
+        assert_eq!(fingerprint(&dest), before);
+        std::fs::write(&task_path, &original).unwrap();
+        let changed = {
+            let _hook = staged(dest.clone(), touch(false));
+            run(ledger_request(root.path(), &source, None, false, true)).await
+        };
+        assert!(!has_refusal(&changed), "{}", changed.report_json);
+        assert!(
+            changed.detail.contains("source changed"),
+            "{}",
+            changed.detail
+        );
+        assert_eq!(fingerprint(&dest), before);
+
+        // Control, no refusal: the same resume finishes.
+        std::fs::write(&task_path, &original).unwrap();
+        let done = run(ledger_request(root.path(), &source, None, false, true)).await;
+        assert_eq!(done.exit_code, 0, "{}", done.detail);
+    }
+
+    #[tokio::test]
+    async fn exhaustion_after_writes_exits_1_leaves_a_resumable_import_and_a_larger_limit_finishes()
+    {
+        let root = tempfile::tempdir().unwrap();
+        let source = ledger_source(root.path(), 3);
+        // Preflight, SQLite's allowances, the storage workers and the first rows fit;
+        // the writer's step for the events does not.
+        let limit = (preflight::TERMINAL_RESERVE_BYTES
+            + sqlite_charge()
+            + storage_workers_charge()
+            + 12_000_000)
+            .to_string();
+        let first = run(ledger_request(
+            root.path(),
+            &source,
+            Some(&limit),
+            false,
+            false,
+        ))
+        .await;
+        assert_eq!(first.exit_code, 1, "{}", first.detail);
+        assert!(first.unfinished);
+        let refusal = refusal_of(&first);
+        // The source report is kept and the refusal joins it; neither replaces the other.
+        let report: serde_json::Value = serde_json::from_str(&first.report_json).unwrap();
+        assert!(report["counts"]["run_event_files"].as_u64().unwrap() >= 1);
+        assert_eq!(refusal["phase"], "post_write");
+        assert_eq!(refusal["mechanism"], "orch");
+        assert_eq!(refusal["path"], ".orchestry/runs/run_a.jsonl");
+        assert!(
+            first
+                .detail
+                .contains("resume with a larger --memory-limit-bytes")
+        );
+        assert!(root.path().join("destination").exists());
+        // The same low limit on a resume refuses again at the same step. This invocation
+        // has changed no destination table or row by then, so the phase is pre_write
+        // (exit 2) although the retained prefix was written by the first one.
+        let before = fingerprint(&root.path().join("destination"));
+        let again = run(ledger_request(
+            root.path(),
+            &source,
+            Some(&limit),
+            false,
+            true,
+        ))
+        .await;
+        assert_eq!(again.exit_code, 2, "{}", again.detail);
+        assert_eq!(refusal_of(&again)["phase"], "pre_write");
+        assert_eq!(refusal_of(&again)["path"], ".orchestry/runs/run_a.jsonl");
+        assert!(again.detail.contains("raise --memory-limit-bytes"));
+        assert_eq!(fingerprint(&root.path().join("destination")), before);
+        // A resume whose limit cannot hold SQLite's allowances is refused before it
+        // writes or opens anything, and the prefix is still there for the next one.
+        let starved = run(ledger_request(
+            root.path(),
+            &source,
+            Some(&below_sqlite_limit()),
+            false,
+            true,
+        ))
+        .await;
+        assert_eq!(starved.exit_code, 2, "{}", starved.detail);
+        assert_eq!(refusal_of(&starved)["phase"], "pre_write");
+        assert_eq!(refusal_of(&starved)["mechanism"], "log");
+        // A resume does not remember the low limit: the default finishes it.
+        let done = run(ledger_request(root.path(), &source, None, false, true)).await;
+        assert_eq!(done.exit_code, 0, "{}", done.detail);
+        assert!(!done.unfinished && !has_refusal(&done));
+    }
+
+    /// The selected limit also governs the Task working set. A limit that holds
+    /// SQLite, the storage workers and the preflight but not one large Task's
+    /// source, compiled plan and codec overlap refuses that Task, says so, and
+    /// leaves the import resumable.
+    #[tokio::test]
+    async fn exhaustion_at_a_task_stage_exits_1_and_a_larger_limit_resumes() {
+        // 22 MB admits the Task's envelope (about 8.5 MB) but not reading and decoding
+        // it, which is charged before the first byte is read: the load's working set
+        // and the row's custody are about 25.5 MB together. Without that charge the
+        // Task would be imported.
+        let headroom = 22_000_000u64;
+        {
+            let root = tempfile::tempdir().unwrap();
+            let source = ledger_source(root.path(), 0);
+            // A Task-only project whose one Task carries 64 KiB of description: its
+            // envelope is 128 bytes per serialised byte plus 64 KiB, about 8 MiB.
+            std::fs::remove_file(source.join(".orchestry/runs/run_a.jsonl")).unwrap();
+            std::fs::write(
+            source.join(".orchestry/tasks/alpha.yml"),
+            format!(
+                "id: alpha\ntitle: synthetic\ndescription: {}\nstatus: todo\npriority: 1\ncreated_at: '2025-01-01T00:00:00.000Z'\nupdated_at: '2025-01-01T00:00:00.000Z'\nattempts: 0\nmax_attempts: 3\n",
+                "x".repeat(65_536)
+            ),
+        )
+        .unwrap();
+            // Room for the migrations and the preflight (about 1 MB), not for the Task.
+            let limit = (preflight::TERMINAL_RESERVE_BYTES
+                + sqlite_charge()
+                + storage_workers_charge()
+                + headroom)
+                .to_string();
+            let first = run(ledger_request(
+                root.path(),
+                &source,
+                Some(&limit),
+                false,
+                false,
+            ))
+            .await;
+            assert_eq!(first.exit_code, 1, "{}", first.detail);
+            assert!(first.unfinished);
+            let refusal = refusal_of(&first);
+            assert_eq!(refusal["phase"], "post_write");
+            assert_eq!(refusal["mechanism"], "orch");
+            assert!(
+                first
+                    .detail
+                    .contains("resume with a larger --memory-limit-bytes"),
+                "{}",
+                first.detail
+            );
+            assert!(root.path().join("destination").exists());
+            // The same limit refuses the same Task again. This invocation wrote nothing:
+            // the destination's migrations and tables were already current, so the
+            // refusal is pre-write (exit 2) and the retained prefix is untouched.
+            let again = run(ledger_request(
+                root.path(),
+                &source,
+                Some(&limit),
+                false,
+                true,
+            ))
+            .await;
+            assert_eq!(again.exit_code, 2, "{}", again.detail);
+            assert!(again.unfinished, "{}", again.detail);
+            assert_eq!(refusal_of(&again)["phase"], "pre_write");
+            assert_eq!(refusal_of(&again)["mechanism"], "orch");
+            assert!(root.path().join("destination").exists());
+            // A resume does not remember the low limit: the default finishes it.
+            let done = run(ledger_request(root.path(), &source, None, false, true)).await;
+            assert_eq!(done.exit_code, 0, "{}", done.detail);
+            assert!(!done.unfinished && !has_refusal(&done));
+        }
+    }
+
+    /// What one SQLite context takes from a ledger: its fixed record, the write-ahead-log
+    /// allowance and the heap, as the ledger itself reports it.
+    fn sqlite_charge() -> u64 {
+        let budget = Budget::new(MemoryLimit::DEFAULT);
+        let before = budget.remaining().unwrap();
+        let _memory = SqliteMemory::new(budget.clone()).unwrap();
+        before - budget.remaining().unwrap()
+    }
+    /// What the storage workers take: a stack and a mailbox for each of the default
+    /// four readers, the owner and the writer.
+    fn storage_workers_charge() -> u64 {
+        let options = StorageOptions::default();
+        (u64::try_from(options.read_connections).unwrap() + 2) * (8 * 1024 * 1024 + 65_536)
+    }
+    /// A selection that holds the fixed report reserve and the rendered report but not
+    /// the write-ahead-log allowance: far below SQLite's needs, far above 1 byte.
+    fn below_sqlite_limit() -> String {
+        (preflight::TERMINAL_RESERVE_BYTES
+            + u64::try_from(REFUSAL_SPARE).unwrap()
+            + 64 * 1024 * 1024)
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn sqlite_allowances_are_charged_to_the_selected_limit_in_every_mode() {
+        // 64 MiB beyond the report is ample for this one-task source and for every
+        // orch buffer, yet SQLite's log allowance alone is larger: if SQLite were
+        // charged to a ledger of its own these would all succeed.
+        assert!(sqlite_charge() > 128 * 1024 * 1024);
+        let limit = below_sqlite_limit();
+        let root = tempfile::tempdir().unwrap();
+        let source = ledger_source(root.path(), 1);
+        for dry_run in [true, false] {
+            let result = run(ledger_request(
+                root.path(),
+                &source,
+                Some(&limit),
+                dry_run,
+                false,
+            ))
+            .await;
+            assert_eq!(result.exit_code, 2, "{dry_run}: {}", result.detail);
+            assert!(!result.unfinished && result.imported == 0);
+            let refusal = refusal_of(&result);
+            assert_eq!(refusal["mechanism"], "log", "{dry_run}");
+            assert_eq!(refusal["phase"], "pre_write");
+            assert_eq!(refusal["limit"], limit.parse::<u64>().unwrap());
+            assert!(
+                !root.path().join("destination").exists(),
+                "nothing was written"
+            );
+        }
+        // The same source at the default limit imports: the refusal is the selection.
+        let done = run(ledger_request(root.path(), &source, None, false, false)).await;
+        assert_eq!(done.exit_code, 0, "{}", done.detail);
+        // A completed replay reads the destination under the same selection.
+        let replay = run(ledger_request(
+            root.path(),
+            &source,
+            Some(&limit),
+            false,
+            true,
+        ))
+        .await;
+        assert_eq!(replay.exit_code, 2, "{}", replay.detail);
+        assert_eq!(refusal_of(&replay)["mechanism"], "log");
+        let replay = run(ledger_request(root.path(), &source, None, false, true)).await;
+        assert_eq!(replay.exit_code, 0, "{}", replay.detail);
+    }
+
+    #[tokio::test]
+    async fn the_default_limit_is_one_gibibyte_and_completes_an_ordinary_import() {
+        let root = tempfile::tempdir().unwrap();
+        let source = ledger_source(root.path(), 200);
+        let done = run(ledger_request(root.path(), &source, None, false, false)).await;
+        assert_eq!(done.exit_code, 0, "{}", done.detail);
+        let explicit = tempfile::tempdir().unwrap();
+        let source = ledger_source(explicit.path(), 200);
+        let same = run(ledger_request(
+            explicit.path(),
+            &source,
+            Some("1073741824"),
+            false,
+            false,
+        ))
+        .await;
+        assert_eq!(
+            (same.exit_code, same.imported),
+            (done.exit_code, done.imported)
+        );
+    }
+
+    /// What a destination holds, for a before/after comparison: its entries by relative
+    /// name and every row of every table. Physical bytes are not compared: reading a
+    /// write-ahead-log database may rebuild its index and checkpoint its log, which
+    /// changes no table or row (escalation 18).
+    type Contents = (Vec<String>, Vec<(String, Vec<Vec<String>>)>);
+    fn fingerprint(root: &Path) -> Contents {
+        use orch_infra::sqlite::{ConnectionRole, Synchronous, open_connection};
+        fn walk(dir: &Path, base: &Path, out: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path
+                    .strip_prefix(base)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                if path.is_dir() {
+                    out.push(format!("{name}/"));
+                    walk(&path, base, out);
+                } else if !name.ends_with("-shm") && !name.ends_with("-wal") {
+                    out.push(name);
+                }
+            }
+        }
+        let mut names = Vec::new();
+        walk(root, root, &mut names);
+        names.sort();
+        let holder = Holder {
+            kind: LockKind::Import,
+            pid: std::process::id(),
+            started_at: "synthetic".into(),
+            binary_version: "test".into(),
+            executable: "orch import".into(),
+        };
+        let data = DataDir::acquire(root, &holder).unwrap();
+        let conn = open_connection(&data, ConnectionRole::Reader, Synchronous::Normal).unwrap();
+        let tables: Vec<String> = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let rows = tables
+            .into_iter()
+            .map(|table| {
+                let mut statement = conn.prepare(&format!("SELECT * FROM \"{table}\"")).unwrap();
+                let columns = statement.column_count();
+                let mut rows: Vec<Vec<String>> = statement
+                    .query_map([], |row| {
+                        Ok((0..columns)
+                            .map(|index| format!("{:?}", row.get_ref(index).unwrap()))
+                            .collect())
+                    })
+                    .unwrap()
+                    .map(Result::unwrap)
+                    .collect();
+                rows.sort();
+                (table, rows)
+            })
+            .collect();
+        (names, rows)
+    }
+
+    /// A hook that, at `point`, takes all of the ledger's remainder but `leave` bytes.
+    fn leave_at(point: &'static str, leave: u64) -> StageHook {
+        Box::new(move |at, budget| {
+            let remaining = budget.remaining().unwrap();
+            if at == point && remaining > leave {
+                vec![budget.reserve(Mechanism::Fixed, remaining - leave).unwrap()]
+            } else {
+                Vec::new()
+            }
+        })
+    }
+    /// A hook that latches the selected ledger's first failure at each of `points`,
+    /// the way an owner whose refusal reaches the facade only as a generic error does.
+    fn latch_at(points: &'static [&'static str], typed: bool) -> StageHook {
+        Box::new(move |at, budget| {
+            if points.contains(&at) {
+                if typed {
+                    assert!(budget.reserve(Mechanism::Orch, u64::MAX).is_err());
+                } else {
+                    budget.opaque_heap_failure();
+                }
+            }
+            Vec::new()
+        })
+    }
+
+    /// What the three completion catalogues of `source` need at once from a ledger.
+    async fn completion_need(source: &Path) -> u64 {
+        let budget = Budget::new(MemoryLimit::DEFAULT);
+        let options = preflight::Options::new(budget.clone());
+        let prepared = preflight::prepare_offline(
+            source.canonicalize().unwrap(),
+            options,
+            Arc::new(preflight::SystemProbe),
+        )
+        .await
+        .unwrap();
+        let before = budget.remaining().unwrap();
+        let _inventory = prepared.inventory_with_budget(&budget).unwrap();
+        let _events = prepared.event_inventory_with_budget(&budget).unwrap();
+        let _attachments = prepared.attachment_inventory_with_budget(&budget).unwrap();
+        before - budget.remaining().unwrap()
+    }
+
+    #[tokio::test]
+    async fn completion_catalogues_are_charged_together_and_a_tight_remainder_refuses_them() {
+        let probe = tempfile::tempdir().unwrap();
+        let need = completion_need(&ledger_source(probe.path(), 3)).await;
+        assert!(need > 0);
+        // A remainder one byte short of the three together still holds each alone, so
+        // only a ledger that charges them simultaneously refuses here.
+        let root = tempfile::tempdir().unwrap();
+        let source = ledger_source(root.path(), 3);
+        let dest = root.path().join("destination");
+        let refused = {
+            let _hook = staged(dest.clone(), leave_at("completion", need - 1));
+            run(ledger_request(root.path(), &source, None, false, false)).await
+        };
+        assert_eq!(refused.exit_code, 1, "{}", refused.detail);
+        assert!(refused.unfinished && refused.imported > 0);
+        let refusal = refusal_of(&refused);
+        assert_eq!(refusal["phase"], "post_write");
+        assert_eq!(refusal["mechanism"], "orch");
+        assert_eq!(refusal["path"], "");
+        assert!(
+            refusal["observed"]
+                .as_str()
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+                > refusal["limit"].as_u64().unwrap()
+        );
+        assert!(
+            refused
+                .detail
+                .contains("resume with a larger --memory-limit-bytes")
+        );
+        assert!(
+            !source.join(".orch-project").exists(),
+            "no pointer was published"
+        );
+        // The same ledger with exactly what they need completes, the selection is the
+        // only difference, and the refused invocation left a prefix that resumes.
+        let exact = tempfile::tempdir().unwrap();
+        let exact_source = ledger_source(exact.path(), 3);
+        let exact_dest = exact.path().join("destination");
+        let done = {
+            let _hook = staged(exact_dest, leave_at("completion", need));
+            run(ledger_request(
+                exact.path(),
+                &exact_source,
+                None,
+                false,
+                false,
+            ))
+            .await
+        };
+        assert_eq!(done.exit_code, 0, "{}", done.detail);
+        assert!(exact_source.join(".orch-project").exists());
+        let resumed = run(ledger_request(root.path(), &source, None, false, true)).await;
+        assert_eq!(resumed.exit_code, 0, "{}", resumed.detail);
+        assert!(source.join(".orch-project").exists());
+    }
+
+    #[tokio::test]
+    async fn a_retained_resume_that_wrote_rows_is_post_write_when_it_later_exhausts() {
+        // The schema is current on resume, so the migration writes nothing: only the rows
+        // this invocation imports make its later refusal post_write.
+        let probe = tempfile::tempdir().unwrap();
+        let need = completion_need(&ledger_source(probe.path(), 3)).await;
+        let root = tempfile::tempdir().unwrap();
+        let source = ledger_source(root.path(), 3);
+        let dest = root.path().join("destination");
+        let limit = (preflight::TERMINAL_RESERVE_BYTES
+            + sqlite_charge()
+            + storage_workers_charge()
+            + 12_000_000)
+            .to_string();
+        let first = run(ledger_request(
+            root.path(),
+            &source,
+            Some(&limit),
+            false,
+            false,
+        ))
+        .await;
+        assert_eq!(first.exit_code, 1, "{}", first.detail);
+        assert_eq!(first.imported, 0, "the prefix holds no row yet");
+        let resumed = {
+            let _hook = staged(dest.clone(), leave_at("completion", need - 1));
+            run(ledger_request(root.path(), &source, None, false, true)).await
+        };
+        assert_eq!(resumed.exit_code, 1, "{}", resumed.detail);
+        assert!(resumed.unfinished && resumed.imported > 0);
+        assert_eq!(refusal_of(&resumed)["phase"], "post_write");
+        let done = run(ledger_request(root.path(), &source, None, false, true)).await;
+        assert_eq!(done.exit_code, 0, "{}", done.detail);
+    }
+
+    #[test]
+    fn the_completion_path_builds_only_selected_catalogues() {
+        // The compatibility builders clone source strings with no reservation, and the
+        // storage's own admission of a second copy cannot charge them retroactively.
+        let text = include_str!("import.rs");
+        let production = &text[..text.find("#[cfg(test)]\nmod native_tests").unwrap()];
+        for bypass in [
+            ".inventory()",
+            ".event_inventory()",
+            ".attachment_inventory()",
+            ".finish_import(",
+        ] {
+            assert!(!production.contains(bypass), "{bypass}");
+        }
+        for selected in [
+            "inventory_with_budget(",
+            "event_inventory_with_budget(",
+            "attachment_inventory_with_budget(",
+            "finish_import_with_inventory(",
+        ] {
+            assert!(production.contains(selected), "{selected}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_latched_selected_failure_is_reported_whatever_step_noticed_it() {
+        // An opaque SQLite heap refusal has no byte count (observed null); a typed
+        // reservation failure does. Each step below sees only a refused write.
+        for (typed, mechanism, observed_null) in
+            [(false, "sqlite_heap", true), (true, "orch", true)]
+        {
+            for point in ["pinned", "validation", "completion"] {
+                let root = tempfile::tempdir().unwrap();
+                let source = ledger_source(root.path(), 3);
+                let dest = root.path().join("destination");
+                let points: &'static [&'static str] = Box::leak(Box::new([point]));
+                let result = {
+                    let _hook = staged(dest.clone(), latch_at(points, typed));
+                    run(ledger_request(root.path(), &source, None, false, false)).await
+                };
+                let what = format!("{typed} {point}: {}", result.detail);
+                assert_eq!(result.exit_code, 1, "{what}");
+                assert!(result.unfinished, "{what}");
+                let refusal = refusal_of(&result);
+                assert_eq!(refusal["mechanism"], mechanism, "{what}");
+                assert_eq!(refusal["phase"], "post_write", "{what}");
+                assert_eq!(refusal["observed"].is_null(), observed_null, "{what}");
+                assert_eq!(refusal["limit"], MemoryLimit::DEFAULT.bytes(), "{what}");
+                assert!(
+                    result
+                        .detail
+                        .contains("resume with a larger --memory-limit-bytes")
+                );
+                // The generic text of the step is not what the user is told.
+                assert!(!result.detail.contains("did not confirm"), "{what}");
+                assert!(!source.join(".orch-project").exists(), "{what}");
+                // The latch is this invocation's: a resume at the default completes.
+                let done = run(ledger_request(root.path(), &source, None, false, true)).await;
+                assert_eq!(done.exit_code, 0, "{what}: {}", done.detail);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_storage_reservation_failure_is_reported_as_the_selected_budget() {
+        // Nothing is latched by hand: the remainder is taken, so the first reservation
+        // a storage owner makes for its own work is the one that fails.
+        let root = tempfile::tempdir().unwrap();
+        let source = ledger_source(root.path(), 3);
+        let dest = root.path().join("destination");
+        let result = {
+            let _hook = staged(dest.clone(), leave_at("validation", 0));
+            run(ledger_request(root.path(), &source, None, false, false)).await
+        };
+        assert_eq!(result.exit_code, 1, "{}", result.detail);
+        let refusal = refusal_of(&result);
+        assert_eq!(refusal["phase"], "post_write");
+        assert!(
+            ["orch", "fixed"].contains(&refusal["mechanism"].as_str().unwrap()),
+            "{refusal}"
+        );
+        assert!(refusal["observed"].is_string());
+        assert!(
+            !result.detail.contains("did not confirm"),
+            "{}",
+            result.detail
+        );
+        let done = run(ledger_request(root.path(), &source, None, false, true)).await;
+        assert_eq!(done.exit_code, 0, "{}", done.detail);
+    }
+
+    #[tokio::test]
+    async fn a_latched_failure_in_the_baseline_is_a_resource_refusal_and_a_changed_source_is_not() {
+        let root = tempfile::tempdir().unwrap();
+        let source = ledger_source(root.path(), 3);
+        let dest = root.path().join("destination");
+        // Leave an unfinished prefix to resume: the low limit of the exhaustion test.
+        let limit = (preflight::TERMINAL_RESERVE_BYTES
+            + sqlite_charge()
+            + storage_workers_charge()
+            + 12_000_000)
+            .to_string();
+        let first = run(ledger_request(
+            root.path(),
+            &source,
+            Some(&limit),
+            false,
+            false,
+        ))
+        .await;
+        assert_eq!(first.exit_code, 1, "{}", first.detail);
+        // Control: an ordinary baseline change keeps its own diagnostic and exit.
+        std::fs::write(
+            source.join(".orchestry/tasks/_index.json"),
+            r#"[ {"id":"alpha"} ]"#,
+        )
+        .unwrap();
+        let ordinary = run(ledger_request(root.path(), &source, None, false, true)).await;
+        assert_eq!(ordinary.exit_code, 2, "{}", ordinary.detail);
+        assert_eq!(
+            ordinary.detail,
+            "legacy source baseline changed; resume refused before writing"
+        );
+        assert!(!has_refusal(&ordinary));
+        // The same refusal, with the first failure latched where SQLite hit its heap:
+        // nothing typed reaches the facade, which reports the selected budget.
+        let before = fingerprint(&dest);
+        let latched = {
+            let _hook = staged(dest.clone(), latch_at(&["baseline"], false));
+            run(ledger_request(root.path(), &source, None, false, true)).await
+        };
+        assert_eq!(latched.exit_code, 2, "{}", latched.detail);
+        let refusal = refusal_of(&latched);
+        assert_eq!(refusal["mechanism"], "sqlite_heap");
+        assert_eq!(refusal["phase"], "pre_write");
+        assert!(refusal["observed"].is_null());
+        assert!(!latched.unfinished);
+        assert_eq!(fingerprint(&dest), before);
+    }
+
+    #[tokio::test]
+    async fn a_latched_failure_in_the_completed_replay_read_is_a_resource_refusal() {
+        let root = tempfile::tempdir().unwrap();
+        let source = ledger_source(root.path(), 1);
+        let dest = root.path().join("destination");
+        let done = run(ledger_request(root.path(), &source, None, false, false)).await;
+        assert_eq!(done.exit_code, 0, "{}", done.detail);
+        // Damage the database so the read fails with an opaque error.
+        std::fs::write(dest.join("orch.db"), vec![7u8; 8192]).unwrap();
+        let _ = std::fs::remove_file(dest.join("orch.db-wal"));
+        let ordinary = run(ledger_request(root.path(), &source, None, false, true)).await;
+        assert_eq!(ordinary.exit_code, 2, "{}", ordinary.detail);
+        assert_eq!(ordinary.detail, "completed import snapshot is invalid");
+        assert!(!has_refusal(&ordinary));
+        let latched = {
+            let _hook = staged(dest.clone(), latch_at(&["replay"], false));
+            run(ledger_request(root.path(), &source, None, false, true)).await
+        };
+        assert_eq!(latched.exit_code, 2, "{}", latched.detail);
+        let refusal = refusal_of(&latched);
+        assert_eq!(refusal["mechanism"], "sqlite_heap");
+        assert_eq!(refusal["phase"], "pre_write");
+        assert!(refusal["observed"].is_null());
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_failure_after_writes_keeps_its_own_detail_and_exit() {
+        let root = tempfile::tempdir().unwrap();
+        let source = ledger_source(root.path(), 3);
+        let dest = root.path().join("destination");
+        let changed = source.join(".orchestry/tasks/alpha.yml");
+        let hook: StageHook = Box::new(move |at, _| {
+            if at == "validation" {
+                std::fs::write(&changed, "id: alpha\ntitle: changed\n").unwrap();
+            }
+            Vec::new()
+        });
+        let result = {
+            let _hook = staged(dest.clone(), hook);
+            run(ledger_request(root.path(), &source, None, false, false)).await
+        };
+        assert_eq!(result.exit_code, 1, "{}", result.detail);
+        assert!(result.unfinished);
+        assert!(!has_refusal(&result), "{}", result.report_json);
+        assert!(
+            !result.detail.contains("memory budget"),
+            "{}",
+            result.detail
+        );
+    }
+
+    #[test]
+    fn a_failed_shutdown_and_an_unknown_outcome_stay_named_beside_a_refusal() {
+        // `finish_failure` is the one place a stopped import takes its latched first
+        // failure; a failed close is appended to it, and with none latched the ordinary
+        // detail stands.
+        let budget = Budget::new(MemoryLimit::DEFAULT);
+        let memory = SqliteMemory::new(budget.clone()).unwrap();
+        let stopped = |detail: &str| {
+            let mut result = outcome(1, detail);
+            result.report_json = "{\"counts\":{}}".into();
+            result.unfinished = true;
+            result
+        };
+        let ordinary = finish_failure(&memory, stopped("native batch failed"), None, false);
+        assert_eq!(
+            ordinary.detail,
+            "native batch failed; writer shutdown failed"
+        );
+        assert!(!has_refusal(&ordinary));
+        // A typed failure the step saw is reported even if the ledger kept none.
+        let typed = MemoryFailure {
+            limit: 7,
+            observed: Some(9),
+            mechanism: Mechanism::Orch,
+        };
+        let refused = finish_failure(&memory, stopped("native batch failed"), Some(typed), false);
+        assert_eq!(refused.exit_code, 2, "no write was noted on this context");
+        assert!(refused.detail.ends_with("; writer shutdown failed"));
+        assert_eq!(refusal_of(&refused)["observed"], "9");
+        // The ledger's first failure wins over a later typed one.
+        budget.opaque_heap_failure();
+        let first = finish_failure(&memory, stopped("x"), Some(typed), true);
+        assert_eq!(refusal_of(&first)["mechanism"], "sqlite_heap");
+        assert_eq!(refusal_of(&first)["phase"], "pre_write");
+        assert_eq!(first.report_json.matches("memory_budget").count(), 1);
+        // A second boundary adds no second member.
+        let again = refuse_memory(first, typed, Phase::PostWrite);
+        assert_eq!(again.report_json.matches("memory_budget").count(), 1);
+        assert_eq!(refusal_of(&again)["mechanism"], "sqlite_heap");
+    }
+
+    #[tokio::test]
+    async fn worker_admission_refuses_before_the_destination_exists_and_changes_nothing() {
+        let workers = storage_workers_charge();
+        // Fresh import: the remainder cannot hold the workers, so nothing is created.
+        let root = tempfile::tempdir().unwrap();
+        let source = ledger_source(root.path(), 3);
+        let dest = root.path().join("destination");
+        let refused = {
+            let _hook = staged(dest.clone(), leave_at("workers", workers - 1));
+            run(ledger_request(root.path(), &source, None, false, false)).await
+        };
+        assert_eq!(refused.exit_code, 2, "{}", refused.detail);
+        assert!(!refused.unfinished && refused.imported == 0);
+        let refusal = refusal_of(&refused);
+        assert_eq!(refusal["phase"], "pre_write");
+        assert_eq!(refusal["mechanism"], "fixed");
+        assert!(refusal["observed"].is_string());
+        assert!(refused.detail.contains("raise --memory-limit-bytes"));
+        assert!(!dest.exists(), "a fresh destination stays absent");
+        // Retained resume: leave a prefix, then refuse the workers; every byte stays.
+        let first_limit =
+            (preflight::TERMINAL_RESERVE_BYTES + sqlite_charge() + workers + 12_000_000)
+                .to_string();
+        let first = run(ledger_request(
+            root.path(),
+            &source,
+            Some(&first_limit),
+            false,
+            false,
+        ))
+        .await;
+        assert_eq!(first.exit_code, 1, "{}", first.detail);
+        let before = fingerprint(&dest);
+        let held = {
+            let _hook = staged(dest.clone(), leave_at("workers", workers - 1));
+            run(ledger_request(root.path(), &source, None, false, true)).await
+        };
+        assert_eq!(held.exit_code, 2, "{}", held.detail);
+        assert_eq!(refusal_of(&held)["phase"], "pre_write");
+        assert_eq!(refusal_of(&held)["mechanism"], "fixed");
+        assert_eq!(
+            fingerprint(&dest),
+            before,
+            "the retained destination is unchanged"
+        );
+        // The envelope is charged once: workers plus ample room completes the resume,
+        // which a second charge by the storage would not leave.
+        let done = {
+            let _hook = staged(
+                dest.clone(),
+                leave_at("workers", workers + 16 * 1024 * 1024),
+            );
+            run(ledger_request(root.path(), &source, None, false, true)).await
+        };
+        assert_eq!(done.exit_code, 0, "{}", done.detail);
+    }
+
+    #[tokio::test]
+    async fn an_uncertain_migration_is_never_called_pre_write() {
+        // The ledger is latched before the storage opens, so the first step to notice
+        // is the write after the migration: the destination was written, hence post_write.
+        let root = tempfile::tempdir().unwrap();
+        let source = ledger_source(root.path(), 1);
+        let dest = root.path().join("destination");
+        let result = {
+            let _hook = staged(dest.clone(), latch_at(&["workers"], false));
+            run(ledger_request(root.path(), &source, None, false, false)).await
+        };
+        assert_eq!(result.exit_code, 1, "{}", result.detail);
+        assert_eq!(refusal_of(&result)["phase"], "post_write");
+        assert!(result.unfinished);
+    }
+
+    /// A hook that, at the workers stage, takes the whole remainder except what the
+    /// workers need, `behind` bytes for everything the storage keeps afterwards and
+    /// `slack` more, and keeps it past the stage until `held` is dropped. At the
+    /// pinned stage it records what the open storage still holds into `measured`.
+    fn starve_after_workers(
+        behind: u64,
+        slack: u64,
+        held: Arc<std::sync::Mutex<Vec<Reservation>>>,
+        measured: Arc<std::sync::Mutex<Option<(u64, u64)>>>,
+    ) -> StageHook {
+        let workers = storage_workers_charge();
+        Box::new(move |at, budget| {
+            let remaining = budget.remaining().unwrap();
+            match at {
+                "workers" => {
+                    measured.lock().unwrap().get_or_insert((remaining, 0)).0 = remaining;
+                    if behind > 0 {
+                        let take = remaining - workers - behind - slack;
+                        held.lock()
+                            .unwrap()
+                            .push(budget.reserve(Mechanism::Fixed, take).unwrap());
+                    }
+                }
+                "pinned" => {
+                    if let Some(measured) = measured.lock().unwrap().as_mut() {
+                        measured.1 = remaining;
+                    }
+                }
+                _ => {}
+            }
+            Vec::new()
+        })
+    }
+
+    #[tokio::test]
+    async fn a_refused_migration_working_set_is_pre_write_exit_2_and_changes_no_table_or_row() {
+        // What the open storage keeps after the workers and the connection: one clean
+        // run measures it, so the starved runs can leave room for the connection and
+        // for nothing the migration then asks for.
+        let root = tempfile::tempdir().unwrap();
+        let source = ledger_source(root.path(), 1);
+        let measured = Arc::new(std::sync::Mutex::new(None));
+        let held = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let done = {
+            let _hook = staged(
+                root.path().join("destination"),
+                starve_after_workers(0, 0, held.clone(), measured.clone()),
+            );
+            run(ledger_request(root.path(), &source, None, false, false)).await
+        };
+        assert_eq!(done.exit_code, 0, "{}", done.detail);
+        let (before_workers, at_pinned) = measured.lock().unwrap().unwrap();
+        let behind = before_workers - at_pinned - storage_workers_charge();
+        assert!(behind > 0, "the connection is charged to the ledger");
+
+        // Below the migration's own deterministic working set (it is at least 160 KiB).
+        for slack in [1, 100_000] {
+            let root = tempfile::tempdir().unwrap();
+            let source = ledger_source(root.path(), 1);
+            let dest = root.path().join("destination");
+            let held = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let refused = {
+                let _hook = staged(
+                    dest.clone(),
+                    starve_after_workers(behind, slack, held.clone(), Arc::default()),
+                );
+                run(ledger_request(root.path(), &source, None, false, false)).await
+            };
+            assert_eq!(refused.exit_code, 2, "{slack}: {}", refused.detail);
+            let refusal = refusal_of(&refused);
+            assert_eq!(refusal["phase"], "pre_write", "{slack}: {refusal}");
+            assert_eq!(refusal["mechanism"], "orch", "{slack}: {refusal}");
+            assert_eq!(refused.imported, 0);
+            assert!(refused.detail.contains("raise --memory-limit-bytes"));
+            let (names, rows) = fingerprint(&dest);
+            assert!(rows.is_empty(), "no table exists: {names:?} {rows:?}");
+            drop(held);
+        }
+    }
+
     #[tokio::test]
     async fn config_and_indexed_files_are_retained_without_templates() {
         let _serial = SERIAL.lock().await;
@@ -1765,8 +3666,8 @@ mod native_tests {
                 dry_run: false,
                 resume: false,
                 confirm_preapproval: false,
-                assume_stopped: vec![],
                 memory_limit: None,
+                assume_stopped: vec![],
             },
             Arc::new(AtomicBool::new(false)),
         )
@@ -1806,8 +3707,8 @@ mod native_tests {
             dry_run: false,
             resume,
             confirm_preapproval: false,
-            assume_stopped: vec![],
             memory_limit: None,
+            assume_stopped: vec![],
         };
         let holder = Holder {
             kind: LockKind::Import,
@@ -2285,8 +4186,8 @@ mod native_tests {
             dry_run: false,
             resume: false,
             confirm_preapproval: false,
-            assume_stopped: Vec::new(),
             memory_limit: None,
+            assume_stopped: Vec::new(),
         };
         let completed = import_offline(request(), Arc::new(AtomicBool::new(false))).await;
         assert_eq!(completed.exit_code, 0, "{}", completed.detail);
@@ -2311,8 +4212,8 @@ mod native_tests {
             dry_run: false,
             resume: false,
             confirm_preapproval: false,
-            assume_stopped: Vec::new(),
             memory_limit: None,
+            assume_stopped: Vec::new(),
         };
         assert_eq!(
             import_offline(request(), Arc::new(AtomicBool::new(false)))
@@ -2332,5 +4233,165 @@ mod native_tests {
         let refused = import_offline(request(), Arc::new(AtomicBool::new(false))).await;
         assert_eq!(refused.exit_code, 2, "{}", refused.detail);
         assert!(!source.join(".orch-project").exists());
+    }
+}
+
+#[cfg(test)]
+mod report_buffer_tests {
+    use super::*;
+
+    fn large_report() -> preflight::Report {
+        let mut report = preflight::Report::default();
+        for i in 0..4000 {
+            report.confirmations.push(preflight::Confirmation {
+                run_id: format!("run_{i}\"\\\n{}", "r".repeat(97)),
+                task_id: format!("task_{i}"),
+                pid: i,
+                found: "process",
+            });
+        }
+        report.notes.listed.push(preflight::Finding {
+            path: "tasks/a\"\\\n.yml".into(),
+            rule: "io",
+            limit: Some(42),
+            observed: Some("\"\n".into()),
+            detail: "detail".into(),
+            mechanism: None,
+            phase: None,
+        });
+        report.refusals.listed = report.notes.listed.clone();
+        report.assumed_stopped = vec!["z".into(), "a".into()];
+        report.order.more = 19;
+        report.notes.more = 17;
+        report
+    }
+
+    #[test]
+    fn report_buffer_capacity_overflow_is_a_bounded_error() {
+        let error = report_buffer(usize::MAX).unwrap_err();
+        assert_eq!(error.io_error_kind(), Some(std::io::ErrorKind::Other));
+        assert_eq!(error.to_string(), "report output allocation failed");
+        assert!(report_buffer(0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn report_sizing_overflow_and_short_buffer_are_errors() {
+        use std::io::Write;
+        let mut size = ReportSize(usize::MAX);
+        assert!(size.write_all(b"x").is_err());
+        assert_eq!(size.0, usize::MAX);
+        let report = large_report();
+        let expected = render_report(&report).unwrap();
+        let mut bytes = vec![0; expected.len()];
+        write_report(&report, std::io::Cursor::new(bytes.as_mut_slice())).unwrap();
+        assert_eq!(bytes, expected.as_bytes());
+        let end = bytes.len() - 1;
+        let error = write_report(&report, std::io::Cursor::new(&mut bytes[..end])).unwrap_err();
+        assert_eq!(error.io_error_kind(), Some(std::io::ErrorKind::WriteZero));
+    }
+
+    #[test]
+    fn report_writer_error_is_propagated_at_every_byte() {
+        struct FailAt(usize);
+        impl std::io::Write for FailAt {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if self.0 == 0 {
+                    return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+                }
+                let count = self.0.min(bytes.len());
+                self.0 -= count;
+                Ok(count)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let report = preflight::Report::default();
+        let expected = render_report(&report).unwrap();
+        for stop in 0..expected.len() {
+            let error = write_report(&report, FailAt(stop)).unwrap_err();
+            assert_eq!(
+                error.io_error_kind(),
+                Some(std::io::ErrorKind::PermissionDenied)
+            );
+        }
+        write_report(&report, FailAt(expected.len())).unwrap();
+    }
+
+    #[test]
+    fn report_output_has_exact_buffer_and_preserves_full_shape() {
+        let report = large_report();
+        let output = render_report(&report).unwrap();
+        assert_eq!(
+            output.capacity(),
+            output.len(),
+            "final output must not grow geometrically"
+        );
+        let mut expected = serde_json::to_value(&report).unwrap();
+        for class in ["notes", "refusals"] {
+            for finding in expected[class]["listed"].as_array_mut().unwrap() {
+                finding["path"] =
+                    format!(".orchestry/{}", finding["path"].as_str().unwrap()).into();
+            }
+        }
+        assert_eq!(output, serde_json::to_string(&expected).unwrap());
+        assert_eq!(report.confirmations.len(), 4000);
+    }
+
+    fn refusal(path: &str) -> MemoryRefusal {
+        MemoryRefusal {
+            limit: u64::MAX >> 1,
+            observed: Some(u64::MAX.to_string()),
+            mechanism: Mechanism::Orch,
+            phase: Phase::PostWrite,
+            path: path.into(),
+        }
+    }
+
+    #[test]
+    fn a_refusal_joins_a_charged_report_in_place_and_keeps_every_other_member() {
+        let report = large_report();
+        let budget = Budget::new(MemoryLimit::DEFAULT);
+        let (text, _held) = render_report_charged(&report, &budget).unwrap();
+        let original = text.clone();
+        let mut result = outcome(1, "x");
+        result.report_json = text;
+        let before = (result.report_json.as_ptr(), result.report_json.capacity());
+        let longest = refusal(&"\\\"".repeat(REFUSAL_SPARE / 8));
+        attach_refusal(&mut result, &longest);
+        assert_eq!(
+            (result.report_json.as_ptr(), result.report_json.capacity()),
+            before,
+            "the member must be written into the spare room, not by a growth"
+        );
+        let mut expected: serde_json::Value = serde_json::from_str(&original).unwrap();
+        let actual: serde_json::Value = serde_json::from_str(&result.report_json).unwrap();
+        let object = expected.as_object_mut().unwrap();
+        object.insert(
+            "memory_budget".into(),
+            serde_json::from_str(&longest.json()).unwrap(),
+        );
+        assert_eq!(actual, expected);
+        assert_eq!(
+            actual.as_object().unwrap().keys().next_back().unwrap(),
+            "memory_budget"
+        );
+    }
+
+    #[test]
+    fn a_report_with_no_room_is_replaced_by_the_refusal_alone() {
+        let report = large_report();
+        let mut result = outcome(1, "x");
+        result.report_json = render_report(&report).unwrap();
+        let one = refusal("runs/a.jsonl");
+        attach_refusal(&mut result, &one);
+        let value: serde_json::Value = serde_json::from_str(&result.report_json).unwrap();
+        assert_eq!(value.as_object().unwrap().len(), 1);
+        assert_eq!(value["memory_budget"]["path"], "runs/a.jsonl");
+        assert_eq!(result.report_json, refusal_only(&one));
+        // The pre-report "null" is not an object and is replaced the same way.
+        let mut result = outcome(2, "x");
+        attach_refusal(&mut result, &one);
+        assert_eq!(result.report_json, refusal_only(&one));
     }
 }

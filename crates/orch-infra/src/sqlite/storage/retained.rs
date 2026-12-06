@@ -90,11 +90,17 @@ impl RetainedWrite {
             lane,
             self.episode.clone(),
             move |tx| {
+                let changes = tx.total_changes();
                 let mut unit = Unit::new(tx, &caller, &shared);
                 // A3 contains only arbitrary caller work, never adapter setup or completion.
                 let result = super::super::writer::contain::contain(&shared.state, || {
                     work(&mut unit).map_err(SqliteError::Store)
                 });
+                // A row changed in this transaction, whatever becomes of it: the
+                // invocation may have crossed its first destination write (E26).
+                if tx.total_changes() != changes {
+                    shared.memory.note_destination_write();
+                }
                 *staged_startup
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) =
@@ -341,6 +347,140 @@ mod tests {
         write.may_submit = false;
         write.pending = Some(tokio::task::spawn_blocking(move || receipt.wait()));
         write.receive().await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_first_destination_write_is_noted_by_a_migration_or_a_changed_row_not_by_opening() {
+        use crate::import::memory::Budget;
+        let (_root, data) = crate::sqlite::test_data();
+        let data = Arc::new(data);
+        let fresh = SqliteMemory::new(Budget::new(Default::default())).unwrap();
+        assert!(!fresh.destination_written());
+        let storage =
+            SqliteStorage::open_with_memory(data.clone(), StorageOptions::default(), fresh.clone())
+                .unwrap();
+        assert!(fresh.destination_written(), "the migration creates tables");
+        storage.close().await.unwrap();
+        drop(storage);
+        // The schema is current now: opening writes no table or row.
+        let reopened = SqliteMemory::new(Budget::new(Default::default())).unwrap();
+        let storage = SqliteStorage::open_with_memory(
+            data.clone(),
+            StorageOptions::default(),
+            reopened.clone(),
+        )
+        .unwrap();
+        assert!(!reopened.destination_written());
+        let mut check = storage.retained_write(owner(), store::Lane::Entities, None);
+        check.attempt(Box::new(|_| Ok(()))).await.unwrap();
+        assert!(
+            !reopened.destination_written(),
+            "a unit that changes no row"
+        );
+        // A row changed in a unit that then fails still counts: it may have committed.
+        let mut write = storage.retained_write(owner(), store::Lane::Entities, None);
+        let attempt = write
+            .attempt(Box::new(|unit| {
+                unit.create(team("noted"))?;
+                Err(backend("synthetic"))
+            }))
+            .await
+            .unwrap();
+        assert!(attempt.result.is_err());
+        assert!(reopened.destination_written());
+        storage.close().await.unwrap();
+    }
+
+    #[test]
+    fn a_refused_migration_working_set_is_not_a_destination_write_and_creates_no_table() {
+        use crate::import::memory::{Budget, Mechanism};
+        let (_root, data) = crate::sqlite::test_data();
+        let data = Arc::new(data);
+        let budget = Budget::new(Default::default());
+        let memory = SqliteMemory::new(budget.clone()).unwrap();
+        let workers = SqliteStorage::reserve_workers(&StorageOptions::default(), &memory).unwrap();
+        // Room for the writer's connection handle and one byte more: the migration
+        // refuses its own working set (at least 160 KiB) before any SQL runs.
+        let room = std::mem::size_of::<crate::sqlite::ConnectionHandle<'_>>() as u64 + 1;
+        let rest = budget.remaining().unwrap() - room;
+        let _held = budget.reserve(Mechanism::Fixed, rest).unwrap();
+        let error = SqliteStorage::open_with_workers(
+            data.clone(),
+            StorageOptions::default(),
+            memory.clone(),
+            workers,
+        )
+        .err()
+        .expect("the migration working set is refused");
+        match error {
+            SqliteError::Memory(failure) => {
+                assert!(matches!(failure.mechanism, Mechanism::Orch), "{failure:?}");
+            }
+            other => panic!("expected a memory refusal, got {other:?}"),
+        }
+        assert!(!memory.destination_written());
+        let conn = rusqlite::Connection::open(data.database_path()).unwrap();
+        let tables: i64 = conn
+            .query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(tables, 0, "no table was created");
+    }
+
+    #[tokio::test]
+    async fn the_worker_envelope_is_admitted_once_from_its_own_ledger_and_moves_into_storage() {
+        use crate::import::memory::Budget;
+        let (_root, data) = crate::sqlite::test_data();
+        let data = Arc::new(data);
+        let budget = Budget::new(Default::default());
+        let memory = SqliteMemory::new(budget.clone()).unwrap();
+        let options = StorageOptions::default;
+        let before = budget.remaining().unwrap();
+        let workers = SqliteStorage::reserve_workers(&options(), &memory).unwrap();
+        let envelope = workers.bytes();
+        assert_eq!(
+            envelope,
+            (options().read_connections as u64 + 2) * (STORAGE_THREAD_STACK_BYTES as u64 + 65536)
+        );
+        assert_eq!(before - budget.remaining().unwrap(), envelope);
+        // A guard from another ledger, or one that is not the envelope, is refused
+        // before a thread, a connection or the database file exists.
+        let other = SqliteMemory::new(Budget::new(Default::default())).unwrap();
+        let foreign = SqliteStorage::reserve_workers(&options(), &other).unwrap();
+        let wrong = budget
+            .reserve(crate::import::memory::Mechanism::Fixed, 1)
+            .unwrap();
+        for held in [foreign, wrong] {
+            assert!(matches!(
+                SqliteStorage::open_with_workers(data.clone(), options(), memory.clone(), held),
+                Err(SqliteError::InvalidCapacity)
+            ));
+        }
+        assert!(!data.database_path().exists());
+        // Opening with the admitted guard takes no second envelope, and the guard
+        // lives until the storage has stopped.
+        let admitted = budget.remaining().unwrap();
+        let storage =
+            SqliteStorage::open_with_workers(data.clone(), options(), memory.clone(), workers)
+                .unwrap();
+        assert!(admitted - budget.remaining().unwrap() < envelope);
+        storage.close().await.unwrap();
+        drop(storage);
+        assert_eq!(budget.remaining().unwrap(), admitted + envelope);
+        // A budget that cannot hold the envelope refuses the reservation itself.
+        let tight = Budget::new((memory_floor() + 1).to_string().parse().unwrap());
+        let small = SqliteMemory::new(tight.clone()).unwrap();
+        assert!(matches!(
+            SqliteStorage::reserve_workers(&options(), &small),
+            Err(SqliteError::Memory(_))
+        ));
+    }
+    /// The least a ledger holds for one context: its fixed record, log allowance and heap.
+    fn memory_floor() -> u64 {
+        use crate::import::memory::Budget;
+        let budget = Budget::new(Default::default());
+        let before = budget.remaining().unwrap();
+        let _memory = SqliteMemory::new(budget.clone()).unwrap();
+        before - budget.remaining().unwrap()
     }
 
     #[tokio::test]

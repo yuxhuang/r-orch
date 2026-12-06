@@ -2,6 +2,7 @@
 //! and the kind of a listed name without following it (R103). Nothing here builds a
 //! path; every call takes a descriptor and one name the listing gave.
 use crate::data_dir::confined::ConfinedDir;
+use crate::import::memory::{Budget, Mechanism, MemoryFailure, Reservation};
 use nix::dir::Dir;
 use nix::fcntl::{AtFlags, OFlag, openat};
 use nix::sys::stat::{Mode, SFlag, fstatat};
@@ -72,18 +73,109 @@ pub(super) fn kind(dir: &ConfinedDir, name: &OsStr) -> io::Result<Kind> {
     )
 }
 
+/// Escalation 19: the listing metadata of the whole preflight is admitted at most this
+/// many bytes in total, whatever the selected memory limit is.
+pub(super) const METADATA_LIMIT: u64 = 671_088_640;
+const ENTRY_FIXED: u64 = 704;
+const ENTRY_PER_NAME_BYTE: u64 = 6;
+
+/// Why one more listed entry was not admitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Admission {
+    /// The independent aggregate maximum, or the checked sum itself, was passed.
+    /// `observed` is the sum that would have been charged, when it fits a `u64`.
+    Maximum { observed: Option<u64> },
+    /// The invocation's selected ledger could not take the charge.
+    Memory(MemoryFailure),
+}
+
+/// The listing metadata of one preflight: `704 + 6 x name bytes` for every entry of every
+/// listing, once, summed with checked arithmetic. Each charge is taken before the name is
+/// copied, on the selected ledger as `Mechanism::Metadata` and against the independent
+/// maximum. The reservation lives until `into_reservation` hands it to the last owner of
+/// the listed names; nothing releases it earlier.
+#[derive(Debug)]
+pub(super) struct Metadata {
+    budget: Budget,
+    limit: u64,
+    charged: u64,
+    held: Option<Reservation>,
+}
+
+impl Metadata {
+    pub(super) fn new(budget: Budget, limit: u64) -> Self {
+        Self {
+            budget,
+            limit,
+            charged: 0,
+            held: None,
+        }
+    }
+
+    /// The charge of one entry. `None` on overflow.
+    pub(super) fn entry_charge(name_bytes: usize) -> Option<u64> {
+        u64::try_from(name_bytes)
+            .ok()?
+            .checked_mul(ENTRY_PER_NAME_BYTE)?
+            .checked_add(ENTRY_FIXED)
+    }
+
+    #[cfg(test)]
+    pub(super) fn charged(&self) -> u64 {
+        self.charged
+    }
+
+    /// Lets a test reach the running sum's overflow without a 2^64-byte listing.
+    #[cfg(test)]
+    pub(super) fn with_charged(mut self, charged: u64) -> Self {
+        self.charged = charged;
+        self
+    }
+
+    /// Admits one entry: equality with either limit fits, one byte more refuses, and
+    /// nothing is charged for a refused entry.
+    pub(super) fn admit(&mut self, name_bytes: usize) -> Result<(), Admission> {
+        let charge = Self::entry_charge(name_bytes).ok_or(Admission::Maximum { observed: None })?;
+        let total = self.charged.checked_add(charge);
+        let Some(total) = total.filter(|total| *total <= self.limit) else {
+            return Err(Admission::Maximum { observed: total });
+        };
+        match &mut self.held {
+            Some(held) => held.grow(charge),
+            None => self
+                .budget
+                .reserve(Mechanism::Metadata, charge)
+                .map(|reservation| self.held = Some(reservation)),
+        }
+        .map_err(Admission::Memory)?;
+        self.charged = total;
+        Ok(())
+    }
+
+    pub(super) fn into_reservation(self) -> Option<Reservation> {
+        self.held
+    }
+}
+
 /// The names of one directory level, sorted by bytes. `over` says that the listing had
 /// more entries than the caller's budget allowed; no more than `budget` names are
-/// kept, however long the directory is.
+/// kept, however long the directory is. `refused` says that the metadata admission
+/// stopped the listing; the names read so far are of no use and are dropped by the caller.
 #[derive(Debug)]
 pub(super) struct Listing {
     pub(super) names: Vec<OsString>,
     pub(super) over: bool,
+    pub(super) refused: Option<Admission>,
 }
 
 /// `ConfinedDir::list` reads a whole directory into memory, which is the wrong
-/// shape for a source that is not the owner's word. This stops at the budget.
-pub(super) fn list_bounded(dir: &ConfinedDir, budget: u64) -> io::Result<Listing> {
+/// shape for a source that is not the owner's word. This stops at the budget, and
+/// admits each name to `metadata` before it is copied.
+pub(super) fn list_bounded(
+    dir: &ConfinedDir,
+    budget: u64,
+    metadata: &mut Metadata,
+) -> io::Result<Listing> {
     // A fresh open description keeps this iterator's offset its own.
     let fd = openat(
         dir.as_fd(),
@@ -105,10 +197,21 @@ pub(super) fn list_bounded(dir: &ConfinedDir, budget: u64) -> io::Result<Listing
             over = true;
             break;
         }
+        if let Err(refused) = metadata.admit(name.len()) {
+            return Ok(Listing {
+                names,
+                over: false,
+                refused: Some(refused),
+            });
+        }
         names.push(name.to_owned());
     }
     names.sort();
-    Ok(Listing { names, over })
+    Ok(Listing {
+        names,
+        over,
+        refused: None,
+    })
 }
 
 /// Fixed-name membership with the same entry admission as list_bounded, without
@@ -159,7 +262,8 @@ mod membership_tests {
                 }
             }
             for needle in ["a", "b", "c", "missing"] {
-                let listing = list_bounded(&dir, budget).unwrap();
+                let mut metadata = Metadata::new(Budget::new(Default::default()), METADATA_LIMIT);
+                let listing = list_bounded(&dir, budget, &mut metadata).unwrap();
                 let (found, over) = contains_bounded(&dir, OsStr::new(needle), budget).unwrap();
                 assert_eq!(over, listing.over);
                 if !over {

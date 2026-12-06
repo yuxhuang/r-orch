@@ -9,7 +9,10 @@ use nix::{
     fcntl::AtFlags,
     sys::stat::{fstat, fstatat},
 };
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 
 // A WAL <= ALLOWANCE has at most ALLOWANCE/512 frames (including conservative
 // frame-header slack). Each WAL-index region is 32768 bytes for 4096 frames;
@@ -22,6 +25,8 @@ struct Context {
     heap: u64,
     offline: bool,
     directory: Mutex<Option<(u64, u64)>>,
+    /// Set once this invocation may have written a destination table or row.
+    written: AtomicBool,
     _logs: Reservation,
     _fixed: Reservation,
 }
@@ -48,6 +53,7 @@ impl SqliteMemory {
             heap,
             offline,
             directory: Mutex::new(None),
+            written: AtomicBool::new(false),
             _logs: logs,
             _fixed: fixed,
         })))
@@ -60,6 +66,20 @@ impl SqliteMemory {
     }
     pub(crate) fn heap_bytes(&self) -> u64 {
         self.0.heap
+    }
+    /// Record that a destination table or row may now differ because of this
+    /// invocation: a migration is about to change the database, or a write unit
+    /// changed rows. It is conservative (a unit that later rolled back still
+    /// counts) and never cleared, so a refusal is never called pre-write after a
+    /// possible write.
+    pub(crate) fn note_destination_write(&self) {
+        self.0.written.store(true, Ordering::SeqCst);
+    }
+    /// Whether this invocation's first destination table or row write may have
+    /// happened (E26 phase). Opening the directory, the holder and an empty
+    /// database file are not table or row writes.
+    pub fn destination_written(&self) -> bool {
+        self.0.written.load(Ordering::SeqCst)
     }
     pub(crate) fn observe(&self, error: &SqliteError) {
         match error {

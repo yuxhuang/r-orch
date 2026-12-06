@@ -241,30 +241,55 @@ impl SqliteStorage {
         options: StorageOptions,
         memory: SqliteMemory,
     ) -> Result<Self> {
+        Self::check_capacity(&options)?;
+        let workers = Self::reserve_workers(&options, &memory)?;
+        Self::open_with_workers(data, options, memory, workers)
+    }
+    fn check_capacity(options: &StorageOptions) -> Result<()> {
         if options.read_connections == 0
             || options.writer_capacity == 0
             || options.snapshot_idle.is_zero()
         {
             return Err(SqliteError::InvalidCapacity);
         }
-        // Channels, slots, worker ownership and executor stacks are admitted
-        // before creating threads. Stack size is explicit below; queued import
-        // payloads remain charged by their producer until the receipt drains.
-        let workers = options.read_connections.checked_add(2).ok_or_else(|| {
-            memory
-                .budget()
-                .overflow(crate::import::memory::Mechanism::Fixed)
-        })?;
-        let bytes = workers
-            .checked_mul(STORAGE_THREAD_STACK_BYTES + 65536)
-            .ok_or_else(|| {
-                memory
-                    .budget()
-                    .overflow(crate::import::memory::Mechanism::Fixed)
-            })?;
-        let working = memory
-            .budget()
-            .reserve(crate::import::memory::Mechanism::Fixed, bytes as u64)?;
+        Ok(())
+    }
+    /// Channels, slots, worker ownership and the explicit executor stacks of the
+    /// owner, the writer and every reader; `None` on overflow.
+    fn worker_bytes(options: &StorageOptions) -> Option<u64> {
+        let workers = options.read_connections.checked_add(2)?;
+        let bytes = workers.checked_mul(STORAGE_THREAD_STACK_BYTES + 65536)?;
+        u64::try_from(bytes).ok()
+    }
+    /// Admit the construction envelope of one storage owner before anything is
+    /// created. A caller that must refuse before it creates a destination reserves
+    /// this first and hands the guard to `open_with_workers`, which keeps it until
+    /// the last worker has stopped. Queued import payloads stay charged by their
+    /// producer until the receipt drains.
+    pub fn reserve_workers(
+        options: &StorageOptions,
+        memory: &SqliteMemory,
+    ) -> Result<crate::import::memory::Reservation> {
+        use crate::import::memory::Mechanism;
+        let bytes = Self::worker_bytes(options)
+            .ok_or_else(|| memory.budget().overflow(Mechanism::Fixed))?;
+        Ok(memory.budget().reserve(Mechanism::Fixed, bytes)?)
+    }
+    /// Open with an envelope already admitted by `reserve_workers` on this
+    /// context's ledger. A guard from another ledger or of another size is refused
+    /// before any thread or connection exists.
+    pub fn open_with_workers(
+        data: Arc<DataDir>,
+        options: StorageOptions,
+        memory: SqliteMemory,
+        working: crate::import::memory::Reservation,
+    ) -> Result<Self> {
+        Self::check_capacity(&options)?;
+        if !working.belongs_to(memory.budget())
+            || Self::worker_bytes(&options) != Some(working.bytes())
+        {
+            return Err(SqliteError::InvalidCapacity);
+        }
         let owner_data = data.clone();
         let owner_sync = options.synchronous;
         let (started, ready) = mpsc::sync_channel(1);
@@ -286,6 +311,8 @@ impl SqliteStorage {
                     options.synchronous,
                     &memory,
                 )?;
+                // The migration notes the first destination write itself, after its
+                // admission and read-only checks, so a refusal before that is pre-write.
                 migrations::migrate(&data, &mut conn)?;
                 drop(conn);
                 let state = FailureState::new();
@@ -409,6 +436,8 @@ impl SqliteStorage {
                 Ok::<_, SqliteError>(())
             })();
             if let Err(error) = setup {
+                // Whatever stopped startup, a raw SQLite heap refusal is on the ledger.
+                memory.observe(&error);
                 let _ = started.send(Err(error));
             }
         })?;

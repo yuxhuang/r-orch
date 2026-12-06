@@ -194,9 +194,13 @@ fn apply_migrations_inner(
         }
         checked_copy(data, conn, version, memory)?;
     }
+    // Everything above only reads the destination or refuses; nothing has changed
+    // in it. From the journal-mode switch on, the destination may differ, so note
+    // it before the first such statement and never clear it (E26 phase).
+    let prior_sync: i64 = conn.pragma_query_value(None, "synchronous", |r| r.get(0))?;
+    memory.note_destination_write();
     // Offline migrations may spill to a rollback journal rather than grow a
     // whole-table WAL. Ordinary startup keeps its normal WAL policy.
-    let prior_sync: i64 = conn.pragma_query_value(None, "synchronous", |r| r.get(0))?;
     if memory.is_offline() {
         super::growth::rollback_journal(conn)?;
     }

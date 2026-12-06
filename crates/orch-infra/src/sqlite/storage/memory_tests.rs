@@ -209,3 +209,66 @@ async fn a_commit_retry_is_admitted_again_and_a_late_log_refusal_keeps_the_durab
         .unwrap();
     assert_eq!(ids, ["after", "kept"]);
 }
+
+/// The Task session and each admitted Task are charged to the storage owner's
+/// ledger before any allocation, and the charge is released when the work ends.
+#[tokio::test]
+async fn task_session_and_envelope_are_charged_to_the_selected_ledger() {
+    let (_temp, data) = crate::sqlite::test_data();
+    let data = Arc::new(data);
+    let budget = Budget::new(Default::default());
+    let memory = SqliteMemory::new(budget.clone()).unwrap();
+    let storage =
+        SqliteStorage::open_with_memory(data.clone(), StorageOptions::default(), memory).unwrap();
+    let before = budget.remaining().unwrap();
+    let source = "/synthetic/source".to_owned();
+    let (attempt, session) = storage
+        .begin_import_tasks(owner(), source.clone())
+        .await
+        .unwrap();
+    assert!(attempt.result.is_ok());
+    let mut session = session.unwrap();
+    let held = before - budget.remaining().unwrap();
+    assert!(held >= 4 * 256, "session custody was not charged: {held}");
+
+    // Leave less room than one Task envelope (>= 64 KiB): the stage is refused by
+    // the ledger before the value is retained or compiled, and writes nothing.
+    let squeeze = budget.remaining().unwrap() - 4096;
+    let hold = budget.reserve(Mechanism::Fixed, squeeze).unwrap();
+    let mut task = orch_core::test_support::make_task();
+    task.id = "refused".into();
+    task.created_at = "2025-01-01T00:00:00.000Z".into();
+    task.updated_at = task.created_at.clone();
+    let row = crate::import::ImportRow {
+        _custody: None,
+        entity: Entity::Task(Box::new(task)),
+        source_sha256: "0".repeat(64),
+        run: None,
+        task_source: None,
+    };
+    let tight = budget.remaining().unwrap();
+    assert!(
+        storage
+            .stage_import_task_in_session(&mut session, row, false)
+            .await
+            .is_err()
+    );
+    assert_eq!(budget.failure().unwrap().mechanism, Mechanism::Orch);
+    assert_eq!(
+        budget.remaining().unwrap(),
+        tight,
+        "refusal leaked a charge"
+    );
+    drop(hold);
+
+    // Ending the session releases its custody, including the queued closure's share.
+    drop(session);
+    assert_eq!(budget.remaining().unwrap(), before);
+    storage.close().await.unwrap();
+    let read = rusqlite::Connection::open(data.database_path()).unwrap();
+    assert_eq!(
+        read.query_row("SELECT count(*) FROM tasks", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}

@@ -50,6 +50,27 @@ async fn kept(dir: &tempfile::TempDir) -> u64 {
     assert_eq!(ample.remaining().unwrap(), 1 << 30);
     kept
 }
+/// What the listing of `project()` is charged: `704 + 6 x name bytes` for each entry of
+/// `.orchestry` and of its directories. Preflight keeps it until the prepared value drops.
+fn listing(dir: &tempfile::TempDir) -> u64 {
+    fn level(path: &std::path::Path, depth: u32) -> u64 {
+        fs::read_dir(path)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                let name = entry.file_name().len();
+                let own = source::Metadata::entry_charge(name).unwrap();
+                let below = if depth > 0 && entry.file_type().unwrap().is_dir() {
+                    level(&entry.path(), depth - 1)
+                } else {
+                    0
+                };
+                own + below
+            })
+            .sum()
+    }
+    level(&dir.path().join(".orchestry"), 1)
+}
 fn row() -> u64 {
     <orch_domain::RunEvent as Decode>::retained_bytes(LINE.len()).unwrap()
 }
@@ -71,6 +92,10 @@ async fn a_lent_batch_is_charged_until_the_next_call_and_everything_returns() {
     let dir = project(&[("run_a", 5)]);
     let b = budget(1 << 30);
     let kept = kept(&dir).await;
+    assert!(
+        kept >= listing(&dir),
+        "the prepared import keeps the listing charge until it drops"
+    );
     let prepared = prepared(&dir, &b).await.unwrap();
     let base = (1 << 30) - AUTH - kept;
     assert_eq!(
@@ -303,7 +328,7 @@ async fn the_writer_step_is_reserved_exactly_and_released_by_drop() {
 async fn preflight_refuses_with_a_memory_finding_that_is_not_an_event_refusal() {
     let dir = project(&[("run_a", 2), ("run_b", 2)]);
     // The stream's buffers fit, the first row does not.
-    let limit = line_working() + row_with_scratch() - 1;
+    let limit = listing(&dir) + line_working() + row_with_scratch() - 1;
     let b = budget(limit);
     let report = preflight(
         dir.path().to_owned(),
@@ -359,7 +384,7 @@ async fn a_memory_refusal_after_a_full_list_is_retained_and_counted_in_the_rest(
     for n in 0..ORDINARY {
         fs::write(runs.join(format!("run_ {n:04}.jsonl")), "").unwrap();
     }
-    let limit = line_working() + row_with_scratch() - 1;
+    let limit = listing(&dir) + line_working() + row_with_scratch() - 1;
     let b = budget(limit);
     let report = preflight(
         dir.path().to_owned(),
@@ -445,7 +470,7 @@ async fn a_memory_refusal_with_room_in_the_list_is_listed_in_order_and_retained(
     for n in 0..3 {
         fs::write(runs.join(format!("run_ {n}.jsonl")), "").unwrap();
     }
-    let limit = line_working() + row_with_scratch() - 1;
+    let limit = listing(&dir) + line_working() + row_with_scratch() - 1;
     let report = preflight(
         dir.path().to_owned(),
         Options::new(budget(limit)),
@@ -538,4 +563,158 @@ async fn the_records_of_a_three_block_file_are_charged_at_their_capacity() {
         "three blocks, got {length}"
     );
     assert_eq!(kept(&three).await - kept(&one).await, 3 * AUTH);
+}
+
+fn tasks(count: usize) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let directory = dir.path().join(".orchestry/tasks");
+    fs::create_dir_all(&directory).unwrap();
+    for i in 0..count {
+        let mut task = orch_core::test_support::make_task();
+        task.id = format!("task_{i:04}");
+        task.created_at = "2025-01-01T00:00:00.000Z".into();
+        task.updated_at = task.created_at.clone();
+        fs::write(
+            directory.join(format!("{}.yml", task.id)),
+            serde_yaml_ng::to_string(&task).unwrap(),
+        )
+        .unwrap();
+    }
+    dir
+}
+
+#[tokio::test]
+async fn the_task_digest_chain_is_admitted_before_its_exact_allocation() {
+    const N: usize = 100;
+    let dir = tasks(N);
+    let b = budget(1 << 30);
+    let prepared = prepared(&dir, &b).await.unwrap();
+    let chain = 32 * (N as u64 + 1);
+    // One 32-byte link per Task plus the root, with no amortised growth capacity.
+    assert_eq!(
+        prepared.task_inventory_accounting(),
+        (chain, N + 1, N + 1),
+        "admitted bytes, length and capacity"
+    );
+    // The listing and the chain are the exact admissions; the source catalogues the
+    // prepared value keeps are the rest.
+    let kept = (1 << 30) - b.remaining().unwrap();
+    assert!(kept >= listing(&dir) + chain, "{kept}");
+    drop(prepared);
+    assert_eq!(b.remaining().unwrap(), 1 << 30, "the guard returns on drop");
+
+    // A ledger that cannot admit the chain refuses before any allocation and keeps
+    // nothing: the refusal is the selected ledger's, not a source finding.
+    // The listing is admitted first and stays admitted, so the limit holds it and
+    // one byte less than the chain.
+    let limit = listing(&dir) + chain - 1;
+    let b = budget(limit);
+    let Err(PreflightError::Memory(failure)) = self::prepared(&dir, &b).await else {
+        panic!("expected a memory refusal");
+    };
+    assert_eq!((failure.limit, failure.mechanism), (limit, Mechanism::Orch));
+    assert_eq!(b.remaining().unwrap(), limit, "nothing leaked");
+}
+
+/// `load_row` blocks on a private runtime, so it runs off the test's runtime.
+fn load(prepared: &PreparedImport) -> Result<crate::import::ImportRow, PreflightError> {
+    std::thread::scope(|scope| scope.spawn(|| prepared.load_row(0)).join().unwrap())
+}
+
+/// U1: `load_row` admits the read buffer, the decode working set and the retained row
+/// on the selected ledger before it reads the source, gives the working set back when
+/// it returns, and every clone of the row shares the custody until the last drops.
+#[tokio::test]
+async fn a_native_row_is_admitted_before_its_source_is_read_and_its_custody_follows_every_clone() {
+    let dir = tasks(1);
+    let length = fs::metadata(dir.path().join(".orchestry/tasks/task_0000.yml"))
+        .unwrap()
+        .len();
+    let (working, retained) = super::row_charges(length).unwrap();
+    let ample = budget(1 << 30);
+    let probe = prepared(&dir, &ample).await.unwrap();
+    let held = (1 << 30) - ample.remaining().unwrap();
+    drop(probe);
+
+    // One byte short of the working set and the custody together: refused, with the
+    // first failure latched, and nothing left charged.
+    let limit = held + working + retained - 1;
+    let b = budget(limit);
+    let prepared_import = prepared(&dir, &b).await.unwrap();
+    let Err(PreflightError::Memory(failure)) = load(&prepared_import) else {
+        panic!("expected a memory refusal");
+    };
+    assert_eq!(
+        (failure.limit, failure.observed, failure.mechanism),
+        (limit, Some(limit + 1), Mechanism::Orch)
+    );
+    assert_eq!(b.failure().map(|f| f.limit), Some(limit));
+    assert_eq!(b.remaining().unwrap(), limit - held, "nothing leaked");
+    drop(prepared_import);
+
+    // Exactly enough: the working set returns on exit, the custody stays with the row
+    // and with each clone of it.
+    let limit = held + working + retained;
+    let b = budget(limit);
+    let prepared_import = prepared(&dir, &b).await.unwrap();
+    let row = load(&prepared_import).unwrap();
+    assert_eq!(b.remaining().unwrap(), working, "only the custody is held");
+    let copy = row.clone();
+    drop(row);
+    assert_eq!(b.remaining().unwrap(), working, "a clone keeps the custody");
+    drop(copy);
+    assert_eq!(
+        b.remaining().unwrap(),
+        limit - held,
+        "the last copy releases it"
+    );
+    drop(prepared_import);
+    assert_eq!(b.remaining().unwrap(), limit);
+}
+
+/// M4: the read may take only what was admitted. A source that grows after it was
+/// measured is refused as changed, and no buffer or read request goes beyond the
+/// admitted length (the content ceiling is 16 MiB, the file a few hundred bytes).
+#[tokio::test]
+async fn a_native_row_that_grows_after_it_was_admitted_is_not_read_beyond_the_admitted_bytes() {
+    use super::allocation_tests::{grow_at_next_read, largest_read, reset_largest_read};
+    let dir = tasks(1);
+    let path = dir.path().join(".orchestry/tasks/task_0000.yml");
+    let length = fs::metadata(&path).unwrap().len();
+    let ample = budget(1 << 30);
+    let probe = prepared(&dir, &ample).await.unwrap();
+    let held = (1 << 30) - ample.remaining().unwrap();
+    drop(probe);
+    let b = budget(1 << 30);
+    let prepared_import = prepared(&dir, &b).await.unwrap();
+    assert_eq!(
+        (1 << 30) - b.remaining().unwrap(),
+        held,
+        "the same preparation"
+    );
+    let (result, largest) = std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                reset_largest_read();
+                // Three times the old first buffer, so a read toward the ceiling would show.
+                grow_at_next_read(path.clone(), 3 * 8192);
+                let result = prepared_import.load_row(0);
+                (result, largest_read())
+            })
+            .join()
+            .unwrap()
+    });
+    let Err(PreflightError::Source(detail)) = result else {
+        panic!("expected a changed-source refusal");
+    };
+    assert_eq!(detail, "entity changed since preflight");
+    assert!(
+        largest as u64 <= length,
+        "a read of {largest} bytes for an admitted {length}"
+    );
+    assert_eq!(b.remaining().unwrap(), (1 << 30) - held, "nothing leaked");
+    assert!(
+        b.failure().is_none(),
+        "a changed source is not a memory refusal"
+    );
 }

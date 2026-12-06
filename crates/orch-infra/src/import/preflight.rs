@@ -59,6 +59,10 @@ pub const ENTRY_LIMIT: u64 = 1_000_000;
 pub struct Options {
     /// Injectable so a test need not make a million entries (R111).
     pub entry_limit: u64,
+    /// The aggregate listing-metadata maximum (escalation 19), injectable like the entry
+    /// limit. It stays independent of the selected memory limit: a larger selection does
+    /// not raise it, and a smaller one is enforced separately on the ledger.
+    pub metadata_limit: u64,
     /// `--assume-stopped <run id>`: the owner's statement that a named run has ended.
     pub assume_stopped: BTreeSet<String>,
     /// Set from outside to stop the check between reads.
@@ -77,6 +81,7 @@ impl Options {
     pub fn new(budget: super::memory::Budget) -> Self {
         Self {
             entry_limit: ENTRY_LIMIT,
+            metadata_limit: source::METADATA_LIMIT,
             scratch_exclusions: Vec::new(),
             assume_stopped: BTreeSet::new(),
             cancel: Arc::new(AtomicBool::new(false)),
@@ -126,6 +131,8 @@ pub async fn preflight(
 
 #[cfg(test)]
 mod ledger_tests;
+#[cfg(test)]
+mod metadata_tests;
 #[cfg(test)]
 mod native_tests;
 #[cfg(test)]
@@ -274,10 +281,39 @@ pub struct PreparedImport {
     cancel: Arc<AtomicBool>,
     scratch: Option<Arc<std::fs::File>>,
     task_inventory: Vec<[u8; 32]>,
+    /// Admission for `task_inventory`, held for as long as the vector lives.
+    _task_inventory_hold: super::memory::Reservation,
     state: Arc<super::StatePlan>,
     budget: super::memory::Budget,
+    /// The listing metadata charge (`704 + 6 x name bytes` per listed entry). The names
+    /// live on in the sources above, so the charge lives as long as this value does.
+    _listing_metadata: Option<super::memory::Reservation>,
 }
+/// Source-derived envelopes for loading one native row (not RSS measurements): the
+/// read buffer grows by doubling, so its old and new blocks coexist (twice the file);
+/// decoding builds a tree at the shared per-byte rate plus the parser's scratch; the
+/// row it returns keeps at most that tree. Returns the working set, released when
+/// the load ends, and the retained custody, held until the last copy of the row drops.
+fn row_charges(len: u64) -> Option<(u64, u64)> {
+    use super::event::charge::{PARSE_SCRATCH, TREE_BYTES_PER_SOURCE_BYTE};
+    let tree = len.checked_mul(TREE_BYTES_PER_SOURCE_BYTE)?;
+    let working = len
+        .checked_mul(2)?
+        .checked_add(tree)?
+        .checked_add(PARSE_SCRATCH)?;
+    Some((working, tree))
+}
+
 impl PreparedImport {
+    /// Bytes admitted for the Task digest chain, its length and its capacity.
+    #[cfg(test)]
+    fn task_inventory_accounting(&self) -> (u64, usize, usize) {
+        (
+            self._task_inventory_hold.bytes(),
+            self.task_inventory.len(),
+            self.task_inventory.capacity(),
+        )
+    }
     pub fn legacy_pins(&self) -> Vec<super::completion::LegacyPin> {
         self.legacy_pins.clone()
     }
@@ -598,6 +634,7 @@ impl PreparedImport {
                 return Err(PreflightError::Cancelled);
             }
             return Ok(super::ImportRow {
+                _custody: None,
                 entity: Entity::Config(row.clone()),
                 source_sha256: self.config_hash(),
                 run: None,
@@ -624,14 +661,41 @@ impl PreparedImport {
         }
         let yaml = matches!(input.store, "tasks" | "agents" | "goals" | "teams");
         let limits = if yaml { Limits::YAML } else { Limits::JSON };
+        // Admit the read buffer and the decode working set, and the retained row, on
+        // the selected ledger before the first byte is read. The working set is
+        // released when this function returns; the custody travels with the row.
+        let size = file.metadata()?.len();
+        let admitted = size.min(limits.bytes as u64);
+        let (working, retained) = row_charges(admitted)
+            .ok_or_else(|| PreflightError::Source("entity size overflow".into()))?;
+        // The read may take no more than was admitted, whatever the file has grown to
+        // since: the reservation covers `admitted` bytes, not the content ceiling.
+        let ceiling = usize::try_from(admitted)
+            .map_err(|_| PreflightError::Source("entity size overflow".into()))?;
+        let _working = self
+            .budget
+            .reserve(super::memory::Mechanism::Orch, working)
+            .map_err(PreflightError::Memory)?;
+        let custody = self
+            .budget
+            .reserve(super::memory::Mechanism::Orch, retained)
+            .map_err(PreflightError::Memory)?;
         let bytes = read_bounded(
             CancelableRead {
                 inner: file,
                 cancel: &self.cancel,
             },
-            limits.bytes,
+            ceiling,
         )
-        .map_err(|_| PreflightError::Source("entity load exceeded bound".into()))?;
+        .map_err(|refusal| {
+            // Bytes beyond what was admitted, from a file that was within its limit when
+            // it was measured, are a changed source, as a mismatch of the hash would say.
+            if refusal.rule == "bytes" && size <= limits.bytes as u64 {
+                PreflightError::Source("entity changed since preflight".into())
+            } else {
+                PreflightError::Source("entity load exceeded bound".into())
+            }
+        })?;
         let hash = format!("{:x}", Sha256::digest(&bytes));
         if hash != input.hash {
             return Err(PreflightError::Source(
@@ -708,6 +772,7 @@ impl PreparedImport {
             source_sha256: hash,
             run,
             task_source,
+            _custody: Some(std::sync::Arc::new(custody)),
         })
     }
 
@@ -832,6 +897,7 @@ impl PreparedImport {
             return Err(PreflightError::Cancelled);
         }
         Ok(super::ImportRow {
+            _custody: None,
             entity: orch_core::store::Entity::Template(orch_core::store::TemplateEntry {
                 name: name.into(),
                 body,
@@ -894,6 +960,7 @@ async fn prepare_inner(
             config,
             scratch,
             state,
+            metadata,
         } = check::run_on(&orch, &options, probe.as_ref())?;
         use sha2::{Digest, Sha256};
         let mut digest = Sha256::new();
@@ -905,15 +972,25 @@ async fn prepare_inner(
         }
         // One 32-byte link per Task plus the root, allocated once and exactly:
         // the size is known here, so no amortised growth capacity is retained.
+        // The selected ledger admits those bytes before the allocation.
+        let links = native
+            .iter()
+            .filter(|row| row.store == "tasks")
+            .count()
+            .saturating_add(1);
+        let task_inventory_hold = u64::try_from(links)
+            .ok()
+            .and_then(|links| links.checked_mul(32))
+            .ok_or_else(|| PreflightError::Source("Task inventory size overflow".into()))
+            .and_then(|bytes| {
+                options
+                    .budget
+                    .reserve(super::memory::Mechanism::Orch, bytes)
+                    .map_err(PreflightError::Memory)
+            })?;
         let mut task_inventory = Vec::new();
         task_inventory
-            .try_reserve_exact(
-                native
-                    .iter()
-                    .filter(|row| row.store == "tasks")
-                    .count()
-                    .saturating_add(1),
-            )
+            .try_reserve_exact(links)
             .map_err(|_| PreflightError::Source("Task inventory allocation refused".into()))?;
         task_inventory.push(digest.clone().finalize().into());
         for row in native.iter().filter(|row| row.store == "tasks") {
@@ -1022,6 +1099,7 @@ async fn prepare_inner(
             state: Arc::new(state),
             task_inventory,
             native_index,
+            _task_inventory_hold: task_inventory_hold,
             report,
             orch,
             root,
@@ -1035,6 +1113,7 @@ async fn prepare_inner(
             cancel: options.cancel,
             scratch,
             budget: options.budget,
+            _listing_metadata: metadata,
         })
     })
     .await
@@ -1110,9 +1189,28 @@ mod allocation_tests {
     thread_local! {
         static MAX_READ: Cell<usize> = const { Cell::new(0) };
         static TEMPLATE_MAPS: Cell<usize> = const { Cell::new(0) };
+        static GROW_AT_READ: std::cell::RefCell<Option<(std::path::PathBuf, usize)>> =
+            const { std::cell::RefCell::new(None) };
     }
     pub(super) fn read_request(bytes: usize) {
         MAX_READ.set(MAX_READ.get().max(bytes));
+        // A source that grows after it was measured: append before the read sees it.
+        if let Some((path, extra)) = GROW_AT_READ.take() {
+            use std::io::Write;
+            let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+            file.write_all(&vec![b' '; extra]).unwrap();
+        }
+    }
+    /// Append `extra` bytes to `path` when this thread next reads, which is after
+    /// `load_row` has measured the file and reserved for it.
+    pub(super) fn grow_at_next_read(path: std::path::PathBuf, extra: usize) {
+        GROW_AT_READ.set(Some((path, extra)));
+    }
+    pub(super) fn reset_largest_read() {
+        MAX_READ.set(0);
+    }
+    pub(super) fn largest_read() -> usize {
+        MAX_READ.get()
     }
     pub(super) fn template_map() {
         TEMPLATE_MAPS.set(TEMPLATE_MAPS.get() + 1);

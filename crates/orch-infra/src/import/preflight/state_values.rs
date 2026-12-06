@@ -1,40 +1,14 @@
 //! Signed Q3 representability checks, performed before any destination mutation.
 use super::check::Check;
 use super::names::short;
-use crate::import::memory::Catalogue;
-use orch_domain::OrchestratorState;
-use serde_json::{Value, value::RawValue};
-
-/// Select the last top-level retry_queue without retaining or ordering unrelated
-/// source keys. serde still parses all values; the whole-document bounds have
-/// already been checked. Raw queue elements preserve byte identity for Q3.
-struct RetrySource(Option<Box<RawValue>>);
-impl<'de> serde::Deserialize<'de> for RetrySource {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Fields;
-        impl<'de> serde::de::Visitor<'de> for Fields {
-            type Value = RetrySource;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a state object")
-            }
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> Result<Self::Value, A::Error> {
-                let mut queue = None;
-                while let Some(key) = map.next_key::<String>()? {
-                    if key == "retry_queue" {
-                        queue = Some(map.next_value::<Box<RawValue>>()?);
-                    } else {
-                        map.next_value::<serde::de::IgnoredAny>()?;
-                    }
-                }
-                Ok(RetrySource(queue))
-            }
-        }
-        deserializer.deserialize_map(Fields)
-    }
-}
+use crate::import::memory::{AdmittedCatalogue, Budget, Mechanism, MemoryFailure, Reservation};
+use orch_domain::{OrchestratorState, RetryEntry};
+use serde::de::{DeserializeSeed, Deserializer as _, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde_json::{Deserializer, Value, value::RawValue};
+use std::{
+    fmt::{self, Write as _},
+    mem::size_of,
+};
 
 impl Check<'_> {
     pub(super) fn state_values(&mut self, bytes: &[u8], raw: &Value, state: &OrchestratorState) {
@@ -89,11 +63,16 @@ impl Check<'_> {
         if state.retry_queue.is_empty() {
             return;
         }
-        let source = serde_json::from_slice::<RetrySource>(bytes)
-            .ok()
-            .and_then(|fields| fields.0)
-            .and_then(|queue| serde_json::from_str::<Vec<Box<RawValue>>>(queue.get()).ok());
-        let Some(source) = source.filter(|entries| entries.len() == state.retry_queue.len()) else {
+        // Every capacity below is reserved on the invocation's ledger before it is
+        // allocated; the guards live as long as the borrows they pay for.
+        let source = match retry_source(&self.options.budget, bytes, raw, state.retry_queue.len()) {
+            Ok(source) => source,
+            Err(failure) => {
+                self.memory_refusal(path, failure);
+                return;
+            }
+        };
+        let Some((source, _source_held)) = source else {
             self.refuse(
                 path,
                 "state_retry_source",
@@ -103,7 +82,14 @@ impl Check<'_> {
             );
             return;
         };
-        let mut seen = Catalogue::new();
+        let (first_of, _first_held) =
+            match first_positions(&self.options.budget, &state.retry_queue) {
+                Ok(first) => first,
+                Err(failure) => {
+                    self.memory_refusal(path, failure);
+                    return;
+                }
+            };
         let mut duplicates = 0u64;
         for (position, (entry, original)) in state.retry_queue.iter().zip(&source).enumerate() {
             if entry.attempt == 0 || entry.task_id.is_empty() {
@@ -114,8 +100,9 @@ impl Check<'_> {
                 crate::import::work::Counter::StateIndexKeyBytes,
                 (entry.task_id.len() + 1) as u64,
             );
-            if let Some(&(first, bytes)) = seen.get_key(entry.task_id.as_str()) {
-                if bytes == original.get() && entry.attempt > 0 {
+            let first = first_of[position];
+            if first != position {
+                if source[first].get() == original.get() && entry.attempt > 0 {
                     duplicates += 1;
                     self.counts().retry_duplicate_entries += 1;
                 } else {
@@ -124,7 +111,6 @@ impl Check<'_> {
                 }
                 continue;
             }
-            seen.insert(entry.task_id.clone(), (position, original.get()));
             let conversion = match deadline(&entry.due_at) {
                 Ok(Deadline::Exact(_)) => continue,
                 Ok(Deadline::Rounded(_)) => (
@@ -158,6 +144,172 @@ impl Check<'_> {
                 "byte-identical positive-attempt retry duplicates collapse to their first occurrence");
         }
     }
+}
+
+/// Decoded member names that escape their text are rebuilt in a growing buffer;
+/// while it moves, the old and the new block coexist. Charge three times the
+/// longest decoded name, plus the smallest block, before any name is read.
+const NAME_BUFFER_GROWTH: u64 = 3;
+const NAME_BUFFER_MINIMUM: u64 = 8;
+
+/// The original text of each effective retry entry, in queue order, borrowed from
+/// the bytes already held. Only the slot vector is allocated: `expected` is the
+/// decoded queue's length, so the vector is exact, never grows and is reserved
+/// first. `None`: the queue text does not have exactly that many elements.
+fn retry_source<'b>(
+    budget: &Budget,
+    bytes: &'b [u8],
+    raw: &Value,
+    expected: usize,
+) -> Result<Option<(Vec<&'b RawValue>, Reservation)>, MemoryFailure> {
+    let overflow = || budget.overflow(Mechanism::Orch);
+    let slots = (expected as u64)
+        .checked_mul(size_of::<&RawValue>() as u64)
+        .ok_or_else(overflow)?;
+    // The decoded document has already decoded every member name the same way.
+    let longest = raw
+        .as_object()
+        .and_then(|members| members.keys().map(String::len).max())
+        .unwrap_or(0) as u64;
+    let name_buffer = longest
+        .checked_mul(NAME_BUFFER_GROWTH)
+        .and_then(|bytes| bytes.checked_add(NAME_BUFFER_MINIMUM))
+        .ok_or_else(overflow)?;
+    let held = budget.reserve(Mechanism::Orch, slots)?;
+    let names = budget.reserve(Mechanism::Orch, name_buffer)?;
+    let Some(queue) = top_level_queue(bytes) else {
+        return Ok(None);
+    };
+    drop(names);
+    let mut entries = Vec::with_capacity(expected);
+    let mut elements = Deserializer::from_str(queue.get());
+    let walked = elements.deserialize_seq(Elements {
+        out: &mut entries,
+        limit: expected,
+    });
+    Ok((walked.is_ok() && entries.len() == expected).then_some((entries, held)))
+}
+
+/// The last `retry_queue` member of the top-level object, as the text it has in
+/// `bytes`. A repeated name is won by its last member, as in a decoded map.
+fn top_level_queue(bytes: &[u8]) -> Option<&RawValue> {
+    let mut document = Deserializer::from_slice(bytes);
+    let queue = document.deserialize_map(Members).ok()?;
+    document.end().ok()?;
+    queue
+}
+
+struct Members;
+impl<'de> Visitor<'de> for Members {
+    type Value = Option<&'de RawValue>;
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("the state object")
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut queue = None;
+        while let Some(is_queue) = map.next_key_seed(IsQueue)? {
+            if is_queue {
+                queue = Some(map.next_value::<&'de RawValue>()?);
+            } else {
+                map.next_value::<IgnoredAny>()?;
+            }
+        }
+        Ok(queue)
+    }
+}
+
+/// A member name compared where it is decoded; no name is kept.
+struct IsQueue;
+impl<'de> DeserializeSeed<'de> for IsQueue {
+    type Value = bool;
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<bool, D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+impl Visitor<'_> for IsQueue {
+    type Value = bool;
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("a member name")
+    }
+    fn visit_str<E>(self, name: &str) -> Result<bool, E> {
+        Ok(name == "retry_queue")
+    }
+}
+
+/// Fills a vector that was sized for exactly `limit` elements; one more fails.
+struct Elements<'v, 'a> {
+    out: &'v mut Vec<&'a RawValue>,
+    limit: usize,
+}
+impl<'de, 'v> Visitor<'de> for Elements<'v, 'de> {
+    type Value = ();
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("the retry queue")
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        while let Some(entry) = seq.next_element::<&'de RawValue>()? {
+            if self.out.len() == self.limit {
+                return Err(serde::de::Error::custom(
+                    "more entries than the queue holds",
+                ));
+            }
+            self.out.push(entry);
+        }
+        Ok(())
+    }
+}
+
+/// For every queue position, the position of the first entry with the same task
+/// id (its own when it is the first). Byte-order trie work, linear in the bytes of
+/// the ids: the ids are keyed with their zero-padded position, which makes every
+/// key unique and puts the first position of each id first in the trie's order.
+/// The labels, the positions and the index are reserved before they are built.
+fn first_positions(
+    budget: &Budget,
+    queue: &[RetryEntry],
+) -> Result<(Vec<usize>, Reservation), MemoryFailure> {
+    let overflow = || budget.overflow(Mechanism::Orch);
+    let count = queue.len();
+    let width = count.max(1).ilog10() as usize + 1;
+    let labels_bytes = count.checked_mul(width).ok_or_else(overflow)?;
+    let positions_bytes = count.checked_mul(size_of::<usize>()).ok_or_else(overflow)?;
+    let held = budget.reserve(Mechanism::Orch, positions_bytes as u64)?;
+    let _labels_held = budget.reserve(Mechanism::Orch, labels_bytes as u64)?;
+    let mut labels = String::with_capacity(labels_bytes);
+    for position in 0..count {
+        write!(labels, "{position:0width$}").map_err(|_| overflow())?;
+    }
+    let label = |position: usize| &labels[position * width..(position + 1) * width];
+    let index = AdmittedCatalogue::<(String, String), (String, Option<u64>)>::build_projected(
+        budget,
+        queue.iter().enumerate().map(|(position, entry)| {
+            (
+                (entry.task_id.as_str(), label(position)),
+                ("", Some(position as u64)),
+            )
+        }),
+    )
+    .map_err(|error| match error {
+        crate::import::memory::CatalogueError::Memory(failure) => failure,
+        // Positions are distinct, so neither can occur; refuse closed if one does.
+        _ => overflow(),
+    })?;
+    let mut first_of = vec![0; count];
+    let mut group: Option<(&str, usize)> = None;
+    for ((id, _), (_, position)) in index.iter() {
+        let position = position.map_or(count, |p| p as usize);
+        let Some(slot) = first_of.get_mut(position) else {
+            return Err(overflow());
+        };
+        match group {
+            Some((previous, first)) if previous == id => *slot = first,
+            _ => {
+                group = Some((id, position));
+                *slot = position;
+            }
+        }
+    }
+    Ok((first_of, held))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -216,6 +368,59 @@ fn ceiling_millis(seconds: i128, fraction: &str) -> Result<Deadline, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::import::memory::MemoryLimit;
+
+    fn entry(id: String) -> RetryEntry {
+        RetryEntry {
+            task_id: id,
+            attempt: 1,
+            due_at: String::new(),
+            error: String::new(),
+        }
+    }
+
+    #[test]
+    fn first_positions_agree_with_an_ordered_map_for_prefixes_nuls_and_empty_ids() {
+        // A deterministic soup over a tiny alphabet: many shared prefixes, repeats,
+        // embedded NULs, multi-byte characters and empty ids.
+        let alphabet = ["a", "b", "\u{0}", "é"];
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let queue: Vec<_> = (0..3000)
+            .map(|_| {
+                let length = next() % 6;
+                entry(
+                    (0..length)
+                        .map(|_| alphabet[(next() % 4) as usize])
+                        .collect(),
+                )
+            })
+            .collect();
+        let mut seen = std::collections::BTreeMap::new();
+        let expected: Vec<_> = queue
+            .iter()
+            .enumerate()
+            .map(|(position, e)| *seen.entry(e.task_id.as_str()).or_insert(position))
+            .collect();
+        assert!(expected.iter().enumerate().any(|(p, f)| p != *f));
+        let budget = Budget::new(MemoryLimit::DEFAULT);
+        let (first_of, held) = first_positions(&budget, &queue).unwrap();
+        assert_eq!(first_of, expected);
+        assert_eq!(
+            budget.remaining().unwrap(),
+            MemoryLimit::DEFAULT.bytes() - held.bytes(),
+            "only the positions outlive the call"
+        );
+        drop(held);
+        assert_eq!(budget.remaining().unwrap(), MemoryLimit::DEFAULT.bytes());
+        let (single, _) = first_positions(&budget, &queue[..1]).unwrap();
+        assert_eq!(single, [0]);
+    }
 
     #[test]
     fn retry_deadlines_keep_the_actual_source_clock_grammar_and_calendar() {

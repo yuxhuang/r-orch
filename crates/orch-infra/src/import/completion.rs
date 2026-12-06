@@ -275,6 +275,9 @@ pub fn read_completion_with_budget(
 pub enum CompletionError {
     #[error(transparent)]
     Memory(#[from] super::memory::MemoryFailure),
+    /// The destination's schema is not the exact one this binary ships.
+    #[error("incompatible destination schema")]
+    Schema,
     #[error("invalid import completion snapshot")]
     InvalidSnapshot,
 }
@@ -287,9 +290,10 @@ pub fn read_completion_with_memory(
     project: &str,
     memory: &crate::sqlite::SqliteMemory,
 ) -> Result<BudgetedCompletion, CompletionError> {
-    read_snapshot(destination, project, false, memory.budget(), Some(memory)).map_err(|_| {
+    read_snapshot(destination, project, false, memory.budget(), Some(memory)).map_err(|reason| {
         match memory.budget().failure() {
             Some(error) => error.into(),
+            None if reason == INCOMPATIBLE_SCHEMA => CompletionError::Schema,
             None => CompletionError::InvalidSnapshot,
         }
     })
