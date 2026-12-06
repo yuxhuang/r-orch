@@ -14,15 +14,18 @@
 //!
 //! This module is the context-aware correction the owner authorised (E48):
 //!
-//! 1. Two extra passes over the safe parser's own events (the first measures, the second builds;
+//! 1. Charged passes over the safe parser's own events (measuring first, then building;
 //!    see the accounting below), only for a text that holds an LS or PS. The scalar events and their
 //!    spans say where each raw LS or PS stands.
 //! 2. A raw LS or PS inside a quoted or block scalar **value** is read by [`flow_scalar`] or
 //!    [`block_scalar`], which follow libyaml's scanner (`yaml_parser_scan_flow_scalar` and
 //!    `yaml_parser_scan_block_scalar`) over that scalar's source, and must end exactly where the
 //!    safe parser ended it. The libyaml value replaces the scalar's source as a double-quoted
-//!    scalar in which every LS, PS, quote, backslash and control character is an escape, so the
-//!    shared reader parses a text that spells 1.0's value. Everything outside the replaced scalars
+//!    scalar in which every LS, PS, quote, backslash and control character is an escape. If
+//!    that spelling would exhaust the signed default at the final parser, a further measuring
+//!    pass selects shorter single quotes for printable values with no folding characters.
+//!    The pinned parser reads their LS/PS literally; the source emulation already handled
+//!    surrounding whitespace. Both spellings give the shared reader 1.0's value. Everything outside the replaced scalars
 //!    is copied byte for byte.
 //! 3. Anything this cannot prove is refused with the named rule [`RULE`] (`line_break`, the importer's
 //!    rule): an LS or PS anywhere but in a corrected value (a plain scalar, a key, a comment, a
@@ -47,7 +50,8 @@
 //! | [`Term::Scalar`] | [`scalar_bytes`]: libyaml's value and its working strings, each allocated once at a fixed capacity from the scalar's span and its lookahead, never grown | one scalar |
 //! | [`Term::Output`] | the corrected text, allocated once at its exact length, at most twice the source | until the reader consumes it |
 //!
-//! The correction makes **two** event passes. The first measures the corrected text (every scalar is
+//! The correction normally makes **two** event passes (three when selecting compact spelling).
+//! The first measures the corrected text (every scalar is
 //! read and its rendered length summed, nothing is kept), so the second can allocate the output once,
 //! at its exact length, with no growth, no edit list and no value held across scalars. Each pass
 //! charges and releases its own parser, frames and scalar scratch, so they are never live together
@@ -469,7 +473,7 @@ fn read_text_inner(
         return Ok(prepared.into_owned(ledger)?);
     }
     let old_output = prepared.view_capacity();
-    let corrected = correct(&prepared, depth, ledger)?;
+    let corrected = correct(&prepared, text.len(), depth, ledger)?;
     drop(prepared);
     ledger.release(Term::Canonical, ledger.live_of(Term::Canonical));
     ledger.release(Term::Output, old_output);
@@ -557,16 +561,33 @@ impl<'t> Cursor<'t> {
 /// with every raw LS and PS corrected as orch 1.0 reads it, or `Err` if one cannot be proven, the
 /// safe parser refuses the text, or the correction is over its allowance.
 ///
-/// Two passes of [`pass`]: the first measures the corrected text, the second builds it in a string
-/// allocated once at that length.
-fn correct(text: &Prepared<'_>, depth: u64, ledger: &mut Ledger) -> Result<String, Refusal> {
-    let measured = pass(text, 0, depth, ledger, None)?;
+/// Measure the escaped spelling first. If its final-parser charge would exceed the signed
+/// default, measure the compact spelling too. The final pass builds the selected spelling in
+/// a string allocated once at that exact length. All passes use the same charged workspace.
+fn correct(
+    text: &Prepared<'_>,
+    source_bytes: usize,
+    depth: u64,
+    ledger: &mut Ledger,
+) -> Result<String, Refusal> {
+    let mut spelling = Spelling::Escaped;
+    let mut measured = pass(text, 0, depth, ledger, None, spelling)?;
+    // Keep the established spelling and exact-budget diagnostics whenever its final
+    // parser fits the signed default. This decision uses the source-derived default,
+    // never the caller's selected limit or the ledger's remaining capacity.
+    let final_charge = source_bytes
+        .saturating_add(measured)
+        .saturating_add(parser_bytes(measured));
+    if final_charge > Ledger::allowance(source_bytes) {
+        spelling = Spelling::Compact;
+        measured = pass(text, 0, depth, ledger, None, spelling)?;
+    }
     ledger.charge(Term::Output, measured)?;
     let mut out = String::with_capacity(measured);
     // Reconcile this allocation, preserving every other live Output (in particular
     // Prepared's private view). charge checks both the term and aggregate sums.
     ledger.charge(Term::Output, out.capacity() - measured)?;
-    let built = pass(text, 0, depth, ledger, Some(&mut out))?;
+    let built = pass(text, 0, depth, ledger, Some(&mut out), spelling)?;
     // The passes read the same text with the same parser: they cannot differ, and a text that
     // does not come out as measured is not one this module proved.
     if built != measured || out.len() != measured || out.capacity() != measured {
@@ -584,6 +605,7 @@ fn pass(
     depth: u64,
     ledger: &mut Ledger,
     mut sink: Option<&mut String>,
+    spelling: Spelling,
 ) -> Result<usize, Refusal> {
     let body = prepared.canonical();
     let total = body.chars().filter(|c| is_separator(*c)).count();
@@ -693,16 +715,21 @@ fn pass(
                 if from < copied || !body[from..to].chars().all(super::source_printable) {
                     return Err(unprovable().into());
                 }
-                length += from - copied + rendered_len(&value) + usize::from(line_end);
+                let single = spelling.single_len(&value);
+                let rendered = single.unwrap_or_else(|| rendered_len(&value));
+                length += from - copied + rendered + usize::from(line_end);
                 if let Some(out) = sink.as_deref_mut() {
                     let before = out.len();
-                    if before + (from - copied) + rendered_len(&value) + usize::from(line_end)
-                        > out.capacity()
+                    if before + (from - copied) + rendered + usize::from(line_end) > out.capacity()
                     {
                         return Err(unprovable().into());
                     }
                     out.push_str(&body[copied..from]);
-                    push_double_quoted(out, &value);
+                    if single.is_some() {
+                        push_single_quoted(out, &value);
+                    } else {
+                        push_double_quoted(out, &value);
+                    }
                     if line_end {
                         out.push('\n');
                     }
@@ -1362,6 +1389,47 @@ fn escape_of(c: char) -> Option<Escape> {
     })
 }
 
+/// The compact spelling is private to the safe parser. Its single-quote scanner
+/// treats LS/PS as literal characters; libyaml would fold the surrounding blanks
+/// again, so this spelling must never be sent back through the source correction.
+#[derive(Clone, Copy)]
+enum Spelling {
+    Escaped,
+    Compact,
+}
+
+impl Spelling {
+    fn single_len(self, value: &str) -> Option<usize> {
+        if matches!(self, Self::Escaped) {
+            return None;
+        }
+        let mut length = 2usize;
+        for c in value.chars() {
+            // No folding, escape interpretation, byte-order mark or reader-invalid
+            // character can be hidden by selecting the literal representation.
+            if c < ' '
+                || ('\u{7f}'..='\u{9f}').contains(&c)
+                || matches!(c, '\u{feff}' | '\u{fffe}' | '\u{ffff}')
+            {
+                return None;
+            }
+            length += c.len_utf8() + usize::from(c == '\'');
+        }
+        (length < rendered_len(value)).then_some(length)
+    }
+}
+
+fn push_single_quoted(out: &mut String, value: &str) {
+    out.push('\'');
+    for c in value.chars() {
+        out.push(c);
+        if c == '\'' {
+            out.push('\'');
+        }
+    }
+    out.push('\'');
+}
+
 fn rendered_len(value: &str) -> usize {
     2 + value
         .chars()
@@ -1385,6 +1453,98 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_large_expanding_scalar_has_a_nonexpanding_final_parser_view() {
+        let body = format!("k: '{}\u{2028}b'\n", "\"".repeat(30_000));
+        let mut ledger = Ledger::for_source(body.len());
+        let prepared = read_text(&body, 128, &mut ledger).unwrap();
+        assert!(prepared.parser_text().len() <= body.len());
+        prepared.charge_events(&mut ledger).unwrap();
+        assert_eq!(
+            ledger.live_of(Term::Parser),
+            parser_bytes(prepared.parser_text().len())
+        );
+    }
+
+    #[test]
+    fn compact_spelling_is_literal_under_the_pinned_parser() {
+        // Spaces next to LS/PS must survive: these values have already been emulated.
+        // Syntax, apostrophes and backslashes must remain content of one scalar.
+        for tail in [
+            " \u{2028}  \u{2029} ",
+            "'\"\\[]{}:#&*!<>|%@`---...",
+            "café日\u{a0}\u{2028}e\u{301}",
+        ] {
+            let value = format!("{}{tail}", "\"".repeat(100));
+            let measured = Spelling::Compact.single_len(&value).unwrap();
+            let mut rendered = String::with_capacity(measured);
+            push_single_quoted(&mut rendered, &value);
+            assert_eq!(rendered.len(), measured);
+            let scalars = saphyr_parser::Parser::new_from_str(&rendered)
+                .map(|event| event.unwrap().0)
+                .filter_map(|event| match event {
+                    Event::Scalar(value, _, _, _) => Some(value.into_owned()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(scalars, [value]);
+        }
+        // Those characters would fold, be canonicalized, or violate source policy.
+        for c in (0u8..=0x9f)
+            .map(char::from)
+            .chain(['\u{feff}', '\u{fffe}', '\u{ffff}'])
+        {
+            if c < ' '
+                || ('\u{7f}'..='\u{9f}').contains(&c)
+                || matches!(c, '\u{feff}' | '\u{fffe}' | '\u{ffff}')
+            {
+                let value = format!("{}{c}", "\"".repeat(100));
+                assert_eq!(Spelling::Compact.single_len(&value), None, "{c:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn compact_selection_preserves_values_and_explicit_exact_budgets() {
+        let path = std::path::Path::new("doc.yml");
+        // Many individually small scalars must select the compact spelling as a whole
+        // document too; the decision is independent of scalar and explicit ledger size.
+        let scalar = format!("{}''\\ : [a] \u{2028}  tail", "\"".repeat(300));
+        let body = (0..100)
+            .map(|n| format!("k{n}: '{scalar}'\n"))
+            .collect::<String>();
+        let mut measured = Ledger::new(usize::MAX);
+        let value = super::super::parse_yaml_bytes_scratch(
+            path,
+            body.as_bytes(),
+            &super::super::YamlLimits::SHARED,
+            &mut measured,
+        )
+        .await
+        .unwrap();
+        let legacy: serde_yaml_ng::Value = serde_yaml_ng::from_str(&body).unwrap();
+        assert_eq!(value, legacy);
+        let peak = measured.peak();
+        for (limit, accepted) in [(peak, true), (peak - 1, false)] {
+            let mut ledger = Ledger::new(limit);
+            let result = super::super::parse_yaml_bytes_scratch(
+                path,
+                body.as_bytes(),
+                &super::super::YamlLimits::SHARED,
+                &mut ledger,
+            )
+            .await;
+            assert_eq!(result.is_ok(), accepted);
+            if let Ok(again) = result {
+                assert_eq!(again, value);
+                assert_eq!(ledger.peak(), peak);
+            } else {
+                assert_eq!(ledger.refused_at(), Some(Term::Scalar));
+            }
+            assert_eq!(ledger.live_of(Term::Output), 0);
+        }
+    }
+
+    #[test]
     fn both_correction_passes_admit_directives_before_later_events() {
         let body = "%TAG !e! tag:example.com,2000:\n---\nk: 'a\u{2028}b'\n";
         // Invoke measuring and building passes independently, without a long prefix or any tag uses.
@@ -1398,6 +1558,7 @@ mod tests {
                 64,
                 &mut ledger,
                 building.then_some(&mut output),
+                Spelling::Escaped,
             );
             assert_eq!(result.unwrap_err().rule, "directive");
             assert!(output.is_empty());
@@ -1419,7 +1580,7 @@ mod output_custody_tests {
         let view = prepared.parser_text().len();
         assert_ne!(view, text.len());
         assert_eq!(ledger.live_of(Term::Output), 37 + view);
-        let out = correct(&prepared, 64, &mut ledger).unwrap();
+        let out = correct(&prepared, text.len(), 64, &mut ledger).unwrap();
         assert_eq!(ledger.live_of(Term::Output), 37 + view + out.capacity());
         assert_eq!(ledger.peak_of(Term::Output), 37 + view + out.capacity());
         drop(out);

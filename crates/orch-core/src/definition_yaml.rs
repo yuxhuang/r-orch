@@ -1293,7 +1293,8 @@ async fn parse_yaml_bytes_scratch_inner(
     }
     // One owned copy, with raw NEL read as the LF libyaml reads it as and a raw LS or PS read as
     // libyaml reads it, or refused ([`line_separators`]). The size limit above was checked on the
-    // bytes as they arrived; nothing below sees the NEL, the LS or the PS.
+    // bytes as they arrived. The private corrected spelling preserves their decoded semantics;
+    // a compact spelling may retain LS/PS as literal data for the safe parser.
     let text = std::str::from_utf8(content).map_err(|err| {
         Error::io(
             format!("read {}", path.display()),

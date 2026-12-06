@@ -107,6 +107,15 @@ the allowance above, with no headroom added. A limit that a caller sets explicit
 without this headroom. The allowance is separate from the constructed-value budgets and is not a
 whole-process RAM limit.
 
+The final parser is always reserved for the length of the private text it actually reads. When
+escaping a corrected scalar would make that reservation exceed the default allowance, the reader
+first measures a more compact spelling. Printable values without folding characters can use single
+quotes, doubling embedded apostrophes. In this private spelling the pinned parser reads LS and PS as
+literal data; their whitespace and folding semantics have already been corrected. Other values keep
+the escaped spelling. This choice uses the original source length and the default formula, independently
+of a caller's explicit limit. Both measuring passes and the building pass use the same charged workspace;
+explicit limits still refuse before any allocation that would exceed them.
+
 ### Writer output can still be refused
 
 Three measured string shapes written by `write_yaml` produce block scalars with a raw separator
