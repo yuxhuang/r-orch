@@ -682,6 +682,10 @@ const BOM_FIRST_LINE_REFUSED: &[(&str, &str)] = &[
         "one column in, second at column 1",
         concat!("\u{feff}", " a: 1\n b: 2\n"),
     ),
+    (
+        "quoted value continued one column in, then a sibling at column 0",
+        concat!("\u{feff}", "k: \"a\n b\"\nj: 1\n"),
+    ),
 ];
 
 /// The same marks that 1.0 reads, because the mark is not what stops the document: a single
@@ -723,6 +727,33 @@ const BOM_FIRST_LINE_ACCEPTED: &[(&str, &str)] = &[
     (
         "the second line at the first line's column",
         concat!("\u{feff}", " a: 1\n  b: 2\n"),
+    ),
+    // libyaml reads a quoted value's continuation line wherever it begins, so the one column the
+    // mark gives the first line's key is no reason for the parser to refuse a line at that
+    // column.
+    (
+        "double-quoted value, continued one column in",
+        concat!("\u{feff}", "k: \"a\n b\"\n"),
+    ),
+    (
+        "single-quoted value, continued one column in",
+        concat!("\u{feff}", "k: 'a\n b'\n"),
+    ),
+    (
+        "quoted value with a document marker one column in",
+        concat!("\u{feff}", "'k': \"a\\n\n ---\\N\n     \\_\"\n"),
+    ),
+    (
+        "quoted value, continued one column in, CRLF",
+        concat!("\u{feff}", "k: \"a\r\n b\r\n  c\"\r\n"),
+    ),
+    (
+        "quoted value on its own line, continued one column in",
+        concat!("\u{feff}", "k:\n  \"a\n b\"\n"),
+    ),
+    (
+        "key one column in, quoted value continued at the key's column",
+        concat!("\u{feff}", "  k: \"a\n   b\"\n"),
     ),
     (
         "CRLF, mark alone",

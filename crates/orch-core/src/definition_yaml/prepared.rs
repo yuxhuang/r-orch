@@ -61,6 +61,9 @@ pub struct Prepared<'t> {
     deferred_correction: bool,
     /// Why [`super::prepare_text`] refused the text, if it did. A refused text is never parsed.
     fault: Option<&'static str>,
+    /// The canonical text begins with the one space that stands for a leading byte-order mark's
+    /// column, so its first line's block collection is one column in where the source's is not.
+    shifted: bool,
 }
 
 impl<'t> Prepared<'t> {
@@ -72,7 +75,13 @@ impl<'t> Prepared<'t> {
             scratch: 0,
             deferred_correction: false,
             fault: None,
+            shifted: false,
         }
+    }
+
+    pub(super) fn with_shift(mut self, shifted: bool) -> Self {
+        self.shifted = shifted;
+        self
     }
 
     /// `text` as [`super::prepare_text`] leaves it, with no E50 view and no ledger: for the
@@ -150,6 +159,7 @@ impl<'t> Prepared<'t> {
             scratch: self.scratch,
             deferred_correction: self.deferred_correction,
             fault: self.fault,
+            shifted: self.shifted,
         })
     }
 
@@ -217,7 +227,7 @@ impl<'t> Prepared<'t> {
         &self,
         policy: bool,
     ) -> Events<'_, impl Iterator<Item = Result<(Event<'_>, Span), ScanError>>> {
-        let mut locator = Locator::new(self.canonical());
+        let mut locator = Locator::new(self.canonical(), self.shifted);
         let next = if self.regions == 0 {
             None
         } else {
@@ -267,7 +277,7 @@ impl Prepared<'_> {
         Prefix {
             parser: Parser::new_from_str(self.canonical()),
             names: AnchorNames::new(self.canonical()),
-            locator: Locator::new(self.canonical()),
+            locator: Locator::new(self.canonical(), self.shifted),
             done: false,
         }
     }
@@ -371,6 +381,10 @@ struct Region {
     start: Position,
     end: Position,
     single: bool,
+    /// The last column at which a continuation line's first character is repaired away: 0, as
+    /// the parser needs for a key at column 0, or the key's column where the shift put it one
+    /// column in and libyaml did not.
+    edge: usize,
 }
 
 fn blank(c: char) -> bool {
@@ -395,9 +409,14 @@ struct Locator<'t> {
     indent: usize,
     line_start: bool,
     key_col: Option<usize>,
+    /// The text begins with the space that stands for a leading mark ([`Prepared::shifted`]).
+    shifted: bool,
+    /// The column up to which a quoted value's continuation line is repaired: 0, or the first
+    /// line's key column in a shifted text.
+    edge: usize,
 }
 impl<'t> Locator<'t> {
-    fn new(text: &'t str) -> Self {
+    fn new(text: &'t str, shifted: bool) -> Self {
         Self {
             text,
             pos: Position::default(),
@@ -407,6 +426,8 @@ impl<'t> Locator<'t> {
             indent: 0,
             line_start: true,
             key_col: None,
+            shifted,
+            edge: 0,
         }
     }
     fn rest(&self) -> &'t str {
@@ -442,16 +463,20 @@ impl<'t> Locator<'t> {
             }
         }
     }
-    fn quoted(&mut self, single: bool) -> Option<(Position, bool, bool)> {
+    fn quoted(&mut self, single: bool, edge: usize) -> Option<(Position, bool, bool)> {
         self.bump();
         let mut zero = false;
         let mut valid = true;
         let mut legacy_zero = false;
+        // Whether only spaces stand between the start of this line and `c`, on a line that
+        // continues the scalar. A tab is not one: a line that begins with a tab is read as it is.
+        let mut lead = false;
         loop {
             let c = self.peek()?;
-            if self.pos.col == 0 && !blank(c) && !br(c) {
+            if !blank(c) && !br(c) && (self.pos.col == 0 || (lead && self.pos.col <= edge)) {
                 zero = true;
             }
+            lead = br(c) || (lead && c == ' ');
             if legacy_zero
                 && (self.rest().starts_with("---") || self.rest().starts_with("..."))
                 && boundary(self.rest().chars().nth(3))
@@ -473,6 +498,7 @@ impl<'t> Locator<'t> {
                 self.bump();
                 let escaped = self.bump()?;
                 legacy_zero = br(escaped);
+                lead = br(escaped);
                 if matches!(escaped, '\u{2028}' | '\u{2029}') {
                     valid = false;
                 }
@@ -641,7 +667,8 @@ impl Locator<'_> {
                     let start = self.pos;
                     let single = c == '\'';
                     let eligible = self.value && self.flow == 0 && start.col >= 1;
-                    let scanned = self.quoted(single);
+                    let edge = self.edge;
+                    let scanned = self.quoted(single, edge);
                     self.node = false;
                     self.value = false;
                     let Some((end, zero, valid)) = scanned else {
@@ -649,7 +676,12 @@ impl Locator<'_> {
                     };
                     let colon = self.rest().trim_start_matches(blank).starts_with(':');
                     if eligible && zero && valid && !colon {
-                        return Scan::Region(Region { start, end, single });
+                        return Scan::Region(Region {
+                            start,
+                            end,
+                            single,
+                            edge,
+                        });
                     }
                 }
                 '[' | '{' => {
@@ -675,6 +707,14 @@ impl Locator<'_> {
                 ':' if self.flow > 0 || boundary(self.rest().chars().nth(1)) => {
                     if self.flow == 0 {
                         self.indent = self.key_col.take().unwrap_or(self.indent);
+                        // A shifted first line puts its key one column in where the source's is
+                        // not: the parser then refuses a continuation line at that column that
+                        // libyaml reads, as it refuses one at column 0 under a key at column 0.
+                        self.edge = if self.shifted && self.pos.line == 0 {
+                            self.indent
+                        } else {
+                            0
+                        };
                     }
                     self.bump();
                     self.node = true;
@@ -779,7 +819,7 @@ fn render(text: &str, r: Region, mut put: impl FnMut(char, Position)) -> Positio
         }
         let is_close_line = end.byte == r.end.byte;
         let has_content = first_content.byte < end.byte;
-        if (has_content && first_content.col > 0) || (!has_content && tab) {
+        if (has_content && first_content.col > r.edge) || (!has_content && tab) {
             let mut p = break_at;
             while p.byte < first_content.byte {
                 let c = text[p.byte..]
@@ -825,7 +865,7 @@ fn render(text: &str, r: Region, mut put: impl FnMut(char, Position)) -> Positio
 pub(super) fn text_prepared<'t>(
     canonical: Cow<'t, str>,
     ledger: &mut Ledger,
-) -> Result<(Cow<'t, str>, Option<&'static str>), BudgetRefusal> {
+) -> Result<(Cow<'t, str>, Option<&'static str>, bool), BudgetRefusal> {
     let held = match &canonical {
         Cow::Owned(copy) => copy.capacity(),
         Cow::Borrowed(_) => 0,
@@ -840,10 +880,11 @@ pub(super) fn text_prepared<'t>(
         0
     };
     ledger.charge(Term::Canonical, bound)?;
+    let marked = canonical.starts_with('\u{feff}');
     Ok(match super::prepare_text(&canonical) {
         Err(reason) => {
             ledger.release(Term::Canonical, bound);
-            (canonical, Some(reason))
+            (canonical, Some(reason), false)
         }
         Ok(Cow::Borrowed(kept)) => {
             // Borrowed is the text itself, or what follows a leading mark that a first-line
@@ -858,12 +899,13 @@ pub(super) fn text_prepared<'t>(
                     Cow::Owned(text)
                 }
             };
-            (text, None)
+            (text, None, false)
         }
         Ok(Cow::Owned(copy)) => {
             ledger.hold(Term::Canonical, held + copy.capacity())?;
             ledger.release(Term::Canonical, held);
-            (Cow::Owned(copy), None)
+            // A copy of a text with a leading mark is the one that puts a space in its place.
+            (Cow::Owned(copy), None, marked)
         }
     })
 }
@@ -873,14 +915,14 @@ pub(super) fn prepare<'t>(
     canonical: Cow<'t, str>,
     ledger: &mut Ledger,
 ) -> Result<Prepared<'t>, BudgetRefusal> {
-    let (canonical, fault) = text_prepared(canonical, ledger)?;
+    let (canonical, fault, shifted) = text_prepared(canonical, ledger)?;
     if let Some(reason) = fault {
         return Ok(Prepared::refused(canonical, reason));
     }
     let mut length = canonical.len();
     let mut regions = 0;
     let mut scratch = 0;
-    for r in Locator::new(&canonical) {
+    for r in Locator::new(&canonical, shifted) {
         let window =
             separators::window(&canonical, r.start.byte, r.end.byte).ok_or_else(mismatch_budget)?;
         let bytes = separators::scalar_bytes(window.len(), true);
@@ -896,7 +938,7 @@ pub(super) fn prepare<'t>(
         regions += 1;
     }
     if regions == 0 {
-        return Ok(Prepared::identity(canonical));
+        return Ok(Prepared::identity(canonical).with_shift(shifted));
     }
     if length > canonical.len() {
         return Err(mismatch_budget());
@@ -904,7 +946,7 @@ pub(super) fn prepare<'t>(
     ledger.charge(Term::Output, length)?;
     let mut view = String::with_capacity(length);
     let mut copied = 0;
-    for r in Locator::new(&canonical) {
+    for r in Locator::new(&canonical, shifted) {
         view.push_str(&canonical[copied..r.start.byte]);
         render(&canonical, r, |c, _| view.push(c));
         copied = r.end.byte;
@@ -920,6 +962,7 @@ pub(super) fn prepare<'t>(
         scratch,
         deferred_correction: false,
         fault: None,
+        shifted,
     })
 }
 fn mismatch_budget() -> BudgetRefusal {

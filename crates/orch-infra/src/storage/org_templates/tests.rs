@@ -1114,6 +1114,89 @@ async fn e53_organization_preserves_the_raw_separator_policy_cause() {
     assert_eq!(read.peak(), 0);
 }
 
+/// A leading mark is one column of the first line (E63), so a first line that opens a block
+/// collection which goes on at column 0 fails to parse in the preliminary walk, as it does in 1.0.
+/// The refusal of the document's raw LS or PS is the one it gives without the mark's column
+/// (E54, E62): this walk reports what the same text reports without the mark, whichever refusal
+/// that is, and keeps its bare named refusal where the parse fails without the column too.
+#[tokio::test]
+async fn a_leading_mark_does_not_change_which_raw_separator_refusal_the_walk_names() {
+    use orch_core::definition_yaml::{
+        BudgetRefusal, SEPARATOR_REFUSAL, SeparatorLedger, SeparatorTerm,
+    };
+    let path = Path::new("doc.yml");
+    let refused = |text: &str| {
+        let text = text.to_owned();
+        async move {
+            let mut walk = SeparatorLedger::for_source(text.len());
+            let mut read = SeparatorLedger::for_source(text.len());
+            let error = parse_document_scratch(path, text.as_bytes(), &mut walk, &mut read)
+                .await
+                .unwrap_err();
+            assert_eq!(walk.live_of(SeparatorTerm::Parser), 0, "{text:?}");
+            assert_eq!(walk.live_of(SeparatorTerm::Canonical), 0, "{text:?}");
+            // The second walk charges the caller's bytes once, not on top of the first's.
+            assert_eq!(walk.live_of(SeparatorTerm::Source), text.len(), "{text:?}");
+            error
+        }
+    };
+    // The shared read refuses the raw PS by name, with the structured cause.
+    let marked = refused("\u{feff}k0: a\u{2029}b\nk1: c\n").await;
+    let Error::Serde {
+        context, source, ..
+    } = &marked
+    else {
+        panic!("expected the structured separator refusal, got {marked:?}");
+    };
+    assert_eq!(
+        source.downcast_ref::<BudgetRefusal>(),
+        Some(&BudgetRefusal {
+            rule: "line_break",
+            limit: 0,
+            observed: 1
+        })
+    );
+    assert_eq!(
+        context,
+        &format!("doc.yml: {SEPARATOR_REFUSAL}: line_break: limit 0, observed at least 1")
+    );
+    // A policy fault ahead of that refusal is named as it is without the mark (E62).
+    for (marked, bare) in [
+        (
+            "\u{feff}k0: &x a\u{2029}b\nk1: &x c\n",
+            "k0: &x a\u{2029}b\nk1: &x c\n",
+        ),
+        (
+            "\u{feff}k0: a\u{2029}b\nk1: !!str c\n",
+            "k0: a\u{2029}b\nk1: !!str c\n",
+        ),
+    ] {
+        assert_eq!(
+            refused(marked).await.to_string(),
+            refused(bare).await.to_string(),
+            "{marked:?}"
+        );
+    }
+    let repeated = refused("\u{feff}k0: &x a\u{2029}b\nk1: &x c\n").await;
+    assert!(
+        repeated.to_string().contains("more than once"),
+        "{repeated}"
+    );
+    // A parse that fails without the column too keeps the bare named refusal.
+    let broken = refused("\u{feff}k0: a\u{2029}b\n*x\n").await;
+    assert_eq!(
+        broken.to_string(),
+        refused("k0: a\u{2029}b\n*x\n").await.to_string()
+    );
+    assert!(
+        matches!(&broken, Error::Domain(_)) && broken.to_string().contains(SEPARATOR_REFUSAL),
+        "{broken:?}"
+    );
+    // Without a raw LS or PS the mark's own refusal stands, as 1.0 gives it.
+    let plain = refused("\u{feff}k0: a\nk1: c\n").await;
+    assert!(!plain.to_string().contains(SEPARATOR_REFUSAL), "{plain}");
+}
+
 #[tokio::test]
 async fn e51_organization_checks_policy_in_the_preliminary_pass_and_releases_view() {
     use orch_core::definition_yaml::{SeparatorLedger, SeparatorTerm};
