@@ -1060,10 +1060,26 @@ fn shapes() -> Vec<Shape> {
     ));
 
     // ---- BOM -------------------------------------------------------------------------------
-    v.push(accepted(
+    // libyaml does not drop a leading mark: it counts it as one column of the first line (E63).
+    // A block mapping that opens on that line therefore goes on at column 0 and is refused; a
+    // mark alone on its line, or before a comment line, leaves the document untouched.
+    v.push(refused(
         format!("\u{feff}{BASE}"),
-        "one BOM at the start is skipped",
+        "one BOM before a block mapping that opens on the same line",
+    ));
+    v.push(accepted(
+        format!("\u{feff}\n{BASE}"),
+        "one BOM alone on the first line is skipped",
         base_json(),
+    ));
+    v.push(accepted(
+        format!("\u{feff}# c\n{BASE}"),
+        "one BOM before a comment line is skipped",
+        base_json(),
+    ));
+    v.push(refused(
+        format!("\u{feff}---\n{BASE}"),
+        "a document-start marker after a BOM is not at column 0",
     ));
     v.push(refused(
         format!("\u{feff}\u{feff}{BASE}"),
@@ -1159,8 +1175,8 @@ async fn line_endings_change_neither_the_value_nor_the_outcome_on_any_reader() {
 
 #[tokio::test]
 async fn a_bom_counts_toward_the_source_byte_limit_on_the_injected_limit() {
-    // "a: 1\n" is 5 bytes; with a BOM it is 8. The BOM is skipped for reading and counted
-    // for size.
+    // "a: 1\n" is 5 bytes; with a BOM it is 8. The BOM takes one column of the first line
+    // (a one-line mapping still reads) and is counted for size.
     let doc = "\u{feff}a: 1\n".as_bytes();
     assert_eq!(doc.len(), 8);
     let mut l = YamlLimits::SHARED;
@@ -1298,7 +1314,12 @@ async fn e50_scalar_bom_matrix_matches_libyaml_on_all_applicable_readers() {
 #[tokio::test]
 async fn e50_bom_controls_retain_signed_exceptions_and_libyaml_values() {
     let mut controls = vec![
-        ("one-leading", format!("\u{feff}{BASE}"), "equal"),
+        // The mark is one column of the first line, so a block mapping that opens there and
+        // goes on at column 0 is refused by libyaml, read as written, and by every reader (E63).
+        ("one-leading", format!("\u{feff}{BASE}"), "refuse"),
+        ("own-line", format!("\u{feff}\n{BASE}"), "equal"),
+        ("before-comment", format!("\u{feff}# c\n{BASE}"), "equal"),
+        ("before-docstart", format!("\u{feff}---\n{BASE}"), "refuse"),
         (
             "second-leading",
             format!("\u{feff}\u{feff}{BASE}"),
@@ -1368,14 +1389,20 @@ async fn e50_bom_controls_retain_signed_exceptions_and_libyaml_values() {
     let mut failures = Vec::new();
     let mut residuals = 0;
     for (name, doc, policy) in &controls {
-        // The raw leading-BOM serde wrapper has a known second-document artefact;
-        // all signed readers strip one mark. Keep its raw outcome in the row too.
-        let raw_oracle = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(doc);
-        let oracle = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(
-            doc.strip_prefix('\u{feff}').unwrap_or(doc),
-        )
-        .map(|v| serde_json::to_value(v).unwrap())
-        .map_err(|e| e.to_string());
+        // libyaml reads the original bytes: a leading mark is one column of the first line and
+        // is not deleted before the comparison (deleting it reads another document).
+        let oracle = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(doc)
+            .map(|v| serde_json::to_value(v).unwrap())
+            .map_err(|e| e.to_string());
+        if doc.starts_with('\u{feff}') && *policy == "refuse" {
+            // The refusals are libyaml's own on the original bytes, not only the readers' policy.
+            if !name.starts_with("E37-") {
+                assert!(
+                    oracle.is_err(),
+                    "{name}: libyaml on the original bytes: {oracle:?}"
+                );
+            }
+        }
         let mut outcomes = Vec::new();
         for reader in Reader::ALL {
             let got = read(reader, doc.as_bytes(), Kind::Task, "tsk_a.yml").await;
@@ -1436,11 +1463,11 @@ async fn e50_bom_controls_retain_signed_exceptions_and_libyaml_values() {
             outcomes.push(format!("{}={got:?}", reader.name()));
         }
         println!(
-            "E50-control {name} policy={policy} source={doc:?} raw-libyaml={raw_oracle:?} signed-normalized-libyaml={oracle:?} {}",
+            "E50-control {name} policy={policy} source={doc:?} libyaml-original-bytes={oracle:?} {}",
             outcomes.join(" ")
         );
     }
-    assert_eq!(controls.len(), 41);
+    assert_eq!(controls.len(), 44);
     assert_eq!(
         residuals, 24,
         "six repaired value placements across four readers"
