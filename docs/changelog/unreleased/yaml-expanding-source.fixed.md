@@ -1,1 +1,1 @@
-Preserve YAML source-limit admission when correcting a large quoted line-separator value by selecting a compact private spelling within the existing memory allowance.
+Preserve YAML source-limit admission when correcting large line-separator values, including tabs, retained newlines and BOM content, within the existing memory allowance.

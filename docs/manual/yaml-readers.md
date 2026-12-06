@@ -111,10 +111,14 @@ The final parser is always reserved for the length of the private text it actual
 escaping a corrected scalar would make that reservation exceed the default allowance, the reader
 first measures a more compact spelling. Printable values without folding characters can use single
 quotes, doubling embedded apostrophes. In this private spelling the pinned parser reads LS and PS as
-literal data; their whitespace and folding semantics have already been corrected. Other values keep
-the escaped spelling. This choice uses the original source length and the default formula, independently
-of a caller's explicit limit. Both measuring passes and the building pass use the same charged workspace;
-explicit limits still refuse before any allocation that would exceed them.
+literal data; their whitespace and folding semantics have already been corrected. If neither spelling
+fits, the reader retains the nonexpanding parser view and supplies the corrected scalar value after
+its event passes policy checks. This also preserves values containing tabs, retained newlines or BOM
+characters. The complete source is validated before this mode is selected. Its reusable scalar workspace
+is reserved before opening the event stream; no corrected-value list or expanded parser text is retained.
+Selection uses the original source length and default formula, independently of a caller's explicit limit.
+Measuring, building and event correction keep actual-view charges unconditional; explicit limits still
+refuse before any allocation that would exceed them.
 
 ### Writer output can still be refused
 

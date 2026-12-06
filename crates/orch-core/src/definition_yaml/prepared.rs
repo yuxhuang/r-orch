@@ -57,6 +57,8 @@ pub struct Prepared<'t> {
     view: Option<String>,
     regions: usize,
     scratch: usize,
+    /// Full correction already validated this source; replay scalar emulation after policy.
+    deferred_correction: bool,
     /// Why [`super::prepare_text`] refused the text, if it did. A refused text is never parsed.
     fault: Option<&'static str>,
 }
@@ -68,6 +70,7 @@ impl<'t> Prepared<'t> {
             view: None,
             regions: 0,
             scratch: 0,
+            deferred_correction: false,
             fault: None,
         }
     }
@@ -145,8 +148,14 @@ impl<'t> Prepared<'t> {
             view: self.view,
             regions: self.regions,
             scratch: self.scratch,
+            deferred_correction: self.deferred_correction,
             fault: self.fault,
         })
+    }
+
+    pub(super) fn with_deferred_correction(mut self) -> Self {
+        self.deferred_correction = true;
+        self
     }
 
     /// Reserve before making a parser or emulating any scalar. A single reserved scalar
@@ -157,6 +166,16 @@ impl<'t> Prepared<'t> {
             Term::Parser,
             separators::parser_bytes(self.parser_text().len()),
         )?;
+        if self.deferred_correction {
+            // Each replay drops the dependency's scalar before emulating it. The
+            // window lies inside canonical. Exact-sized values handed off from
+            // earlier, disjoint spans plus this scan/shrink fit the worst full-
+            // canonical scratch bound; reserve it before opening the stream.
+            ledger.hold(
+                Term::Scalar,
+                separators::scalar_bytes(self.canonical.len(), true),
+            )?;
+        }
         if self.regions != 0 {
             ledger.hold(Term::Frames, separators::FRAMES_MAX.div_ceil(4))?;
             ledger.hold(Term::Scalar, self.scratch.max(ledger.live_of(Term::Scalar)))?;
@@ -171,13 +190,22 @@ impl<'t> Prepared<'t> {
     pub fn checked_events(
         &self,
     ) -> impl Iterator<Item = Result<(Event<'_>, Span, bool), EventError>> {
-        self.event_stream(true)
+        separators::correct_events(
+            self.canonical(),
+            self.deferred_correction,
+            self.event_stream(true),
+        )
     }
 
     /// Projection-only events, retaining the original parser diagnostic interface.
     /// Readers must use checked_events(), whose policy precedes repair decoding.
     pub fn events(&self) -> impl Iterator<Item = Result<(Event<'_>, Span, bool), ScanError>> {
-        self.event_stream(false).map(|item| {
+        separators::correct_events(
+            self.canonical(),
+            self.deferred_correction,
+            self.event_stream(false),
+        )
+        .map(|item| {
             item.map_err(|error| match error {
                 EventError::Parser(error) => error,
                 EventError::Policy(_) => unreachable!("no policy in projection-only tests"),
@@ -890,6 +918,7 @@ pub(super) fn prepare<'t>(
         view: Some(view),
         regions,
         scratch,
+        deferred_correction: false,
         fault: None,
     })
 }
