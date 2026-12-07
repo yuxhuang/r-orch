@@ -54,7 +54,7 @@ fn only_declared_listed_attachments_get_exact_t11_references() {
     let root = tempfile::tempdir().unwrap();
     source(root.path());
     run(root.path(), &["--dry-run"], 0);
-    run(root.path(), &[], 1);
+    run(root.path(), &[], 0);
     let before = observe(root.path());
     let rows = before["task_attachments"].as_array().unwrap();
     assert_eq!(
@@ -70,7 +70,7 @@ fn only_declared_listed_attachments_get_exact_t11_references() {
     );
     assert_eq!(before["leases"], json!([]));
     assert_eq!(before["intents"], json!([]));
-    run(root.path(), &["--resume"], 1);
+    run(root.path(), &["--resume"], 0);
     assert_eq!(observe(root.path()), before);
 }
 
@@ -78,7 +78,7 @@ fn only_declared_listed_attachments_get_exact_t11_references() {
 fn first_t11_consumer_reads_exact_binary_attachment() {
     let root = tempfile::tempdir().unwrap();
     source(root.path());
-    run(root.path(), &[], 1);
+    run(root.path(), &[], 0);
     let db = fs::read_dir(root.path().join("data"))
         .unwrap()
         .map(|e| e.unwrap().path().join("orch.db"))
@@ -136,7 +136,7 @@ fn attachment_corruption_refuses_replay_before_new_native_rows() {
     ] {
         let root = tempfile::tempdir().unwrap();
         source(root.path());
-        run(root.path(), &[], 1);
+        super::legacy_runs::unfinished(root.path(), &[]);
         let db = fs::read_dir(root.path().join("data"))
             .unwrap()
             .map(|e| e.unwrap().path().join("orch.db"))
@@ -170,7 +170,7 @@ fn attachment_checkpoint_failure_rolls_back_only_pending_attachment_and_resumes(
     let path = base.join("attachments/attached/bytes.bin");
     let bytes = fs::read(&path).unwrap();
     fs::remove_file(&path).unwrap();
-    run(root.path(), &[], 1);
+    super::legacy_runs::unfinished(root.path(), &[]);
     let db = fs::read_dir(root.path().join("data"))
         .unwrap()
         .map(|e| e.unwrap().path().join("orch.db"))
@@ -194,11 +194,11 @@ fn attachment_checkpoint_failure_rolls_back_only_pending_attachment_and_resumes(
     assert_eq!(before["blobs"].as_array().unwrap().len(), 1);
     let output = Command::new("python3").env_clear().args(["-I", "-c", "import sqlite3,sys;c=sqlite3.connect(sys.argv[1]);c.execute('DROP TRIGGER fail_attachment');c.commit()"]).arg(&db).output().unwrap();
     assert!(output.status.success());
-    run(root.path(), &["--resume"], 1);
+    run(root.path(), &["--resume"], 0);
     let after = observe(root.path());
     assert_eq!(after["task_attachments"].as_array().unwrap().len(), 2);
     assert_eq!(after["blobs"].as_array().unwrap().len(), 2);
-    run(root.path(), &["--resume"], 1);
+    run(root.path(), &["--resume"], 0);
     assert_eq!(observe(root.path()), after);
 }
 
@@ -211,7 +211,7 @@ fn attachment_mutation_budget_rejects_trigger_amplification() {
         .join("source/.orchestry/attachments/attached/bytes.bin");
     let bytes = fs::read(&path).unwrap();
     fs::remove_file(&path).unwrap();
-    run(root.path(), &[], 1);
+    super::legacy_runs::unfinished(root.path(), &[]);
     let db = fs::read_dir(root.path().join("data"))
         .unwrap()
         .map(|e| e.unwrap().path().join("orch.db"))
@@ -230,7 +230,7 @@ fn attachment_mutation_budget_rejects_trigger_amplification() {
     assert_eq!(partial["blobs"], json!([]));
     let output=Command::new("python3").env_clear().args(["-I","-c","import sqlite3,sys;c=sqlite3.connect(sys.argv[1]);assert c.execute('select count(*) from amplification').fetchone()[0]==0;c.execute('drop trigger amplify');c.commit()"]).arg(&db).output().unwrap();
     assert!(output.status.success());
-    run(root.path(), &["--resume"], 1);
+    run(root.path(), &["--resume"], 0);
     assert_eq!(
         observe(root.path())["task_attachments"]
             .as_array()
@@ -268,11 +268,11 @@ fn many_attachments_of_one_task_import_whatever_order_the_task_declares_them() {
         .unwrap();
     }
     run(root.path(), &["--dry-run"], 0);
-    run(root.path(), &[], 1);
+    run(root.path(), &[], 0);
     let before = observe(root.path());
     let rows = before["task_attachments"].as_array().unwrap();
     assert_eq!(rows.len(), 40);
     assert!(rows.iter().all(|row| row[1] == "many"));
-    run(root.path(), &["--resume"], 1);
+    run(root.path(), &["--resume"], 0);
     assert_eq!(observe(root.path()), before);
 }

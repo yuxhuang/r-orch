@@ -1,4 +1,4 @@
-//! Issue 146: synthetic reader decisions through the unfinished native caller.
+//! Issue 146: synthetic reader decisions through the native importer.
 #![cfg(target_os = "linux")]
 
 use serde_json::{Value, json};
@@ -49,7 +49,61 @@ fn run(root: &Path, args: &[&str], exit: i32) -> Value {
     assert!(output.stderr.is_empty(), "{output:?}");
     let value: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(value["exit_code"], exit);
+    if exit == 0 {
+        assert_eq!(value["unfinished"], false);
+    }
     value
+}
+
+// Stop the real importer at its final transaction. All retained rows and the
+// unfinished marker are produced by the importer, including its source baseline.
+// This fixture deliberately does not manufacture a completed import then erase it.
+fn unfinished(root: &Path, args: &[&str]) -> Value {
+    let destination = root
+        .join("data")
+        .join(orch_infra::data_dir::paths::default_name(&root.join("source")).unwrap());
+    unfinished_at(root, &destination, || {
+        let mut arguments = args.to_vec();
+        arguments.push("--resume");
+        run(root, &arguments, 1)
+    })
+}
+
+fn unfinished_at(root: &Path, destination: &Path, import: impl FnOnce() -> Value) -> Value {
+    let destination = destination.to_owned();
+    std::thread::spawn(move || {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            use orch_infra::data_dir::{DataDir, Holder, LockKind};
+            use orch_infra::sqlite::{SqliteStorage, StorageOptions};
+            use std::os::unix::fs::PermissionsExt;
+            let data_home = destination.parent().unwrap();
+            fs::create_dir_all(data_home).unwrap();
+            fs::set_permissions(data_home, fs::Permissions::from_mode(0o700)).unwrap();
+            let data = std::sync::Arc::new(DataDir::acquire(&destination, &Holder {
+                kind: LockKind::Import,
+                pid: std::process::id(),
+                started_at: "synthetic".into(),
+                binary_version: "test".into(),
+                executable: "unfinished import fixture".into(),
+            }).unwrap());
+            SqliteStorage::open(data, StorageOptions::default()).unwrap().close().await.unwrap();
+            destination.join("orch.db")
+        })
+    }).join().map(|database| {
+        let sql = |statement: &str| {
+            let output = Command::new("/usr/bin/python3").env_clear()
+                .env("HOME", root.join("home")).env("TMPDIR", root)
+                .args(["-I", "-c", "import sqlite3,sys;c=sqlite3.connect(sys.argv[1]);c.executescript(sys.argv[2]);c.commit()"])
+                .arg(&database).arg(statement).output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+        };
+        sql("CREATE TRIGGER hold_import_completion BEFORE DELETE ON daemon_config WHEN OLD.key LIKE 'import:%' BEGIN SELECT RAISE(ABORT,'synthetic completion interruption'); END");
+        let result = import();
+        assert_eq!(result["unfinished"], true, "{result}");
+        assert_eq!(result["detail"], "completion transaction did not confirm success; retry with --resume", "fixture must reach the final transaction");
+        sql("DROP TRIGGER hold_import_completion");
+        result
+    }).unwrap()
 }
 
 // Same observer contract as import_offline: observe file bytes and enumerate
@@ -310,9 +364,20 @@ fn repeated_snapshots_preserve_stale_directory_access_time() {
     }
 }
 
+// Publishing the pointer changes the project directory's size and times.
+// Its identity, permissions and every pre-existing entry must remain unchanged.
+fn assert_completed_source(mut actual: Snapshot, expected: &Snapshot) {
+    assert!(actual.remove(Path::new(".orch-project")).is_some());
+    let mut expected = expected.clone();
+    let actual_root = actual.remove(Path::new("")).unwrap();
+    let expected_root = expected.remove(Path::new("")).unwrap();
+    assert_eq!(&actual_root.1[..6], &expected_root.1[..6]);
+    assert_eq!(actual, expected);
+}
+
 fn refusal_parity(root: &Path, existing: bool) -> Value {
     let source = snapshot(&root.join("source"));
-    let destination = snapshot(&root.join("data"));
+    let destination = destination_snapshot(&root.join("data"));
     let mut report = None;
     let modes: &[&[&str]] = if existing {
         &[&["--resume", "--dry-run"], &["--resume"]]
@@ -324,11 +389,10 @@ fn refusal_parity(root: &Path, existing: bool) -> Value {
         assert_eq!(value["imported"], 0);
         assert_eq!(value["unfinished"], false);
         assert_snapshot_eq(snapshot(&root.join("source")), &source, "source", args);
-        assert_snapshot_eq(
-            snapshot(&root.join("data")),
+        assert_destination_eq(
+            destination_snapshot(&root.join("data")),
             &destination,
-            "destination",
-            args,
+            &root.join("data"),
         );
         if !existing {
             assert!(!root.join("data").exists());
@@ -345,7 +409,7 @@ fn refusal_parity(root: &Path, existing: bool) -> Value {
 fn prepare(existing: bool) -> tempfile::TempDir {
     let root = fixture();
     if existing {
-        assert_eq!(run(root.path(), &[], 1)["imported"], FIXTURE_ROWS);
+        assert_eq!(unfinished(root.path(), &[])["imported"], FIXTURE_ROWS);
     }
     root
 }
@@ -422,7 +486,7 @@ fn c_v1_v7_v8_v14_defaults_and_explicit_caps_match_before_template_writes() {
         let before = snapshot(&root.path().join("source"));
         let dry = run(root.path(), &["--dry-run"], 0);
         assert!(!root.path().join("data").exists());
-        let write = run(root.path(), &[], 1);
+        let write = run(root.path(), &[], 0);
         assert_eq!(dry["preflight"], write["preflight"]);
         assert_eq!(dry["preflight"]["run_cap"], cap);
         assert_eq!(
@@ -431,8 +495,8 @@ fn c_v1_v7_v8_v14_defaults_and_explicit_caps_match_before_template_writes() {
         );
         assert_eq!(dry["preflight"]["refusals"]["listed"], json!([]));
         assert_eq!(write["imported"], FIXTURE_ROWS);
-        assert_eq!(write["unfinished"], true);
-        assert_eq!(snapshot(&root.path().join("source")), before);
+        assert_eq!(write["unfinished"], false);
+        assert_completed_source(snapshot(&root.path().join("source")), &before);
     }
 }
 
@@ -550,7 +614,7 @@ fn x_v1_to_v3_v8_to_v11_index_order_is_previewed_identically_before_template_wri
             let before = snapshot(&root.path().join("source"));
             let dry = run(root.path(), &["--dry-run"], 0);
             assert!(!root.path().join("data").exists());
-            let write = run(root.path(), &[], 1);
+            let write = run(root.path(), &[], 0);
             assert_eq!(dry["preflight"], write["preflight"]);
             let report = &dry["preflight"];
             let order: Vec<_> = report["order"]["listed"]
@@ -565,7 +629,7 @@ fn x_v1_to_v3_v8_to_v11_index_order_is_previewed_identically_before_template_wri
                 notes(report, "index_unreadable").count(),
                 usize::from(unreadable)
             );
-            assert_eq!(snapshot(&root.path().join("source")), before);
+            assert_completed_source(snapshot(&root.path().join("source")), &before);
             // Each populated family has exactly three native rows, in addition
             // to the default settings and the fixture template.
             assert_eq!(report["counts"][store], 3, "{store}: {report}");
@@ -605,11 +669,11 @@ fn r111_adjacent_blank_and_malformed_lines_form_one_gap_in_both_mode_reports() {
         );
         let before = snapshot(&root.path().join("source"));
         let dry = run(root.path(), &["--dry-run"], 0);
-        let write = run(root.path(), &[], 1);
+        let write = run(root.path(), &[], 0);
         assert_eq!(dry["preflight"], write["preflight"]);
         assert_eq!(dry["preflight"]["counts"]["run_events"], 2);
         assert_eq!(dry["preflight"]["counts"]["run_event_gaps"], 1);
-        assert_eq!(snapshot(&root.path().join("source")), before);
+        assert_completed_source(snapshot(&root.path().join("source")), &before);
     }
 }
 
@@ -713,7 +777,7 @@ fn terminal_index_open_error_is_io_and_never_an_unreadable_index() {
         // The snapshot cannot read the intentionally unreadable file. Keep the
         // metadata and inode separately, and use the kernel error as the input.
         let meta = fs::metadata(&index).unwrap();
-        let before = snapshot(&root.path().join("data"));
+        let before = destination_snapshot(&root.path().join("data"));
         let dry_args: &[&str] = if existing {
             &["--resume", "--dry-run"]
         } else {
@@ -721,18 +785,16 @@ fn terminal_index_open_error_is_io_and_never_an_unreadable_index() {
         };
         let write_args: &[&str] = if existing { &["--resume"] } else { &[] };
         let dry = run(root.path(), dry_args, 2);
-        assert_snapshot_eq(
-            snapshot(&root.path().join("data")),
+        assert_destination_eq(
+            destination_snapshot(&root.path().join("data")),
             &before,
-            "destination",
-            dry_args,
+            &root.path().join("data"),
         );
         let write = run(root.path(), write_args, 2);
-        assert_snapshot_eq(
-            snapshot(&root.path().join("data")),
+        assert_destination_eq(
+            destination_snapshot(&root.path().join("data")),
             &before,
-            "destination",
-            write_args,
+            &root.path().join("data"),
         );
         assert_eq!(dry["preflight"], write["preflight"]);
         assert_eq!(
@@ -760,7 +822,7 @@ fn dry_run_auto_policy_is_a_confirmation_preview_and_creates_nothing() {
         agent["config"]["approval_policy"] = json!("auto");
         put(root.path(), "agents/a.yml", agent.to_string());
         let source = snapshot(&root.path().join("source"));
-        let destination = snapshot(&root.path().join("data"));
+        let destination = destination_snapshot(&root.path().join("data"));
         let modes: &[&[&str]] = if existing {
             &[&["--resume", "--dry-run"], &["--resume"]]
         } else {
@@ -779,11 +841,10 @@ fn dry_run_auto_policy_is_a_confirmation_preview_and_creates_nothing() {
             "source",
             modes[0],
         );
-        assert_snapshot_eq(
-            snapshot(&root.path().join("data")),
+        assert_destination_eq(
+            destination_snapshot(&root.path().join("data")),
             &destination,
-            "destination",
-            modes[0],
+            &root.path().join("data"),
         );
 
         let write = run(root.path(), modes[1], 2);
@@ -802,11 +863,10 @@ fn dry_run_auto_policy_is_a_confirmation_preview_and_creates_nothing() {
             "source",
             modes[1],
         );
-        assert_snapshot_eq(
-            snapshot(&root.path().join("data")),
+        assert_destination_eq(
+            destination_snapshot(&root.path().join("data")),
             &destination,
-            "destination",
-            modes[1],
+            &root.path().join("data"),
         );
         if !existing {
             assert!(!root.path().join("data").exists());
@@ -866,16 +926,80 @@ fn issue_271_nested_opaque_comparison_survives_the_real_caller() {
         &["--dry-run"],
     );
     assert!(!root.path().join("data").exists());
-    let written = run(root.path(), &[], 1);
+    let written = run(root.path(), &[], 0);
     assert_eq!(dry["preflight"], written["preflight"]);
     assert_eq!(dry["preflight"]["counts"]["context"], 1);
     assert_eq!(notes(&dry["preflight"], "index_differs").count(), 0);
     assert_eq!(written["imported"], 1);
-    assert_eq!(written["unfinished"], true);
-    assert_snapshot_eq(
-        snapshot(&root.path().join("source")),
-        &before,
-        "source",
-        &[],
+    assert_eq!(written["unfinished"], false);
+    assert_completed_source(snapshot(&root.path().join("source")), &before);
+}
+
+// Only the computed destination's exact WAL/SHM may undergo SQLite housekeeping.
+// Read every table in one transaction, including committed WAL rows. Keep the
+// ordinary file snapshot intact until comparison so directory changes are
+// allowed only when one of these two entries was created or removed.
+fn destination_snapshot(root: &Path) -> (Snapshot, serde_json::Value) {
+    let name =
+        orch_infra::data_dir::paths::default_name(&root.parent().unwrap().join("source")).unwrap();
+    let db = root.join(name).join("orch.db");
+    let rows = if db.exists() {
+        let output = std::process::Command::new("/usr/bin/python3")
+            .env_clear()
+            .args(["-I", "-c", r#"
+import sqlite3,json,sys
+c=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True)
+c.execute('BEGIN')
+out={}
+for (name,) in c.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").fetchall():
+    quoted='"'+name.replace('"','""')+'"'
+    rows=[[{'blob':v.hex()} if isinstance(v,bytes) else v for v in row] for row in c.execute('SELECT * FROM '+quoted)]
+    out[name]=sorted(rows,key=lambda r:json.dumps(r,sort_keys=True))
+print(json.dumps(out,sort_keys=True))
+"#])
+            .arg(db).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice(&output.stdout).unwrap()
+    } else {
+        serde_json::Value::Null
+    };
+    (snapshot(root), rows)
+}
+
+#[track_caller]
+fn assert_destination_eq(
+    actual: (Snapshot, serde_json::Value),
+    expected: &(Snapshot, serde_json::Value),
+    root: &Path,
+) {
+    assert_eq!(actual.1, expected.1, "destination logical rows changed");
+    let mut actual = actual.0;
+    let mut expected = expected.0.clone();
+    let parent = std::path::PathBuf::from(
+        orch_infra::data_dir::paths::default_name(&root.parent().unwrap().join("source")).unwrap(),
     );
+    if expected.contains_key(&parent.join("orch.db")) {
+        let mut inventory_changed = false;
+        for name in ["orch.db-wal", "orch.db-shm"] {
+            let path = parent.join(name);
+            let a = actual.remove(&path);
+            let e = expected.remove(&path);
+            // Housekeeping never authorizes a symlink, directory or hard link.
+            for entry in [&a, &e].into_iter().flatten() {
+                assert_eq!(
+                    entry.1[2] & nix::libc::S_IFMT as i128,
+                    nix::libc::S_IFREG as i128
+                );
+                assert_eq!(entry.1[3], 1);
+            }
+            inventory_changed |= a.is_some() != e.is_some();
+        }
+        if inventory_changed {
+            // Only this directory's size/write times can reflect sidecar entries;
+            // retain its device, inode, mode, link count, uid and gid.
+            actual.get_mut(&parent).unwrap().1[6..].fill(0);
+            expected.get_mut(&parent).unwrap().1[6..].fill(0);
+        }
+    }
+    assert_eq!(actual, expected, "destination files or metadata changed");
 }

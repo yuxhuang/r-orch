@@ -1,5 +1,7 @@
-//! Synthetic command-level contract for the bounded, unfinished first caller.
+//! Synthetic command-level import completion and unfinished recovery contracts.
+use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -61,7 +63,13 @@ fn run(root: &Path, args: &[&str]) -> Output {
     run_at_home(root, args, &root.join("data"))
 }
 fn run_at_home(root: &Path, args: &[&str], data_home: &Path) -> Output {
-    command_at_home(root, args, data_home).output().unwrap()
+    let output = command_at_home(root, args, data_home).output().unwrap();
+    if output.status.success() {
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(value["exit_code"], 0);
+        assert_eq!(value["unfinished"], false);
+    }
+    output
 }
 fn command_at_home(root: &Path, args: &[&str], data_home: &Path) -> Command {
     let source = root.join("source");
@@ -82,6 +90,59 @@ fn command_at_home(root: &Path, args: &[&str], data_home: &Path) -> Command {
         .args(args);
     command
 }
+// Stop the real importer at its final transaction. All retained rows and the
+// unfinished marker are produced by the importer, including its source baseline.
+// This fixture deliberately does not manufacture a completed import then erase it.
+fn unfinished(root: &Path, args: &[&str]) -> Value {
+    let destination = root
+        .join("data")
+        .join(orch_infra::data_dir::paths::default_name(&root.join("source")).unwrap());
+    unfinished_at(root, &destination, || {
+        let mut arguments = args.to_vec();
+        arguments.push("--resume");
+        let output = run(root, &arguments);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        serde_json::from_slice(&output.stdout).unwrap()
+    })
+}
+
+fn unfinished_at(root: &Path, destination: &Path, import: impl FnOnce() -> Value) -> Value {
+    let destination = destination.to_owned();
+    std::thread::spawn(move || {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            use orch_infra::data_dir::{DataDir, Holder, LockKind};
+            use orch_infra::sqlite::{SqliteStorage, StorageOptions};
+            use std::os::unix::fs::PermissionsExt;
+            let data_home = destination.parent().unwrap();
+            fs::create_dir_all(data_home).unwrap();
+            fs::set_permissions(data_home, fs::Permissions::from_mode(0o700)).unwrap();
+            let data = std::sync::Arc::new(DataDir::acquire(&destination, &Holder {
+                kind: LockKind::Import,
+                pid: std::process::id(),
+                started_at: "synthetic".into(),
+                binary_version: "test".into(),
+                executable: "unfinished import fixture".into(),
+            }).unwrap());
+            SqliteStorage::open(data, StorageOptions::default()).unwrap().close().await.unwrap();
+            destination.join("orch.db")
+        })
+    }).join().map(|database| {
+        let sql = |statement: &str| {
+            let output = Command::new("/usr/bin/python3").env_clear()
+                .env("HOME", root.join("home")).env("TMPDIR", root)
+                .args(["-I", "-c", "import sqlite3,sys;c=sqlite3.connect(sys.argv[1]);c.executescript(sys.argv[2]);c.commit()"])
+                .arg(&database).arg(statement).output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+        };
+        sql("CREATE TRIGGER hold_import_completion BEFORE DELETE ON daemon_config WHEN OLD.key LIKE 'import:%' BEGIN SELECT RAISE(ABORT,'synthetic completion interruption'); END");
+        let result = import();
+        assert_eq!(result["unfinished"], true, "{result}");
+        assert_eq!(result["detail"], "completion transaction did not confirm success; retry with --resume", "fixture must reach the final transaction");
+        sql("DROP TRIGGER hold_import_completion");
+        result
+    }).unwrap()
+}
+
 fn fixture() -> tempfile::TempDir {
     let root = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(root.path().join("source/.orchestry/templates")).unwrap();
@@ -122,27 +183,34 @@ fn non_utf8_template_is_prewrite_refusal_for_both_modes() {
     }
 }
 #[test]
-fn native_template_import_and_resume_are_explicitly_unfinished() {
+fn native_template_import_completes_and_replay_preserves_rows() {
     let root = fixture();
-    for args in [&[][..], &["--resume"][..]] {
-        let output = run(root.path(), args);
-        assert_eq!(output.status.code(), Some(1), "{output:?}");
-        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(value["imported"], FIXTURE_ROWS);
-        assert_eq!(value["unfinished"], true);
-        assert!(!root.path().join("source/.orch-project").exists());
-        assert_eq!(
-            std::fs::read(root.path().join("source/.orchestry/templates/.md")).unwrap(),
-            b"synthetic body"
-        );
-    }
+    let output = run(root.path(), &[]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["exit_code"], 0);
+    assert_eq!(value["imported"], FIXTURE_ROWS);
+    assert_eq!(value["unfinished"], false);
+    let before = logical(root.path());
+    let output = run(root.path(), &["--resume"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["exit_code"], 0);
+    assert_eq!(value["imported"], 0);
+    assert_eq!(value["unfinished"], false);
+    assert!(value["preflight"].is_null());
+    assert_eq!(logical(root.path()), before);
+    assert!(root.path().join("source/.orch-project").exists());
+    assert_eq!(
+        fs::read(root.path().join("source/.orchestry/templates/.md")).unwrap(),
+        b"synthetic body"
+    );
 }
 
 #[test]
 fn refused_resume_and_dry_run_leave_existing_destination_bytes_unchanged() {
     let root = fixture();
-    let first = run(root.path(), &[]);
-    assert_eq!(first.status.code(), Some(1), "{first:?}");
+    unfinished(root.path(), &[]);
     let data = std::fs::read_dir(root.path().join("data"))
         .unwrap()
         .map(|e| e.unwrap().path())
@@ -253,6 +321,7 @@ fn missing_destination_below_a_source_alias_is_refused_before_creation() {
 // Capture bytes and non-access-time metadata; retain the O_NOATIME observer.
 // Ordinary source or destination reads may advance atime (ADR 0025).
 #[cfg(target_os = "linux")]
+type Snapshot = std::collections::BTreeMap<std::path::PathBuf, (Vec<u8>, Vec<i128>)>;
 fn snapshot(root: &Path) -> std::collections::BTreeMap<std::path::PathBuf, (Vec<u8>, Vec<i128>)> {
     use std::io::Read;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -375,13 +444,16 @@ fn snapshots_and_cli_refusals_preserve_old_destination_directory_and_file_timest
     }
 
     let root = fixture();
-    assert_eq!(run(root.path(), &[]).status.code(), Some(1));
+    unfinished(root.path(), &[]);
     let data = root.path().join("data");
     let nested = database(root.path()).parent().unwrap().join("nested/child");
     std::fs::create_dir_all(&nested).unwrap();
     std::fs::write(nested.join("payload"), [0, 255, 1, 2]).unwrap();
     std::fs::write(nested.parent().unwrap().join("empty"), []).unwrap();
     std::fs::write(root.path().join("source/.orchestry/templates/.md"), [0xff]).unwrap();
+    // Capture logical rows before seeding timestamps, so the SQLite observer
+    // cannot mask a timestamp change by the file-only snapshot below.
+    let rows = destination_snapshot(&data).1;
     let mut paths = Vec::new();
     seed(&data, &mut paths);
     // Stat every seeded object BEFORE the first snapshot: the observer must
@@ -415,27 +487,13 @@ fn snapshots_and_cli_refusals_preserve_old_destination_directory_and_file_timest
         "snapshot alone must preserve all directory and file timestamps"
     );
     assert_eq!(snapshot(&data), first);
+    let destination_before = (first, rows);
     for args in [&["--resume", "--dry-run"][..], &["--resume"][..]] {
         let output = run(root.path(), args);
         assert_eq!(output.status.code(), Some(2), "{output:?}");
-        assert_eq!(
-            snapshot(&data),
-            first,
-            "refusal must preserve the entire destination"
-        );
-        assert_eq!(
-            paths
-                .iter()
-                .map(|path| {
-                    let t = times(path);
-                    (t.2, t.3, t.4, t.5)
-                })
-                .collect::<Vec<_>>(),
-            before
-                .iter()
-                .map(|t| (t.2, t.3, t.4, t.5))
-                .collect::<Vec<_>>()
-        );
+        // This still checks every unrelated file's write times and metadata,
+        // along with every logical row; only exact WAL/SHM housekeeping differs.
+        assert_destination_eq(destination_snapshot(&data), &destination_before, &data);
     }
 }
 
@@ -443,17 +501,25 @@ fn snapshots_and_cli_refusals_preserve_old_destination_directory_and_file_timest
 #[cfg(target_os = "linux")]
 fn existing_dry_run_and_refusal_preserve_all_destination_bytes_metadata_and_inventory() {
     let root = fixture();
-    assert_eq!(run(root.path(), &[]).status.code(), Some(1));
-    let before = snapshot(&root.path().join("data"));
+    unfinished(root.path(), &[]);
+    let before = destination_snapshot(&root.path().join("data"));
     assert_eq!(
         run(root.path(), &["--resume", "--dry-run"]).status.code(),
         Some(0)
     );
-    assert_eq!(snapshot(&root.path().join("data")), before);
+    assert_destination_eq(
+        destination_snapshot(&root.path().join("data")),
+        &before,
+        &root.path().join("data"),
+    );
     std::fs::write(root.path().join("source/.orchestry/templates/.md"), [0xff]).unwrap();
     for args in [&["--resume", "--dry-run"][..], &["--resume"][..]] {
         assert_eq!(run(root.path(), args).status.code(), Some(2));
-        assert_eq!(snapshot(&root.path().join("data")), before);
+        assert_destination_eq(
+            destination_snapshot(&root.path().join("data")),
+            &before,
+            &root.path().join("data"),
+        );
     }
 }
 
@@ -461,22 +527,19 @@ fn existing_dry_run_and_refusal_preserve_all_destination_bytes_metadata_and_inve
 #[cfg(target_os = "linux")]
 fn source_bytes_inodes_modes_and_write_times_survive_dry_run_import_resume_and_refusal() {
     let root = fixture();
-    std::fs::write(
+    fs::write(
         root.path().join("source/.orchestry/.daemon-owner.lock"),
         "synthetic legacy\n",
     )
     .unwrap();
     let before = snapshot(&root.path().join("source"));
-    for args in [&["--dry-run"][..], &[][..], &["--resume"][..]] {
-        let output = run(root.path(), args);
-        assert_eq!(
-            output.status.code(),
-            Some(if args.contains(&"--dry-run") { 0 } else { 1 }),
-            "{output:?}"
-        );
-        assert_eq!(snapshot(&root.path().join("source")), before);
-    }
-    std::fs::write(root.path().join("source/.orchestry/config.yml"), "null").unwrap();
+    assert!(run(root.path(), &["--dry-run"]).status.success());
+    assert_eq!(snapshot(&root.path().join("source")), before);
+    unfinished(root.path(), &[]);
+    assert_eq!(snapshot(&root.path().join("source")), before);
+    unfinished(root.path(), &[]);
+    assert_eq!(snapshot(&root.path().join("source")), before);
+    fs::write(root.path().join("source/.orchestry/config.yml"), "null").unwrap();
     let injected = snapshot(&root.path().join("source"));
     for args in [&["--resume", "--dry-run"][..], &["--resume"][..]] {
         assert_eq!(run(root.path(), args).status.code(), Some(2));
@@ -496,7 +559,7 @@ fn missing_data_home_parents_are_created_only_after_preflight() {
     );
     assert!(!root.path().join("missing").exists());
     let output = run_at_home(root.path(), &[], &home);
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert!(home.is_dir());
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(value["imported"], FIXTURE_ROWS);
@@ -552,7 +615,7 @@ fn native_command_resume_checks_all_retained_hashes_before_admitting_new_rows() 
     let root = fixture();
     let templates = root.path().join("source/.orchestry/templates");
     std::fs::rename(templates.join(".md"), templates.join("z.md")).unwrap();
-    assert_eq!(run(root.path(), &[]).status.code(), Some(1));
+    unfinished(root.path(), &[]);
     let first = logical(root.path());
     assert_eq!(
         first["templates"],
@@ -584,7 +647,7 @@ fn native_command_resume_checks_all_retained_hashes_before_admitting_new_rows() 
         progress["source"],
         root.path().join("source").to_str().unwrap()
     );
-    assert_eq!(run(root.path(), &["--resume"]).status.code(), Some(1));
+    unfinished(root.path(), &[]);
     let resumed = logical(root.path());
     assert_eq!(resumed["templates"], first["templates"]);
     assert_eq!(resumed["manifest"], first["manifest"]);
@@ -601,7 +664,7 @@ fn native_command_resume_checks_all_retained_hashes_before_admitting_new_rows() 
     assert_eq!(run(root.path(), &["--resume"]).status.code(), Some(1));
     assert_eq!(logical(root.path()), resumed);
     std::fs::write(templates.join("z.md"), "synthetic body").unwrap();
-    assert_eq!(run(root.path(), &["--resume"]).status.code(), Some(1));
+    assert_eq!(run(root.path(), &["--resume"]).status.code(), Some(0));
     let restored = logical(root.path());
     assert_eq!(restored["templates"].as_array().unwrap().len(), 2);
     assert_eq!(
@@ -613,14 +676,14 @@ fn native_command_resume_checks_all_retained_hashes_before_admitting_new_rows() 
         &[("z", "synthetic body"), ("a", "new row")],
     );
     assert_eq!(restored["templates"][0], first["templates"][0]);
-    assert!(!root.path().join("source/.orch-project").exists());
+    assert!(root.path().join("source/.orch-project").exists());
 }
 
 #[test]
 fn retained_state_provenance_drift_refuses_before_an_appended_template() {
     for damage in ["hash", "missing", "onboarding", "source"] {
         let root = fixture();
-        assert_eq!(run(root.path(), &[]).status.code(), Some(1));
+        unfinished(root.path(), &[]);
         assert_fixture_manifest(&logical(root.path())["manifest"], &[("", "synthetic body")]);
         match damage {
             "hash" => {
@@ -656,10 +719,14 @@ c=sqlite3.connect(sys.argv[1]);c.execute("UPDATE project_config SET value='true'
         .unwrap();
         let before = logical(root.path());
         let output = run(root.path(), &["--resume"]);
-        assert_eq!(output.status.code(), Some(1), "{damage}: {output:?}");
+        assert_eq!(
+            output.status.code(),
+            Some(if damage == "source" { 2 } else { 1 }),
+            "{damage}: {output:?}"
+        );
         let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(report["imported"], 0, "{damage}: {report}");
-        assert_eq!(report["unfinished"], true);
+        assert_eq!(report["unfinished"], damage != "source");
         assert_eq!(logical(root.path()), before, "{damage}");
         assert_eq!(
             std::fs::read(root.path().join("source/.orchestry/templates/a.md")).unwrap(),
@@ -672,7 +739,7 @@ c=sqlite3.connect(sys.argv[1]);c.execute("UPDATE project_config SET value='true'
 #[test]
 fn native_command_conflict_rolls_back_entity_manifest_and_progress_together() {
     let root = fixture();
-    assert_eq!(run(root.path(), &[]).status.code(), Some(1));
+    unfinished(root.path(), &[]);
     sql(
         root.path(),
         r#"import sqlite3,sys,json
@@ -698,10 +765,10 @@ c=sqlite3.connect(sys.argv[1]);c.execute("INSERT INTO templates(project_id,name,
 #[cfg(target_os = "linux")]
 fn interrupted_project_record_is_not_reinterpreted_as_an_absent_destination() {
     let root = fixture();
-    assert_eq!(run(root.path(), &[]).status.code(), Some(1));
+    unfinished(root.path(), &[]);
     let home = root.path().join("data");
     let record = home.join("projects");
-    std::fs::create_dir(&record).unwrap();
+    std::fs::create_dir_all(&record).unwrap();
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o700)).unwrap();
     use sha2::{Digest, Sha256};
@@ -745,7 +812,7 @@ fn termination_drains_a_blocked_native_operation_before_releasing_both_guards() 
     let root = fixture();
     let legacy = root.path().join("source/.orchestry/.daemon-owner.lock");
     std::fs::write(&legacy, "synthetic holder").unwrap();
-    assert_eq!(run(root.path(), &[]).status.code(), Some(1));
+    unfinished(root.path(), &[]);
     let db = database(root.path());
     let lock = db.parent().unwrap().join("orch.lock");
     let mut blocker = Process(
@@ -843,34 +910,58 @@ sys.stdin.readline();c.rollback();c.close()"#,
         FIXTURE_ROWS + STATE_MANIFEST_ROWS
     );
     assert_fixture_manifest(&rows["manifest"], &[("", "synthetic body")]);
-    assert_eq!(run(root.path(), &["--resume"]).status.code(), Some(1));
-    assert_eq!(logical(root.path()), rows);
+    assert_eq!(run(root.path(), &["--resume"]).status.code(), Some(0));
+    let completed = logical(root.path());
+    for table in ["templates", "manifest"] {
+        assert_eq!(completed[table], rows[table], "{table}");
+    }
+    let mut expected_counters = rows["counters"].clone();
+    for counter in expected_counters.as_array_mut().unwrap() {
+        if counter[1] == "position:config" {
+            counter[2] = serde_json::json!(21);
+        }
+    }
+    assert_eq!(completed["counters"], expected_counters);
+    let mut expected_config = rows["config"].as_array().unwrap().clone();
+    expected_config.push(serde_json::json!(["preapproval", "false", 21, 1]));
+    expected_config.sort_by(|left, right| left[0].as_str().cmp(&right[0].as_str()));
+    assert_eq!(completed["config"], serde_json::json!(expected_config));
+    assert_eq!(run(root.path(), &["--resume"]).status.code(), Some(0));
+    assert_eq!(
+        logical(root.path()),
+        completed,
+        "completed replay preserves the policy revision"
+    );
+    assert!(
+        completed["progress"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| !row[0].as_str().unwrap().starts_with("import:"))
+    );
+    assert!(root.path().join("source/.orch-project").exists());
 }
 
 #[test]
 #[cfg(target_os = "linux")]
-fn explicit_destination_never_initializes_an_unused_home_in_the_source() {
+fn explicit_destination_refuses_a_required_record_home_inside_the_source() {
     let root = fixture();
     let source = root.path().join("source");
-    let home = source.join(".orchestry/unused-data-home");
+    let home = source.join(".orchestry/unsafe-data-home");
     let destination = root.path().join("explicit-destination");
-    let observe = || snapshot(&source);
-    let before = observe();
+    let before = snapshot(&source);
     for args in [&["--dry-run"][..], &[][..], &["--resume"][..]] {
         let output = command_at_home(root.path(), args, &home)
             .env("ORCH_DATA_DIR", &destination)
             .output()
             .unwrap();
-        assert_eq!(
-            output.status.code(),
-            Some(if args.contains(&"--dry-run") { 0 } else { 1 }),
-            "{output:?}"
-        );
-        assert!(
-            !home.exists(),
-            "an explicit destination must not initialize an unused home"
-        );
-        assert_eq!(observe(), before);
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(value["exit_code"], 2);
+        assert_eq!(value["imported"], 0);
+        assert!(!home.exists());
+        assert!(!destination.exists());
+        assert_eq!(snapshot(&source), before);
     }
 }
 
@@ -879,7 +970,7 @@ fn explicit_destination_never_initializes_an_unused_home_in_the_source() {
 fn refused_destination_symlink_preserves_its_non_access_time_metadata() {
     use std::os::unix::fs::MetadataExt;
     let root = fixture();
-    assert_eq!(run(root.path(), &[]).status.code(), Some(1));
+    unfinished(root.path(), &[]);
     let destination = database(root.path()).parent().unwrap().to_owned();
     let alias = root.path().join("destination-link");
     std::os::unix::fs::symlink(&destination, &alias).unwrap();
@@ -929,10 +1020,15 @@ fn existing_destination_with_an_aliased_parent_resumes_on_the_native_writer() {
             .env("ORCH_DATA_DIR", &destination)
             .output()
             .unwrap();
-        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
         let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(value["imported"], FIXTURE_ROWS, "{value}");
-        assert_eq!(value["unfinished"], true);
+        assert_eq!(
+            value["imported"],
+            if args.is_empty() { FIXTURE_ROWS } else { 0 },
+            "{value}"
+        );
+        assert_eq!(value["exit_code"], 0);
+        assert_eq!(value["unfinished"], false);
         let output = python(root.path()).args(["-c", r#"import sqlite3,sys,json
 c=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True)
 print(json.dumps({t:c.execute('SELECT * FROM '+t+' ORDER BY 1,2').fetchall() for t in ['templates','import_manifest','daemon_config','project_config','counters']}))"#])
@@ -955,7 +1051,7 @@ print(json.dumps({t:c.execute('SELECT * FROM '+t+' ORDER BY 1,2').fetchall() for
         FIXTURE_ROWS + STATE_MANIFEST_ROWS
     );
     assert_fixture_manifest(&rows[1], &[("", "synthetic body")]);
-    assert!(!root.path().join("source/.orch-project").exists());
+    assert!(root.path().join("source/.orch-project").exists());
     assert_eq!(
         std::fs::read(root.path().join("source/.orchestry/templates/.md")).unwrap(),
         b"synthetic body"
@@ -1136,7 +1232,7 @@ fn templates_are_imported_byte_for_byte() {
     let dry: serde_json::Value =
         serde_json::from_slice(&run(root.path(), &["--dry-run"]).stdout).unwrap();
     let output = run(root.path(), &[]);
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
     let written: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(dry["preflight"], written["preflight"]);
     expected.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1155,7 +1251,7 @@ print(json.dumps(c.execute('SELECT name,body FROM templates ORDER BY name COLLAT
         other.path().join("source/.orchestry/templates/other.md"),
     )
     .unwrap();
-    assert_eq!(run(other.path(), &[]).status.code(), Some(1));
+    assert_eq!(run(other.path(), &[]).status.code(), Some(0));
     assert_eq!(
         logical(other.path())["templates"],
         serde_json::json!([["other", "synthetic body", 1, 1]])
@@ -1257,4 +1353,73 @@ fn required_live_run_confirmation_refuses_both_modes_before_the_first_write() {
         assert_eq!(value["imported"], 0);
         assert!(!root.path().join("data").exists());
     }
+}
+
+// Only the computed destination's exact WAL/SHM may undergo SQLite housekeeping.
+// Read every table in one transaction, including committed WAL rows. Keep the
+// ordinary file snapshot intact until comparison so directory changes are
+// allowed only when one of these two entries was created or removed.
+fn destination_snapshot(root: &Path) -> (Snapshot, serde_json::Value) {
+    let name =
+        orch_infra::data_dir::paths::default_name(&root.parent().unwrap().join("source")).unwrap();
+    let db = root.join(name).join("orch.db");
+    let rows = if db.exists() {
+        let output = std::process::Command::new("/usr/bin/python3")
+            .env_clear()
+            .args(["-I", "-c", r#"
+import sqlite3,json,sys
+c=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True)
+c.execute('BEGIN')
+out={}
+for (name,) in c.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").fetchall():
+    quoted='"'+name.replace('"','""')+'"'
+    rows=[[{'blob':v.hex()} if isinstance(v,bytes) else v for v in row] for row in c.execute('SELECT * FROM '+quoted)]
+    out[name]=sorted(rows,key=lambda r:json.dumps(r,sort_keys=True))
+print(json.dumps(out,sort_keys=True))
+"#])
+            .arg(db).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice(&output.stdout).unwrap()
+    } else {
+        serde_json::Value::Null
+    };
+    (snapshot(root), rows)
+}
+
+#[track_caller]
+fn assert_destination_eq(
+    actual: (Snapshot, serde_json::Value),
+    expected: &(Snapshot, serde_json::Value),
+    root: &Path,
+) {
+    assert_eq!(actual.1, expected.1, "destination logical rows changed");
+    let mut actual = actual.0;
+    let mut expected = expected.0.clone();
+    let parent = std::path::PathBuf::from(
+        orch_infra::data_dir::paths::default_name(&root.parent().unwrap().join("source")).unwrap(),
+    );
+    if expected.contains_key(&parent.join("orch.db")) {
+        let mut inventory_changed = false;
+        for name in ["orch.db-wal", "orch.db-shm"] {
+            let path = parent.join(name);
+            let a = actual.remove(&path);
+            let e = expected.remove(&path);
+            // Housekeeping never authorizes a symlink, directory or hard link.
+            for entry in [&a, &e].into_iter().flatten() {
+                assert_eq!(
+                    entry.1[2] & nix::libc::S_IFMT as i128,
+                    nix::libc::S_IFREG as i128
+                );
+                assert_eq!(entry.1[3], 1);
+            }
+            inventory_changed |= a.is_some() != e.is_some();
+        }
+        if inventory_changed {
+            // Only this directory's size/write times can reflect sidecar entries;
+            // retain its device, inode, mode, link count, uid and gid.
+            actual.get_mut(&parent).unwrap().1[6..].fill(0);
+            expected.get_mut(&parent).unwrap().1[6..].fill(0);
+        }
+    }
+    assert_eq!(actual, expected, "destination files or metadata changed");
 }

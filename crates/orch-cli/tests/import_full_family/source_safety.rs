@@ -113,7 +113,7 @@ pub(super) fn source_snapshot(root: &Path) -> Snapshot {
     }
     let base = root.join("source");
     let mut out = BTreeMap::new();
-    walk(&base, &base, &mut out);
+    walk(&base, &base.join(".orchestry"), &mut out);
     out
 }
 pub(super) fn observe(root: &Path, destination: &str) -> Value {
@@ -143,6 +143,16 @@ fn same(left: &Value, right: &Value, context: &str, cross_destination: bool) {
                 // replay on one destination still compares the exact value.
                 assert_eq!(a["key"], b["key"]);
                 assert_eq!(a["revision"], b["revision"]);
+            } else if cross_destination
+                && table == "daemon_config"
+                && a["key"].as_str().unwrap().starts_with("import-complete:")
+            {
+                let mut left: Value = serde_json::from_str(a["value"].as_str().unwrap()).unwrap();
+                let mut right: Value = serde_json::from_str(b["value"].as_str().unwrap()).unwrap();
+                left.as_object_mut().unwrap().remove("completed_at");
+                right.as_object_mut().unwrap().remove("completed_at");
+                assert_eq!(left, right, "{context}: completion binding");
+                assert_eq!(a["revision"], b["revision"]);
             } else {
                 assert_eq!(a, b, "{context}: {table} row {index}");
             }
@@ -154,7 +164,7 @@ fn execute(root: &Path, destination: &str, resume: bool) -> Value {
         .env_remove("RUST_LOG")
         .output()
         .unwrap();
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert!(output.stderr.is_empty(), "{output:?}");
     serde_json::from_slice(&output.stdout).unwrap()
 }
@@ -168,12 +178,20 @@ fn shim(root: &Path) -> PathBuf {
 #include <fcntl.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <string.h>
 #include <unistd.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 static ssize_t (*real_read)(int,void*,size_t);
 static int (*real_space)(int,struct statvfs*);
 static unsigned int reads, spaces;
+static int record_published;
+int linkat(int a,const char *b,int c,const char *d,int e) {
+ int (*call)(int,const char*,int,const char*,int)=dlsym(RTLD_NEXT,"linkat");
+ int result=call(a,b,c,d,e);
+ if(result==0 && strlen(d)==64 && strspn(d,"0123456789abcdef")==64)record_published=1;
+ return result;
+}
 __attribute__((constructor)) static void initialize(void) {
  real_read=dlsym(RTLD_NEXT,"read"); real_space=dlsym(RTLD_NEXT,"fstatvfs");
 }
@@ -200,7 +218,7 @@ int fstatvfs(int fd,struct statvfs *space) {
  if(result==0 && same(fd,getenv("IMPORT_FLOOR_DIR"))) {
   unsigned int count=__sync_add_and_fetch(&spaces,1);marker("IMPORT_FLOOR_COUNT",count);
   const char *after=getenv("IMPORT_FLOOR_AFTER");
-  if(after && count>=(unsigned int)atoi(after)){space->f_bavail=0;space->f_bfree=0;marker("IMPORT_FAULT_MARKER",count);}
+  if((after && count>=(unsigned int)atoi(after)) || (getenv("IMPORT_FLOOR_AFTER_RECORD") && record_published)){space->f_bavail=0;space->f_bfree=0;marker("IMPORT_FAULT_MARKER",count);}
  }
  return result;
 }
@@ -291,6 +309,7 @@ fn terminal_source_eio_across_families_preserves_exact_prefix_and_resumes() {
             &format!("{file}: unchanged replay"),
             false,
         );
+        fs::remove_file(root.path().join("source/.orch-project")).unwrap();
         execute(root.path(), "fresh", false);
         same(
             &observe(root.path(), "fresh"),
@@ -315,15 +334,16 @@ fn injected_floor_is_checked_per_batch_and_refuses_before_last_attachment() {
         .env("IMPORT_FLOOR_COUNT", &count)
         .output()
         .unwrap();
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
     let checks: u64 = fs::read_to_string(&count).unwrap().parse().unwrap();
     assert!(checks >= 2 * (3000u64.div_ceil(64)) * 2 + 4, "{checks}");
     println!("integrated data-disk checks: {checks}");
+    fs::remove_file(root.path().join("source/.orch-project")).unwrap();
     let marker = root.path().join("floor-refused");
     let output = command(root.path(), "data", false)
         .env("LD_PRELOAD", &library)
         .env("IMPORT_FLOOR_DIR", root.path().join("data"))
-        .env("IMPORT_FLOOR_AFTER", (checks - 1).to_string())
+        .env("IMPORT_FLOOR_AFTER", (checks - 2).to_string())
         .env("IMPORT_FAULT_MARKER", &marker)
         .output()
         .unwrap();
@@ -349,6 +369,86 @@ fn injected_floor_is_checked_per_batch_and_refuses_before_last_attachment() {
         &observe(root.path(), "baseline"),
         "floor resume",
         true,
+    );
+    assert_eq!(source_snapshot(root.path()), before);
+}
+
+#[test]
+fn disk_floor_after_record_publication_retains_unfinished_import() {
+    let root = tempfile::tempdir().unwrap();
+    fs::create_dir_all(root.path().join("source/.orchestry")).unwrap();
+    let before = source_snapshot(root.path());
+    let library = shim(root.path());
+    let marker = root.path().join("final-floor-refused");
+    let output = command(root.path(), "data", false)
+        .env("LD_PRELOAD", library)
+        .env("IMPORT_FLOOR_DIR", root.path().join("data"))
+        .env("IMPORT_FLOOR_AFTER_RECORD", "1")
+        .env("IMPORT_FAULT_MARKER", &marker)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(
+        marker.exists(),
+        "final floor check was not reached: {output:?}"
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["unfinished"], true);
+    assert!(
+        report["detail"]
+            .as_str()
+            .unwrap()
+            .contains("disk below floor")
+    );
+    assert!(!root.path().join("source/.orch-project").exists());
+    assert_eq!(
+        fs::read_dir(root.path().join("data-home/projects"))
+            .unwrap()
+            .count(),
+        1
+    );
+    let partial = observe(root.path(), "data");
+    let config = partial["daemon_config"].as_array().unwrap();
+    assert!(
+        config
+            .iter()
+            .any(|row| row["key"].as_str().unwrap().starts_with("import:"))
+    );
+    assert!(
+        !config
+            .iter()
+            .any(|row| row["key"].as_str().unwrap().starts_with("import-complete:"))
+    );
+    assert!(
+        !partial["import_manifest"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["entity"] == "legacy_file_v1")
+    );
+    execute(root.path(), "data", true);
+    let completed = observe(root.path(), "data");
+    assert!(
+        completed["daemon_config"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["key"].as_str().unwrap().starts_with("import-complete:"))
+    );
+    let policy = completed["project_config"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["key"] == "preapproval")
+        .unwrap();
+    assert_eq!(policy["value"], "false");
+    assert_eq!(policy["revision"], 1);
+    execute(root.path(), "data", true);
+    same(
+        &observe(root.path(), "data"),
+        &completed,
+        "final-floor replay",
+        false,
     );
     assert_eq!(source_snapshot(root.path()), before);
 }

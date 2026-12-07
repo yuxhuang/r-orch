@@ -248,6 +248,7 @@ pub(super) fn run(
 }
 
 pub(super) struct CheckedSources {
+    pub(super) legacy_pins: Vec<crate::import::completion::LegacyPin>,
     pub(super) report: Report,
     pub(super) events: Vec<super::events::EventSource>,
     pub(super) attachments: Vec<super::AttachmentSource>,
@@ -289,6 +290,7 @@ pub(super) fn run_on(
         config: super::ConfigSource::default(),
         identities: Default::default(),
         state_plan: None,
+        legacy_pins: Vec::new(),
     };
     if let Some(plan) = check.plan(orch)? {
         check.examine(orch, plan)?;
@@ -322,6 +324,7 @@ pub(super) fn run_on(
         row.position = rank;
     }
     Ok(CheckedSources {
+        legacy_pins: check.legacy_pins,
         events: check.events,
         attachments: check.attachments,
         report: check.report,
@@ -334,6 +337,7 @@ pub(super) fn run_on(
 }
 
 pub(super) struct Check<'a> {
+    pub(super) legacy_pins: Vec<crate::import::completion::LegacyPin>,
     pub(super) options: &'a Options,
     pub(super) probe: &'a dyn ProcessProbe,
     runtime: &'a tokio::runtime::Runtime,

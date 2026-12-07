@@ -198,7 +198,7 @@ const DISPOSITION: &[(&str, Disposition)] = &[
     ),
     (
         "import",
-        Excluded("offline import is restricted to the owner"),
+        Excluded("offline import is restricted to the owner; confirmation grants no MCP operation"),
     ),
     ("update", Excluded("host software management")),
 ];
@@ -530,7 +530,9 @@ LEAF import
   --assume-stopped multi
   --dry-run flag
   --from
+  --memory-limit-bytes multi
   --resume flag
+  --yes flag
 LEAF update
   --check flag
 ";
