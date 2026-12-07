@@ -1456,7 +1456,7 @@ fn bootstrap_contracts(repo_root: &Path) -> Result<Vec<String>> {
     for (file, contract) in [
         (
             "import.rs",
-            "pub struct ImportRequest { pub source: PathBuf, pub data_home: PathBuf, pub data_dir: Option<PathBuf>, pub tmp_dir: PathBuf, pub socket: Option<PathBuf>, pub dry_run: bool, pub resume: bool, pub assume_stopped: Vec<String>, }",
+            "pub struct ImportRequest { pub source: PathBuf, pub data_home: PathBuf, pub data_dir: Option<PathBuf>, pub tmp_dir: PathBuf, pub socket: Option<PathBuf>, pub dry_run: bool, pub resume: bool, pub confirm_preapproval: bool, pub assume_stopped: Vec<String>, pub memory_limit: Option<String>, }",
         ),
         (
             "import.rs",

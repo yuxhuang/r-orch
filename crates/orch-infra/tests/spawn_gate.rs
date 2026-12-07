@@ -32,6 +32,11 @@ const EXCEPTIONS: &[(&str, usize, &str)] = &[
         "cfg(test) reaped stale-socket fixture; listener never enters the test runner",
     ),
     (
+        "orch-daemon/src/import.rs",
+        1,
+        "cfg(test) system python3 edits a synthetic SQLite fixture while the import is paused; the serving daemon never reaches it",
+    ),
+    (
         "orch-engine/src/review_runner.rs",
         1,
         "fallback runner; daemon injects SnapshotCommandRunner in lifecycle::Running::build",

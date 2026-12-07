@@ -18,6 +18,7 @@ pub(super) fn command(root: &Path, destination: &str, resume: bool) -> Command {
         .env("XDG_RUNTIME_DIR", root.join("runtime"))
         .env("ORCHESTRY_GLOBAL_CONFIG_PATH", root.join("global.yml"))
         .env("ORCH_DATA_DIR", root.join(destination))
+        .env("ORCH_DATA_HOME", root.join(format!("{destination}-home")))
         .env("ORCH_SOCKET", root.join("socket"))
         .env("NO_COLOR", "1")
         .env(
@@ -80,15 +81,14 @@ print(json.dumps(out))"#,
 }
 fn run(root: &Path, destination: &str, resume: bool) -> Vec<u64> {
     let output = command(root, destination, resume).output().unwrap();
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
     let value: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(value["unfinished"], true);
-    assert_eq!(
-        value["detail"],
-        "supported native rows retained; import unfinished: R121 and R125 are not implemented",
-        "{value}"
-    );
-    assert_eq!(value["preflight"]["counts"]["tasks"], 1);
+    assert_eq!(value["unfinished"], false);
+    if !resume {
+        assert_eq!(value["preflight"]["counts"]["tasks"], 1);
+    } else {
+        assert!(value["preflight"].is_null() || value["preflight"]["counts"]["tasks"] == 1);
+    }
     let log = String::from_utf8(output.stderr).unwrap();
     log.lines()
         .filter(|line| line.contains("bounded Task import step"))
@@ -205,6 +205,7 @@ except sqlite3.Error: print('false')"#,
     assert_eq!(partial["tasks"].as_array().unwrap().len(), 1);
     assert!(!partial["task_labels"].as_array().unwrap().is_empty());
     run(root.path(), "interrupted", true);
+    fs::remove_file(root.path().join("source/.orch-project")).unwrap();
     run(root.path(), "clean", false);
     let interrupted = snapshot(root.path(), "interrupted");
     let clean = snapshot(root.path(), "clean");
@@ -245,8 +246,6 @@ mod work_evidence {
     const BASE_TASKS: usize = 64;
     /// A single in-process import may not outlive the E55 300 s ceiling.
     const CAP: Duration = Duration::from_secs(300);
-    const STAGED_DETAIL: &str =
-        "supported native rows retained; import unfinished: R121 and R125 are not implemented";
 
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
     fn exclusive() -> MutexGuard<'static, ()> {
@@ -317,7 +316,9 @@ mod work_evidence {
             socket: Some(root.join("socket")),
             dry_run: false,
             resume: false,
+            confirm_preapproval: false,
             assume_stopped: Vec::new(),
+            memory_limit: None,
         }
     }
     fn assert_staged(outcome: &orch_daemon::ImportOutcome, at_least: u64) {
@@ -327,11 +328,10 @@ mod work_evidence {
                 outcome.exit_code,
                 outcome.unfinished,
                 outcome.imported >= at_least
-            ) == (1, true, true),
+            ) == (0, false, true),
             "{}",
             outcome.detail
         );
-        assert_eq!(outcome.detail, STAGED_DETAIL);
     }
 
     /// The typed offline operation, run in this process so its counters can be read.

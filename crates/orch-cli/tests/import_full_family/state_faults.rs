@@ -52,7 +52,11 @@ print(json.dumps(s))"#,
 }
 fn run(root: &Path, destination: &str, resume: bool, expected_detail: &str) -> Value {
     let output = command(root, destination, resume).output().unwrap();
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(
+        output.status.code(),
+        Some(if expected_detail.is_empty() { 0 } else { 1 }),
+        "{output:?}"
+    );
     let value: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert!(
         value["detail"]
@@ -141,7 +145,7 @@ fn source_bytes(root: &Path) -> Vec<(String, Vec<u8>)> {
         }
     }
     let mut out = Vec::new();
-    walk(root, &root.join("source"), &mut out);
+    walk(root, &root.join("source/.orchestry"), &mut out);
     out.sort_by(|a, b| a.0.cmp(&b.0));
     out
 }
@@ -249,11 +253,12 @@ fn real_cli_killed_recovery_group_and_final_fault_resume_equal_clean_import() {
     );
     assert_eq!(snapshot(path, "resumed"), final_prefix);
     mutation(path, "DROP TRIGGER fail_state_final");
-    run(path, "resumed", true, "supported native rows retained");
+    run(path, "resumed", true, "");
     let resumed = snapshot(path, "resumed");
-    run(path, "resumed", true, "supported native rows retained");
+    run(path, "resumed", true, "");
     assert_eq!(snapshot(path, "resumed"), resumed);
-    run(path, "clean", false, "supported native rows retained");
+    fs::remove_file(path.join("source/.orch-project")).unwrap();
+    run(path, "clean", false, "");
     let clean = snapshot(path, "clean");
     for (table, expected) in resumed.as_object().unwrap() {
         let mut actual = clean[table].as_array().unwrap().clone();
@@ -264,6 +269,14 @@ fn real_cli_killed_recovery_group_and_final_fault_resume_equal_clean_import() {
         if table == "daemon_config" {
             actual.retain(|row| row["key"] != "lineage");
             expected.retain(|row| row["key"] != "lineage");
+            for row in actual.iter_mut().chain(expected.iter_mut()) {
+                if row["key"].as_str().unwrap().starts_with("import-complete:") {
+                    let mut marker: Value =
+                        serde_json::from_str(row["value"].as_str().unwrap()).unwrap();
+                    marker.as_object_mut().unwrap().remove("completed_at");
+                    row["value"] = json!(serde_json::to_string(&marker).unwrap());
+                }
+            }
             let original_lineage = retained[table]
                 .as_array()
                 .unwrap()
@@ -283,7 +296,7 @@ fn real_cli_killed_recovery_group_and_final_fault_resume_equal_clean_import() {
         }
     }
     assert_eq!(source_bytes(path), original);
-    assert!(!path.join("source/.orch-project").exists());
+    assert!(path.join("source/.orch-project").exists());
     assert_eq!(resumed["leases"], json!([]));
     assert_eq!(resumed["intents"], json!([]));
 }
@@ -303,7 +316,7 @@ fn real_cli_state_transactions_include_exact_thousand_and_aggregate_over_thousan
         )
         .unwrap();
         let output = command(path, "resumed", false).output().unwrap();
-        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
         let log = String::from_utf8(output.stderr).unwrap();
         let budgets: Vec<u64> = log
             .lines()
@@ -323,7 +336,7 @@ fn real_cli_state_transactions_include_exact_thousand_and_aggregate_over_thousan
         assert!(budgets.iter().all(|v| *v <= 1000));
         assert!(budgets.iter().sum::<u64>() > 1000);
         let before = snapshot(path, "resumed");
-        run(path, "resumed", true, "supported native rows retained");
+        run(path, "resumed", true, "");
         assert_eq!(snapshot(path, "resumed"), before);
         eprintln!("real CLI state retries={count} physical commits={budgets:?}");
     }
@@ -334,7 +347,11 @@ fn completed_state_allows_an_unrelated_appended_task_stage_to_resume_after_proce
     let root = tempfile::tempdir().unwrap();
     let path = root.path();
     source(path, 1);
-    run(path, "resumed", false, "supported native rows retained");
+    super::legacy_runs::unfinished_at(path, &path.join("resumed"), || {
+        let output = command(path, "resumed", true).output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        serde_json::from_slice(&output.stdout).unwrap()
+    });
     let mut task = orch_core::test_support::make_task();
     task.id = "zzz_new".into();
     task.labels = (0..20000).map(|n| format!("label{n:05}")).collect();
@@ -377,7 +394,7 @@ r=c.execute("SELECT value FROM daemon_config WHERE key LIKE 'import:%'").fetchon
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(progress(path).unwrap()["complete"].as_bool().unwrap());
-    run(path, "resumed", true, "supported native rows retained");
+    run(path, "resumed", true, "");
     let resumed = snapshot(path, "resumed");
     assert_eq!(
         resumed["tasks"]
@@ -388,9 +405,10 @@ r=c.execute("SELECT value FROM daemon_config WHERE key LIKE 'import:%'").fetchon
             .unwrap()["revision"],
         1
     );
-    run(path, "resumed", true, "supported native rows retained");
+    run(path, "resumed", true, "");
     assert_eq!(snapshot(path, "resumed"), resumed);
-    run(path, "clean", false, "supported native rows retained");
+    fs::remove_file(path.join("source/.orch-project")).unwrap();
+    run(path, "clean", false, "");
     let clean = snapshot(path, "clean");
     for (table, expected) in resumed.as_object().unwrap() {
         let mut actual = clean[table].as_array().unwrap().clone();
@@ -398,6 +416,14 @@ r=c.execute("SELECT value FROM daemon_config WHERE key LIKE 'import:%'").fetchon
         if table == "daemon_config" {
             actual.retain(|row| row["key"] != "lineage");
             expected.retain(|row| row["key"] != "lineage");
+            for row in actual.iter_mut().chain(expected.iter_mut()) {
+                if row["key"].as_str().unwrap().starts_with("import-complete:") {
+                    let mut marker: Value =
+                        serde_json::from_str(row["value"].as_str().unwrap()).unwrap();
+                    marker.as_object_mut().unwrap().remove("completed_at");
+                    row["value"] = json!(serde_json::to_string(&marker).unwrap());
+                }
+            }
         }
         assert_eq!(actual.len(), expected.len(), "{table}");
         for (actual, expected) in actual.iter().zip(expected) {

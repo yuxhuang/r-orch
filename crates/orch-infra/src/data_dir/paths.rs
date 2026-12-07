@@ -31,7 +31,7 @@ pub fn default_name(project: &Path) -> Result<String, DataDirError> {
         .chars()
         .map(|c| {
             let lower = c.to_ascii_lowercase();
-            if lower.is_ascii_alphanumeric() || "._-".contains(lower) {
+            if lower.is_ascii_alphanumeric() || "_-".contains(lower) {
                 lower
             } else {
                 '-'
@@ -237,5 +237,28 @@ mod publication_tests {
         assert!(write_project_record(&home, "../project", &data).is_err());
         assert!(write_project_record(&home, "project", Path::new("relative")).is_err());
         assert!(!home.exists());
+    }
+}
+
+#[cfg(test)]
+mod project_name_tests {
+    use super::*;
+    use std::os::unix::ffi::OsStrExt;
+
+    #[test]
+    fn dotted_basename_uses_r107_alphabet_without_changing_path_hash() {
+        let root = tempfile::tempdir().unwrap();
+        for (name, slug) in [
+            ("My.Project", "my-project"),
+            ("Valid_Source-09", "valid_source-09"),
+        ] {
+            let path = root.path().join(name);
+            std::fs::create_dir(&path).unwrap();
+            let canonical = path.canonicalize().unwrap();
+            let hash = format!("{:x}", Sha256::digest(canonical.as_os_str().as_bytes()));
+            let id = default_name(&path).unwrap();
+            assert_eq!(id, format!("{slug}-{}", &hash[..12]));
+            validate_project_id(&id).unwrap();
+        }
     }
 }

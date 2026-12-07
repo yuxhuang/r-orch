@@ -106,8 +106,9 @@ const LEDGER: &[(&str, Verdict)] = &[
     (
         "crates/orch-daemon/src/import.rs",
         Verdict::PerProcess(
-            "the SERIAL mutex only keeps the process-global work counters of in-process imports apart \
-             under a threaded runner; nextest gives each test its own process and counters",
+            "the cfg(test) SERIAL and COMPLETION_PAUSE mutexes are local to each nextest process: \
+             SERIAL keeps the work counters of in-process imports apart under a threaded runner, \
+             and the pause hook takes the pause only for its test's temporary destination",
         ),
     ),
     (
