@@ -498,6 +498,106 @@ mod tests {
     }
 }
 
+/// Stable MSD byte order over borrowed keys. A proper prefix precedes its
+/// extensions; equal keys retain input order. Each key/depth is visited only
+/// a constant number of times, including long common prefixes. There are at
+/// most 2N nontrivial ranges, each with 257 constant-sized buckets.
+///
+/// Scratch is two N-element usize vectors and at most N range triples
+/// ([`Self::SCRATCH_BYTES_PER_KEY`] per key). Keys are never copied. Like the
+/// comparison sort it replaces, this workspace is not reserved on its own: the
+/// caller must already hold a charge of at least that much per key (see
+/// `preflight::source`, whose per-entry admission asserts exactly this).
+///
+/// Library-first exemption: the binding import contract requires literal
+/// linear byte work, stable ordering and no new dependency.
+pub(crate) struct ByteRadix;
+
+impl ByteRadix {
+    /// Bytes of scratch per sorted key: `order` and `output` (one `usize` each)
+    /// and, at most, one `(start, end, depth)` range per key.
+    pub(crate) const SCRATCH_BYTES_PER_KEY: u64 = (5 * std::mem::size_of::<usize>()) as u64;
+
+    /// `order[destination] = original index`, in stable byte order of the keys.
+    pub(crate) fn order<T, F>(items: &[T], key: F) -> Vec<usize>
+    where
+        F: Fn(&T) -> &[u8],
+    {
+        let n = items.len();
+        let mut order: Vec<_> = (0..n).collect();
+        if n < 2 {
+            return order;
+        }
+        let mut output = vec![0; n];
+        // Pending ranges are disjoint and hold at least two members each, so
+        // at most n / 2 are live at once and this never grows.
+        let mut ranges = Vec::with_capacity(n);
+        ranges.push((0, n, 0));
+        while let Some((start, end, mut depth)) = ranges.pop() {
+            let shortest = order[start..end]
+                .iter()
+                .map(|&i| key(&items[i]).len())
+                .min()
+                .expect("nonempty range");
+            // Skip shared bytes before distributing. Unary common-prefix
+            // ranges must not pay for 257 buckets at every byte.
+            while depth < shortest {
+                let byte = key(&items[order[start]])[depth];
+                if order[start + 1..end]
+                    .iter()
+                    .any(|&i| key(&items[i])[depth] != byte)
+                {
+                    break;
+                }
+                depth += 1;
+            }
+            let bucket = |i: usize| key(&items[i]).get(depth).map_or(0, |b| usize::from(*b) + 1);
+            let mut counts = [0; 257];
+            for &i in &order[start..end] {
+                counts[bucket(i)] += 1;
+            }
+            let mut offsets = [start; 257];
+            for b in 1..257 {
+                offsets[b] = offsets[b - 1] + counts[b - 1];
+            }
+            let mut next = offsets;
+            for &i in &order[start..end] {
+                let b = bucket(i);
+                output[next[b]] = i;
+                next[b] += 1;
+            }
+            order[start..end].copy_from_slice(&output[start..end]);
+            // Bucket 0 holds the keys that ended here: equal, already in input order.
+            for b in 1..257 {
+                if counts[b] > 1 {
+                    ranges.push((offsets[b], offsets[b] + counts[b], depth + 1));
+                }
+            }
+        }
+        order
+    }
+
+    /// Reorders `items` in place into the stable byte order of their keys.
+    pub(crate) fn sort<T, F>(items: &mut [T], key: F)
+    where
+        F: Fn(&T) -> &[u8],
+    {
+        let mut order = Self::order(items, key);
+        // order[destination] = original source. Walk each cycle once, using
+        // the permutation itself as the visited set, without another buffer.
+        for start in 0..order.len() {
+            let mut current = start;
+            while order[current] != start {
+                let next = order[current];
+                items.swap(current, next);
+                order[current] = current;
+                current = next;
+            }
+            order[current] = current;
+        }
+    }
+}
+
 mod catalogue_types {
     pub trait Sealed {}
     impl Sealed for usize {}
@@ -1335,5 +1435,91 @@ mod catalogue_tests {
         for (k, v) in &entries {
             assert_eq!(c.get(k), Some(v));
         }
+    }
+}
+
+#[cfg(test)]
+mod byte_radix_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn radix_matches_stable_byte_order_on_exhaustive_small_keys() {
+        let mut keys = vec![Vec::new()];
+        for a in [0, 1, 127, 255] {
+            keys.push(vec![a]);
+            for b in [0, 1, 127, 255] {
+                keys.push(vec![a, b]);
+            }
+        }
+        keys.extend([
+            b"a-b.json".to_vec(),
+            b"a.json".to_vec(),
+            "é".as_bytes().to_vec(),
+        ]);
+        keys.reverse();
+        keys.extend(keys.clone());
+        let mut expected: Vec<_> = (0..keys.len()).collect();
+        expected.sort_by_key(|&i| &keys[i]);
+        assert_eq!(ByteRadix::order(&keys, Vec::as_slice), expected);
+        let mut items: Vec<_> = keys.into_iter().enumerate().collect();
+        let mut sorted = items.clone();
+        sorted.sort_by(|a, b| a.1.cmp(&b.1));
+        ByteRadix::sort(&mut items, |item| item.1.as_slice());
+        assert_eq!(items, sorted, "equal keys keep input order");
+        assert!(ByteRadix::order::<Vec<u8>, _>(&[], Vec::as_slice).is_empty());
+        assert_eq!(ByteRadix::order(&[vec![255]], Vec::as_slice), [0]);
+    }
+
+    #[test]
+    fn radix_key_visits_are_linear_in_key_bytes_for_long_common_prefixes() {
+        for prefix in [0, 200, 2000] {
+            let mut previous = None;
+            for n in [1000usize, 2000, 4000] {
+                let keys: Vec<_> = (0..n)
+                    .rev()
+                    .map(|i| {
+                        let mut key = vec![b'p'; prefix];
+                        key.extend_from_slice(&i.to_be_bytes());
+                        key
+                    })
+                    .collect();
+                let visits = Cell::new(0usize);
+                let order = ByteRadix::order(&keys, |k| {
+                    visits.set(visits.get() + 1);
+                    k.as_slice()
+                });
+                assert_eq!(order, (0..n).rev().collect::<Vec<_>>());
+                let bytes: usize = keys.iter().map(Vec::len).sum();
+                assert!(
+                    visits.get() <= bytes + 8 * n,
+                    "n={n} prefix={prefix}: {} visits for {bytes} bytes",
+                    visits.get()
+                );
+                // Doubling the input must at most (about) double the work.
+                if let Some(before) = previous {
+                    assert!(
+                        visits.get() * 10 <= before * 21,
+                        "n={n} prefix={prefix}: {} visits after {before}",
+                        visits.get()
+                    );
+                }
+                previous = Some(visits.get());
+            }
+        }
+        let same = vec![vec![7; 4096]; 1000];
+        assert_eq!(
+            ByteRadix::order(&same, Vec::as_slice),
+            (0..1000).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn radix_scratch_is_two_index_vectors_and_at_most_one_range_per_key() {
+        assert_eq!(
+            ByteRadix::SCRATCH_BYTES_PER_KEY,
+            (std::mem::size_of::<usize>() * 2 + std::mem::size_of::<(usize, usize, usize)>())
+                as u64
+        );
     }
 }
