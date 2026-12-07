@@ -376,6 +376,46 @@ enum Frame {
 // Raising a caller's limit must not expose input-controlled stack growth.
 const JSON_DEPTH_CLAMP: u64 = 64;
 
+/// What `check_json` holds besides frames and one scalar's text: the refusal it
+/// returns (a detail string of at most a few hundred bytes and serde_json's boxed
+/// error). Generous on purpose; the readback check's error value is charged 1,024.
+const JSON_CHECK_ERROR_BYTES: u64 = 4_096;
+
+/// What one open level of the frame stack is charged: the frame and one `u64`.
+const LEVEL_BYTES: u64 = (std::mem::size_of::<Frame>() + std::mem::size_of::<u64>()) as u64;
+
+/// The most `check_json` holds live at once on `len` bytes, so a caller can
+/// reserve it on a budget before the call and hold it until the call returns.
+/// `None` is a checked-arithmetic overflow.
+///
+/// An input over `limits.bytes` is refused by the check's first statement, before
+/// anything is allocated: it needs nothing. Otherwise the check owns
+/// - the frame stack, which grows by doubling to at most `JSON_DEPTH_CLAMP` frames;
+///   twice the final capacity covers the old block that coexists with the new one.
+///   Each level is charged its frame and one word (`LEVEL_BYTES`): the room for a
+///   counter kept beside each frame, so the charge does not depend on whether the
+///   pass keeps one;
+/// - one scalar at a time: `serde_json::from_slice::<String>` of a string token of
+///   at most `len` bytes builds that `String` (at most `len`) and, when the token
+///   has escapes, a scratch `Vec` that grows by doubling to at most the same length,
+///   so old plus new capacity is below `3 * len`: `4 * len` in all. Numbers and
+///   literals are read as `IgnoredAny` and build nothing;
+/// - the refusal it returns.
+///
+/// A source-derived envelope, not a measurement of RSS and not an allocator proof,
+/// like the event stream's other charges.
+pub(crate) fn check_json_working(len: usize, limits: Limits) -> Option<u64> {
+    if len > limits.bytes {
+        return Some(0);
+    }
+    let frames = limits.depth.clamp(4, JSON_DEPTH_CLAMP).next_power_of_two();
+    let stack = frames.checked_mul(LEVEL_BYTES)?.checked_mul(2)?;
+    let scalar = u64::try_from(len).ok()?.checked_mul(4)?;
+    stack
+        .checked_add(scalar)?
+        .checked_add(JSON_CHECK_ERROR_BYTES)
+}
+
 /// Iterative structural events; serde_json validates scalar tokens. Member
 /// names do not count as nodes. No tree or recursive visitor is constructed.
 pub(crate) fn check_json(bytes: &[u8], limits: Limits) -> Result<()> {
@@ -1270,6 +1310,89 @@ mod retained_buffer_tests {
             .unwrap_err()
             .rule,
             "io"
+        );
+    }
+}
+
+#[cfg(test)]
+mod working_tests {
+    use super::*;
+
+    #[test]
+    fn an_oversize_input_needs_nothing_because_the_check_refuses_it_first() {
+        let limits = Limits {
+            bytes: 8,
+            ..Limits::EVENT
+        };
+        assert_eq!(check_json_working(9, limits), Some(0));
+        assert_eq!(check_json_working(usize::MAX, limits), Some(0));
+        assert_eq!(check_json(&[b'0'; 9], limits).unwrap_err().rule, "bytes");
+        assert!(check_json_working(8, limits).unwrap() > 0);
+    }
+
+    #[test]
+    fn the_need_is_four_scalar_copies_plus_the_frame_stack_and_one_error() {
+        let frames = |depth: u64| {
+            check_json_working(
+                0,
+                Limits {
+                    depth,
+                    ..Limits::EVENT
+                },
+            )
+            .unwrap()
+                - JSON_CHECK_ERROR_BYTES
+        };
+        // A frame and one 8-byte counter per level.
+        let frame = std::mem::size_of::<Frame>() as u64 + 8;
+        // `Vec` starts at four slots and doubles; twice the final capacity is charged.
+        assert_eq!(frames(0), 2 * 4 * frame);
+        assert_eq!(frames(4), 2 * 4 * frame);
+        assert_eq!(frames(5), 2 * 8 * frame);
+        assert_eq!(frames(64), 2 * 64 * frame);
+        // A caller's ceiling above the clamp is not honoured by the check, nor charged.
+        assert_eq!(frames(u64::MAX), frames(64));
+        for len in [0usize, 1, 52, 65_536] {
+            assert_eq!(
+                check_json_working(len, Limits::EVENT).unwrap(),
+                frames(64) + 4 * len as u64 + JSON_CHECK_ERROR_BYTES,
+                "{len}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_need_that_cannot_be_computed_is_none() {
+        let limits = Limits {
+            bytes: usize::MAX,
+            ..Limits::EVENT
+        };
+        assert_eq!(check_json_working(usize::MAX, limits), None);
+    }
+
+    #[test]
+    fn the_frame_stack_the_check_builds_stays_inside_the_charged_capacity() {
+        // The deepest nesting the check admits builds the largest stack; one more is
+        // refused. Both inputs are what the charge assumes: at most the clamp.
+        let nest = |levels: usize| format!("{}0{}", "[".repeat(levels), "]".repeat(levels));
+        let at = nest(64);
+        assert!(check_json(at.as_bytes(), Limits::EVENT).is_ok());
+        let over = nest(65);
+        assert_eq!(
+            check_json(over.as_bytes(), Limits::EVENT).unwrap_err().rule,
+            "depth"
+        );
+        let raised = Limits {
+            depth: 10_000,
+            ..Limits::EVENT
+        };
+        assert_eq!(
+            check_json(over.as_bytes(), raised).unwrap_err().rule,
+            "depth"
+        );
+        assert_eq!(
+            check_json_working(over.len(), raised),
+            check_json_working(over.len(), Limits::EVENT)
         );
     }
 }
