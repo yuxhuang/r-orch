@@ -170,7 +170,7 @@ async fn the_generated_corpus_passes_and_the_check_changes_nothing() {
     // 1.0's own `.index.lock` files have no rule in R99 and are named, not read.
     assert!(notes(&report).iter().all(|(_, rule)| matches!(
         *rule,
-        "not_imported" | "unknown_config" | "preapproval_confirmation"
+        "not_imported" | "unknown_config" | "preapproval_confirmation" | "state_metadata"
     )));
 }
 
@@ -998,4 +998,93 @@ async fn remote_in_flight_facts_survive_long_and_hostile_aliases_and_ids() {
         detail.len() <= 256 && !detail.contains(['\n', '\u{1b}']),
         "{detail}"
     );
+}
+
+#[tokio::test]
+async fn signed_q3_totals_and_retry_conflicts_refuse_during_preflight() {
+    for (state, rule) in [
+        (
+            r#"{"stats":{"total_runs":9223372036854775808}}"#,
+            "state_total_range",
+        ),
+        (
+            r#"{"stats":{"total_tokens":{"input":9223372036854775807,"output":1}}}"#,
+            "state_total_sum",
+        ),
+        (
+            r#"{"stats":{"total_tokens":{"input":4,"total":5}}}"#,
+            "state_total_mismatch",
+        ),
+        (
+            r#"{"retry_queue":[{"task_id":"t","attempt":0,"due_at":"bad","error":"private"}]}"#,
+            "state_retry_attempt",
+        ),
+        (
+            r#"{"retry_queue":[{"task_id":"t","attempt":1,"due_at":"bad","error":"private"},{"task_id":"t","attempt":1,"due_at":"different","error":"private"}]}"#,
+            "state_retry_conflict",
+        ),
+        (
+            r#"{"retry_queue":[{"task_id":"t","attempt":1,"due_at":"bad","error":"private"}, { "task_id":"t","attempt":1,"due_at":"bad","error":"private"}]}"#,
+            "state_retry_conflict",
+        ),
+    ] {
+        let src = Src::new();
+        src.put("state.json", state);
+        let report = run(&src).await;
+        assert!(
+            refusals(&report).contains(&("state.json", rule)),
+            "missing {rule}"
+        );
+        assert!(!serde_json::to_string(&report).unwrap().contains("private"));
+    }
+}
+
+#[tokio::test]
+async fn signed_q3_retry_conversions_and_exact_duplicates_are_disclosed() {
+    let src = Src::new();
+    src.put("state.json", r#"{"version":55,"pid":77,"started_at":"private metadata","retry_queue":[{"task_id":"t","attempt":2,"due_at":"1970-01-01T00:00:00.0000000000001Z","error":"private"},{"task_id":"t","attempt":2,"due_at":"1970-01-01T00:00:00.0000000000001Z","error":"private"},{"task_id":"u","attempt":1,"due_at":"1969-12-31T23:59:59.999999999Z","error":"private"},{"task_id":"v","attempt":1,"due_at":"unparseable","error":"private"}],"stats":{"total_tokens":{"input":4,"output":2,"total":6,"cache_read":99,"cache_write":98}}}"#);
+    let report = run(&src).await;
+    assert!(!report.refused());
+    assert_eq!(report.counts.retry_duplicate_entries, 1);
+    assert_eq!(report.counts.retry_rounded_deadlines, 1);
+    assert_eq!(report.counts.retry_pre_epoch_deadlines, 1);
+    assert_eq!(report.counts.retry_unparseable_deadlines, 1);
+    for rule in [
+        "state_retry_duplicate",
+        "state_retry_rounded",
+        "state_retry_pre_epoch",
+        "state_retry_unparseable",
+        "state_metadata",
+    ] {
+        assert!(
+            notes(&report).contains(&("state.json", rule)),
+            "missing {rule}"
+        );
+    }
+    assert!(!serde_json::to_string(&report).unwrap().contains("private"));
+}
+
+#[tokio::test]
+async fn signed_q3_effective_defaults_and_maximum_counters_remain_representable() {
+    for state in [
+        serde_json::json!({}),
+        serde_json::json!({"stats":"bad", "retry_queue":true, "claimed":"bad", "onboardingCompleted":"true"}),
+        serde_json::json!({"stats":{"total_runs":i64::MAX,"total_runtime_ms":i64::MAX,"total_tasks_completed":i64::MAX,"total_tasks_failed":i64::MAX,"total_tokens":{"input":i64::MAX,"total":i64::MAX,"cache_read":i64::MAX,"cache_write":i64::MAX}}}),
+        serde_json::json!({"stats":{"total_tokens":{"input":5,"output":4,"reasoning":3}}}),
+        // An undecodable queue has the legacy effective empty value as a whole.
+        serde_json::json!({"retry_queue":[{"task_id":"t","attempt":0}]}),
+    ] {
+        let src = Src::new();
+        src.put("state.json", serde_json::to_vec(&state).unwrap());
+        assert!(!run(&src).await.refused(), "{state}");
+    }
+    for field in ["input", "output", "reasoning", "cache_read", "cache_write"] {
+        let src = Src::new();
+        let state = serde_json::json!({"stats":{"total_tokens":{field:9223372036854775808u64}}});
+        src.put("state.json", serde_json::to_vec(&state).unwrap());
+        assert!(
+            refusals(&run(&src).await).contains(&("state.json", "state_total_range")),
+            "{field}"
+        );
+    }
 }
