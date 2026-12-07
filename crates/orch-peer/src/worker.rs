@@ -2440,6 +2440,7 @@ mod tests {
             workspace_path: "/worker".into(),
             prompt: "prompt".into(),
             pid: None,
+            process_start: None,
             error: None,
             error_kind: None,
             tokens: Some(TokenUsage {

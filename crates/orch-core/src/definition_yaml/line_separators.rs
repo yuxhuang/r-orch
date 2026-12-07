@@ -500,13 +500,13 @@ pub(super) fn read_text_unprepared(
     ledger: &mut Ledger,
 ) -> Result<Option<Prepared<'static>>, BudgetRefusal> {
     let canonical = charged_canonical(text.len(), text, ledger)?;
-    let (canonical, fault) = prepared::text_prepared(canonical, ledger)?;
+    let (canonical, fault, shifted) = prepared::text_prepared(canonical, ledger)?;
     if fault.is_none() && super::has_line_separator(&canonical) {
         return Ok(None);
     }
     let prepared = match fault {
         Some(reason) => Prepared::refused(canonical, reason),
-        None => Prepared::identity(canonical),
+        None => Prepared::identity(canonical).with_shift(shifted),
     };
     prepared.into_owned(ledger).map(Some)
 }

@@ -849,3 +849,223 @@ fn empty_prompt_requires_exactly_one_chunk_at_ordinal_zero() {
         );
     }
 }
+
+#[test]
+fn native_process_start_keeps_exact_text_and_rejects_unpaired_or_malformed_values() {
+    let (_temp, data) = crate::sqlite::test_data();
+    let store = DiskBlobStore::open(data.root()).unwrap();
+    let base = encode_run(&store, &run()).unwrap();
+    let mut cases = vec![
+        (String::new(), false),
+        ("a".into(), true),
+        ("a".repeat(256), true),
+        ("a".repeat(257), false),
+        ("é".repeat(128), true),
+        (format!("{}a", "é".repeat(128)), false),
+        (format!("{}é", "a".repeat(254)), true),
+        (format!("{}é", "a".repeat(255)), false),
+        ("😀".repeat(64), true),
+        (format!("{}a", "😀".repeat(64)), false),
+        (" ".into(), true),
+        (" Boot-é:東京 😀 \u{a0}\u{2003}\u{2028} ".into(), true),
+    ];
+    cases.extend(
+        (0..=0x1f)
+            .chain(0x7f..=0x9f)
+            .map(|code| (format!("a{}b", char::from_u32(code).unwrap()), false)),
+    );
+    for (text, valid) in cases {
+        assert_eq!(
+            orch_domain::run::is_valid_process_start(&text),
+            valid,
+            "predicate: {text:?}"
+        );
+        let mut raw = serde_json::to_value(run()).unwrap();
+        raw["pid"] = json!(42);
+        raw["process_start"] = json!(text);
+        // Domain serde remains permissive, including invalid native identities.
+        let typed: Run = serde_json::from_value(raw.clone()).unwrap();
+        let encoded = encode_run(&store, &typed);
+        assert_eq!(encoded.is_ok(), valid, "encode: {text:?}");
+        // Assemble the stored detail independently of the encoder.
+        raw["prompt"] =
+            serde_json::from_str::<Value>(base.inline.as_ref().unwrap()).unwrap()["prompt"].clone();
+        let mut recorded = detail(&serde_json::to_string(&raw).unwrap());
+        recorded.refs = base.refs.clone();
+        let decoded = decode_run(&store, &recorded);
+        assert_eq!(decoded.is_ok(), valid, "decode: {text:?}");
+        if valid {
+            assert_eq!(serde_json::to_value(&typed).unwrap()["process_start"], text);
+            assert_eq!(decoded.unwrap(), typed);
+            let round_trip = decode_run(&store, &encoded.unwrap()).unwrap();
+            assert_eq!(round_trip, typed);
+            let projection: Value = serde_json::from_str(&local(&round_trip).unwrap()).unwrap();
+            assert_eq!(projection["process_start"], text);
+        } else {
+            assert!(matches!(encoded, Err(FormatError::Invalid { .. })));
+            assert!(matches!(decoded, Err(FormatError::Invalid { .. })));
+        }
+    }
+    for value in [json!(null), json!(123), json!({"token":"x"}), json!([])] {
+        let mut raw = serde_json::to_value(run()).unwrap();
+        raw["pid"] = json!(42);
+        raw["process_start"] = value;
+        raw["prompt"] =
+            serde_json::from_str::<Value>(base.inline.as_ref().unwrap()).unwrap()["prompt"].clone();
+        let mut recorded = detail(&serde_json::to_string(&raw).unwrap());
+        recorded.refs = base.refs.clone();
+        assert!(matches!(
+            decode_run(&store, &recorded),
+            Err(FormatError::Invalid { .. })
+        ));
+    }
+    let mut raw = serde_json::to_value(run()).unwrap();
+    raw["process_start"] = json!("boot:42");
+    let orphan: Run = serde_json::from_value(raw.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&orphan).unwrap(), raw);
+    assert!(matches!(
+        encode_run(&store, &orphan),
+        Err(FormatError::Invalid { .. })
+    ));
+    raw["prompt"] =
+        serde_json::from_str::<Value>(base.inline.as_ref().unwrap()).unwrap()["prompt"].clone();
+    let mut recorded = detail(&serde_json::to_string(&raw).unwrap());
+    recorded.refs = base.refs;
+    assert!(matches!(
+        decode_run(&store, &recorded),
+        Err(FormatError::Invalid { .. })
+    ));
+}
+
+#[test]
+fn legacy_run_bytes_are_unchanged_when_process_start_is_absent() {
+    let raw = r#"{"id":"r","task_id":"t","agent_id":"a","attempt":10,"status":"running","started_at":"opaque","workspace_path":"/synthetic","prompt":"","pid":42}"#;
+    let typed: Run = serde_json::from_str(raw).unwrap();
+    assert_eq!(serde_json::to_string(&typed).unwrap(), raw);
+    let (_temp, data) = crate::sqlite::test_data();
+    let store = DiskBlobStore::open(data.root()).unwrap();
+    let encoded = encode_run(&store, &typed).unwrap();
+    let decoded = decode_run(&store, &encoded).unwrap();
+    assert_eq!(serde_json::to_string(&decoded).unwrap(), raw);
+    assert_eq!(
+        encoded.inline.as_deref(),
+        Some(
+            r#"{"id":"r","task_id":"t","agent_id":"a","attempt":10,"status":"running","started_at":"opaque","workspace_path":"/synthetic","prompt":{"$blob":{"sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","bytes":0,"chunks":1}},"pid":42}"#
+        )
+    );
+    assert_eq!(
+        local(&decoded).unwrap(),
+        r#"{"pid":42,"workspace_path":"/synthetic"}"#
+    );
+}
+
+#[test]
+fn allocation_key_preserves_the_prechange_formula_for_full_utf8_identities() {
+    let indirect = "é".repeat(INLINE_TEXT_MAX_BYTES / 2 + 1);
+    let digest_literal = BlobHash::of(indirect.as_bytes()).to_string();
+    let prefix = "界".repeat(32 * 1024);
+    let all_scalars: String = (0..=0x10ffff).filter_map(char::from_u32).collect();
+    let tasks = [
+        String::new(),
+        "\0".into(),
+        "a\0é界🦀".into(),
+        "claimed_run:run_no:1:00ff".into(),
+        "x".repeat(INLINE_TEXT_MAX_BYTES),
+        "x".repeat(INLINE_TEXT_MAX_BYTES + 1),
+        digest_literal,
+        indirect,
+        format!("{prefix}a"),
+        format!("{prefix}b"),
+        all_scalars,
+    ];
+    for task in &tasks {
+        for kind in ["run_no", "attempt_no"] {
+            let hex: String = task.bytes().map(|b| format!("{b:02x}")).collect();
+            let expected = format!("claimed_run:{kind}:{}:{hex}", key(task).0);
+            assert_eq!(NativeSql::allocation_key(task, kind), expected);
+        }
+    }
+    for kind in ["run_no", "attempt_no"] {
+        assert_ne!(
+            NativeSql::allocation_key(&tasks[6], kind),
+            NativeSql::allocation_key(&tasks[7], kind),
+        );
+        assert_ne!(
+            NativeSql::allocation_key(&tasks[8], kind),
+            NativeSql::allocation_key(&tasks[9], kind),
+        );
+    }
+}
+
+#[tokio::test]
+async fn allocation_key_reuses_prechange_watermarks_across_reopen() {
+    use crate::sqlite::{SqliteStorage, StorageOptions};
+    use orch_core::store::{Lane, StorageExt, leases::ClaimedRunOutcome};
+    use std::sync::Arc;
+
+    let indirect = "界".repeat(INLINE_TEXT_MAX_BYTES / 3 + 1);
+    let literal = BlobHash::of(indirect.as_bytes()).to_string();
+    for task in ["t".into(), "a\0é".into(), indirect, literal] {
+        let (_temp, data) = crate::sqlite::test_data();
+        let data = Arc::new(data);
+        let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+        storage.close().await.unwrap();
+        let old_key = |kind: &str| {
+            let hex: String = task.bytes().map(|b| format!("{b:02x}")).collect();
+            format!("claimed_run:{kind}:{}:{hex}", key(&task).0)
+        };
+        let names = [old_key("run_no"), old_key("attempt_no")];
+        let conn = rusqlite::Connection::open(data.database_path()).unwrap();
+        for (name, value) in names.iter().zip([42, 77]) {
+            conn.execute(
+                "INSERT INTO counters(project_id,name,value) VALUES('p',?1,?2)",
+                params![name, value],
+            )
+            .unwrap();
+        }
+        drop(conn);
+        let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+        let mut next = run();
+        next.task_id = task;
+        let ClaimedRunOutcome::Granted { record, .. } = storage
+            .transaction(allocation_caller(), Lane::Claims, move |u| {
+                u.allocate_claimed_run(next, 0)
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("held")
+        };
+        assert_eq!(record.entity.id(), "r");
+        storage.close().await.unwrap();
+        let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+        let conn = rusqlite::Connection::open(data.database_path()).unwrap();
+        // Read the new writer's values through the unchanged, old namespace.
+        for (name, expected) in names.iter().zip([43, 78]) {
+            let value: i64 = conn
+                .query_row(
+                    "SELECT value FROM counters WHERE project_id='p' AND name=?1",
+                    [name],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(value, expected);
+        }
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM counters WHERE project_id='p' AND name LIKE 'claimed_run:%'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 2);
+        let tuple: (i64, i64) = conn
+            .query_row("SELECT run_no,attempt_no FROM runs WHERE id='r'", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(tuple, (43, 78));
+        drop(conn);
+        storage.close().await.unwrap();
+    }
+}

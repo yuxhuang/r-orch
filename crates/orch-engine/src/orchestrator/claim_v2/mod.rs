@@ -222,6 +222,7 @@ fn reserve(unit: &mut dyn UnitOfWork, request: ClaimRequest, mode: Mode) -> Resu
             workspace_path: String::new(),
             prompt: String::new(),
             pid: None,
+            process_start: None,
             error: None,
             error_kind: None,
             tokens: None,

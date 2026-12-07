@@ -702,3 +702,67 @@ fn the_shape_and_policy_checks_read_the_prepared_text_after_a_leading_mark() {
 
 mod compatibility;
 mod line_break;
+
+#[tokio::test]
+async fn explicit_empty_keys_keep_the_legacy_values() {
+    for text in [
+        "\n? \n? <<\n? k: ",
+        "'-': 'x:b ca'\u{85}? \r\n\n\n  -\u{85}? b c\n: --\t",
+        "\n? \r? <<\u{85}? k: ",
+    ] {
+        let mut legacy: serde_yaml_ng::Value = serde_yaml_ng::from_str(text).unwrap();
+        assert!(
+            check_yaml(text.as_bytes(), Limits::YAML).is_ok(),
+            "{text:?}"
+        );
+        let decoded =
+            super::document::decode_yaml::<serde_yaml_ng::Value>(text.as_bytes(), Limits::YAML)
+                .await;
+        // The event check admits merge syntax; construction still applies the
+        // same merge-key validation as the 1.0 reader.
+        match legacy.apply_merge() {
+            Ok(()) => assert_eq!(decoded.unwrap(), legacy, "{text:?}"),
+            Err(_) => assert!(decoded.is_err(), "{text:?}"),
+        }
+    }
+}
+
+#[test]
+fn duplicate_empty_keys_are_refused_before_decode() {
+    let text = "? #\n\u{85}\n\u{85} # c\n? \n\n: |\n  -\n\n\r\n'#': |+\n  b c\t-\t\n";
+    assert!(serde_yaml_ng::from_str::<serde_yaml_ng::Value>(text).is_err());
+    assert!(check_yaml(text.as_bytes(), Limits::YAML).is_err());
+}
+
+#[tokio::test]
+async fn explicit_key_neighbors_preserve_values_and_bounds() {
+    for text in [
+        "? \n? k\n: v\n",
+        "? \n? [k]\n: v\n",
+        "? \n? {k: v}\n: w\n",
+        "? \n? &key [k]\n: v\n",
+        "? \n? k\n: \n? b\n: v\n",
+        "a: { ? : v }\nb: { ? : w }\n",
+        "'': v\n? \n: w\n",
+    ] {
+        let mut legacy: serde_yaml_ng::Value = serde_yaml_ng::from_str(text).unwrap();
+        legacy.apply_merge().unwrap();
+        check_yaml(text.as_bytes(), Limits::YAML).unwrap();
+        let got: serde_yaml_ng::Value = super::document::decode_yaml(text.as_bytes(), Limits::YAML)
+            .await
+            .unwrap();
+        assert_eq!(got, legacy, "{text:?}");
+        let limits = Limits {
+            nodes: 1,
+            ..Limits::YAML
+        };
+        assert!(check_yaml(text.as_bytes(), limits).is_err(), "{text:?}");
+    }
+    for text in ["{'a\n b': 1}\n", "? \n? \n", "{? : v, ? : w}\n"] {
+        assert!(serde_yaml_ng::from_str::<serde_yaml_ng::Value>(text).is_err());
+        assert!(
+            check_yaml(text.as_bytes(), Limits::YAML).is_err(),
+            "{text:?}"
+        );
+    }
+}

@@ -62,6 +62,8 @@ pub struct Counts {
     pub messages: u64,
     pub context: u64,
     pub runs: u64,
+    /// Later occurrences of an already counted source attempt (Q1).
+    pub uncounted_runs: u64,
     pub run_event_files: u64,
     pub run_events: u64,
     /// Runs of events that were not stored: lines over their bound, too deep or not

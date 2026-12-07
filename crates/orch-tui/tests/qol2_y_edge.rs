@@ -55,6 +55,7 @@ fn run(task_id: &str, started_ms: i64) -> Run {
         workspace_path: "/tmp/ws".into(),
         prompt: "p".into(),
         pid: None,
+        process_start: None,
         error: None,
         error_kind: None,
         tokens: None,

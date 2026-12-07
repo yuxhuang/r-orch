@@ -1414,6 +1414,7 @@ mod commit_store_tests {
             prompt: "private-canary".into(),
             finished_at: None,
             pid: None,
+            process_start: None,
             error: None,
             error_kind: None,
             tokens: None,

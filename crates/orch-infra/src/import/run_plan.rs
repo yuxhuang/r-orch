@@ -1,0 +1,547 @@
+//! Q1 chronology is independent of source list position and millisecond projections.
+//! Variable-length planning values live in one anonymous file, not in the inventory.
+use super::ImportRun;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+use std::io::{self, Write};
+use std::os::unix::fs::FileExt;
+use std::sync::Arc;
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Span {
+    offset: u64,
+    len: usize,
+}
+
+struct Input {
+    task: Span,
+    key: Span,
+    attempt: u32,
+    position: u64,
+}
+
+#[derive(Clone)]
+pub(super) struct Planned {
+    pub metadata: ImportRun,
+    pub branch: Option<Span>,
+}
+
+#[derive(Default)]
+pub(super) struct Planner {
+    scratch: Option<Arc<File>>,
+    len: u64,
+    inputs: Vec<Input>,
+    // Task IDs here have already matched their bounded filesystem stems.
+    branches: BTreeMap<String, Span>,
+    exclusions: Vec<std::path::PathBuf>,
+}
+
+impl Planner {
+    pub(super) fn new(exclusions: Vec<std::path::PathBuf>) -> Self {
+        Self {
+            exclusions,
+            ..Default::default()
+        }
+    }
+
+    fn create_scratch(&self) -> io::Result<File> {
+        use std::os::unix::fs::MetadataExt;
+        // An anonymous handle needs no private directory and cannot leave an
+        // artifact on abrupt death. Canonical parents exclude source/project and
+        // destination, including aliases resolved by the offline caller.
+        for parent in [std::env::temp_dir(), "/var/tmp".into(), "/tmp".into()] {
+            let Ok(parent) = parent.canonicalize() else {
+                continue;
+            };
+            if self.exclusions.iter().any(|path| parent.starts_with(path)) {
+                continue;
+            }
+            // tempfile's Linux O_TMPFILE path uses OpenOptions' default 0666.
+            // The owner exception requires 0600 at creation, so use the same
+            // OS primitive through std with an explicit mode (no named fallback).
+            #[cfg(target_os = "linux")]
+            let file = {
+                use std::os::unix::fs::OpenOptionsExt;
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .mode(0o600)
+                    .custom_flags(nix::libc::O_TMPFILE | nix::libc::O_EXCL)
+                    .open(parent)?
+            };
+            #[cfg(not(target_os = "linux"))]
+            let file = {
+                use std::os::unix::fs::PermissionsExt;
+                tempfile::Builder::new()
+                    .permissions(std::fs::Permissions::from_mode(0o600))
+                    .tempfile_in(parent)?
+                    .into_file()
+            };
+            let metadata = file.metadata()?;
+            if metadata.nlink() != 0 || metadata.mode() & 0o777 != 0o600 {
+                return Err(io::Error::other(
+                    "planner scratch is not private and anonymous",
+                ));
+            }
+            return Ok(file);
+        }
+        Err(io::Error::other(
+            "no scratch directory outside import boundaries",
+        ))
+    }
+
+    fn append(&mut self, text: &str) -> io::Result<Span> {
+        if self.scratch.is_none() {
+            // Create an exclusive mode-0600 anonymous file. No sidecars or cleanup on
+            // cancellation/SIGKILL are needed. Owner's dated R65/R112 exception
+            // admits this derived scratch; it is never resumable provenance.
+            self.scratch = Some(Arc::new(self.create_scratch()?));
+        }
+        let span = Span {
+            offset: self.len,
+            len: text.len(),
+        };
+        let mut file = self.scratch.as_ref().expect("created").as_ref();
+        file.write_all(text.as_bytes())?;
+        self.len += text.len() as u64;
+        Ok(span)
+    }
+
+    pub(super) fn branch(&mut self, id: &str, branch: &str) -> io::Result<()> {
+        let span = self.append(branch)?;
+        self.branches.insert(id.to_owned(), span);
+        Ok(())
+    }
+
+    /// Encode a lexicographic field without aliasing embedded NUL. A field
+    /// terminator is 00 00 and an original NUL is 00 01; other bytes are exact.
+    fn field(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let mut buffer = [0; 16384];
+        for chunk in bytes.chunks(buffer.len() / 2) {
+            if !chunk.contains(&0) {
+                self.bytes(chunk)?;
+                continue;
+            }
+            let mut used = 0;
+            for &byte in chunk {
+                buffer[used] = byte;
+                used += 1;
+                if byte == 0 {
+                    buffer[used] = 1;
+                    used += 1;
+                }
+            }
+            self.bytes(&buffer[..used])?;
+        }
+        self.bytes(&[0, 0])
+    }
+
+    fn bytes(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let mut file = self.scratch.as_ref().expect("created").as_ref();
+        file.write_all(bytes)?;
+        self.len += bytes.len() as u64;
+        Ok(())
+    }
+
+    pub(super) fn run(&mut self, run: &orch_domain::Run) -> io::Result<()> {
+        let task = self.append(&run.task_id)?;
+        let offset = self.len;
+        self.field(run.task_id.as_bytes())?;
+        match instant(&run.started_at) {
+            Some((seconds, fraction)) => {
+                self.bytes(&[0])?;
+                self.bytes(&((seconds.as_second() as u64) ^ (1 << 63)).to_be_bytes())?;
+                self.field(fraction.as_bytes())?;
+            }
+            None => {
+                self.bytes(&[1])?;
+                self.field(run.started_at.as_bytes())?;
+            }
+        }
+        self.field(run.id.as_bytes())?;
+        self.inputs.push(Input {
+            task,
+            key: Span {
+                offset,
+                len: (self.len - offset) as usize,
+            },
+            attempt: run.attempt,
+            position: self.inputs.len() as u64 + 1,
+        });
+        Ok(())
+    }
+
+    pub(super) fn file(&self) -> Option<Arc<File>> {
+        self.scratch.clone()
+    }
+
+    pub(super) fn finish(&mut self) -> io::Result<Vec<Planned>> {
+        let Some(file) = &self.scratch else {
+            return Ok(Vec::new());
+        };
+        // Flush delayed allocation failures while check still owns the whole
+        // operation, before any destination mutation is admitted.
+        file.sync_data()?;
+        // Branches do not participate in radix ordering. Check every stored
+        // span separately, including unmatched Tasks, before destination writes.
+        // This adds one linear scratch pass with a fixed resident buffer.
+        let mut buffer = [0; 16384];
+        for span in self.branches.values() {
+            let mut offset = 0;
+            while offset < span.len {
+                let n = buffer.len().min(span.len - offset);
+                file.read_exact_at(&mut buffer[..n], span.offset + offset as u64)?;
+                offset += n;
+            }
+        }
+        let mut comparator = Comparator {
+            file,
+            left: [0; 16384],
+            right: [0; 16384],
+        };
+        // No existing dependency sorts file spans while retaining arbitrary
+        // decimal precision, opaque UTF-8, bounded resident keys and linear
+        // work. These binding import compatibility/budget rules require the
+        // small stable radix pass below, rather than comparison sorting.
+        let order = radix_order(file, &self.inputs)?;
+        let max_branch_id_bytes = self.branches.keys().map(String::len).max().unwrap_or(0);
+        let mut result = vec![None; self.inputs.len()];
+        let mut attempts = BTreeSet::new();
+        let mut number = 0;
+        for (index, &input_index) in order.iter().enumerate() {
+            let run = &self.inputs[input_index];
+            if index == 0
+                || comparator.compare(self.inputs[order[index - 1]].task, run.task)?
+                    != Ordering::Equal
+            {
+                number = 0;
+                attempts.clear();
+            }
+            number += 1;
+            let last = match order.get(index + 1) {
+                None => true,
+                Some(&next) => {
+                    comparator.compare(run.task, self.inputs[next].task)? != Ordering::Equal
+                }
+            };
+            // An identity longer than every recorded Task ID cannot match a
+            // branch. This is an exact length test, never identity truncation.
+            let branch = if last && run.task.len <= max_branch_id_bytes {
+                let task = read_text(file, run.task)?;
+                self.branches.get(&task).copied()
+            } else {
+                None
+            };
+            result[input_index] = Some(Planned {
+                metadata: ImportRun {
+                    number,
+                    position: run.position,
+                    attempt: attempts.insert(run.attempt).then_some(run.attempt),
+                    branch: None,
+                },
+                branch,
+            });
+        }
+        self.inputs.clear();
+        self.branches.clear();
+        Ok(result
+            .into_iter()
+            .map(|row| row.expect("each input visited once"))
+            .collect())
+    }
+}
+
+/// Stable MSD radix over anonymous-file keys. Every common-prefix byte is
+/// scanned once per member of its group, then skipped permanently. A partial
+/// comparison reads at most BLOCK bytes beyond the differing byte; distribution
+/// consumes that byte. Thus total scratch work is O(BLOCK * (K + N)), including
+/// all-equal and long common prefixes, not O(K log N). K is encoded key bytes,
+/// at most a constant multiple of the checked source bytes. Auxiliary storage is
+/// two N-element usize vectors plus an O(N) range stack; buffers are fixed size.
+fn radix_order(file: &File, inputs: &[Input]) -> io::Result<Vec<usize>> {
+    const BLOCK: usize = 4096;
+    let mut order: Vec<usize> = (0..inputs.len()).collect();
+    let mut output = vec![0; inputs.len()];
+    let mut ranges = vec![(0, inputs.len(), 0)];
+    let mut reference = [0; BLOCK];
+    let mut candidate = [0; BLOCK];
+    while let Some((start, end, mut depth)) = ranges.pop() {
+        if end - start < 2 {
+            continue;
+        }
+        let shortest = order[start..end]
+            .iter()
+            .map(|&i| inputs[i].key.len)
+            .min()
+            .expect("nonempty");
+        // Skip a whole common prefix in blocks. The first block is cached once
+        // for the group, rather than reread for every pair of members.
+        while depth < shortest {
+            let n = BLOCK.min(shortest - depth);
+            file.read_exact_at(
+                &mut reference[..n],
+                inputs[order[start]].key.offset + depth as u64,
+            )?;
+            let mut common = n;
+            for &i in &order[start + 1..end] {
+                file.read_exact_at(
+                    &mut candidate[..common],
+                    inputs[i].key.offset + depth as u64,
+                )?;
+                if candidate[..common] != reference[..common] {
+                    common = candidate[..common]
+                        .iter()
+                        .zip(&reference)
+                        .position(|(a, b)| a != b)
+                        .expect("different blocks");
+                }
+                if common == 0 {
+                    break;
+                }
+            }
+            depth += common;
+            if common != n {
+                break;
+            }
+        }
+        let bucket = |i: usize| -> io::Result<usize> {
+            let span = inputs[i].key;
+            if depth == span.len {
+                return Ok(0);
+            }
+            let mut byte = [0];
+            file.read_exact_at(&mut byte, span.offset + depth as u64)?;
+            Ok(byte[0] as usize + 1)
+        };
+        let mut counts = [0; 257];
+        for &i in &order[start..end] {
+            counts[bucket(i)?] += 1;
+        }
+        let mut offsets = [start; 257];
+        for b in 1..257 {
+            offsets[b] = offsets[b - 1] + counts[b - 1];
+        }
+        let mut next = offsets;
+        for &i in &order[start..end] {
+            let b = bucket(i)?;
+            output[next[b]] = i;
+            next[b] += 1;
+        }
+        order[start..end].copy_from_slice(&output[start..end]);
+        for b in 1..257 {
+            if counts[b] > 1 {
+                ranges.push((offsets[b], offsets[b] + counts[b], depth + 1));
+            }
+        }
+    }
+    Ok(order)
+}
+
+struct Comparator<'a> {
+    file: &'a File,
+    left: [u8; 16384],
+    right: [u8; 16384],
+}
+impl Comparator<'_> {
+    fn compare(&mut self, a: Span, b: Span) -> io::Result<Ordering> {
+        if a.offset == b.offset && a.len == b.len {
+            return Ok(Ordering::Equal);
+        }
+        let mut offset = 0;
+        while offset < a.len.min(b.len) {
+            let n = self.left.len().min(a.len.min(b.len) - offset);
+            self.file
+                .read_exact_at(&mut self.left[..n], a.offset + offset as u64)?;
+            self.file
+                .read_exact_at(&mut self.right[..n], b.offset + offset as u64)?;
+            let order = self.left[..n].cmp(&self.right[..n]);
+            if order != Ordering::Equal {
+                return Ok(order);
+            }
+            offset += n;
+        }
+        Ok(a.len.cmp(&b.len))
+    }
+}
+
+pub(super) fn read_text(file: &File, span: Span) -> io::Result<String> {
+    let mut bytes = vec![0; span.len];
+    file.read_exact_at(&mut bytes, span.offset)?;
+    String::from_utf8(bytes).map_err(|_| io::Error::other("invalid planner scratch"))
+}
+
+/// Validate RFC3339 shape, delegate calendar/offset arithmetic to jiff, and keep
+/// the decimal fraction separately. RFC3339 permits more digits than a library's
+/// nanosecond timestamp; trimming trailing zeros gives an exact lexical fraction.
+fn instant(text: &str) -> Option<(jiff::Timestamp, &str)> {
+    let b = text.as_bytes();
+    if b.len() < 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || !matches!(b[10], b'T' | b't')
+        || b[13] != b':'
+        || b[16] != b':'
+        || ![0..4, 5..7, 8..10, 11..13, 14..16, 17..19]
+            .iter()
+            .all(|r| b[r.clone()].iter().all(u8::is_ascii_digit))
+    {
+        return None;
+    }
+    // A leap-second spelling has no instant on the native UTC timeline.
+    if b[17] >= b'6' {
+        return None;
+    }
+    let mut end = 19;
+    let fraction = if b[end] == b'.' {
+        end += 1;
+        let start = end;
+        while end < b.len() && b[end].is_ascii_digit() {
+            end += 1;
+        }
+        if start == end {
+            return None;
+        }
+        &text[start..end]
+    } else {
+        ""
+    };
+    match &b[end..] {
+        [b'Z' | b'z'] => (),
+        [b'+' | b'-', a, c, b':', d, e] if [a, c, d, e].iter().all(|v| v.is_ascii_digit()) => {
+            let hours = (a - b'0') * 10 + (c - b'0');
+            let minutes = (d - b'0') * 10 + (e - b'0');
+            if hours > 23 || minutes > 59 {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    // Parse a whole-second spelling, avoiding rounding or precision loss.
+    let whole = format!("{}{}", &text[..19], &text[end..]);
+    let time: jiff::Timestamp = whole.parse().ok()?;
+    Some((time, fraction.trim_end_matches('0')))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(id: &str, task: &str, started: &str, attempt: u32) -> orch_domain::Run {
+        serde_json::from_value(serde_json::json!({
+            "id":id,"task_id":task,"agent_id":"missing","attempt":attempt,
+            "status":"succeeded","started_at":started,"workspace_path":"/never/open","prompt":"x"
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn long_prefixes_keep_full_task_fraction_and_opaque_order_with_lazy_branch() {
+        let prefix = "é".repeat(40_000);
+        let a = format!("{prefix}a");
+        let b = format!("{prefix}b");
+        let zeros = "0".repeat(80_000);
+        let fraction_a = format!("2026-01-01T00:00:00.{zeros}1Z");
+        let fraction_b = format!("2026-01-01T01:00:00.{zeros}10+01:00");
+        let mut plan = Planner::default();
+        plan.branch(&a, &format!("{prefix}branch\n")).unwrap();
+        for (id, task, started, attempt) in [
+            ("run_z", a.as_str(), fraction_b.as_str(), 0),
+            ("run_a", a.as_str(), fraction_a.as_str(), 0),
+            ("run_c", a.as_str(), b.as_str(), 0),
+            ("run_d", a.as_str(), a.as_str(), 7),
+            ("run_b", b.as_str(), a.as_str(), 0),
+        ] {
+            plan.run(&run(id, task, started, attempt)).unwrap();
+        }
+        let file = plan.file().unwrap();
+        let result: BTreeMap<_, _> = ["run_z", "run_a", "run_c", "run_d", "run_b"]
+            .into_iter()
+            .zip(plan.finish().unwrap())
+            .collect();
+        let expected = [
+            ("run_z", 2, 1, None),
+            ("run_a", 1, 2, Some(0)),
+            ("run_c", 4, 3, None),
+            ("run_d", 3, 4, Some(7)),
+            ("run_b", 1, 5, Some(0)),
+        ];
+        for (id, number, position, attempt) in expected {
+            let planned = &result[id];
+            assert_eq!(planned.metadata.number, number);
+            assert_eq!(planned.metadata.position, position);
+            assert_eq!(planned.metadata.attempt, attempt);
+            assert!(planned.metadata.branch.is_none());
+            assert_eq!(planned.branch.is_some(), id == "run_c");
+        }
+        assert_eq!(
+            read_text(&file, result["run_c"].branch.unwrap()).unwrap(),
+            format!("{prefix}branch\n")
+        );
+    }
+
+    #[test]
+    fn radix_delimiters_preserve_embedded_nul_prefixes_and_full_id_ties() {
+        let mut plan = Planner::default();
+        for (id, task, started) in [
+            ("run_z", "task", "\0"),
+            ("run_a", "task", "\0"),
+            ("run_b", "task", "\0\0"),
+            ("run_c", "task\0", "a"),
+            ("run_d", "task\0b", "a"),
+            ("run_e", "task\0", "a"),
+        ] {
+            plan.run(&run(id, task, started, 0)).unwrap();
+        }
+        let result: BTreeMap<_, _> = ["run_z", "run_a", "run_b", "run_c", "run_d", "run_e"]
+            .into_iter()
+            .zip(plan.finish().unwrap())
+            .collect();
+        for (id, number, counted) in [
+            ("run_a", 1, true),
+            ("run_z", 2, false),
+            ("run_b", 3, false),
+            ("run_c", 1, true),
+            ("run_e", 2, false),
+            ("run_d", 1, true),
+        ] {
+            assert_eq!(result[id].metadata.number, number, "{id}");
+            assert_eq!(result[id].metadata.attempt.is_some(), counted, "{id}");
+        }
+    }
+
+    #[test]
+    fn every_branch_is_checked_even_without_a_matching_run() {
+        for with_run in [false, true] {
+            let mut plan = Planner::default();
+            if with_run {
+                plan.run(&run("run_a", "different_task", "opaque", 0))
+                    .unwrap();
+            }
+            plan.branch("unmatched_task", &"é".repeat(40_000)).unwrap();
+            let file = plan.file().unwrap();
+            file.set_len(file.metadata().unwrap().len() - 1).unwrap();
+            assert_eq!(
+                plan.finish().err().unwrap().kind(),
+                io::ErrorKind::UnexpectedEof
+            );
+        }
+    }
+
+    #[test]
+    fn scratch_is_anonymous_mode_0600_and_short_reads_fail_planning() {
+        use std::os::unix::fs::MetadataExt;
+        let mut plan = Planner::default();
+        plan.run(&run("run_a", "task", "long-prefix-a", 0)).unwrap();
+        plan.run(&run("run_b", "task", "long-prefix-b", 0)).unwrap();
+        let file = plan.file().unwrap();
+        let metadata = file.metadata().unwrap();
+        assert_eq!(metadata.nlink(), 0);
+        assert_eq!(metadata.mode() & 0o777, 0o600);
+        file.set_len(0).unwrap();
+        assert_eq!(
+            plan.finish().err().unwrap().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+    }
+}

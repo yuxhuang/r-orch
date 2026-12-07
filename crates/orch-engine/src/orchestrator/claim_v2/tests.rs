@@ -591,6 +591,7 @@ fn old_run() -> Run {
         workspace_path: String::new(),
         prompt: String::new(),
         pid: None,
+        process_start: None,
         error: Some("synthetic".into()),
         error_kind: None,
         tokens: None,

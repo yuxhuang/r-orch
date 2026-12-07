@@ -219,6 +219,7 @@ mod tests {
             workspace_path: "/ws".to_owned(),
             prompt: "p".to_owned(),
             pid: None,
+            process_start: None,
             error: None,
             error_kind: None,
             tokens: None,

@@ -16,7 +16,9 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::fs_utils::{atomic_write_with_mode, owner_only};
-use orch_core::definition_yaml::{SeparatorLedger, YamlLimits, parse_yaml_bytes_scratch};
+use orch_core::definition_yaml::{
+    SeparatorLedger, SeparatorTerm, YamlLimits, parse_yaml_bytes_scratch,
+};
 
 fn invalid(message: impl Into<String>) -> Error {
     Error::invalid_arguments(message)
@@ -81,7 +83,9 @@ async fn parse_document_with(
     // copy at the source's length: charged, with the walk's parser, to the walk's ledger before
     // either is made, and ended below before the shared reader charges its own, so the two are
     // never held together.
-    let checked = (|| -> Result<()> {
+    // `parse_failed` is set when the walk's own parse failed on a text that holds a raw LS or PS,
+    // which the walk refuses by name.
+    let check = |text: &str, walk: &mut SeparatorLedger, parse_failed: &mut bool| -> Result<()> {
         let prepared = orch_core::definition_yaml::walk_text(bytes.len(), text, walk)
             .map_err(|refusal| invalid(format!("{}: {refusal}", path.display())))?;
         if let Some(reason) = prepared.text_fault() {
@@ -129,6 +133,7 @@ async fn parse_document_with(
                 if separator {
                     // The parse may be failing at the very break libyaml reads and the safe parser
                     // does not: refuse by name, as the shared reader does.
+                    *parse_failed = true;
                     invalid(format!(
                         "{}: {}",
                         path.display(),
@@ -166,7 +171,20 @@ async fn parse_document_with(
         }
         drop(prepared);
         Ok(())
-    })();
+    };
+    let mut parse_failed = false;
+    let mut checked = check(text, walk, &mut parse_failed);
+    if parse_failed && text.starts_with('\u{feff}') {
+        // The leading mark is one column of the first line (E63), so a first line that begins a
+        // block collection which goes on at column 0 fails to parse, as it does in 1.0. The walk
+        // that read the text without that column (E54) did not fail there: it reached the event
+        // that names the refusal, or went on to the shared read below, which names a raw LS or PS.
+        // Read the text without the column once more, so that the refusal is the one those
+        // readers give. A parse that fails there too fails with the same words as here.
+        walk.end_walk();
+        walk.release(SeparatorTerm::Source, bytes.len());
+        checked = check(&text['\u{feff}'.len_utf8()..], walk, &mut false);
+    }
     walk.end_walk();
     checked?;
     // The strict ceilings (no tag, depth 64 as expanded through aliases), not the shared
