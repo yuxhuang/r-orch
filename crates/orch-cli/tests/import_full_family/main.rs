@@ -8,3 +8,7 @@ mod native_runs;
 mod state_validation;
 
 mod task_staging;
+
+mod native_state;
+
+mod state_faults;

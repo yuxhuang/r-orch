@@ -7,6 +7,8 @@ pub mod memory;
 pub mod preflight;
 mod run_plan;
 mod shape;
+mod state;
+pub use state::{StateChange, StatePlan, StateSource};
 
 #[cfg(test)]
 mod tests;

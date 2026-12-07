@@ -15,9 +15,22 @@ pub enum Counter {
     /// Whole-retained-state observations: session entry, and any step that had
     /// to revalidate a committed Task prefix because no trusted plan was held.
     ColdTransitions,
+    /// State recovery proof/retry rows observed at a cold fixed point.
+    StatePrefixRowsRevisited,
+    /// State changes serialized when compiling the immutable plan digest.
+    StatePlanRowsEncoded,
+    /// Whole state document bytes rehashed at a source fixed point.
+    StateSourceBytesHashed,
+    /// Remaining unindexed state/native lookup row comparisons.
+    StateLookupRowsVisited,
+    /// Whole retained-state checks, including direct cold API calls.
+    StateColdTransitions,
+    /// Borrowed indexed key symbols; trie traversal is bounded by a constant
+    /// alphabet per byte, independently of the number of source rows.
+    StateIndexKeyBytes,
 }
 
-static COUNTERS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static COUNTERS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
 pub fn reset() {
     for counter in &COUNTERS {

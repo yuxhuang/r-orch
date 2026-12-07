@@ -355,6 +355,8 @@ mod tests {
                 probe: &probe,
                 runtime: &runtime,
                 report: Report::default(),
+                identities: Default::default(),
+                state_plan: None,
                 listed: 0,
                 tasks: BTreeMap::new(),
                 auto_agent: false,
