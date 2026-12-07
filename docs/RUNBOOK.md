@@ -30,6 +30,7 @@ If you are looking for *what r-orch is* and how to build it, start at the [READM
 | `.state.json.*.tmp` files piling up | [Temp-file litter](#state-file-temp-litter) |
 | `serve:started` logged but the daemon is not up | [serve:started ordering](#servestarted-precedes-the-batch-check) |
 | Planning an upgrade that migrates a SQLite database, or a sweep, backup or export that names a damaged retry diagnostic (the migration is built; the commands are specified, not built) | [Retry diagnostics and the pre-upgrade backup](#retry-diagnostics-and-the-pre-upgrade-backup) |
+| `orch import` exits 1 with `cannot start native writer: …` | [An offline import stops while starting the SQLite writer](#an-offline-import-stops-while-starting-the-sqlite-writer) |
 | Need to see what r-orch is doing internally | [Debugging](#debugging) |
 | Agent processes still running after a cancel | [Stray agent subprocesses](#stray-agent-subprocesses-after-a-cancel) |
 | An agent has run for hours and nothing stopped it | [`timeout_ms` is not a timeout](#timeout_ms-is-not-a-timeout) |
@@ -2026,3 +2027,23 @@ Queued cancellation preflights its history reads. If cancellation subsequently
 fails, the error reports the task state read back from storage alongside the
 failure; inspect that state before repeating the operation. A failed reply does
 not necessarily mean that the task write failed.
+
+
+## An offline import stops while starting the SQLite writer
+
+`orch import --from <project>` exits 1 and prints `"unfinished": true` with a detail that starts
+`cannot start native writer: `. The new destination exists, this run had not copied anything into it yet, and the
+1.0 `.orchestry/` directory was never written. The detail names one of five fixed stages. It never carries an error
+text, a path or a value, so the stage is all the command reports.
+
+| Detail after `cannot start native writer: ` | Meaning | What to do |
+|---|---|---|
+| `free disk space is below the floor` | The filesystem holding the destination has less free space than the larger of 5 GiB and 5% of its size. | Free space on that filesystem, then re-run with `--resume`. |
+| `free disk space cannot be read` | The free-space query failed. | Check that the filesystem holding the destination is mounted and readable, then re-run with `--resume`. |
+| `the database stayed busy; another connection is attached` | Another process kept the new database open for the whole five-second retry window. A short-lived reader is waited out; this one did not leave. | Stop the process that holds `<destination>/orch.db` open (`lsof` on that file names it), then re-run with `--resume`. |
+| `the database did not open` | Any other failure to open, configure or migrate the new database, for example a permission problem, a damaged database or one written by a newer orch. The cause is not printed. | Check that the destination is a directory you own with mode 0700 on a supported local filesystem. Re-run with `--resume`. If it is refused again, keep the destination as it is and report it. |
+| `the startup worker failed` | The background worker that opens the database did not return. | Re-run with `--resume`. If it repeats, keep the destination as it is and report it. |
+
+An existing destination is refused without `--resume` (`existing destination requires --resume`), so a plain
+re-run does not retry. Do not delete or edit files inside the destination to clear a refusal: it holds the
+import's progress, and the importer never repairs existing entries.

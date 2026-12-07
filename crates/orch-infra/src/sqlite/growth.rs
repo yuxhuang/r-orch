@@ -97,13 +97,202 @@ pub(super) fn admit_commit(
     }
 }
 
+/// Pause between attempts at the journal-mode switch while another connection
+/// is attached.
+const SWITCH_PAUSE: std::time::Duration = std::time::Duration::from_millis(5);
+
+/// Leave the write-ahead log for the rollback journal. SQLite refuses this
+/// switch at once with `SQLITE_BUSY`, without calling the busy handler, while
+/// any other connection is attached to the database; a short-lived reader on a
+/// fresh destination is enough. Only that refusal is retried, and only for the
+/// connection's own busy timeout (5 s for every connection this crate opens),
+/// so the switch never waits longer than any other statement does. Every other
+/// error, an exhausted budget and a mode other than `delete` are refused as
+/// before.
 pub(super) fn rollback_journal(conn: &Connection) -> Result<()> {
-    let mode: String = conn.query_row("PRAGMA journal_mode=DELETE", [], |r| r.get(0))?;
+    rollback_journal_with(conn, || ())
+}
+
+/// `rollback_journal`, calling `busy` before each pause after a refused attempt.
+fn rollback_journal_with(conn: &Connection, mut busy: impl FnMut()) -> Result<()> {
+    let budget: i64 = conn.pragma_query_value(None, "busy_timeout", |r| r.get(0))?;
+    let deadline = std::time::Instant::now()
+        + std::time::Duration::from_millis(u64::try_from(budget).unwrap_or(0));
+    let mode: String = loop {
+        match conn.query_row("PRAGMA journal_mode=DELETE", [], |r| r.get(0)) {
+            Err(rusqlite::Error::SqliteFailure(e, _))
+                if e.code == rusqlite::ErrorCode::DatabaseBusy
+                    && std::time::Instant::now() < deadline =>
+            {
+                busy();
+                std::thread::sleep(SWITCH_PAUSE);
+            }
+            other => break other?,
+        }
+    };
     if mode != "delete" {
         return Err(SqliteError::Overloaded);
     }
     conn.execute_batch("PRAGMA synchronous=FULL; PRAGMA cache_spill=ON; PRAGMA cache_size=-2048")?;
     Ok(())
+}
+
+/// The switch to the rollback journal while other connections are attached,
+/// driven by a reader held open by the test rather than by timing.
+#[cfg(test)]
+mod journal_switch_tests {
+    use super::*;
+    use rusqlite::{ErrorCode, OpenFlags};
+    use std::cell::Cell;
+    use std::time::{Duration, Instant};
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        path: std::path::PathBuf,
+        writer: Connection,
+    }
+
+    /// A populated database in WAL mode and a writer connection on it.
+    fn fixture() -> Fixture {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("orch.db");
+        let writer = Connection::open(&path).unwrap();
+        writer
+            .execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE t(a); INSERT INTO t VALUES (1);")
+            .unwrap();
+        Fixture {
+            _dir: dir,
+            path,
+            writer,
+        }
+    }
+
+    /// A second connection inside an open read transaction: the shape of the
+    /// short-lived readers that attach to a destination while it starts.
+    fn reader(f: &Fixture) -> Connection {
+        let reader =
+            Connection::open_with_flags(&f.path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        reader
+            .execute_batch("BEGIN; SELECT count(*) FROM t")
+            .unwrap();
+        reader
+    }
+
+    fn mode(conn: &Connection) -> String {
+        conn.pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn an_attached_reader_refuses_the_single_attempt_at_once() {
+        let f = fixture();
+        let _reader = reader(&f);
+        let started = Instant::now();
+        let refused = f
+            .writer
+            .query_row("PRAGMA journal_mode=DELETE", [], |r| r.get::<_, String>(0))
+            .unwrap_err();
+        assert!(
+            matches!(refused, rusqlite::Error::SqliteFailure(ref e, _) if e.code == ErrorCode::DatabaseBusy),
+            "{refused:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the busy timeout is not honoured by this statement"
+        );
+        assert_eq!(mode(&f.writer), "wal");
+    }
+
+    #[test]
+    fn a_reader_that_detaches_after_the_first_refusal_lets_the_switch_finish() {
+        let f = fixture();
+        let mut held = Some(reader(&f));
+        let refusals = Cell::new(0u32);
+        rollback_journal_with(&f.writer, || {
+            refusals.set(refusals.get() + 1);
+            // Release only after a refusal was seen, so the switch cannot have
+            // succeeded on its first attempt.
+            held.take();
+        })
+        .unwrap();
+        assert_eq!(refusals.get(), 1, "one refused attempt, then success");
+        assert_eq!(mode(&f.writer), "delete");
+        let synchronous: i64 = f
+            .writer
+            .pragma_query_value(None, "synchronous", |r| r.get(0))
+            .unwrap();
+        assert_eq!(synchronous, 2, "the rest of the switch still applies");
+        let spill: i64 = f
+            .writer
+            .pragma_query_value(None, "cache_spill", |r| r.get(0))
+            .unwrap();
+        assert_ne!(spill, 0);
+    }
+
+    #[test]
+    fn a_reader_that_never_detaches_is_refused_busy_after_the_connection_budget() {
+        let f = fixture();
+        f.writer.busy_timeout(Duration::from_millis(250)).unwrap();
+        let reader = reader(&f);
+        let refusals = Cell::new(0u32);
+        let started = Instant::now();
+        let error =
+            rollback_journal_with(&f.writer, || refusals.set(refusals.get() + 1)).unwrap_err();
+        let waited = started.elapsed();
+        assert!(error.is_busy(), "{error:?}");
+        assert!(refusals.get() >= 2, "retried, not refused once");
+        assert!(waited >= Duration::from_millis(250), "{waited:?}");
+        assert!(
+            waited < Duration::from_secs(5),
+            "bounded by the connection's own budget: {waited:?}"
+        );
+        assert_eq!(mode(&f.writer), "wal", "a refused switch changes nothing");
+        // The refusal is not sticky: the same connection switches once the
+        // reader is gone.
+        drop(reader);
+        rollback_journal(&f.writer).unwrap();
+        assert_eq!(mode(&f.writer), "delete");
+    }
+
+    #[test]
+    fn no_budget_means_one_attempt() {
+        let f = fixture();
+        f.writer.busy_timeout(Duration::ZERO).unwrap();
+        let _reader = reader(&f);
+        let refusals = Cell::new(0u32);
+        let error =
+            rollback_journal_with(&f.writer, || refusals.set(refusals.get() + 1)).unwrap_err();
+        assert!(error.is_busy(), "{error:?}");
+        assert_eq!(refusals.get(), 0);
+    }
+
+    #[test]
+    fn a_database_that_cannot_leave_its_mode_is_refused_not_retried() {
+        // An in-memory database reports `memory` for the requested `delete`.
+        let conn = Connection::open_in_memory().unwrap();
+        let refusals = Cell::new(0u32);
+        let error = rollback_journal_with(&conn, || refusals.set(refusals.get() + 1)).unwrap_err();
+        assert!(matches!(error, SqliteError::Overloaded), "{error:?}");
+        assert_eq!(refusals.get(), 0);
+    }
+
+    #[test]
+    fn an_error_other_than_busy_is_not_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("orch.db");
+        std::fs::write(&path, vec![0xA5; 4096]).unwrap();
+        let conn = Connection::open(&path).unwrap();
+        let refusals = Cell::new(0u32);
+        let error = rollback_journal_with(&conn, || refusals.set(refusals.get() + 1)).unwrap_err();
+        assert_eq!(refusals.get(), 0, "{error:?}");
+        assert!(
+            matches!(
+                &error,
+                SqliteError::Sql(rusqlite::Error::SqliteFailure(e, _)) if e.code == ErrorCode::NotADatabase
+            ),
+            "{error:?}"
+        );
+    }
 }
 
 #[cfg(test)]

@@ -1,22 +1,10 @@
 //! Interrupted real commands must retain whole groups and one final state point.
-use super::task_staging::command;
+use super::task_staging::{child, command};
 use serde_json::{Value, json};
-use std::{
-    fs,
-    path::Path,
-    process::{Child, Command, Stdio},
-    time::{Duration, Instant},
-};
+use std::{fs, path::Path, process::Command, time::Duration};
 
 const RECOVERY_GROUPS: usize = 24;
 
-struct ImportChild(Child);
-impl Drop for ImportChild {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
 fn query(root: &Path, destination: &str, script: &str) -> Value {
     let output = Command::new("/usr/bin/python3")
         .env_clear()
@@ -26,14 +14,23 @@ fn query(root: &Path, destination: &str, script: &str) -> Value {
         .arg(root.join(destination).join("orch.db"))
         .output()
         .unwrap();
-    assert!(output.status.success(), "{output:?}");
-    serde_json::from_slice(&output.stdout).unwrap()
+    assert!(
+        output.status.success(),
+        "query: {}",
+        child::describe(&output)
+    );
+    serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|error| panic!("query json: {error}: {}", child::describe(&output)))
 }
 fn mutation(root: &Path, statement: &str) {
     let output=Command::new("/usr/bin/python3").env_clear().env("HOME",root.join("home")).env("TMPDIR",root)
         .args(["-I","-c","import sqlite3,sys;c=sqlite3.connect(sys.argv[1]);c.executescript(sys.argv[2]);c.commit()"])
         .arg(root.join("resumed/orch.db")).arg(statement).output().unwrap();
-    assert!(output.status.success(), "{output:?}");
+    assert!(
+        output.status.success(),
+        "mutation: {}",
+        child::describe(&output)
+    );
 }
 fn snapshot(root: &Path, destination: &str) -> Value {
     query(
@@ -52,18 +49,20 @@ print(json.dumps(s))"#,
 }
 fn run(root: &Path, destination: &str, resume: bool, expected_detail: &str) -> Value {
     let output = command(root, destination, resume).output().unwrap();
-    assert_eq!(
-        output.status.code(),
-        Some(if expected_detail.is_empty() { 0 } else { 1 }),
-        "{output:?}"
+    child::expect_code(
+        &output,
+        if expected_detail.is_empty() { 0 } else { 1 },
+        "import",
     );
-    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let value: Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|error| panic!("import json: {error}: {}", child::describe(&output)));
     assert!(
         value["detail"]
             .as_str()
             .unwrap()
             .starts_with(expected_detail),
-        "{value}"
+        "{}",
+        child::describe(&output)
     );
     value
 }
@@ -155,32 +154,16 @@ fn real_cli_killed_recovery_group_and_final_fault_resume_equal_clean_import() {
     let path = root.path();
     source(path, RECOVERY_GROUPS);
     let original = source_bytes(path);
-    let child = command(path, "resumed", false)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let mut child = ImportChild(child);
-    let deadline = Instant::now() + Duration::from_secs(45);
-    loop {
-        assert!(
-            Instant::now() < deadline,
-            "no intermediate state checkpoint observed"
-        );
-        assert!(
-            child.0.try_wait().unwrap().is_none(),
-            "import completed before interruption witness"
-        );
-        if let Some(progress) = progress(path) {
-            let groups = progress["groups"].as_u64().unwrap();
-            if groups > 0 && groups < RECOVERY_GROUPS as u64 {
-                child.0.kill().unwrap();
-                child.0.wait().unwrap();
-                break;
-            }
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    let mut importer = child::Captured::spawn(command(path, "resumed", false));
+    importer
+        .watch(Duration::from_secs(45), Duration::from_millis(5), || {
+            let groups = progress(path)?["groups"].as_u64().unwrap();
+            (groups > 0 && groups < RECOVERY_GROUPS as u64).then_some(())
+        })
+        .unwrap_or_else(|failure| {
+            panic!("no intermediate state checkpoint before interruption witness: {failure}")
+        });
+    importer.kill();
     let retained = snapshot(path, "resumed");
     assert!(
         retained["counters"]
@@ -316,7 +299,7 @@ fn real_cli_state_transactions_include_exact_thousand_and_aggregate_over_thousan
         )
         .unwrap();
         let output = command(path, "resumed", false).output().unwrap();
-        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        child::expect_code(&output, 0, "import");
         let log = String::from_utf8(output.stderr).unwrap();
         let budgets: Vec<u64> = log
             .lines()
@@ -349,8 +332,9 @@ fn completed_state_allows_an_unrelated_appended_task_stage_to_resume_after_proce
     source(path, 1);
     super::legacy_runs::unfinished_at(path, &path.join("resumed"), || {
         let output = command(path, "resumed", true).output().unwrap();
-        assert_eq!(output.status.code(), Some(1), "{output:?}");
-        serde_json::from_slice(&output.stdout).unwrap()
+        child::expect_code(&output, 1, "unfinished import");
+        serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|error| panic!("import json: {error}: {}", child::describe(&output)))
     });
     let mut task = orch_core::test_support::make_task();
     task.id = "zzz_new".into();
@@ -360,39 +344,25 @@ fn completed_state_allows_an_unrelated_appended_task_stage_to_resume_after_proce
         serde_yaml_ng::to_string(&task).unwrap(),
     )
     .unwrap();
-    let child = command(path, "resumed", true)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let mut child = ImportChild(child);
-    let deadline = Instant::now() + Duration::from_secs(45);
-    loop {
-        assert!(
-            Instant::now() < deadline,
-            "no appended Task cursor observed"
-        );
-        assert!(
-            child.0.try_wait().unwrap().is_none(),
-            "appended Task sealed before interruption witness"
-        );
-        let marker = query(
-            path,
-            "resumed",
-            r#"import sqlite3,sys,json
+    let mut importer = child::Captured::spawn(command(path, "resumed", true));
+    importer
+        .watch(Duration::from_secs(45), Duration::from_millis(5), || {
+            let marker = query(
+                path,
+                "resumed",
+                r#"import sqlite3,sys,json
 c=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True)
 r=c.execute("SELECT value FROM daemon_config WHERE key LIKE 'import:%'").fetchone();print(r[0])"#,
-        );
-        if marker
-            .get("task")
-            .is_some_and(|task| task["id"] == "zzz_new")
-        {
-            child.0.kill().unwrap();
-            child.0.wait().unwrap();
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
+            );
+            marker
+                .get("task")
+                .is_some_and(|task| task["id"] == "zzz_new")
+                .then_some(())
+        })
+        .unwrap_or_else(|failure| {
+            panic!("no appended Task cursor before interruption witness: {failure}")
+        });
+    importer.kill();
     assert!(progress(path).unwrap()["complete"].as_bool().unwrap());
     run(path, "resumed", true, "");
     let resumed = snapshot(path, "resumed");

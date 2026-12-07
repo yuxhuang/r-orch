@@ -121,6 +121,16 @@ pub enum SqliteError {
     Backup(String),
 }
 impl SqliteError {
+    /// SQLite refused for `SQLITE_BUSY`: another connection held a lock the
+    /// statement could not wait out.
+    pub fn is_busy(&self) -> bool {
+        matches!(
+            self,
+            Self::Sql(rusqlite::Error::SqliteFailure(failure, _))
+                if failure.code == rusqlite::ErrorCode::DatabaseBusy
+        )
+    }
+
     /// The callback's own panic, when this answer carries one: as
     /// `CallbackPanicked`, or inside an `OperationRollback` when the request's
     /// rollback then failed too. Resume it on the caller with `resume_unwind`.
