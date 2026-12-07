@@ -1006,3 +1006,43 @@ fn zero_length_prompt_objects_still_reserve_the_native_reader_window() {
     assert_eq!(all_rows(&database(root.path())), before);
     run(root.path(), &["--resume"], 0);
 }
+
+/// Listing metadata is one aggregate ledger, so exhausting it implicates no source
+/// item: the final object has the empty path whichever directory was being listed, the
+/// mechanism is the listing's and not the rendering's, and nothing is created.
+#[test]
+fn aggregate_metadata_exhaustion_has_an_empty_path_and_creates_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    source(root.path());
+    let tasks = root.path().join("source/.orchestry/tasks");
+    // Names of several lengths, so the room left after the refused entry varies.
+    for n in 0..5000 {
+        fs::write(
+            tasks.join(format!("{}{n:04}.yml", "t".repeat(1 + n % 7))),
+            b"",
+        )
+        .unwrap();
+    }
+    let source_before = super::source_safety::source_snapshot(root.path());
+    for extra in [1_200_000, 1_200_300, 1_200_600] {
+        let limit = (orch_infra::import::preflight::TERMINAL_RESERVE_BYTES + extra).to_string();
+        for mode in [&["--dry-run"][..], &[]] {
+            let mut args = vec!["--memory-limit-bytes", limit.as_str()];
+            args.extend_from_slice(mode);
+            let refused = run(root.path(), &args, 2);
+            let memory = &refused["memory_budget"];
+            assert_eq!(
+                memory["mechanism"], "metadata",
+                "{extra} {mode:?}: {refused}"
+            );
+            assert_eq!(memory["phase"], "pre_write", "{extra} {mode:?}: {refused}");
+            assert_eq!(memory["path"], "", "{extra} {mode:?}: {refused}");
+            assert!(!root.path().join("data").exists());
+            assert!(!root.path().join("source/.orch-project").exists());
+        }
+    }
+    assert_eq!(
+        super::source_safety::source_snapshot(root.path()),
+        source_before
+    );
+}

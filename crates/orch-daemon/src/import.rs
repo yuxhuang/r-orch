@@ -109,6 +109,11 @@ fn outcome(exit_code: u8, detail: &str) -> ImportOutcome {
 
 const PRE_WRITE_MEMORY: &str =
     "memory budget exhausted before any write; nothing was changed; raise --memory-limit-bytes";
+/// A refusal before the first table or row write whose new destination could not be
+/// taken away again. It is the one pre-write refusal that is not exit 2: the report
+/// is the refusal's, the destination is an empty leftover, and the import stays
+/// marked unfinished.
+const PRE_WRITE_RESIDUE: &str = "memory budget exhausted before any table or row write, but the new destination could not be removed; remove it before importing again";
 const POST_WRITE_MEMORY: &str = "memory budget exhausted after writes began; import unfinished; resume with a larger --memory-limit-bytes";
 
 /// Exit 2, before the first destination write. After a write the refusal is an
@@ -302,11 +307,18 @@ async fn no_listener(source: &Path, request: &ImportRequest) -> Result<(), ()> {
 struct RenderedReport<'a>(&'a preflight::Report);
 struct RenderedFindings<'a>(&'a preflight::Capped<preflight::Finding>);
 struct RenderedFinding<'a>(&'a preflight::Finding);
-struct ReportPath<'a>(&'a str);
+/// A finding's path as the report shows it: below the project's `.orchestry/`. A
+/// resource finding that implicates no single item has the empty path, which stays
+/// empty: it is the process-level sentinel and names nothing below the source.
+struct ReportPath<'a>(&'a preflight::Finding);
 
 impl serde::Serialize for ReportPath<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(&format_args!(".orchestry/{}", self.0))
+        let finding = self.0;
+        if finding.rule == preflight::MEMORY_RULE && finding.path.is_empty() {
+            return serializer.serialize_str("");
+        }
+        serializer.collect_str(&format_args!(".orchestry/{}", finding.path))
     }
 }
 
@@ -316,7 +328,7 @@ impl serde::Serialize for RenderedFinding<'_> {
         let f = self.0;
         let resource = usize::from(f.mechanism.is_some()) + usize::from(f.phase.is_some());
         let mut value = serializer.serialize_struct("Finding", 5 + resource)?;
-        value.serialize_field("path", &ReportPath(&f.path))?;
+        value.serialize_field("path", &ReportPath(f))?;
         value.serialize_field("rule", &f.rule)?;
         value.serialize_field("limit", &f.limit)?;
         value.serialize_field("observed", &f.observed)?;
@@ -551,14 +563,24 @@ fn create_private_dir(
     Ok(dir)
 }
 
-fn ensure_data_home(path: &Path, wrote: &mut bool) -> Result<ConfinedDir, ()> {
+/// Make the data home and any missing ancestors, appending each directory this
+/// call created (outermost first) to `created`, so a refusal that leaves the new
+/// destination empty can take them away again.
+fn ensure_data_home(
+    path: &Path,
+    wrote: &mut bool,
+    created: &mut Vec<PathBuf>,
+) -> Result<ConfinedDir, ()> {
     match ConfinedDir::open(path) {
         Ok(dir) => Ok(dir),
         Err(ConfinedError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
-            let parent = ensure_data_home(path.parent().ok_or(())?, wrote)?;
+            let parent = ensure_data_home(path.parent().ok_or(())?, wrote, created)?;
             let name = path.file_name().ok_or(())?;
             match create_private_dir(&parent, name, wrote) {
-                Ok(dir) => Ok(dir),
+                Ok(dir) => {
+                    created.push(path.to_owned());
+                    Ok(dir)
+                }
                 Err(ConfinedError::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     parent.open_dir(name).map_err(|_| ())
                 }
@@ -575,6 +597,72 @@ fn ensure_data_home(path: &Path, wrote: &mut bool) -> Result<ConfinedDir, ()> {
 enum FloorRefusal {
     Unreadable,
     Below,
+}
+
+/// Take away a destination this invocation created, and the data-home directories
+/// made for it, after a refusal that came before any table or row was written (E26,
+/// R112). Everything it removes is named: the holder, the layout directories
+/// `DataDir` makes and the database files SQLite opens. A directory is removed only
+/// when empty and the destination only when the name still reaches the directory
+/// that was locked, so an entry that is not this invocation's is never deleted: it
+/// stops the removal with `Err` and stays. A data-home directory that is no longer
+/// empty belongs to someone else by now and stays without an error.
+fn remove_fresh_destination(
+    data: Arc<DataDir>,
+    dest: &Path,
+    created_home: &[PathBuf],
+) -> Result<(), ()> {
+    use nix::sys::stat::fstat;
+    use std::io::ErrorKind::{DirectoryNotEmpty, NotFound};
+    fn absent<T>(result: Result<T, ConfinedError>) -> Result<(), ()> {
+        match result {
+            Ok(_) => Ok(()),
+            Err(ConfinedError::Io(e)) if e.kind() == NotFound => Ok(()),
+            Err(_) => Err(()),
+        }
+    }
+    // Every storage worker has stopped and dropped its clone before the open failed.
+    let data = Arc::try_unwrap(data).map_err(|_| ())?;
+    let root = data.root();
+    for name in ["orch.db-wal", "orch.db-shm", "orch.db-journal", "orch.db"] {
+        absent(root.remove_file(name))?;
+    }
+    for (parent, child) in [("blobs", "sha256"), ("blobs", "tmp"), ("spool", "finish")] {
+        match root.open_dir(parent) {
+            Ok(dir) => absent(dir.remove_dir(child))?,
+            Err(error) => absent(Err::<(), _>(error))?,
+        }
+    }
+    for name in ["blobs", "repos", "spool", "backups", "run"] {
+        absent(root.remove_dir(name))?;
+    }
+    // The lock is held through its open description, so it can go while it is held.
+    absent(root.remove_file("orch.lock"))?;
+    if !root.list().map_err(|_| ())?.is_empty() {
+        return Err(());
+    }
+    let name = dest.file_name().ok_or(())?;
+    let parent = ConfinedDir::open(dest.parent().ok_or(())?).map_err(|_| ())?;
+    let named = parent.open_dir(name).map_err(|_| ())?;
+    let (named, locked) = (fstat(&named).map_err(|_| ())?, fstat(root).map_err(|_| ())?);
+    if (named.st_dev, named.st_ino) != (locked.st_dev, locked.st_ino) {
+        return Err(());
+    }
+    parent.remove_dir(name).map_err(|_| ())?;
+    parent.sync().map_err(|_| ())?;
+    drop(data);
+    for path in created_home.iter().rev() {
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return Err(());
+        };
+        let parent = ConfinedDir::open(parent).map_err(|_| ())?;
+        match parent.remove_dir(name) {
+            Ok(()) => parent.sync().map_err(|_| ())?,
+            Err(ConfinedError::Io(e)) if matches!(e.kind(), NotFound | DirectoryNotEmpty) => {}
+            Err(_) => return Err(()),
+        }
+    }
+    Ok(())
 }
 
 fn disk_floor(data: &DataDir) -> Result<(), FloorRefusal> {
@@ -971,8 +1059,11 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
             .await
         {
             Ok(prepared) => Arc::new(prepared),
+            // The first failure on the ledger is the cause: a check that stopped on the
+            // limit leaves the ledger too full for a small later reservation, and that
+            // one's refusal is only where the missing room showed.
             Err(preflight::PreflightError::Memory(failure)) => {
-                return memory_outcome(failure);
+                return memory_outcome(budget.failure().unwrap_or(failure));
             }
             Err(_) => {
                 return outcome(
@@ -1005,7 +1096,18 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
             text
         }
         Err(RenderError::Memory(failure)) => {
-            let mut refused = memory_outcome(failure);
+            // A check that stopped on the selected limit may have left the ledger no
+            // room to render its own report. That refusal is the cause and carries the
+            // finding's mechanism and path (empty for aggregate metadata); the
+            // rendering's refusal is only where the missing room showed.
+            let mut refused = match report_memory_refusal(&prepared.report) {
+                Some(refusal) => {
+                    let mut refused = outcome(2, PRE_WRITE_MEMORY);
+                    refused.report_json = refusal_only(&refusal);
+                    refused
+                }
+                None => memory_outcome(failure),
+            };
             refused.procedural_exclusion = result.procedural_exclusion;
             return refused;
         }
@@ -1126,24 +1228,26 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
     // Unknown publication/startup outcomes remain conservatively unfinished; whether a
     // later memory refusal is pre- or post-write is decided by the first table or row
     // write, which the storage records on `memory`.
-    let data = {
+    let fresh = existing.is_none();
+    let (data, created_home) = {
         let home = request.data_home.clone();
         let create_home = request.data_dir.is_none();
         let path = dest.clone();
         match tokio::task::spawn_blocking(move || {
             let mut wrote = false;
+            let mut created = Vec::new();
             let result = (|| {
                 if existing.is_none() && create_home {
-                    ensure_data_home(&home, &mut wrote)?;
+                    ensure_data_home(&home, &mut wrote, &mut created)?;
                 }
                 acquire_data(&path, existing, &mut wrote)
             })();
-            (result, wrote)
+            (result, wrote, created)
         })
         .await
         {
-            Ok((Ok(data), _)) => Arc::new(data),
-            Ok((Err(()), wrote)) => {
+            Ok((Ok(data), _, created)) => (Arc::new(data), created),
+            Ok((Err(()), wrote, _)) => {
                 result.exit_code = if wrote { 1 } else { 2 };
                 result.unfinished = wrote;
                 result.detail =
@@ -1187,10 +1291,28 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
         // from a connection or the migration, for one) is the cause, not the disk.
         Ok(Err(stopped)) => {
             result.detail = stopped.stop.detail().into();
-            return match memory.budget().failure().or(stopped.memory) {
-                Some(failure) => refuse_memory(result, failure, phase_of(&memory)),
-                None => result,
+            let Some(failure) = memory.budget().failure().or(stopped.memory) else {
+                return result;
             };
+            let phase = phase_of(&memory);
+            let mut result = refuse_memory(result, failure, phase);
+            // A refusal before any table or row write promises that nothing changed.
+            // A destination this invocation created is therefore taken away again
+            // (a retained one is the stopped import's own and stays as it was).
+            if fresh && matches!(phase, Phase::PreWrite) {
+                let dest = dest.clone();
+                let removed = tokio::task::spawn_blocking(move || {
+                    remove_fresh_destination(data, &dest, &created_home)
+                })
+                .await;
+                if matches!(removed, Ok(Ok(()))) {
+                    result.unfinished = false;
+                } else {
+                    result.exit_code = 1;
+                    result.detail = PRE_WRITE_RESIDUE.into();
+                }
+            }
+            return result;
         }
         Err(_) => {
             result.detail = StartupStop::WorkerFailed.detail().into();
@@ -1498,6 +1620,9 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
                 // confined bytes. Drain every receipt before shutdown or unlock.
                 let step = match current.take() {
                     Some(row) => {
+                        // Where a test may hold ledger room between this row's load and
+                        // the stage envelope the storage admits for it.
+                        let _held = stage(&dest, "task_stage", &budget);
                         storage
                             .stage_import_task_in_session(&mut task_session, row, false)
                             .await
@@ -1682,10 +1807,11 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
         {
             result.detail = "source changed, listener appeared or cancelled before completion; import unfinished".into();
         } else {
-            let record = ensure_data_home(&request.data_home, &mut true).and_then(|_| {
-                paths::write_project_record(&request.data_home, &caller.project, &dest)
-                    .map_err(|_| ())
-            });
+            let record =
+                ensure_data_home(&request.data_home, &mut true, &mut Vec::new()).and_then(|_| {
+                    paths::write_project_record(&request.data_home, &caller.project, &dest)
+                        .map_err(|_| ())
+                });
             if record.is_err() {
                 result.detail = "project record publication failed; import unfinished".into();
             } else if cancelled(&cancel) || prepared.verify_legacy_sources().is_err() {
@@ -2954,6 +3080,60 @@ mod native_tests {
         }
     }
 
+    /// The Task's stage envelope is admitted on its own, after the row was loaded and
+    /// while it is held. The test above refuses the load; this one leaves the load all
+    /// it needs and refuses only the envelope, so a stage that stopped charging it
+    /// would let this Task through.
+    #[tokio::test]
+    async fn a_task_stage_envelope_that_does_not_fit_is_refused_and_a_resume_completes() {
+        async fn with_room(leave: u64) -> (tempfile::TempDir, PathBuf, ImportOutcome) {
+            let root = tempfile::tempdir().unwrap();
+            let source = ledger_source(root.path(), 0);
+            std::fs::remove_file(source.join(".orchestry/runs/run_a.jsonl")).unwrap();
+            let dest = root.path().join("destination");
+            let outcome = {
+                let _hook = staged(dest, leave_at("task_stage", leave));
+                run(ledger_request(root.path(), &source, None, false, false)).await
+            };
+            (root, source, outcome)
+        }
+        // The least room the stage needs: bisect the one place the hook acts.
+        let (mut none, mut enough) = (0u64, 64 << 20);
+        assert_eq!(with_room(enough).await.2.exit_code, 0);
+        while enough - none > 1 {
+            let middle = none + (enough - none) / 2;
+            if with_room(middle).await.2.exit_code == 0 {
+                enough = middle;
+            } else {
+                none = middle;
+            }
+        }
+        assert!(
+            enough > 65_536,
+            "the envelope is more than its fixed allowance"
+        );
+        let (root, source, refused) = with_room(enough - 1).await;
+        assert_eq!(refused.exit_code, 1, "{}", refused.detail);
+        assert!(
+            refused.unfinished && refused.imported == 0,
+            "{}",
+            refused.detail
+        );
+        let refusal = refusal_of(&refused);
+        assert_eq!(refusal["phase"], "post_write");
+        assert_eq!(refusal["mechanism"], "orch");
+        assert!(
+            refused
+                .detail
+                .contains("resume with a larger --memory-limit-bytes")
+        );
+        // Not the earlier boundary: the first Task was loaded, so only the stage said no.
+        assert!(root.path().join("destination").exists());
+        let done = run(ledger_request(root.path(), &source, None, false, true)).await;
+        assert_eq!(done.exit_code, 0, "{}", done.detail);
+        assert!(!done.unfinished && !has_refusal(&done));
+    }
+
     /// What one SQLite context takes from a ledger: its fixed record, the write-ahead-log
     /// allowance and the heap, as the ledger itself reports it.
     fn sqlite_charge() -> u64 {
@@ -3587,11 +3767,10 @@ mod native_tests {
         })
     }
 
-    #[tokio::test]
-    async fn a_refused_migration_working_set_is_pre_write_exit_2_and_changes_no_table_or_row() {
-        // What the open storage keeps after the workers and the connection: one clean
-        // run measures it, so the starved runs can leave room for the connection and
-        // for nothing the migration then asks for.
+    /// What the open storage keeps after the workers and the connection: one clean run
+    /// measures it, so a starved run can leave room for the connection and for nothing
+    /// the migration then asks for.
+    async fn startup_behind() -> u64 {
         let root = tempfile::tempdir().unwrap();
         let source = ledger_source(root.path(), 1);
         let measured = Arc::new(std::sync::Mutex::new(None));
@@ -3607,7 +3786,13 @@ mod native_tests {
         let (before_workers, at_pinned) = measured.lock().unwrap().unwrap();
         let behind = before_workers - at_pinned - storage_workers_charge();
         assert!(behind > 0, "the connection is charged to the ledger");
+        behind
+    }
 
+    #[tokio::test]
+    async fn a_refused_migration_working_set_is_pre_write_exit_2_and_leaves_a_fresh_destination_absent()
+     {
+        let behind = startup_behind().await;
         // Below the migration's own deterministic working set (it is at least 160 KiB).
         for slack in [1, 100_000] {
             let root = tempfile::tempdir().unwrap();
@@ -3627,10 +3812,233 @@ mod native_tests {
             assert_eq!(refusal["mechanism"], "orch", "{slack}: {refusal}");
             assert_eq!(refused.imported, 0);
             assert!(refused.detail.contains("raise --memory-limit-bytes"));
-            let (names, rows) = fingerprint(&dest);
-            assert!(rows.is_empty(), "no table exists: {names:?} {rows:?}");
+            // "Nothing was changed" is true of the whole destination, not only of its
+            // tables: the holder, the layout and the database file are not left behind,
+            // and the invocation is not an unfinished import.
+            assert!(
+                !dest.exists(),
+                "{slack}: {:?}",
+                std::fs::read_dir(root.path())
+            );
+            assert!(!refused.unfinished, "{slack}: {}", refused.detail);
+            drop(held);
+            // The ordinary retry needs no --resume, and the refusal is not remembered.
+            let done = run(ledger_request(root.path(), &source, None, false, false)).await;
+            assert_eq!(done.exit_code, 0, "{slack}: {}", done.detail);
+            assert!(!done.unfinished && !has_refusal(&done));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_fresh_start_removes_the_data_home_it_made_and_keeps_what_it_did_not() {
+        let behind = startup_behind().await;
+        for pre_existing in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let source = ledger_source(root.path(), 1);
+            let outer = root.path().join("outer");
+            if pre_existing {
+                // Not made by this invocation: its entry stays, as the directory does.
+                std::fs::create_dir(&outer).unwrap();
+                std::fs::write(outer.join("keep"), "x").unwrap();
+            }
+            let home = outer.join("made/home");
+            let project = paths::default_name(&source.canonicalize().unwrap()).unwrap();
+            let dest = home.join(&project);
+            let mut request = ledger_request(root.path(), &source, None, false, false);
+            request.data_home = home.clone();
+            request.data_dir = None;
+            let held = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let refused = {
+                let _hook = staged(
+                    dest.clone(),
+                    starve_after_workers(behind, 1, held.clone(), Arc::default()),
+                );
+                run(request).await
+            };
+            assert_eq!(refused.exit_code, 2, "{}", refused.detail);
+            assert_eq!(refusal_of(&refused)["phase"], "pre_write");
+            assert!(!refused.unfinished);
+            assert!(!dest.exists() && !home.exists() && !outer.join("made").exists());
+            assert_eq!(outer.exists(), pre_existing, "only a made directory goes");
+            if pre_existing {
+                assert_eq!(std::fs::read_to_string(outer.join("keep")).unwrap(), "x");
+            }
             drop(held);
         }
+    }
+
+    #[tokio::test]
+    async fn a_refused_start_on_a_retained_destination_changes_no_table_or_row_and_resumes() {
+        let behind = startup_behind().await;
+        let root = tempfile::tempdir().unwrap();
+        let source = ledger_source(root.path(), 3);
+        let dest = root.path().join("destination");
+        // A stopped import: the schema is current and no row is stored.
+        let limit = (preflight::TERMINAL_RESERVE_BYTES
+            + sqlite_charge()
+            + storage_workers_charge()
+            + 12_000_000)
+            .to_string();
+        let first = run(ledger_request(
+            root.path(),
+            &source,
+            Some(&limit),
+            false,
+            false,
+        ))
+        .await;
+        assert_eq!(first.exit_code, 1, "{}", first.detail);
+        let before = fingerprint(&dest);
+        let held = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let refused = {
+            let _hook = staged(
+                dest.clone(),
+                starve_after_workers(behind, 1, held.clone(), Arc::default()),
+            );
+            run(ledger_request(root.path(), &source, None, false, true)).await
+        };
+        assert_eq!(refused.exit_code, 2, "{}", refused.detail);
+        assert_eq!(refusal_of(&refused)["phase"], "pre_write");
+        // The retained prefix is the earlier import's own: it stays, as it was, and the
+        // import it belongs to is still unfinished.
+        assert!(refused.unfinished, "{}", refused.detail);
+        assert_eq!(fingerprint(&dest), before);
+        drop(held);
+        let done = run(ledger_request(root.path(), &source, None, false, true)).await;
+        assert_eq!(done.exit_code, 0, "{}", done.detail);
+        assert!(!done.unfinished && !has_refusal(&done));
+    }
+
+    /// The listing metadata is one aggregate ledger: its exhaustion implicates no source
+    /// item, whichever directory the scan was listing. The listing keeps the remainder it
+    /// was admitted, so the report is rendered without room, and the refusal that
+    /// reaches the caller must still be the listing's, not the rendering's.
+    #[tokio::test]
+    async fn aggregate_metadata_exhaustion_is_reported_as_metadata_with_the_empty_path() {
+        for extra in [1_200_000u64, 1_200_300, 1_200_600, 3_500_000] {
+            let root = tempfile::tempdir().unwrap();
+            let source = ledger_source(root.path(), 1);
+            // Names of several lengths, so the room left after the refused entry differs
+            // from one run to the next and a later small reservation may or may not fit.
+            for n in 0..5000 {
+                let name = format!(".orchestry/tasks/{}{n:04}.yml", "t".repeat(1 + n % 7));
+                std::fs::write(source.join(name), "").unwrap();
+            }
+            let limit = (preflight::TERMINAL_RESERVE_BYTES + extra).to_string();
+            let refused = run(ledger_request(
+                root.path(),
+                &source,
+                Some(&limit),
+                true,
+                false,
+            ))
+            .await;
+            assert_eq!(refused.exit_code, 2, "{extra}: {}", refused.detail);
+            assert!(refused.detail.contains("raise --memory-limit-bytes"));
+            let refusal = refusal_of(&refused);
+            assert_eq!(refusal["mechanism"], "metadata", "{extra}: {refusal}");
+            assert_eq!(refusal["phase"], "pre_write", "{extra}: {refusal}");
+            assert_eq!(refusal["path"], "", "{extra}: {refusal}");
+        }
+    }
+
+    /// The same refusal as a report: the finding in the list and the terminal object a
+    /// caller reads carry the empty path at the root and in a nested directory, while an
+    /// item's finding, memory or not, keeps its `.orchestry/` prefix.
+    #[tokio::test]
+    async fn aggregate_and_item_memory_findings_render_their_own_paths() {
+        use orch_infra::import::memory::MemoryLimit;
+        let entry = |name: &str| 704 + 6 * u64::try_from(name.len()).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join(".orchestry/tasks")).unwrap();
+        std::fs::write(root.path().join(".orchestry/tasks/a.yml"), "").unwrap();
+        let full = entry("tasks") + entry("a.yml");
+        // One byte short at the root listing, then in the nested one.
+        for (limit, scanning) in [(entry("tasks") - 1, "root"), (full - 1, "tasks")] {
+            let budget = Budget::new(limit.to_string().parse::<MemoryLimit>().unwrap());
+            let report = preflight::preflight(
+                root.path().to_owned(),
+                preflight::Options::new(budget),
+                Arc::new(preflight::SystemProbe),
+            )
+            .await
+            .unwrap();
+            let terminal = report_memory_refusal(&report).expect("a memory refusal");
+            assert_eq!(terminal.mechanism, Mechanism::Metadata, "{scanning}");
+            assert_eq!(terminal.path, "", "{scanning}");
+            let rendered: serde_json::Value =
+                serde_json::from_str(&render_report(&report).unwrap()).unwrap();
+            let listed = &rendered["refusals"]["listed"];
+            assert_eq!(listed.as_array().unwrap().len(), 1, "{scanning}: {listed}");
+            assert_eq!(listed[0]["rule"], "memory_budget", "{scanning}");
+            assert_eq!(listed[0]["path"], "", "{scanning}: {listed}");
+        }
+        let finding = |rule, path: &str| preflight::Finding {
+            path: path.into(),
+            rule,
+            limit: Some(1),
+            observed: None,
+            detail: "d".into(),
+            mechanism: Some(Mechanism::Orch),
+            phase: Some(Phase::PreWrite),
+        };
+        let mut report = preflight::Report::default();
+        report
+            .refusals
+            .listed
+            .push(finding(preflight::MEMORY_RULE, "runs/a.jsonl"));
+        // An ordinary finding is never the aggregate sentinel, even at an empty path.
+        report.refusals.listed.push(finding("entries", ""));
+        let rendered: serde_json::Value =
+            serde_json::from_str(&render_report(&report).unwrap()).unwrap();
+        let paths: Vec<_> = rendered["refusals"]["listed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["path"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(paths, [".orchestry/runs/a.jsonl", ".orchestry/"]);
+    }
+
+    #[test]
+    fn removing_a_fresh_destination_takes_its_own_entries_and_the_home_it_made() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("a/b");
+        let dest = home.join("project");
+        let (mut wrote, mut created) = (false, Vec::new());
+        ensure_data_home(&home, &mut wrote, &mut created).unwrap();
+        assert_eq!(created, [root.path().join("a"), home.clone()]);
+        let data = acquire_data(&dest, None, &mut wrote).unwrap();
+        // What SQLite's open may have left, and nothing else.
+        for name in ["orch.db", "orch.db-wal", "orch.db-shm", "orch.db-journal"] {
+            std::fs::write(dest.join(name), "").unwrap();
+        }
+        remove_fresh_destination(Arc::new(data), &dest, &created).unwrap();
+        assert!(!root.path().join("a").exists());
+    }
+
+    #[test]
+    fn removal_never_deletes_an_entry_it_did_not_name_and_keeps_a_home_that_gained_one() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let dest = home.join("project");
+        let (mut wrote, mut created) = (false, Vec::new());
+        ensure_data_home(&home, &mut wrote, &mut created).unwrap();
+        let data = acquire_data(&dest, None, &mut wrote).unwrap();
+        std::fs::write(dest.join("stray"), "x").unwrap();
+        assert!(remove_fresh_destination(Arc::new(data), &dest, &created).is_err());
+        assert_eq!(std::fs::read_to_string(dest.join("stray")).unwrap(), "x");
+
+        // Another entry in a made home directory is not ours to delete either; the
+        // destination itself still goes.
+        std::fs::remove_dir_all(&home).unwrap();
+        let mut created = Vec::new();
+        ensure_data_home(&home, &mut wrote, &mut created).unwrap();
+        let data = acquire_data(&dest, None, &mut wrote).unwrap();
+        std::fs::write(home.join("sibling"), "y").unwrap();
+        remove_fresh_destination(Arc::new(data), &dest, &created).unwrap();
+        assert!(!dest.exists());
+        assert_eq!(std::fs::read_to_string(home.join("sibling")).unwrap(), "y");
     }
 
     #[tokio::test]
@@ -4137,6 +4545,139 @@ mod native_tests {
             assert!(pair[1].3 <= 2 * pair[0].3 + 1024);
             assert_eq!((pair[0].5, pair[0].6), (pair[1].5, pair[1].6));
         }
+    }
+
+    /// An independent read-only reader of a destination, in its own process and
+    /// holding a read transaction until `release` is called, like the observers
+    /// that attach to a destination while the importer starts.
+    struct AttachedReader(std::process::Child);
+    impl AttachedReader {
+        fn attach(destination: &Path) -> Self {
+            use std::io::BufRead;
+            let mut child = python(
+                destination.parent().unwrap(),
+                "import sqlite3,sys;c=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True);c.execute('BEGIN');c.execute('SELECT count(*) FROM sqlite_master').fetchall();print('attached',flush=True);sys.stdin.read()",
+            )
+            .arg(destination.join("orch.db"))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+            let mut line = String::new();
+            std::io::BufReader::new(child.stdout.as_mut().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            assert_eq!(line.trim(), "attached");
+            Self(child)
+        }
+        fn release(mut self) {
+            drop(self.0.stdin.take());
+            assert!(self.0.wait().unwrap().success());
+        }
+    }
+    impl Drop for AttachedReader {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// A one-task source and a destination that already holds an empty database
+    /// file, so that a resume opens the writer on a file others can attach to.
+    fn resumable_destination(root: &Path) -> PathBuf {
+        let source = root.join("source");
+        let tasks = source.join(".orchestry/tasks");
+        std::fs::create_dir_all(&tasks).unwrap();
+        std::fs::write(tasks.join("alpha.yml"), "id: alpha\ntitle: synthetic\ndescription: source file\nstatus: todo\npriority: 1\ncreated_at: '2025-01-01T00:00:00.000Z'\nupdated_at: '2025-01-01T00:00:00.000Z'\nattempts: 0\nmax_attempts: 3\n").unwrap();
+        std::fs::create_dir(root.join("tmp")).unwrap();
+        let holder = Holder {
+            kind: LockKind::Import,
+            pid: std::process::id(),
+            started_at: "synthetic".into(),
+            binary_version: "test".into(),
+            executable: "orch import".into(),
+        };
+        let dest = root.join("destination");
+        let data = DataDir::acquire(&dest, &holder).unwrap();
+        // An empty database file that is already in write-ahead-log mode is at
+        // schema version zero: the import must run every migration, and it leaves
+        // the log for the rollback journal first, which is the switch that readers
+        // attached to the file refuse.
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(dest.join("orch.db"))
+                .unwrap();
+        }
+        let output = python(
+            root,
+            "import sqlite3,sys;c=sqlite3.connect(sys.argv[1]);assert c.execute('PRAGMA journal_mode=WAL').fetchall()==[('wal',)];c.close()",
+        )
+        .arg(dest.join("orch.db"))
+        .output()
+        .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        drop(data);
+        source
+    }
+
+    #[tokio::test]
+    async fn a_reader_attached_for_the_whole_window_is_refused_as_busy_and_the_resume_completes() {
+        let _serial = SERIAL.lock().await;
+        let root = tempfile::tempdir().unwrap();
+        let source = resumable_destination(root.path());
+        let reader = AttachedReader::attach(&root.path().join("destination"));
+        let started = std::time::Instant::now();
+        let refused = import_offline(
+            request(root.path(), &source, true),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await;
+        assert_eq!(refused.exit_code, 1, "{}", refused.detail);
+        assert!(refused.unfinished);
+        assert_eq!(refused.imported, 0);
+        assert_eq!(refused.detail, StartupStop::DatabaseBusy.detail());
+        assert!(
+            started.elapsed() >= std::time::Duration::from_secs(4),
+            "the switch was retried for the connection's budget, not refused at once: {:?}",
+            started.elapsed()
+        );
+        assert!(!source.join(".orch-project").exists());
+        reader.release();
+        let resumed = import_offline(
+            request(root.path(), &source, true),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await;
+        assert_eq!(resumed.exit_code, 0, "{}", resumed.detail);
+        assert!(!resumed.unfinished);
+        assert!(source.join(".orch-project").exists());
+    }
+
+    #[tokio::test]
+    async fn a_short_lived_reader_does_not_stop_the_import() {
+        let _serial = SERIAL.lock().await;
+        let root = tempfile::tempdir().unwrap();
+        let source = resumable_destination(root.path());
+        let reader = AttachedReader::attach(&root.path().join("destination"));
+        // Detach shortly after the importer starts, from another thread, while
+        // the importer's own switch is waiting on it.
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            reader.release();
+        });
+        let result = import_offline(
+            request(root.path(), &source, true),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await;
+        release.join().unwrap();
+        assert_eq!(result.exit_code, 0, "{}", result.detail);
+        assert!(!result.unfinished);
+        assert!(source.join(".orch-project").exists());
     }
 
     #[test]
