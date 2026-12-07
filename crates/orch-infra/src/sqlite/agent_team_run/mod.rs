@@ -3247,6 +3247,20 @@ pub(super) enum NativeError {
     Aborted,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum PositionEndpoint {
+    Min,
+    Max,
+}
+impl PositionEndpoint {
+    fn aggregate(self) -> &'static str {
+        match self {
+            Self::Min => "MIN",
+            Self::Max => "MAX",
+        }
+    }
+}
+
 impl Family {
     fn name(self) -> &'static str {
         match self {
@@ -3261,6 +3275,18 @@ impl Family {
             Self::Team => "teams",
             Self::Run => "runs",
         }
+    }
+    /// One end of a project's positions. The two ends are separate statements
+    /// on purpose: SQLite answers a lone `MIN` or `MAX` with one descent of an
+    /// index on `(project_id, position)` (`runs_by_position`) but reads every
+    /// row of the project to answer both in one statement, which made each
+    /// fresh Run cost the whole project prefix.
+    pub(super) fn position_endpoint_sql(self, endpoint: PositionEndpoint) -> String {
+        format!(
+            "SELECT {}(position) FROM {} WHERE project_id=?1",
+            endpoint.aggregate(),
+            self.table()
+        )
     }
     fn counter(self) -> &'static str {
         match self {
@@ -4244,17 +4270,18 @@ impl<'a, 'conn> NativeSql<'a, 'conn> {
                 },
             )));
         }
-        let (min, max): (Option<i64>, Option<i64>) = self.tx.query_row(
-            &format!(
-                "SELECT MIN(position),MAX(position) FROM {} WHERE project_id=?1",
-                family.table()
-            ),
-            [self.project],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
+        let endpoint = |which| -> NativeResult<Option<i64>> {
+            Ok(self
+                .tx
+                .query_row(&family.position_endpoint_sql(which), [self.project], |r| {
+                    r.get(0)
+                })?)
+        };
+        let min = endpoint(PositionEndpoint::Min)?;
         if min.is_some_and(|v| v <= 0) {
             return Err(native_corrupt(family, id, "counter", "position"));
         }
+        let max = endpoint(PositionEndpoint::Max)?;
         if max.is_some_and(|v| v > last) {
             return Err(NativeError::Counter(Box::new(if counter.is_none() {
                 super::SqliteError::CounterMissing {

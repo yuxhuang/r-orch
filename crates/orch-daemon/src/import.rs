@@ -96,6 +96,30 @@ pub async fn import_offline(request: ImportRequest, cancel: Arc<AtomicBool>) -> 
     }
 }
 
+/// The refusal text for a destination whose schema is not the current one. A
+/// bare "delete the destination" is not enough: the project record under the data
+/// home still names the removed directory and a completed import leaves a pointer
+/// in the source, and either refuses the next import. Name every entry that
+/// exists. Nothing is deleted here; paths are `Debug`-escaped so a hostile name
+/// cannot shape the text.
+fn reimport_guidance(dest: &Path, record: &Path, source: &Path) -> String {
+    let pointer = source.join(".orch-project");
+    let mut entries = vec![format!("the destination {dest:?}")];
+    for (what, path) in [
+        ("its project record", record),
+        ("the source pointer", &pointer),
+    ] {
+        if std::fs::symlink_metadata(path).is_ok() {
+            entries.push(format!("{what} {path:?}"));
+        }
+    }
+    format!(
+        "incompatible destination schema; import refused before writing, nothing changed; \
+         to import again, delete {}",
+        entries.join(", ")
+    )
+}
+
 fn outcome(exit_code: u8, detail: &str) -> ImportOutcome {
     ImportOutcome {
         exit_code,
@@ -599,6 +623,45 @@ enum FloorRefusal {
     Below,
 }
 
+/// Why an existing data home, or the record directory inside it, cannot take the
+/// project record this import publishes last, as a refusal worded for the operator
+/// (E93); `None` when it can, or when nothing there exists yet or can be opened.
+/// Publication has always refused a directory not owned by the importing user or open
+/// to group or other (`data_dir::paths::write_project_record`), after every row was
+/// written. This asks the same question of the same directories before the first
+/// destination write, so it refuses nothing that completed before. It only reads: the
+/// directory, its mode and its entries are left as they are, and a missing or
+/// unopenable directory is left to the setup that follows, which decides as before.
+fn data_home_refusal(home: &Path) -> Option<String> {
+    use nix::sys::stat::fstat;
+    let uid = nix::unistd::geteuid().as_raw();
+    let judge = |dir: &ConfinedDir, path: &Path, what: &str| {
+        let stat = fstat(dir).ok()?;
+        if stat.st_uid != uid {
+            return Some(format!(
+                "{what} {path:?} is owned by uid {}, not by the importing user (uid {uid}); \
+                 import refused before writing, nothing changed; \
+                 point ORCH_DATA_HOME at a private directory you own and retry",
+                stat.st_uid
+            ));
+        }
+        (stat.st_mode & 0o077 != 0).then(|| {
+            format!(
+                "{what} {path:?} has mode {:04o}, but the import publishes its project record \
+                 there and requires a directory private to its owner; \
+                 import refused before writing, nothing changed; \
+                 run `chmod 700 {path:?}` and retry, or point ORCH_DATA_HOME at a private directory",
+                stat.st_mode & 0o7777
+            )
+        })
+    };
+    let dir = ConfinedDir::open(home).ok()?;
+    judge(&dir, home, "data home").or_else(|| {
+        let records = dir.open_dir("projects").ok()?;
+        judge(&records, &home.join("projects"), "project record directory")
+    })
+}
+
 /// Take away a destination this invocation created, and the data-home directories
 /// made for it, after a refusal that came before any table or row was written (E26,
 /// R112). Everything it removes is named: the holder, the layout directories
@@ -812,7 +875,7 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
         use sha2::{Digest, Sha256};
         format!("{:x}", Sha256::digest(project.as_bytes()))
     };
-    match std::fs::symlink_metadata(request.data_home.join("projects").join(record_name)) {
+    match std::fs::symlink_metadata(request.data_home.join("projects").join(&record_name)) {
         Ok(_)
             if paths::read_project_record_for_import(&request.data_home, &project)
                 .ok()
@@ -858,6 +921,16 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(_) => return outcome(2, "cannot inspect destination"),
     };
+    // A retained destination is opened by SQLite for the replay check below, and even
+    // a read rewrites its shared-memory index. An unsuitable data home, which
+    // publication would refuse after every row, is refused before that first access.
+    // A dry run writes nothing, so it keeps reporting what it always reported.
+    if existing.is_some()
+        && !request.dry_run
+        && let Some(detail) = data_home_refusal(&request.data_home)
+    {
+        return outcome(2, &detail);
+    }
     // Completed replay is read-only until a missing pointer is repaired. In
     // particular it never opens the writer, reruns recovery or sets policy.
     if existing.is_some() {
@@ -1018,11 +1091,13 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
                 }
                 return repair_outcome(0, "import already complete");
             }
+            // Owner ruling (escalation 83): a destination whose schema is not this
+            // binary's exact one, older or newer, finished or not, is never migrated,
+            // resumed, replayed or pointer-repaired. Nothing has been opened for
+            // writing; the owner removes the destination and imports again.
             Ok(Err(CompletionError::Schema)) => {
-                return outcome(
-                    2,
-                    "incompatible destination schema; import refused before writing",
-                );
+                let record = request.data_home.join("projects").join(&record_name);
+                return outcome(2, &reimport_guidance(&dest, &record, &source));
             }
             Ok(Ok(BudgetedCompletion {
                 completion: None, ..
@@ -1228,6 +1303,14 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
     // Unknown publication/startup outcomes remain conservatively unfinished; whether a
     // later memory refusal is pre- or post-write is decided by the first table or row
     // write, which the storage records on `memory`.
+    // The project record goes into the data home last and is refused there when the
+    // home is not private to its owner. Say so now, before the destination or any
+    // row exists, and without touching the home. A retained destination was already
+    // judged at its start; this is the first point at which a fresh one can be, after
+    // the source's own refusals, which keep their precedence and their report.
+    if let Some(detail) = data_home_refusal(&request.data_home) {
+        return outcome(2, &detail);
+    }
     let fresh = existing.is_none();
     let (data, created_home) = {
         let home = request.data_home.clone();
@@ -3354,6 +3437,22 @@ mod native_tests {
 
     #[tokio::test]
     async fn completion_catalogues_are_charged_together_and_a_tight_remainder_refuses_them() {
+        // Only the simultaneous catalogue admission is starved. Returning the
+        // injected charge at `released` leaves later native integrity checks on
+        // the real selected ledger, rather than extending the synthetic shortage.
+        fn headroom(leave: u64) -> StageHook {
+            let mut held = None;
+            Box::new(move |point, budget| {
+                if point == "completion" {
+                    let remaining = budget.remaining().unwrap();
+                    assert!(remaining > leave);
+                    held = Some(budget.reserve(Mechanism::Orch, remaining - leave).unwrap());
+                } else if point == "released" {
+                    drop(held.take());
+                }
+                Vec::new()
+            })
+        }
         let probe = tempfile::tempdir().unwrap();
         let need = completion_need(&ledger_source(probe.path(), 3)).await;
         assert!(need > 0);
@@ -3363,7 +3462,7 @@ mod native_tests {
         let source = ledger_source(root.path(), 3);
         let dest = root.path().join("destination");
         let refused = {
-            let _hook = staged(dest.clone(), leave_at("completion", need - 1));
+            let _hook = staged(dest.clone(), headroom(need - 1));
             run(ledger_request(root.path(), &source, None, false, false)).await
         };
         assert_eq!(refused.exit_code, 1, "{}", refused.detail);
@@ -3389,13 +3488,14 @@ mod native_tests {
             !source.join(".orch-project").exists(),
             "no pointer was published"
         );
-        // The same ledger with exactly what they need completes, the selection is the
-        // only difference, and the refused invocation left a prefix that resumes.
+        // Exactly enough room admits all three catalogues; the synthetic shortage
+        // then ends. The one-byte difference is the only change at that boundary,
+        // and the refused invocation left a prefix that resumes.
         let exact = tempfile::tempdir().unwrap();
         let exact_source = ledger_source(exact.path(), 3);
         let exact_dest = exact.path().join("destination");
         let done = {
-            let _hook = staged(exact_dest, leave_at("completion", need));
+            let _hook = staged(exact_dest, headroom(need));
             run(ledger_request(
                 exact.path(),
                 &exact_source,
@@ -4431,6 +4531,400 @@ mod native_tests {
             .unwrap()
     }
 
+    /// A synthetic data home that already holds entries of its own (a file, a nested
+    /// directory and a link), at `mode`, so a refusal that touches any of them shows.
+    fn populate_home(home: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(home.join("nested/deeper")).unwrap();
+        std::fs::write(home.join("keep.txt"), "synthetic keep").unwrap();
+        std::fs::write(home.join("nested/deeper/inner.bin"), [0u8, 1, 2]).unwrap();
+        std::os::unix::fs::symlink("keep.txt", home.join("link")).unwrap();
+        std::fs::set_permissions(home, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn mode_of(path: &Path) -> u32 {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path).unwrap().mode() & 0o7777
+    }
+
+    /// Every entry under `root`, root included: kind, bytes or link target, mode,
+    /// owner and modification time, so an entry made and removed again shows too.
+    fn snapshot(root: &Path) -> std::collections::BTreeMap<PathBuf, String> {
+        use std::os::unix::fs::MetadataExt;
+        fn describe(path: &Path) -> (String, bool) {
+            let meta = std::fs::symlink_metadata(path).unwrap();
+            let kind = if meta.file_type().is_symlink() {
+                format!("link {:?}", std::fs::read_link(path).unwrap())
+            } else if meta.is_dir() {
+                "dir".into()
+            } else {
+                use sha2::{Digest, Sha256};
+                format!(
+                    "file sha256 {:x}",
+                    Sha256::digest(std::fs::read(path).unwrap())
+                )
+            };
+            (
+                format!(
+                    "{kind} mode {:o} uid {} mtime {}.{}",
+                    meta.mode(),
+                    meta.uid(),
+                    meta.mtime(),
+                    meta.mtime_nsec()
+                ),
+                meta.is_dir(),
+            )
+        }
+        fn walk(dir: &Path, root: &Path, out: &mut std::collections::BTreeMap<PathBuf, String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                let (text, is_dir) = describe(&path);
+                out.insert(path.strip_prefix(root).unwrap().to_owned(), text);
+                if is_dir {
+                    walk(&path, root, out);
+                }
+            }
+        }
+        let mut out = std::collections::BTreeMap::new();
+        out.insert(PathBuf::from("."), describe(root).0);
+        walk(root, root, &mut out);
+        out
+    }
+
+    /// Fail naming only the entries that differ between two snapshots.
+    #[track_caller]
+    fn assert_untouched(
+        after: &std::collections::BTreeMap<PathBuf, String>,
+        before: &std::collections::BTreeMap<PathBuf, String>,
+        context: &str,
+    ) {
+        let changed: Vec<_> = after
+            .keys()
+            .chain(before.keys())
+            .filter(|key| after.get(*key) != before.get(*key))
+            .map(|key| format!("{key:?}: {:?} -> {:?}", before.get(key), after.get(key)))
+            .collect();
+        assert!(changed.is_empty(), "{context}: changed {changed:#?}");
+    }
+
+    /// `ledger_request` against `home`, in the explicit-destination layout or, when
+    /// `default_layout`, with the destination derived inside the home as the CLI does.
+    fn home_request(
+        root: &Path,
+        source: &Path,
+        home: &Path,
+        default_layout: bool,
+        (dry_run, resume): (bool, bool),
+    ) -> ImportRequest {
+        let mut request = ledger_request(root, source, None, dry_run, resume);
+        request.data_home = home.to_owned();
+        if default_layout {
+            request.data_dir = None;
+        }
+        request
+    }
+
+    /// E93. The import writes its project record into the data home last, and that
+    /// publication has always refused a home that is not private to its owner, after
+    /// the destination, its rows and its blobs were written. The refusal now comes
+    /// before the first destination write, names the remedy, and leaves the home, its
+    /// mode and every entry in it exactly as they were.
+    #[tokio::test]
+    async fn an_unsuitable_existing_data_home_is_refused_before_any_write() {
+        let _serial = SERIAL.lock().await;
+        for default_layout in [false, true] {
+            for mode in [0o755, 0o750, 0o705, 0o777] {
+                let root = tempfile::tempdir().unwrap();
+                let source = ledger_source(root.path(), 1);
+                let home = root.path().join("home");
+                populate_home(&home, mode);
+                let before = snapshot(&home);
+                let context = format!("default layout {default_layout}, mode {mode:o}");
+                let result = run(home_request(
+                    root.path(),
+                    &source,
+                    &home,
+                    default_layout,
+                    (false, false),
+                ))
+                .await;
+                assert_eq!(result.exit_code, 2, "{context}: {}", result.detail);
+                assert!(!result.unfinished && result.imported == 0, "{context}");
+                for expected in [
+                    "data home".to_owned(),
+                    format!("{mode:04o}"),
+                    "import refused before writing, nothing changed".to_owned(),
+                    format!("chmod 700 {home:?}"),
+                ] {
+                    assert!(
+                        result.detail.contains(&expected),
+                        "{context}: {:?} lacks {expected:?}",
+                        result.detail
+                    );
+                }
+                assert_untouched(
+                    &snapshot(&home),
+                    &before,
+                    &format!("{context}: the home was touched"),
+                );
+                assert_eq!(mode_of(&home), mode, "{context}");
+                assert!(!root.path().join("destination").exists(), "{context}");
+                assert!(!source.join(".orch-project").exists(), "{context}");
+            }
+        }
+    }
+
+    /// The record directory inside a private home is held to the same rule.
+    #[tokio::test]
+    async fn an_unsuitable_existing_record_directory_is_refused_before_any_write() {
+        let _serial = SERIAL.lock().await;
+        for default_layout in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let source = ledger_source(root.path(), 1);
+            let home = root.path().join("home");
+            populate_home(&home, 0o700);
+            let records = home.join("projects");
+            std::fs::create_dir(&records).unwrap();
+            std::fs::write(records.join("unrelated"), "synthetic record").unwrap();
+            set_mode(&records, 0o755);
+            let before = snapshot(&home);
+            let result = run(home_request(
+                root.path(),
+                &source,
+                &home,
+                default_layout,
+                (false, false),
+            ))
+            .await;
+            assert_eq!(result.exit_code, 2, "{default_layout}: {}", result.detail);
+            assert!(!result.unfinished && result.imported == 0);
+            assert!(
+                result.detail.contains(&format!("chmod 700 {records:?}")),
+                "{}",
+                result.detail
+            );
+            assert_untouched(&snapshot(&home), &before, "{default_layout}");
+            assert!(!root.path().join("destination").exists());
+        }
+    }
+
+    /// A dry run writes nothing and has never read the home's mode, so it still
+    /// reports what it reported before; the real import is what refuses.
+    #[tokio::test]
+    async fn a_dry_run_is_unchanged_by_an_unsuitable_existing_data_home() {
+        let _serial = SERIAL.lock().await;
+        for default_layout in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let source = ledger_source(root.path(), 1);
+            let home = root.path().join("home");
+            populate_home(&home, 0o755);
+            let before = snapshot(&home);
+            let result = run(home_request(
+                root.path(),
+                &source,
+                &home,
+                default_layout,
+                (true, false),
+            ))
+            .await;
+            assert_eq!(result.exit_code, 0, "{default_layout}: {}", result.detail);
+            assert_eq!(result.detail, "dry run; no import batches admitted");
+            assert_untouched(&snapshot(&home), &before, "dry run");
+            assert!(!root.path().join("destination").exists());
+        }
+    }
+
+    /// A resume that would write more rows into a retained prefix refuses first when
+    /// the home became unsuitable since, leaving the prefix and the home as they were;
+    /// once the owner follows the remedy the same resume finishes.
+    #[tokio::test]
+    async fn a_resume_refuses_an_unsuitable_data_home_before_writing_and_then_completes() {
+        let _serial = SERIAL.lock().await;
+        for default_layout in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let source = ledger_source(root.path(), 0);
+            // The task whose envelope the limit below cannot admit leaves a prefix.
+            std::fs::remove_file(source.join(".orchestry/runs/run_a.jsonl")).unwrap();
+            std::fs::write(
+                source.join(".orchestry/tasks/alpha.yml"),
+                format!(
+                    "id: alpha\ntitle: synthetic\ndescription: {}\nstatus: todo\npriority: 1\ncreated_at: '2025-01-01T00:00:00.000Z'\nupdated_at: '2025-01-01T00:00:00.000Z'\nattempts: 0\nmax_attempts: 3\n",
+                    "x".repeat(65_536)
+                ),
+            )
+            .unwrap();
+            let limit = (preflight::TERMINAL_RESERVE_BYTES
+                + sqlite_charge()
+                + storage_workers_charge()
+                + 22_000_000u64)
+                .to_string();
+            let home = root.path().join("home");
+            populate_home(&home, 0o700);
+            let mut first =
+                home_request(root.path(), &source, &home, default_layout, (false, false));
+            first.memory_limit = Some(limit);
+            let first = run(first).await;
+            assert_eq!(first.exit_code, 1, "{default_layout}: {}", first.detail);
+            assert!(first.unfinished);
+
+            // The retained prefix is the destination: inside the home in the default
+            // layout, beside it otherwise. Both are watched.
+            let watch = || {
+                let mut seen = snapshot(&home);
+                if !default_layout {
+                    let kept = snapshot(&root.path().join("destination"));
+                    seen.extend(
+                        kept.into_iter()
+                            .map(|(k, v)| (Path::new("destination").join(k), v)),
+                    );
+                }
+                seen
+            };
+            set_mode(&home, 0o755);
+            // A dry run over the retained prefix writes nothing and still reports what
+            // it did before; it is the real resume that refuses.
+            let dry = run(home_request(
+                root.path(),
+                &source,
+                &home,
+                default_layout,
+                (true, true),
+            ))
+            .await;
+            assert_eq!(dry.exit_code, 0, "{default_layout}: {}", dry.detail);
+            assert_eq!(dry.detail, "dry run; no import batches admitted");
+            let retained = watch();
+            let refused = run(home_request(
+                root.path(),
+                &source,
+                &home,
+                default_layout,
+                (false, true),
+            ))
+            .await;
+            assert_eq!(refused.exit_code, 2, "{default_layout}: {}", refused.detail);
+            assert!(!refused.unfinished && refused.imported == 0);
+            assert!(refused.detail.contains(&format!("chmod 700 {home:?}")));
+            assert_untouched(&watch(), &retained, &format!("{default_layout}"));
+            assert!(!source.join(".orch-project").exists());
+
+            set_mode(&home, 0o700);
+            let done = run(home_request(
+                root.path(),
+                &source,
+                &home,
+                default_layout,
+                (false, true),
+            ))
+            .await;
+            assert_eq!(done.exit_code, 0, "{default_layout}: {}", done.detail);
+            assert!(source.join(".orch-project").exists());
+            assert_eq!(mode_of(&home), 0o700);
+            assert_eq!(
+                std::fs::read_to_string(home.join("keep.txt")).unwrap(),
+                "synthetic keep"
+            );
+        }
+    }
+
+    /// What succeeded before still succeeds, with the home's mode and contents kept:
+    /// a private home that already has entries (and a private record directory), a
+    /// home that does not exist yet, and the replay of a completed import.
+    #[tokio::test]
+    async fn suitable_and_absent_data_homes_still_import_and_a_completed_replay_is_unchanged() {
+        let _serial = SERIAL.lock().await;
+        for default_layout in [false, true] {
+            // An existing private home, with a private record directory of its own.
+            let root = tempfile::tempdir().unwrap();
+            let source = ledger_source(root.path(), 1);
+            let home = root.path().join("home");
+            populate_home(&home, 0o700);
+            let records = home.join("projects");
+            std::fs::create_dir(&records).unwrap();
+            std::fs::write(records.join("unrelated"), "synthetic record").unwrap();
+            set_mode(&records, 0o700);
+            let result = run(home_request(
+                root.path(),
+                &source,
+                &home,
+                default_layout,
+                (false, false),
+            ))
+            .await;
+            assert_eq!(result.exit_code, 0, "{default_layout}: {}", result.detail);
+            assert_eq!((mode_of(&home), mode_of(&records)), (0o700, 0o700));
+            assert_eq!(
+                std::fs::read_to_string(home.join("keep.txt")).unwrap(),
+                "synthetic keep"
+            );
+            assert_eq!(
+                std::fs::read_to_string(records.join("unrelated")).unwrap(),
+                "synthetic record"
+            );
+            assert!(source.join(".orch-project").exists());
+
+            // The replay of a completed import is refused before any write while the
+            // home is not private, by the project record read that has always come
+            // first (its detail says nothing of the mode: that wording is unchanged),
+            // and it reports completion once the home is private again.
+            let completed = snapshot(&home);
+            set_mode(&home, 0o755);
+            let held = snapshot(&home);
+            let refused = run(home_request(
+                root.path(),
+                &source,
+                &home,
+                default_layout,
+                (false, true),
+            ))
+            .await;
+            assert_eq!(refused.exit_code, 2, "{default_layout}: {}", refused.detail);
+            assert!(
+                refused.detail.starts_with("project record "),
+                "{}",
+                refused.detail
+            );
+            assert_untouched(&snapshot(&home), &held, "{default_layout}");
+            set_mode(&home, 0o700);
+            assert_untouched(&snapshot(&home), &completed, "{default_layout}");
+            let replayed = run(home_request(
+                root.path(),
+                &source,
+                &home,
+                default_layout,
+                (false, true),
+            ))
+            .await;
+            assert_eq!(
+                replayed.exit_code, 0,
+                "{default_layout}: {}",
+                replayed.detail
+            );
+            assert_eq!(replayed.detail, "import already complete");
+
+            // A home that does not exist yet is made private and then holds the record.
+            let fresh = tempfile::tempdir().unwrap();
+            let fresh_source = ledger_source(fresh.path(), 1);
+            let absent = fresh.path().join("not/yet/home");
+            let result = run(home_request(
+                fresh.path(),
+                &fresh_source,
+                &absent,
+                default_layout,
+                (false, false),
+            ))
+            .await;
+            assert_eq!(result.exit_code, 0, "{default_layout}: {}", result.detail);
+            assert_eq!(mode_of(&absent), 0o700);
+            assert_eq!(mode_of(&absent.join("projects")), 0o700);
+        }
+    }
+
     /// The work counters are process-global: tests that run an import serialize.
     static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -5049,5 +5543,36 @@ mod report_buffer_tests {
         let mut result = outcome(2, "x");
         attach_refusal(&mut result, &one);
         assert_eq!(result.report_json, refusal_only(&one));
+    }
+}
+
+#[cfg(test)]
+mod reimport_guidance_tests {
+    use super::reimport_guidance;
+
+    #[test]
+    fn it_names_only_entries_that_exist_and_escapes_hostile_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let dest = root.path().join("dest\n\u{1b}[31m\"x");
+        let record = root.path().join("record");
+        let source = root.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        let bare = reimport_guidance(&dest, &record, &source);
+        assert_eq!(bare.matches("delete").count(), 1, "{bare}");
+        assert!(!bare.contains("project record") && !bare.contains("source pointer"));
+        assert!(!bare.contains('\n') && !bare.contains('\u{1b}'), "{bare:?}");
+        std::fs::write(&record, b"").unwrap();
+        std::fs::write(source.join(".orch-project"), b"").unwrap();
+        let full = reimport_guidance(&dest, &record, &source);
+        assert!(full.starts_with("incompatible destination schema; import refused before writing"));
+        assert!(
+            full.contains("its project record") && full.contains("the source pointer"),
+            "{full}"
+        );
+        assert!(!full.contains('\n') && !full.contains('\u{1b}'), "{full:?}");
+        assert!(
+            !dest.exists() && record.exists(),
+            "the guidance deletes nothing"
+        );
     }
 }

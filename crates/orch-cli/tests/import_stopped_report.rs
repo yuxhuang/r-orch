@@ -6,9 +6,19 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 const RUNS: usize = 1001;
+
+/// E55: no single import invocation may exceed this. A regression to growing
+/// work then fails with a message instead of leaving the job hanging.
+const RUN_CAP: Duration = Duration::from_secs(300);
+/// E55: the whole scenario's median of three runs must stay within twice main's
+/// 1.117 s median (2 * 1.1169694879790768 s). Wall time is machine dependent, so
+/// it is checked by the ignored test below on the machine being qualified. The
+/// ordinary tests only enforce `RUN_CAP`; work growth is `t21_scaling`'s job.
+const E55_MEDIAN_BOUND: Duration = Duration::from_micros(2_233_938);
 
 fn fixture() -> (tempfile::TempDir, Vec<String>) {
     let root = tempfile::tempdir().unwrap();
@@ -118,6 +128,43 @@ print(json.dumps(s,default=lambda v: {'bytes':v.hex()}))"#,
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
+fn drain(mut pipe: impl std::io::Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        pipe.read_to_end(&mut bytes).unwrap();
+        bytes
+    })
+}
+
+/// `Command::output` with a deadline: kill and fail rather than wait forever.
+fn output_within(mut command: Command, cap: Duration, args: &[&str]) -> std::process::Output {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout = drain(child.stdout.take().unwrap());
+    let stderr = drain(child.stderr.take().unwrap());
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if started.elapsed() > cap {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("{args:?}: import exceeded the {cap:?} cap and was killed");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    std::process::Output {
+        status,
+        stdout: stdout.join().unwrap(),
+        stderr: stderr.join().unwrap(),
+    }
+}
+
 fn run(root: &Path, ids: &[String], args: &[&str], exit: i32) -> Value {
     let mut command = Command::new(env!("CARGO_BIN_EXE_orch"));
     command
@@ -137,7 +184,7 @@ fn run(root: &Path, ids: &[String], args: &[&str], exit: i32) -> Value {
     for id in ids {
         command.args(["--assume-stopped", id]);
     }
-    let output = command.output().unwrap();
+    let output = output_within(command, RUN_CAP, args);
     assert_eq!(output.status.code(), Some(exit), "{args:?}: {output:?}");
     assert!(output.stderr.is_empty(), "{output:?}");
     let value: Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -164,6 +211,12 @@ fn assert_complete_report(value: &Value, ids: &[String]) {
 
 #[test]
 fn every_assumed_stopped_local_run_is_reported_above_the_preview_limit() {
+    stopped_report_scenario();
+}
+
+/// The unchanged body of the ordinary E55 test: dry run, write, dry resume and
+/// resume of 1,001 stopped pairs, with source and destination left exact.
+fn stopped_report_scenario() {
     let (root, ids) = fixture();
     let state = root.path().join("source/.orchestry/state.json");
     let before = fs::read(&state).unwrap();
@@ -223,4 +276,41 @@ fn an_unknown_assumption_beyond_the_preview_limit_refuses_without_writes() {
         assert_eq!(source_bytes(root.path()), source_before);
         assert!(!root.path().join("source/.orch-project").exists());
     }
+}
+
+fn median(mut samples: Vec<Duration>) -> Duration {
+    samples.sort();
+    samples[samples.len() / 2]
+}
+
+#[test]
+#[ignore = "E55 wall-time bound is machine relative; run explicitly on the machine being qualified"]
+fn the_median_of_three_scenario_runs_is_within_twice_mains_median() {
+    // Elapsed evidence only: each run's wall time, printed one per line for the
+    // receipt. Work evidence (row visits, cold transitions) is `t21_scaling`'s.
+    let samples: Vec<Duration> = (1..=3)
+        .map(|run| {
+            let started = Instant::now();
+            stopped_report_scenario();
+            let elapsed = started.elapsed();
+            eprintln!("E55-EVIDENCE run={run} elapsed_ms={}", elapsed.as_millis());
+            elapsed
+        })
+        .collect();
+    assert!(
+        samples.iter().all(|sample| *sample <= RUN_CAP),
+        "a run exceeded the {RUN_CAP:?} cap: {samples:?}"
+    );
+    let median = median(samples.clone());
+    assert!(
+        median <= E55_MEDIAN_BOUND,
+        "median {median:?} of {samples:?} exceeds {E55_MEDIAN_BOUND:?}"
+    );
+}
+
+#[test]
+fn median_of_three_picks_the_middle_sample_not_the_mean_or_the_minimum() {
+    let ms = Duration::from_millis;
+    assert_eq!(median(vec![ms(900), ms(10_000), ms(1_000)]), ms(1_000));
+    assert_eq!(median(vec![ms(1), ms(1), ms(9_999)]), ms(1));
 }

@@ -1,0 +1,1 @@
+Keep import recovery work bounded between verified fixed points and validate the final transaction before committing its completion marker. Imports within about 6 MiB of the selected memory limit, including the default 1 GiB, may need a larger `--memory-limit-bytes`; the allowance depends on live config rows and the retained state plan.

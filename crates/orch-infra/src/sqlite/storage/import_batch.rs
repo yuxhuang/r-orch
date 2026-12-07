@@ -1,5 +1,7 @@
 //! Native import batches and private state checkpoints; no project cutover.
 use super::*;
+#[cfg(test)]
+mod position_work_tests;
 mod progress_bounds;
 use crate::import::ImportBatch;
 use orch_core::store::{Principal, UnitOfWork};
@@ -913,7 +915,7 @@ impl Unit<'_, '_> {
                         .into());
                     }
                     let collision: bool = self.tx.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM runs WHERE project_id=?1 AND position=?2)",
+                        RUN_POSITION_TAKEN_SQL,
                         params![project, metadata.position as i64],
                         |r| r.get(0),
                     )?;
@@ -957,6 +959,16 @@ fn import_key(id: &str) -> (i64, String) {
         (1, crate::blob::BlobHash::of(id.as_bytes()).to_string())
     }
 }
+/// One Task's native Run history: whether any Run carries a run number, then the
+/// highest run number, attempt number and epoch. Each column is its own scalar
+/// subquery answered by one index descent (`runs_seq`, `runs_attempt`,
+/// `runs_epoch`), so the work does not grow with the Task's imported history.
+/// A single combined aggregate would read every one of the Task's rows. Legacy
+/// Runs carry no tuple (all NULL) and count for nothing, as `count(run_no)` did.
+const RUN_HISTORY_SQL: &str = "SELECT EXISTS(SELECT 1 FROM runs WHERE project_id=?1 AND task_id_form=?2 AND task_id=?3 AND run_no IS NOT NULL),coalesce((SELECT max(run_no) FROM runs WHERE project_id=?1 AND task_id_form=?2 AND task_id=?3),0),coalesce((SELECT max(attempt_no) FROM runs WHERE project_id=?1 AND task_id_form=?2 AND task_id=?3),0),coalesce((SELECT max(epoch) FROM runs WHERE project_id=?1 AND task_id_form=?2 AND task_id=?3),0)";
+/// Whether a source position is already taken, answered from `runs_by_position`.
+const RUN_POSITION_TAKEN_SQL: &str =
+    "SELECT EXISTS(SELECT 1 FROM runs WHERE project_id=?1 AND position=?2)";
 struct RunWatermarks {
     run: (String, i64),
     attempt: (String, i64),
@@ -1004,9 +1016,11 @@ impl Unit<'_, '_> {
             }
             _ => (),
         }
-        let (history, highest_run, highest_attempt, highest_epoch): (i64, i64, i64, i64) = self.tx.query_row(
-            "SELECT count(run_no),coalesce(max(run_no),0),coalesce(max(attempt_no),0),coalesce(max(epoch),0) FROM runs WHERE project_id=?1 AND task_id_form=?2 AND task_id=?3",
-            params![project, form, task], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+        let (history, highest_run, highest_attempt, highest_epoch): (i64, i64, i64, i64) = self
+            .tx
+            .query_row(RUN_HISTORY_SQL, params![project, form, task], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?;
         let counter = |kind: &'static str, highest| -> Result<(String, i64)> {
             let name = NativeSql::allocation_key(&run.task_id, kind);
             let value: Option<i64> = self
@@ -1961,6 +1975,287 @@ mod run_tests {
                 .is_err()
         );
         storage.close().await.unwrap();
+    }
+
+    /// The pre-index shape of the history query, kept only as a control: its
+    /// single aggregate reads every row of the Task.
+    const COMBINED_AGGREGATE_SQL: &str = "SELECT count(run_no),coalesce(max(run_no),0),coalesce(max(attempt_no),0),coalesce(max(epoch),0) FROM runs WHERE project_id=?1 AND task_id_form=?2 AND task_id=?3";
+
+    /// A database made by the production migration path, so the schema measured
+    /// here is the schema the importer runs on. It reopens cold on request.
+    struct Current {
+        _root: tempfile::TempDir,
+        data: DataDir,
+        conn: rusqlite::Connection,
+    }
+    impl std::ops::Deref for Current {
+        type Target = rusqlite::Connection;
+        fn deref(&self) -> &Self::Target {
+            &self.conn
+        }
+    }
+    impl Current {
+        fn reopen(&mut self) {
+            self.conn = rusqlite::Connection::open(self.data.database_path()).unwrap();
+        }
+    }
+    fn current_schema() -> Current {
+        let (root, data) = crate::sqlite::test_data();
+        {
+            let mut conn = crate::sqlite::open_connection(
+                &data,
+                crate::sqlite::ConnectionRole::Writer,
+                crate::sqlite::Synchronous::Normal,
+            )
+            .unwrap();
+            crate::sqlite::migrations::migrate(&data, &mut conn).unwrap();
+        }
+        let conn = rusqlite::Connection::open(data.database_path()).unwrap();
+        Current {
+            _root: root,
+            data,
+            conn,
+        }
+    }
+    /// `tuple` is (run_no, attempt_no, epoch); `None` is a legacy Run with no tuple.
+    fn history_row(
+        conn: &rusqlite::Connection,
+        (project, task, id, position): (&str, &str, &str, i64),
+        tuple: Option<(i64, Option<i64>, i64)>,
+    ) {
+        let (run_no, attempt_no, epoch) = match tuple {
+            Some((r, a, e)) => (Some(r), a, Some(e)),
+            None => (None, None, None),
+        };
+        conn.execute(
+            "INSERT INTO runs(project_id,id,task_id,agent_id,status,revision,position,run_no,attempt_no,counted,epoch) VALUES (?1,?2,?3,'a','failed',1,?4,?5,?6,?7,?8)",
+            params![project, id, task, position, run_no, attempt_no, tuple.map(|(_, a, _)| i64::from(a.is_some())), epoch],
+        )
+        .unwrap();
+    }
+    fn history(conn: &rusqlite::Connection, sql: &str, task: &str) -> (bool, i64, i64, i64) {
+        conn.query_row(sql, params!["p", 0, task], |r| {
+            Ok((r.get::<_, i64>(0)? > 0, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn run_history_answers_every_tuple_shape_as_the_combined_aggregate_did() {
+        let conn = current_schema();
+        let mut position = 0;
+        let mut add = |project: &str, task: &str, tuple| {
+            position += 1;
+            history_row(
+                &conn,
+                (project, task, &format!("r{position}"), position),
+                tuple,
+            );
+        };
+        // An ordinary counted history.
+        for n in 1..=3 {
+            add("p", "ordinary", Some((n, Some(n + 10), n + 20)));
+        }
+        // Uncounted Runs carry a run number and epoch but no attempt number.
+        for n in 1..=2 {
+            add("p", "uncounted", Some((n, None, n + 5)));
+        }
+        // Legacy Runs have no tuple at all and are not history.
+        for _ in 0..3 {
+            add("p", "legacy", None);
+        }
+        // Legacy Runs beside a tuple do not hide it.
+        add("p", "mixed", None);
+        add("p", "mixed", Some((4, Some(4), 4)));
+        add("p", "mixed", None);
+        // Each watermark is its own maximum, whichever Run holds it.
+        add("p", "split", Some((9, Some(1), 2)));
+        add("p", "split", Some((1, Some(8), 3)));
+        add("p", "split", Some((2, Some(2), 7)));
+        // Other Tasks and other projects never leak into a Task's answer.
+        add("p", "elsewhere", Some((99, Some(99), 99)));
+        add("other", "ordinary", Some((77, Some(77), 77)));
+        for (task, expected) in [
+            ("absent", (false, 0, 0, 0)),
+            ("ordinary", (true, 3, 13, 23)),
+            ("uncounted", (true, 2, 0, 7)),
+            ("legacy", (false, 0, 0, 0)),
+            ("mixed", (true, 4, 4, 4)),
+            ("split", (true, 9, 8, 7)),
+        ] {
+            assert_eq!(history(&conn, RUN_HISTORY_SQL, task), expected, "{task}");
+            assert_eq!(
+                history(&conn, COMBINED_AGGREGATE_SQL, task),
+                expected,
+                "control {task}"
+            );
+        }
+    }
+
+    #[test]
+    fn run_position_collision_check_is_one_descent_whatever_the_project_holds() {
+        let conn = current_schema();
+        let probe = |project: &str, position: i64| {
+            let mut statement = conn.prepare(RUN_POSITION_TAKEN_SQL).unwrap();
+            let taken = statement
+                .query_row(params![project, position], |r| r.get::<_, bool>(0))
+                .unwrap();
+            (
+                taken,
+                statement.get_status(rusqlite::StatementStatus::VmStep),
+            )
+        };
+        let mut previous = None;
+        let mut inserted = 0;
+        for size in [256, 512, 1024] {
+            conn.execute_batch("BEGIN").unwrap();
+            while inserted < size {
+                inserted += 1;
+                // Every Run is a different Task: only the project-wide order is shared.
+                history_row(
+                    &conn,
+                    (
+                        "p",
+                        &format!("t{inserted}"),
+                        &format!("r{inserted}"),
+                        inserted,
+                    ),
+                    None,
+                );
+            }
+            conn.execute_batch("COMMIT").unwrap();
+            // Another project's rows never collide; this project's own positions do.
+            assert!(!probe("other", size).0);
+            assert!(probe("p", size).0);
+            let (taken, missed) = probe("p", size + 1);
+            assert!(!taken);
+            assert!(missed < 100, "{missed}");
+            if let Some(before) = previous {
+                assert_eq!(missed, before, "work must not grow with the prefix");
+            }
+            previous = Some(missed);
+        }
+        let plan: Vec<String> = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {RUN_POSITION_TAKEN_SQL}"))
+            .unwrap()
+            .query_map(params!["p", 1], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|line| line.starts_with("SEARCH runs USING COVERING INDEX runs_by_position")),
+            "{plan:?}"
+        );
+        assert!(
+            plan.iter().all(|line| !line.starts_with("SCAN runs")),
+            "{plan:?}"
+        );
+    }
+
+    #[test]
+    fn run_watermark_descents_survive_a_cold_reopen_and_ignore_rolled_back_rows() {
+        let mut conn = current_schema();
+        let measure = |conn: &rusqlite::Connection| {
+            let mut history = conn.prepare(RUN_HISTORY_SQL).unwrap();
+            let answer = history
+                .query_row(params!["p", 0, "t"], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)? > 0,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                })
+                .unwrap();
+            let history_steps = history.get_status(rusqlite::StatementStatus::VmStep);
+            let mut taken = conn.prepare(RUN_POSITION_TAKEN_SQL).unwrap();
+            taken.query_row(params!["p", 10_000], |_| Ok(())).unwrap();
+            (
+                answer,
+                history_steps,
+                taken.get_status(rusqlite::StatementStatus::VmStep),
+            )
+        };
+        conn.execute_batch("BEGIN").unwrap();
+        for n in 1..=256 {
+            history_row(
+                &conn,
+                ("p", "t", &format!("r{n}"), n),
+                Some((n, Some(n), n)),
+            );
+        }
+        conn.execute_batch("COMMIT").unwrap();
+        let committed = measure(&conn);
+        assert_eq!(committed.0, (true, 256, 256, 256));
+        // A transaction that never commits leaves neither a value nor work behind.
+        conn.execute_batch("BEGIN").unwrap();
+        for n in 257..=1024 {
+            history_row(
+                &conn,
+                ("p", "t", &format!("r{n}"), n),
+                Some((n, Some(n), n)),
+            );
+        }
+        assert_eq!(measure(&conn).0, (true, 1024, 1024, 1024));
+        conn.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(measure(&conn), committed);
+        // A new process reads the same answer by the same descents.
+        conn.reopen();
+        assert_eq!(measure(&conn), committed);
+    }
+
+    #[test]
+    fn run_history_work_does_not_grow_with_the_tasks_imported_history() {
+        let conn = current_schema();
+        let steps = |sql: &str| {
+            let mut statement = conn.prepare(sql).unwrap();
+            statement
+                .query_row(params!["p", 0, "t"], |_| Ok(()))
+                .unwrap();
+            statement.get_status(rusqlite::StatementStatus::VmStep)
+        };
+        let mut shipped = Vec::new();
+        let mut control = Vec::new();
+        let mut inserted = 0;
+        for size in [256, 512, 1024] {
+            conn.execute_batch("BEGIN").unwrap();
+            while inserted < size {
+                inserted += 1;
+                history_row(
+                    &conn,
+                    ("p", "t", &format!("r{inserted}"), inserted),
+                    Some((inserted, Some(inserted), inserted)),
+                );
+            }
+            conn.execute_batch("COMMIT").unwrap();
+            assert_eq!(
+                history(&conn, RUN_HISTORY_SQL, "t"),
+                (true, size, size, size)
+            );
+            shipped.push(steps(RUN_HISTORY_SQL));
+            control.push(steps(COMBINED_AGGREGATE_SQL));
+        }
+        eprintln!("run history VM steps at 256/512/1024: shipped={shipped:?} control={control:?}");
+        assert!(shipped.windows(2).all(|w| w[0] == w[1]), "{shipped:?}");
+        assert!(shipped[0] < 200, "{shipped:?}");
+        // The control can fail this check: the old aggregate's work follows the history.
+        assert!(control[2] > 2 * control[0], "{control:?}");
+        let plan: Vec<String> = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {RUN_HISTORY_SQL}"))
+            .unwrap()
+            .query_map(params!["p", 0, "t"], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let reads: Vec<_> = plan.iter().filter(|line| line.contains("runs")).collect();
+        assert_eq!(reads.len(), 4, "{plan:?}");
+        for line in reads {
+            assert!(
+                line.starts_with("SEARCH runs USING COVERING INDEX runs_"),
+                "{plan:?}"
+            );
+        }
     }
 }
 
@@ -5222,6 +5517,8 @@ impl SqliteStorage {
                 let marker: String = unit.tx.query_row("SELECT value FROM daemon_config WHERE key=?1",[&key],|r|progress_bounds::row(r,0,&source))?;
                 let unfinished = ImportProgress::parse(Some(&marker),&source)?;
                 if unfinished.task.is_some() { return Err(backend("Task still staging").into()); }
+                let accounted: bool = unit.tx.query_row("SELECT (SELECT count(*) FROM tasks WHERE project_id=?1)=(SELECT count(*) FROM import_manifest WHERE project_id=?1 AND entity='task')",[&project],|r|r.get(0))?;
+                if !accounted { return Err(backend("unaccounted Task parents; completion refused").into()); }
                 let pins = unfinished.legacy_files.ok_or_else(||backend("missing legacy baseline"))?;
                 let count: i64 = unit.tx.query_row("SELECT count(*) FROM import_manifest WHERE project_id=?1 AND entity IN ('task','agent','goal','team','run','message','context','config','template')",[&project],|r|r.get(0))?;
                 if count != inventory.len() as i64 { return Err(backend("source inventory incomplete").into()); }
@@ -5250,6 +5547,15 @@ impl SqliteStorage {
                 unit.tx.execute("INSERT INTO daemon_config(key,value,revision) VALUES(?1,?2,1)",params![crate::import::completion::ImportComplete::key(&project),serde_json::to_string(&complete).map_err(|_|backend("invalid completion"))?])?;
                 if unit.tx.execute("DELETE FROM daemon_config WHERE key=?1",[key])? != 1 { return Err(backend("unfinished marker disappeared").into()); }
                 if unit.tx.total_changes() - before > 1000 { return Err(backend("completion exceeded physical transaction bound").into()); }
+                // Validate the completed transaction, including policy/marker
+                // writes and trigger effects, before committing any of them.
+                let data = unit.shared.restart_owner.upgrade().ok_or_else(|| backend("import data directory closed"))?;
+                crate::import::completion::verify_transaction(unit.tx,data.root(),&project,unit.shared.memory.budget())
+                    .map_err(|_| backend("import completion integrity check failed"))?;
+                // The marker, unfinished-marker absence and legacy manifests the
+                // native passes do not cover, as persisted after the final writes.
+                crate::import::completion::verify_records(unit.tx,&project,&complete,&files)
+                    .map_err(|_| backend("import completion integrity check failed"))?;
                 Ok(())
             })();
             unit.observed(result)

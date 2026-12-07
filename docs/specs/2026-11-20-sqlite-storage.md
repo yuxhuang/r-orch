@@ -8658,6 +8658,66 @@ copy or populated-table sorter is authorised. Determine the migration number on 
 number selected against a predecessor is not authority to reuse an occupied number. Include first-use
 index construction in work, RSS and scratch accounting as escalation 19 requires.
 
+**E83 — destination refusal (owner ruling, 2026-12-06 19:00 UTC).** For `orch import`,
+including `--dry-run` and `--resume`, refuse any existing destination whose schema is not the
+current binary's schema, finished or unfinished, under the import lock and before any write or
+pointer publication. The refusal must instruct the owner to delete the import's own artefacts
+and import again from the untouched source; never delete or alter the source `.orchestry/` or
+the original project files for this recovery. **E89 (supervisor disposition under the owner's
+delegation, 2026-12-06 22:58 UTC, option 1) states the exact set that the ruling's "only the
+import destination" means:** the import destination, its matching project record under the data
+home (`<data home>/projects/<hash>`), and the import-created `.orch-project` pointer in the
+source root if present (a finished import leaves one, an unfinished import none). The refusal
+names each of those that exists; cleanup is manual and the importer deletes nothing. Deleting the
+destination alone is not enough: the project record then refuses with "project record is
+invalid; refusing to retarget it", and a remaining pointer refuses with "source already has a
+pointer or an invalid pointer entry". The existing identity guards are unchanged; a record or
+pointer whose destination is gone is not treated as absent (E89 options 2 and 3, which would
+relax that or add a reset command, were not taken). Schema 9 has never been released. No predecessor migrate-and-resume path or
+completed-predecessor pointer repair is authorised; none of E83's three proposed options was
+taken. Migration 010 is retained for fresh import destinations only. The bans on a pre-migration
+database copy and index construction over populated tables on the import path remain binding.
+Current-schema unfinished resume and completed replay, including missing-pointer repair, retain
+their existing checks. This ruling clarifies X-1's schema refusal; it does not remove admission
+of a genuinely uninitialised destination proven free of populated migration inputs.
+
+**E94 — supported schema-10 generation (supervisor disposition under the owner's
+delegation, 2026-12-07 03:45 UTC, option 1).** Supported resume inputs use corrected
+migration 010, `010_import_position_indexes.sql`, with all eight
+`(project_id, position)` indexes: `tasks_by_position`, `runs_by_position`,
+`agents_by_position`, `teams_by_position`, `context_entries_by_position`,
+`project_config_by_position`, `templates_by_position` and `goals_by_position`.
+They are created before importing rows. The earlier unreleased pre-index form
+also reports schema 10 and ledger 1–10. The binary still admits an incomplete
+destination from that build; admission checks the version and ledger, not the
+full index set, and migration does not rerun 010 at version 10. This earlier
+private generation is retired from supported resume inputs. Admission does not
+establish support or the corrected indexed-work bound. No compatibility code
+or new refusal is authorised. Preserve original private fixtures as historical
+evidence and recreate synthetic prefixes separately on the corrected schema.
+Rebind E54/E89 and the six-family fresh/resume evidence to the final composition,
+verifying fresh and reopened paths. The independent code reviewer must accept
+this narrowed contract on the same tree; documentation establishes no test result.
+
+An operator with an unsupported pre-index destination must remove the destination,
+its matching project record under the data home, and the import-created
+source-root `.orch-project` pointer if present, then import again. Apply the E89
+manual cleanup set even though this schema-10 case produces no schema refusal
+to name the paths. Keep the source `.orchestry/` and original project files.
+The importer does not perform this cleanup. Existing identity guards, E83's
+non-current-schema refusal and the bans on pre-migration copies and populated-table
+index construction remain unchanged.
+
+**E83 evidence still required.** Through the real importer entry point, synthetic schema-9
+finished and unfinished destinations must be refused without mutation in ordinary import,
+dry-run and resume modes, without pointer publication and with the source unchanged. Verify
+current-schema unfinished resume and completed replay as well. Verify the recovery instruction
+against the eight finished and unfinished removal combinations (destination alone, plus each of
+the record and the pointer): only removing the destination and its record, and for a finished
+import the pointer, imports again. These are required checks, not results established by this
+amendment. Changed-head admission, independent code and importer
+security review, and Linux CI remain due; E77/E79/E80 and all other open blockers remain in force.
+
 **Q2 remains narrow.** Escalation 18 permits ordinary SQLite housekeeping only for the completion and
 retained-prefix baseline reads of the import's own locked destination database. For either read, every
 table and row must remain logically identical, and refusal must preserve the retained prefix. Only that
@@ -8734,6 +8794,16 @@ limit type. An unrepresentable value is invalid, never truncated, wrapped, satur
 An invalid argument exits 2 before destination access or planning scratch. Help must state units, range,
 default and refusal behavior. Reports must identify the selected byte limit and the limiting rule without
 exposing private input contents or unescaped paths.
+
+**Near-limit compatibility (owner ruling, 2026-12-06).** Earlier default-success
+language is case-scoped; the default 1 GiB follows the same compatibility tolerance
+as every selected limit. The following disclosures apply to the native importer.
+They do not waive the named replay/resume controls or any source ceiling, nor
+constitute evidence that the pending qualification matrix passed.
+
+For the previously measured case A, the parent reported dry-run success and then refused the full import after writes began. E77 conditionally accepts the earlier refusal in that case: “dry run and import now refuse together, before writes, when the selected memory limit cannot hold the import”. At other measured limits both versions can still report dry-run success and refuse the full import after writes begin. The composed candidate still needs compatibility verification.
+
+An import within about 6 MiB of the selected limit, including the default 1 GiB, may now need a larger `--memory-limit-bytes` than the previous importer. Resume with a larger limit if the importer refuses. The allowance is bounded by the actual live size of the config rows plus the retained state plan. The selected limit, source ceilings and live-byte accounting still apply. Earlier release of those allocations is tracked separately in [issue #660](https://github.com/yuxhuang/r-orch/issues/660).
 
 **Memory-refusal JSON.** Use the stable `rule` value `memory_budget` for refusal of the selected
 shared budget, in dry run, native import/resume and export import, including before any source item exists.

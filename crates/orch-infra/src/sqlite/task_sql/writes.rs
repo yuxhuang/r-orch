@@ -533,11 +533,12 @@ impl<'a, 'conn> TaskWrite<'a, 'conn> {
                 value: last,
             });
         }
-        let (minimum, maximum): (Option<i64>, Option<i64>) = self.sql.tx.query_row(
-            "SELECT MIN(position),MAX(position) FROM tasks WHERE project_id=?1",
-            [self.sql.project],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
+        let (minimum, maximum): (Option<i64>, Option<i64>) =
+            self.sql
+                .tx
+                .query_row(POSITION_RANGE_SQL, [self.sql.project], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?;
         if minimum.is_some_and(|value| value <= 0) {
             return Err(corrupt(id, "counter", "position"));
         }
@@ -632,6 +633,12 @@ const IMPORT_TABLES: [(&str, &str, &str, &str); 7] = [
         "pattern COLLATE BINARY",
     ),
 ];
+
+/// The lowest and highest stored position of one project. SQLite answers a
+/// `MIN` or a `MAX` by one index descent only when it is the sole aggregate of
+/// its query, so each is its own scalar subquery of `tasks_by_position`; the two
+/// together in one aggregate would read every Task of the project on every write.
+pub(in crate::sqlite) const POSITION_RANGE_SQL: &str = "SELECT (SELECT MIN(position) FROM tasks WHERE project_id=?1),(SELECT MAX(position) FROM tasks WHERE project_id=?1)";
 
 /// The position counter and the highest stored position of one project. The
 /// maximum is one descent of `tasks_by_position`; a sealed Task is checked once

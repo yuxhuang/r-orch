@@ -28,9 +28,13 @@ pub enum Counter {
     /// Borrowed indexed key symbols; trie traversal is bounded by a constant
     /// alphabet per byte, independently of the number of source rows.
     StateIndexKeyBytes,
+    /// SQL statements issued by storage connections during scaling checks.
+    SqlStatements,
+    /// Full logical/physical completion snapshots, including the final transaction.
+    CompletionChecks,
 }
 
-static COUNTERS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+static COUNTERS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 
 pub fn reset() {
     for counter in &COUNTERS {
@@ -44,4 +48,11 @@ pub fn get(counter: Counter) -> u64 {
 
 pub(crate) fn add(counter: Counter, count: u64) {
     COUNTERS[counter as usize].fetch_add(count, Ordering::Relaxed);
+}
+
+pub(crate) fn trace(connection: &mut rusqlite::Connection) -> rusqlite::Result<()> {
+    connection.trace_v2(
+        rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
+        Some(|_: rusqlite::trace::TraceEvent<'_>| add(Counter::SqlStatements, 1)),
+    )
 }
