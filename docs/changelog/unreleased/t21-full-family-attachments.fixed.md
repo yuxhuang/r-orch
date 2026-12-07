@@ -1,0 +1,1 @@
+Verify imported event bytes before returning each batch, and retain declared attachments with their exact bytes, names and blob references. Interrupted imports validate the retained event and attachment prefixes before resuming. Full import completion remains pending.

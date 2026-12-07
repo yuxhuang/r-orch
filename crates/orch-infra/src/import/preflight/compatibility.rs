@@ -361,6 +361,12 @@ mod tests {
                 tasks: BTreeMap::new(),
                 auto_agent: false,
                 inherited_agent_policy: false,
+                events: Vec::new(),
+                attachments: Vec::new(),
+                attachment_names: BTreeMap::new(),
+                event_auth: crate::import::preflight::event_auth::Index::new(
+                    options.cancel.clone(),
+                ),
                 templates: Vec::new(),
                 native: Vec::new(),
                 run_plan: crate::import::run_plan::Planner::default(),

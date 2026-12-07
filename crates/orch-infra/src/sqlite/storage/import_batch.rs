@@ -3734,3 +3734,1093 @@ mod state_tests {
         assert!(plan.group_changes(plan.groups).is_empty());
     }
 }
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EventProgress {
+    source: String,
+    hash: String,
+    run: String,
+    items: u64,
+    events: u64,
+    gaps: u64,
+    last: u64,
+    complete: bool,
+}
+fn event_key(project: &str, run: &str) -> store::Result<String> {
+    serde_json::to_string(&(project, run))
+        .map(|key| format!("import-events:{key}"))
+        .map_err(|_| backend("event progress key encoding failed"))
+}
+impl SqliteStorage {
+    /// Validate every retained event source and physical prefix before new rows.
+    pub async fn check_import_events(
+        &self,
+        caller: Caller,
+        source: String,
+        inventory: std::collections::BTreeMap<String, String>,
+    ) -> store::Result<WriteAttempt> {
+        self.retained_write(caller, store::Lane::Entities, None)
+            .attempt_unit(Box::new(move |unit| {
+                unit.check_event_inventory(source, inventory)
+            }))
+            .await
+    }
+    /// Offline historical import. This never creates a lease or calls the
+    /// ordinary collector's lease-authorized append operation.
+    pub async fn import_events(
+        &self,
+        caller: Caller,
+        batch: crate::import::ImportEventBatch,
+        check_only: bool,
+    ) -> store::Result<WriteAttempt> {
+        let shared = self.owner.shared.clone();
+        self.retained_write(caller, store::Lane::Entities, None)
+            .attempt_unit(Box::new(move |unit| {
+                unit.apply_event_batch(batch, check_only, &shared.disk)
+            }))
+            .await
+    }
+}
+impl Unit<'_, '_> {
+    fn check_event_inventory(
+        &mut self,
+        source: String,
+        inventory: std::collections::BTreeMap<String, String>,
+    ) -> store::Result<()> {
+        port(self.ensure_committable())?;
+        let result: Result<()> = (|| {
+            if !matches!(self.caller().principal, Principal::Owner { .. }) {
+                return Err(backend("event import requires owner").into());
+            }
+            let mut statement = self.tx.prepare(
+                "SELECT key,value FROM daemon_config WHERE substr(key,1,14)='import-events:'",
+            )?;
+            let rows = statement
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            for row in rows {
+                let (key, value) = row?;
+                let p: EventProgress =
+                    serde_json::from_str(&value).map_err(|_| backend("invalid event progress"))?;
+                if key != event_key(&self.caller().project, &p.run)?
+                    || p.source != source
+                    || inventory.get(&p.run) != Some(&p.hash)
+                    || Some(p.items) != p.events.checked_add(p.gaps)
+                    || [p.items, p.events, p.gaps, p.last]
+                        .iter()
+                        .any(|v| *v > i64::MAX as u64)
+                {
+                    return Err(backend("event source/progress changed").into());
+                }
+                let counts:(i64,i64)=self.tx.query_row("SELECT (SELECT count(*) FROM run_events WHERE project_id=?1 AND run_id=?2),(SELECT count(*) FROM run_event_gaps WHERE project_id=?1 AND run_id=?2)",params![self.caller().project,p.run],|r|Ok((r.get(0)?,r.get(1)?)))?;
+                if counts != (p.events as i64, p.gaps as i64) {
+                    return Err(backend("event prefix rows missing or unaccounted").into());
+                }
+                let last: i64 = self.tx.query_row("SELECT max(coalesce((SELECT max(seq) FROM run_events WHERE project_id=?1 AND run_id=?2),0),coalesce((SELECT max(after_seq+dropped) FROM run_event_gaps WHERE project_id=?1 AND run_id=?2),0))",params![self.caller().project,p.run],|r|r.get(0))?;
+                if last != p.last as i64 {
+                    return Err(backend("event last physical line differs").into());
+                }
+            }
+            let mut statement=self.tx.prepare("SELECT run_id FROM run_events WHERE project_id=?1 UNION SELECT run_id FROM run_event_gaps WHERE project_id=?1")?;
+            for row in statement.query_map([&self.caller().project], |r| r.get::<_, String>(0))? {
+                let run = row?;
+                let known: bool = self.tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM daemon_config WHERE key=?1)",
+                    [event_key(&self.caller().project, &run)?],
+                    |r| r.get(0),
+                )?;
+                if !known || !inventory.contains_key(&run) {
+                    return Err(backend("unaccounted event rows").into());
+                }
+            }
+            Ok(())
+        })();
+        self.observed(result)
+    }
+    fn apply_event_batch(
+        &mut self,
+        batch: crate::import::ImportEventBatch,
+        check_only: bool,
+        disk: &crate::blob::DiskBlobStore,
+    ) -> store::Result<()> {
+        port(self.ensure_committable())?;
+        let result: Result<()> = (|| {
+            use super::super::events::encoded::EncodedEvent;
+            use crate::import::ImportEvent;
+            if !matches!(self.caller().principal, Principal::Owner { .. })
+                || !std::path::Path::new(&batch.source).is_absolute()
+                || batch.items.len() > 64
+                || batch.sha256.len() != 64
+                || !batch
+                    .sha256
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            {
+                return Err(backend("invalid event import batch").into());
+            }
+            let project = self.caller().project.clone();
+            let marker: Option<String> = self
+                .tx
+                .query_row(
+                    "SELECT value FROM daemon_config WHERE key=?1",
+                    [format!("import:{project}")],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let progress = ImportProgress::parse(marker.as_deref(), &batch.source)?;
+            if !check_only && (marker.is_none() || progress.task.is_some()) {
+                return Err(backend("event import requires sealed unfinished native rows").into());
+            }
+            let key = event_key(&project, &batch.run)?;
+            let raw: Option<String> = self
+                .tx
+                .query_row(
+                    "SELECT value FROM daemon_config WHERE key=?1",
+                    [&key],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let mut p: EventProgress = match raw {
+                Some(raw) => {
+                    serde_json::from_str(&raw).map_err(|_| backend("invalid event progress"))?
+                }
+                None => EventProgress {
+                    source: batch.source.clone(),
+                    hash: batch.sha256.clone(),
+                    run: batch.run.clone(),
+                    ..Default::default()
+                },
+            };
+            if p.source != batch.source
+                || p.hash != batch.sha256
+                || p.run != batch.run
+                || batch.offset > p.items && !check_only
+            {
+                return Err(backend("event source or prefix changed").into());
+            }
+            let before = self.tx.total_changes();
+            for (index, item) in batch.items.iter().enumerate() {
+                let ordinal = batch.offset + index as u64;
+                let retained = ordinal < p.items;
+                if p.complete && !retained {
+                    return Err(backend("complete event prefix is shorter than source").into());
+                }
+                let (first, last) = match item {
+                    ImportEvent::Event { line, .. } => (*line, *line),
+                    ImportEvent::Gap { first, last } => (*first, *last),
+                };
+                if first == 0 || last < first || last > i64::MAX as u64 {
+                    return Err(backend("invalid event line interval").into());
+                }
+                match item {
+                    ImportEvent::Event { line, value } => {
+                        let encoded = EncodedEvent::encode(
+                            &store::events::SequencedEvent {
+                                seq: *line,
+                                event: value.clone(),
+                            },
+                            1_048_576,
+                        )
+                        .ok_or_else(|| backend("event encoding exceeded bound"))?;
+                        let found = super::super::events::encoded::matches(
+                            self.tx, &project, &batch.run, &encoded, disk,
+                        )
+                        .map_err(super::super::events::execution)?;
+                        if retained && found != Some(true) || !retained && found.is_some() {
+                            return Err(backend("event bytes or prefix differ").into());
+                        }
+                        if !retained && !check_only {
+                            let payload = if encoded.rows() == 1 {
+                                encoded.payload.to_string()
+                            } else {
+                                let hash = disk
+                                    .put(encoded.payload.as_bytes())
+                                    .map_err(|e| backend(&e.to_string()))?;
+                                crate::blob::BlobReferences::register_published(
+                                    self.tx,
+                                    &project,
+                                    &hash,
+                                    encoded.payload.len() as i64,
+                                    self.now,
+                                )
+                                .map_err(|e| backend(&e.to_string()))?;
+                                serde_json::to_string(&["orch.event.blob.v1", &hash.to_string()])
+                                    .map_err(|_| backend("event reference encoding"))?
+                            };
+                            self.tx.execute("INSERT INTO run_events(project_id,run_id,seq,at,type,payload) VALUES(?1,?2,?3,?4,?5,?6)",params![project,batch.run,*line as i64,encoded.at,encoded.kind,payload])?;
+                            p.events += 1;
+                        }
+                    }
+                    ImportEvent::Gap { first, last } => {
+                        let found:Option<i64>=self.tx.query_row("SELECT dropped FROM run_event_gaps WHERE project_id=?1 AND run_id=?2 AND after_seq=?3",params![project,batch.run,(first-1) as i64],|r|r.get(0)).optional()?;
+                        if retained && found != Some((last - first + 1) as i64)
+                            || !retained && found.is_some()
+                        {
+                            return Err(backend("gap bytes or prefix differ").into());
+                        }
+                        if !retained && !check_only {
+                            self.tx.execute("INSERT INTO run_event_gaps(project_id,run_id,after_seq,dropped) VALUES(?1,?2,?3,?4)",params![project,batch.run,(first-1) as i64,(last-first+1) as i64])?;
+                            p.gaps += 1;
+                        }
+                    }
+                }
+                if !retained && !check_only {
+                    if p.complete || first != p.last + 1 {
+                        return Err(backend("event physical prefix is not contiguous").into());
+                    }
+                    p.items += 1;
+                    p.last = last;
+                }
+            }
+            if batch.eof {
+                if batch.offset + (batch.items.len() as u64) < p.items {
+                    return Err(backend("event source ended before retained prefix").into());
+                }
+                if !check_only {
+                    p.complete = true;
+                }
+            }
+            if !check_only {
+                self.tx.execute("INSERT INTO daemon_config(key,value,revision) VALUES(?1,?2,1) ON CONFLICT(key) DO UPDATE SET value=excluded.value,revision=daemon_config.revision+1 WHERE value!=excluded.value",params![key,serde_json::to_string(&p).map_err(|_|backend("event progress encoding"))?])?;
+            }
+            if self.tx.total_changes() - before > 1000 {
+                return Err(backend("event import exceeded physical transaction bound").into());
+            }
+            Ok(())
+        })();
+        self.observed(result)
+    }
+}
+
+#[cfg(test)]
+mod event_import_tests {
+    use super::*;
+    use crate::data_dir::{DataDir, Holder, LockKind};
+    use crate::import::{ImportEvent, ImportEventBatch};
+
+    #[tokio::test]
+    async fn authenticated_events_reject_in_place_mutation_after_commit_and_resume_original() {
+        use crate::import::preflight::{Options, SystemProbe, prepare};
+        use sha2::Digest;
+        use std::io::{Seek, SeekFrom, Write};
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let runs = source.join(".orchestry/runs");
+        std::fs::create_dir_all(&runs).unwrap();
+        let path = runs.join("run_test.jsonl");
+        let line = b"{\"timestamp\":\"opaque\",\"type\":\"done\",\"data\":null}\n";
+        let original = line.repeat(30_000);
+        std::fs::write(&path, &original).unwrap();
+        let data = Arc::new(
+            DataDir::acquire(
+                &root.path().join("data"),
+                &Holder {
+                    kind: LockKind::Import,
+                    pid: std::process::id(),
+                    started_at: "synthetic".into(),
+                    binary_version: "test".into(),
+                    executable: "authenticated event test".into(),
+                },
+            )
+            .unwrap(),
+        );
+        let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+        let caller = Caller {
+            project: "synthetic".into(),
+            principal: Principal::Owner {
+                identity: "test".into(),
+            },
+        };
+        let source_name = source.to_str().unwrap().to_owned();
+        storage
+            .import_batch(
+                caller.clone(),
+                ImportBatch {
+                    source: source_name.clone(),
+                    rows: vec![crate::import::ImportRow {
+                        entity: Entity::Config(orch_core::store::ConfigEntry {
+                            key: "synthetic".into(),
+                            value: "true".into(),
+                        }),
+                        source_sha256: "a".repeat(64),
+                        run: None,
+                        task_source: None,
+                    }],
+                },
+            )
+            .await
+            .unwrap()
+            .result
+            .unwrap();
+        let prepared = prepare(source.clone(), Options::default(), Arc::new(SystemProbe))
+            .await
+            .unwrap();
+        let mut stream = prepared.open_events(0).unwrap();
+        let first = stream.next_batch().unwrap().unwrap();
+        assert_eq!(first.items.len(), 64);
+        storage
+            .import_events(caller.clone(), first, false)
+            .await
+            .unwrap()
+            .result
+            .unwrap();
+        let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.seek(SeekFrom::Start((20_000 * line.len()) as u64))
+            .unwrap();
+        file.write_all(b"{\"timestamp\":\"opaque\",\"type\":\"done\",\"data\":true}\n")
+            .unwrap();
+        file.sync_all().unwrap();
+        let mut refused = false;
+        loop {
+            match stream.next_batch() {
+                Err(_) => {
+                    refused = true;
+                    break;
+                }
+                Ok(None) => break,
+                Ok(Some(batch)) => {
+                    storage
+                        .import_events(caller.clone(), batch, false)
+                        .await
+                        .unwrap()
+                        .result
+                        .unwrap();
+                }
+            }
+        }
+        assert!(refused);
+        let conn = rusqlite::Connection::open(data.database_path()).unwrap();
+        let (count, last, wrong): (i64,i64,i64) = conn.query_row("SELECT count(*),max(seq),sum(json_extract(payload,'$.data') IS NOT NULL) FROM run_events", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        assert!((64..20_001).contains(&count));
+        assert_eq!(last, count);
+        assert_eq!(wrong, 0);
+        let progress: String = conn
+            .query_row(
+                "SELECT value FROM daemon_config WHERE key LIKE 'import-events:%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let progress: serde_json::Value = serde_json::from_str(&progress).unwrap();
+        assert_eq!(progress["items"], count);
+        assert_eq!(progress["last"], count);
+        assert_eq!(progress["complete"], false);
+        drop(conn);
+        std::fs::write(path, &original).unwrap();
+        drop(stream);
+        drop(prepared);
+        let prepared = prepare(source, Options::default(), Arc::new(SystemProbe))
+            .await
+            .unwrap();
+        storage
+            .check_import_events(caller.clone(), source_name, prepared.event_inventory())
+            .await
+            .unwrap()
+            .result
+            .unwrap();
+        for check_only in [true, false] {
+            let mut stream = prepared.open_events(0).unwrap();
+            while let Some(batch) = stream.next_batch().unwrap() {
+                storage
+                    .import_events(caller.clone(), batch, check_only)
+                    .await
+                    .unwrap()
+                    .result
+                    .unwrap();
+            }
+        }
+        storage.close().await.unwrap();
+        let conn = rusqlite::Connection::open(data.database_path()).unwrap();
+        let (count, last): (i64, i64) = conn
+            .query_row("SELECT count(*),max(seq) FROM run_events", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!((count, last), (30_000, 30_000));
+        let progress: String = conn
+            .query_row(
+                "SELECT value FROM daemon_config WHERE key LIKE 'import-events:%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let progress: serde_json::Value = serde_json::from_str(&progress).unwrap();
+        assert_eq!(progress["items"], 30_000);
+        assert_eq!(progress["last"], 30_000);
+        assert_eq!(progress["complete"], true);
+        assert_eq!(
+            progress["hash"],
+            format!("{:x}", sha2::Sha256::digest(&original))
+        );
+    }
+
+    #[tokio::test]
+    async fn event_import_charges_blob_registration_rows_and_rolls_back_checkpoint_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let data = Arc::new(
+            DataDir::acquire(
+                &root.path().join("data"),
+                &Holder {
+                    kind: LockKind::Import,
+                    pid: std::process::id(),
+                    started_at: "synthetic".into(),
+                    binary_version: "test".into(),
+                    executable: "event import proof".into(),
+                },
+            )
+            .unwrap(),
+        );
+        let counts = Arc::new(Mutex::new(Vec::new()));
+        let observed = counts.clone();
+        let mut last = 0;
+        let options = StorageOptions {
+            writer_commit_probe: Some(Box::new(move |tx| {
+                let next = tx.total_changes();
+                observed.lock().unwrap().push(next - last);
+                last = next;
+                None
+            })),
+            ..StorageOptions::default()
+        };
+        let storage = SqliteStorage::open(data.clone(), options).unwrap();
+        let caller = Caller {
+            project: "synthetic".into(),
+            principal: Principal::Owner {
+                identity: "test".into(),
+            },
+        };
+        storage
+            .import_batch(
+                caller.clone(),
+                ImportBatch {
+                    source: "/synthetic".into(),
+                    rows: vec![crate::import::ImportRow {
+                        entity: Entity::Config(orch_core::store::ConfigEntry {
+                            key: "synthetic".into(),
+                            value: "true".into(),
+                        }),
+                        source_sha256: "a".repeat(64),
+                        run: None,
+                        task_source: None,
+                    }],
+                },
+            )
+            .await
+            .unwrap()
+            .result
+            .unwrap();
+        let items = (1..=64)
+            .map(|line| ImportEvent::Event {
+                line,
+                value: orch_domain::RunEvent {
+                    timestamp: "opaque".into(),
+                    event_type: orch_domain::RunEventType::AgentOutput,
+                    data: serde_json::json!("é".repeat(40000)),
+                },
+            })
+            .collect();
+        storage
+            .import_events(
+                caller.clone(),
+                ImportEventBatch {
+                    source: "/synthetic".into(),
+                    run: "run_test".into(),
+                    sha256: "b".repeat(64),
+                    offset: 0,
+                    items,
+                    eof: false,
+                },
+                false,
+            )
+            .await
+            .unwrap()
+            .result
+            .unwrap();
+        assert_eq!(*counts.lock().unwrap().last().unwrap(), 129);
+        storage.close().await.unwrap();
+        let connection = rusqlite::Connection::open(data.database_path()).unwrap();
+        connection.execute_batch("CREATE TRIGGER fail_event_checkpoint BEFORE UPDATE ON daemon_config WHEN NEW.key LIKE 'import-events:%' BEGIN SELECT RAISE(ABORT,'synthetic checkpoint fault'); END;").unwrap();
+        drop(connection);
+        let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+        let attempt = storage
+            .import_events(
+                caller,
+                ImportEventBatch {
+                    source: "/synthetic".into(),
+                    run: "run_test".into(),
+                    sha256: "b".repeat(64),
+                    offset: 64,
+                    items: vec![ImportEvent::Gap {
+                        first: 65,
+                        last: 70,
+                    }],
+                    eof: true,
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(attempt.outcome, crate::sqlite::WriteOutcome::RolledBack);
+        assert!(attempt.result.is_err());
+        storage.close().await.unwrap();
+        let connection = rusqlite::Connection::open(data.database_path()).unwrap();
+        assert_eq!(
+            connection
+                .query_row("SELECT count(*) FROM run_event_gaps", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            connection
+                .query_row("SELECT count(*) FROM run_events", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            64
+        );
+        assert_eq!(
+            connection
+                .query_row("SELECT count(*) FROM blobs", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct AttachmentProgress {
+    source: String,
+    task: String,
+    name: String,
+    hash: String,
+    bytes: u64,
+}
+fn attachment_key(project: &str, task: &str, name: &str) -> store::Result<String> {
+    serde_json::to_string(&(project, task, name))
+        .map(|key| format!("import-attachments:{key}"))
+        .map_err(|_| backend("attachment progress key encoding failed"))
+}
+impl SqliteStorage {
+    /// Strict source/reference inventory validation before any new import write.
+    pub async fn check_import_attachments(
+        &self,
+        caller: Caller,
+        source: String,
+        inventory: crate::import::AttachmentInventory,
+    ) -> store::Result<WriteAttempt> {
+        self.retained_write(caller, store::Lane::Entities, None)
+            .attempt_unit(Box::new(move |unit| {
+                unit.check_attachment_inventory(source, inventory)
+            }))
+            .await
+    }
+    /// One verified attachment is one retained transaction. T11 publishes the
+    /// object before registration and the reference/checkpoint commit together.
+    pub async fn import_attachment(
+        &self,
+        caller: Caller,
+        attachment: crate::import::ImportAttachment,
+        check_only: bool,
+    ) -> store::Result<WriteAttempt> {
+        let shared = self.owner.shared.clone();
+        self.retained_write(caller, store::Lane::Entities, None)
+            .attempt_unit(Box::new(move |unit| {
+                let result = unit.apply_attachment(
+                    attachment,
+                    check_only,
+                    &shared.disk,
+                    &shared.import_declaration,
+                );
+                if result.is_err() {
+                    // A refusal or fault: the next attachment starts cold.
+                    DeclarationSlot::lock(&shared.import_declaration).witness = None;
+                }
+                result
+            }))
+            .await
+    }
+}
+/// The attachment names one Task declares, hydrated once for the consecutive run
+/// of that Task's attachments inside one locked import invocation (IN-LOCK FAULT
+/// CLASS RULE: the importer may rely on what it wrote and read). The slot lives
+/// as long as the locked storage handle, so a restart or resume is always cold.
+/// It is valid only for the stored Task revision it was read at, and is dropped
+/// on any attachment refusal or fault.
+///
+/// The memory ledger (#633) does not exist at this head. The retained names are
+/// one Task document's declaration, bounded by the Task document limit, and one
+/// witness at a time; #633's charge for retained inventories must cover it.
+#[derive(Default)]
+pub(super) struct DeclarationSlot {
+    witness: Option<DeclarationWitness>,
+    /// Hydrations and orch-side name visits, for the scaling tests only.
+    #[cfg(test)]
+    hydrations: u64,
+    #[cfg(test)]
+    visits: u64,
+}
+struct DeclarationWitness {
+    project: String,
+    task: String,
+    revision: i64,
+    names: Vec<String>,
+}
+impl DeclarationSlot {
+    fn lock(slot: &Mutex<Self>) -> std::sync::MutexGuard<'_, Self> {
+        slot.lock().unwrap_or_else(|poisoned| {
+            let mut guard = poisoned.into_inner();
+            guard.witness = None;
+            guard
+        })
+    }
+}
+impl Unit<'_, '_> {
+    /// `index` is where the source preflight found the first declaration of
+    /// `name`. It is only a claim: the stored Task must list exactly `name`
+    /// there, so each attachment costs one comparison, and the Task is hydrated
+    /// again only when the run moves to another Task or the stored row changed.
+    fn require_declared(
+        &self,
+        slot: &Mutex<DeclarationSlot>,
+        task: &str,
+        name: &str,
+        index: usize,
+    ) -> Result<()> {
+        let project = &self.caller().project;
+        let revision: i64 = self
+            .tx
+            .query_row(
+                "SELECT revision FROM tasks WHERE project_id=?1 AND id=?2",
+                params![project, task],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| backend("attachment task missing"))?;
+        let mut slot = DeclarationSlot::lock(slot);
+        if !slot
+            .witness
+            .as_ref()
+            .is_some_and(|w| w.project == *project && w.task == task && w.revision == revision)
+        {
+            slot.witness = None;
+            let record = self
+                .import_get(store::EntityKind::Task, task)?
+                .ok_or_else(|| backend("attachment task missing"))?;
+            let Entity::Task(stored) = record.entity else {
+                return Err(backend("attachment owner is not a Task").into());
+            };
+            let names = stored.attachments.unwrap_or_default();
+            #[cfg(test)]
+            {
+                slot.hydrations += 1;
+                slot.visits += names.len() as u64;
+            }
+            slot.witness = Some(DeclarationWitness {
+                project: project.clone(),
+                task: task.to_owned(),
+                revision,
+                names,
+            });
+        }
+        #[cfg(test)]
+        {
+            slot.visits += 1;
+        }
+        if slot
+            .witness
+            .as_ref()
+            .and_then(|w| w.names.get(index))
+            .is_some_and(|declared| declared == name)
+        {
+            return Ok(());
+        }
+        Err(backend("attachment is not declared by its Task").into())
+    }
+    fn check_attachment_inventory(
+        &mut self,
+        source: String,
+        inventory: crate::import::AttachmentInventory,
+    ) -> store::Result<()> {
+        port(self.ensure_committable())?;
+        let result: Result<()> = (|| {
+            if !matches!(self.caller().principal, Principal::Owner { .. }) {
+                return Err(backend("attachment import requires owner").into());
+            }
+            let project = &self.caller().project;
+            let mut statement = self.tx.prepare(
+                "SELECT key,value FROM daemon_config WHERE substr(key,1,19)='import-attachments:'",
+            )?;
+            for row in
+                statement.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            {
+                let (key, value) = row?;
+                let p: AttachmentProgress = serde_json::from_str(&value)
+                    .map_err(|_| backend("invalid attachment progress"))?;
+                // As with event progress, offline destination is bound to one project/source.
+                if key != attachment_key(project, &p.task, &p.name)?
+                    || p.source != source
+                    || inventory.get(&(p.task.clone(), p.name.clone())) != Some(&p.hash)
+                    || p.bytes > crate::blob::MAX_BLOB_BYTES
+                {
+                    return Err(backend("attachment source/progress changed").into());
+                }
+                let found: Option<(String,i64,String)> = self.tx.query_row("SELECT a.sha256,b.size,b.storage_location FROM task_attachments a JOIN blobs b ON b.project_id=a.project_id AND b.sha256=a.sha256 WHERE a.project_id=?1 AND a.task_id=?2 AND a.name=?3", params![project,p.task,p.name], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+                if found != Some((p.hash, p.bytes as i64, "disk".into())) {
+                    return Err(backend("attachment reference or registration changed").into());
+                }
+            }
+            let mut statement = self
+                .tx
+                .prepare("SELECT task_id,name FROM task_attachments WHERE project_id=?1")?;
+            for row in statement.query_map([project], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })? {
+                let (task, name) = row?;
+                let exists: bool = self.tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM daemon_config WHERE key=?1)",
+                    [attachment_key(project, &task, &name)?],
+                    |r| r.get(0),
+                )?;
+                if !exists || !inventory.contains_key(&(task, name)) {
+                    return Err(backend("unaccounted attachment reference").into());
+                }
+            }
+            Ok(())
+        })();
+        self.observed(result)
+    }
+    fn apply_attachment(
+        &mut self,
+        input: crate::import::ImportAttachment,
+        check_only: bool,
+        disk: &crate::blob::DiskBlobStore,
+        declaration: &Mutex<DeclarationSlot>,
+    ) -> store::Result<()> {
+        port(self.ensure_committable())?;
+        let result: Result<()> = (|| {
+            use crate::blob::{BlobHash, BlobReferences};
+            if !matches!(self.caller().principal, Principal::Owner { .. })
+                || !std::path::Path::new(&input.source).is_absolute()
+                || input.bytes.len() as u64 > crate::blob::MAX_BLOB_BYTES
+                || BlobHash::of(&input.bytes).to_string() != input.sha256
+            {
+                return Err(backend("invalid verified attachment input").into());
+            }
+            let project = &self.caller().project;
+            let marker: Option<String> = self
+                .tx
+                .query_row(
+                    "SELECT value FROM daemon_config WHERE key=?1",
+                    [format!("import:{project}")],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let progress = ImportProgress::parse(marker.as_deref(), &input.source)?;
+            if !check_only && (marker.is_none() || progress.task.is_some()) {
+                return Err(backend("attachment import requires sealed native rows").into());
+            }
+            let key = attachment_key(project, &input.task, &input.name)?;
+            let raw: Option<String> = self
+                .tx
+                .query_row(
+                    "SELECT value FROM daemon_config WHERE key=?1",
+                    [&key],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let reference: Option<String> = self.tx.query_row("SELECT sha256 FROM task_attachments WHERE project_id=?1 AND task_id=?2 AND name=?3", params![project,input.task,input.name], |r|r.get(0)).optional()?;
+            let expected = AttachmentProgress {
+                source: input.source,
+                task: input.task.clone(),
+                name: input.name.clone(),
+                hash: input.sha256.clone(),
+                bytes: input.bytes.len() as u64,
+            };
+            if let Some(raw) = raw {
+                let prior: AttachmentProgress = serde_json::from_str(&raw)
+                    .map_err(|_| backend("invalid attachment checkpoint"))?;
+                if prior != expected || reference.as_deref() != Some(&input.sha256) {
+                    return Err(backend("attachment prefix differs").into());
+                }
+                let bytes = BlobReferences::new(disk, project)
+                    .load_attachment(self.tx, &input.task, &input.name)
+                    .map_err(|_| backend("attachment object validation failed"))?;
+                if bytes.as_deref() != Some(input.bytes.as_slice()) {
+                    return Err(backend("attachment bytes differ").into());
+                }
+                return Ok(());
+            }
+            if reference.is_some() {
+                return Err(backend("unaccounted attachment reference").into());
+            }
+            if check_only {
+                return Ok(());
+            }
+            self.require_declared(declaration, &input.task, &input.name, input.declaration)?;
+            let before = self.tx.total_changes();
+            let hash = disk
+                .put(&input.bytes)
+                .map_err(|_| backend("attachment publication failed"))?;
+            BlobReferences::register_published(
+                self.tx,
+                project,
+                &hash,
+                input.bytes.len() as i64,
+                self.now,
+            )
+            .map_err(|_| backend("attachment registration failed"))?;
+            self.tx.execute(
+                "INSERT INTO task_attachments(project_id,task_id,name,sha256) VALUES(?1,?2,?3,?4)",
+                params![project, input.task, input.name, input.sha256],
+            )?;
+            let encoded = serde_json::to_string(&expected)
+                .map_err(|_| backend("attachment checkpoint encoding failed"))?;
+            self.tx.execute(
+                "INSERT INTO daemon_config(key,value,revision) VALUES(?1,?2,1)",
+                params![key, encoded],
+            )?;
+            if self.tx.total_changes() - before > 1000 {
+                return Err(backend("attachment import exceeds mutation bound").into());
+            }
+            Ok(())
+        })();
+        self.observed(result)
+    }
+}
+
+#[cfg(test)]
+mod attachment_declaration_tests {
+    use super::*;
+    use crate::data_dir::{DataDir, Holder, LockKind};
+    use crate::import::preflight::{Options, PreparedImport, SystemProbe, prepare};
+
+    struct Fixture {
+        _root: tempfile::TempDir,
+        storage: SqliteStorage,
+        prepared: Arc<PreparedImport>,
+        caller: Caller,
+        db: std::path::PathBuf,
+    }
+
+    /// One sealed Task per `(id, names)`, each declaring `names` in order and
+    /// listing every name as a one-byte file.
+    async fn fixture(tasks: &[(&str, Vec<String>)]) -> Fixture {
+        let root = tempfile::tempdir().unwrap();
+        let orchestry = root.path().join("source/.orchestry");
+        std::fs::create_dir_all(orchestry.join("tasks")).unwrap();
+        for (id, names) in tasks {
+            let mut task = orch_core::test_support::make_task();
+            task.id = (*id).into();
+            task.created_at = "2025-01-01T00:00:00.000Z".into();
+            task.updated_at = task.created_at.clone();
+            task.attachments = Some(names.clone());
+            std::fs::write(
+                orchestry.join(format!("tasks/{id}.yml")),
+                serde_yaml_ng::to_string(&task).unwrap(),
+            )
+            .unwrap();
+            let dir = orchestry.join("attachments").join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            for name in names {
+                std::fs::write(dir.join(name), b"x").unwrap();
+            }
+        }
+        let data_root = root.path().join("data");
+        let data = Arc::new(
+            DataDir::acquire(
+                &data_root,
+                &Holder {
+                    kind: LockKind::Import,
+                    pid: std::process::id(),
+                    started_at: "synthetic".into(),
+                    binary_version: "test".into(),
+                    executable: "attachment declaration test".into(),
+                },
+            )
+            .unwrap(),
+        );
+        let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+        let caller = Caller {
+            project: "synthetic".into(),
+            principal: Principal::Owner {
+                identity: "test".into(),
+            },
+        };
+        let source = root.path().join("source");
+        let prepared = prepare(source.clone(), Options::default(), Arc::new(SystemProbe))
+            .await
+            .unwrap();
+        assert!(!prepared.report.refused(), "{:?}", prepared.report);
+        let prepared = Arc::new(prepared);
+        for index in 0..prepared.row_count() {
+            let input = prepared.clone();
+            let row = tokio::task::spawn_blocking(move || input.load_row(index))
+                .await
+                .unwrap()
+                .unwrap();
+            if !matches!(row.entity, Entity::Task(_)) {
+                storage
+                    .import_batch(
+                        caller.clone(),
+                        ImportBatch {
+                            source: source.to_str().unwrap().into(),
+                            rows: vec![row],
+                        },
+                    )
+                    .await
+                    .unwrap()
+                    .result
+                    .unwrap();
+                continue;
+            }
+            loop {
+                let (attempt, sealed) = storage
+                    .stage_import_task(
+                        caller.clone(),
+                        source.to_str().unwrap().into(),
+                        row.clone(),
+                        false,
+                    )
+                    .await
+                    .unwrap();
+                attempt.result.unwrap();
+                if sealed {
+                    break;
+                }
+            }
+        }
+        let db = data_root.join("orch.db");
+        let db = if db.exists() {
+            db
+        } else {
+            std::fs::read_dir(&data_root)
+                .unwrap()
+                .map(|e| e.unwrap().path().join("orch.db"))
+                .find(|p| p.exists())
+                .unwrap()
+        };
+        Fixture {
+            _root: root,
+            storage,
+            prepared,
+            caller,
+            db,
+        }
+    }
+
+    impl Fixture {
+        async fn load(&self, index: usize) -> crate::import::ImportAttachment {
+            let input = self.prepared.clone();
+            tokio::task::spawn_blocking(move || input.load_attachment(index))
+                .await
+                .unwrap()
+                .unwrap()
+        }
+        async fn import(&self, index: usize) -> store::Result<()> {
+            let attachment = self.load(index).await;
+            self.storage
+                .import_attachment(self.caller.clone(), attachment, false)
+                .await?
+                .result
+        }
+        fn work(&self) -> (u64, u64) {
+            let slot = DeclarationSlot::lock(&self.storage.owner.shared.import_declaration);
+            (slot.hydrations, slot.visits)
+        }
+        fn rows(&self) -> i64 {
+            let conn = rusqlite::Connection::open_with_flags(
+                &self.db,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            conn.query_row("SELECT count(*) FROM task_attachments", [], |r| r.get(0))
+                .unwrap()
+        }
+    }
+
+    fn names(count: usize) -> Vec<String> {
+        // Declared in reverse of the listing's order, so only a position the
+        // source preflight reports, not luck, can match a name.
+        (0..count).rev().map(|n| format!("a{n:04}.bin")).collect()
+    }
+
+    #[tokio::test]
+    async fn declaration_work_is_linear_at_1x_2x_4x_with_ordinary_attachments() {
+        let mut measured = Vec::new();
+        for count in [32, 64, 128] {
+            let fixture = fixture(&[("one", names(count))]).await;
+            assert_eq!(fixture.prepared.attachment_count(), count);
+            for index in 0..count {
+                fixture.import(index).await.unwrap();
+            }
+            assert_eq!(fixture.rows(), count as i64);
+            let (hydrations, visits) = fixture.work();
+            // One hydration of the whole declaration for the run, then one
+            // comparison per attachment.
+            assert_eq!(hydrations, 1, "{count} attachments");
+            assert_eq!(visits, 2 * count as u64, "{count} attachments");
+            measured.push(visits);
+        }
+        assert_eq!(measured, [64, 128, 256], "work grows linearly 1x/2x/4x");
+    }
+
+    #[tokio::test]
+    async fn a_run_moving_to_another_task_hydrates_that_task_once() {
+        let fixture = fixture(&[("one", names(8)), ("two", names(8))]).await;
+        for index in 0..16 {
+            fixture.import(index).await.unwrap();
+        }
+        assert_eq!(fixture.work(), (2, 2 * (8 + 8)));
+    }
+
+    #[tokio::test]
+    async fn a_wrong_position_is_refused_cold_and_changes_nothing() {
+        let fixture = fixture(&[("one", names(4))]).await;
+        fixture.import(0).await.unwrap();
+        let attachment = fixture.load(1).await;
+        // A position naming another declared entry, and one past the list.
+        for wrong in [attachment.declaration ^ 1, 4, usize::MAX] {
+            let attempt = fixture
+                .storage
+                .import_attachment(
+                    fixture.caller.clone(),
+                    crate::import::ImportAttachment {
+                        source: attachment.source.clone(),
+                        task: attachment.task.clone(),
+                        name: attachment.name.clone(),
+                        sha256: attachment.sha256.clone(),
+                        declaration: wrong,
+                        bytes: attachment.bytes.clone(),
+                    },
+                    false,
+                )
+                .await
+                .unwrap();
+            assert!(attempt.result.is_err(), "position {wrong}");
+            assert_eq!(fixture.rows(), 1);
+        }
+        // The refusal dropped the witness; the genuine attachment starts cold
+        // and still succeeds.
+        let before = fixture.work().0;
+        fixture.import(1).await.unwrap();
+        assert_eq!(fixture.work().0, before + 1);
+        assert_eq!(fixture.rows(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_task_row_changed_since_the_witness_is_hydrated_again() {
+        let fixture = fixture(&[("one", names(4))]).await;
+        fixture.import(0).await.unwrap();
+        assert_eq!(fixture.work().0, 1);
+        {
+            let conn = rusqlite::Connection::open(&fixture.db).unwrap();
+            conn.execute("UPDATE tasks SET revision=revision+1 WHERE id='one'", [])
+                .unwrap();
+        }
+        // Whether strict hydration then accepts the row or refuses it, the
+        // stored Task was read again rather than trusted from the witness.
+        let _ = fixture.import(1).await;
+        assert_eq!(fixture.work().0, 2);
+    }
+}

@@ -1,6 +1,6 @@
 //! The check that comes before every write of `orch import` (spec R112): one read-only
-//! pass over a 1.0 source that does everything a dry run does. The dated native
-//! Run planner exception permits private anonymous scratch, never source writes.
+//! pass over a 1.0 source that does everything a dry run does. The signed Run
+//! planning and event-authentication decisions permit anonymous scratch, never source writes.
 //!
 //! The source is opened once, without following a link, and read only through the
 //! confined-directory module by names that a listing gave (R103). Every document is
@@ -39,6 +39,11 @@ mod state_values;
 
 pub use probe::{ProcessProbe, SystemProbe};
 pub use report::{Capped, Confirmation, Counts, Finding, REPORT_LIMIT, Report};
+
+mod attachments;
+mod event_auth;
+mod events;
+pub use events::ImportEventStream;
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -93,7 +98,7 @@ pub enum PreflightError {
 
 /// Runs the whole-source check of the 1.0 project directory `project` on a blocking
 /// thread. It never changes the source and opens no path built from a document
-/// value. Native Run planning may use the admitted anonymous scratch handle.
+/// value. Run planning and event authentication may use admitted anonymous scratch.
 pub async fn preflight(
     project: PathBuf,
     options: Options,
@@ -150,6 +155,16 @@ impl TaskFile {
     }
 }
 
+struct AttachmentSource {
+    task: std::ffi::OsString,
+    name: std::ffi::OsString,
+    hash: String,
+    /// Position of the first declaration of `name` in the Task's list, found while
+    /// matching the listing; the writer verifies it against the stored Task.
+    declaration: usize,
+    pin: TaskFile,
+}
+
 struct TemplateSource {
     name: std::ffi::OsString,
     hash: String,
@@ -163,6 +178,8 @@ pub struct PreparedImport {
     root: crate::data_dir::confined::ConfinedDir,
     project: PathBuf,
     legacy: Option<crate::data_dir::LegacyGuard>,
+    events: Vec<events::EventSource>,
+    attachments: Vec<AttachmentSource>,
     templates: Vec<TemplateSource>,
     native: Vec<NativeSource>,
     native_index:
@@ -642,6 +659,8 @@ async fn prepare_inner(
         let check::CheckedSources {
             report,
             templates,
+            events,
+            attachments,
             native,
             config,
             scratch,
@@ -737,6 +756,8 @@ async fn prepare_inner(
             project,
             legacy,
             templates,
+            events,
+            attachments,
             native,
             config,
             cancel: options.cancel,

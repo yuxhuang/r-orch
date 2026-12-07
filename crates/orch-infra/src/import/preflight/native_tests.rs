@@ -1213,3 +1213,103 @@ async fn state_source_pins_presence_original_metadata_size_and_descriptor_identi
         assert!(prepared.verify_state_source().is_err(), "{case}");
     }
 }
+
+#[tokio::test]
+async fn event_source_change_after_first_batch_never_yields_unverified_bytes() {
+    use std::io::{Seek, SeekFrom, Write};
+
+    let root = tempfile::tempdir().unwrap();
+    let runs = root.path().join(".orchestry/runs");
+    fs::create_dir_all(&runs).unwrap();
+    let path = runs.join("run_events.jsonl");
+    let line = b"{\"timestamp\":\"opaque\",\"type\":\"done\",\"data\":null}\n";
+    let original = line.repeat(30_000);
+    fs::write(&path, &original).unwrap();
+    let prepared = prepare(
+        root.path().to_owned(),
+        Options::default(),
+        Arc::new(SystemProbe),
+    )
+    .await
+    .unwrap();
+    assert!(!prepared.report.refused(), "{:?}", prepared.report);
+    let mut stream = prepared.open_events(0).unwrap();
+    assert_eq!(stream.next_batch().unwrap().unwrap().items.len(), 64);
+
+    // Beyond the buffered prefix: preserve inode and length, just as an
+    // in-place editor can while the legacy owner lock is held by the importer.
+    let mut file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.seek(SeekFrom::Start((20_000 * line.len()) as u64))
+        .unwrap();
+    file.write_all(b"{\"timestamp\":\"opaque\",\"type\":\"done\",\"data\":true}\n")
+        .unwrap();
+    file.sync_all().unwrap();
+
+    loop {
+        match stream.next_batch() {
+            Err(_) | Ok(None) => break,
+            Ok(Some(batch)) => {
+                for item in batch.items {
+                    if let super::super::ImportEvent::Event { value, .. } = item {
+                        assert!(
+                            value.data.is_null(),
+                            "changed bytes must never be admitted under the original source SHA"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    // Restoring the original must still permit an exact complete replay.
+    fs::write(&path, original).unwrap();
+    let mut stream = prepared.open_events(0).unwrap();
+    let mut count = 0;
+    while let Some(batch) = stream.next_batch().unwrap() {
+        count += batch.items.len();
+    }
+    assert_eq!(count, 30_000);
+}
+
+#[tokio::test]
+async fn attachments_use_listed_names_and_recheck_identity_size_and_raw_hash() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join(".orchestry");
+    fs::create_dir_all(state.join("tasks")).unwrap();
+    fs::create_dir_all(state.join("attachments/attached")).unwrap();
+    let mut task = orch_core::test_support::make_task();
+    task.id = "attached".into();
+    task.attachments = Some(vec![
+        "bytes.bin".into(),
+        "bytes.bin".into(),
+        "../never-opened".into(),
+    ]);
+    fs::write(
+        state.join("tasks/attached.yml"),
+        serde_yaml_ng::to_string(&task).unwrap(),
+    )
+    .unwrap();
+    let path = state.join("attachments/attached/bytes.bin");
+    fs::write(&path, b"\0\xffexact\r\n").unwrap();
+    fs::write(state.join("attachments/attached/extra"), b"unused").unwrap();
+    let prepared = prepare(
+        root.path().into(),
+        Options::default(),
+        Arc::new(SystemProbe),
+    )
+    .await
+    .unwrap();
+    assert!(!prepared.report.refused(), "{:?}", prepared.report);
+    assert_eq!(prepared.attachment_count(), 1);
+    let loaded = prepared.load_attachment(0).unwrap();
+    assert_eq!(loaded.bytes, b"\0\xffexact\r\n");
+    assert_eq!(loaded.name, "bytes.bin");
+    fs::write(&path, b"\0\xffother\r\n").unwrap();
+    assert!(prepared.load_attachment(0).is_err());
+    fs::write(&path, b"\0\xffexact\r\n").unwrap();
+    assert_eq!(prepared.load_attachment(0).unwrap().bytes, loaded.bytes);
+    // Keep the original inode allocated so this tests replacement, rather than
+    // an allowed identical-byte rewrite on an immediately recycled inode.
+    fs::rename(&path, path.with_extension("retained")).unwrap();
+    fs::write(&path, loaded.bytes).unwrap();
+    assert!(prepared.load_attachment(0).is_err());
+}

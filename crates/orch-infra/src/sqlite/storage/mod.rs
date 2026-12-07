@@ -120,6 +120,8 @@ struct Shared {
     peer_authority: Mutex<Option<Arc<Mutex<restart::PeerState>>>>,
     task_cursors: TaskCursors,
     cursors: NonTaskCursors,
+    /// The one Task whose attachment declaration the locked import has hydrated.
+    import_declaration: Mutex<import_batch::DeclarationSlot>,
     clock: Arc<dyn Clock>,
     stopping: AtomicBool,
     interrupts: Mutex<Vec<Option<rusqlite::InterruptHandle>>>,
@@ -246,6 +248,7 @@ impl SqliteStorage {
                         state: state.clone(),
                         task_cursors: TaskCursors::new(&options.generation),
                         cursors: NonTaskCursors::new(options.generation),
+                        import_declaration: Mutex::default(),
                         clock: options.clock,
                         stopping: AtomicBool::new(false),
                         interrupts: Mutex::new(
