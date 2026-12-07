@@ -116,6 +116,32 @@ struct NativeSource {
     hash: String,
     position: u64,
     run: Option<super::run_plan::Planned>,
+    task_file: Option<TaskFile>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TaskFile {
+    directory: (u64, u64),
+    file: (u64, u64),
+    bytes: u64,
+}
+
+fn identity(handle: &impl std::os::fd::AsFd) -> Result<(u64, u64), PreflightError> {
+    let stat = nix::sys::stat::fstat(handle).map_err(std::io::Error::from)?;
+    Ok((stat.st_dev, stat.st_ino))
+}
+
+impl TaskFile {
+    fn capture(
+        dir: &crate::data_dir::confined::ConfinedDir,
+        file: &std::fs::File,
+    ) -> Result<Self, PreflightError> {
+        Ok(Self {
+            directory: identity(dir)?,
+            file: identity(file)?,
+            bytes: file.metadata()?.len(),
+        })
+    }
 }
 
 struct TemplateSource {
@@ -136,6 +162,7 @@ pub struct PreparedImport {
     config: ConfigSource,
     cancel: Arc<AtomicBool>,
     scratch: Option<Arc<std::fs::File>>,
+    task_inventory: Vec<[u8; 32]>,
 }
 impl PreparedImport {
     /// Full checked inventory, independent of the bounded report preview.
@@ -235,6 +262,7 @@ impl PreparedImport {
                 entity: Entity::Config(row.clone()),
                 source_sha256: self.config_hash(),
                 run: None,
+                task_source: None,
             });
         }
         let input = self
@@ -248,6 +276,13 @@ impl PreparedImport {
         let file = dir
             .open_file(&input.name, FileAccess::Untrusted)
             .map_err(|_| PreflightError::Source("entity file changed".into()))?;
+        if let Some(pin) = &input.task_file
+            && &TaskFile::capture(&dir, &file)? != pin
+        {
+            return Err(PreflightError::Source(
+                "Task source identity or size changed".into(),
+            ));
+        }
         let yaml = matches!(input.store, "tasks" | "agents" | "goals" | "teams");
         let limits = if yaml { Limits::YAML } else { Limits::JSON };
         let bytes = read_bounded(
@@ -307,11 +342,62 @@ impl PreparedImport {
                 Ok::<_, std::io::Error>(metadata)
             })
             .transpose()?;
+        let task_source = input
+            .task_file
+            .as_ref()
+            .map(|pin| {
+                Ok::<_, PreflightError>(super::TaskSource {
+                    root: identity(&self.root)?,
+                    state: identity(&self.orch)?,
+                    directory: pin.directory,
+                    file: pin.file,
+                    bytes: pin.bytes,
+                    rank: input.position,
+                    inventory: self.task_inventory[input.position as usize]
+                        .iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect(),
+                    previous_inventory: self.task_inventory[input.position as usize - 1]
+                        .iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect(),
+                })
+            })
+            .transpose()?;
         Ok(super::ImportRow {
             entity,
             source_sha256: hash,
             run,
+            task_source,
         })
+    }
+
+    /// Recheck identities between stages without multiplying document reads.
+    /// The bounded verified Task value stays retained until its receipt drains.
+    pub fn verify_task_source(&self, index: usize) -> Result<(), PreflightError> {
+        use crate::data_dir::confined::FileAccess;
+        self.verify_source()?;
+        let input = index
+            .checked_sub(self.templates.len())
+            .and_then(|index| self.native.get(index))
+            .ok_or_else(|| PreflightError::Source("Task index out of range".into()))?;
+        let pin = input
+            .task_file
+            .as_ref()
+            .ok_or_else(|| PreflightError::Source("Task pin missing".into()))?;
+        let directory = self
+            .orch
+            .open_dir(input.store)
+            .map_err(|_| PreflightError::Source("Task directory changed".into()))?;
+        let file = directory
+            .open_file(&input.name, FileAccess::Untrusted)
+            .map_err(|_| PreflightError::Source("Task file changed".into()))?;
+        if &TaskFile::capture(&directory, &file)? != pin {
+            return Err(PreflightError::Source(
+                "Task source identity or size changed".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub fn procedural_exclusion(&self) -> bool {
@@ -411,6 +497,7 @@ impl PreparedImport {
             }),
             source_sha256: hash,
             run: None,
+            task_source: None,
         })
     }
 }
@@ -463,7 +550,49 @@ async fn prepare_inner(
             config,
             scratch,
         } = check::run_on(&orch, &options, probe.as_ref())?;
+        use sha2::{Digest, Sha256};
+        let mut digest = Sha256::new();
+        digest.update(b"orch confined Task inventory v1");
+        for directory in [&root, &orch] {
+            let (device, inode) = identity(directory)?;
+            digest.update(device.to_be_bytes());
+            digest.update(inode.to_be_bytes());
+        }
+        // One 32-byte link per Task plus the root, allocated once and exactly:
+        // the size is known here, so no amortised growth capacity is retained.
+        let mut task_inventory = Vec::new();
+        task_inventory
+            .try_reserve_exact(
+                native
+                    .iter()
+                    .filter(|row| row.store == "tasks")
+                    .count()
+                    .saturating_add(1),
+            )
+            .map_err(|_| PreflightError::Source("Task inventory allocation refused".into()))?;
+        task_inventory.push(digest.clone().finalize().into());
+        for row in native.iter().filter(|row| row.store == "tasks") {
+            let pin = row
+                .task_file
+                .as_ref()
+                .ok_or_else(|| PreflightError::Source("Task identity missing".into()))?;
+            digest.update((row.id.len() as u64).to_be_bytes());
+            digest.update(row.id.as_bytes());
+            digest.update(row.hash.as_bytes());
+            digest.update(row.position.to_be_bytes());
+            for value in [
+                pin.directory.0,
+                pin.directory.1,
+                pin.file.0,
+                pin.file.1,
+                pin.bytes,
+            ] {
+                digest.update(value.to_be_bytes());
+            }
+            task_inventory.push(digest.clone().finalize().into());
+        }
         Ok(PreparedImport {
+            task_inventory,
             report,
             orch,
             root,

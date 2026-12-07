@@ -1,6 +1,7 @@
 use super::tests::{conn, damaged, task};
 use super::writes::TaskWrite;
 use super::*;
+use crate::blob::BlobReferences;
 use orch_core::store::{Principal, StoreError};
 use orch_domain::TaskStatus;
 
@@ -851,4 +852,613 @@ pub(super) fn cleanup_unwind<T>(
             .expect("typed cleanup unwind"),
         Ok(_) => panic!("cleanup returned to the callback"),
     }
+}
+
+#[test]
+fn import_recovery_retains_thousand_label_projection_rows() {
+    let (_temp, data) = crate::sqlite::test_data();
+    let disk = DiskBlobStore::open(data.root()).unwrap();
+    let mut conn = conn();
+    let tx = conn.transaction().unwrap();
+    let caller = owner();
+    let mut writer = TaskWrite::new(sql(&tx, &disk, "p"), &caller);
+    let mut original = task("bounded-recovery");
+    original.status = TaskStatus::InProgress;
+    original.labels = (0..1001).map(|n| format!("label-{n:04}")).collect();
+    writer.create(original.clone()).unwrap();
+    let mut recovered = original.clone();
+    recovered.status = TaskStatus::Cancelled;
+    let before = tx.total_changes();
+    writer
+        .recover_import(&original, &recovered, Revision::ONE, 1)
+        .unwrap();
+    let changed = tx.total_changes() - before;
+    assert_eq!(
+        changed, 2,
+        "only parent and detail may change; observed {changed}"
+    );
+    assert_eq!(
+        sql(&tx, &disk, "p")
+            .get(&original.id)
+            .unwrap()
+            .unwrap()
+            .entity,
+        Entity::Task(Box::new(recovered))
+    );
+}
+
+#[test]
+fn import_recovery_reserves_checkpoint_at_exact_physical_boundary() {
+    for (reserved, succeeds) in [(998, true), (999, false), (u64::MAX, false), (0, false)] {
+        let (_temp, data) = crate::sqlite::test_data();
+        let disk = DiskBlobStore::open(data.root()).unwrap();
+        let mut conn = conn();
+        let tx = conn.transaction().unwrap();
+        let caller = owner();
+        let mut writer = TaskWrite::new(sql(&tx, &disk, "p"), &caller);
+        let original = task("boundary");
+        writer.create(original.clone()).unwrap();
+        let mut target = original.clone();
+        target.status = TaskStatus::Cancelled;
+        let before = state(&tx);
+        let changes = tx.total_changes();
+        let result = writer.recover_import(&original, &target, Revision::ONE, reserved);
+        assert_eq!(result.is_ok(), succeeds, "reserved={reserved}: {result:?}");
+        if succeeds {
+            assert_eq!(tx.total_changes() - changes + reserved, 1000);
+        } else {
+            assert_eq!(tx.total_changes(), changes);
+            assert_eq!(state(&tx), before);
+        }
+    }
+}
+
+#[test]
+fn import_recovery_preserves_external_slots_attachments_and_bootstrap_after_reopen() {
+    let (temp, data) = crate::sqlite::test_data();
+    let disk = DiskBlobStore::open(data.root()).unwrap();
+    let path = temp.path().join("recovery.sqlite");
+    let mut conn = rusqlite::Connection::open(&path).unwrap();
+    for migration in [
+        super::super::migrations::INITIAL_SCHEMA,
+        super::super::migrations::ATTENTION_FACTS,
+        super::super::migrations::TASK_FORMAT,
+    ] {
+        conn.execute_batch(migration).unwrap();
+    }
+    let mut original = task("external-recovery");
+    original.status = TaskStatus::InProgress;
+    original.description = "external description".repeat(5000);
+    original.labels = (0..15000).map(|n| format!("label-{n:05}")).collect();
+    let mut target = original.clone();
+    target.status = TaskStatus::Cancelled;
+    {
+        let tx = conn.transaction().unwrap();
+        let caller = Principal::Task {
+            identity: "agent".into(),
+            run: "creator-run".into(),
+            task: "creator-task".into(),
+            lineage: "lineage".into(),
+            epoch: 1,
+        };
+        let mut writer = TaskWrite::new(sql(&tx, &disk, "p"), &caller);
+        writer.create(original.clone()).unwrap();
+        let hash = BlobHash::of(original.description.as_bytes());
+        tx.execute(
+            "INSERT INTO task_attachments VALUES('p',?1,'attachment',?2)",
+            params![original.id, hash.to_string()],
+        )
+        .unwrap();
+        let before = state(&tx);
+        // Any re-registration of the unchanged description would fire this.
+        tx.execute_batch("CREATE TEMP TRIGGER no_registration_update BEFORE UPDATE ON blobs BEGIN SELECT RAISE(ABORT,'unchanged registration rewritten'); END;").unwrap();
+        let changes = tx.total_changes();
+        let record = writer
+            .recover_import(&original, &target, Revision::ONE, 10)
+            .unwrap();
+        assert_eq!(tx.total_changes() - changes, 5); // parent, detail, old/new root ref, new root registration
+        assert_eq!(record.revision, Revision::ONE.next().unwrap());
+        assert_eq!(record.position, 1);
+        let after = state(&tx);
+        for index in [3, 4, 5, 6, 8] {
+            // relations, attachment and position watermark
+            assert_eq!(after[index], before[index]);
+        }
+        assert_eq!(
+            tx.query_row(
+                "SELECT created_by_kind,created_by_run_id,landing_state FROM tasks",
+                [],
+                |r| Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?
+                ))
+            )
+            .unwrap(),
+            ("agent".into(), Some("creator-run".into()), None)
+        );
+        tx.commit().unwrap();
+    }
+    drop(conn);
+    // A fresh read-only connection and the ordinary typed reader both see the
+    // sealed target; the independent SQL observes unchanged membership counts.
+    let mut conn =
+        rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    let tx = conn.transaction().unwrap();
+    assert_eq!(
+        sql(&tx, &disk, "p")
+            .get(&target.id)
+            .unwrap()
+            .unwrap()
+            .entity,
+        Entity::Task(Box::new(target))
+    );
+    assert_eq!(
+        tx.query_row("SELECT count(*) FROM task_labels", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        15000
+    );
+    assert_eq!(
+        tx.query_row(
+            "SELECT count(*) FROM task_blob_refs WHERE locator='/description'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        tx.query_row("SELECT status,revision,position FROM tasks", [], |r| Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, i64>(2)?
+        )))
+        .unwrap(),
+        ("cancelled".into(), 2, 1)
+    );
+}
+
+#[test]
+fn import_recovery_refuses_stale_original_identity_and_projection_drift_before_writes() {
+    for case in ["stale", "original", "identity", "projection"] {
+        let (_temp, data) = crate::sqlite::test_data();
+        let disk = DiskBlobStore::open(data.root()).unwrap();
+        let mut conn = conn();
+        let tx = conn.transaction().unwrap();
+        let caller = owner();
+        let mut writer = TaskWrite::new(sql(&tx, &disk, "p"), &caller);
+        let mut original = task("drift");
+        writer.create(original.clone()).unwrap();
+        let mut target = original.clone();
+        target.status = TaskStatus::Cancelled;
+        let mut revision = Revision::ONE;
+        match case {
+            "stale" => revision = Revision::ONE.next().unwrap(),
+            "original" => original.title = "wrong source".into(),
+            "identity" => target.id = "foreign".into(),
+            "projection" => {
+                tx.execute("DELETE FROM task_labels WHERE label='a'", [])
+                    .unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let before = state(&tx);
+        let changes = tx.total_changes();
+        assert!(
+            writer
+                .recover_import(&original, &target, revision, 1)
+                .is_err(),
+            "{case}"
+        );
+        assert_eq!(tx.total_changes(), changes, "{case}");
+        assert_eq!(state(&tx), before, "{case}");
+    }
+}
+
+#[test]
+fn import_recovery_rolls_back_sql_failure_and_unexpected_trigger_mutations() {
+    for trigger in [
+        "CREATE TEMP TRIGGER fault BEFORE UPDATE ON task_details BEGIN SELECT RAISE(ABORT,'injected'); END;",
+        "CREATE TEMP TRIGGER fault AFTER UPDATE ON tasks BEGIN UPDATE counters SET value=value+1 WHERE name='position:task'; END;",
+    ] {
+        let (_temp, data) = crate::sqlite::test_data();
+        let disk = DiskBlobStore::open(data.root()).unwrap();
+        let mut conn = conn();
+        let tx = conn.transaction().unwrap();
+        let caller = owner();
+        let mut writer = TaskWrite::new(sql(&tx, &disk, "p"), &caller);
+        let original = task("rollback");
+        writer.create(original.clone()).unwrap();
+        let mut target = original.clone();
+        target.status = TaskStatus::Cancelled;
+        let before = state(&tx);
+        tx.execute_batch(trigger).unwrap();
+        assert!(
+            writer
+                .recover_import(&original, &target, Revision::ONE, 1)
+                .is_err()
+        );
+        assert_eq!(state(&tx), before);
+        writer.ensure_committable().unwrap();
+        tx.execute_batch("DROP TRIGGER fault").unwrap();
+        writer
+            .recover_import(&original, &target, Revision::ONE, 1)
+            .unwrap();
+        tx.commit().unwrap();
+    }
+}
+
+#[test]
+fn import_recovery_applies_only_changed_memberships_and_shared_new_registrations() {
+    let (_temp, data) = crate::sqlite::test_data();
+    let disk = DiskBlobStore::open(data.root()).unwrap();
+    let mut conn = conn();
+    let tx = conn.transaction().unwrap();
+    let caller = owner();
+    let mut writer = TaskWrite::new(sql(&tx, &disk, "p"), &caller);
+    let original = task("differences");
+    writer.create(original.clone()).unwrap();
+    let mut target = original.clone();
+    target.labels = vec!["b".into(), "new".into(), "new".into()];
+    target.description = "shared object".repeat(6000);
+    target.feedback = Some(target.description.clone());
+    let changes = tx.total_changes();
+    writer
+        .recover_import(&original, &target, Revision::ONE, 1)
+        .unwrap();
+    // Parent/detail, one removed and added label, two locator occurrences,
+    // and exactly one shared hash registration.
+    assert_eq!(tx.total_changes() - changes, 7);
+    assert_eq!(
+        tx.query_row("SELECT count(*) FROM blobs", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        tx.query_row("SELECT count(*) FROM task_blob_refs", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        sql(&tx, &disk, "p")
+            .get(&original.id)
+            .unwrap()
+            .unwrap()
+            .entity,
+        Entity::Task(Box::new(target))
+    );
+}
+
+#[test]
+fn import_recovery_identical_target_preserves_revision_and_writes_nothing() {
+    let (_temp, data) = crate::sqlite::test_data();
+    let disk = DiskBlobStore::open(data.root()).unwrap();
+    let mut conn = conn();
+    let tx = conn.transaction().unwrap();
+    let caller = owner();
+    let mut writer = TaskWrite::new(sql(&tx, &disk, "p"), &caller);
+    let original = task("unchanged");
+    let record = writer.create(original.clone()).unwrap();
+    let before = tx.total_changes();
+    assert_eq!(
+        writer
+            .recover_import(&original, &original, Revision::ONE, 1)
+            .unwrap(),
+        record
+    );
+    assert_eq!(tx.total_changes(), before);
+}
+
+#[test]
+fn import_recovery_refuses_semantically_equal_noncanonical_source_detail() {
+    let (_temp, data) = crate::sqlite::test_data();
+    let disk = DiskBlobStore::open(data.root()).unwrap();
+    let mut conn = conn();
+    let tx = conn.transaction().unwrap();
+    let caller = owner();
+    let mut writer = TaskWrite::new(sql(&tx, &disk, "p"), &caller);
+    let original = task("raw-drift");
+    writer.create(original.clone()).unwrap();
+    let detail: String = tx
+        .query_row("SELECT detail FROM task_details", [], |r| r.get(0))
+        .unwrap();
+    let different = format!("{detail} ");
+    tx.execute(
+        "UPDATE task_details SET detail=?1,detail_bytes=?2,detail_sha256=?3",
+        params![
+            different,
+            different.len() as i64,
+            BlobHash::of(different.as_bytes()).to_string()
+        ],
+    )
+    .unwrap();
+    // The general native reader admits valid JSON whitespace. Import recovery
+    // additionally pins the source's deterministic physical codec encoding.
+    assert_eq!(
+        sql(&tx, &disk, "p")
+            .get(&original.id)
+            .unwrap()
+            .unwrap()
+            .entity,
+        Entity::Task(Box::new(original.clone()))
+    );
+    let mut target = original.clone();
+    target.status = TaskStatus::Cancelled;
+    let before = state(&tx);
+    let changes = tx.total_changes();
+    assert!(
+        writer
+            .recover_import(&original, &target, Revision::ONE, 1)
+            .is_err()
+    );
+    assert_eq!(tx.total_changes(), changes);
+    assert_eq!(state(&tx), before);
+}
+
+#[test]
+fn import_recovery_reuses_or_revives_shared_registrations_and_rolls_back_reference_faults() {
+    for case in ["live", "unreferenced", "corrupt", "fault"] {
+        let (_temp, data) = crate::sqlite::test_data();
+        let disk = DiskBlobStore::open(data.root()).unwrap();
+        let mut conn = conn();
+        let tx = conn.transaction().unwrap();
+        let caller = owner();
+        let mut writer = TaskWrite::new(sql(&tx, &disk, "p"), &caller);
+        let original = task("registered");
+        writer.create(original.clone()).unwrap();
+        let mut target = original.clone();
+        target.description = "existing object".repeat(6000);
+        let hash = disk.put(target.description.as_bytes()).unwrap();
+        BlobReferences::register_published(&tx, "p", &hash, target.description.len() as i64, 1)
+            .unwrap();
+        match case {
+            "unreferenced" => {
+                tx.execute("UPDATE blobs SET unreferenced_since=1", [])
+                    .unwrap();
+            }
+            "corrupt" => {
+                tx.execute("UPDATE blobs SET size=size+1", []).unwrap();
+            }
+            "fault" => {
+                tx.execute_batch("CREATE TEMP TRIGGER fault BEFORE INSERT ON task_blob_refs BEGIN SELECT RAISE(ABORT,'injected reference fault'); END;").unwrap();
+            }
+            _ => (),
+        }
+        let before = state(&tx);
+        let changes = tx.total_changes();
+        let result = writer.recover_import(&original, &target, Revision::ONE, 1);
+        if matches!(case, "live" | "unreferenced") {
+            result.unwrap();
+            assert_eq!(
+                tx.total_changes() - changes,
+                if case == "live" { 3 } else { 4 }
+            );
+            assert_eq!(
+                tx.query_row("SELECT unreferenced_since FROM blobs", [], |r| r
+                    .get::<_, Option<i64>>(0))
+                    .unwrap(),
+                None
+            );
+            assert_eq!(
+                sql(&tx, &disk, "p")
+                    .get(&original.id)
+                    .unwrap()
+                    .unwrap()
+                    .entity,
+                Entity::Task(Box::new(target))
+            );
+        } else {
+            assert!(result.is_err());
+            assert_eq!(state(&tx), before);
+            if case == "corrupt" {
+                assert_eq!(tx.total_changes(), changes);
+            }
+        }
+    }
+}
+
+#[test]
+fn unfinished_import_refuses_task_get_and_every_page_in_its_snapshot() {
+    use orch_core::store::{Filter, PageRequest, Sort};
+    let (_temp, data) = crate::sqlite::test_data();
+    let disk = DiskBlobStore::open(data.root()).unwrap();
+    let mut conn = conn();
+    let tx = conn.transaction().unwrap();
+    let caller = owner();
+    TaskWrite::new(sql(&tx, &disk, "p"), &caller)
+        .create(task("one"))
+        .unwrap();
+    let cursors = crate::sqlite::task_adapter::TaskCursors::new("generation");
+    let filter = Filter::Tasks {
+        status: None,
+        goal: None,
+    };
+    let request = PageRequest {
+        limit: 1,
+        cursor: None,
+        sort: Sort::Default,
+        with_count: true,
+    };
+    for marker in [
+        r#"{"source":"/source","status":"unfinished"}"#,
+        r#"{"status":"complete"}"#,
+    ] {
+        tx.execute(
+            "INSERT OR REPLACE INTO daemon_config VALUES('import:p',?1,1)",
+            [marker],
+        )
+        .unwrap();
+        // Unrecognized markers fail closed too. Completion removes the marker.
+        assert!(sql(&tx, &disk, "p").get("one").is_err());
+        assert!(sql(&tx, &disk, "p").get("absent").is_err());
+        for filter in [
+            filter.clone(),
+            Filter::Tasks {
+                status: Some(TaskStatus::Failed),
+                goal: None,
+            },
+        ] {
+            assert!(
+                crate::sqlite::task_adapter::page(
+                    &sql(&tx, &disk, "p"),
+                    &cursors,
+                    1,
+                    &filter,
+                    &request
+                )
+                .is_err()
+            );
+        }
+        assert!(sql(&tx, &disk, "other").get("one").unwrap().is_none());
+    }
+    tx.execute("DELETE FROM daemon_config WHERE key='import:p'", [])
+        .unwrap();
+    assert!(sql(&tx, &disk, "p").get("one").unwrap().is_some());
+}
+
+#[test]
+fn import_barrier_reopens_and_shares_the_task_selection_snapshot() {
+    use orch_core::store::{Filter, PageRequest, Sort};
+    let (temp, data) = crate::sqlite::test_data();
+    let disk = DiskBlobStore::open(data.root()).unwrap();
+    let path = temp.path().join("visibility.db");
+    let mut writer = rusqlite::Connection::open(&path).unwrap();
+    writer.pragma_update(None, "journal_mode", "WAL").unwrap();
+    for schema in [
+        crate::sqlite::migrations::INITIAL_SCHEMA,
+        crate::sqlite::migrations::ATTENTION_FACTS,
+        crate::sqlite::migrations::TASK_FORMAT,
+    ] {
+        writer.execute_batch(schema).unwrap();
+    }
+    let tx = writer.transaction().unwrap();
+    let caller = owner();
+    for id in ["one", "two"] {
+        TaskWrite::new(sql(&tx, &disk, "p"), &caller)
+            .create(task(id))
+            .unwrap();
+    }
+    let cursors = crate::sqlite::task_adapter::TaskCursors::new("generation");
+    let filter = Filter::Tasks {
+        status: None,
+        goal: None,
+    };
+    let mut request = PageRequest {
+        limit: 1,
+        cursor: None,
+        sort: Sort::Default,
+        with_count: true,
+    };
+    let first =
+        crate::sqlite::task_adapter::page(&sql(&tx, &disk, "p"), &cursors, 1, &filter, &request)
+            .unwrap();
+    request.cursor = first.next_cursor;
+    assert!(request.cursor.is_some());
+    tx.commit().unwrap();
+    let mut reader =
+        rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    let snapshot = reader.transaction().unwrap();
+    sql(&snapshot, &disk, "p").ensure_visible().unwrap();
+    writer.execute("INSERT INTO daemon_config VALUES('import:p','{\"source\":\"/source\",\"status\":\"unfinished\"}',1)", []).unwrap();
+    // A marker committed later cannot split the established selecting snapshot.
+    assert!(sql(&snapshot, &disk, "p").get("one").unwrap().is_some());
+    assert_eq!(
+        crate::sqlite::task_adapter::page(
+            &sql(&snapshot, &disk, "p"),
+            &cursors,
+            2,
+            &filter,
+            &request
+        )
+        .unwrap()
+        .items
+        .len(),
+        1
+    );
+    snapshot.commit().unwrap();
+    drop(reader);
+    let mut reader =
+        rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    let snapshot = reader.transaction().unwrap();
+    assert!(sql(&snapshot, &disk, "p").get("one").is_err());
+    assert!(
+        crate::sqlite::task_adapter::page(
+            &sql(&snapshot, &disk, "p"),
+            &cursors,
+            2,
+            &filter,
+            &request
+        )
+        .is_err()
+    );
+    // Request validation remains prior to the project barrier.
+    request.limit = 0;
+    assert!(matches!(
+        crate::sqlite::task_adapter::page(
+            &sql(&snapshot, &disk, "p"),
+            &cursors,
+            2,
+            &filter,
+            &request
+        ),
+        Err(SqliteError::Store(StoreError::InvalidPage(_)))
+    ));
+    assert!(
+        sql(&snapshot, &disk, "p")
+            .import_strict("one")
+            .unwrap()
+            .is_some()
+    );
+    snapshot.commit().unwrap();
+    writer
+        .execute("DELETE FROM daemon_config WHERE key='import:p'", [])
+        .unwrap();
+    let snapshot = reader.transaction().unwrap();
+    assert!(sql(&snapshot, &disk, "p").get("one").unwrap().is_some());
+    snapshot.commit().unwrap();
+    writer
+        .execute("DELETE FROM task_details WHERE task_id='one'", [])
+        .unwrap();
+    let snapshot = reader.transaction().unwrap();
+    assert!(matches!(
+        sql(&snapshot, &disk, "p").import_strict("one"),
+        Err(SqliteError::TaskCorrupt { .. })
+    ));
+    assert!(matches!(
+        sql(&snapshot, &disk, "p").get("one"),
+        Err(SqliteError::TaskCorrupt { .. })
+    ));
+}
+
+/// A sealed Task is checked against the position watermark once per resume, so
+/// the maximum must be one index descent. Without `tasks_by_position` the same
+/// query reads every Task of the project and a resume of N Tasks reads N * N.
+#[test]
+fn the_sealed_watermark_reads_the_position_maximum_by_index_descent() {
+    let conn = conn();
+    let mut statement = conn
+        .prepare(&format!(
+            "EXPLAIN QUERY PLAN {}",
+            super::writes::WATERMARK_SQL
+        ))
+        .unwrap();
+    let plan: Vec<String> = statement
+        .query_map(["p"], |row| row.get::<_, String>(3))
+        .unwrap()
+        .map(|row| row.unwrap())
+        .collect();
+    assert!(
+        plan.iter()
+            .any(|step| step.contains("tasks USING COVERING INDEX tasks_by_position")),
+        "the maximum position is not an index descent: {plan:?}"
+    );
+    assert!(
+        plan.iter().all(|step| !step.starts_with("SCAN tasks")),
+        "the watermark reads a whole table: {plan:?}"
+    );
 }

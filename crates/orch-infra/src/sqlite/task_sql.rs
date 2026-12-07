@@ -58,6 +58,29 @@ impl TaskSql<'_, '_> {
     }
 
     pub(super) fn get(&self, id: &str) -> Result<Option<Record>> {
+        self.observed(self.ensure_visible().and_then(|()| self.get_inner(id)))
+    }
+
+    /// Same selecting snapshot, including absent IDs and empty pages. Unknown
+    /// marker formats fail closed; publication removes the project marker.
+    pub(super) fn ensure_visible(&self) -> Result<()> {
+        let marked: bool = self.tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM daemon_config WHERE key=?1)",
+            [format!("import:{}", self.project)],
+            |r| r.get(0),
+        )?;
+        if marked {
+            Err(SqliteError::Unrepresentable(
+                "Task access requires a completed import".into(),
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Only offline import composition may hydrate an unpublished Task. This
+    /// retains every native corruption and blob check, on the caller's tx.
+    pub(in crate::sqlite) fn import_strict(&self, id: &str) -> Result<Option<Record>> {
         self.observed(self.get_inner(id))
     }
 

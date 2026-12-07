@@ -10,6 +10,10 @@ mod shape;
 #[cfg(test)]
 mod tests;
 
+/// Deterministic work counters for scaling tests; no import authority.
+#[doc(hidden)]
+pub mod work;
+
 #[allow(
     dead_code,
     reason = "Index reconciliation awaits the #146 config and index wiring"
@@ -24,6 +28,8 @@ pub struct ImportRow {
     pub source_sha256: String,
     /// Directory bootstrap metadata; absent for other native families.
     pub run: Option<ImportRun>,
+    /// Opaque confined-source identity for initial Task staging.
+    pub task_source: Option<TaskSource>,
 }
 
 /// Immutable input retained until the writer's durability receipt has been drained.
@@ -46,4 +52,19 @@ pub struct ImportRun {
     pub position: u64,
     pub attempt: Option<u32>,
     pub branch: Option<String>,
+}
+
+/// Verified descriptor identities and original size/order. SQL never reopens a
+/// source filename. Only confined preflight/load produces this opaque value.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskSource {
+    root: (u64, u64),
+    state: (u64, u64),
+    directory: (u64, u64),
+    file: (u64, u64),
+    bytes: u64,
+    pub(crate) rank: u64,
+    pub(crate) inventory: String,
+    pub(crate) previous_inventory: String,
 }
