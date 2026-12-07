@@ -2,6 +2,7 @@
 //! The file backend remains the product backend until the T24 switch.
 mod connection;
 mod finish;
+pub mod import_integrity;
 pub mod migrations;
 pub use connection::{ConnectionHandle, ConnectionRole, Synchronous, open_connection};
 

@@ -2,7 +2,7 @@
 use super::confined::{ConfinedDir, ConfinedError, FileAccess};
 use super::{DataDirError, private_dir};
 use sha2::{Digest, Sha256};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 fn invalid(message: impl Into<String>) -> DataDirError {
@@ -144,25 +144,42 @@ pub fn write_project_record(
     private_dir(&home)?;
     let projects = home.ensure_dir("projects")?;
     private_dir(&projects)?;
-    match projects.create_file(&name) {
-        Ok(mut file) => {
-            file.write_all(text.as_bytes())?;
-            file.sync_all()?;
-            projects.sync()?;
-            home.sync()?;
-            Ok(())
-        }
-        Err(ConfinedError::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            if read_project_record(data_home, id)? == data_dir {
-                Ok(())
-            } else {
-                Err(invalid(format!(
-                    "project record projects/{name} already names another directory"
-                )))
+    let mut invalid_record = None;
+    let publication = projects.publish_file(
+        std::ffi::OsStr::new(&name),
+        text.as_bytes(),
+        nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+        |bytes| {
+            let existing = parse_record(bytes).map_err(|error| {
+                let detail = error.to_string();
+                invalid_record = Some(error);
+                std::io::Error::new(std::io::ErrorKind::InvalidData, detail)
+            })?;
+            if existing != data_dir {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "project record already names another directory",
+                )
+                .into());
             }
-        }
-        Err(e) => Err(e.into()),
+            Ok(())
+        },
+    );
+    // Keep the public parse error when confined publication rejects a record.
+    if let Some(error) = invalid_record {
+        return Err(error);
     }
+    publication?;
+    home.sync()?;
+    // Retry the parent barrier too, including when a previous call linked the
+    // record but failed before the newly created home became durable.
+    ConfinedDir::open(
+        data_home
+            .parent()
+            .ok_or_else(|| invalid("data home has no parent"))?,
+    )?
+    .sync()?;
+    Ok(())
 }
 
 /// The caller supplies environment choices. This module never reads a home or
@@ -179,4 +196,46 @@ pub fn resolve(
         return Ok(path.to_owned());
     }
     read_project_record(data_home, id)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod publication_tests {
+    use super::*;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+
+    #[test]
+    fn record_creates_private_parents_and_preserves_matching_inode() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let home = root.path().join("home");
+        write_project_record(&home, "project", &data).unwrap();
+        let record = home.join("projects").join(record_name("project").unwrap());
+        let before = std::fs::metadata(&record).unwrap();
+        for path in [&home, &home.join("projects")] {
+            assert_eq!(std::fs::metadata(path).unwrap().mode() & 0o777, 0o700);
+        }
+        assert_eq!(before.mode() & 0o777, 0o600);
+        write_project_record(&home, "project", &data).unwrap();
+        assert_eq!(std::fs::metadata(record).unwrap().ino(), before.ino());
+        assert_eq!(read_project_record(&home, "project").unwrap(), data);
+    }
+
+    #[test]
+    fn record_rejects_untrusted_data_locations_before_creating_home() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let home = root.path().join("home");
+        std::fs::create_dir(&data).unwrap();
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(write_project_record(&home, "project", &data).is_err());
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let link = root.path().join("link");
+        symlink(&data, &link).unwrap();
+        assert!(write_project_record(&home, "project", &link).is_err());
+        assert!(write_project_record(&home, "../project", &data).is_err());
+        assert!(write_project_record(&home, "project", Path::new("relative")).is_err());
+        assert!(!home.exists());
+    }
 }

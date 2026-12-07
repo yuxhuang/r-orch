@@ -111,6 +111,13 @@ const LEDGER: &[(&str, Verdict)] = &[
         ),
     ),
     (
+        "crates/orch-infra/src/data_dir/confined.rs",
+        Verdict::Scoped(
+            "publication addresses only its own staging descriptor through /proc/self/fd; \
+             the cfg(test) crash fixture re-executes and observes only its own child and private directory",
+        ),
+    ),
+    (
         "crates/orch-cli/tests/import_full_family/task_staging.rs",
         Verdict::PerProcess(
             "ONE_AT_A_TIME only serialises the in-process import timings under a threaded runner; \
