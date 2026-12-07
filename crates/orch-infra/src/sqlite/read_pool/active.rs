@@ -50,16 +50,22 @@ impl ActiveReads {
         }
     }
 
-    pub(in crate::sqlite) fn checkpoint(
+    pub(in crate::sqlite) fn checkpoint_with_memory(
         &self,
         data: &DataDir,
         sync: Synchronous,
         state: &FailureState,
+        memory: &crate::sqlite::SqliteMemory,
     ) -> Result<CheckpointObservation> {
         state.ensure_available()?;
         let result = (|| {
             // A checkpoint never runs on the writer or a connection held by a read.
-            let conn = open_connection(data, ConnectionRole::Checkpoint, sync)?;
+            let conn = crate::sqlite::open_connection_with_memory(
+                data,
+                ConnectionRole::Checkpoint,
+                sync,
+                memory,
+            )?;
             let page_size: i64 = conn.pragma_query_value(None, "page_size", |r| r.get(0))?;
             let (log, copied) =
                 conn.wal_checkpoint_v2(Some("main"), rusqlite::wal::CheckpointMode::PASSIVE)?;
@@ -72,6 +78,7 @@ impl ActiveReads {
             Ok(self.apply(log, copied, backlog, Instant::now()))
         })();
         if let Err(error) = &result {
+            memory.observe(error);
             state.observe(FailureSource::Checkpoint, error);
         }
         result

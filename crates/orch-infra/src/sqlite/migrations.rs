@@ -77,7 +77,48 @@ pub fn apply_migrations(
     space: DiskSpace,
 ) -> Result<()> {
     conn.ensure_directory(data)?;
-    let conn = conn.for_migration();
+    let memory = conn.memory().clone();
+    // Shipped SQL text, formatted scripts and hook-owned clones coexist. Add
+    // vectors/ledger, bounded manifest readback, hash stack and three directory
+    // iterator buffers used by cleanup. No source-dependent catalogue is owned.
+    let mut bytes = 65536u64 + 8192 + 3 * 32768;
+    for sql in steps {
+        let item = (sql.len() as u64)
+            .checked_add(256)
+            .and_then(|n| n.checked_mul(4))
+            .and_then(|n| {
+                n.checked_add(
+                    2 * std::mem::size_of::<rusqlite_migration::M<'_>>() as u64
+                        + 4 * std::mem::size_of::<i64>() as u64,
+                )
+            })
+            .ok_or_else(|| {
+                memory
+                    .budget()
+                    .overflow(crate::import::memory::Mechanism::Orch)
+            })?;
+        bytes = bytes.checked_add(item).ok_or_else(|| {
+            memory
+                .budget()
+                .overflow(crate::import::memory::Mechanism::Orch)
+        })?;
+    }
+    let _working = memory
+        .budget()
+        .reserve(crate::import::memory::Mechanism::Orch, bytes)?;
+    let result = apply_migrations_inner(data, conn.for_migration(), steps, space, &memory);
+    if let Err(error) = &result {
+        memory.observe(error);
+    }
+    result
+}
+fn apply_migrations_inner(
+    data: &DataDir,
+    conn: &mut Connection,
+    steps: &[&str],
+    space: DiskSpace,
+    memory: &super::SqliteMemory,
+) -> Result<()> {
     let version = conn.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))? as usize;
     if version > steps.len() {
         return Err(SqliteError::NewerSchema {
@@ -86,10 +127,18 @@ pub fn apply_migrations(
         });
     }
     if version > 0 {
-        let versions: Vec<i64> = conn
-            .prepare("SELECT version FROM schema_migrations ORDER BY version")?
-            .query_map([], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
+        let mut versions = Vec::with_capacity(version);
+        let mut statement =
+            conn.prepare("SELECT version FROM schema_migrations ORDER BY version")?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            if versions.len() == version {
+                return Err(SqliteError::Migration(
+                    "schema_migrations disagrees with user_version".into(),
+                ));
+            }
+            versions.push(row.get::<_, i64>(0)?);
+        }
         if versions != (1..=version as i64).collect::<Vec<_>>() {
             return Err(SqliteError::Migration(
                 "schema_migrations disagrees with user_version".into(),
@@ -143,7 +192,13 @@ pub fn apply_migrations(
                 required,
             });
         }
-        checked_copy(data, conn, version)?;
+        checked_copy(data, conn, version, memory)?;
+    }
+    // Offline migrations may spill to a rollback journal rather than grow a
+    // whole-table WAL. Ordinary startup keeps its normal WAL policy.
+    let prior_sync: i64 = conn.pragma_query_value(None, "synchronous", |r| r.get(0))?;
+    if memory.is_offline() {
+        super::growth::rollback_journal(conn)?;
     }
     let scripts: Vec<String> = steps.iter().enumerate().map(|(i, sql)| format!("{sql};\nINSERT INTO schema_migrations(version, applied_at) VALUES({}, CAST(unixepoch('subsec') * 1000 AS INTEGER));", i+1)).collect();
     let migrations = Migrations::new(
@@ -192,10 +247,21 @@ pub fn apply_migrations(
             .collect(),
     );
     for target in version + 1..=steps.len() {
-        migrations
-            .to_version(conn, target)
-            .map_err(|e| SqliteError::Migration(e.to_string()))?;
+        migrations.to_version(conn, target).map_err(|e| match e {
+            rusqlite_migration::Error::RusqliteError { err, .. } => SqliteError::Sql(err),
+            e => SqliteError::Migration(e.to_string()),
+        })?;
     }
+    super::connection::configure(
+        conn,
+        ConnectionRole::Writer,
+        if prior_sync == 2 {
+            Synchronous::Full
+        } else {
+            Synchronous::Normal
+        },
+        memory.is_offline(),
+    )?;
     if holds_project && let Err(error) = retain_two(data) {
         // Every migration has already committed. Cleanup cannot undo it or
         // truthfully turn that success into a migration failure.
@@ -364,16 +430,48 @@ fn hash_file(dir: &ConfinedDir) -> Result<(u64, String)> {
     Ok((size, format!("{:x}", hash.finalize())))
 }
 
-fn checked_copy(data: &DataDir, source: &Connection, version: usize) -> Result<()> {
+// The backup contract needs exactly one `ok`, not an owned diagnostic for
+// every damaged page. Refuse with bounded text even for large SQLite messages.
+fn check_integrity_rows(rows: &mut rusqlite::Rows<'_>) -> Result<()> {
+    let first_ok = match rows.next()? {
+        Some(row) => row.get_ref(0)? == rusqlite::types::ValueRef::Text(b"ok"),
+        None => false,
+    };
+    if !first_ok || rows.next()?.is_some() {
+        return Err(SqliteError::Backup(
+            "integrity_check: expected exactly one ok row (details omitted)".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn checked_copy(
+    data: &DataDir,
+    source: &Connection,
+    version: usize,
+    memory: &super::SqliteMemory,
+) -> Result<()> {
+    let _logs = memory.budget().reserve(
+        crate::import::memory::Mechanism::Log,
+        super::growth::ALLOWANCE + super::memory::SHM_ALLOWANCE,
+    )?;
     let (name, dir, path) = data
         .create_migration_backup(version)
         .map_err(|e| SqliteError::Backup(e.to_string()))?;
     let copy = || -> Result<()> {
+        let _heap = if memory.is_offline() {
+            Some(super::heap::HeapPolicy::install_with_memory(memory)?)
+        } else {
+            None
+        };
         let mut dest = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
-        super::connection::configure(&mut dest, ConnectionRole::Writer, Synchronous::Full)?;
+        if memory.is_offline() {
+            super::heap::HeapPolicy::early_connection(&dest)?;
+            super::growth::rollback_journal(&dest)?;
+        }
         {
             let backup = Backup::new(source, &mut dest)?;
             let deadline = Instant::now() + Duration::from_secs(5);
@@ -393,13 +491,9 @@ fn checked_copy(data: &DataDir, source: &Connection, version: usize) -> Result<(
                 }
             }
         }
-        let checks: Vec<String> = dest
-            .prepare("PRAGMA integrity_check")?
-            .query_map([], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        if checks != ["ok"] {
-            return Err(SqliteError::Backup(format!("integrity_check: {checks:?}")));
-        }
+        let mut statement = dest.prepare("PRAGMA integrity_check")?;
+        check_integrity_rows(&mut statement.query([])?)?;
+        drop(statement);
         dest.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
         dest.close().map_err(|(_, e)| e)?;
         dir.open_file("orch.db", FileAccess::Modify)?.sync_all()?;
@@ -452,48 +546,114 @@ fn checked_copy(data: &DataDir, source: &Connection, version: usize) -> Result<(
     Ok(())
 }
 
-fn retain_two(data: &DataDir) -> Result<()> {
-    let backups = data.root().open_dir("backups")?;
-    let mut copies = Vec::new();
-    for name in backups.list()? {
-        let Some(text) = name.to_str() else { continue };
-        let Some(rest) = text.strip_prefix("pre-migration-v") else {
-            continue;
-        };
-        let Some((version, at)) = rest.split_once('-') else {
-            continue;
-        };
-        if version.parse::<usize>().is_err() {
-            continue;
+// At most two borrowed directory entries are recognized; unknown/partial copies stay.
+fn complete_copy(dir: &ConfinedDir) -> Result<bool> {
+    let mut entries = dir.entries()?;
+    let (mut manifest, mut database) = (false, false);
+    for entry in entries.iter() {
+        let entry = entry.map_err(std::io::Error::from)?;
+        match entry.file_name().to_bytes() {
+            b"." | b".." => {}
+            b"manifest.json" if !manifest => manifest = true,
+            b"orch.db" if !database => database = true,
+            _ => return Ok(false),
         }
-        let Ok(at) = at.parse::<u128>() else { continue };
-        let dir = match backups.open_dir(&name) {
-            Ok(dir) => dir,
-            Err(_) => continue,
-        };
-        // A crash may leave a partial copy. Preserve it for inspection and do
-        // not let it displace a completed copy in the retention count.
-        if dir.list()?
-            != [
-                std::ffi::OsString::from("manifest.json"),
-                std::ffi::OsString::from("orch.db"),
-            ]
-        {
-            continue;
-        }
-        copies.push((at, name));
     }
-    copies.sort_by_key(|r| r.0);
-    let remove = copies.len().saturating_sub(2);
-    for (_, name) in copies.into_iter().take(remove) {
-        let dir = backups.open_dir(&name)?;
-        let names = dir.list()?;
-        if names
-            != [
-                std::ffi::OsString::from("manifest.json"),
-                std::ffi::OsString::from("orch.db"),
-            ]
-        {
+    Ok(manifest && database)
+}
+
+fn copy_timestamp(name: &std::ffi::OsStr) -> Option<u128> {
+    let rest = name.to_str()?.strip_prefix("pre-migration-v")?;
+    let (version, at) = rest.split_once('-')?;
+    version.parse::<usize>().ok()?;
+    at.parse().ok()
+}
+
+// Linux local filesystems used by this prototype have NAME_MAX=255.
+struct RetainedCopy {
+    at: u128,
+    bytes: [u8; 255],
+    len: usize,
+}
+impl RetainedCopy {
+    fn new(at: u128, name: &std::ffi::OsStr) -> Result<Self> {
+        use std::os::unix::ffi::OsStrExt;
+        let name = name.as_bytes();
+        if name.len() > 255 {
+            return Err(SqliteError::Backup(
+                "migration copy name exceeds native bound".into(),
+            ));
+        }
+        let mut value = Self {
+            at,
+            bytes: [0; 255],
+            len: name.len(),
+        };
+        value.bytes[..name.len()].copy_from_slice(name);
+        Ok(value)
+    }
+    fn name(&self) -> &std::ffi::OsStr {
+        use std::os::unix::ffi::OsStrExt;
+        std::ffi::OsStr::from_bytes(&self.bytes[..self.len])
+    }
+    fn key(&self) -> (u128, &std::ffi::OsStr) {
+        (self.at, self.name())
+    }
+}
+
+#[cfg(test)]
+std::thread_local! { static RETENTION_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+fn retention_entries(backups: &ConfinedDir) -> Result<nix::dir::Dir> {
+    #[cfg(test)]
+    RETENTION_SCANS.with(|count| count.set(count.get() + 1));
+    Ok(backups.entries()?)
+}
+
+fn retain_two(data: &DataDir) -> Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let backups = data.root().open_dir("backups")?;
+    let mut top: [Option<RetainedCopy>; 2] = [None, None];
+    let mut entries = retention_entries(&backups)?;
+    for entry in entries.iter() {
+        let entry = entry.map_err(std::io::Error::from)?;
+        let name = std::ffi::OsStr::from_bytes(entry.file_name().to_bytes());
+        let Some(at) = copy_timestamp(name) else {
+            continue;
+        };
+        let Ok(dir) = backups.open_dir(name) else {
+            continue;
+        };
+        if !complete_copy(&dir)? {
+            continue;
+        }
+        let mut candidate = Some(RetainedCopy::new(at, name)?);
+        // Stable timestamp sort of the old lexical list equals this tuple order.
+        for slot in &mut top {
+            if slot.as_ref().map(RetainedCopy::key) < candidate.as_ref().map(RetainedCopy::key) {
+                std::mem::swap(slot, &mut candidate);
+            }
+        }
+    }
+    drop(entries);
+    // The second pass deletes eligible old copies in directory order. Success
+    // retains the same newest pair; a failure stops with a directory-dependent
+    // subset removed, not an oldest-first prefix. Names stay bounded regardless
+    // of backup count, and no catalogue or additional sidecar is created.
+    let mut entries = retention_entries(&backups)?;
+    for entry in entries.iter() {
+        let entry = entry.map_err(std::io::Error::from)?;
+        let name = std::ffi::OsStr::from_bytes(entry.file_name().to_bytes());
+        if copy_timestamp(name).is_none() || top.iter().flatten().any(|keep| keep.name() == name) {
+            continue;
+        }
+        let Ok(dir) = backups.open_dir(name) else {
+            continue;
+        };
+        if !complete_copy(&dir)? {
+            continue;
+        }
+        // Recheck immediately before deleting only the recognized components.
+        if !complete_copy(&dir)? {
             return Err(SqliteError::Backup(
                 "unexpected entry in old migration copy".into(),
             ));
@@ -502,6 +662,7 @@ fn retain_two(data: &DataDir) -> Result<()> {
         dir.remove_file("manifest.json")?;
         backups.remove_dir(name)?;
     }
+    drop(entries);
     backups.sync()?;
     Ok(())
 }
@@ -945,3 +1106,197 @@ mod tests {
 #[cfg(test)]
 #[path = "migrations/reservation_tests.rs"]
 mod reservation_tests;
+
+#[cfg(test)]
+mod builtin25_stream_tests {
+    use super::*;
+    use crate::sqlite::test_data;
+    use std::os::unix::fs::symlink;
+
+    fn copy(backups: &ConfinedDir, name: &str, complete: bool) {
+        let dir = backups.create_dir(name).unwrap();
+        dir.create_file("orch.db").unwrap();
+        if complete {
+            dir.create_file("manifest.json").unwrap();
+        }
+    }
+
+    #[test]
+    fn retention_directory_scans_are_independent_of_backup_count() {
+        for count in [4, 32] {
+            let (_temp, data) = test_data();
+            let backups = data.root().open_dir("backups").unwrap();
+            for at in 0..count {
+                copy(&backups, &format!("pre-migration-v1-{at}"), true);
+            }
+            RETENTION_SCANS.with(|n| n.set(0));
+            retain_two(&data).unwrap();
+            assert_eq!(
+                RETENTION_SCANS.with(|n| n.get()),
+                2,
+                "two directory passes for {count} backups"
+            );
+            assert_eq!(backups.list().unwrap().len(), 2);
+        }
+    }
+
+    #[test]
+    fn retention_matches_stable_baseline_order_and_preserves_partial_copies() {
+        let (temp, data) = test_data();
+        eprintln!(
+            "RetainedCopy={} Option={} top={} bytes",
+            std::mem::size_of::<RetainedCopy>(),
+            std::mem::size_of::<Option<RetainedCopy>>(),
+            std::mem::size_of::<[Option<RetainedCopy>; 2]>()
+        );
+        let backups = data.root().open_dir("backups").unwrap();
+        for i in (0..512).rev() {
+            copy(&backups, &format!("pre-migration-v{i}-{}", i % 5), true);
+        }
+        copy(
+            &backups,
+            &format!("pre-migration-v{}1-9", "0".repeat(237)),
+            true,
+        );
+        copy(&backups, "pre-migration-v999-999", false);
+        copy(&backups, "unknown", true);
+        let outside = temp.path().join("outside-dir");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("sentinel"), b"outside kept").unwrap();
+        symlink(
+            &outside,
+            temp.path().join("data/backups/pre-migration-v99-9999"),
+        )
+        .unwrap();
+        let extra = backups.create_dir("pre-migration-v2-777").unwrap();
+        for i in 0..512 {
+            extra.create_file(format!("unexpected-{i}")).unwrap();
+        }
+        let before = backups.list().unwrap();
+        let mut old: Vec<_> = before
+            .iter()
+            .filter_map(|name| {
+                let at = copy_timestamp(name)?;
+                let dir = backups.open_dir(name).ok()?;
+                (dir.list().unwrap()
+                    == [
+                        std::ffi::OsString::from("manifest.json"),
+                        std::ffi::OsString::from("orch.db"),
+                    ])
+                .then(|| (at, name.clone()))
+            })
+            .collect();
+        old.sort_by_key(|row| row.0);
+        let keep: Vec<_> = old.iter().rev().take(2).map(|r| r.1.clone()).collect();
+        retain_two(&data).unwrap();
+        let remaining = backups.list().unwrap();
+        assert_eq!(remaining.len(), 6);
+        assert_eq!(
+            std::fs::read(outside.join("sentinel")).unwrap(),
+            b"outside kept"
+        );
+        for name in keep {
+            assert!(remaining.contains(&name));
+        }
+        for name in ["pre-migration-v999-999", "unknown", "pre-migration-v2-777"] {
+            assert!(remaining.contains(&name.into()));
+        }
+        retain_two(&data).unwrap();
+        assert_eq!(backups.list().unwrap(), remaining);
+    }
+
+    #[test]
+    fn retention_error_stops_without_an_oldest_first_prefix_guarantee() {
+        let (temp, data) = test_data();
+        let backups = data.root().open_dir("backups").unwrap();
+        for i in (0..5).rev() {
+            copy(&backups, &format!("pre-migration-v{i}-1"), true);
+        }
+        let outside = temp.path().join("outside");
+        std::fs::write(&outside, b"kept").unwrap();
+        let poison = backups.open_dir("pre-migration-v1-1").unwrap();
+        poison.remove_file("orch.db").unwrap();
+        symlink(
+            &outside,
+            temp.path().join("data/backups/pre-migration-v1-1/orch.db"),
+        )
+        .unwrap();
+        assert!(retain_two(&data).is_err());
+        // No assumed enumeration order: either eligible old complete copy
+        // can have been removed before the failing candidate was visited.
+        for i in [0, 2] {
+            if let Ok(dir) = backups.open_dir(format!("pre-migration-v{i}-1")) {
+                assert!(complete_copy(&dir).unwrap());
+            }
+        }
+        for i in [1, 3, 4] {
+            assert!(backups.open_dir(format!("pre-migration-v{i}-1")).is_ok());
+        }
+        assert!(
+            poison
+                .check_file("manifest.json", FileAccess::Untrusted)
+                .is_ok()
+        );
+        assert_eq!(std::fs::read(outside).unwrap(), b"kept");
+    }
+
+    #[test]
+    fn cleanup_stays_confined_and_refuses_linked_file() {
+        let (temp, data) = test_data();
+        let backups = data.root().open_dir("backups").unwrap();
+        for i in 0..3 {
+            copy(&backups, &format!("pre-migration-v1-{i}"), true);
+        }
+        let outside = temp.path().join("outside");
+        std::fs::write(&outside, b"kept").unwrap();
+        let old = backups.open_dir("pre-migration-v1-0").unwrap();
+        old.remove_file("orch.db").unwrap();
+        symlink(
+            &outside,
+            temp.path().join("data/backups/pre-migration-v1-0/orch.db"),
+        )
+        .unwrap();
+        assert!(retain_two(&data).is_err());
+        assert_eq!(std::fs::read(outside).unwrap(), b"kept");
+        assert!(backups.open_dir("pre-migration-v1-1").is_ok());
+        assert!(backups.open_dir("pre-migration-v1-2").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod integrity_diagnostic_tests {
+    use super::*;
+
+    #[test]
+    fn integrity_failure_diagnostic_does_not_copy_large_rows() {
+        let conn = Connection::open_in_memory().unwrap();
+        let text = "corrupt\"\\\n".repeat(131072);
+        let mut statement = conn.prepare("SELECT ?1 UNION ALL SELECT ?1").unwrap();
+        let error = check_integrity_rows(&mut statement.query([text]).unwrap()).unwrap_err();
+        assert!(matches!(error, SqliteError::Backup(_)));
+        assert!(
+            error.to_string().len() <= 128,
+            "diagnostic grew with row text"
+        );
+    }
+
+    #[test]
+    fn integrity_requires_exactly_one_ok_row() {
+        let conn = Connection::open_in_memory().unwrap();
+        for (sql, valid) in [
+            ("SELECT 'ok'", true),
+            ("SELECT 'ok' WHERE 0", false),
+            ("SELECT 'ok' UNION ALL SELECT 'ok'", false),
+            ("SELECT 'OK'", false),
+            ("SELECT NULL", false),
+            ("SELECT 1", false),
+        ] {
+            let mut statement = conn.prepare(sql).unwrap();
+            assert_eq!(
+                check_integrity_rows(&mut statement.query([]).unwrap()).is_ok(),
+                valid,
+                "{sql}"
+            );
+        }
+    }
+}

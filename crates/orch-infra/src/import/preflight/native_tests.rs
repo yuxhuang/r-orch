@@ -48,6 +48,13 @@ async fn complete_order_and_exact_names_survive_the_report_cutoff() {
     assert_eq!(prepared.report.order.listed.len(), REPORT_LIMIT);
     assert_eq!(prepared.report.order.more, 3);
     let inventory = prepared.inventory();
+    let selected = prepared
+        .inventory_with_budget(&super::super::memory::Budget::new(Default::default()))
+        .unwrap();
+    assert_eq!(
+        selected.iter().collect::<Vec<_>>(),
+        inventory.iter().collect::<Vec<_>>()
+    );
     for (index, id) in ids.iter().enumerate() {
         assert_eq!(
             inventory[&(EntityKind::Context, id.clone())].1,
@@ -1233,6 +1240,14 @@ async fn event_source_change_after_first_batch_never_yields_unverified_bytes() {
     .await
     .unwrap();
     assert!(!prepared.report.refused(), "{:?}", prepared.report);
+    let selected = prepared
+        .event_inventory_with_budget(&super::super::memory::Budget::new(Default::default()))
+        .unwrap();
+    assert_eq!(selected.len(), 1);
+    assert_eq!(
+        selected.iter().collect::<Vec<_>>(),
+        prepared.event_inventory().iter().collect::<Vec<_>>()
+    );
     let mut stream = prepared.open_events(0).unwrap();
     assert_eq!(stream.next_batch().unwrap().unwrap().items.len(), 64);
 
@@ -1300,6 +1315,13 @@ async fn attachments_use_listed_names_and_recheck_identity_size_and_raw_hash() {
     .unwrap();
     assert!(!prepared.report.refused(), "{:?}", prepared.report);
     assert_eq!(prepared.attachment_count(), 1);
+    let selected = prepared
+        .attachment_inventory_with_budget(&super::super::memory::Budget::new(Default::default()))
+        .unwrap();
+    assert_eq!(
+        selected.iter().collect::<Vec<_>>(),
+        prepared.attachment_inventory().iter().collect::<Vec<_>>()
+    );
     let loaded = prepared.load_attachment(0).unwrap();
     assert_eq!(loaded.bytes, b"\0\xffexact\r\n");
     assert_eq!(loaded.name, "bytes.bin");
@@ -1359,5 +1381,69 @@ fn completed_repair_guard_pins_existing_and_absent_legacy_locks() {
         }
         fs::write(&lock, b"new owner").unwrap();
         assert!(guard.verify().is_err());
+    }
+}
+
+#[tokio::test]
+async fn selected_catalogue_producers_fit_equality_and_refuse_one_over_without_source_changes() {
+    use super::super::memory::{Budget, CatalogueError, MemoryLimit};
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join(".orchestry");
+    fs::create_dir_all(state.join("templates")).unwrap();
+    fs::write(state.join("templates/exact.md"), "synthetic").unwrap();
+    for config in [None, Some("project: {name: synthetic}\n")] {
+        if let Some(config) = config {
+            fs::write(state.join("config.yml"), config).unwrap();
+        }
+        let prepared = prepare(
+            root.path().into(),
+            Options::default(),
+            Arc::new(SystemProbe),
+        )
+        .await
+        .unwrap();
+        assert!(!prepared.report.refused(), "{:?}", prepared.report);
+        let legacy = prepared.inventory();
+        let count = legacy.len() as u64;
+        let key_bytes = legacy.keys().map(|k| k.1.len() as u64).sum();
+        let value_bytes = legacy.iter().map(|(_, v)| v.0.len() as u64).sum();
+        let entity =
+            super::super::AdmittedImportInventory::working_bytes(count, key_bytes, value_bytes)
+                .unwrap();
+        let event = super::super::AdmittedEventInventory::working_bytes(0, 0, 0).unwrap();
+        let attachment = super::super::AdmittedAttachmentInventory::working_bytes(0, 0, 0).unwrap();
+        let exact = entity + event + attachment;
+        let budget = Budget::new(exact.to_string().parse().unwrap());
+        let selected = prepared.inventory_with_budget(&budget).unwrap();
+        assert_eq!(
+            selected.iter().collect::<Vec<_>>(),
+            legacy.iter().collect::<Vec<_>>()
+        );
+        let events = prepared.event_inventory_with_budget(&budget).unwrap();
+        let attachments = prepared.attachment_inventory_with_budget(&budget).unwrap();
+        assert_eq!(budget.remaining().unwrap(), 0);
+        let clone = selected.clone();
+        drop(selected);
+        assert_eq!(budget.remaining().unwrap(), 0);
+        drop((clone, events, attachments));
+        assert_eq!(budget.remaining().unwrap(), exact);
+        let small = Budget::new((exact - 1).to_string().parse().unwrap());
+        let selected = prepared.inventory_with_budget(&small).unwrap();
+        let events = prepared.event_inventory_with_budget(&small).unwrap();
+        assert!(matches!(
+            prepared.attachment_inventory_with_budget(&small),
+            Err(CatalogueError::Memory(_))
+        ));
+        drop((selected, events));
+        assert_eq!(small.remaining().unwrap(), exact - 1);
+        assert_eq!(
+            fs::read(state.join("templates/exact.md")).unwrap(),
+            b"synthetic"
+        );
+        assert!(!state.join("orch.db").exists());
+        assert_eq!(
+            Budget::new(MemoryLimit::DEFAULT).limit().bytes(),
+            1_073_741_824
+        );
     }
 }

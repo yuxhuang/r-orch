@@ -48,7 +48,7 @@ pub struct ImportBatch {
 /// Checked source hashes and, for indexed families, their dense source-order rank.
 /// A resume may append after retained rows, but may not silently reorder them.
 pub type ImportInventory =
-    std::collections::BTreeMap<(orch_core::store::EntityKind, String), (String, Option<u64>)>;
+    memory::Catalogue<(orch_core::store::EntityKind, String), (String, Option<u64>)>;
 
 /// Q1 bootstrap metadata, separate from the unchanged source Run payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,4 +102,12 @@ pub struct ImportAttachment {
 }
 
 /// Exact hashes keyed by the task and its matched, listed attachment name.
-pub type AttachmentInventory = std::collections::BTreeMap<(String, String), String>;
+pub type AttachmentInventory = memory::Catalogue<(String, String), String>;
+
+/// Run ID to authenticated event-source hash, with deterministic byte-key work.
+pub type EventInventory = memory::Catalogue<String, String>;
+/// Immutable selected catalogues retain their invocation guard through clones.
+pub type AdmittedImportInventory =
+    memory::AdmittedCatalogue<(orch_core::store::EntityKind, String), (String, Option<u64>)>;
+pub type AdmittedEventInventory = memory::AdmittedCatalogue<String, String>;
+pub type AdmittedAttachmentInventory = memory::AdmittedCatalogue<(String, String), String>;

@@ -111,6 +111,43 @@ impl<'a> BlobReferences<'a> {
         hash.map(|h| self.read(conn, &h)).transpose()
     }
 
+    /// Import-only comparison; the general whole-object API is unchanged.
+    pub(crate) fn matches_attachment(
+        &self,
+        conn: &Connection,
+        task: &str,
+        name: &str,
+        expected: &[u8],
+    ) -> Result<bool> {
+        let hash: Option<String> = conn.query_row(
+            "SELECT sha256 FROM task_attachments WHERE project_id=?1 AND task_id=?2 AND name=?3",
+            params![self.project, task, name], |r| r.get(0),
+        ).optional()?;
+        let Some(text) = hash else {
+            return Ok(false);
+        };
+        let hash: BlobHash = text.parse().map_err(BlobError::from)?;
+        let meta: Option<(i64, String)> = conn
+            .query_row(
+                "SELECT size,storage_location FROM blobs WHERE project_id=?1 AND sha256=?2",
+                params![self.project, text],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((size, location)) = meta else {
+            return Err(ReferenceError::Metadata);
+        };
+        if size < 0 || location != "disk" {
+            return Err(ReferenceError::Metadata);
+        }
+        // On success the saved length equals expected, so this also validates registration.
+        let (equal, seen) = self.disk.matches(&hash, expected)?;
+        if size as u64 != seen {
+            return Err(ReferenceError::Metadata);
+        }
+        Ok(equal)
+    }
+
     fn read(&self, conn: &Connection, text: &str) -> Result<Vec<u8>> {
         // Parse even when the database row was imported or tampered with.
         let hash: BlobHash = text.parse().map_err(BlobError::from)?;
@@ -295,5 +332,98 @@ mod tests {
             ));
             assert_eq!(rows(&tx), before);
         });
+    }
+}
+
+#[cfg(test)]
+mod builtin25_stream_tests {
+    use super::*;
+    use crate::data_dir::confined::ConfinedDir;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn retained_comparison_boundaries_mismatch_and_metadata() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = ConfinedDir::open(temp.path()).unwrap();
+        let disk = DiskBlobStore::open(&root).unwrap();
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE task_attachments(project_id,task_id,name,sha256); CREATE TABLE blobs(project_id,sha256,size,storage_location);").unwrap();
+        let refs = BlobReferences::new(&disk, "p");
+        assert!(!refs.matches_attachment(&conn, "t", "a", b"").unwrap());
+        for length in [0, 1, 65_535, 65_536, 65_537, 67_108_864] {
+            let mut bytes = vec![42; length];
+            let hash = disk.put(&bytes).unwrap();
+            conn.execute("DELETE FROM task_attachments", []).unwrap();
+            conn.execute("DELETE FROM blobs", []).unwrap();
+            conn.execute(
+                "INSERT INTO task_attachments VALUES('p','t','a',?1)",
+                [hash.to_string()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO blobs VALUES('p',?1,?2,'disk')",
+                params![hash.to_string(), length as i64],
+            )
+            .unwrap();
+            assert!(refs.matches_attachment(&conn, "t", "a", &bytes).unwrap());
+            if length > 0 {
+                bytes[length - 1] ^= 1;
+                assert!(!refs.matches_attachment(&conn, "t", "a", &bytes).unwrap());
+                bytes[length - 1] ^= 1;
+            }
+            assert_eq!(
+                refs.load_attachment(&conn, "t", "a").unwrap().as_deref(),
+                Some(bytes.as_slice())
+            );
+            assert!(
+                !refs
+                    .matches_attachment(&conn, "t", "a", b"different")
+                    .unwrap()
+            );
+            conn.execute("UPDATE blobs SET size=size+1", []).unwrap();
+            assert!(matches!(
+                refs.matches_attachment(&conn, "t", "a", &bytes),
+                Err(ReferenceError::Metadata)
+            ));
+            conn.execute("UPDATE blobs SET size=size-1", []).unwrap();
+        }
+    }
+
+    #[test]
+    fn saved_truncation_corruption_extra_byte_and_symlink_are_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = ConfinedDir::open(temp.path()).unwrap();
+        let disk = DiskBlobStore::open(&root).unwrap();
+        let bytes = vec![3; 65_537];
+        let hash = disk.put(&bytes).unwrap();
+        let text = hash.to_string();
+        let path = temp
+            .path()
+            .join("blobs/sha256")
+            .join(&text[..2])
+            .join(&text[2..4])
+            .join(&text);
+        for bad in [&bytes[..65_536], b"changed"] {
+            std::fs::write(&path, bad).unwrap();
+            assert!(matches!(
+                disk.matches(&hash, &bytes),
+                Err(BlobError::Corrupt(_))
+            ));
+        }
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(super::super::MAX_BLOB_BYTES + 1).unwrap();
+        assert!(matches!(
+            disk.matches(&hash, &bytes),
+            Err(BlobError::TooLarge { .. })
+        ));
+        std::fs::remove_file(&path).unwrap();
+        let outside = temp.path().join("outside");
+        std::fs::write(&outside, b"untouched").unwrap();
+        symlink(&outside, &path).unwrap();
+        assert!(matches!(
+            disk.matches(&hash, &bytes),
+            Err(BlobError::Confined(_))
+        ));
+        assert_eq!(std::fs::read(outside).unwrap(), b"untouched");
     }
 }

@@ -54,6 +54,7 @@ pub struct ImportComplete {
     pub project_dir_dev: u64,
     pub project_dir_ino: u64,
     pub completed_at: i64,
+    #[serde(deserialize_with = "bounded_legacy_paths")]
     pub legacy_files: Vec<String>,
 }
 impl ImportComplete {
@@ -267,7 +268,31 @@ pub fn read_completion_with_budget(
     project: &str,
     budget: &super::memory::Budget,
 ) -> Result<BudgetedCompletion, String> {
-    read_snapshot(destination, project, false, budget)
+    read_snapshot(destination, project, false, budget, None)
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum CompletionError {
+    #[error(transparent)]
+    Memory(#[from] super::memory::MemoryFailure),
+    #[error("invalid import completion snapshot")]
+    InvalidSnapshot,
+}
+/// Same locked snapshot as `read_completion_with_budget`, using the invocation's
+/// destination context: the snapshot is also admitted against the destination's
+/// WAL, journal and shared-memory lengths and installs the shared heap policy.
+/// A latched ledger failure is returned typed; anything else is the fixed text.
+pub fn read_completion_with_memory(
+    destination: &std::path::Path,
+    project: &str,
+    memory: &crate::sqlite::SqliteMemory,
+) -> Result<BudgetedCompletion, CompletionError> {
+    read_snapshot(destination, project, false, memory.budget(), Some(memory)).map_err(|_| {
+        match memory.budget().failure() {
+            Some(error) => error.into(),
+            None => CompletionError::InvalidSnapshot,
+        }
+    })
 }
 
 /// Full native, reference and physical-byte validation in the locked snapshot.
@@ -276,7 +301,7 @@ pub fn verify_completion(
     project: &str,
     budget: &super::memory::Budget,
 ) -> Result<BudgetedCompletion, String> {
-    let found = read_snapshot(destination, project, true, budget)?;
+    let found = read_snapshot(destination, project, true, budget, None)?;
     if found.completion.is_none() {
         return Err("invalid import completion snapshot".into());
     }
@@ -288,6 +313,7 @@ fn read_snapshot(
     project: &str,
     integrity: bool,
     budget: &super::memory::Budget,
+    memory: Option<&crate::sqlite::SqliteMemory>,
 ) -> Result<BudgetedCompletion, String> {
     // Bounds metadata SQL strings, schema inventory, marker decode, manifests,
     // file descriptors and traversal state, including returned values. SQL's
@@ -356,7 +382,7 @@ fn read_snapshot(
                 Err(e) => return Err(e.into()),
             }
         }
-        let mut snapshot = ImportSnapshot::open(destination)?;
+        let mut snapshot = ImportSnapshot::open_with(destination, false, memory)?;
         let tx = snapshot.connection.transaction()?;
         // Before any row is read or any early return is taken.
         if admit_schema(&tx)? == Admission::Uninitialised {
@@ -366,7 +392,11 @@ fn read_snapshot(
             .query_row(
                 "SELECT value FROM daemon_config WHERE key=?1 AND length(CAST(value AS BLOB))<=4096",
                 [ImportComplete::key(project)],
-                |r| r.get(0),
+                |r| {
+                    let value = r.get_ref(0)?.as_str().map_err(|_| rusqlite::Error::InvalidQuery)?;
+                    if value.len() > 4096 { return Err(rusqlite::Error::InvalidQuery); }
+                    Ok(value.to_owned())
+                },
             )
             .optional()?;
         let count: i64 = tx.query_row(
@@ -402,8 +432,12 @@ fn read_snapshot(
             }
             // Reserved tuples are tiny; reject corrupt oversized records before
             // materializing their payload in the caller.
-            let id: String = row.get(0)?;
-            let hash: String = row.get(1)?;
+            let id = row.get_ref(0)?.as_str()?;
+            let hash = row.get_ref(1)?.as_str()?;
+            if id.len() > 128 || hash.len() != 64 {
+                return Err("invalid manifest columns".into());
+            }
+            let (id, hash) = (id.to_owned(), hash.to_owned());
             let timestamp: i64 = row.get(2)?;
             if timestamp != complete.completed_at {
                 return Err("legacy manifest completion time differs".into());
@@ -417,7 +451,7 @@ fn read_snapshot(
         // The read snapshot above is closed, so its read mark cannot hold back
         // SQLite's housekeeping. The same guard still excludes every other user.
         if integrity && found.is_some() {
-            let mut snapshot = ImportSnapshot::open_for_integrity(destination)?;
+            let mut snapshot = ImportSnapshot::open_with(destination, true, None)?;
             let tx = snapshot.connection.transaction()?;
             quick_check(&tx)?;
             super::content::verify(&tx, &snapshot._root, project)?;
@@ -456,8 +490,20 @@ pub struct FinishImport {
     pub source: String,
     pub inventory: super::ImportInventory,
     pub state: std::sync::Arc<super::StatePlan>,
-    pub events: std::collections::BTreeMap<String, String>,
+    pub events: super::EventInventory,
     pub attachments: super::AttachmentInventory,
+    pub directory: (u64, u64),
+    pub preapproval: bool,
+}
+
+/// Selected completion input. Immutable catalogues keep allocation ownership
+/// through validation, commit, rollback and retained receipt consumption.
+pub struct AdmittedFinishImport {
+    pub source: String,
+    pub inventory: super::AdmittedImportInventory,
+    pub state: std::sync::Arc<super::StatePlan>,
+    pub events: super::AdmittedEventInventory,
+    pub attachments: super::AdmittedAttachmentInventory,
     pub directory: (u64, u64),
     pub preapproval: bool,
 }
@@ -469,29 +515,49 @@ pub struct FinishImport {
 pub(crate) struct ImportSnapshot {
     pub(crate) connection: rusqlite::Connection,
     _root: crate::data_dir::confined::ConfinedDir,
+    _heap: Option<crate::sqlite::heap::HeapPolicy>,
+    _reservation: Option<super::memory::Reservation>,
 }
 impl ImportSnapshot {
-    pub(crate) fn open(destination: &std::path::Path) -> Result<Self, Box<dyn std::error::Error>> {
-        Self::open_with(destination, false)
-    }
-    /// A handle for the whole-destination integrity pass only. SQLite does not
-    /// parse CHECK constraints for a read-only database handle, so
-    /// `PRAGMA quick_check` on `open` cannot see them. This one is opened for
-    /// writing but made `query_only` before any statement: it can change no table
-    /// or row, and SQLite's own sidecar housekeeping stays within escalation 18.
-    /// Call it only after `open` has read the same destination, which refuses a
-    /// hot rollback journal that a writable handle would otherwise recover.
-    fn open_for_integrity(
+    /// The selected invocation's snapshot: its handle and path copies are
+    /// reserved first, the destination's log lengths are admitted and the shared
+    /// heap policy is held for the life of the connection.
+    pub(crate) fn open_with_memory(
         destination: &std::path::Path,
+        memory: &crate::sqlite::SqliteMemory,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        Self::open_with(destination, true)
+        Self::open_with(destination, false, Some(memory))
     }
+    /// `integrity` opens the handle for the whole-destination integrity pass:
+    /// SQLite does not parse CHECK constraints for a read-only handle, so
+    /// `PRAGMA quick_check` needs a handle opened for writing but made
+    /// `query_only` before any statement. It can change no table or row, and
+    /// SQLite's own sidecar housekeeping stays within escalation 18. Open it
+    /// only after a read-only handle has read the same destination, which
+    /// refuses a hot rollback journal that a writable handle would recover.
     fn open_with(
         destination: &std::path::Path,
         integrity: bool,
+        memory: Option<&crate::sqlite::SqliteMemory>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         use crate::data_dir::confined::{ConfinedDir, ConfinedError, FileAccess};
         use nix::sys::stat::fstat;
+        let reservation = match memory {
+            Some(memory) => {
+                let bytes = destination
+                    .as_os_str()
+                    .len()
+                    .checked_mul(3)
+                    .and_then(|n| n.checked_add(std::mem::size_of::<Self>()))
+                    .ok_or_else(|| memory.budget().overflow(super::memory::Mechanism::Orch))?;
+                Some(
+                    memory
+                        .budget()
+                        .reserve(super::memory::Mechanism::Orch, bytes as u64)?,
+                )
+            }
+            None => None,
+        };
         let root = ConfinedDir::open(destination)?;
         let stat = fstat(&root)?;
         if stat.st_uid != nix::unistd::geteuid().as_raw() || stat.st_mode & 0o077 != 0 {
@@ -515,6 +581,15 @@ impl ImportSnapshot {
                 Err(e) => return Err(e.into()),
             }
         }
+        let heap = match memory {
+            Some(memory) => {
+                memory.admit(&root)?;
+                Some(crate::sqlite::heap::HeapPolicy::install_with_memory(
+                    memory,
+                )?)
+            }
+            None => None,
+        };
         let access = if integrity {
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
         } else {
@@ -530,9 +605,14 @@ impl ImportSnapshot {
         connection.pragma_update(None, "mmap_size", 0i64)?;
         connection.pragma_update(None, "temp_store", 2i64)?;
         connection.pragma_update(None, "threads", 0i64)?;
+        if memory.is_some() {
+            crate::sqlite::heap::HeapPolicy::early_connection(&connection)?;
+        }
         Ok(Self {
             connection,
             _root: root,
+            _heap: heap,
+            _reservation: reservation,
         })
     }
 }
@@ -631,4 +711,49 @@ mod admission_tests {
             Some(Refusal::Integrity)
         ));
     }
+}
+
+// Decoding boundary: no seventh path becomes an owned String.
+fn bounded_legacy_paths<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    use serde::de::{self, DeserializeSeed, SeqAccess, Visitor};
+    struct Path;
+    impl<'de> Visitor<'de> for Path {
+        type Value = String;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("legacy path")
+        }
+        fn visit_str<E: de::Error>(self, s: &str) -> Result<String, E> {
+            if !LEGACY_PATHS.contains(&s) {
+                return Err(E::custom("invalid legacy path"));
+            }
+            Ok(s.to_owned())
+        }
+    }
+    impl<'de> DeserializeSeed<'de> for Path {
+        type Value = String;
+        fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<String, D::Error> {
+            d.deserialize_str(self)
+        }
+    }
+    struct Paths;
+    impl<'de> Visitor<'de> for Paths {
+        type Value = Vec<String>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("at most six legacy paths")
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut paths = Vec::with_capacity(6);
+            for _ in 0..6 {
+                match seq.next_element_seed(Path)? {
+                    Some(path) => paths.push(path),
+                    None => return Ok(paths),
+                }
+            }
+            if seq.next_element::<de::IgnoredAny>()?.is_some() {
+                return Err(de::Error::custom("too many legacy paths"));
+            }
+            Ok(paths)
+        }
+    }
+    d.deserialize_seq(Paths)
 }

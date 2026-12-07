@@ -191,6 +191,7 @@ fn walk(error: &SqliteError, out: &mut Observation) {
         | Unrepresentable(_)
         | TransactionAborted
         | Overloaded
+        | Memory(_)
         | SnapshotExpired
         | Store(_)
         | WriterClosed

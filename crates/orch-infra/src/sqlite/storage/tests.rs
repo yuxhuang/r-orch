@@ -1787,6 +1787,33 @@ async fn fixture_read_waits_for_the_real_pin_after_the_normal_caller_timer_would
     storage.close().await.unwrap();
 }
 
+// Grow the pinned backlog through the production writer, including its BEGIN
+// and COMMIT admission. Ordinary writes must reach R127's >256 MiB threshold.
+fn r127_pressure_backlog(storage: &SqliteStorage) {
+    storage
+        .owner
+        .writer
+        .submit(super::super::writer::Lane::Entities, None, |tx| {
+            tx.execute_batch("CREATE TABLE r127_pressure(value BLOB) STRICT")?;
+            Ok(())
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    for _ in 0..258 {
+        storage
+            .owner
+            .writer
+            .submit(super::super::writer::Lane::Entities, None, |tx| {
+                tx.execute("INSERT INTO r127_pressure VALUES(zeroblob(1048576))", [])?;
+                Ok(())
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+    }
+}
+
 #[tokio::test]
 async fn active_checkpoint_expiry_interrupts_owned_sql_and_expires_that_same_snapshot() {
     let (_temp, data) = crate::sqlite::test_data();
@@ -1824,16 +1851,7 @@ async fn active_checkpoint_expiry_interrupts_owned_sql_and_expires_that_same_sna
     // signal proves the query is running inside that original snapshot.
     let maintenance = async {
         running.await.unwrap();
-        let mut writer =
-            open_connection(&data, ConnectionRole::Writer, Synchronous::Normal).unwrap();
-        let tx = writer.transaction().unwrap();
-        tx.execute_batch("CREATE TABLE r127_pressure(value BLOB) STRICT")
-            .unwrap();
-        for _ in 0..258 {
-            tx.execute("INSERT INTO r127_pressure VALUES(zeroblob(1048576))", [])
-                .unwrap();
-        }
-        tx.commit().unwrap();
+        r127_pressure_backlog(&storage);
         storage
             .owner
             .shared
@@ -1891,18 +1909,7 @@ async fn an_idle_owned_snapshot_expires_and_releases_backlog_before_its_idle_tim
             .unwrap()
             .is_none()
     );
-    let mut writer = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal).unwrap();
-    let tx = writer.transaction().unwrap();
-    tx.execute_batch("CREATE TABLE r127_idle_pressure(value BLOB) STRICT")
-        .unwrap();
-    for _ in 0..258 {
-        tx.execute(
-            "INSERT INTO r127_idle_pressure VALUES(zeroblob(1048576))",
-            [],
-        )
-        .unwrap();
-    }
-    tx.commit().unwrap();
+    r127_pressure_backlog(&storage);
     storage
         .owner
         .shared
@@ -1930,6 +1937,14 @@ async fn an_idle_owned_snapshot_expires_and_releases_backlog_before_its_idle_tim
     .await
     .expect("R127 must release the idle selecting view without its 60s idle timeout");
     assert!(storage.failure_state().failure().is_none());
+    let next = storage.read(owner()).await.unwrap();
+    assert!(
+        next.get(EntityKind::Team, "absent")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    drop(next);
     drop(snapshot);
     storage.close().await.unwrap();
 }
