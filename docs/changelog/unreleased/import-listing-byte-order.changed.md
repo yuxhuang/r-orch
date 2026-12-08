@@ -1,0 +1,1 @@
+`orch import` now orders each source directory listing with a stable byte radix instead of a comparison sort, so the ordering work is linear in the listed name bytes. The listing order, the entry limit, and the listing-metadata charge and its refusals are unchanged.

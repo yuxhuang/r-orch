@@ -2,7 +2,7 @@
 //! and the kind of a listed name without following it (R103). Nothing here builds a
 //! path; every call takes a descriptor and one name the listing gave.
 use crate::data_dir::confined::ConfinedDir;
-use crate::import::memory::{Budget, Mechanism, MemoryFailure, Reservation};
+use crate::import::memory::{Budget, ByteRadix, Mechanism, MemoryFailure, Reservation};
 use nix::dir::Dir;
 use nix::fcntl::{AtFlags, OFlag, openat};
 use nix::sys::stat::{Mode, SFlag, fstatat};
@@ -78,6 +78,11 @@ pub(super) fn kind(dir: &ConfinedDir, name: &OsStr) -> io::Result<Kind> {
 pub(super) const METADATA_LIMIT: u64 = 671_088_640;
 const ENTRY_FIXED: u64 = 704;
 const ENTRY_PER_NAME_BYTE: u64 = 6;
+// The listing's own sort workspace is not charged separately: the entry's slot in the
+// names vector and the radix scratch for that entry stay inside what it was admitted at.
+const _: () = assert!(
+    std::mem::size_of::<OsString>() as u64 + ByteRadix::SCRATCH_BYTES_PER_KEY <= ENTRY_FIXED
+);
 
 /// Why one more listed entry was not admitted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -206,7 +211,7 @@ pub(super) fn list_bounded(
         }
         names.push(name.to_owned());
     }
-    names.sort();
+    ByteRadix::sort(&mut names, |name| name.as_bytes());
     Ok(Listing {
         names,
         over,
@@ -250,6 +255,86 @@ pub(super) fn contains_bounded(
 #[cfg(test)]
 mod membership_tests {
     use super::*;
+
+    use crate::import::memory::MemoryLimit;
+    use std::os::unix::ffi::OsStringExt;
+
+    fn metadata(limit: u64) -> (Budget, Metadata) {
+        let budget = Budget::new(limit.to_string().parse::<MemoryLimit>().unwrap());
+        (budget.clone(), Metadata::new(budget, METADATA_LIMIT))
+    }
+
+    #[test]
+    fn listing_byte_order_matches_stable_sort_with_long_prefix_and_raw_names() {
+        let root = tempfile::tempdir().unwrap();
+        let mut expected: Vec<OsString> = (0..1000)
+            .rev()
+            .map(|n| format!("{}{:04}.json", "p".repeat(200), n).into())
+            .collect();
+        expected.extend([
+            "a-b.json".into(),
+            "a.json".into(),
+            "a.yaml".into(),
+            "é".into(),
+            OsString::from_vec(vec![255]),
+            OsString::from_vec(vec![255, 1]),
+        ]);
+        for name in &expected {
+            std::fs::write(root.path().join(name), b"").unwrap();
+        }
+        expected.sort();
+        let dir = ConfinedDir::open(root.path()).unwrap();
+        let (_, mut meta) = metadata(1 << 30);
+        let listing = list_bounded(&dir, expected.len() as u64, &mut meta).unwrap();
+        assert!(!listing.over);
+        assert_eq!(listing.names, expected);
+        let (_, mut meta) = metadata(1 << 30);
+        let limited = list_bounded(&dir, 17, &mut meta).unwrap();
+        assert!(limited.over);
+        assert_eq!(limited.names.len(), 17);
+        assert!(limited.names.windows(2).all(|pair| pair[0] <= pair[1]));
+        let (_, mut meta) = metadata(1 << 30);
+        let empty = list_bounded(&dir, 0, &mut meta).unwrap();
+        assert!(empty.over);
+        assert!(empty.names.is_empty());
+    }
+
+    #[test]
+    fn listing_sort_workspace_needs_nothing_beyond_the_admitted_charge() {
+        let root = tempfile::tempdir().unwrap();
+        let names: Vec<String> = (0..300).rev().map(|n| format!("n{n:04}")).collect();
+        for name in &names {
+            std::fs::write(root.path().join(name), b"").unwrap();
+        }
+        let dir = ConfinedDir::open(root.path()).unwrap();
+        let exact = names.len() as u64 * Metadata::entry_charge(5).unwrap();
+        // The selected limit is exactly the listing's admission: the sort has no room of
+        // its own and does not ask for any.
+        let (budget, mut meta) = metadata(exact);
+        let listing = list_bounded(&dir, 1000, &mut meta).unwrap();
+        assert!(listing.refused.is_none(), "{:?}", listing.refused);
+        assert_eq!(budget.remaining().unwrap(), 0);
+        assert_eq!(meta.charged(), exact);
+        let per_key = std::mem::size_of::<OsString>() as u64 + ByteRadix::SCRATCH_BYTES_PER_KEY;
+        assert!(
+            listing.names.len() as u64 * per_key <= meta.charged(),
+            "slots and sort scratch fit inside what the listing was admitted at"
+        );
+        let mut expected = names.clone();
+        expected.sort();
+        assert!(
+            listing
+                .names
+                .iter()
+                .map(|n| n.as_bytes())
+                .eq(expected.iter().map(|n| n.as_bytes()))
+        );
+        // One byte less is refused by the ledger before the sort is reached.
+        let (_, mut meta) = metadata(exact - 1);
+        let refused = list_bounded(&dir, 1000, &mut meta).unwrap();
+        assert!(matches!(refused.refused, Some(Admission::Memory(_))));
+        assert_eq!(refused.names.len(), names.len() - 1);
+    }
 
     #[test]
     fn membership_preserves_listing_limit_without_collecting_names() {
