@@ -298,6 +298,27 @@ fn snapshot_metadata_only_failure_names_the_changed_field() {
     assert!(diagnostic.len() < 1_024, "{diagnostic}");
 }
 
+// Fixture prerequisite (issue 567): the access-time assertions below prove
+// something only on a mount where a plain read advances a stale atime (strictatime,
+// or relatime with atime older than mtime). A noatime mount leaves atime alone, so
+// probe the mount with the same kind of read and say so, instead of failing there
+// or silently asserting nothing. The snapshot equality itself holds either way.
+fn plain_read_advances_stale_atime() -> bool {
+    use std::os::unix::fs::MetadataExt;
+    use std::time::{Duration, SystemTime};
+    let dir = tempfile::tempdir().unwrap();
+    let probe = dir.path().join("probe");
+    fs::write(&probe, b"x").unwrap();
+    fs::File::open(&probe)
+        .unwrap()
+        .set_times(
+            fs::FileTimes::new().set_accessed(SystemTime::UNIX_EPOCH + Duration::from_secs(1)),
+        )
+        .unwrap();
+    assert_eq!(fs::read(&probe).unwrap(), b"x");
+    fs::metadata(&probe).unwrap().atime() != 1
+}
+
 // An unrelated reader may advance atime without changing the import destination.
 #[test]
 fn destination_snapshot_allows_access_time_changes_but_preserves_write_times() {
@@ -316,8 +337,14 @@ fn destination_snapshot_allows_access_time_changes_but_preserves_write_times() {
     let before = snapshot(root.path());
     fs::read_dir(root.path()).unwrap().count();
     assert_eq!(fs::read(&payload).unwrap(), [0, 255, 1, 2]);
-    for path in [root.path(), payload.as_path()] {
-        assert_ne!(fs::metadata(path).unwrap().atime(), 1);
+    if plain_read_advances_stale_atime() {
+        for path in [root.path(), payload.as_path()] {
+            assert_ne!(fs::metadata(path).unwrap().atime(), 1);
+        }
+    } else {
+        eprintln!(
+            "note: this mount does not advance a stale atime on read; the advance cannot be shown here"
+        );
     }
     assert_snapshot_eq(
         snapshot(root.path()),
@@ -327,38 +354,164 @@ fn destination_snapshot_allows_access_time_changes_but_preserves_write_times() {
     );
 }
 
+// Issue 567: the snapshot helper must record every write-time field on its own.
+// Dropping mtime, mtime_nsec, ctime or ctime_nsec used to leave every importer
+// test green, because the importers only ever make an allowed access-time
+// change. The expectation comes from an independent stat, in the helper's
+// documented slot order (device, inode, mode, links, uid, gid, size, mtime,
+// mtime_nsec, ctime, ctime_nsec); the settable modification time gets distinct
+// seconds and subseconds so no two slots can alias.
+#[test]
+fn snapshot_records_each_write_time_field_in_its_own_slot() {
+    use std::os::unix::fs::MetadataExt;
+    use std::time::{Duration, SystemTime};
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("payload");
+    fs::write(&file, b"x").unwrap();
+    fs::File::open(&file)
+        .unwrap()
+        .set_times(
+            fs::FileTimes::new()
+                .set_modified(SystemTime::UNIX_EPOCH + Duration::new(1_000_000_001, 123_456_789)),
+        )
+        .unwrap();
+    let m = fs::symlink_metadata(&file).unwrap();
+    let expected: Vec<i128> = vec![
+        m.dev() as i128,
+        m.ino() as i128,
+        m.mode() as i128,
+        m.nlink() as i128,
+        m.uid() as i128,
+        m.gid() as i128,
+        m.size() as i128,
+        1_000_000_001,
+        123_456_789,
+        m.ctime() as i128,
+        m.ctime_nsec() as i128,
+    ];
+    assert_eq!(
+        snapshot(root.path())[Path::new("payload")].1.clone(),
+        expected
+    );
+}
+
+// A write-time change must surface in its own slot: modification seconds and
+// subseconds move one at a time, and a change-time-only inode change (the same
+// mode applied again) must reach the snapshot too.
+#[test]
+fn snapshot_reports_modification_and_change_time_changes_in_their_own_slots() {
+    use std::os::unix::fs::MetadataExt;
+    use std::time::{Duration, Instant, SystemTime};
+    const MTIME: usize = 7;
+    const MTIME_NSEC: usize = 8;
+    const CTIME: usize = 9;
+    const CTIME_NSEC: usize = 10;
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("payload");
+    fs::write(&file, b"x").unwrap();
+    let set_mtime = |secs: u64, nanos: u32| {
+        fs::File::open(&file)
+            .unwrap()
+            .set_times(
+                fs::FileTimes::new()
+                    .set_modified(SystemTime::UNIX_EPOCH + Duration::new(secs, nanos)),
+            )
+            .unwrap();
+    };
+    let slots = || snapshot(root.path())[Path::new("payload")].1.clone();
+    let changed = |before: &[i128], after: &[i128]| -> Vec<usize> {
+        assert_eq!(before.len(), after.len(), "snapshot slot count changed");
+        (0..before.len())
+            .filter(|&i| before[i] != after[i])
+            .collect()
+    };
+    set_mtime(1_000_000_000, 5);
+    let base = slots();
+    set_mtime(1_000_000_001, 5);
+    let seconds = slots();
+    assert!(
+        changed(&base, &seconds).contains(&MTIME),
+        "a modification-time seconds change is not recorded"
+    );
+    assert!(!changed(&base, &seconds).contains(&MTIME_NSEC));
+    set_mtime(1_000_000_001, 6);
+    let subseconds = slots();
+    assert!(
+        changed(&seconds, &subseconds).contains(&MTIME_NSEC),
+        "a modification-time subsecond change is not recorded"
+    );
+    assert!(!changed(&seconds, &subseconds).contains(&MTIME));
+    // Re-applying the same mode moves only the inode change time. A coarse
+    // kernel clock can give two quick changes one timestamp, so repeat the
+    // change (no sleep) until the change time moves.
+    let mode = fs::metadata(&file).unwrap().permissions();
+    let before = fs::symlink_metadata(&file).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        fs::set_permissions(&file, mode.clone()).unwrap();
+        let now = fs::symlink_metadata(&file).unwrap();
+        if (now.ctime(), now.ctime_nsec()) != (before.ctime(), before.ctime_nsec()) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "change time never advanced");
+    }
+    let moved = changed(&subseconds, &slots());
+    assert!(
+        !moved.is_empty(),
+        "a change-time-only inode change is not recorded"
+    );
+    assert!(
+        moved.iter().all(|slot| [CTIME, CTIME_NSEC].contains(slot)),
+        "only change-time slots may move, moved {moved:?}"
+    );
+}
+
 #[test]
 fn repeated_snapshots_preserve_stale_directory_access_time() {
     use std::time::{Duration, SystemTime};
 
     let root = tempfile::tempdir().unwrap();
     let nested = root.path().join("nested");
+    let payload = nested.join("payload");
     fs::create_dir(&nested).unwrap();
-    fs::write(nested.join("payload"), [0, 255, 1, 2]).unwrap();
+    fs::write(&payload, [0, 255, 1, 2]).unwrap();
     std::os::unix::fs::symlink("nested", root.path().join("link")).unwrap();
     let stale = SystemTime::UNIX_EPOCH + Duration::new(946684800, 123456789);
-    for path in [root.path(), nested.as_path()] {
+    // Seed both directories and the regular file: a walker that read the payload
+    // without O_NOATIME would advance exactly this atime (issue 553).
+    for path in [root.path(), nested.as_path(), payload.as_path()] {
         fs::File::open(path)
             .unwrap()
             .set_times(fs::FileTimes::new().set_accessed(stale))
             .unwrap();
     }
-    let before: Vec<_> = [root.path(), nested.as_path()]
-        .map(|path| fs::symlink_metadata(path).unwrap())
-        .iter()
-        .map(|m| (m.atime(), m.atime_nsec()))
-        .collect();
-    assert_eq!(before, vec![(946684800, 123456789); 2]);
-    let first = snapshot(root.path());
-    for _ in 0..3 {
-        assert_eq!(snapshot(root.path()), first);
-        let after: Vec<_> = [root.path(), nested.as_path()]
+    let atimes = || -> Vec<_> {
+        [root.path(), nested.as_path(), payload.as_path()]
             .map(|path| fs::symlink_metadata(path).unwrap())
             .iter()
             .map(|m| (m.atime(), m.atime_nsec()))
-            .collect();
+            .collect()
+    };
+    let before = atimes();
+    assert_eq!(before, vec![(946684800, 123456789); 3]);
+    let first = snapshot(root.path());
+    // A walker that skips an entry would still repeat itself, so name them all.
+    assert_eq!(
+        first.keys().map(PathBuf::as_path).collect::<Vec<_>>(),
+        [
+            Path::new(""),
+            Path::new("link"),
+            Path::new("nested"),
+            Path::new("nested/payload")
+        ]
+    );
+    assert_eq!(first[Path::new("nested/payload")].0, [0, 255, 1, 2]);
+    assert_eq!(atimes(), before, "the first observation advanced an atime");
+    for _ in 0..3 {
+        assert_eq!(snapshot(root.path()), first);
         assert_eq!(
-            after, before,
+            atimes(),
+            before,
             "observer must preserve even the first stale atime"
         );
     }
@@ -767,6 +920,13 @@ fn tab_led_content_vertical_tab_escape_and_bom_tab_refuse_without_legacy_default
 #[test]
 fn terminal_index_open_error_is_io_and_never_an_unreadable_index() {
     use std::os::unix::fs::PermissionsExt;
+    // Issue 533: root (or CAP_DAC_OVERRIDE) reads a mode-000 file, so the kernel
+    // EACCES this canary needs does not exist there. Skip deliberately and say so,
+    // rather than report a production importer defect.
+    if nix::unistd::geteuid().is_root() {
+        eprintln!("skipped: mode-000 EACCES fixture requires an unprivileged process");
+        return;
+    }
     for existing in [false, true] {
         let root = prepare(existing);
         put(root.path(), "tasks/_index.json", "[]");
@@ -774,6 +934,16 @@ fn terminal_index_open_error_is_io_and_never_an_unreadable_index() {
         // Unlike the unit-level mid-stream injected error, this exercises the
         // real confined open in the CLI. Restore mode only after all assertions.
         fs::set_permissions(&index, fs::Permissions::from_mode(0o000)).unwrap();
+        // A non-root process holding CAP_DAC_OVERRIDE bypasses mode 000 too.
+        // Ordinary users must actually observe the intended kernel EACCES.
+        match fs::File::open(&index) {
+            Ok(_) => {
+                fs::set_permissions(&index, fs::Permissions::from_mode(0o600)).unwrap();
+                eprintln!("skipped: mode-000 scenario unavailable to a privileged reader");
+                continue;
+            }
+            Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied),
+        }
         // The snapshot cannot read the intentionally unreadable file. Keep the
         // metadata and inode separately, and use the kernel error as the input.
         let meta = fs::metadata(&index).unwrap();
@@ -812,6 +982,249 @@ fn terminal_index_open_error_is_io_and_never_an_unreadable_index() {
         fs::set_permissions(&index, fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(fs::read(index).unwrap(), b"[]");
     }
+}
+
+// Issue 532. The observer is destination_snapshot's read-only native SQL read
+// (mode=ro): it opens the database the importer wrote and lists every row, so a
+// zero here is a fact about the file, not about the command's own report.
+fn project_config_has(rows: &Value, key: &str) -> bool {
+    rows["project_config"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row[1] == key)
+}
+
+fn auto_agent_source(existing: bool) -> tempfile::TempDir {
+    let root = prepare(existing);
+    let mut agent = entity("agents", "a");
+    agent["config"]["approval_policy"] = json!("auto");
+    put(root.path(), "agents/a.yml", agent.to_string());
+    root
+}
+
+// Read named columns from the importer's database through the same read-only
+// handle the destination observer uses, so expectations never depend on the
+// physical column order of a table.
+fn native_query(root: &Path, sql: &str) -> Value {
+    let name = orch_infra::data_dir::paths::default_name(&root.join("source")).unwrap();
+    let output = Command::new("/usr/bin/python3")
+        .env_clear()
+        .args([
+            "-I",
+            "-c",
+            r#"
+import sqlite3,json,sys
+c=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True)
+print(json.dumps([list(r) for r in c.execute(sys.argv[2])]))
+"#,
+        ])
+        .arg(root.join("data").join(name).join("orch.db"))
+        .arg(sql)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn sha256_hex(bytes: impl AsRef<[u8]>) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+// The 18 settings 1.0 ran a project with plus the inert legacy.config object
+// (R70); `run_cap` stands in for scheduling.max_concurrent_agents. Values are
+// 1.0's own defaults (orch-domain config defaults) unless the fixture's
+// config.yml sets them; each is compact JSON.
+const NATIVE_CONFIG_KEYS: [&str; 19] = [
+    "defaults.agent.adapter",
+    "defaults.agent.approval_policy",
+    "defaults.agent.max_turns",
+    "defaults.agent.prompt_mode",
+    "defaults.agent.stall_timeout_ms",
+    "defaults.agent.timeout_ms",
+    "defaults.agent.workspace_mode",
+    "defaults.task.max_attempts",
+    "defaults.task.priority",
+    "legacy.config",
+    "peer.listen",
+    "peer.name",
+    "project.description",
+    "project.name",
+    "prompt",
+    "run_cap",
+    "scheduling.poll_interval_ms",
+    "scheduling.retry_base_delay_ms",
+    "scheduling.retry_max_delay_ms",
+];
+
+#[test]
+fn confirmed_auto_agent_write_stores_the_template_settings_agent_and_preapproval() {
+    // Issue 532, current contract (R70, R93, R133). The control for the two
+    // refusal tests below: the native observer sees every row a confirmed import
+    // owes, so their absence there is not a blind spot. Each expectation is
+    // derived from the synthetic source bytes and the contract, never read back
+    // from the importer's own report.
+    let root = auto_agent_source(false);
+    let config = "project: {name: synthetic-owner-project}\nscheduling: {max_concurrent_agents: 2}\nextension_key: {preapproval: false}\n";
+    put(root.path(), "config.yml", config);
+    let agent_bytes = fs::read(root.path().join("source/.orchestry/agents/a.yml")).unwrap();
+    let write = run(root.path(), &["--yes"], 0);
+    assert_eq!(write["unfinished"], false);
+    let root = root.path();
+
+    // Everything is one project's, and the completion left no unfinished marker.
+    assert_eq!(
+        native_query(
+            root,
+            "SELECT count(DISTINCT project_id) FROM (\
+             SELECT project_id FROM templates UNION ALL SELECT project_id FROM agents \
+             UNION ALL SELECT project_id FROM project_config \
+             UNION ALL SELECT project_id FROM import_manifest)"
+        ),
+        json!([[1]])
+    );
+    assert_eq!(
+        native_query(
+            root,
+            "SELECT count(*) FROM daemon_config WHERE key LIKE 'import:%'"
+        ),
+        json!([[0]])
+    );
+
+    // The one template: its name is the file name without ".md", its body is the
+    // file's exact bytes, and it is the first of its family.
+    assert_eq!(
+        native_query(
+            root,
+            "SELECT name, name_form, body, body_form, position, revision FROM templates"
+        ),
+        json!([["probe", 0, "synthetic template", 0, 1, 1]])
+    );
+
+    // The one agent keeps its identity, is the first of its family and keeps its
+    // own `auto` policy in its stored detail (its row's `config` column is the
+    // constant `{}`).
+    assert_eq!(
+        native_query(
+            root,
+            "SELECT id, name, adapter, role, status, position, revision FROM agents"
+        ),
+        json!([["a", "a", "shell", "r", "idle", 1, 1]])
+    );
+    let detail = native_query(
+        root,
+        "SELECT detail FROM entity_details WHERE family = 'agent' AND entity_key = 'a'",
+    );
+    let detail: Value = serde_json::from_str(detail[0][0].as_str().unwrap()).unwrap();
+    assert_eq!(detail["config"]["approval_policy"], "auto", "{detail}");
+
+    // Native settings: the keys the file sets are imported at their values, every
+    // other key at 1.0's default, the unknown key only inside the inert
+    // legacy.config object. `onboarding_completed` comes from the absent
+    // state.json (false) and `preapproval` from the confirmed auto agent (true):
+    // the extension key that says false cannot decide it.
+    let expected: BTreeMap<&str, &str> = BTreeMap::from([
+        ("defaults.agent.adapter", "\"claude\""),
+        ("defaults.agent.approval_policy", "\"auto\""),
+        ("defaults.agent.max_turns", "50"),
+        ("defaults.agent.prompt_mode", "\"normal\""),
+        ("defaults.agent.stall_timeout_ms", "600000"),
+        ("defaults.agent.timeout_ms", "3600000"),
+        ("defaults.agent.workspace_mode", "\"worktree\""),
+        ("defaults.task.max_attempts", "3"),
+        ("defaults.task.priority", "3"),
+        (
+            "legacy.config",
+            r#"{"extension_key":{"preapproval":false}}"#,
+        ),
+        ("onboarding_completed", "false"),
+        ("peer.listen", "null"),
+        ("peer.name", "null"),
+        ("preapproval", "true"),
+        ("project.description", "null"),
+        ("project.name", "\"synthetic-owner-project\""),
+        ("prompt", "null"),
+        ("run_cap", "2"),
+        ("scheduling.poll_interval_ms", "10000"),
+        ("scheduling.retry_base_delay_ms", "10000"),
+        ("scheduling.retry_max_delay_ms", "300000"),
+    ]);
+    let settings = native_query(root, "SELECT key, value FROM project_config");
+    let settings: BTreeMap<&str, &str> = settings
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| (row[0].as_str().unwrap(), row[1].as_str().unwrap()))
+        .collect();
+    assert_eq!(settings, expected);
+
+    // Manifest: each source entity is recorded under the hash of its own bytes;
+    // the absent state.json under the hash of no bytes. The derived preapproval
+    // and onboarding rows have no source file of their own.
+    let mut expected = vec![
+        json!(["agent", "a", sha256_hex(&agent_bytes)]),
+        json!(["state", "state.json", sha256_hex("")]),
+        json!(["template", "probe", sha256_hex("synthetic template")]),
+    ];
+    expected.extend(
+        NATIVE_CONFIG_KEYS
+            .iter()
+            .map(|key| json!(["config", key, sha256_hex(config)])),
+    );
+    expected.sort_by_key(|row| (row[0].to_string(), row[1].to_string()));
+    let mut actual = native_query(
+        root,
+        "SELECT entity, entity_id, source_sha256 FROM import_manifest \
+         WHERE entity IN ('agent','template','config','state')",
+    )
+    .as_array()
+    .unwrap()
+    .clone();
+    actual.sort_by_key(|row| (row[0].to_string(), row[1].to_string()));
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn unconfirmed_auto_agent_write_to_a_fresh_destination_creates_no_database() {
+    let root = auto_agent_source(false);
+    let write = run(root.path(), &[], 2);
+    assert!(
+        write["detail"]
+            .as_str()
+            .unwrap()
+            .contains("owner confirmation")
+    );
+    assert_eq!(write["imported"], 0);
+    assert_eq!(write["unfinished"], false);
+    assert_eq!(
+        destination_snapshot(&root.path().join("data")).1,
+        Value::Null,
+        "a refused write must not create a database"
+    );
+    assert!(!root.path().join("data").exists());
+}
+
+#[test]
+fn unconfirmed_auto_agent_resume_creates_no_agent_config_or_preapproval_row() {
+    let root = auto_agent_source(true);
+    let data = root.path().join("data");
+    let before = destination_snapshot(&data).1;
+    assert_eq!(before["agents"], json!([]), "fixture has no agent yet");
+    assert!(!project_config_has(&before, "preapproval"));
+    let write = run(root.path(), &["--resume"], 2);
+    assert!(
+        write["detail"]
+            .as_str()
+            .unwrap()
+            .contains("owner confirmation")
+    );
+    assert_eq!(write["imported"], 0);
+    assert_eq!(write["unfinished"], false);
+    let after = destination_snapshot(&data).1;
+    assert_eq!(after["agents"], json!([]));
+    assert!(!project_config_has(&after, "preapproval"));
+    assert_eq!(after["project_config"], before["project_config"]);
 }
 
 #[test]

@@ -116,6 +116,126 @@ pub(super) fn source_snapshot(root: &Path) -> Snapshot {
     walk(&base, &base.join(".orchestry"), &mut out);
     out
 }
+
+// Issue 567: the snapshot helper must record every write-time field on its own.
+// Dropping mtime, mtime_nsec, ctime or ctime_nsec used to leave every importer
+// test green, because the importers only ever make an allowed access-time
+// change. The expectation comes from an independent stat, in the helper's
+// documented slot order (device, inode, mode, links, uid, gid, size, mtime,
+// mtime_nsec, ctime, ctime_nsec); the settable modification time gets distinct
+// seconds and subseconds so no two slots can alias.
+#[test]
+fn snapshot_records_each_write_time_field_in_its_own_slot() {
+    use std::os::unix::fs::MetadataExt;
+    use std::time::{Duration, SystemTime};
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("source/.orchestry/payload");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, b"x").unwrap();
+    fs::File::open(&file)
+        .unwrap()
+        .set_times(
+            fs::FileTimes::new()
+                .set_modified(SystemTime::UNIX_EPOCH + Duration::new(1_000_000_001, 123_456_789)),
+        )
+        .unwrap();
+    let m = fs::symlink_metadata(&file).unwrap();
+    let expected: Vec<i128> = vec![
+        m.dev() as i128,
+        m.ino() as i128,
+        m.mode() as i128,
+        m.nlink() as i128,
+        m.uid() as i128,
+        m.gid() as i128,
+        m.size() as i128,
+        1_000_000_001,
+        123_456_789,
+        m.ctime() as i128,
+        m.ctime_nsec() as i128,
+    ];
+    assert_eq!(
+        source_snapshot(root.path())[Path::new(".orchestry/payload")]
+            .1
+            .clone(),
+        expected
+    );
+}
+
+// A write-time change must surface in its own slot: modification seconds and
+// subseconds move one at a time, and a change-time-only inode change (the same
+// mode applied again) must reach the snapshot too.
+#[test]
+fn snapshot_reports_modification_and_change_time_changes_in_their_own_slots() {
+    use std::os::unix::fs::MetadataExt;
+    use std::time::{Duration, Instant, SystemTime};
+    const MTIME: usize = 7;
+    const MTIME_NSEC: usize = 8;
+    const CTIME: usize = 9;
+    const CTIME_NSEC: usize = 10;
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("source/.orchestry/payload");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, b"x").unwrap();
+    let set_mtime = |secs: u64, nanos: u32| {
+        fs::File::open(&file)
+            .unwrap()
+            .set_times(
+                fs::FileTimes::new()
+                    .set_modified(SystemTime::UNIX_EPOCH + Duration::new(secs, nanos)),
+            )
+            .unwrap();
+    };
+    let slots = || {
+        source_snapshot(root.path())[Path::new(".orchestry/payload")]
+            .1
+            .clone()
+    };
+    let changed = |before: &[i128], after: &[i128]| -> Vec<usize> {
+        assert_eq!(before.len(), after.len(), "snapshot slot count changed");
+        (0..before.len())
+            .filter(|&i| before[i] != after[i])
+            .collect()
+    };
+    set_mtime(1_000_000_000, 5);
+    let base = slots();
+    set_mtime(1_000_000_001, 5);
+    let seconds = slots();
+    assert!(
+        changed(&base, &seconds).contains(&MTIME),
+        "a modification-time seconds change is not recorded"
+    );
+    assert!(!changed(&base, &seconds).contains(&MTIME_NSEC));
+    set_mtime(1_000_000_001, 6);
+    let subseconds = slots();
+    assert!(
+        changed(&seconds, &subseconds).contains(&MTIME_NSEC),
+        "a modification-time subsecond change is not recorded"
+    );
+    assert!(!changed(&seconds, &subseconds).contains(&MTIME));
+    // Re-applying the same mode moves only the inode change time. A coarse
+    // kernel clock can give two quick changes one timestamp, so repeat the
+    // change (no sleep) until the change time moves.
+    let mode = fs::metadata(&file).unwrap().permissions();
+    let before = fs::symlink_metadata(&file).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        fs::set_permissions(&file, mode.clone()).unwrap();
+        let now = fs::symlink_metadata(&file).unwrap();
+        if (now.ctime(), now.ctime_nsec()) != (before.ctime(), before.ctime_nsec()) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "change time never advanced");
+    }
+    let moved = changed(&subseconds, &slots());
+    assert!(
+        !moved.is_empty(),
+        "a change-time-only inode change is not recorded"
+    );
+    assert!(
+        moved.iter().all(|slot| [CTIME, CTIME_NSEC].contains(slot)),
+        "only change-time slots may move, moved {moved:?}"
+    );
+}
 pub(super) fn observe(root: &Path, destination: &str) -> Value {
     let output = Command::new("python3").env_clear().args(["-I","-c",r#"
 import sqlite3,json,sys
