@@ -2840,6 +2840,34 @@ read checks, in this order, and stops at the first failure:
 7. every object read through the blob adapter (which checks its bytes against its name), its length against the row,
    the concatenation's length and SHA-256 against the tag, and one UTF-8 decode of the whole.
 
+**Physical read policy (L-227, 8 December 2026).** The writer emits canonical format v1 bytes. The reader
+admits a value-equivalent detail that passes the seven checks above: object members in another order,
+insignificant JSON whitespace (space, tab, line feed or carriage return), another valid escape spelling, and
+members of a `{"$blob":…}` tag in another order are accepted silently. `detail_bytes` and `detail_sha256`
+describe the stored bytes. No read, `orch db verify`, backup, restore, export or import of published data
+rewrites them or compares them with a re-encoding. A matching digest establishes consistency with the recorded
+bytes, not authorship. Strict value rules are unchanged: non-canonical timestamps, numbers with a fraction or
+exponent, `null`, unknown or duplicate keys, and text in the wrong layout are refused. A `create` or `update`
+writes canonical bytes; offline legacy-import recovery (`recover_import`) additionally checks that its own
+unpublished original row equals its canonical encoding. That is import provenance, not a read rule, and an
+import from an export must not use that recovery check for published Task rows.
+
+The root layout follows the stored length, not a re-encoded length. A valid alternate form over 65,536 bytes
+uses root references at locator `''` even when the writer's canonical form would fit inline. There is no
+assumption about shortest escapes or the direction of a size change. The writer's deterministic layout is a
+write property, not a canonical-byte admission test. A claim that a Task row is reproduced compares stored
+`format`, `detail`, `detail_bytes`, `detail_sha256`, `task_blob_refs`, `blobs` rows and object bytes directly;
+typed equality is a separate assertion.
+
+PR #700 (`032f783a`) supplies eight codec tests in
+`sqlite::task_format::codec::tests::noncanonical_reads`, including alternate forms, reordered tags, aggregate
+root bytes, stale metadata, strict JSON refusals and the difference between typed and physical equality.
+These are landed codec evidence only. T22 must prove the same admission at online verification, without
+re-encoding, publication or repair; T23 must prove physical reproduction through backup/restore and
+export/import. Issue #227 stays open for that integration evidence. Missing or unreadable referenced objects
+retain the separate PR284 O2 classification handoff; L-227 does not settle it. No integration or release gate
+passes by adopting this policy.
+
 Any failure of these checks is `SqliteError::TaskCorrupt { task, check, locator }`, a new structured variant that
 T10 adds (`SqliteError` has no such variant on `main`; its nearest is `EventCorrupt`, which carries a string). It
 names the task id that the caller asked for, a bounded code for the failed check and a bounded structural locator (a
@@ -3088,8 +3116,9 @@ corruption, never a default. Unsigned 64-bit values are written as exact integer
   object members in another order, insignificant whitespace, and an explicit empty `capabilities` array (the encoder omits
   an empty list) all decode to the same typed value. `detail_bytes` and `detail_sha256` describe the stored bytes, whatever
   they are; the reader does not require that re-encoding the value reproduces them
-  (`value_equivalent_detail_whitespace_key_order_and_empty_capabilities_are_readable`). Whether to refuse a detail that
-  decodes but is not canonical is open in issue 227, raised for the Task codec, and is not decided here. The test uses an agent.
+  (`value_equivalent_detail_whitespace_key_order_and_empty_capabilities_are_readable`). The test uses an agent.
+  Task format v1's "Physical read policy (L-227)" adopts the same distinction between stored bytes and typed
+  equality for Task; issue #227 remains open for T22/T23 integration evidence, not a canonical-byte decision.
 - Real output of the domain's serde, which the detail reproduces apart from `env` and from the tags below. An
   agent with a repeated capability, an empty `role`, `autonomous: false`, a maximal `u64`, and `env` as its map:
 
