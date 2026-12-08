@@ -904,15 +904,7 @@ fn x_v12_depth_and_node_boundaries_keep_budget_precedence_in_both_modes() {
 // Issue 271's full bounded comparison is intentionally opt-in: it is a retained
 // compatibility/resource case, not a new latency promise or a comparison rewrite.
 //
-// Issue 146 (integrated qualification on the full importer): the fixture's one context
-// entry is 5.4 MB, and the native writer charges the selected memory budget far more than
-// the bytes it reads (about 2.49 GB of accounted memory on this fixture, with a process
-// that peaks near 80 MB). At the default 1 GiB the dry run succeeds and the write stops
-// after its first row with `memory_budget` (exit 1, unfinished). The case therefore
-// selects a limit that holds the write; the comparison, the dry-run/write parity of the
-// report and the persisted rows are what it proves.
-const ISSUE_271_MEMORY_LIMIT: &str = "4294967296";
-
+// Run the original nested opaque fixture at the default selected memory limit.
 #[test]
 #[ignore = "bounded issue 271 comparison; run explicitly on Linux"]
 fn issue_271_nested_opaque_comparison_survives_the_real_caller() {
@@ -928,8 +920,7 @@ fn issue_271_nested_opaque_comparison_survives_the_real_caller() {
     put(root.path(), "context/a.json", &document);
     put(root.path(), "context/_index.json", format!("[{document}]"));
     let before = snapshot(&root.path().join("source"));
-    let limit = ["--memory-limit-bytes", ISSUE_271_MEMORY_LIMIT];
-    let dry = run(root.path(), &["--dry-run", limit[0], limit[1]], 0);
+    let dry = run(root.path(), &["--dry-run"], 0);
     assert_snapshot_eq(
         snapshot(&root.path().join("source")),
         &before,
@@ -937,7 +928,7 @@ fn issue_271_nested_opaque_comparison_survives_the_real_caller() {
         &["--dry-run"],
     );
     assert!(!root.path().join("data").exists());
-    let written = run(root.path(), &limit, 0);
+    let written = run(root.path(), &[], 0);
     assert_eq!(dry["preflight"], written["preflight"]);
     assert_eq!(dry["preflight"]["counts"]["context"], 1);
     assert_eq!(notes(&dry["preflight"], "index_differs").count(), 0);

@@ -172,6 +172,9 @@ struct NativeSource {
     position: u64,
     run: Option<super::run_plan::Planned>,
     task_file: Option<TaskFile>,
+    /// Frozen from the checked bytes; decode verifies their hash before using the shape.
+    json_row: Option<(u64, u64)>,
+    checked_bytes: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -316,7 +319,7 @@ pub struct PreparedImport {
     /// live on in the sources above, so the charge lives as long as this value does.
     _listing_metadata: Option<super::memory::Reservation>,
 }
-/// Source-derived envelopes for loading one native row (not RSS measurements): the
+/// Conservative YAML envelopes (JSON rows use their checked shape instead): the
 /// read buffer grows by doubling, so its old and new blocks coexist (twice the file);
 /// decoding builds a tree at the shared per-byte rate plus the parser's scratch; the
 /// row it returns keeps at most that tree. Returns the working set, released when
@@ -760,8 +763,10 @@ impl PreparedImport {
         // the selected ledger before the first byte is read. The working set is
         // released when this function returns; the custody travels with the row.
         let size = file.metadata()?.len();
-        let admitted = size.min(limits.bytes as u64);
-        let (working, retained) = row_charges(admitted)
+        let admitted = size.min(input.checked_bytes).min(limits.bytes as u64);
+        let (working, retained) = input
+            .json_row
+            .or_else(|| row_charges(admitted))
             .ok_or_else(|| PreflightError::Source("entity size overflow".into()))?;
         // The read may take no more than was admitted, whatever the file has grown to
         // since: the reservation covers `admitted` bytes, not the content ceiling.
@@ -1360,6 +1365,47 @@ mod allocation_tests {
             .unwrap();
         assert!(!value.report.refused(), "{:?}", value.report);
         value
+    }
+
+    #[tokio::test]
+    async fn json_row_uses_the_checked_shape_and_refuses_before_reading() {
+        use super::super::memory::{Budget, Mechanism};
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join(".orchestry/context");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.json");
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "key": "a", "value": "x".repeat(3_000_000),
+            "created_at": "2025-01-01T00:00:00Z",
+            "updated_at": "2025-01-01T00:00:00Z"
+        }))
+        .unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let budget = Budget::new(Default::default());
+        let value = prepared_within(root.path(), budget.clone()).await;
+        let (working, retained) = value.native[0].json_row.unwrap();
+        assert!(working + retained < bytes.len() as u64 * 10);
+        let before = budget.remaining().unwrap();
+        let blocked = budget
+            .reserve(Mechanism::Orch, before - working - retained + 1)
+            .unwrap();
+        reset_largest_read();
+        let refused = std::thread::scope(|scope| scope.spawn(|| value.load_row(0)).join().unwrap());
+        assert!(matches!(refused, Err(PreflightError::Memory(_))));
+        assert_eq!(largest_read(), 0);
+        drop(blocked);
+        let row =
+            std::thread::scope(|scope| scope.spawn(|| value.load_row(0)).join().unwrap()).unwrap();
+        assert_eq!(budget.remaining().unwrap(), before - retained);
+        drop(row);
+        assert_eq!(budget.remaining().unwrap(), before);
+        // A same-length replacement cannot borrow the old document's shape for decoding.
+        let mut changed = bytes;
+        changed[0] = b' ';
+        fs::write(path, changed).unwrap();
+        let refused = std::thread::scope(|scope| scope.spawn(|| value.load_row(0)).join().unwrap());
+        assert!(matches!(refused, Err(PreflightError::Source(_))));
+        assert_eq!(budget.remaining().unwrap(), before);
     }
 
     #[tokio::test]

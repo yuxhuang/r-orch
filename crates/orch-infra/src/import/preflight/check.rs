@@ -29,6 +29,13 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+struct CheckedDocument {
+    content: DocumentContent,
+    task_file: Option<super::TaskFile>,
+    json_row: Option<(u64, u64)>,
+    bytes: u64,
+}
+
 /// "Import bounds": an attachment and a template.
 const ATTACHMENT_BYTES: u64 = 67_108_864;
 const TEMPLATE_BYTES: usize = 65_536;
@@ -1044,17 +1051,19 @@ impl Check<'_> {
                         match value {
                             Some(value) => {
                                 if let Some(position) =
-                                    self.index_file(store.dir(), index, stem, &value.0)?
+                                    self.index_file(store.dir(), index, stem, &value.content)?
                                 {
                                     self.native.push(super::NativeSource {
                                         store: store.dir(),
                                         name: name.to_owned(),
                                         id: String::from_utf8(stem.to_vec())
                                             .expect("validated stem"),
-                                        hash: value.0.1,
+                                        hash: value.content.1,
                                         position,
                                         run: None,
-                                        task_file: value.1,
+                                        task_file: value.task_file,
+                                        json_row: value.json_row,
+                                        checked_bytes: value.bytes,
                                     });
                                 }
                             }
@@ -1069,10 +1078,12 @@ impl Check<'_> {
                             store: store.dir(),
                             name: name.to_owned(),
                             id: String::from_utf8(stem.to_vec()).expect("validated stem"),
-                            hash: value.0.1,
+                            hash: value.content.1,
                             position: file_position as u64,
                             run: None,
-                            task_file: value.1,
+                            task_file: value.task_file,
+                            json_row: value.json_row,
+                            checked_bytes: value.bytes,
                         });
                     }
                 }
@@ -1122,7 +1133,7 @@ impl Check<'_> {
         name: &OsStr,
         stem: &[u8],
         path: &str,
-    ) -> Result<Option<(DocumentContent, Option<super::TaskFile>)>, PreflightError> {
+    ) -> Result<Option<CheckedDocument>, PreflightError> {
         let Some(file) = self.acquire(dir, name, path) else {
             return Ok(None);
         };
@@ -1153,6 +1164,7 @@ impl Check<'_> {
         // silently accept repeated known members of a JSON entity.
         let mut agent_policy = None;
         let len = bytes.len() as u64;
+        let mut json_row = None;
         let (own, value, nodes, view) = if yaml {
             // The structural pass says how large the tree will be; what the decode, the
             // JSON copy, its text and the typed value hold together is admitted from that
@@ -1251,6 +1263,15 @@ impl Check<'_> {
             let Some(shape) = self.json_pass(&bytes, path)? else {
                 return Ok(None);
             };
+            json_row = Some(
+                super::admission::json_row(len, &shape, store == Store::Runs).ok_or_else(|| {
+                    PreflightError::Memory(
+                        self.options
+                            .budget
+                            .overflow(crate::import::memory::Mechanism::Orch),
+                    )
+                })?,
+            );
             let sizes = super::admission::json_document(len, &shape, store == Store::Runs);
             let mut hold = self.admit(path, sizes.map(|(working, _)| working))?;
             let view = hold.split_off(sizes.map_or(0, |(_, kept)| kept));
@@ -1313,10 +1334,12 @@ impl Check<'_> {
             Store::Runs => counts.runs += 1,
             Store::Templates => {}
         }
-        Ok(Some((
-            DocumentContent(value, format!("{:x}", Sha256::digest(&bytes)), nodes, view),
+        Ok(Some(CheckedDocument {
+            content: DocumentContent(value, format!("{:x}", Sha256::digest(&bytes)), nodes, view),
             task_file,
-        )))
+            json_row,
+            bytes: len,
+        }))
     }
 
     fn config(&mut self, orch: &ConfinedDir, present: bool) -> Result<(), PreflightError> {

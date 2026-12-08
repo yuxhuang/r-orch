@@ -235,6 +235,20 @@ pub(super) fn json_document(len: u64, shape: &Shape, run: bool) -> Option<(u64, 
     Some((typed.checked_add(view)?, view))
 }
 
+/// Second-read JSON admission. The source buffer and the decoder's growth scratch
+/// end with the load. The typed row and optional Run bootstrap survive through the
+/// storage receipt. Charge a whole measured tree even for ignored members; a Run's
+/// compatibility decoder additionally rebuilds text before decoding its typed value.
+pub(super) fn json_row(len: u64, shape: &Shape, run: bool) -> Option<(u64, u64)> {
+    let retained = json_tree(shape)?.checked_add(8192)?;
+    let decode = if run {
+        len.checked_mul(5)?.checked_add(json_pass(len)?)?
+    } else {
+        json_growth(shape)?.max(json_pass(len)?)
+    };
+    Some((block(len).checked_mul(2)?.checked_add(decode)?, retained))
+}
+
 /// What reading a `_index.json` of `len` bytes holds, beside those bytes: a box of the
 /// text of each entry (their texts together are at most the document) with the allocator's
 /// header on each, in a vector of fat pointers that doubles; the identities read from

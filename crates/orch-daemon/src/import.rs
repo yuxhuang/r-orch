@@ -1233,19 +1233,6 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
             }
         }
     }
-    if request.dry_run {
-        result.exit_code = 0;
-        result.detail = "dry run; no import batches admitted".into();
-        return result;
-    }
-    if prepared.report.preapproval_requires_confirmation && !request.confirm_preapproval {
-        result.detail = "owner confirmation of preapproval is required: it grants implicit trust to agents; confirm with --yes".into();
-        return result;
-    }
-    if existing.is_some() && !request.resume {
-        result.detail = "existing destination requires --resume; no import batches admitted".into();
-        return result;
-    }
     if prepared.row_count() == 0 {
         result.detail = "bounded caller has no supported rows to import".into();
         return result;
@@ -1299,6 +1286,35 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
             Err(_) => return outcome(2, "cannot admit the storage workers"),
         }
     };
+    // The first row remains live through resume validation. Replay every later load
+    // beside it and the worker envelope in both modes, before destination creation.
+    // This admits the checked document shapes at the same peak as the write loop.
+    for index in 0..prepared.row_count() {
+        let input = prepared.clone();
+        match tokio::task::spawn_blocking(move || input.load_row(index)).await {
+            Ok(Ok(row)) => drop(row),
+            Ok(Err(preflight::PreflightError::Memory(failure))) => {
+                return refuse_memory(result, failure, Phase::PreWrite);
+            }
+            _ => {
+                result.detail = "source changed or load was cancelled before writing".into();
+                return result;
+            }
+        }
+    }
+    if request.dry_run {
+        result.exit_code = 0;
+        result.detail = "dry run; no import batches admitted".into();
+        return result;
+    }
+    if prepared.report.preapproval_requires_confirmation && !request.confirm_preapproval {
+        result.detail = "owner confirmation of preapproval is required: it grants implicit trust to agents; confirm with --yes".into();
+        return result;
+    }
+    if existing.is_some() && !request.resume {
+        result.detail = "existing destination requires --resume; no import batches admitted".into();
+        return result;
+    }
     // Only a successful mkdir or holder publication makes the destination exist.
     // Unknown publication/startup outcomes remain conservatively unfinished; whether a
     // later memory refusal is pre- or post-write is decided by the first table or row
@@ -2655,6 +2671,33 @@ mod native_tests {
         .await;
         assert_eq!(result.exit_code, 0, "{}", result.detail);
         assert!(!has_refusal(&result));
+    }
+
+    #[tokio::test]
+    async fn dry_run_admits_storage_workers_even_without_a_native_json_row() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("tmp")).unwrap();
+        let source = root.path().join("source");
+        let templates = source.join(".orchestry/templates");
+        std::fs::create_dir_all(&templates).unwrap();
+        std::fs::write(templates.join("probe.md"), "synthetic template").unwrap();
+        let mut refusals = Vec::new();
+        for dry in [true, false] {
+            let request = ledger_request(root.path(), &source, Some("402653184"), dry, false);
+            let destination = request.data_dir.clone();
+            let result = run(request).await;
+            assert_eq!(result.exit_code, 2, "{}", result.detail);
+            assert!(!result.unfinished);
+            assert_eq!(result.imported, 0);
+            if let Some(destination) = destination {
+                assert!(!destination.exists());
+            }
+            assert!(!root.path().join("unused").exists());
+            let refusal = refusal_of(&result);
+            assert_eq!(refusal["phase"], "pre_write");
+            refusals.push(refusal);
+        }
+        assert_eq!(refusals[0], refusals[1]);
     }
 
     #[tokio::test]
