@@ -609,11 +609,16 @@ mod work_evidence {
             accounting.push((tasks, work.accounting));
             cold.push((tasks, work.cold));
         }
-        // Compiled once to check and once to stage, whatever the project holds.
-        assert!(linear(&plan, 8, 64), "plan rows (tasks, rows) = {plan:?}");
-        // No committed Task is read back while later Tasks are staged.
+        // Initial validation, first staging and final source validation each
+        // compile a three-row plan. Only the final pass revisits retained rows.
+        assert!(linear(&plan, 9, 0), "plan rows (tasks, rows) = {plan:?}");
         assert!(
-            prefix.iter().all(|&(_, rows)| rows == 0),
+            plan.iter().all(|&(tasks, rows)| rows == 9 * tasks as u64),
+            "plan rows (tasks, rows) = {plan:?}"
+        );
+        assert!(linear(&prefix, 3, 0), "retained rows = {prefix:?}");
+        assert!(
+            prefix.iter().all(|&(tasks, rows)| rows == 3 * tasks as u64),
             "retained rows revisited (tasks, rows) = {prefix:?}"
         );
         // Project accounting and cold observation run once per invocation, not
@@ -638,24 +643,26 @@ mod work_evidence {
             let (outcome, work) = import(root.path(), &guard);
             assert_staged(&outcome, 1);
             // More than one physical transaction is needed at every size, and
-            // none of them compiles the Task again or reads the prefix back.
+            // none of the continuation stages compiles the Task again or reads
+            // the prefix back. Final source validation checks the retained Task.
             assert!(labels > 998);
             assert_eq!((work.accounting, work.cold), (1, 1), "labels={labels}");
             plan.push((labels, work.plan_rows));
             prefix.push((labels, work.prefix_rows));
         }
-        assert!(linear(&plan, 3, 64), "plan rows (labels, rows) = {plan:?}");
-        // Exactly two compiles: the resume check and the first write stage.
-        let rows_per_compile: Vec<_> = plan.iter().map(|&(l, rows)| (l, rows / 2)).collect();
+        assert!(linear(&plan, 3, 9), "plan rows (labels, rows) = {plan:?}");
+        // Three compiles of labels+3 rows: initial validation, first staging and
+        // final source validation. Only the final pass reads the retained rows.
         assert!(
-            plan.iter().all(|&(_, rows)| rows % 2 == 0)
-                && rows_per_compile
-                    .windows(2)
-                    .all(|pair| pair[1].1 - pair[0].1 == (pair[1].0 - pair[0].0) as u64),
+            plan.iter()
+                .all(|&(labels, rows)| rows == 3 * (labels as u64 + 3)),
             "plan rows (labels, rows) = {plan:?}"
         );
+        assert!(linear(&prefix, 1, 3), "retained rows = {prefix:?}");
         assert!(
-            prefix.iter().all(|&(_, rows)| rows == 0),
+            prefix
+                .iter()
+                .all(|&(labels, rows)| rows == labels as u64 + 3),
             "retained rows revisited (labels, rows) = {prefix:?}"
         );
     }
@@ -970,9 +977,17 @@ print(sum(c.execute('SELECT count(*) FROM '+t+w).fetchone()[0] for t,w in tables
         );
         // Each sealed Task is compiled and read back once per pass, whatever
         // else the project holds.
-        assert!(linear(&plan, 16, 64), "plan rows (tasks, rows) = {plan:?}");
+        assert!(linear(&plan, 6, 0), "plan rows (tasks, rows) = {plan:?}");
         assert!(
-            linear(&prefix, 16, 64),
+            plan.iter().all(|&(tasks, rows)| rows == 6 * tasks as u64),
+            "plan rows (tasks, rows) = {plan:?}"
+        );
+        assert!(
+            prefix.iter().all(|&(tasks, rows)| rows == 6 * tasks as u64),
+            "retained rows revisited (tasks, rows) = {prefix:?}"
+        );
+        assert!(
+            linear(&prefix, 6, 0),
             "retained rows revisited (tasks, rows) = {prefix:?}"
         );
         assert!(

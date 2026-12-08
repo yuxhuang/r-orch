@@ -4,6 +4,7 @@ mod connection;
 mod finish;
 pub mod import_integrity;
 mod memory;
+pub(crate) mod statement_cache;
 pub use memory::SqliteMemory;
 mod growth;
 pub(crate) mod heap;
@@ -300,7 +301,7 @@ mod non_task_cursor;
     reason = "Storage composition is being qualified before activation"
 )]
 mod storage;
-pub use storage::{RetainedWrite, SqliteStorage, StorageOptions, WriteAttempt};
+pub use storage::{ImportTaskSession, RetainedWrite, SqliteStorage, StorageOptions, WriteAttempt};
 
 #[cfg(test)]
 mod r142_harness;

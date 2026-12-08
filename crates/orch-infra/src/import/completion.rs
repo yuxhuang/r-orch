@@ -520,7 +520,12 @@ fn read_snapshot(
         // The read snapshot above is closed, so its read mark cannot hold back
         // SQLite's housekeeping. The same guard still excludes every other user.
         if integrity && found.is_some() {
+            let _cache = budget.reserve(
+                super::memory::Mechanism::Orch,
+                crate::sqlite::statement_cache::BYTES,
+            )?;
             let mut snapshot = ImportSnapshot::open_with(destination, true, None)?;
+            crate::sqlite::statement_cache::enable(&snapshot.connection);
             let tx = snapshot.connection.transaction()?;
             verify_transaction(&tx, &snapshot._root, project, budget)?;
         }
@@ -581,6 +586,7 @@ pub struct AdmittedFinishImport {
 /// migrations or writable SQL connection is involved.
 pub(crate) struct ImportSnapshot {
     pub(crate) connection: rusqlite::Connection,
+    _cache: Option<super::memory::Reservation>,
     _root: crate::data_dir::confined::ConfinedDir,
     _heap: Option<crate::sqlite::heap::HeapPolicy>,
     _reservation: Option<super::memory::Reservation>,
@@ -625,6 +631,9 @@ impl ImportSnapshot {
             }
             None => None,
         };
+        let cache = memory
+            .map(crate::sqlite::statement_cache::reserve)
+            .transpose()?;
         let root = ConfinedDir::open(destination)?;
         let stat = fstat(&root)?;
         if stat.st_uid != nix::unistd::geteuid().as_raw() || stat.st_mode & 0o077 != 0 {
@@ -675,8 +684,12 @@ impl ImportSnapshot {
         if memory.is_some() {
             crate::sqlite::heap::HeapPolicy::early_connection(&connection)?;
         }
+        if memory.is_some() {
+            crate::sqlite::statement_cache::enable(&connection);
+        }
         Ok(Self {
             connection,
+            _cache: cache,
             _root: root,
             _heap: heap,
             _reservation: reservation,

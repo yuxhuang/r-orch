@@ -5,6 +5,7 @@ use super::task_format::{
     text::{self, Chunk, Reference, Tag, TextError},
 };
 use crate::blob::{BlobHash, DiskBlobStore, INLINE_TEXT_MAX_BYTES, MAX_BLOB_BYTES};
+use crate::sqlite::statement_cache::CompiledQuery as _;
 use orch_domain::{Agent, Run, Team};
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -3811,7 +3812,7 @@ impl<'a, 'conn> NativeSql<'a, 'conn> {
     }
     // Compiled identifiers only. Keys, locators and payloads are always bound.
     fn rows(&self, query: &str, values: &[SqlValue]) -> NativeResult<Vec<Vec<SqlValue>>> {
-        let mut stmt = self.tx.prepare(query)?;
+        let mut stmt = self.tx.compiled_prepare(query)?;
         let count = stmt.column_count();
         Ok(stmt
             .query_map(rusqlite::params_from_iter(values), |r| {
@@ -3957,7 +3958,7 @@ impl<'a, 'conn> NativeSql<'a, 'conn> {
         after: Option<&OrderKey<'_>>,
         limit: usize,
     ) -> NativeResult<NativePage> {
-        let mut stmt = self.tx.prepare(&format!(
+        let mut stmt = self.tx.compiled_prepare(&format!(
             "SELECT id_form,id FROM {} WHERE project_id=?1",
             family.table()
         ))?;
@@ -4254,7 +4255,7 @@ impl<'a, 'conn> NativeSql<'a, 'conn> {
     fn next_position(&self, family: Family, id: &str) -> NativeResult<u64> {
         let counter: Option<i64> = self
             .tx
-            .query_row(
+            .compiled_row(
                 "SELECT value FROM counters WHERE project_id=?1 AND name=?2",
                 params![self.project, family.counter()],
                 |r| r.get(0),
@@ -4431,7 +4432,7 @@ impl<'a, 'conn> NativeSql<'a, 'conn> {
             let name = Self::allocation_key(&run.task_id, kind);
             let last: Option<i64> = self
                 .tx
-                .query_row(
+                .compiled_row(
                     "SELECT value FROM counters WHERE project_id=?1 AND name=?2",
                     params![self.project, name],
                     |r| r.get(0),

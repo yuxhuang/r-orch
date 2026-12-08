@@ -192,12 +192,27 @@ impl StatePlan {
     pub fn group_for(&self, entity: &Entity) -> Option<usize> {
         self.change_for(entity).map(|change| change.group)
     }
+    #[cfg(test)]
+    pub(crate) fn target_projection_count(next: Option<u64>) -> Option<u64> {
+        TARGET_PROJECTIONS.replace(next)
+    }
+
     pub fn target(&self, original: &Entity) -> Entity {
+        #[cfg(test)]
+        TARGET_PROJECTIONS.set(TARGET_PROJECTIONS.get().map(|count| count + 1));
+        self.target_or_original(original).into_owned()
+    }
+    // Preserved values stay in the selected source row. Changed targets retain
+    // the same owned allocation and mutation as the public owned projection.
+    pub(crate) fn target_or_original<'a>(
+        &self,
+        original: &'a Entity,
+    ) -> std::borrow::Cow<'a, Entity> {
         let Some(change) = self.change_for(original) else {
-            return original.clone();
+            return std::borrow::Cow::Borrowed(original);
         };
         if change.preserve {
-            return original.clone();
+            return std::borrow::Cow::Borrowed(original);
         }
         let mut entity = original.clone();
         match &mut entity {
@@ -219,11 +234,16 @@ impl StatePlan {
             }
             _ => unreachable!("state changes name only Task, Run or Agent"),
         }
-        entity
+        std::borrow::Cow::Owned(entity)
     }
 }
 
 pub(super) fn identity(text: &str) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     Sha256::digest(text.as_bytes()).into()
+}
+
+#[cfg(test)]
+thread_local! {
+    static TARGET_PROJECTIONS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
