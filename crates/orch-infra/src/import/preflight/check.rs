@@ -1007,6 +1007,7 @@ impl Check<'_> {
                             continue;
                         }
                         self.templates.push(super::TemplateSource {
+                            bytes: bytes.len() as u64,
                             name: name.to_owned(),
                             hash: format!("{:x}", Sha256::digest(&bytes)),
                         });

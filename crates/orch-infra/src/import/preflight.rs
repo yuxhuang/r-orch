@@ -213,6 +213,7 @@ struct AttachmentSource {
 }
 
 struct TemplateSource {
+    bytes: u64,
     name: std::ffi::OsString,
     hash: String,
 }
@@ -668,6 +669,37 @@ impl PreparedImport {
 
     pub fn row_count(&self) -> usize {
         self.templates.len() + self.native.len() + self.config_count
+    }
+
+    /// Probe each later load's frozen charge beside the caller's live first row and
+    /// workers, without reading the source again or changing fault/read boundaries.
+    pub fn check_row_admission(&self) -> Result<(), super::memory::MemoryFailure> {
+        use super::memory::Mechanism;
+        let admit = |bytes: Option<u64>| {
+            let bytes = bytes.ok_or_else(|| self.budget.overflow(Mechanism::Orch))?;
+            drop(self.budget.reserve(Mechanism::Orch, bytes)?);
+            Ok(())
+        };
+        for input in &self.templates {
+            admit(admission::template_row(
+                input.bytes,
+                input.name.len(),
+                input.hash.len(),
+            ))?;
+        }
+        for input in &self.native {
+            let total = input
+                .json_row
+                .or_else(|| row_charges(input.checked_bytes))
+                .and_then(|(working, retained)| working.checked_add(retained));
+            admit(total)?;
+        }
+        if let Some(config) = self.config_rows().as_ref() {
+            for row in &config.rows {
+                admit(admission::config_row(row))?;
+            }
+        }
+        Ok(())
     }
 
     /// One descriptor-relative, bounded second read. Never load report paths.
@@ -1458,18 +1490,22 @@ mod allocation_tests {
         // Include duplicate stems and rejected names to preserve the old map semantics.
         value.templates = vec![
             TemplateSource {
+                bytes: 0,
                 name: "b.md".into(),
                 hash: "first".into(),
             },
             TemplateSource {
+                bytes: 0,
                 name: "a.md".into(),
                 hash: "a hash".into(),
             },
             TemplateSource {
+                bytes: 0,
                 name: "b.md".into(),
                 hash: "last".into(),
             },
             TemplateSource {
+                bytes: 0,
                 name: "ignored.txt".into(),
                 hash: "ignored".into(),
             },

@@ -1286,23 +1286,16 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
             Err(_) => return outcome(2, "cannot admit the storage workers"),
         }
     };
-    // The first row remains live through resume validation. Replay every later load
-    // beside it and the worker envelope in both modes, before destination creation.
-    // This admits the checked document shapes at the same peak as the write loop.
-    for index in 0..prepared.row_count() {
-        let input = prepared.clone();
-        match tokio::task::spawn_blocking(move || input.load_row(index)).await {
-            Ok(Ok(row)) => drop(row),
-            Ok(Err(preflight::PreflightError::Memory(failure))) => {
-                return refuse_memory(result, failure, Phase::PreWrite);
-            }
-            _ => {
-                result.detail = "source changed or load was cancelled before writing".into();
-                return result;
-            }
-        }
+    // The first row remains live through resume validation. Probe the same later
+    // load charges beside it and the worker envelope, without extra source reads.
+    if let Err(failure) = prepared.check_row_admission() {
+        // This new pre-open check replaces a load after destination acquisition;
+        // keep the retained prefix's unfinished status on this refusal.
+        result.unfinished = existing.is_some();
+        return refuse_memory(result, failure, Phase::PreWrite);
     }
     if request.dry_run {
+        result.unfinished = false;
         result.exit_code = 0;
         result.detail = "dry run; no import batches admitted".into();
         return result;
@@ -3181,14 +3174,15 @@ mod native_tests {
                 + storage_workers_charge()
                 + headroom)
                 .to_string();
-            let first = run(ledger_request(
-                root.path(),
-                &source,
-                Some(&limit),
-                false,
-                false,
-            ))
-            .await;
+            let first = {
+                // Admission now catches a fixed low selection before writes. Inject
+                // the shortage after writes to keep testing rollback and resume.
+                let _hook = staged(
+                    root.path().join("destination"),
+                    leave_at("validation", headroom),
+                );
+                run(ledger_request(root.path(), &source, None, false, false)).await
+            };
             assert_eq!(first.exit_code, 1, "{}", first.detail);
             assert!(first.unfinished);
             let refusal = refusal_of(&first);
@@ -4791,7 +4785,8 @@ mod native_tests {
         for default_layout in [false, true] {
             let root = tempfile::tempdir().unwrap();
             let source = ledger_source(root.path(), 0);
-            // The task whose envelope the limit below cannot admit leaves a prefix.
+            // Inject a shortage after shared pre-write admission to leave the
+            // unfinished prefix whose data-home protection this test exercises.
             std::fs::remove_file(source.join(".orchestry/runs/run_a.jsonl")).unwrap();
             std::fs::write(
                 source.join(".orchestry/tasks/alpha.yml"),
@@ -4801,17 +4796,16 @@ mod native_tests {
                 ),
             )
             .unwrap();
-            let limit = (preflight::TERMINAL_RESERVE_BYTES
-                + sqlite_charge()
-                + storage_workers_charge()
-                + 22_000_000u64)
-                .to_string();
             let home = root.path().join("home");
             populate_home(&home, 0o700);
-            let mut first =
-                home_request(root.path(), &source, &home, default_layout, (false, false));
-            first.memory_limit = Some(limit);
-            let first = run(first).await;
+            let first = home_request(root.path(), &source, &home, default_layout, (false, false));
+            let dest = first.data_dir.clone().unwrap_or_else(|| {
+                home.join(paths::default_name(&source.canonicalize().unwrap()).unwrap())
+            });
+            let first = {
+                let _hook = staged(dest, leave_at("validation", 22_000_000));
+                run(first).await
+            };
             assert_eq!(first.exit_code, 1, "{default_layout}: {}", first.detail);
             assert!(first.unfinished);
 
