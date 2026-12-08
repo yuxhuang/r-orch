@@ -64,16 +64,60 @@ int fsync(int fd) {
     return next_fsync(fd);
 }
 
+// fcntl() takes a third argument whose type depends on the command, and a variadic
+// argument may only be read with the type the caller passed. Commands that take no
+// argument (F_GETFL, F_GETFD, ...) must not read one at all, integer commands (F_SETFL,
+// F_SETFD, F_DUPFD, ...) are read and forwarded as int, and every other command takes
+// a pointer (struct flock, struct f_owner_ex, uint64_t hints) and is forwarded as one.
+static int fcntl_takes_no_argument(int cmd) {
+    switch (cmd) {
+    case F_GETFD:
+    case F_GETFL:
+    case F_GETOWN:
+    case F_GETSIG:
+    case F_GETLEASE:
+    case F_GETPIPE_SZ:
+    case F_GET_SEALS:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static int fcntl_takes_int(int cmd) {
+    switch (cmd) {
+    case F_DUPFD:
+    case F_DUPFD_CLOEXEC:
+    case F_SETFD:
+    case F_SETFL:
+    case F_SETOWN:
+    case F_SETSIG:
+    case F_SETLEASE:
+    case F_NOTIFY:
+    case F_SETPIPE_SZ:
+    case F_ADD_SEALS:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
 int fcntl(int fd, int cmd, ...) {
+    if (fcntl_takes_no_argument(cmd)) return next_fcntl(fd, cmd);
     va_list args;
     va_start(args, cmd);
-    long arg = va_arg(args, long);
-    va_end(args);
-    if (cmd == F_SETFL && (arg & O_NOATIME) && getenv("IMPORT_FAULT_NOATIME")) {
-        hit('n');
-        errno = EPERM;
-        return -1;
+    if (fcntl_takes_int(cmd)) {
+        int arg = va_arg(args, int);
+        va_end(args);
+        if (cmd == F_SETFL && (arg & O_NOATIME) && getenv("IMPORT_FAULT_NOATIME")) {
+            hit('n');
+            errno = EPERM;
+            return -1;
+        }
+        return next_fcntl(fd, cmd, arg);
     }
+    void *arg = va_arg(args, void *);
+    va_end(args);
     return next_fcntl(fd, cmd, arg);
 }
 
