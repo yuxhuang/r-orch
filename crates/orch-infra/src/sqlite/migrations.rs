@@ -2,6 +2,7 @@
 use super::{ConnectionHandle, ConnectionRole, Result, SqliteError, Synchronous};
 use crate::data_dir::DataDir;
 use crate::data_dir::confined::{ConfinedDir, FileAccess};
+use crate::import::memory::{Budget, Mechanism, MemoryFailure, Reservation};
 use rusqlite::{
     Connection, OpenFlags,
     backup::{Backup, StepResult},
@@ -51,25 +52,69 @@ fn capacity_bytes(blocks: impl Into<u64>, block: u64) -> u64 {
     blocks.into().saturating_mul(block)
 }
 
+/// The migrations this binary ships, in version order. `migrate` applies exactly
+/// these, so a caller predicting the startup charge shares the same list.
+pub const SHIPPED_STEPS: [&str; SCHEMA_VERSION] = [
+    INITIAL_SCHEMA,
+    ATTENTION_FACTS,
+    TASK_FORMAT,
+    AGENT_TEAM_RUN,
+    CONTEXT_CONFIG_TEMPLATE_GOAL,
+    MESSAGE_FORMAT,
+    RETRY_OCCURRENCES,
+    RESTART_SESSIONS,
+    PEER_RESERVATIONS,
+    IMPORT_POSITION_INDEXES,
+];
+
+/// Bytes `apply_migrations` holds while it runs `steps`, or `None` when the
+/// checked arithmetic overflows. Shipped SQL text, formatted scripts and
+/// hook-owned clones coexist. Add vectors/ledger, bounded manifest readback, hash
+/// stack and three directory iterator buffers used by cleanup. No source-dependent
+/// catalogue is owned. Pure: reads no destination and allocates nothing.
+pub fn startup_working_bytes(steps: &[&str]) -> Option<u64> {
+    working_bytes(steps.iter().map(|sql| sql.len() as u64))
+}
+
+fn working_bytes(lengths: impl IntoIterator<Item = u64>) -> Option<u64> {
+    let mut bytes = 65536u64 + 8192 + 3 * 32768;
+    for length in lengths {
+        let item = length
+            .checked_add(256)
+            .and_then(|n| n.checked_mul(4))
+            .and_then(|n| {
+                n.checked_add(
+                    2 * std::mem::size_of::<rusqlite_migration::M<'_>>() as u64
+                        + 4 * std::mem::size_of::<i64>() as u64,
+                )
+            })?;
+        bytes = bytes.checked_add(item)?;
+    }
+    Some(bytes)
+}
+
+/// Charge `startup_working_bytes(steps)` to `budget` under the `Orch` mechanism.
+/// Overflow is recorded on the ledger like any other checked-arithmetic failure.
+/// The charge lasts until the returned guard drops: `apply_migrations` holds it
+/// for the whole migration, a prediction drops it after the probe.
+pub fn reserve_startup_working(
+    budget: &Budget,
+    steps: &[&str],
+) -> std::result::Result<Reservation, MemoryFailure> {
+    reserve_working(budget, startup_working_bytes(steps))
+}
+
+fn reserve_working(
+    budget: &Budget,
+    bytes: Option<u64>,
+) -> std::result::Result<Reservation, MemoryFailure> {
+    let bytes = bytes.ok_or_else(|| budget.overflow(Mechanism::Orch))?;
+    budget.reserve(Mechanism::Orch, bytes)
+}
+
 pub fn migrate(data: &DataDir, conn: &mut ConnectionHandle<'_>) -> Result<()> {
     conn.ensure_directory(data)?;
-    apply_migrations(
-        data,
-        conn,
-        &[
-            INITIAL_SCHEMA,
-            ATTENTION_FACTS,
-            TASK_FORMAT,
-            AGENT_TEAM_RUN,
-            CONTEXT_CONFIG_TEMPLATE_GOAL,
-            MESSAGE_FORMAT,
-            RETRY_OCCURRENCES,
-            RESTART_SESSIONS,
-            PEER_RESERVATIONS,
-            IMPORT_POSITION_INDEXES,
-        ],
-        DiskSpace::read(data)?,
-    )
+    apply_migrations(data, conn, &SHIPPED_STEPS, DiskSpace::read(data)?)
 }
 
 /// A migration set is trusted SQL shipped with the binary, never request input.
@@ -83,34 +128,7 @@ pub fn apply_migrations(
 ) -> Result<()> {
     conn.ensure_directory(data)?;
     let memory = conn.memory().clone();
-    // Shipped SQL text, formatted scripts and hook-owned clones coexist. Add
-    // vectors/ledger, bounded manifest readback, hash stack and three directory
-    // iterator buffers used by cleanup. No source-dependent catalogue is owned.
-    let mut bytes = 65536u64 + 8192 + 3 * 32768;
-    for sql in steps {
-        let item = (sql.len() as u64)
-            .checked_add(256)
-            .and_then(|n| n.checked_mul(4))
-            .and_then(|n| {
-                n.checked_add(
-                    2 * std::mem::size_of::<rusqlite_migration::M<'_>>() as u64
-                        + 4 * std::mem::size_of::<i64>() as u64,
-                )
-            })
-            .ok_or_else(|| {
-                memory
-                    .budget()
-                    .overflow(crate::import::memory::Mechanism::Orch)
-            })?;
-        bytes = bytes.checked_add(item).ok_or_else(|| {
-            memory
-                .budget()
-                .overflow(crate::import::memory::Mechanism::Orch)
-        })?;
-    }
-    let _working = memory
-        .budget()
-        .reserve(crate::import::memory::Mechanism::Orch, bytes)?;
+    let _working = reserve_startup_working(memory.budget(), steps)?;
     let result = apply_migrations_inner(data, conn.for_migration(), steps, space, &memory);
     if let Err(error) = &result {
         memory.observe(error);
@@ -1307,5 +1325,151 @@ mod integrity_diagnostic_tests {
                 "{sql}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod startup_accounting_tests {
+    use super::*;
+    use crate::import::memory::MemoryLimit;
+
+    const FIXED: u64 = 65536 + 8192 + 3 * 32768;
+    fn per_step(length: u64) -> u64 {
+        4 * (length + 256) + 2 * std::mem::size_of::<M<'_>>() as u64 + 4 * 8
+    }
+
+    #[test]
+    fn the_shipped_list_is_every_numbered_step_in_order() {
+        assert_eq!(SHIPPED_STEPS.len(), SCHEMA_VERSION);
+        assert_eq!(SHIPPED_STEPS[0], INITIAL_SCHEMA);
+        assert_eq!(SHIPPED_STEPS[SCHEMA_VERSION - 1], IMPORT_POSITION_INDEXES);
+        assert_eq!(SHIPPED_STEPS[2], TASK_FORMAT);
+    }
+
+    #[test]
+    fn the_charge_is_the_fixed_part_plus_four_copies_and_overhead_of_each_step() {
+        assert_eq!(startup_working_bytes(&[]), Some(FIXED));
+        assert_eq!(
+            startup_working_bytes(&["", "abc"]),
+            Some(FIXED + per_step(0) + per_step(3))
+        );
+        let shipped: u64 = SHIPPED_STEPS.iter().map(|s| per_step(s.len() as u64)).sum();
+        assert_eq!(startup_working_bytes(&SHIPPED_STEPS), Some(FIXED + shipped));
+        // Every term counts: one more byte of SQL costs exactly four.
+        assert_eq!(
+            startup_working_bytes(&["ab"]).unwrap() - startup_working_bytes(&["a"]).unwrap(),
+            4
+        );
+    }
+
+    #[test]
+    fn checked_arithmetic_overflows_in_each_term() {
+        // length + 256
+        assert_eq!(working_bytes([u64::MAX - 255]), None);
+        // (length + 256) * 4
+        assert_eq!(working_bytes([u64::MAX / 4]), None);
+        // the per-step overhead, added to a product that itself fits
+        let product_fits = u64::MAX / 4 - 256;
+        assert_eq!(working_bytes([product_fits]), None);
+        // the running total: one such step fits, two do not
+        let half = u64::MAX / 8;
+        assert!(working_bytes([half]).is_some());
+        assert_eq!(working_bytes([half, half]), None);
+        // just inside the range stays exact
+        assert_eq!(working_bytes([0, 0]), Some(FIXED + 2 * per_step(0)));
+    }
+
+    #[test]
+    fn a_reservation_charges_the_orch_ledger_exactly_and_releases_on_drop() {
+        let limit = MemoryLimit::DEFAULT;
+        let budget = Budget::new(limit);
+        let bytes = startup_working_bytes(&SHIPPED_STEPS).unwrap();
+        let held = reserve_startup_working(&budget, &SHIPPED_STEPS).unwrap();
+        assert_eq!(held.bytes(), bytes);
+        assert_eq!(budget.remaining().unwrap(), limit.bytes() - bytes);
+        drop(held);
+        assert_eq!(budget.remaining().unwrap(), limit.bytes());
+        assert!(budget.failure().is_none());
+    }
+
+    #[test]
+    fn the_boundary_admits_the_charge_and_one_byte_less_room_refuses_it() {
+        let bytes = startup_working_bytes(&SHIPPED_STEPS).unwrap();
+        let limit: MemoryLimit = bytes.to_string().parse().unwrap();
+        let exact = Budget::new(limit);
+        assert!(reserve_startup_working(&exact, &SHIPPED_STEPS).is_ok());
+        let short: MemoryLimit = (bytes - 1).to_string().parse().unwrap();
+        let budget = Budget::new(short);
+        let failure = reserve_startup_working(&budget, &SHIPPED_STEPS).unwrap_err();
+        assert_eq!(
+            failure,
+            MemoryFailure {
+                limit: bytes - 1,
+                observed: Some(bytes),
+                mechanism: Mechanism::Orch,
+            }
+        );
+        assert_eq!(budget.failure(), Some(failure));
+        assert_eq!(
+            budget.remaining().unwrap(),
+            bytes - 1,
+            "a refusal holds nothing"
+        );
+    }
+
+    #[test]
+    fn an_overflow_is_recorded_without_a_byte_count_and_charges_nothing() {
+        let budget = Budget::new(MemoryLimit::DEFAULT);
+        let failure = reserve_working(&budget, None).unwrap_err();
+        assert_eq!(
+            failure,
+            MemoryFailure {
+                limit: MemoryLimit::DEFAULT.bytes(),
+                observed: None,
+                mechanism: Mechanism::Orch,
+            }
+        );
+        assert_eq!(budget.failure(), Some(failure));
+        assert_eq!(budget.remaining().unwrap(), MemoryLimit::DEFAULT.bytes());
+    }
+
+    #[test]
+    fn apply_migrations_holds_the_same_charge_before_any_destination_write() {
+        use crate::sqlite::{SqliteMemory, open_connection_with_memory, test_data};
+        let (_temp, data) = test_data();
+        let budget = Budget::new(MemoryLimit::DEFAULT);
+        let memory = SqliteMemory::new(budget.clone()).unwrap();
+        let mut conn = open_connection_with_memory(
+            &data,
+            ConnectionRole::Writer,
+            Synchronous::Normal,
+            &memory,
+        )
+        .unwrap();
+        let bytes = startup_working_bytes(&SHIPPED_STEPS).unwrap();
+        // Leave one byte less than the predicted charge.
+        let filler = budget
+            .reserve(Mechanism::Fixed, budget.remaining().unwrap() - (bytes - 1))
+            .unwrap();
+        let plenty = DiskSpace {
+            available: 100 << 30,
+            total: 200 << 30,
+        };
+        let error = apply_migrations(&data, &mut conn, &SHIPPED_STEPS, plenty).unwrap_err();
+        match error {
+            SqliteError::Memory(failure) => {
+                assert_eq!(failure.mechanism, Mechanism::Orch);
+                assert_eq!(failure.observed, Some(failure.limit + 1));
+            }
+            other => panic!("expected the startup charge to be refused, got {other:?}"),
+        }
+        assert!(!memory.destination_written());
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 0, "nothing migrated");
+        drop(filler);
+        apply_migrations(&data, &mut conn, &SHIPPED_STEPS, plenty).unwrap();
+        assert!(memory.destination_written());
     }
 }
