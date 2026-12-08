@@ -128,8 +128,8 @@ RSS in release tests on the supported Linux image. The delegated decision record
 freeze v3, with measured peak RSS reported as 23.5 MB. That result belongs to that freeze and its release
 tests; it is not a result on this documentation head, R1 or an untested successor. Keep the argument,
 shared-budget enforcement, lower-limit tests and default-limit Linux matrix specified under
-"Escalation 26". F7′ is a design aid, not an acceptance gate: inability to affirm E26 on paper holds neither
-E26 nor B. The distinct frozen-input, review, envelope and signed-execution requirements for B remain.
+"Escalation 26", as amended for issue 680 by "Escalation 104" below. F7′ is a design aid, not an
+acceptance gate: inability to affirm E26 on paper holds neither E26 nor B. The distinct frozen-input, review, envelope and signed-execution requirements for B remain.
 
 ### E45: revision 3 policy signed, executable admission excluded
 
@@ -8816,7 +8816,7 @@ constitute evidence that the pending qualification matrix passed.
 
 For the previously measured case A, the parent reported dry-run success and then refused the full import after writes began. E77 conditionally accepts the earlier refusal in that case: “dry run and import now refuse together, before writes, when the selected memory limit cannot hold the import”. At other measured limits both versions can still report dry-run success and refuse the full import after writes begin. The composed candidate still needs compatibility verification.
 
-An import within about 6 MiB of the selected limit, including the default 1 GiB, may now need a larger `--memory-limit-bytes` than the previous importer. Resume with a larger limit if the importer refuses. The allowance is bounded by the actual live size of the config rows plus the retained state plan. The selected limit, source ceilings and live-byte accounting still apply. Earlier release of those allocations is tracked separately in [issue #660](https://github.com/yuxhuang/r-orch/issues/660).
+An import within about 6 MiB of the selected limit, including the default 1 GiB, may now need a larger `--memory-limit-bytes` than the previous importer. For a selected-budget refusal, resume with a larger limit; the fixed-heap Task-identity refusal of escalation 104 cannot be removed by raising that limit. The allowance is bounded by the actual live size of the config rows plus the retained state plan. The selected limit, source ceilings and live-byte accounting still apply. Earlier release of those allocations is tracked separately in [issue #660](https://github.com/yuxhuang/r-orch/issues/660).
 
 **Memory-refusal JSON.** Use the stable `rule` value `memory_budget` for refusal of the selected
 shared budget, in dry run, native import/resume and export import, including before any source item exists.
@@ -8830,9 +8830,12 @@ wrap it or label the selected limit as observed usage. Include `mechanism`, one 
 or `post_write`, relative to the first destination table/row write of this invocation. `path` is the
 escaped, bounded project-relative source path only when one item is implicated; otherwise it is the
 empty string, including fixed costs before any source item, aggregate metadata or process-wide heap
-refusal. The empty string is a process-level sentinel, never an absolute path or an invented filename.
+refusal. Escalation 104 adds a source-specific fixed-heap refusal whose `observed` is a saturating lower
+bound, not an allocation measurement, and whose path names the first offending Run in import order.
+The empty string is a process-level sentinel, never an absolute path or an invented filename.
 For an export this resource rule also overrides the ordinary task-id path convention when no task is
-implicated. Existing source/schema checks and their diagnostic ordering are unchanged.
+implicated. Existing source/schema checks keep their ordering except for the explicitly signed
+escalation-104 precedence below.
 
 Reserve bounded reporting/cleanup capacity before admitting work; stream diagnostics without collecting
 an unbounded list or rereading input. Keep the existing first-1,000/count-of-rest bound, escape and bound
@@ -8885,12 +8888,14 @@ source authentication, schema admission, diagnostic ordering, source passes or a
 
 **Linux qualification, not a universal launch proof.** Retire the universal pre-main/startup and per-glibc
 paper-proof requirements. Do not claim a bound on foreign code before orch controls execution or on every
-host library build. On one frozen implementation, measure the existing 18-case release matrix on the
-supported Linux image at the default: three repetitions × two fixture families × dry run, fresh write and
-retained resume. Record image identity, commit/tree, argument/default, peak whole-process RSS in bytes,
-elapsed time, exit status and successful completion for each run. Require RSS at most 1,073,741,824 bytes
-and the existing 30 s limit, except successful writing import and retained resume of the signed 48-key
-fixture have 60 s under escalation 16. Verify a nonempty unfinished prefix before every resume. Include
+host library build. On one frozen implementation, measure the release matrix on the supported Linux
+image at the default: originally three repetitions × two fixture families × dry run, fresh write and
+retained resume (18 cases); escalation 104 amends this to 30 cases for issue 680. Record image identity, commit/tree, argument/default, peak whole-process RSS in bytes,
+elapsed time, exit status and the required success or signed refusal for each run. Require RSS at most
+1,073,741,824 bytes and the existing 30 s limit, except successful writing import and retained resume of the signed 48-key
+fixture have 60 s under escalation 16. Verify a nonempty unfinished prefix before every scored genuine
+resume; escalation 104 distinguishes refusal attempts and retained-prefix refusal witnesses from
+successful resumes. Include
 successful ordinary 4,063-frame replay and 4,216-frame resume at the default. Partial-stage exit 1 proves
 neither ordinary completion nor the scored matrix. Keep the hostile-source/export cases and large-project/
 large-export measurements required by R116; no fixture or timing obligation is waived.
@@ -8919,6 +8924,124 @@ requires its own applicable evidence.
 Require the reviewed contract, scoped implementation, independent code/security dispositions and measured
 results before qualification. All other acceptance and publication holds remain; any policy beyond this
 ruling returns to the supervisor.
+
+### Escalation 104: fixed-heap Task-identity refusal (2026-12-08)
+
+**Signed contract; integrated qualification pending.** The owner selected option 1 (A-broad),
+OC-A1–OC-A6 of design v2 §§7–10, on 2026-12-08. The signed T0 rule below supersedes the original
+long-Task success expectations and the general retry advice only where stated. This is the contract
+for the issue-680 candidate integrated with the landed issue-541 documentation reconciliation (#683);
+it is not a claim that the candidate has landed or that T21 is accepted. Historical E26 results stay
+10 passed, 1 failed and 7 unexecuted on the predecessor tree `c5b93443`, binary `3d509ef5`.
+The amended matrix, S O1–O4 execution conditions and same-tree checks remain pending.
+
+**Exact boundary and scope (OC-A1/OC-A2).** Let L be the decoded UTF-8 byte length of a Run's
+`task_id`, captured only after successful decode, own-ID validation and hash retention. It is not
+code-point count, JSON/file size, a digest or the Run ID. Refuse **L ≥ 12,237,332 bytes**.
+L = 12,237,331 is admitted by this check only: successful import is not promised below the boundary.
+The gate examines authenticated source facts, selects the offending Run with the smallest planned
+`ImportRun.position`, and neither reads additional source bytes nor reserves ledger bytes.
+
+The first-key heap bound applies to fresh keys and unfinished prefixes created entirely under the
+same importer policy. The source-only rule also deliberately refuses native-created and other
+out-of-policy retained states, including growing-key updates, same-size updates and matched skips
+that might otherwise be feasible. This is an owner-signed policy refusal on those states, not a proof
+that every update or replay needs the fresh-key allocation. Completed-destination replay and pointer
+repair take an earlier branch and never reach this gate. A T23 export/re-import path that reuses this
+offline importer would refuse such long Task IDs; its compatibility disposition remains with T23.
+
+**Arithmetic and budgets.** Preserve the default 1 GiB (1,073,741,824-byte) selected shared ledger,
+128 MiB (134,217,728-byte) maximum SQLite heap, 192 MiB log allowance, spill off, and all existing
+source ceilings and accounting. Raising the selected limit cannot raise that heap maximum. Schema,
+allocation-key bytes, migrations and dependencies do not change. The exact allocation-key length is
+`15 + UTF-8 byte length(kind) + 2 × L`. Use widened `u128` arithmetic: compare `11 × L + 92` with
+`134,217,728 + 393,006` before subtracting slack. On refusal, `observed` is the positive lower bound
+`11 × L + 92 − 393,006`, saturated to `u64::MAX` on conversion. At L = 12,237,332 it is
+134,217,738; at the original fixture's L = 12,582,913 it is 138,019,129. Tiny lengths (0, 1,
+35,719, 35,720) must neither wrap nor panic; `u64::MAX` is a helper-only vector with no string allocation.
+Neither this lower bound nor admission below it is a measured whole-process RSS result.
+
+**Placement and precedence (OC-A3).** G20b follows successful G20 prediction/ledger probes and precedes
+G21's dry-run return. Earlier refusals retain precedence: owner/limit checks, completed destination,
+schema and pointer checks; source preflight and ledger failures; listener/owner guards; own-ID,
+malformed/duplicate-member and source-confirmation refusals; cancellation; heap/log charge; G11 retained
+baseline change; zero rows, legacy/state source change and row-0 hash mismatch; and G16–G20 ledger probes.
+A too-low selected limit therefore refuses first with the existing selected-budget diagnostic.
+
+For an offending source, G20b takes precedence over preapproval confirmation (G22), an unfinished
+existing destination without `--resume` (G23), data-home privacy (G24), destination creation (G25),
+disk floor/startup/migration (G26), native manifest/event/attachment/Task/state prefix checks (G27),
+row validation (G28), and post-write failures (G29). G28 includes missing/negative/behind position,
+run-number and attempt counters, corrupt epoch, changed entity/import provenance or Run metadata,
+a native Run without provenance, position conflict and invalid Run bootstrap. These later errors are
+masked, not accepted or repaired: no row is written. A later-row source hash change is likewise
+unreached; the next invocation authenticates the changed source again.
+
+**Outcome and diagnostic (OC-A4/OC-A5).** Dry and write modes reach G20b with identical facts.
+Both exit 2 with `imported = 0`, `mechanism = sqlite_heap`, `phase = pre_write`, the selected ledger
+`limit`, and decimal byte-string `observed` as defined above. The escaped, bounded path names the
+first offending Run (`.orchestry/runs/<file name>`). For a fresh destination, `unfinished = false`
+and no destination is created. For a retained unfinished destination, `unfinished = true` and its
+rows and progress marker remain logically identical. The inherited G11 baseline open may have
+file-level effects; logical equality does not assert identical database/WAL file hashes.
+The fixed detail is:
+
+> SQLite heap cannot hold a Run's first Task-identity key write: observed is a lower bound on the bytes it needs (not a measurement), and the SQLite heap is fixed at 134217728 bytes whatever --memory-limit-bytes; nothing was changed
+
+For `sqlite_heap` exhaustion at `post_write`, exit 1/unfinished and rollback rules remain. Replace the
+generic suggestion to resume with a larger limit with:
+
+> SQLite heap exhausted after writes began; import unfinished. The SQLite heap is at most 134217728 bytes whatever --memory-limit-bytes, so a larger limit helps only when the selected limit left the heap below that cap
+
+Other mechanisms retain their existing text. A cap-pin test must observe 134,217,728 bytes from a
+fresh default budget, not merely compare two duplicated diagnostic constants.
+
+**Amended E26 matrix (OC-A6).** Require all 30 cases at the default on one exact integrated Linux
+head/tree. Preserve per-case image, binary identity, arguments/default, peak whole-process RSS in bytes,
+elapsed time, exit, reports, source identity and destination state. The 1 GiB RSS ceiling and existing
+30 s limit remain, with only escalation 16's 60 s allowance for successful writing import and retained
+resume of the signed 48-key fixture.
+
+| Cases | Required outcome |
+|---|---|
+| Original 1–3: opaque dry × 3 | Exit 0, no destination |
+| Original 4–6: opaque write × 3 | Exit 0, 48 rows, complete |
+| Original 7–9: opaque interrupted resume × 3 | Prove a genuine nonempty unfinished prefix, then exit 0 and complete |
+| Original 10–12: long-Task dry × 3 | Exit 2, fixed-heap pre-write refusal, `observed = "138019129"`, first Run path, no destination, `unfinished = false`, source bytes unchanged |
+| Original 13–15: long-Task write × 3 | Same refusal and preservation as 10–12 |
+| Original 16–18: long-Task interrupted/resume attempts × 3 | Prefix attempt refuses before writing; destination absent. `--resume` also refuses as 13–15. These are refusals, with no resume credit |
+| RW-1–3: cross-binary retained-prefix refusal witnesses | Construct genuine prefixes under the retained frozen binary; amended dry-resume and write-resume both exit 2, `unfinished = true`, `imported = 0`, same path, and logical prefix equality |
+| AT-1–9: admissible Task dry/write/interrupted resume × 3 each | Dry exits 0 without destination; write completes 48 rows; three resumes prove a nonempty unfinished prefix and then complete |
+
+RW uses the original 48 long-Task Run files byte-for-byte plus differing counts of short-ID admissible
+Runs (ASCII and multibyte, at most 255 bytes). Verify admissible positions precede every long Run from
+committed positions or the frozen binary's order report. The retained frozen binary `3d509ef5` must
+exit 1 with `sqlite_heap`/`post_write` after committing those admissible rows on the same mixed source.
+Before and after each amended refusal compare logical dumps of runs, details, entity/blob references,
+blobs, manifests, counters/maxima, task epochs and the progress marker. Record database/WAL hashes as
+observed, without requiring equality. A schema refusal fails this witness; changing the source between
+invocations does not construct it. RW proves in-policy prefix preservation, not out-of-policy behavior.
+
+AT is deterministic synthetic data: 48 Runs, 2 Task IDs × 24, with IDs `"é" × 32,768 + "0"`
+(65,537 UTF-8 bytes; 32,769 code points) and `"é" × 499,999 + "00"` (1,000,000 UTF-8 bytes).
+Use the opaque fixture's SIGKILL interruption rule. **Six genuine resumes means three opaque plus
+three AT successes. RW refusals and zero-row markers earn no resume credit.**
+
+All inherited checks remain: four fixed successes/six refusals; all 27 issue-146 outcomes (8/19);
+issue 271; the 12 MiB Run; full family; compatibility (19 passed, 1 ignored as the inherited target,
+not a new run); ordinary 4,063-frame replay and 4,216-frame resume; and green same-tree fast.
+Execute design-v2 TV-1–12, especially TV-7 paired precedence (including retained counter, epoch and
+provenance damage), TV-8 out-of-policy manifest/key states labelled as policy tests, and TV-11 native
+`bind_claim` continuity on an AT import (same counter/epoch rows, next = last + 1). Pin allocation-key
+lengths/forms, literal versus indirect IDs, UTF-8 boundaries, tiny/overflow values and report parity.
+TV-9's 10,000,000-byte gray-zone input is admitted by the gate: accept success or a clean
+`sqlite_heap`/`post_write` refusal with zero committed rows of that Run and the revised text.
+
+S O1–O4 remain execution conditions: acknowledge the broad retained-state policy and T23 impact;
+prove safe arithmetic/boundaries; prove ordering, diagnostic and dry/write/prefix preservation; and
+provide the separate cross-binary refusal witnesses and genuine AT resumes. No static document change
+supplies those results. Product qualification, publication freeze, independent code/security dispositions,
+actual-merge Linux CI, live-copy authorization, activation and release acceptance remain separate.
 
 ### Escalation 29: destination blob observation during recovery (2026-12-02)
 

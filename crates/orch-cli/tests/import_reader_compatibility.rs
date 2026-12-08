@@ -1183,3 +1183,201 @@ fn assert_destination_eq(
     }
     assert_eq!(actual, expected, "destination files or metadata changed");
 }
+
+// SQL mutations deliberately manufacture out-of-policy destinations. They are
+// policy witnesses, not evidence that an in-policy import can create long keys.
+fn e104_sql(root: &Path, script: &str) -> Value {
+    let name = orch_infra::data_dir::paths::default_name(&root.join("source")).unwrap();
+    let output = Command::new("/usr/bin/python3")
+        .env_clear()
+        .args(["-I", "-c", script])
+        .arg(root.join("data").join(name).join("orch.db"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn e104_retained_row_damage_yields_to_the_source_gate_without_writes() {
+    for damage in [
+        "DELETE FROM counters WHERE name LIKE 'claimed_run:run_no:%'",
+        "UPDATE counters SET value=-1 WHERE name LIKE 'claimed_run:run_no:%'",
+        "UPDATE counters SET value=0 WHERE name LIKE 'claimed_run:run_no:%'",
+        "DELETE FROM counters WHERE name='position:run'",
+        "UPDATE counters SET value=-1 WHERE name='position:run'",
+        "UPDATE counters SET value=0 WHERE name='position:run'",
+        "DELETE FROM counters WHERE name LIKE 'claimed_run:attempt_no:%'",
+        "UPDATE counters SET value=-1 WHERE name LIKE 'claimed_run:attempt_no:%'",
+        "UPDATE counters SET value=0 WHERE name LIKE 'claimed_run:attempt_no:%'",
+        "UPDATE task_epochs SET next_epoch=0",
+        "UPDATE import_manifest SET source_sha256=printf('%064d',0) WHERE entity='run'",
+        "DELETE FROM import_manifest WHERE entity='run'",
+        "UPDATE runs SET position=99",
+        "UPDATE runs SET run_no=99",
+    ] {
+        let root = fixture();
+        put(root.path(), "runs/run_a.json", task_run("run_a", "short"));
+        unfinished(root.path(), &[]);
+        let script = format!(
+            "import sqlite3,sys,json\nc=sqlite3.connect(sys.argv[1]);c.executescript({damage:?});assert c.total_changes>0, 'damage must affect retained rows';c.commit();print('null')"
+        );
+        e104_sql(root.path(), &script);
+        put(
+            root.path(),
+            "runs/run_long.json",
+            task_run("run_long", &"x".repeat(E104_LONG_TASK)),
+        );
+        let before = destination_snapshot(&root.path().join("data"));
+        for args in [&["--resume", "--dry-run"][..], &["--resume"][..]] {
+            let result = run(root.path(), args, 2);
+            assert_fixed_heap_refusal(&result, true, ".orchestry/runs/run_long.json", "138019129");
+            assert_destination_eq(
+                destination_snapshot(&root.path().join("data")),
+                &before,
+                &root.path().join("data"),
+            );
+        }
+    }
+}
+
+#[test]
+fn e104_out_of_policy_long_keys_are_refused_even_when_the_keys_already_exist() {
+    let root = fixture();
+    put(root.path(), "runs/run_a.json", task_run("run_a", "short"));
+    unfinished(root.path(), &[]);
+    e104_sql(
+        root.path(),
+        r#"
+import sqlite3,sys
+c=sqlite3.connect(sys.argv[1]);p=c.execute('SELECT project_id FROM runs').fetchone()[0]
+t='x'*12582913
+for k in ['run_no','attempt_no']:
+ c.execute('INSERT INTO counters(project_id,name,value) VALUES(?,?,?)',(p,'claimed_run:'+k+':1:'+t.encode().hex(),1))
+c.execute('INSERT INTO task_epochs(project_id,task_id,next_epoch) VALUES(?,?,?)',(p,t,2))
+c.commit()
+assert c.execute('SELECT max(length(name)) FROM counters').fetchone()[0]>25000000
+assert c.execute('SELECT count(*) FROM import_manifest').fetchone()[0]>0
+print('null')
+"#,
+    );
+    put(
+        root.path(),
+        "runs/run_long.json",
+        task_run("run_long", &"x".repeat(E104_LONG_TASK)),
+    );
+    let before = destination_snapshot(&root.path().join("data"));
+    for args in [&["--resume", "--dry-run"][..], &["--resume"][..]] {
+        let result = run(root.path(), args, 2);
+        assert_fixed_heap_refusal(&result, true, ".orchestry/runs/run_long.json", "138019129");
+        assert_destination_eq(
+            destination_snapshot(&root.path().join("data")),
+            &before,
+            &root.path().join("data"),
+        );
+    }
+}
+
+#[test]
+fn e104_admissible_task_import_continues_the_same_keys_through_bind_claim() {
+    use orch_core::store::leases::ClaimedRunOutcome;
+    use orch_core::store::{Caller, Lane, Principal, StorageExt};
+    use orch_infra::data_dir::{DataDir, Holder, LockKind};
+    use orch_infra::sqlite::{SqliteStorage, StorageOptions};
+    let root = fixture();
+    let tasks = [
+        format!("{}0", "é".repeat(32_768)),
+        format!("{}00", "é".repeat(499_999)),
+    ];
+    for n in 0..48 {
+        let id = format!("run_{n:03}");
+        put(
+            root.path(),
+            &format!("runs/{id}.json"),
+            task_run(&id, &tasks[n % 2]),
+        );
+    }
+    run(root.path(), &[], 0);
+    // Every source Run has attempt=1. Run ordinals and epochs advance per Task,
+    // while the imported attempt watermark is the maximum source attempt.
+    let imported = e104_sql(
+        root.path(),
+        r#"
+import sqlite3,sys,json
+c=sqlite3.connect(sys.argv[1])
+assert c.execute('SELECT count(*) FROM runs').fetchone()[0]==48
+assert c.execute('SELECT min(next_epoch),max(next_epoch) FROM task_epochs').fetchone()==(25,25)
+print(json.dumps(c.execute('SELECT max(run_no),max(attempt_no),max(epoch) FROM runs GROUP BY task_id ORDER BY task_id').fetchall()))
+"#,
+    );
+    assert_eq!(imported, json!([[24, 1, 24], [24, 1, 24]]));
+    let project = e104_sql(
+        root.path(),
+        "import sqlite3,sys,json\nc=sqlite3.connect(sys.argv[1]);print(json.dumps(c.execute('SELECT DISTINCT project_id FROM runs').fetchone()[0]))",
+    );
+    let project = project.as_str().unwrap().to_owned();
+    let name = orch_infra::data_dir::paths::default_name(&root.path().join("source")).unwrap();
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let data = std::sync::Arc::new(
+            DataDir::acquire(
+                &root.path().join("data").join(name),
+                &Holder {
+                    kind: LockKind::Daemon,
+                    pid: std::process::id(),
+                    started_at: "synthetic".into(),
+                    binary_version: "test".into(),
+                    executable: "claim continuity test".into(),
+                },
+            )
+            .unwrap(),
+        );
+        let storage = SqliteStorage::open(data, StorageOptions::default()).unwrap();
+        for (n, task) in tasks.iter().enumerate() {
+            let new: orch_domain::Run =
+                serde_json::from_str(&task_run(&format!("claimed_{n}"), task)).unwrap();
+            let caller = Caller {
+                project: project.clone(),
+                principal: Principal::Owner {
+                    identity: "test".into(),
+                },
+            };
+            let outcome = storage
+                .transaction(caller, Lane::Entities, move |unit| {
+                    unit.allocate_claimed_run(new, 0)
+                })
+                .await
+                .unwrap();
+            let ClaimedRunOutcome::Granted { lease, .. } = outcome else {
+                panic!("held")
+            };
+            assert_eq!(lease.epoch, 25);
+            // Release so the same synthetic agent can claim the other Task.
+            let caller = Caller {
+                project: project.clone(),
+                principal: Principal::Owner {
+                    identity: "test".into(),
+                },
+            };
+            storage
+                .transaction(caller, Lane::Entities, move |unit| {
+                    unit.release_lease(&lease.task, &lease.lineage, lease.epoch)
+                })
+                .await
+                .unwrap();
+        }
+        storage.close().await.unwrap();
+    });
+    let result = e104_sql(
+        root.path(),
+        r#"
+import sqlite3,sys,json
+c=sqlite3.connect(sys.argv[1])
+assert c.execute("SELECT count(*) FROM runs WHERE id LIKE 'run_%' AND run_no<=24 AND epoch<=24").fetchone()[0]==48
+assert c.execute("SELECT count(*) FROM counters WHERE name LIKE 'claimed_run:%'").fetchone()[0]==4
+assert c.execute('SELECT count(*) FROM task_epochs').fetchone()[0]==2
+assert c.execute('SELECT min(next_epoch),max(next_epoch) FROM task_epochs').fetchone()==(26,26)
+print(json.dumps(c.execute("SELECT run_no,attempt_no,epoch FROM runs WHERE id LIKE 'claimed_%' ORDER BY id").fetchall()))
+"#,
+    );
+    assert_eq!(result, json!([[25, 2, 25], [25, 2, 25]]));
+}

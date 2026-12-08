@@ -248,6 +248,15 @@ impl SqliteStorage {
         let attempt = self
             .retained_write(session.caller.clone(), store::Lane::Entities, None)
             .attempt_unit(Box::new(move |unit| {
+                let import_window = unit.shared.import_read_window.clone();
+                let _import_read = import_window
+                    .as_ref()
+                    .map(|window| window.borrow(unit.shared.memory.budget()))
+                    .transpose()?;
+                if let Some(lease) = &_import_read {
+                    lease.check_objects(unit.tx, &unit.caller().project)?;
+                }
+
                 let _queued_hold = queued_hold;
                 let plan = prepared.state_plan();
                 let status = unit.state_checkpoint(&source, &plan)?;
@@ -270,7 +279,7 @@ impl SqliteStorage {
                         let _row_charge = budget
                             .reserve(
                                 crate::import::memory::Mechanism::Orch,
-                                task_envelope(&row.entity)?,
+                                task_envelope(&row.entity, import_window.is_none())?,
                             )
                             .map_err(|_| backend("import memory budget exhausted"))?;
                         unit.stage_import_task_checked(
@@ -3681,6 +3690,211 @@ mod state_tests {
             );
             TARGET_UPDATES.set(Some(count + 1));
         }
+    }
+
+    async fn fixed_point_fixture(
+        budget: &crate::import::memory::Budget,
+    ) -> (tempfile::TempDir, Arc<preflight::PreparedImport>) {
+        let source = tempfile::tempdir().unwrap();
+        let tasks = source.path().join(".orchestry/tasks");
+        std::fs::create_dir_all(&tasks).unwrap();
+        let task = orch_core::test_support::make_task();
+        std::fs::write(
+            tasks.join(format!("{}.yml", task.id)),
+            serde_json::to_vec(&task).unwrap(),
+        )
+        .unwrap();
+        let prepared = Arc::new(
+            preflight::prepare(
+                source.path().into(),
+                preflight::Options::new(budget.clone()),
+                Arc::new(preflight::SystemProbe),
+            )
+            .await
+            .unwrap(),
+        );
+        assert!(!prepared.report.refused());
+        (source, prepared)
+    }
+
+    #[tokio::test]
+    async fn fixed_point_refuses_busy_window_and_inline_objects_before_source_access() {
+        let budget = crate::import::memory::Budget::new(Default::default());
+        let source = tempfile::tempdir().unwrap();
+        let templates = source.path().join(".orchestry/templates");
+        std::fs::create_dir_all(&templates).unwrap();
+        std::fs::write(templates.join("probe.md"), "small").unwrap();
+        let prepared = Arc::new(
+            preflight::prepare(
+                source.path().into(),
+                preflight::Options::new(budget.clone()),
+                Arc::new(preflight::SystemProbe),
+            )
+            .await
+            .unwrap(),
+        );
+        assert!(!prepared.report.refused());
+        let source_path = source.path().to_str().unwrap().to_owned();
+        let window = Arc::new(ImportReadWindow::inline_only(&budget).unwrap());
+        let (_root, data) = crate::sqlite::test_data();
+        let data = Arc::new(data);
+        let storage = SqliteStorage::open_with_memory(
+            data.clone(),
+            StorageOptions {
+                import_read_window: Some(window.clone()),
+                ..Default::default()
+            },
+            SqliteMemory::new(budget.clone()).unwrap(),
+        )
+        .unwrap();
+        originals(&storage, &source_path, prepared.clone()).await;
+        for objects in [false, true] {
+            let (attempt, session) = storage
+                .begin_import_tasks(caller(), source_path.clone())
+                .await
+                .unwrap();
+            attempt.result.unwrap();
+            let mut session = session.unwrap();
+            let reader = (!objects).then(|| window.borrow(&budget).unwrap());
+            if objects {
+                rusqlite::Connection::open(data.database_path())
+                    .unwrap()
+                    .execute(
+                        "INSERT INTO blobs VALUES('synthetic',?1,0,'disk',0,NULL)",
+                        ["a".repeat(64)],
+                    )
+                    .unwrap();
+            }
+            // A bad source must not mask a custody refusal from the queued callback.
+            let task_path = source.path().join(".orchestry/templates/probe.md");
+            let bytes = std::fs::read(&task_path).unwrap();
+            std::fs::remove_file(&task_path).unwrap();
+            let result = storage
+                .validate_import_source_in_session(&mut session, prepared.clone())
+                .await
+                .unwrap();
+            let detail = result.result.unwrap_err().to_string();
+            assert!(
+                detail.contains(if objects {
+                    "inline import cannot read physical objects"
+                } else {
+                    "import reader window busy"
+                }),
+                "{detail}"
+            );
+            assert!(!session.valid);
+            drop(reader);
+            std::fs::write(task_path, bytes).unwrap();
+            if objects {
+                rusqlite::Connection::open(data.database_path())
+                    .unwrap()
+                    .execute("DELETE FROM blobs WHERE project_id='synthetic'", [])
+                    .unwrap();
+            }
+            assert!(
+                window.borrow(&budget).is_ok(),
+                "early return releases lease"
+            );
+        }
+        storage.close().await.unwrap();
+    }
+
+    async fn fixed_point_ledger(shared: bool) {
+        use crate::import::memory::Budget;
+        let budget = Budget::new(Default::default());
+        let (source, prepared) = fixed_point_fixture(&budget).await;
+        let source_path = source.path().to_str().unwrap().to_owned();
+        let window = shared.then(|| Arc::new(ImportReadWindow::reserve(&budget).unwrap()));
+        let (_root, data) = crate::sqlite::test_data();
+        let armed = Arc::new(AtomicBool::new(false));
+        let baseline = Arc::new(AtomicU64::new(0));
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (watch, start, observations) = (armed.clone(), baseline.clone(), seen.clone());
+        let (ledger, lease) = (budget.clone(), window.clone());
+        let storage = SqliteStorage::open_with_memory(
+            Arc::new(data),
+            StorageOptions {
+                import_read_window: window.clone(),
+                writer_setup: Some(Box::new(move |connection| {
+                    connection
+                        .progress_handler(
+                            1,
+                            Some(move || {
+                                if watch.load(Ordering::SeqCst) {
+                                    let charge = start
+                                        .load(Ordering::SeqCst)
+                                        .saturating_sub(ledger.remaining().unwrap());
+                                    let busy =
+                                        lease.as_ref().is_some_and(|w| w.borrow(&ledger).is_err());
+                                    observations.lock().unwrap().push((charge, busy));
+                                }
+                                false
+                            }),
+                        )
+                        .unwrap();
+                })),
+                ..Default::default()
+            },
+            SqliteMemory::new(budget.clone()).unwrap(),
+        )
+        .unwrap();
+        originals(&storage, &source_path, prepared.clone()).await;
+        let (attempt, session) = storage
+            .begin_import_tasks(caller(), source_path)
+            .await
+            .unwrap();
+        attempt.result.unwrap();
+        let mut session = session.unwrap();
+        let input = prepared.clone();
+        let row = tokio::task::spawn_blocking(move || {
+            (0..input.row_count())
+                .map(|i| input.load_row(i).unwrap())
+                .find(|r| matches!(r.entity, Entity::Task(_)))
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        let envelope = task_envelope(&row.entity, !shared).unwrap();
+        assert_ne!(envelope, task_envelope(&row.entity, shared).unwrap());
+        let expected = envelope + row._custody.as_ref().unwrap().bytes();
+        drop(row);
+        // Observe the real row custody and codec charges together at SQL entry.
+
+        baseline.store(budget.remaining().unwrap(), Ordering::SeqCst);
+        armed.store(true, Ordering::SeqCst);
+        let result = storage
+            .validate_import_source_in_session(&mut session, prepared)
+            .await
+            .unwrap();
+        armed.store(false, Ordering::SeqCst);
+        result.result.unwrap();
+        {
+            let samples = seen.lock().unwrap();
+            let row_samples: Vec<_> = samples
+                .iter()
+                .filter(|(charge, _)| *charge == expected)
+                .collect();
+            assert!(
+                !row_samples.is_empty(),
+                "missing exact row charge {expected}"
+            );
+            assert!(
+                row_samples.iter().all(|(_, busy)| *busy == shared),
+                "row reads lost custody"
+            );
+        }
+        assert!(window.as_ref().is_none_or(|w| w.borrow(&budget).is_ok()));
+        storage.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fixed_point_default_session_charges_its_own_window() {
+        fixed_point_ledger(false).await;
+    }
+
+    #[tokio::test]
+    async fn fixed_point_shared_session_holds_window_through_row_reads_without_double_charge() {
+        fixed_point_ledger(true).await;
     }
 
     #[tokio::test]
