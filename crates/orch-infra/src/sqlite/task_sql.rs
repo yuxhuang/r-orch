@@ -8,6 +8,7 @@ use super::task_format::{
 };
 use super::{FailureSource, FailureState, Result, SqliteError};
 use crate::blob::{BlobHash, DiskBlobStore, INLINE_TEXT_MAX_BYTES, MAX_BLOB_BYTES};
+use crate::sqlite::statement_cache::CompiledQuery as _;
 use orch_core::store::{Entity, Record, Revision};
 use orch_domain::Task;
 use rusqlite::{OptionalExtension, Transaction, params, types::Value};
@@ -64,7 +65,7 @@ impl TaskSql<'_, '_> {
     /// Same selecting snapshot, including absent IDs and empty pages. Unknown
     /// marker formats fail closed; publication removes the project marker.
     pub(super) fn ensure_visible(&self) -> Result<()> {
-        let marked: bool = self.tx.query_row(
+        let marked: bool = self.tx.compiled_row(
             "SELECT EXISTS(SELECT 1 FROM daemon_config WHERE key=?1)",
             [format!("import:{}", self.project)],
             |r| r.get(0),
@@ -89,7 +90,7 @@ impl TaskSql<'_, '_> {
             id,
             "tasks",
             self.tx
-                .query_row(
+                .compiled_row(
                     "SELECT id,goal_id,title,description,status,priority,assignee_agent_id,
              attempts,max_attempts,workspace_mode,awaiting_approval,feedback,
              created_at,updated_at,revision,position
@@ -153,7 +154,7 @@ impl TaskSql<'_, '_> {
     }
 
     fn detail(&self, id: &str) -> Result<Detail> {
-        let row = stored(id, "detail", self.tx.query_row(
+        let row = stored(id, "detail", self.tx.compiled_row(
             "SELECT format,detail,detail_bytes,detail_sha256 FROM task_details WHERE project_id=?1 AND task_id=?2",
             params![self.project,id],
             |r| Ok((r.get::<_,Value>(0)?,r.get::<_,Value>(1)?,r.get::<_,Value>(2)?,r.get::<_,Value>(3)?)),
@@ -176,7 +177,7 @@ impl TaskSql<'_, '_> {
             return Err(corrupt(id, "hash syntax", "detail"));
         }
         let mut refs: BTreeMap<String, Vec<Chunk>> = BTreeMap::new();
-        let mut stmt = self.tx.prepare(
+        let mut stmt = self.tx.compiled_prepare(
             "SELECT locator,ordinal,sha256,size FROM task_blob_refs WHERE project_id=?1 AND task_id=?2 ORDER BY locator COLLATE BINARY,ordinal")?;
         let rows = stmt.query_map(params![self.project, id], |r| {
             Ok((
@@ -222,7 +223,7 @@ impl TaskSql<'_, '_> {
             for chunk in chunks {
                 let metadata = stored(id, "blob_ref", self
                     .tx
-                    .query_row(
+                    .compiled_row(
                         "SELECT size,storage_location FROM blobs WHERE project_id=?1 AND sha256=?2",
                         params![self.project, chunk.sha256],
                         |r| Ok((r.get::<_, Value>(0)?, r.get::<_, Value>(1)?)),
@@ -265,7 +266,7 @@ impl TaskSql<'_, '_> {
                 .cloned()
                 .collect();
             let mut actual = BTreeSet::new();
-            let mut stmt = self.tx.prepare(query)?;
+            let mut stmt = self.tx.compiled_prepare(query)?;
             for row in stmt.query_map(params![self.project, id], |r| r.get::<_, Value>(0))? {
                 let Value::Text(text) = stored(id, locator, row)? else {
                     return Err(corrupt(id, "membership type", locator));

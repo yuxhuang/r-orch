@@ -32,6 +32,7 @@ pub struct ConnectionHandle<'a> {
     directory: &'a DataDir,
     _heap: Option<super::heap::HeapPolicy>,
     memory: SqliteMemory,
+    _cache: Reservation,
     _reservation: Reservation,
 }
 impl Deref for ConnectionHandle<'_> {
@@ -123,6 +124,7 @@ pub fn open_connection_with_memory<'a>(
         Mechanism::Orch,
         std::mem::size_of::<ConnectionHandle<'_>>() as u64,
     )?;
+    let cache = super::statement_cache::reserve(memory)?;
     // SQLite opens these fixed names itself. Inspect without opening/closing
     // them: an outside close would release SQLite's POSIX locks. The locked
     // 0700 root is the protection against replacement between check and open.
@@ -177,6 +179,7 @@ pub fn open_connection_with_memory<'a>(
             });
         }
         configure(&mut conn, role, sync, memory.is_offline())?;
+        super::statement_cache::enable(&conn);
         Ok(conn)
     })();
     let connection = opened.inspect_err(|error| memory.observe(error))?;
@@ -185,6 +188,7 @@ pub fn open_connection_with_memory<'a>(
         directory: data,
         _heap: heap,
         memory: memory.clone(),
+        _cache: cache,
         _reservation: reservation,
     })
 }
@@ -238,4 +242,111 @@ fn check(conn: &Connection, name: &'static str, expected: i64) -> Result<()> {
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    use crate::import::memory::{Budget, MemoryLimit};
+
+    #[test]
+    fn cache_charge_precedes_destination_creation_and_survives_until_close() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = DataDir::acquire(
+            &tmp.path().join("data"),
+            &crate::data_dir::Holder {
+                kind: crate::data_dir::LockKind::Daemon,
+                pid: std::process::id(),
+                started_at: "synthetic".into(),
+                binary_version: "test".into(),
+                executable: "/synthetic/orch".into(),
+            },
+        )
+        .unwrap();
+        let budget = Budget::new(MemoryLimit::default());
+        let memory = SqliteMemory::new(budget.clone()).unwrap();
+        let before = budget.remaining().unwrap();
+        let held = budget
+            .reserve(
+                Mechanism::Orch,
+                before - super::super::statement_cache::BYTES + 1,
+            )
+            .unwrap();
+        assert!(matches!(
+            open_connection_with_memory(
+                &data,
+                ConnectionRole::Writer,
+                Synchronous::Normal,
+                &memory
+            ),
+            Err(SqliteError::Memory(_))
+        ));
+        assert!(!data.database_path().exists());
+        drop(held);
+        let connection = open_connection_with_memory(
+            &data,
+            ConnectionRole::Writer,
+            Synchronous::Normal,
+            &memory,
+        )
+        .unwrap();
+        assert_eq!(
+            before - budget.remaining().unwrap(),
+            std::mem::size_of::<ConnectionHandle<'_>>() as u64
+                + super::super::statement_cache::BYTES
+        );
+        assert_eq!(
+            super::super::statement_cache::query_row(&connection, "SELECT ?1", [7], |row| row
+                .get::<_, i64>(0))
+            .unwrap(),
+            7
+        );
+        drop(connection);
+        assert_eq!(before, budget.remaining().unwrap());
+    }
+    #[test]
+    fn completed_snapshot_keeps_cache_charge_until_connection_close() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("data");
+        let data = DataDir::acquire(
+            &path,
+            &crate::data_dir::Holder {
+                kind: crate::data_dir::LockKind::Daemon,
+                pid: std::process::id(),
+                started_at: "synthetic".into(),
+                binary_version: "test".into(),
+                executable: "/synthetic/orch".into(),
+            },
+        )
+        .unwrap();
+        let budget = Budget::new(MemoryLimit::default());
+        let memory = SqliteMemory::new(budget.clone()).unwrap();
+        drop(
+            open_connection_with_memory(
+                &data,
+                ConnectionRole::Writer,
+                Synchronous::Normal,
+                &memory,
+            )
+            .unwrap(),
+        );
+        let before = budget.remaining().unwrap();
+        let held = budget
+            .reserve(
+                Mechanism::Orch,
+                before - super::super::statement_cache::BYTES + 1,
+            )
+            .unwrap();
+        assert!(
+            crate::import::completion::ImportSnapshot::open_with_memory(&path, &memory).is_err()
+        );
+        drop(held);
+        let snapshot =
+            crate::import::completion::ImportSnapshot::open_with_memory(&path, &memory).unwrap();
+        assert!(before - budget.remaining().unwrap() >= super::super::statement_cache::BYTES);
+        super::super::statement_cache::query_row(&snapshot.connection, "SELECT 1", [], |_| Ok(()))
+            .unwrap();
+        drop(snapshot);
+        assert_eq!(budget.remaining().unwrap(), before);
+    }
 }

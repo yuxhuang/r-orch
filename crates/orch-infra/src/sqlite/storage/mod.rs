@@ -3,6 +3,7 @@
 mod containment_tests;
 mod finish;
 mod import_batch;
+pub use import_batch::ImportTaskSession;
 #[cfg(test)]
 mod memory_tests;
 mod page;

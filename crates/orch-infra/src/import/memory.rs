@@ -113,6 +113,10 @@ impl Budget {
             .checked_sub(state.used)
             .ok_or_else(|| self.error(Mechanism::Fixed, None))
     }
+    pub(crate) fn shares_ledger(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.state, &other.state)
+    }
+
     pub fn reserve(&self, mechanism: Mechanism, bytes: u64) -> Result<Reservation, MemoryFailure> {
         self.charge(mechanism, bytes)?;
         Ok(Reservation {
