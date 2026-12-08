@@ -136,7 +136,11 @@ async fn a_selected_limit_one_short_of_the_listing_is_a_pre_write_metadata_refus
     // Exactly the listing fits; it stays charged while the prepared value lives.
     let hold = prepared_hold(&dir).await;
     assert!(hold >= total, "the listing is part of what is held");
-    let b = budget(hold);
+    // The two documents are read beside the listing, and refused for their depth; the
+    // room one read takes (its bytes and the structural pass over them, 202 bytes each)
+    // is the check's own, and is gone when the check ends.
+    let room = super::admission::block(202) + super::admission::yaml_pass(202, 202, 0).unwrap();
+    let b = budget(hold + room);
     let prepared = prepare(
         dir.path().to_owned(),
         Options::new(b.clone()),
@@ -152,9 +156,9 @@ async fn a_selected_limit_one_short_of_the_listing_is_a_pre_write_metadata_refus
         .map(|f| f.rule)
         .collect();
     assert!(!rules.contains(&"memory_budget"), "{rules:?}");
-    assert_eq!(b.remaining().unwrap(), 0, "held through its last owner");
+    assert_eq!(b.remaining().unwrap(), room, "held through its last owner");
     drop(prepared);
-    assert_eq!(b.remaining().unwrap(), hold, "released with it");
+    assert_eq!(b.remaining().unwrap(), hold + room, "released with it");
 
     // One byte less: the entry that does not fit is refused by the selected ledger.
     let b = budget(total - 1);

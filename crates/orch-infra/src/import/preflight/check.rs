@@ -6,10 +6,11 @@ use super::source::{Admission, Listing, Metadata, kind, list_bounded};
 use super::{Options, PreflightError};
 use crate::data_dir::confined::{ConfinedDir, ConfinedError, FileAccess};
 use crate::import::document::{
-    Limits, Refusal, check_json, decode_json, decode_yaml, read_bounded,
+    Expanded, Limits, Refusal, Shape, decode_checked_json, decode_checked_yaml, expand_yaml,
+    read_admitted, shape_json,
 };
 use crate::import::event::{EventError, EventItem, EventStream};
-use crate::import::memory::{Budget, MemoryFailure, Phase};
+use crate::import::memory::{Budget, MemoryFailure, Phase, Reservation};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -191,8 +192,27 @@ impl<R: Read> Read for Cancelable<'_, R> {
         if self.flag.load(Ordering::Relaxed) {
             return Err(io::Error::other("cancelled"));
         }
+        #[cfg(test)]
+        super::allocation_tests::read_request(buf.len());
         self.inner.read(buf)
     }
+}
+
+/// The length of the compact JSON text of `value`, counted without building it.
+fn json_len(value: &Value) -> u64 {
+    struct Count(u64);
+    impl io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 += bytes.len() as u64;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, value).expect("a JSON value serializes");
+    count.0
 }
 
 /// Streams an event file to its end, holding one line at a time, and counts the events
@@ -264,6 +284,10 @@ pub(super) struct CheckedSources {
     pub(super) state: Option<crate::import::state::StatePlan>,
     /// The listing metadata charge, held until the last owner of the listed names drops.
     pub(super) metadata: Option<crate::import::memory::Reservation>,
+    /// The `StatePlan`'s collections, held until the plan drops.
+    pub(super) state_hold: Option<Reservation>,
+    /// The compatibility rows of `config`, held until they drop.
+    pub(super) config_hold: Option<Reservation>,
 }
 
 pub(super) fn run_on(
@@ -278,28 +302,7 @@ pub(super) fn run_on(
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
         .map_err(PreflightError::Io)?;
-    let mut check = Check {
-        options,
-        probe,
-        runtime: &runtime,
-        report: Report::default(),
-        listed: 0,
-        metadata: Metadata::new(options.budget.clone(), options.metadata_limit),
-        tasks: BTreeMap::new(),
-        auto_agent: false,
-        inherited_agent_policy: false,
-        events: Vec::new(),
-        attachments: Vec::new(),
-        attachment_names: BTreeMap::new(),
-        event_auth: super::event_auth::Index::new(options.cancel.clone(), options.budget.clone()),
-        templates: Vec::new(),
-        native: Vec::new(),
-        run_plan: crate::import::run_plan::Planner::new(options.scratch_exclusions.clone()),
-        config: super::ConfigSource::default(),
-        identities: Default::default(),
-        state_plan: None,
-        legacy_pins: Vec::new(),
-    };
+    let mut check = Check::new(options, probe, &runtime);
     match check.scan(orch) {
         Ok(()) => (),
         // The finding is already in the report, retained past a full list
@@ -347,6 +350,14 @@ pub(super) struct Check<'a> {
     pub(super) report: Report,
     pub(super) identities: crate::import::state::Identities,
     pub(super) state_plan: Option<crate::import::state::StatePlan>,
+    /// The three identity catalogues' growth, charged entry by entry as they are filled.
+    identity_tasks: super::admission::Identity,
+    identity_runs: super::admission::Identity,
+    identity_agents: super::admission::Identity,
+    /// Admission for the collections of `state_plan`; it moves out with the plan.
+    pub(super) state_hold: Option<Reservation>,
+    /// Admission for `config.rows`; it moves out with them.
+    config_hold: Option<Reservation>,
     listed: u64,
     metadata: Metadata,
     events: Vec<super::events::EventSource>,
@@ -361,6 +372,85 @@ pub(super) struct Check<'a> {
     tasks: BTreeMap<Vec<u8>, Vec<u8>>,
     auto_agent: bool,
     inherited_agent_policy: bool,
+}
+
+impl<'a> Check<'a> {
+    /// A check with nothing read, on the invocation's ledger.
+    pub(super) fn new(
+        options: &'a Options,
+        probe: &'a dyn ProcessProbe,
+        runtime: &'a tokio::runtime::Runtime,
+    ) -> Self {
+        Check {
+            options,
+            probe,
+            runtime,
+            report: Report::default(),
+            listed: 0,
+            metadata: Metadata::new(options.budget.clone(), options.metadata_limit),
+            tasks: BTreeMap::new(),
+            auto_agent: false,
+            inherited_agent_policy: false,
+            events: Vec::new(),
+            attachments: Vec::new(),
+            attachment_names: BTreeMap::new(),
+            event_auth: super::event_auth::Index::new(
+                options.cancel.clone(),
+                options.budget.clone(),
+            ),
+            templates: Vec::new(),
+            native: Vec::new(),
+            run_plan: crate::import::run_plan::Planner::new(options.scratch_exclusions.clone()),
+            config: super::ConfigSource::default(),
+            identities: Default::default(),
+            identity_tasks: super::admission::Identity::new(
+                &options.budget,
+                std::mem::size_of::<(String, orch_domain::TaskStatus)>(),
+            ),
+            identity_runs: super::admission::Identity::new(
+                &options.budget,
+                std::mem::size_of::<(String, ([u8; 32], [u8; 32], orch_domain::RunStatus))>(),
+            ),
+            identity_agents: super::admission::Identity::new(
+                &options.budget,
+                std::mem::size_of::<(String, (Option<[u8; 32]>, bool))>(),
+            ),
+            state_plan: None,
+            state_hold: None,
+            config_hold: None,
+            legacy_pins: Vec::new(),
+        }
+    }
+
+    /// Admit one more entry of an identity catalogue before it is inserted. The guard is
+    /// the overlap of a list that moves, and is dropped once the insert has returned.
+    pub(super) fn identity(
+        &mut self,
+        path: &str,
+        which: Identified,
+        key: usize,
+    ) -> Result<Reservation, PreflightError> {
+        let charge = match which {
+            Identified::Task => &mut self.identity_tasks,
+            Identified::Run => &mut self.identity_runs,
+            Identified::Agent => &mut self.identity_agents,
+        };
+        match charge.admit(key as u64, 0) {
+            Ok(overlap) => Ok(overlap),
+            Err(failure) => {
+                self.memory_refusal(path, failure);
+                Err(PreflightError::Memory(failure))
+            }
+        }
+    }
+}
+
+/// Which identity catalogue an entry belongs to.
+#[derive(Clone, Copy)]
+pub(super) enum Identified {
+    Task,
+    Run,
+    Agent,
 }
 
 impl Check<'_> {
@@ -383,6 +473,8 @@ impl Check<'_> {
             scratch: self.run_plan.file(),
             state: self.state_plan,
             metadata: self.metadata.into_reservation(),
+            state_hold: self.state_hold,
+            config_hold: self.config_hold,
         }
     }
 
@@ -693,6 +785,7 @@ impl Check<'_> {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn read(
         &mut self,
         file: impl Read,
@@ -703,7 +796,7 @@ impl Check<'_> {
             inner: file,
             flag: &self.options.cancel,
         };
-        match read_bounded(reader, limit) {
+        match crate::import::document::read_bounded(reader, limit) {
             Ok(bytes) => Ok(Some(bytes)),
             Err(refusal) => {
                 self.cancelled()?;
@@ -713,24 +806,111 @@ impl Check<'_> {
         }
     }
 
-    fn yaml<T: DeserializeOwned>(&mut self, bytes: &[u8], path: &str) -> Option<T> {
-        match self.runtime.block_on(decode_yaml::<T>(bytes, Limits::YAML)) {
-            Ok(value) => Some(value),
-            Err(refusal) => {
-                self.refusal(path, refusal);
-                None
+    /// Reserve `bytes` on the selected ledger before the allocation they pay for. A
+    /// refusal is recorded in the report and ends the scan, as an event file's does.
+    pub(super) fn admit(
+        &mut self,
+        path: &str,
+        bytes: Option<u64>,
+    ) -> Result<Reservation, PreflightError> {
+        match super::admission::reserve(&self.options.budget, bytes) {
+            Ok(hold) => Ok(hold),
+            Err(failure) => {
+                self.memory_refusal(path, failure);
+                Err(PreflightError::Memory(failure))
             }
         }
     }
 
-    pub(super) fn json<T: DeserializeOwned>(&mut self, bytes: &[u8], path: &str) -> Option<T> {
-        match decode_json::<T>(bytes, Limits::JSON) {
-            Ok(value) => Some(value),
+    /// [`Check::read`] with the buffer admitted first. The file is measured and one block
+    /// of that length is reserved and then allocated; the read may take no more than that,
+    /// so a file that grows afterwards is refused at the admitted length instead of read
+    /// toward the content limit. The guard lives as long as the bytes do.
+    pub(super) fn read_admitted(
+        &mut self,
+        file: &File,
+        limit: usize,
+        path: &str,
+    ) -> Result<Option<(Vec<u8>, Reservation)>, PreflightError> {
+        let admitted = file.metadata()?.len().min(limit as u64);
+        let hold = self.admit(path, Some(super::admission::block(admitted)))?;
+        let ceiling = usize::try_from(admitted)
+            .map_err(|_| PreflightError::Source("source size overflow".into()))?;
+        let reader = Cancelable {
+            inner: file,
+            flag: &self.options.cancel,
+        };
+        match read_admitted(reader, ceiling) {
+            Ok(bytes) => Ok(Some((bytes, hold))),
             Err(refusal) => {
+                self.cancelled()?;
                 self.refusal(path, refusal);
-                None
+                Ok(None)
             }
         }
+    }
+
+    /// The structural pass of a JSON document, admitted first: it owns two small stacks and
+    /// the text it validates. The shape it counts is what the decode is admitted from.
+    pub(super) fn json_pass(
+        &mut self,
+        bytes: &[u8],
+        path: &str,
+    ) -> Result<Option<Shape>, PreflightError> {
+        let pass = self.admit(path, super::admission::json_pass(bytes.len() as u64))?;
+        let shape = shape_json(bytes, Limits::JSON);
+        drop(pass);
+        match shape {
+            Ok(shape) => Ok(Some(shape)),
+            Err(refusal) => {
+                self.refusal(path, refusal);
+                Ok(None)
+            }
+        }
+    }
+
+    /// A JSON document decoded into `T`, the tree admitted from its shape before it is built.
+    /// The guard is the tree's, and the caller keeps it for as long as the value lives.
+    pub(super) fn json<T: DeserializeOwned>(
+        &mut self,
+        bytes: &[u8],
+        path: &str,
+        need: impl FnOnce(&Shape) -> Option<u64>,
+    ) -> Result<Option<(T, Reservation)>, PreflightError> {
+        let Some(shape) = self.json_pass(bytes, path)? else {
+            return Ok(None);
+        };
+        let hold = self.admit(path, need(&shape))?;
+        match decode_checked_json::<T>(bytes) {
+            Ok(value) => Ok(Some((value, hold))),
+            Err(refusal) => {
+                self.refusal(path, refusal);
+                Ok(None)
+            }
+        }
+    }
+
+    /// The structural pass of a YAML document: its parser's events and anchors are admitted
+    /// first, and what it counts is what the decode is admitted from. A refusal is returned
+    /// for the caller to record, as config has words of its own for an empty stream.
+    pub(super) fn yaml_pass(
+        &mut self,
+        bytes: &[u8],
+        path: &str,
+    ) -> Result<Result<Expanded, Refusal>, PreflightError> {
+        // Every anchor is defined by an `&`: their number bounds what the pass keeps for them.
+        let ampersands = bytes.iter().filter(|byte| **byte == b'&').count() as u64;
+        let pass = self.admit(
+            path,
+            super::admission::yaml_pass(
+                bytes.len() as u64,
+                crate::import::document::flow_span(bytes),
+                ampersands,
+            ),
+        )?;
+        let outcome = expand_yaml(bytes, Limits::YAML);
+        drop(pass);
+        Ok(outcome)
     }
 
     /// R104: the document's own id is the stem of its file.
@@ -806,7 +986,9 @@ impl Check<'_> {
                     let Some(file) = self.acquire(&level.dir, name, &path) else {
                         continue;
                     };
-                    if let Some(bytes) = self.read(file, TEMPLATE_BYTES, &path)? {
+                    if let Some((bytes, _read)) =
+                        self.read_admitted(&file, TEMPLATE_BYTES, &path)?
+                    {
                         if name.to_str().is_none() || std::str::from_utf8(&bytes).is_err() {
                             self.refuse(
                                 &path,
@@ -862,7 +1044,7 @@ impl Check<'_> {
                         match value {
                             Some(value) => {
                                 if let Some(position) =
-                                    self.index_file(store.dir(), index, stem, &value.0)
+                                    self.index_file(store.dir(), index, stem, &value.0)?
                                 {
                                     self.native.push(super::NativeSource {
                                         store: store.dir(),
@@ -956,7 +1138,7 @@ impl Check<'_> {
         let task_file = (store == Store::Tasks)
             .then(|| super::TaskFile::capture(dir, &file))
             .transpose()?;
-        let Some(bytes) = self.read(file, limit, path)? else {
+        let Some((bytes, _bytes_hold)) = self.read_admitted(&file, limit, path)? else {
             return Ok(None);
         };
         if task_file
@@ -970,9 +1152,30 @@ impl Check<'_> {
         // Keep the native typed decoders: building a JSON Value first would
         // silently accept repeated known members of a JSON entity.
         let mut agent_policy = None;
-        let (own, value) = if yaml {
-            let Some(value) = self.yaml::<serde_yaml_ng::Value>(&bytes, path) else {
-                return Ok(None);
+        let len = bytes.len() as u64;
+        let (own, value, nodes, view) = if yaml {
+            // The structural pass says how large the tree will be; what the decode, the
+            // JSON copy, its text and the typed value hold together is admitted from that
+            // before any of it is built, and the part that outlives this call is split off.
+            let expanded = match self.yaml_pass(&bytes, path)? {
+                Ok(expanded) => expanded,
+                Err(refusal) => {
+                    self.refusal(path, refusal);
+                    return Ok(None);
+                }
+            };
+            let sizes = super::admission::yaml_document(len, &expanded);
+            let mut hold = self.admit(path, sizes.map(|(working, _)| working))?;
+            let view = hold.split_off(sizes.map_or(0, |(_, kept)| kept));
+            let value = match self
+                .runtime
+                .block_on(decode_checked_yaml::<serde_yaml_ng::Value>(&bytes))
+            {
+                Ok(value) => value,
+                Err(refusal) => {
+                    self.refusal(path, refusal);
+                    return Ok(None);
+                }
             };
             // A YAML-only key cannot equal a JSON index entry. It is still legal
             // in an ignored entity field, as it was to 1.0's typed YAML reader.
@@ -982,6 +1185,12 @@ impl Check<'_> {
             let own = match store {
                 Store::Tasks => {
                     let task = serde_yaml_ng::from_value::<orch_domain::Task>(value);
+                    let _identity = match &task {
+                        Ok(d) if d.id.as_bytes() == stem => {
+                            Some(self.identity(path, Identified::Task, d.id.len())?)
+                        }
+                        _ => None,
+                    };
                     if let Ok(d) = &task
                         && d.id.as_bytes() == stem
                     {
@@ -1008,7 +1217,15 @@ impl Check<'_> {
                         d.id
                     })
                 }
-                Store::Agents => serde_yaml_ng::from_value::<orch_domain::Agent>(value).map(|d| {
+                Store::Agents => {
+                    let agent = serde_yaml_ng::from_value::<orch_domain::Agent>(value);
+                    let _identity = match &agent {
+                        Ok(d) if d.id.as_bytes() == stem => {
+                            Some(self.identity(path, Identified::Agent, d.id.len())?)
+                        }
+                        _ => None,
+                    };
+                    agent.map(|d| {
                     agent_policy = Some(d.config.approval_policy);
                     if d.id.as_bytes() == stem {
                         self.identities.agents.insert(
@@ -1022,18 +1239,21 @@ impl Check<'_> {
                         );
                     }
                     d.id
-                }),
+                    })
+                }
                 Store::Goals => serde_yaml_ng::from_value::<orch_domain::Goal>(value).map(|d| d.id),
                 Store::Teams => serde_yaml_ng::from_value::<orch_domain::Team>(value).map(|d| d.id),
                 _ => unreachable!("YAML store"),
             }
             .map_err(|e| e.to_string());
-            (own, comparison)
+            (own, comparison, expanded.nodes, view)
         } else {
-            if let Err(refusal) = check_json(&bytes, Limits::JSON) {
-                self.refusal(path, refusal);
+            let Some(shape) = self.json_pass(&bytes, path)? else {
                 return Ok(None);
-            }
+            };
+            let sizes = super::admission::json_document(len, &shape, store == Store::Runs);
+            let mut hold = self.admit(path, sizes.map(|(working, _)| working))?;
+            let view = hold.split_off(sizes.map_or(0, |(_, kept)| kept));
             let own = match store {
                 Store::Messages => {
                     serde_json::from_slice::<orch_domain::Message>(&bytes).map(|d| d.id)
@@ -1050,6 +1270,7 @@ impl Check<'_> {
                         }
                         if run.id.as_bytes() == stem {
                             self.run_plan.run(&run)?;
+                            let _identity = self.identity(path, Identified::Run, run.id.len())?;
                             self.identities.runs.insert(run.id.clone(), (crate::import::state::identity(&run.task_id), crate::import::state::identity(&run.agent_id), run.status));
                         }
                         Ok(run.id)
@@ -1064,7 +1285,7 @@ impl Check<'_> {
             .map_err(|e| e.to_string());
             let comparison = serde_json::from_slice::<Box<RawValue>>(&bytes)
                 .expect("JSON budget pass checked the syntax");
-            (own, Some(comparison))
+            (own, Some(comparison), shape.nodes, view)
         };
         let own = match own {
             Ok(own) => own,
@@ -1093,26 +1314,25 @@ impl Check<'_> {
             Store::Templates => {}
         }
         Ok(Some((
-            DocumentContent(value, format!("{:x}", Sha256::digest(&bytes))),
+            DocumentContent(value, format!("{:x}", Sha256::digest(&bytes)), nodes, view),
             task_file,
         )))
     }
 
     fn config(&mut self, orch: &ConfinedDir, present: bool) -> Result<(), PreflightError> {
+        use super::admission::{json_of_yaml, yaml_config};
         let path = "config.yml";
-        let value = if present {
+        // Every guard below is released when this function returns, except the rows'.
+        let (value, _json, document) = if present {
             let Some(file) = self.acquire(orch, OsStr::new(path), path) else {
                 return Ok(());
             };
-            let Some(bytes) = self.read(file, Limits::YAML.bytes, path)? else {
+            let Some((bytes, read)) = self.read_admitted(&file, Limits::YAML.bytes, path)? else {
                 return Ok(());
             };
             self.config.hash = Some(format!("{:x}", Sha256::digest(&bytes)));
-            let value = match self
-                .runtime
-                .block_on(decode_yaml::<serde_yaml_ng::Value>(&bytes, Limits::YAML))
-            {
-                Ok(value) => value,
+            let expanded = match self.yaml_pass(&bytes, path)? {
+                Ok(expanded) => expanded,
                 Err(mut refusal) => {
                     if refusal.rule == "documents" && refusal.observed == 0 {
                         refusal.detail.push_str("; 1.0 read this file as its defaults; after taking a copy, write {} to keep those defaults");
@@ -1121,7 +1341,28 @@ impl Check<'_> {
                     return Ok(());
                 }
             };
-            let value = match serde_json::to_value(&value) {
+            // The YAML tree, with the parser's events and the rebuild that applies the
+            // merge keys, and the JSON copy made from it are live together.
+            let json_bytes = json_of_yaml(&expanded);
+            let mut trees = self.admit(path, yaml_config(bytes.len() as u64, &expanded))?;
+            let value = match self
+                .runtime
+                .block_on(decode_checked_yaml::<serde_yaml_ng::Value>(&bytes))
+            {
+                Ok(value) => value,
+                Err(refusal) => {
+                    self.refusal(path, refusal);
+                    return Ok(());
+                }
+            };
+            let json = serde_json::to_value(&value);
+            // The YAML tree and the bytes are done with: what stays is the JSON copy.
+            drop(value);
+            drop(bytes);
+            drop(read);
+            let json_hold = trees.split_off(json_bytes.unwrap_or(0));
+            drop(trees);
+            let value = match json {
                 Ok(value) => value,
                 Err(e) => {
                     self.refusal(path, Refusal::invalid("type", e));
@@ -1132,13 +1373,26 @@ impl Check<'_> {
                 self.refusal(path, Refusal::invalid("type", "expected a mapping; 1.0 read this file as its defaults; after taking a copy, write {} to keep those defaults"));
                 return Ok(());
             }
-            value
+            (value, json_hold, Some(expanded))
         } else {
-            serde_json::json!({})
+            (serde_json::json!({}), None, None)
         };
+        // The unknown keys and the merged document are each a tree of their own, never
+        // larger than the JSON value they are made from beside the defaults; the typed
+        // configuration is read from the merged one by reference. A missing file decodes
+        // nothing, and the defaults are not input.
+        let derived = self.admit(
+            path,
+            match &document {
+                Some(document) => json_of_yaml(document)
+                    .and_then(|tree| tree.checked_mul(2))
+                    .and_then(|trees| trees.checked_add(32_768)),
+                None => Some(0),
+            },
+        )?;
         let defaults = legacy_defaults();
         let unknown = unknown_config(&value, &defaults);
-        let size = serde_json::to_vec(&unknown).expect("JSON value").len() as u64;
+        let size = json_len(&unknown);
         self.report.legacy_config_bytes = size;
         if size > 65_536 {
             self.refuse(
@@ -1152,15 +1406,48 @@ impl Check<'_> {
         }
         self.config_unknown_notes(path, &unknown, "");
         let merged = orch_domain::deep_merge(&defaults, &value);
-        let config = match serde_json::from_value::<orch_domain::OrchestratorConfig>(merged.clone())
-        {
-            Ok(config) => config,
-            Err(e) => {
-                self.refusal(path, Refusal::invalid("type", e));
-                return Ok(());
+        let config =
+            match <orch_domain::OrchestratorConfig as serde::Deserialize>::deserialize(&merged) {
+                Ok(config) => config,
+                Err(e) => {
+                    self.refusal(path, Refusal::invalid("type", e));
+                    return Ok(());
+                }
+            };
+        // The rows keep the text of every leaf they hold and of the unknown keys, and
+        // each text can have grown to twice its length. They stay for the prepared
+        // import; the surplus of the bound is released once they exist. A missing file
+        // makes the rows of the defaults, which are not input.
+        let rows_hold = if document.is_some() {
+            let bound = super::admission::config_rows(json_len(&merged), size);
+            Some((self.admit(path, bound)?, bound))
+        } else {
+            None
+        };
+        let rows = compatibility::native_config(&merged, &defaults, &unknown);
+        let rows_hold = match rows_hold {
+            None => None,
+            Some((mut hold, bound)) => {
+                let surplus = super::admission::config_rows_kept(&rows)
+                    .zip(bound)
+                    .and_then(|(kept, bound)| bound.checked_sub(kept))
+                    .and_then(|surplus| hold.split_off(surplus));
+                let Some(surplus) = surplus else {
+                    // The bound did not cover what was built: refuse, never under-count.
+                    let failure = self
+                        .options
+                        .budget
+                        .overflow(crate::import::memory::Mechanism::Orch);
+                    self.memory_refusal(path, failure);
+                    return Err(PreflightError::Memory(failure));
+                };
+                drop(surplus);
+                Some(hold)
             }
         };
-        self.config.rows = compatibility::native_config(&merged, &defaults, &unknown);
+        drop(derived);
+        self.config.rows = rows;
+        self.config_hold = rows_hold;
         self.report.run_cap = Some(config.scheduling.max_concurrent_agents as u64);
         if value.pointer("/scheduling/max_concurrent_agents").is_none() {
             self.note(

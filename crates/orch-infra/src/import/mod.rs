@@ -105,6 +105,10 @@ pub struct ImportAttachment {
     /// stored Task lists exactly `name` there, so no search is needed.
     pub declaration: usize,
     pub bytes: Vec<u8>,
+    /// The selected ledger's charge for these bytes and names, taken by
+    /// `load_attachment` before the source was read and held until the attachment
+    /// drops, wherever it is queued or consumed.
+    pub(crate) _custody: Option<memory::Reservation>,
 }
 
 /// Exact hashes keyed by the task and its matched, listed attachment name.

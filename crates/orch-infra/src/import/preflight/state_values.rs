@@ -500,4 +500,70 @@ mod tests {
         assert_eq!(ceiling_millis(i128::MAX, ""), Err(()));
         assert_eq!(ceiling_millis(i128::MIN, "9"), Ok(Deadline::BeforeEpoch));
     }
+
+    /// The retry owners are reserved whole before they are built: the position index
+    /// and the slot vector, and the member-name buffer. The whole-run tests cannot
+    /// isolate them, because the check's state phases hold more than they do.
+    mod owners {
+        use super::*;
+        use crate::import::memory::MemoryLimit;
+
+        fn budget(bytes: u64) -> Budget {
+            Budget::new(bytes.to_string().parse::<MemoryLimit>().unwrap())
+        }
+
+        #[test]
+        fn the_position_index_is_reserved_exactly_and_one_byte_less_is_refused() {
+            let ids = ["a", "ab", "a", "b", "c", "ab"];
+            let count = ids.len() as u64;
+            let width = u64::from(count.max(1).ilog10()) + 1;
+            let keys = ids.iter().map(|id| id.len() as u64).sum::<u64>() + count * width;
+            let positions = count * size_of::<usize>() as u64;
+            let exact = positions
+                + count * width
+                + AdmittedCatalogue::<(String, String), (String, Option<u64>)>::working_bytes(
+                    count, keys, 0,
+                )
+                .unwrap();
+            let queue: Vec<_> = ids.iter().map(|id| entry((*id).into())).collect();
+            let b = budget(exact);
+            let (first, held) = first_positions(&b, &queue).unwrap();
+            assert_eq!(first, [0, 1, 0, 3, 4, 1]);
+            assert_eq!(held.bytes(), positions);
+            assert_eq!(
+                b.remaining().unwrap(),
+                exact - positions,
+                "only the positions outlive the call"
+            );
+            drop(held);
+            assert_eq!(b.remaining().unwrap(), exact);
+            let short = budget(exact - 1);
+            let error = first_positions(&short, &queue).unwrap_err();
+            assert_eq!(error.observed, Some(exact));
+            assert_eq!(short.remaining().unwrap(), exact - 1, "nothing leaked");
+        }
+
+        #[test]
+        fn the_member_name_buffer_and_slots_are_reserved_before_the_queue_is_read() {
+            let bytes = br#"{"retry_queue":[{"task_id":"t"}],"x":1}"#;
+            let raw: Value = serde_json::from_slice(bytes).unwrap();
+            let slots = size_of::<&RawValue>() as u64;
+            let exact =
+                slots + NAME_BUFFER_GROWTH * "retry_queue".len() as u64 + NAME_BUFFER_MINIMUM;
+            let b = budget(exact);
+            let (source, held) = retry_source(&b, bytes, &raw, 1).unwrap().unwrap();
+            assert_eq!(source.len(), 1);
+            assert_eq!(held.bytes(), slots);
+            assert_eq!(
+                b.remaining().unwrap(),
+                exact - slots,
+                "the name buffer is gone"
+            );
+            drop(held);
+            let short = budget(exact - 1);
+            let error = retry_source(&short, bytes, &raw, 1).unwrap_err();
+            assert_eq!(error.observed, Some(exact));
+            assert_eq!(short.remaining().unwrap(), exact - 1, "nothing leaked");
+        }
+    }
 }

@@ -81,14 +81,40 @@ impl PreparedImport {
                 "attachment identity or size changed".into(),
             ));
         }
-        let bytes = crate::import::document::read_bounded(
+        // The block the file is read into, and the names and hash the attachment keeps, are
+        // admitted before the first byte is read, and held until the attachment drops. The
+        // read may take no more than was admitted, whatever the file has grown to since it
+        // was measured.
+        const LIMIT: u64 = 67_108_864;
+        let size = file.metadata()?.len();
+        let admitted = size.min(LIMIT);
+        let need = super::admission::attachment_row(
+            admitted,
+            input.task.len() + input.name.len(),
+            self.project.as_os_str().len(),
+            input.hash.len(),
+        )
+        .ok_or_else(|| PreflightError::Source("attachment size overflow".into()))?;
+        let custody = self
+            .budget
+            .reserve(crate::import::memory::Mechanism::Orch, need)
+            .map_err(PreflightError::Memory)?;
+        let ceiling = usize::try_from(admitted)
+            .map_err(|_| PreflightError::Source("attachment size overflow".into()))?;
+        let bytes = crate::import::document::read_admitted(
             CancelableRead {
                 inner: file,
                 cancel: &self.cancel,
             },
-            67_108_864,
+            ceiling,
         )
-        .map_err(|_| PreflightError::Source("attachment load failed".into()))?;
+        .map_err(|refusal| {
+            if refusal.rule == "bytes" && size <= LIMIT {
+                PreflightError::Source("attachment bytes changed".into())
+            } else {
+                PreflightError::Source("attachment load failed".into())
+            }
+        })?;
         if format!("{:x}", Sha256::digest(&bytes)) != input.hash {
             return Err(PreflightError::Source("attachment bytes changed".into()));
         }
@@ -110,6 +136,7 @@ impl PreparedImport {
             sha256: input.hash.clone(),
             declaration: input.declaration,
             bytes,
+            _custody: Some(custody),
         })
     }
 }

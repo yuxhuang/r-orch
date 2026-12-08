@@ -1836,6 +1836,12 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
                         };
                     }
                     Ok((inventory, events, attachments)) => {
+                        // The inventory has copied the config keys it needs, and nothing
+                        // reads the compatibility rows after it: they and their
+                        // reservation leave the ledger together, before the completion
+                        // transaction and the integrity pass that follows it.
+                        prepared.release_config_rows();
+                        let _released = stage(&dest, "released", &budget);
                         let held = (inventory.clone(), events.clone(), attachments.clone());
                         let attempt = storage
                             .finish_import_with_inventory(
@@ -1866,6 +1872,19 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
         }
     }
     let closed = storage.close().await.is_ok();
+    // The writer is drained: nothing reads the state plan again. Its handles and the
+    // reservation for it leave the ledger before the integrity pass, the largest charge
+    // of the import. A handle still alive would keep the plan, and so its charge.
+    drop(state_plan);
+    let _plan = stage(
+        &dest,
+        if prepared.release_state_plan() {
+            "state_released"
+        } else {
+            "state_retained"
+        },
+        &budget,
+    );
     // The writer is drained and closed; the ledger's first failure is consulted last, so
     // a refusal that surfaced only in a receipt or in close is still reported. An outcome
     // the writer could not confirm and a failed shutdown stay named beside it.
@@ -3391,6 +3410,102 @@ mod native_tests {
         let resumed = run(ledger_request(root.path(), &source, None, false, true)).await;
         assert_eq!(resumed.exit_code, 0, "{}", resumed.detail);
         assert!(source.join(".orch-project").exists());
+    }
+
+    /// What the compatibility rows of `source` hold on a ledger until they are released.
+    async fn config_rows_hold(source: &Path) -> u64 {
+        let budget = Budget::new(MemoryLimit::DEFAULT);
+        let prepared = preflight::prepare_offline(
+            source.canonicalize().unwrap(),
+            preflight::Options::new(budget.clone()),
+            Arc::new(preflight::SystemProbe),
+        )
+        .await
+        .unwrap();
+        let before = budget.remaining().unwrap();
+        prepared.release_config_rows();
+        budget.remaining().unwrap() - before
+    }
+
+    #[tokio::test]
+    async fn the_config_rows_leave_the_ledger_after_the_completion_inventory() {
+        // A long config value keeps rows of about twice its length, and the reservation
+        // for them, for the prepared import. Once the completion inventory has copied
+        // the keys it needs they go together, before the completion transaction and the
+        // integrity pass that follow it.
+        let root = tempfile::tempdir().unwrap();
+        let source = ledger_source(root.path(), 2);
+        std::fs::write(
+            source.join(".orchestry/config.yml"),
+            format!("note: \"{}\"\n", "x".repeat(40_000)),
+        )
+        .unwrap();
+        let probe = tempfile::tempdir().unwrap();
+        let probe_source = ledger_source(probe.path(), 2);
+        std::fs::copy(
+            source.join(".orchestry/config.yml"),
+            probe_source.join(".orchestry/config.yml"),
+        )
+        .unwrap();
+        let hold = config_rows_hold(&probe_source).await;
+        let need = completion_need(&probe_source).await;
+        assert!(hold > 80_000, "the long value is in the rows: {hold}");
+
+        let seen: Arc<std::sync::Mutex<Vec<(String, u64)>>> = Arc::default();
+        let log = seen.clone();
+        let dest = root.path().join("destination");
+        let done = {
+            let _hook = staged(
+                dest.clone(),
+                Box::new(move |at, budget| {
+                    log.lock()
+                        .unwrap()
+                        .push((at.to_owned(), budget.remaining().unwrap()));
+                    Vec::new()
+                }),
+            );
+            run(ledger_request(root.path(), &source, None, false, false)).await
+        };
+        assert_eq!(done.exit_code, 0, "{}", done.detail);
+        let seen = seen.lock().unwrap();
+        let at = |point: &str| {
+            seen.iter()
+                .find(|(name, _)| name == point)
+                .unwrap_or_else(|| panic!("no {point} stage in {seen:?}"))
+                .1
+        };
+        // The three catalogues were charged and the rows were released, in that order.
+        assert_eq!(at("released") + need, at("completion") + hold);
+    }
+
+    #[tokio::test]
+    async fn the_state_plan_leaves_the_ledger_when_the_writer_is_closed() {
+        // The plan, its hold and every handle to it are gone before the integrity pass:
+        // the facade's own handle goes first, and the writer drained at close holds none.
+        let root = tempfile::tempdir().unwrap();
+        let source = ledger_source(root.path(), 2);
+        std::fs::write(
+            source.join(".orchestry/state.json"),
+            r#"{"version":1,"onboardingCompleted":true,"running":{},"claimed":["alpha"],"retry_queue":[]}"#,
+        )
+        .unwrap();
+        let seen: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let log = seen.clone();
+        let dest = root.path().join("destination");
+        let done = {
+            let _hook = staged(
+                dest,
+                Box::new(move |at, _| {
+                    log.lock().unwrap().push(at.to_owned());
+                    Vec::new()
+                }),
+            );
+            run(ledger_request(root.path(), &source, None, false, false)).await
+        };
+        assert_eq!(done.exit_code, 0, "{}", done.detail);
+        let seen = seen.lock().unwrap();
+        assert!(seen.iter().any(|at| at == "state_released"), "{seen:?}");
+        assert!(!seen.iter().any(|at| at == "state_retained"), "{seen:?}");
     }
 
     #[tokio::test]

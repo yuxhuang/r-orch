@@ -100,6 +100,7 @@ fn add(rule: &'static str, a: u64, b: u64, limit: u64) -> Result<u64> {
         .ok_or_else(|| Refusal::budget(rule, limit, u64::MAX))?;
     within(rule, sum, limit)
 }
+
 /// Reads at most the ceiling plus one byte. The oversize probe never grows the
 /// retained buffer. Reservations request at most the existing content ceiling;
 /// allocator rounding and old/new realloc overlap are separate budget terms.
@@ -142,12 +143,182 @@ pub(crate) fn read_bounded(mut reader: impl Read, limit: usize) -> Result<Vec<u8
     }
 }
 
+/// The capacity a `Vec` reaches when it is pushed to `len` items: the allocator-visible
+/// block is empty for no items and otherwise a power of two of at least four slots (the
+/// smallest non-zero capacity of an element of up to 1 KiB).
+pub(crate) fn vec_capacity(len: u64) -> u64 {
+    if len == 0 {
+        0
+    } else {
+        len.next_power_of_two().max(4)
+    }
+}
+
+/// The `(slots, buckets)` an insertion-ordered hash map reaches when it is filled with
+/// `len` members one at a time: its table doubles from four buckets, holds seven eighths
+/// of them (three of the first four), and its entry vector is kept at that capacity.
+pub(crate) fn table_capacity(len: u64) -> (u64, u64) {
+    if len == 0 {
+        return (0, 0);
+    }
+    let mut buckets = 4u64;
+    let mut slots = 3u64;
+    while slots < len {
+        buckets *= 2;
+        slots = buckets / 8 * 7;
+    }
+    (slots, buckets)
+}
+
+/// What the tree decoded from a document will own, counted from its source before
+/// anything is built (R109). Every member of a container is a value, so a count of
+/// members and a count of capacities are all the cost model needs: the bytes a tree
+/// type gives each of them are the caller's. Text is counted in source bytes, which
+/// are never fewer than the decoded text. Empty containers and empty texts own no heap.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Shape {
+    /// Every value, member names excluded: what `Limits::nodes` counts.
+    pub(crate) nodes: u64,
+    /// Member names and string values that own a block, and their bytes.
+    pub(crate) texts: u64,
+    pub(crate) text_bytes: u64,
+    pub(crate) longest_text: u64,
+    /// Non-empty arrays, the slots the vectors reach, and the largest of them.
+    pub(crate) arrays: u64,
+    pub(crate) array_slots: u64,
+    pub(crate) array_largest: u64,
+    /// Non-empty objects, the slots their entry vectors reach, the buckets of their
+    /// tables, and the largest slot count.
+    pub(crate) objects: u64,
+    pub(crate) object_slots: u64,
+    pub(crate) object_buckets: u64,
+    pub(crate) object_largest: u64,
+}
+impl Shape {
+    pub(crate) fn text(&mut self, bytes: u64) {
+        if bytes > 0 {
+            self.texts += 1;
+            self.text_bytes += bytes;
+            self.longest_text = self.longest_text.max(bytes);
+        }
+    }
+    pub(crate) fn array(&mut self, len: u64) {
+        let slots = vec_capacity(len);
+        if slots > 0 {
+            self.arrays += 1;
+            self.array_slots += slots;
+            self.array_largest = self.array_largest.max(slots);
+        }
+    }
+    pub(crate) fn object(&mut self, len: u64) {
+        let (slots, buckets) = table_capacity(len);
+        if slots > 0 {
+            self.objects += 1;
+            self.object_slots += slots;
+            self.object_buckets += buckets;
+            self.object_largest = self.object_largest.max(slots);
+        }
+    }
+}
+
+/// Reads a source whose length the caller measured and admitted: the buffer is one
+/// block of exactly that length, never grown, so what was admitted is all that is ever
+/// live. A source that holds more than was admitted has changed since it was measured
+/// and is refused at the admitted length, as an oversize one is at its ceiling.
+pub(crate) fn read_admitted(mut reader: impl Read, admitted: usize) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(admitted)
+        .map_err(|_| Refusal::invalid("allocation", "source buffer allocation refused"))?;
+    // Initialize the block once, so that `read` never sees uninitialized memory.
+    bytes.resize(admitted, 0);
+    let mut used = 0;
+    while used < admitted {
+        match reader.read(&mut bytes[used..]) {
+            Ok(0) => {
+                bytes.truncate(used);
+                return Ok(bytes);
+            }
+            Ok(n) => used += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(Refusal::invalid("io", e)),
+        }
+    }
+    loop {
+        let mut probe = [0u8; 1];
+        match reader.read(&mut probe) {
+            Ok(0) => return Ok(bytes),
+            Ok(_) => {
+                return Err(Refusal::budget(
+                    "bytes",
+                    admitted as u64,
+                    admitted as u64 + 1,
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(Refusal::invalid("io", e)),
+        }
+    }
+}
+
+impl Shape {
+    /// The shape of a tree that is already built, counted without recursion and without
+    /// allocating more than one frame per level of nesting. Capacities are those a tree
+    /// built by pushing would reach, which no built tree can exceed.
+    pub(crate) fn of_value(root: &serde_json::Value) -> Shape {
+        use serde_json::Value;
+        enum Level<'a> {
+            Array(std::slice::Iter<'a, Value>),
+            Object(serde_json::map::Iter<'a>),
+        }
+        fn open<'a>(shape: &mut Shape, value: &'a Value, levels: &mut Vec<Level<'a>>) {
+            shape.nodes += 1;
+            match value {
+                Value::String(text) => shape.text(text.len() as u64),
+                Value::Array(items) => {
+                    shape.array(items.len() as u64);
+                    levels.push(Level::Array(items.iter()));
+                }
+                Value::Object(members) => {
+                    shape.object(members.len() as u64);
+                    levels.push(Level::Object(members.iter()));
+                }
+                _ => {}
+            }
+        }
+        let mut shape = Shape::default();
+        let mut levels = Vec::new();
+        open(&mut shape, root, &mut levels);
+        while let Some(level) = levels.last_mut() {
+            let next = match level {
+                Level::Array(items) => items.next(),
+                Level::Object(members) => members.next().map(|(name, value)| {
+                    shape.text(name.len() as u64);
+                    value
+                }),
+            };
+            match next {
+                Some(value) => open(&mut shape, value, &mut levels),
+                None => {
+                    levels.pop();
+                }
+            }
+        }
+        shape
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct Count {
     nodes: u64,
     bytes: u64,
     height: u64,
 }
+
+/// What [`expand_yaml`] keeps for each anchor definition it has seen: the parser's id and
+/// the counts of the node, in a hash map that lives as long as the fold. The parser keeps
+/// one entry of its own for each name, beside this one.
+pub(crate) const ANCHOR_FOLD_ENTRY: u64 = size_of::<(usize, Count)>() as u64;
 fn place(
     node: Count,
     frames: &mut [(usize, Count)],
@@ -167,15 +338,16 @@ fn place(
 }
 
 /// Iterative event fold. Anchors memoize counts and heights, never expanded trees.
-/// Uses the same maintained event parser as the guarded 1.0 reader.
-///
-/// The fold reads the text the constructor builds from, not the bytes as they arrived: the
-/// leading byte-order mark prepared with its first-line column and each raw NEL read as LF, so a line
-/// break the reader ends a comment at is one here too. The byte limit and the caller's hash
-/// stay on the original bytes. A raw LS or PS is refused by name, whole: libyaml keeps it as data
-/// where the safe parser's events do not agree about it, and the reader would otherwise correct
-/// some of them into a value the 1.0 writer's file does not read back as.
+/// Uses the same maintained event parser as the guarded 1.0 reader. The importer calls
+/// [`expand_yaml`], which is this and what the document expands to; this is the check
+/// alone, for the tests that pin its refusals.
+#[cfg(test)]
 pub(crate) fn check_yaml(bytes: &[u8], limits: Limits) -> Result<()> {
+    expand_yaml(bytes, limits).map(|_| ())
+}
+
+/// [`check_yaml`], and what the document expands to: the counts a decode is admitted from.
+pub(crate) fn expand_yaml(bytes: &[u8], limits: Limits) -> Result<Expanded> {
     use orch_core::definition_yaml::{
         EventError, LINE_BREAK_RULE, SeparatorLedger, has_line_separator, walk_text,
     };
@@ -202,6 +374,7 @@ pub(crate) fn check_yaml(bytes: &[u8], limits: Limits) -> Result<()> {
     let mut total = Count::default();
     let mut aliases = 0;
     let mut documents = 0;
+    let mut definitions = 0u64;
     for event in prepared.checked_events() {
         let (event, span, _) = event.map_err(|error| match error {
             EventError::Policy(fault) => {
@@ -234,6 +407,7 @@ pub(crate) fn check_yaml(bytes: &[u8], limits: Limits) -> Result<()> {
                 };
                 if anchor != 0 {
                     anchors.insert(anchor, node);
+                    definitions += 1;
                 }
                 place(node, &mut frames, &mut total, limits)?;
             }
@@ -264,6 +438,7 @@ pub(crate) fn check_yaml(bytes: &[u8], limits: Limits) -> Result<()> {
                 node.height = add("depth", node.height, 1, limits.depth)?;
                 if anchor != 0 {
                     anchors.insert(anchor, node);
+                    definitions += 1;
                 }
                 place(node, &mut frames, &mut total, limits)?;
             }
@@ -303,7 +478,89 @@ pub(crate) fn check_yaml(bytes: &[u8], limits: Limits) -> Result<()> {
             detail: format!("expected one document, found {documents}"),
         });
     }
-    Ok(())
+    Ok(Expanded {
+        nodes: total.nodes,
+        bytes: total.bytes,
+        anchors: definitions,
+        flow: flow_span(bytes),
+    })
+}
+
+/// The nodes and scalar bytes of a YAML document once its aliases are expanded: the
+/// two numbers its `Limits` bound and a decoded tree grows with; and what the parsers that
+/// read the document keep while they scan it, which the source alone says: the anchors it
+/// defines and the bytes from its first flow indicator ([`flow_span`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Expanded {
+    pub(crate) nodes: u64,
+    pub(crate) bytes: u64,
+    /// The anchor definitions of the document, as many as its parser keeps names for.
+    pub(crate) anchors: u64,
+    /// See [`flow_span`].
+    pub(crate) flow: u64,
+}
+
+/// The scanner's retention of a token, in bytes held per source byte of the document that
+/// makes tokens: [`flow_span`] reckons a byte that makes none (blank space, a comment) in
+/// these units, at [`FLOW_STRING_BYTE`] of them. `admission::yaml_scan` charges this rate for
+/// every unit of the span, and a compile-time check there keeps the two equal.
+pub(crate) const FLOW_TOKEN_BYTE: u64 = 718;
+
+/// What a byte of the span that makes no token still costs: the text of the scalar it may be
+/// part of, which a token holds. It is the word `FLOW_TOKEN_BYTE` already carries for strings.
+pub(crate) const FLOW_STRING_BYTE: u64 = 16;
+
+/// The bytes of a YAML document that its scanner can hold tokens for. The scanner of the
+/// parser that counts the document (saphyr-parser) holds every token of a flow collection
+/// until it has seen the end of it, because a flow collection that starts where a key may
+/// start could still turn out to be one, and a simple key does not go stale inside a flow
+/// level. A document with no flow indicator is scanned a line at a time.
+///
+/// The span is the bytes from the first `[` or `{` to the end, but a byte that makes no
+/// token is not a token's worth. Blank space (space, tab, line breaks) never makes one. A
+/// comment, from a `#` that follows blank space or begins a line to the end of its line,
+/// makes none either, wherever the scanner is outside a quoted scalar; the scanner skips it
+/// at a token boundary, and a comment ends only at `\n`, `\r` or a NUL, as it does here.
+/// Where a quoted scalar could be open the `#` is not taken for a comment: that is between
+/// the first quote of the document and its last (a `#` there can be text, and a scalar can
+/// close on the same line and make tokens after it). Before the first quote none is open;
+/// after the last, one that is open is unterminated, and what is left of the document is
+/// its text. A byte left out is still the text of a scalar at worst, so it counts at
+/// [`FLOW_STRING_BYTE`] of [`FLOW_TOKEN_BYTE`], rounded up. The result is in token bytes.
+pub(crate) fn flow_span(bytes: &[u8]) -> u64 {
+    let Some(start) = bytes.iter().position(|byte| matches!(byte, b'[' | b'{')) else {
+        return 0;
+    };
+    let quote = |byte: &u8| matches!(byte, b'"' | b'\'');
+    let first = bytes.iter().position(quote);
+    let last = bytes.iter().rposition(quote);
+    let outside =
+        |at: usize| first.is_none_or(|first| at < first) || last.is_none_or(|last| at > last);
+    let (mut tokens, mut spare) = (0u64, 0u64);
+    let (mut comment, mut blank) = (false, false);
+    for (at, &byte) in bytes.iter().enumerate().skip(start) {
+        if comment && !matches!(byte, b'\n' | b'\r' | 0) {
+            spare += 1;
+            continue;
+        }
+        comment = false;
+        if matches!(byte, b' ' | b'\t' | b'\n' | b'\r') {
+            spare += 1;
+            blank = true;
+        } else if byte == b'#' && blank && outside(at) {
+            spare += 1;
+            comment = true;
+        } else {
+            tokens += 1;
+            blank = false;
+        }
+    }
+    // The text a byte left out may be is at most what it is as a byte of any span.
+    tokens.saturating_add(
+        spare
+            .saturating_mul(FLOW_STRING_BYTE)
+            .div_ceil(FLOW_TOKEN_BYTE),
+    )
 }
 
 /// Budget the bytes first, then use 1.0's real reader to preserve merge semantics.
@@ -319,8 +576,15 @@ pub(crate) async fn parse_yaml<T: DeserializeOwned>(
 /// The same check and decode on bytes the caller already holds, so a caller that
 /// acquires a file off the async executor can still decode the bytes it measured.
 pub(crate) async fn decode_yaml<T: DeserializeOwned>(bytes: &[u8], limits: Limits) -> Result<T> {
-    check_yaml(bytes, limits)?;
+    expand_yaml(bytes, limits)?;
     let value = build_yaml(bytes, limits).await?;
+    serde_yaml_ng::from_value(value).map_err(|e| Refusal::invalid("type", e))
+}
+
+/// The decode alone, for bytes admitted by the importer's YAML check and ledger.
+/// Production callers admit `Limits::YAML` before constructing the retained value.
+pub(crate) async fn decode_checked_yaml<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+    let value = build_yaml(bytes, Limits::YAML).await?;
     serde_yaml_ng::from_value(value).map_err(|e| Refusal::invalid("type", e))
 }
 
@@ -419,10 +683,20 @@ pub(crate) fn check_json_working(len: usize, limits: Limits) -> Option<u64> {
 /// Iterative structural events; serde_json validates scalar tokens. Member
 /// names do not count as nodes. No tree or recursive visitor is constructed.
 pub(crate) fn check_json(bytes: &[u8], limits: Limits) -> Result<()> {
+    shape_json(bytes, limits).map(|_| ())
+}
+
+/// [`check_json`], and the [`Shape`] of the tree the document decodes to. The pass
+/// itself owns two stacks of at most [`JSON_DEPTH_CLAMP`] frames and, for each string,
+/// the text it validates, which is at most three times that string with its escapes.
+pub(crate) fn shape_json(bytes: &[u8], limits: Limits) -> Result<Shape> {
     use serde::de::IgnoredAny;
     within("bytes", bytes.len() as u64, limits.bytes as u64)?;
     let invalid = || Refusal::invalid("parse", "invalid JSON structure");
     let mut stack = Vec::new();
+    // Members of each open container, parallel to `stack`.
+    let mut members: Vec<u64> = Vec::new();
+    let mut shape = Shape::default();
     let mut root = false;
     let mut nodes = 0;
     let mut pos = 0;
@@ -442,6 +716,12 @@ pub(crate) fn check_json(bytes: &[u8], limits: Limits) -> Result<()> {
                 return Err(invalid());
             }
             stack.pop();
+            let count = members.pop().unwrap_or(0);
+            if byte == b']' {
+                shape.array(count);
+            } else {
+                shape.object(count);
+            }
             pos += 1;
             continue;
         }
@@ -466,6 +746,14 @@ pub(crate) fn check_json(bytes: &[u8], limits: Limits) -> Result<()> {
         if is_key && byte != b'"' {
             return Err(invalid());
         }
+        // An array's element or an object's member begins here.
+        if matches!(
+            stack.last(),
+            Some(Frame::ArrayValue(_) | Frame::ObjectKey(_))
+        ) && let Some(count) = members.last_mut()
+        {
+            *count += 1;
+        }
         match stack.last_mut() {
             Some(state @ Frame::ObjectKey(_)) => *state = Frame::ObjectColon,
             Some(state @ Frame::ObjectValue) => *state = Frame::ObjectEnd,
@@ -487,6 +775,7 @@ pub(crate) fn check_json(bytes: &[u8], limits: Limits) -> Result<()> {
             } else {
                 Frame::ObjectKey(true)
             });
+            members.push(0);
             pos += 1;
             continue;
         }
@@ -508,6 +797,8 @@ pub(crate) fn check_json(bytes: &[u8], limits: Limits) -> Result<()> {
             if !closed {
                 return Err(invalid());
             }
+            // The quotes are not text.
+            shape.text((pos - start).saturating_sub(2) as u64);
         } else {
             while pos < bytes.len()
                 && !matches!(
@@ -534,7 +825,8 @@ pub(crate) fn check_json(bytes: &[u8], limits: Limits) -> Result<()> {
     if !root || !stack.is_empty() {
         return Err(invalid());
     }
-    Ok(())
+    shape.nodes = nodes;
+    Ok(shape)
 }
 
 #[cfg(test)]
@@ -546,6 +838,11 @@ pub(crate) fn parse_json<T: DeserializeOwned>(reader: impl Read, limits: Limits)
 /// The same check and decode on bytes the caller already holds.
 pub(crate) fn decode_json<T: DeserializeOwned>(bytes: &[u8], limits: Limits) -> Result<T> {
     check_json(bytes, limits)?;
+    decode_checked_json(bytes)
+}
+
+/// The decode alone, for bytes [`check_json`] has accepted.
+pub(crate) fn decode_checked_json<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     T::deserialize(&mut serde_json::Deserializer::from_slice(bytes))
         .map_err(|e| Refusal::invalid("type", e))
 }
