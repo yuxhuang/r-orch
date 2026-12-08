@@ -378,6 +378,28 @@ fn snapshot(root: &Path) -> std::collections::BTreeMap<std::path::PathBuf, (Vec<
     out
 }
 
+// Fixture prerequisite (issue 567): the access-time assertions below prove
+// something only on a mount where a plain read advances a stale atime (strictatime,
+// or relatime with atime older than mtime). A noatime mount leaves atime alone, so
+// probe the mount with the same kind of read and say so, instead of failing there
+// or silently asserting nothing. The snapshot equality itself holds either way.
+#[cfg(target_os = "linux")]
+fn plain_read_advances_stale_atime() -> bool {
+    use std::os::unix::fs::MetadataExt;
+    use std::time::{Duration, SystemTime};
+    let dir = tempfile::tempdir().unwrap();
+    let probe = dir.path().join("probe");
+    std::fs::write(&probe, b"x").unwrap();
+    std::fs::File::open(&probe)
+        .unwrap()
+        .set_times(
+            std::fs::FileTimes::new().set_accessed(SystemTime::UNIX_EPOCH + Duration::from_secs(1)),
+        )
+        .unwrap();
+    assert_eq!(std::fs::read(&probe).unwrap(), b"x");
+    std::fs::metadata(&probe).unwrap().atime() != 1
+}
+
 // An unrelated reader may advance atime without changing the import destination.
 #[test]
 #[cfg(target_os = "linux")]
@@ -399,10 +421,128 @@ fn destination_snapshot_allows_access_time_changes_but_preserves_write_times() {
     let before = snapshot(root.path());
     std::fs::read_dir(root.path()).unwrap().count();
     assert_eq!(std::fs::read(&payload).unwrap(), [0, 255, 1, 2]);
-    for path in [root.path(), payload.as_path()] {
-        assert_ne!(std::fs::metadata(path).unwrap().atime(), 1);
+    if plain_read_advances_stale_atime() {
+        for path in [root.path(), payload.as_path()] {
+            assert_ne!(std::fs::metadata(path).unwrap().atime(), 1);
+        }
+    } else {
+        eprintln!(
+            "note: this mount does not advance a stale atime on read; the advance cannot be shown here"
+        );
     }
     assert_eq!(snapshot(root.path()), before);
+}
+
+// Issue 567: the snapshot helper must record every write-time field on its own.
+// Dropping mtime, mtime_nsec, ctime or ctime_nsec used to leave every importer
+// test green, because the importers only ever make an allowed access-time
+// change. The expectation comes from an independent stat, in the helper's
+// documented slot order (device, inode, mode, links, uid, gid, size, mtime,
+// mtime_nsec, ctime, ctime_nsec); the settable modification time gets distinct
+// seconds and subseconds so no two slots can alias.
+#[test]
+fn snapshot_records_each_write_time_field_in_its_own_slot() {
+    use std::os::unix::fs::MetadataExt;
+    use std::time::{Duration, SystemTime};
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("payload");
+    std::fs::write(&file, b"x").unwrap();
+    std::fs::File::open(&file)
+        .unwrap()
+        .set_times(
+            std::fs::FileTimes::new()
+                .set_modified(SystemTime::UNIX_EPOCH + Duration::new(1_000_000_001, 123_456_789)),
+        )
+        .unwrap();
+    let m = std::fs::symlink_metadata(&file).unwrap();
+    let expected: Vec<i128> = vec![
+        m.dev() as i128,
+        m.ino() as i128,
+        m.mode() as i128,
+        m.nlink() as i128,
+        m.uid() as i128,
+        m.gid() as i128,
+        m.size() as i128,
+        1_000_000_001,
+        123_456_789,
+        m.ctime() as i128,
+        m.ctime_nsec() as i128,
+    ];
+    assert_eq!(
+        snapshot(root.path())[Path::new("payload")].1.clone(),
+        expected
+    );
+}
+
+// A write-time change must surface in its own slot: modification seconds and
+// subseconds move one at a time, and a change-time-only inode change (the same
+// mode applied again) must reach the snapshot too.
+#[test]
+fn snapshot_reports_modification_and_change_time_changes_in_their_own_slots() {
+    use std::os::unix::fs::MetadataExt;
+    use std::time::{Duration, Instant, SystemTime};
+    const MTIME: usize = 7;
+    const MTIME_NSEC: usize = 8;
+    const CTIME: usize = 9;
+    const CTIME_NSEC: usize = 10;
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("payload");
+    std::fs::write(&file, b"x").unwrap();
+    let set_mtime = |secs: u64, nanos: u32| {
+        std::fs::File::open(&file)
+            .unwrap()
+            .set_times(
+                std::fs::FileTimes::new()
+                    .set_modified(SystemTime::UNIX_EPOCH + Duration::new(secs, nanos)),
+            )
+            .unwrap();
+    };
+    let slots = || snapshot(root.path())[Path::new("payload")].1.clone();
+    let changed = |before: &[i128], after: &[i128]| -> Vec<usize> {
+        assert_eq!(before.len(), after.len(), "snapshot slot count changed");
+        (0..before.len())
+            .filter(|&i| before[i] != after[i])
+            .collect()
+    };
+    set_mtime(1_000_000_000, 5);
+    let base = slots();
+    set_mtime(1_000_000_001, 5);
+    let seconds = slots();
+    assert!(
+        changed(&base, &seconds).contains(&MTIME),
+        "a modification-time seconds change is not recorded"
+    );
+    assert!(!changed(&base, &seconds).contains(&MTIME_NSEC));
+    set_mtime(1_000_000_001, 6);
+    let subseconds = slots();
+    assert!(
+        changed(&seconds, &subseconds).contains(&MTIME_NSEC),
+        "a modification-time subsecond change is not recorded"
+    );
+    assert!(!changed(&seconds, &subseconds).contains(&MTIME));
+    // Re-applying the same mode moves only the inode change time. A coarse
+    // kernel clock can give two quick changes one timestamp, so repeat the
+    // change (no sleep) until the change time moves.
+    let mode = std::fs::metadata(&file).unwrap().permissions();
+    let before = std::fs::symlink_metadata(&file).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        std::fs::set_permissions(&file, mode.clone()).unwrap();
+        let now = std::fs::symlink_metadata(&file).unwrap();
+        if (now.ctime(), now.ctime_nsec()) != (before.ctime(), before.ctime_nsec()) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "change time never advanced");
+    }
+    let moved = changed(&subseconds, &slots());
+    assert!(
+        !moved.is_empty(),
+        "a change-time-only inode change is not recorded"
+    );
+    assert!(
+        moved.iter().all(|slot| [CTIME, CTIME_NSEC].contains(slot)),
+        "only change-time slots may move, moved {moved:?}"
+    );
 }
 
 // Old atime makes an ordinary directory enumeration observable even on relatime.
@@ -1192,6 +1332,373 @@ fn signals_drain_blocked_source_reads_before_unlocking_and_never_admit_a_write()
             assert_eq!(value["imported"], 0);
             assert_eq!(value["unfinished"], false);
         }
+    }
+}
+
+// Issue 538: the second read of a template is the only place a same-size
+// replacement is caught. Replace the gated template, after preflight accepted
+// it, with different bytes that are still valid UTF-8 and just as long, so
+// neither decoding nor the admitted-size check can refuse it: only the
+// comparison with the preflight hash does.
+#[test]
+fn template_replaced_with_different_valid_utf8_after_preflight_is_refused_before_any_write() {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    struct Process(std::process::Child);
+    impl Drop for Process {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    const ORIGINAL: &str = "synthetic body";
+    const REPLACEMENT: &str = "SYNTHETIC BODY";
+    assert_eq!(ORIGINAL.len(), REPLACEMENT.len());
+    let helper = tempfile::tempdir().unwrap();
+    let library = helper.path().join("read-gate.so");
+    let compiled = Command::new("cc")
+        .args(["-shared", "-fPIC", "-Wall", "-Wextra", "-Werror"])
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/import_read_gate.c"
+        ))
+        .args(["-ldl", "-o"])
+        .arg(&library)
+        .output()
+        .expect("Linux blocked-read regression requires cc");
+    assert!(compiled.status.success(), "{compiled:?}");
+    // Read 2 is the verified load before the first destination write, in both
+    // modes. The unchanged template must make it refuse; the first read is the
+    // preflight's own, which the replacement must not precede.
+    for args in [&["--dry-run"][..], &[][..]] {
+        let root = fixture();
+        let template = root.path().join("source/.orchestry/templates/.md");
+        assert_eq!(fs::read_to_string(&template).unwrap(), ORIGINAL);
+        let ready = root.path().join("ready");
+        let release = root.path().join("release");
+        let mut child = Process(
+            command_at_home(root.path(), args, &root.path().join("data"))
+                .env("LD_PRELOAD", &library)
+                .env("IMPORT_GATE_FILE", &template)
+                .env("IMPORT_GATE_READ", "2")
+                .env("IMPORT_GATE_READY", &ready)
+                .env("IMPORT_GATE_RELEASE", &release)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ready.exists() {
+            assert!(
+                child.0.try_wait().unwrap().is_none(),
+                "caller exited before the verified load"
+            );
+            assert!(
+                Instant::now() < deadline,
+                "caller never reached the verified load"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // Preflight already accepted ORIGINAL. The held descriptor is the same
+        // inode, so the read that follows sees these bytes.
+        fs::write(&template, REPLACEMENT).unwrap();
+        fs::write(&release, []).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = child.0.try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "caller failed to finish");
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        child
+            .0
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_end(&mut bytes)
+            .unwrap();
+        let value: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(status.code(), Some(2), "{args:?}: {value}");
+        assert_eq!(value["imported"], 0, "{args:?}");
+        assert_eq!(value["unfinished"], false, "{args:?}");
+        assert_eq!(
+            value["detail"], "source changed or load was cancelled before writing",
+            "{args:?}"
+        );
+        assert!(!root.path().join("data").exists(), "{args:?}");
+        assert!(!root.path().join("source/.orch-project").exists());
+        assert_eq!(fs::read_to_string(&template).unwrap(), REPLACEMENT);
+    }
+}
+
+// Build the file-handling fault interposer (import_fault_gate.c) next to the test.
+// Like the read gate it is preloaded into one synthetic `orch import` child, so no
+// importer branch or production hook exists for it. It works for any uid, so these
+// scenarios also run when the suite is executed by a privileged user.
+#[cfg(target_os = "linux")]
+fn compile_fault_gate(dir: &Path) -> std::path::PathBuf {
+    let library = dir.join("fault-gate.so");
+    let compiled = Command::new("cc")
+        .args(["-shared", "-fPIC", "-Wall", "-Wextra", "-Werror"])
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/import_fault_gate.c"
+        ))
+        .args(["-ldl", "-o"])
+        .arg(&library)
+        .output()
+        .expect("Linux file-fault regression requires cc");
+    assert!(compiled.status.success(), "{compiled:?}");
+    library
+}
+
+fn default_destination(root: &Path) -> std::path::PathBuf {
+    root.join("data")
+        .join(orch_infra::data_dir::paths::default_name(&root.join("source")).unwrap())
+}
+
+// Issue 528. Once the holder bytes are on disk or the first directory exists, an
+// error cannot certify that nothing changed: the importer must say exit 1 and
+// unfinished, not exit 2 and unfinished=false. The fault is a failing fsync of
+// orch.lock, so it fires after the holder record was written, whoever runs it.
+#[cfg(target_os = "linux")]
+fn run_with_failing_lock_sync(root: &Path, args: &[&str], hits: &Path) -> (Output, Value) {
+    let library = compile_fault_gate(hits.parent().unwrap());
+    let output = command_at_home(root, args, &root.join("data"))
+        .env("LD_PRELOAD", &library)
+        .env("IMPORT_FAULT_FSYNC_SUFFIX", "/orch.lock")
+        .env("IMPORT_FAULT_HIT", hits)
+        .output()
+        .unwrap();
+    let value: Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|error| panic!("{error}: {output:?}"));
+    assert!(
+        fs::read(hits).is_ok_and(|bytes| !bytes.is_empty() && bytes.iter().all(|b| *b == b's')),
+        "the injected holder sync failure never fired: {value}"
+    );
+    (output, value)
+}
+
+#[cfg(target_os = "linux")]
+fn assert_holder_record_was_published(lock: &Path) {
+    let holder: Value = serde_json::from_slice(&fs::read(lock).unwrap())
+        .expect("the holder record was written before the sync failed");
+    assert_eq!(holder["executable"], "orch import");
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn holder_sync_failure_after_publication_leaves_a_retained_import_unfinished_and_resumable() {
+    let root = fixture();
+    unfinished(root.path(), &[]);
+    let lock = default_destination(root.path()).join("orch.lock");
+    let before = fs::read(&lock).unwrap();
+    let helper = tempfile::tempdir().unwrap();
+    let (output, value) =
+        run_with_failing_lock_sync(root.path(), &["--resume"], &helper.path().join("hits"));
+    assert_eq!(output.status.code(), Some(1), "{value}");
+    assert_eq!(value["exit_code"], 1);
+    assert_eq!(value["unfinished"], true, "{value}");
+    assert_eq!(value["imported"], 0);
+    // The failing closure really ran after the first publication write.
+    assert_ne!(fs::read(&lock).unwrap(), before);
+    assert_holder_record_was_published(&lock);
+    // The recovery signal is true: the retained import still resumes to completion.
+    let resumed = run(root.path(), &["--resume"]);
+    assert_eq!(resumed.status.code(), Some(0), "{resumed:?}");
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn holder_sync_failure_after_the_first_mkdir_leaves_a_fresh_import_unfinished() {
+    use std::os::unix::fs::PermissionsExt;
+    // Without a data home the failing mkdir chain starts above the destination;
+    // with one, the destination directory is the first and only directory made.
+    for home_exists in [false, true] {
+        let root = fixture();
+        if home_exists {
+            fs::create_dir(root.path().join("data")).unwrap();
+            fs::set_permissions(root.path().join("data"), fs::Permissions::from_mode(0o700))
+                .unwrap();
+        }
+        let helper = tempfile::tempdir().unwrap();
+        let (output, value) =
+            run_with_failing_lock_sync(root.path(), &[], &helper.path().join("hits"));
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "home_exists={home_exists}: {value}"
+        );
+        assert_eq!(
+            value["unfinished"], true,
+            "home_exists={home_exists}: {value}"
+        );
+        assert_eq!(value["imported"], 0);
+        let destination = default_destination(root.path());
+        assert!(destination.is_dir(), "the first mkdir did succeed");
+        assert_holder_record_was_published(&destination.join("orch.lock"));
+        assert!(!destination.join("orch.db").exists());
+    }
+}
+
+// Issue 531: the project record names where a project's import lives, and the
+// importer reads it through a descriptor that must not advance its access time
+// (ADR 0025). A retained destination at a non-default path, reachable only through
+// the record, tells "resolved the recorded destination" from "fell back to the
+// default one": the first refuses without --resume, the second would import afresh.
+#[cfg(target_os = "linux")]
+struct RecordedDestination {
+    root: tempfile::TempDir,
+    record: std::path::PathBuf,
+    destination: std::path::PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+fn recorded_destination() -> RecordedDestination {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, SystemTime};
+    let root = fixture();
+    let destination = root.path().canonicalize().unwrap().join("custom/dest");
+    unfinished_at(root.path(), &destination, || {
+        let output = command_at_home(root.path(), &["--resume"], &root.path().join("data"))
+            .env("ORCH_DATA_DIR", &destination)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        serde_json::from_slice(&output.stdout).unwrap()
+    });
+    let home = root.path().join("data");
+    let records = home.join("projects");
+    fs::create_dir_all(&records).unwrap();
+    for dir in [&home, &records] {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let project = orch_infra::data_dir::paths::default_name(&root.path().join("source")).unwrap();
+    let record = records.join(format!("{:x}", Sha256::digest(project.as_bytes())));
+    fs::write(&record, format!("{}\n", destination.display())).unwrap();
+    fs::set_permissions(&record, fs::Permissions::from_mode(0o600)).unwrap();
+    // A stale access time older than the write times: an ordinary read advances it
+    // on strictatime and on relatime mounts, so only a preserving read keeps it.
+    fs::File::open(&record)
+        .unwrap()
+        .set_times(
+            fs::FileTimes::new()
+                .set_accessed(SystemTime::UNIX_EPOCH + Duration::new(946684800, 123456789)),
+        )
+        .unwrap();
+    RecordedDestination {
+        root,
+        record,
+        destination,
+    }
+}
+
+// Every stat field, access time included; lstat never reads or touches the file.
+#[cfg(target_os = "linux")]
+fn record_stat(path: &Path) -> Vec<i128> {
+    use std::os::unix::fs::MetadataExt;
+    let m = fs::symlink_metadata(path).unwrap();
+    [
+        m.dev() as i128,
+        m.ino() as i128,
+        m.mode() as i128,
+        m.nlink() as i128,
+        m.uid() as i128,
+        m.gid() as i128,
+        m.size() as i128,
+        m.atime() as i128,
+        m.atime_nsec() as i128,
+        m.mtime() as i128,
+        m.mtime_nsec() as i128,
+        m.ctime() as i128,
+        m.ctime_nsec() as i128,
+    ]
+    .to_vec()
+}
+
+#[cfg(target_os = "linux")]
+fn import_with_record_faults(
+    fixture: &RecordedDestination,
+    args: &[&str],
+    envs: &[(&str, &str)],
+) -> (Output, Value, Vec<u8>) {
+    let root = fixture.root.path();
+    let helper = tempfile::tempdir().unwrap();
+    let library = compile_fault_gate(helper.path());
+    let hits = helper.path().join("hits");
+    let mut command = command_at_home(root, args, &root.join("data"));
+    command
+        .env("LD_PRELOAD", &library)
+        .env("IMPORT_FAULT_HIT", &hits)
+        .env(
+            "IMPORT_FAULT_READ_SUFFIX",
+            format!(
+                "/projects/{}",
+                fixture.record.file_name().unwrap().to_str().unwrap()
+            ),
+        )
+        .envs(envs.iter().copied());
+    let output = command.output().unwrap();
+    let value: Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|error| panic!("{error}: {output:?}"));
+    (output, value, fs::read(&hits).unwrap_or_default())
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn valid_private_project_record_resolves_its_destination_and_keeps_every_record_stat_field() {
+    let fixture = recorded_destination();
+    let before = record_stat(&fixture.record);
+    let (output, value, hits) = import_with_record_faults(&fixture, &[], &[]);
+    // The retained destination was found through the record, so a write without
+    // --resume refuses it; an unresolved record would have imported afresh.
+    assert_eq!(output.status.code(), Some(2), "{value}");
+    assert_eq!(
+        value["detail"],
+        "existing destination requires --resume; no import batches admitted"
+    );
+    assert_eq!(value["imported"], 0);
+    assert!(!default_destination(fixture.root.path()).exists());
+    // The record really was read, and the read left it exactly as it was.
+    assert!(hits.contains(&b'r'), "the importer never read the record");
+    assert_eq!(record_stat(&fixture.record), before);
+    assert_eq!(
+        fs::read_to_string(&fixture.record).unwrap(),
+        format!("{}\n", fixture.destination.display())
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn project_record_is_refused_before_any_read_when_access_time_preservation_cannot_be_enabled() {
+    // The fault fails the descriptor flag that stops reads from advancing atime.
+    // No fallback to an ordinary read is permitted: the record must stay unread.
+    for args in [&[][..], &["--dry-run"][..], &["--resume"][..]] {
+        let fixture = recorded_destination();
+        let before = record_stat(&fixture.record);
+        let (output, value, hits) =
+            import_with_record_faults(&fixture, args, &[("IMPORT_FAULT_NOATIME", "1")]);
+        assert!(
+            hits.contains(&b'n'),
+            "{args:?}: the injected flag failure never fired"
+        );
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {value}");
+        assert_eq!(
+            value["detail"], "project record is invalid; refusing to retarget it",
+            "{args:?}"
+        );
+        assert_eq!(value["imported"], 0);
+        assert_eq!(value["unfinished"], false);
+        assert!(
+            !hits.contains(&b'r'),
+            "{args:?}: the record was read although preservation failed"
+        );
+        assert_eq!(record_stat(&fixture.record), before, "{args:?}");
+        assert!(!default_destination(fixture.root.path()).exists());
     }
 }
 
