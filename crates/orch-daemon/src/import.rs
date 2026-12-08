@@ -5445,39 +5445,228 @@ mod native_tests {
         }
     }
 
-    /// An independent read-only reader of a destination, in its own process and
-    /// holding a read transaction until `release` is called, like the observers
-    /// that attach to a destination while the importer starts.
-    struct AttachedReader(std::process::Child);
-    impl AttachedReader {
-        fn attach(destination: &Path) -> Self {
-            use std::io::BufRead;
-            let mut child = python(
-                destination.parent().unwrap(),
-                "import sqlite3,sys;c=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True);c.execute('BEGIN');c.execute('SELECT count(*) FROM sqlite_master').fetchall();print('attached',flush=True);sys.stdin.read()",
-            )
-            .arg(destination.join("orch.db"))
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-            let mut line = String::new();
-            std::io::BufReader::new(child.stdout.as_mut().unwrap())
-                .read_line(&mut line)
-                .unwrap();
-            assert_eq!(line.trim(), "attached");
-            Self(child)
-        }
-        fn release(mut self) {
-            drop(self.0.stdin.take());
-            assert!(self.0.wait().unwrap().success());
-        }
+    /// How long a reader fixture may take to announce that it is attached. Far
+    /// above its normal start (an interpreter and one read transaction) and far
+    /// below the time a stuck setup should be allowed to hold a test run.
+    const READER_READY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+
+    /// Why a reader fixture was refused before it was handed to a test.
+    #[derive(Debug, PartialEq, Eq)]
+    enum ReaderSetupFailure {
+        /// No announcement arrived within the deadline.
+        TimedOut,
+        /// The fixture closed its output, or wrote bytes that are not text,
+        /// before announcing itself.
+        Closed,
+        /// The first line was not the announcement.
+        Unexpected(String),
     }
-    impl Drop for AttachedReader {
+
+    /// Owns a fixture process from the moment it is spawned: dropping it kills
+    /// and reaps the process, whatever stopped the test that held it.
+    struct ReaderProcess(std::process::Child);
+    impl Drop for ReaderProcess {
         fn drop(&mut self) {
             let _ = self.0.kill();
             let _ = self.0.wait();
         }
+    }
+
+    /// An independent read-only reader of a destination, in its own process and
+    /// holding a read transaction until `release` is called, like the observers
+    /// that attach to a destination while the importer starts.
+    struct AttachedReader(ReaderProcess);
+    impl AttachedReader {
+        /// The real fixture: the interpreter reading `destination`'s database.
+        fn command(destination: &Path) -> std::process::Command {
+            let mut command = python(
+                destination.parent().unwrap(),
+                "import sqlite3,sys;c=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True);c.execute('BEGIN');c.execute('SELECT count(*) FROM sqlite_master').fetchall();print('attached',flush=True);sys.stdin.read()",
+            );
+            command.arg(destination.join("orch.db"));
+            command
+        }
+
+        fn attach(destination: &Path) -> Self {
+            match Self::start(
+                Self::command(destination),
+                "attached",
+                READER_READY_DEADLINE,
+            ) {
+                Ok(reader) => reader,
+                Err((pid, failure)) => {
+                    panic!("reader fixture {pid} was not attached: {failure:?}")
+                }
+            }
+        }
+
+        /// Spawns `command` with piped input and output and waits at most
+        /// `deadline` for its first output line to equal `ready`. A refused
+        /// fixture is killed and reaped before this returns, and its pid is
+        /// returned with the reason.
+        fn start(
+            mut command: std::process::Command,
+            ready: &str,
+            deadline: std::time::Duration,
+        ) -> Result<Self, (u32, ReaderSetupFailure)> {
+            use std::io::BufRead;
+            use std::process::Stdio;
+            use std::sync::mpsc::RecvTimeoutError;
+            let child = command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let pid = child.id();
+            // From here on every exit path, including a panic, reaps the child.
+            let mut process = ReaderProcess(child);
+            let output = process.0.stdout.take().unwrap();
+            let (sender, receiver) = std::sync::mpsc::channel();
+            // The read cannot be interrupted, so it runs on its own thread; killing
+            // the process closes the pipe and ends that thread.
+            std::thread::spawn(move || {
+                let mut line = String::new();
+                let read = std::io::BufReader::new(output).read_line(&mut line);
+                let _ = sender.send(read.map(|read| (read, line)));
+            });
+            let failure = match receiver.recv_timeout(deadline) {
+                Ok(Ok((_, line))) if line.trim() == ready => return Ok(Self(process)),
+                Ok(Ok((0, _))) | Ok(Err(_)) | Err(RecvTimeoutError::Disconnected) => {
+                    ReaderSetupFailure::Closed
+                }
+                Ok(Ok((_, line))) => ReaderSetupFailure::Unexpected(line.trim().to_string()),
+                Err(RecvTimeoutError::Timeout) => ReaderSetupFailure::TimedOut,
+            };
+            drop(process);
+            Err((pid, failure))
+        }
+
+        fn pid(&self) -> u32 {
+            self.0.0.id()
+        }
+
+        fn release(mut self) {
+            drop(self.0.0.stdin.take());
+            assert!(self.0.0.wait().unwrap().success());
+        }
+    }
+
+    /// A stand-in fixture: the same interpreter and the same pipes as the real
+    /// reader, running a script that behaves the way a stuck or failing one would.
+    fn fake_reader(script: &str) -> std::process::Command {
+        python(Path::new("/"), script)
+    }
+
+    /// Far above a kill and a reap, far below the 30 s the scripts would run.
+    const PROMPT: std::time::Duration = std::time::Duration::from_secs(20);
+
+    fn refused(
+        script: &str,
+        deadline: std::time::Duration,
+    ) -> ((u32, ReaderSetupFailure), std::time::Duration) {
+        let started = std::time::Instant::now();
+        match AttachedReader::start(fake_reader(script), "attached", deadline) {
+            Ok(_) => panic!("the fixture must be refused"),
+            Err(error) => {
+                let elapsed = started.elapsed();
+                // The scripts that outlive the test would run for 30 s: a refusal
+                // that waited for one of them to exit on its own was not a kill.
+                assert!(elapsed < PROMPT, "{elapsed:?}");
+                (error, elapsed)
+            }
+        }
+    }
+
+    fn attached(script: &str) -> AttachedReader {
+        match AttachedReader::start(fake_reader(script), "attached", READER_READY_DEADLINE) {
+            Ok(reader) => reader,
+            Err(error) => panic!("the fixture announces itself at once: {error:?}"),
+        }
+    }
+
+    /// A reaped process leaves nothing behind, not even a zombie entry.
+    fn is_reaped(pid: u32) -> bool {
+        !Path::new(&format!("/proc/{pid}")).exists()
+    }
+
+    #[test]
+    fn a_reader_that_announces_itself_is_attached_and_released_in_order() {
+        let reader = attached("print('attached', flush=True)\nimport sys\nsys.stdin.read()");
+        reader.release();
+    }
+
+    #[test]
+    fn an_attached_reader_that_is_dropped_is_killed_and_reaped() {
+        let reader = attached("print('attached', flush=True)\nimport time\ntime.sleep(30)");
+        let pid = reader.pid();
+        let started = std::time::Instant::now();
+        drop(reader);
+        assert!(is_reaped(pid));
+        assert!(started.elapsed() < PROMPT, "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn a_reader_that_never_announces_itself_is_refused_as_timed_out() {
+        let ((_, failure), _) = refused(
+            "import time\ntime.sleep(30)",
+            std::time::Duration::from_millis(300),
+        );
+        assert_eq!(failure, ReaderSetupFailure::TimedOut);
+    }
+
+    #[test]
+    fn a_reader_that_never_announces_itself_is_refused_within_the_deadline_not_at_its_exit() {
+        let ((_, _), elapsed) = refused(
+            "import time\ntime.sleep(30)",
+            std::time::Duration::from_millis(300),
+        );
+        assert!(
+            elapsed >= std::time::Duration::from_millis(300),
+            "{elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn a_reader_that_never_announces_itself_is_reaped_when_refused() {
+        let ((pid, _), _) = refused(
+            "import time\ntime.sleep(30)",
+            std::time::Duration::from_millis(300),
+        );
+        assert!(is_reaped(pid));
+    }
+
+    #[test]
+    fn a_reader_that_exits_before_announcing_is_refused_as_closed_and_reaped() {
+        let ((pid, failure), _) = refused("raise SystemExit(3)", READER_READY_DEADLINE);
+        assert_eq!(failure, ReaderSetupFailure::Closed);
+        assert!(is_reaped(pid));
+    }
+
+    #[test]
+    fn the_real_fixture_on_a_missing_database_is_refused_as_closed_and_reaped() {
+        let root = tempfile::tempdir().unwrap();
+        let destination = root.path().join("destination");
+        match AttachedReader::start(
+            AttachedReader::command(&destination),
+            "attached",
+            READER_READY_DEADLINE,
+        ) {
+            Ok(_) => panic!("a reader of a missing database must be refused"),
+            Err((pid, failure)) => {
+                assert_eq!(failure, ReaderSetupFailure::Closed);
+                assert!(is_reaped(pid));
+            }
+        }
+    }
+
+    #[test]
+    fn a_reader_that_announces_something_else_is_refused_and_reaped() {
+        let ((pid, failure), _) = refused(
+            "print('busy', flush=True)\nimport time\ntime.sleep(30)",
+            READER_READY_DEADLINE,
+        );
+        assert_eq!(failure, ReaderSetupFailure::Unexpected("busy".to_string()));
+        assert!(is_reaped(pid));
     }
 
     /// A one-task source and a destination that already holds an empty database
