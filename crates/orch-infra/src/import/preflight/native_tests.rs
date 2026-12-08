@@ -1447,3 +1447,291 @@ async fn selected_catalogue_producers_fit_equality_and_refuse_one_over_without_s
         );
     }
 }
+
+/// R116 I1 (E19, E26): the retry-queue source validation reserves every capacity it
+/// holds at once on the invocation's ledger, before it allocates, in dry run and
+/// in import alike. Invented source content only.
+mod retry_ledger {
+    use super::*;
+    use crate::import::memory::{AdmittedCatalogue, Budget, Mechanism, MemoryLimit, Phase};
+    use std::mem::size_of;
+
+    const DUE: &str = "1970-01-01T00:00:00Z";
+
+    fn budget(bytes: u64) -> Budget {
+        Budget::new(bytes.to_string().parse::<MemoryLimit>().unwrap())
+    }
+
+    fn entry(id: &str, attempt: u32, error: &str) -> String {
+        format!(
+            r#"{{"task_id":{},"attempt":{attempt},"due_at":"{DUE}","error":{}}}"#,
+            serde_json::to_string(id).unwrap(),
+            serde_json::to_string(error).unwrap()
+        )
+    }
+
+    fn queue(entries: &[(&str, u32, &str)]) -> String {
+        let entries: Vec<_> = entries.iter().map(|e| entry(e.0, e.1, e.2)).collect();
+        format!("[{}]", entries.join(","))
+    }
+
+    fn project(state: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let orch = dir.path().join(".orchestry");
+        // Something for the part of the scan that follows state.json to find.
+        fs::create_dir_all(orch.join("workspaces/unclaimed")).unwrap();
+        fs::write(orch.join("state.json"), state).unwrap();
+        dir
+    }
+
+    async fn dry_run(dir: &tempfile::TempDir, budget: &Budget) -> Report {
+        preflight(
+            dir.path().to_owned(),
+            Options::new(budget.clone()),
+            Arc::new(SystemProbe),
+        )
+        .await
+        .unwrap()
+    }
+
+    /// The import route: the report a prepared import keeps and writes from.
+    async fn import(dir: &tempfile::TempDir, budget: &Budget) -> Report {
+        prepare(
+            dir.path().to_owned(),
+            Options::new(budget.clone()),
+            Arc::new(SystemProbe),
+        )
+        .await
+        .unwrap()
+        .report
+    }
+
+    /// The Task digest chain a prepared import admits after its check, even with no
+    /// Task: one 32-byte link for the root. The dry-run route has no chain.
+    const CHAIN_ROOT: u64 = 32;
+
+    /// Whether the import route refuses at `limit`: a finding in its report, or the
+    /// chain admission after a clean check.
+    async fn import_refused(dir: &tempfile::TempDir, limit: u64) -> bool {
+        match prepare(
+            dir.path().to_owned(),
+            Options::new(budget(limit)),
+            Arc::new(SystemProbe),
+        )
+        .await
+        {
+            Ok(prepared) => prepared.report.refused(),
+            Err(PreflightError::Memory(_)) => true,
+            Err(error) => panic!("{error:?}"),
+        }
+    }
+
+    /// The smallest limit at which the check is not refused. Both routes agree on it.
+    async fn least_limit(dir: &tempfile::TempDir) -> u64 {
+        let (mut low, mut high) = (1u64, 1 << 24);
+        while low < high {
+            let middle = low + (high - low) / 2;
+            let dry = !dry_run(dir, &budget(middle)).await.refused();
+            let checked = match prepare(
+                dir.path().to_owned(),
+                Options::new(budget(middle)),
+                Arc::new(SystemProbe),
+            )
+            .await
+            {
+                Ok(prepared) => !prepared.report.refused(),
+                // Only the chain, after a clean check, may refuse here.
+                Err(PreflightError::Memory(_)) => dry,
+                Err(error) => panic!("{error:?}"),
+            };
+            assert_eq!(dry, checked, "the routes disagree at {middle}");
+            if dry {
+                high = middle;
+            } else {
+                low = middle + 1;
+            }
+        }
+        low
+    }
+
+    /// The import route's own least limit: the dry-run one, or the chain root on top
+    /// where the chain is the larger holder, never more than the root above it.
+    async fn least_import_limit(dir: &tempfile::TempDir, least: u64) -> u64 {
+        for limit in least..=least + CHAIN_ROOT {
+            if !import_refused(dir, limit).await {
+                return limit;
+            }
+        }
+        panic!("the import route needs more than the chain root above {least}");
+    }
+
+    /// Every simultaneously held capacity of the position index, from first principles.
+    fn working(ids: &[&str]) -> u64 {
+        let count = ids.len() as u64;
+        let width = u64::from(count.max(1).ilog10()) + 1;
+        let keys = ids.iter().map(|id| id.len() as u64).sum::<u64>() + count * width;
+        count * size_of::<&serde_json::value::RawValue>() as u64
+            + count * size_of::<usize>() as u64
+            + count * width
+            + AdmittedCatalogue::<(String, String), (String, Option<u64>)>::working_bytes(
+                count, keys, 0,
+            )
+            .unwrap()
+    }
+
+    fn memory_finding(report: &Report, limit: u64) {
+        assert_eq!(
+            report
+                .refusals
+                .listed
+                .iter()
+                .map(|f| (f.path.as_str(), f.rule))
+                .collect::<Vec<_>>(),
+            [("state.json", "memory_budget")]
+        );
+        let finding = &report.refusals.listed[0];
+        assert_eq!(finding.limit, Some(limit));
+        assert!(finding.observed.as_deref().unwrap().parse::<u64>().unwrap() > limit);
+        assert_eq!(
+            (finding.mechanism, finding.phase),
+            (Some(Mechanism::Orch), Some(Phase::PreWrite))
+        );
+        assert!(!finding.detail.contains("task"), "{}", finding.detail);
+    }
+
+    #[tokio::test]
+    async fn the_position_index_is_reserved_exactly_and_one_byte_less_is_refused_in_both_routes() {
+        let ids = ["a", "ab", "a", "b", "c", "ab"];
+        let entries: Vec<_> = ids.iter().map(|id| (*id, 1, "same")).collect();
+        let dir = project(&format!(r#"{{"retry_queue":{}}}"#, queue(&entries)));
+        let empty = project("{}");
+        let base = match least_limit(&empty).await {
+            1 => 0,
+            other => other,
+        };
+        let least = least_limit(&dir).await;
+        assert_eq!(least - base, working(&ids));
+
+        for route in 0..2 {
+            let exact_limit = if route == 0 {
+                least
+            } else {
+                least_import_limit(&dir, least).await
+            };
+            let exact = budget(exact_limit);
+            let report = if route == 0 {
+                dry_run(&dir, &exact).await
+            } else {
+                import(&dir, &exact).await
+            };
+            assert!(!report.refused(), "{:?}", report.refusals);
+            assert_eq!(report.counts.retry_duplicate_entries, 2);
+            assert_eq!(report.counts.workspaces_listed, 1);
+            assert_eq!(
+                exact.remaining().unwrap(),
+                exact_limit,
+                "everything was released"
+            );
+
+            let short = budget(least - 1);
+            let report = if route == 0 {
+                dry_run(&dir, &short).await
+            } else {
+                import(&dir, &short).await
+            };
+            memory_finding(&report, least - 1);
+            assert_eq!(short.remaining().unwrap(), least - 1, "nothing leaked");
+            // The scan ended at the refusal, as it does for an event file: neither
+            // the rest of this check nor the workspaces after it ran.
+            assert_eq!(report.counts.retry_duplicate_entries, 0);
+            assert_eq!(report.counts.workspaces_listed, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_member_name_buffer_is_reserved_before_a_long_escaped_name_is_read() {
+        // 5,000 characters, every one of them spelled as an escape.
+        let name = "\\u0061".repeat(5000);
+        let state = format!(
+            r#"{{"{name}":1,"retry_queue":{}}}"#,
+            queue(&[("t", 1, "e")])
+        );
+        let dir = project(&state);
+        let empty = project(&format!(r#"{{"{name}":1}}"#));
+        let base = match least_limit(&empty).await {
+            1 => 0,
+            other => other,
+        };
+        let least = least_limit(&dir).await;
+        let slots = size_of::<&serde_json::value::RawValue>() as u64;
+        assert_eq!(least - base, slots + 3 * 5000 + 8);
+        let exact = budget(least_import_limit(&dir, least).await);
+        assert!(!import(&dir, &exact).await.refused());
+        memory_finding(&import(&dir, &budget(least - 1)).await, least - 1);
+    }
+
+    #[tokio::test]
+    async fn repeated_ids_keep_byte_exact_semantics_and_first_positions_in_queue_order() {
+        let long = "x".repeat(300);
+        let entries = [
+            ("a", 1, "e"),
+            ("ab", 1, "e"),
+            ("a", 1, "e"),
+            ("", 1, "e"),
+            ("ab", 1, "changed"),
+            ("a", 1, "e"),
+            ("a\u{0}", 1, "e"),
+            ("a", 1, "changed"),
+            ("é", 1, "e"),
+            ("é", 1, "e"),
+            ("", 1, "e"),
+            (long.as_str(), 1, "e"),
+            (long.as_str(), 2, "e"),
+        ];
+        let dir = project(&format!(r#"{{"retry_queue":{}}}"#, queue(&entries)));
+        let report = dry_run(&dir, &budget(1 << 30)).await;
+        let found: Vec<_> = report
+            .refusals
+            .listed
+            .iter()
+            .map(|f| (f.rule, f.detail.as_str()))
+            .collect();
+        let (empty, rest) = (found[0], &found[1..]);
+        assert_eq!(empty.0, "state_retry_attempt");
+        assert!(empty.1.contains("queue position 3"), "{}", empty.1);
+        assert_eq!(
+            rest.iter().map(|f| f.0).collect::<Vec<_>>(),
+            [
+                "state_retry_conflict",
+                "state_retry_conflict",
+                "state_retry_attempt",
+                "state_retry_conflict"
+            ]
+        );
+        assert!(rest[0].1.contains("positions 1 and 4"), "{}", rest[0].1);
+        assert!(rest[1].1.contains("positions 0 and 7"), "{}", rest[1].1);
+        assert!(rest[2].1.contains("queue position 10"), "{}", rest[2].1);
+        assert!(rest[3].1.contains("positions 11 and 12"), "{}", rest[3].1);
+        // Positions 2, 5, 9 and 10 repeat their first entry byte for byte.
+        assert_eq!(report.counts.retry_duplicate_entries, 4);
+        assert_eq!(found.len(), 5);
+    }
+
+    #[tokio::test]
+    async fn the_last_retry_queue_member_wins_under_any_spelling_of_its_name() {
+        // Two entries first, one entry last: only the last member is the queue.
+        let first = queue(&[("x", 1, "e"), ("y", 1, "e")]);
+        let last = queue(&[("t", 1, "e")]);
+        for name in ["retry_queue", "retry\\u005fqueue", "\\u0072etry_queue"] {
+            let dir = project(&format!(r#"{{"retry_queue":{first},"{name}":{last}}}"#));
+            let report = dry_run(&dir, &budget(1 << 30)).await;
+            assert!(!report.refused(), "{name}: {:?}", report.refusals);
+            assert_eq!(report.counts.retry_entries, 1, "{name}");
+        }
+        // The reserved raw-value key is an ordinary member name, not a queue.
+        let dir = project(&format!(
+            r#"{{"$serde_json::private::RawValue":{first},"retry_queue":{last}}}"#
+        ));
+        assert!(!dry_run(&dir, &budget(1 << 30)).await.refused());
+    }
+}

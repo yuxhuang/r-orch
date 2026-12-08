@@ -144,35 +144,43 @@ pub fn open_connection_with_memory<'a>(
     } else {
         None
     };
-    if role != ConnectionRole::Reader {
-        match data.root().create_file("orch.db") {
-            Ok(_) => (),
-            Err(ConfinedError::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
-            Err(e) => return Err(e.into()),
+    // From here SQLite itself can refuse for want of heap. Its raw error carries no
+    // byte count and the caller sees only a connection failure, so latch it on the
+    // shared ledger for the facade to report as a resource refusal.
+    let opened = (|| -> Result<Connection> {
+        if role != ConnectionRole::Reader {
+            match data.root().create_file("orch.db") {
+                Ok(_) => (),
+                Err(ConfinedError::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+                Err(e) => return Err(e.into()),
+            }
         }
-    }
-    let flags = if role == ConnectionRole::Reader {
-        OpenFlags::SQLITE_OPEN_READ_ONLY
-    } else {
-        OpenFlags::SQLITE_OPEN_READ_WRITE
-    };
-    let mut conn = Connection::open_with_flags(
-        data.database_path(),
-        flags | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
-    if memory.is_offline() {
-        super::heap::HeapPolicy::early_connection(&conn)?;
-    }
-    let version = conn.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))? as usize;
-    if version > super::migrations::SCHEMA_VERSION {
-        return Err(SqliteError::NewerSchema {
-            database: version,
-            binary: super::migrations::SCHEMA_VERSION,
-        });
-    }
-    configure(&mut conn, role, sync, memory.is_offline())?;
+        let flags = if role == ConnectionRole::Reader {
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+        } else {
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+        };
+        let mut conn = Connection::open_with_flags(
+            data.database_path(),
+            flags | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        if memory.is_offline() {
+            super::heap::HeapPolicy::early_connection(&conn)?;
+        }
+        let version =
+            conn.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))? as usize;
+        if version > super::migrations::SCHEMA_VERSION {
+            return Err(SqliteError::NewerSchema {
+                database: version,
+                binary: super::migrations::SCHEMA_VERSION,
+            });
+        }
+        configure(&mut conn, role, sync, memory.is_offline())?;
+        Ok(conn)
+    })();
+    let connection = opened.inspect_err(|error| memory.observe(error))?;
     Ok(ConnectionHandle {
-        connection: conn,
+        connection,
         directory: data,
         _heap: heap,
         memory: memory.clone(),

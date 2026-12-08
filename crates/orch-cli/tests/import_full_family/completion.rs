@@ -865,10 +865,10 @@ fn completion_uses_the_selected_ledger_and_cleans_up_refusals() {
     // live envelope. The same ledger must still contain its heap reservation.
     let refused = run(
         root.path(),
-        &["--resume", "--memory-limit-bytes", "150994944"],
+        &["--resume", "--memory-limit-bytes", "234881024"],
         2,
     );
-    assert_eq!(refused["memory_budget"]["limit"], 150994944);
+    assert_eq!(refused["memory_budget"]["limit"], 234881024);
     assert_eq!(refused["memory_budget"]["mechanism"], "orch");
     assert!(!root.path().join("source/.orch-project").exists());
     assert_eq!(all_rows(&database(root.path())), before);
@@ -985,7 +985,7 @@ fn zero_length_prompt_objects_still_reserve_the_native_reader_window() {
     let base = root.path().join("source/.orchestry/runs");
     fs::create_dir_all(&base).unwrap();
     fs::write(base.join("run_empty.json"),serde_json::to_vec(&json!({"id":"run_empty","task_id":"task_missing","agent_id":"agent_missing","attempt":0,"status":"succeeded","started_at":"opaque","workspace_path":"/never/open","prompt":""})).unwrap()).unwrap();
-    let refusal = run(root.path(), &["--memory-limit-bytes", "150994944"], 1);
+    let refusal = run(root.path(), &["--memory-limit-bytes", "419430400"], 1);
     assert_eq!(refusal["memory_budget"]["phase"], "post_write");
     assert_eq!(refusal["memory_budget"]["mechanism"], "orch");
     assert!(!root.path().join("source/.orch-project").exists());
@@ -1000,7 +1000,7 @@ fn zero_length_prompt_objects_still_reserve_the_native_reader_window() {
     let before = all_rows(&database(root.path()));
     run(
         root.path(),
-        &["--dry-run", "--memory-limit-bytes", "150994944"],
+        &["--dry-run", "--memory-limit-bytes", "419430400"],
         2,
     );
     assert_eq!(all_rows(&database(root.path())), before);

@@ -37,6 +37,10 @@ pub struct ImportRow {
     pub run: Option<ImportRun>,
     /// Opaque confined-source identity for initial Task staging.
     pub task_source: Option<TaskSource>,
+    /// The selected ledger's charge for this decoded row, taken by `load_row` before
+    /// the source was read and shared by every clone, so a queued or dropped waiter
+    /// cannot release it while another holder still retains the row.
+    pub(crate) _custody: Option<std::sync::Arc<memory::Reservation>>,
 }
 
 /// Immutable input retained until the writer's durability receipt has been drained.

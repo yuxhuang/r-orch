@@ -207,6 +207,11 @@ impl Reservation {
     pub fn bytes(&self) -> u64 {
         self.bytes
     }
+    /// Whether this charge is on `budget`'s ledger, for a consumer handed a
+    /// reservation it must not accept from another invocation.
+    pub fn belongs_to(&self, budget: &Budget) -> bool {
+        Arc::ptr_eq(&self.budget.state, &budget.state)
+    }
     /// Move `other`'s charge into this guard without touching the ledger, so a
     /// per-item guard can become part of the batch that now owns the item. Both
     /// guards must belong to one budget and one mechanism; otherwise `other` is

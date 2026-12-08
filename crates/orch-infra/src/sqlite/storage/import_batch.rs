@@ -102,6 +102,38 @@ impl ImportProgress {
 struct ActiveTask {
     row: Arc<crate::import::ImportRow>,
     plan: Arc<super::super::task_sql::writes::CompiledTaskStage>,
+    /// Admission for this Task's source, plan and codec overlap. Shared into every
+    /// queued closure, so a dropped waiter cannot release it while work retains data.
+    charge: Arc<crate::import::memory::Reservation>,
+}
+
+/// Source-based working envelope for one admitted Task (not an RSS measurement):
+/// its serialised size dominates every string and sequence, and 128 bytes per
+/// serialised byte cover the retained value, the compiled rows and their slots,
+/// the cold check's clones and the codec detail while they coexist. Fixed headers
+/// and metadata have a separate 64 KiB allowance.
+fn task_envelope(entity: &Entity) -> store::Result<u64> {
+    struct Count(u64);
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_add(bytes.len() as u64)
+                .ok_or_else(|| std::io::Error::other("Task size overflow"))?;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, entity)
+        .map_err(|_| backend("Task input cannot be encoded"))?;
+    count
+        .0
+        .checked_mul(128)
+        .and_then(|bytes| bytes.checked_add(65_536))
+        .ok_or_else(|| backend("Task memory size overflow"))
 }
 
 /// Task import authority confined to one storage owner, source and locked
@@ -115,6 +147,7 @@ pub struct ImportTaskSession {
     source: String,
     active: Option<ActiveTask>,
     valid: bool,
+    _reservation: Arc<crate::import::memory::Reservation>,
 }
 
 impl SqliteStorage {
@@ -130,10 +163,27 @@ impl SqliteStorage {
         {
             return Err(backend("Task import requires owner and absolute source"));
         }
+        // Reserve before allocating the session; the queued closure shares the
+        // guard, so it outlives a dropped waiter.
+        let held = Arc::new(
+            self.owner
+                .shared
+                .memory
+                .budget()
+                .reserve(
+                    crate::import::memory::Mechanism::Orch,
+                    (std::mem::size_of::<ImportTaskSession>()
+                        + 4 * (source.len() + caller.project.len() + 256))
+                        as u64,
+                )
+                .map_err(|_| backend("import memory budget exhausted"))?,
+        );
+        let queued_hold = held.clone();
         let input = source.clone();
         let attempt = self
             .retained_write(caller.clone(), store::Lane::Entities, None)
             .attempt_unit(Box::new(move |unit| {
+                let _queued_hold = queued_hold;
                 let project = unit.caller().project.clone();
                 let key = format!("import:{project}");
                 let value: Option<String> = unit
@@ -164,6 +214,7 @@ impl SqliteStorage {
             source,
             active: None,
             valid: true,
+            _reservation: held,
         });
         Ok((attempt, session))
     }
@@ -181,9 +232,22 @@ impl SqliteStorage {
             session.valid = false;
             return Err(backend("Task session already has an unsealed Task"));
         }
+        // Reserve the envelope before the value is retained or compiled. A refusal
+        // here leaves the session usable, since nothing was written.
+        let charge = Arc::new(
+            self.owner
+                .shared
+                .memory
+                .budget()
+                .reserve(
+                    crate::import::memory::Mechanism::Orch,
+                    task_envelope(&row.entity)?,
+                )
+                .map_err(|_| backend("import memory budget exhausted"))?,
+        );
         let row = Arc::new(row);
         let (attempt, sealed, plan) = self
-            .stage_session_step(session, row.clone(), check_only, None)
+            .stage_session_step(session, row.clone(), check_only, None, charge.clone())
             .await?;
         session.active = match plan {
             Some(plan)
@@ -192,7 +256,7 @@ impl SqliteStorage {
                     && attempt.outcome == crate::sqlite::WriteOutcome::Committed
                     && attempt.result.is_ok() =>
             {
-                Some(ActiveTask { row, plan })
+                Some(ActiveTask { row, plan, charge })
             }
             _ => None,
         };
@@ -210,7 +274,13 @@ impl SqliteStorage {
             return Err(backend("Task session has no unsealed Task"));
         };
         let (attempt, sealed, plan) = self
-            .stage_session_step(session, active.row.clone(), false, Some(active.plan))
+            .stage_session_step(
+                session,
+                active.row.clone(),
+                false,
+                Some(active.plan),
+                active.charge.clone(),
+            )
             .await?;
         session.active = match plan {
             Some(plan)
@@ -221,6 +291,7 @@ impl SqliteStorage {
                 Some(ActiveTask {
                     row: active.row,
                     plan,
+                    charge: active.charge,
                 })
             }
             _ => None,
@@ -234,6 +305,7 @@ impl SqliteStorage {
         row: Arc<crate::import::ImportRow>,
         check_only: bool,
         trusted: Option<Arc<super::super::task_sql::writes::CompiledTaskStage>>,
+        charge: Arc<crate::import::memory::Reservation>,
     ) -> store::Result<(
         WriteAttempt,
         bool,
@@ -247,9 +319,12 @@ impl SqliteStorage {
         let receipt = Arc::new(Mutex::new(None));
         let slot = receipt.clone();
         let source = session.source.clone();
+        let queued_base = session._reservation.clone();
         let attempt = self
             .retained_write(session.caller.clone(), store::Lane::Entities, None)
             .attempt_unit(Box::new(move |unit| {
+                let _queued_base = queued_base;
+                let _queued_charge = charge;
                 let step =
                     unit.stage_import_task_checked(source, row, check_only, true, trusted)?;
                 *slot.lock().map_err(|_| backend("Task receipt lock"))? = Some(step);
@@ -1053,6 +1128,7 @@ mod tests {
     }
     fn row(name: &str, hash: char) -> ImportRow {
         ImportRow {
+            _custody: None,
             entity: Entity::Template(store::TemplateEntry {
                 name: name.into(),
                 body: "synthetic body".into(),
@@ -1263,6 +1339,7 @@ mod tests {
         task.created_at = "2025-01-01T00:00:00.000Z".into();
         task.updated_at = task.created_at.clone();
         let task_row = ImportRow {
+            _custody: None,
             entity: Entity::Task(Box::new(task)),
             source_sha256: "a".repeat(64),
             run: None,
@@ -1484,6 +1561,7 @@ mod run_tests {
         value.id = format!("run_{number}");
         value.attempt = attempt.unwrap_or(0);
         ImportRow {
+            _custody: None,
             entity: Entity::Run(Box::new(value)),
             source_sha256: "a".repeat(64),
             task_source: None,
@@ -1920,6 +1998,7 @@ mod task_recovery_tests {
             original.updated_at = original.created_at.clone();
             original.status = orch_domain::TaskStatus::InProgress;
             let row = crate::import::ImportRow {
+                _custody: None,
                 entity: Entity::Task(Box::new(original.clone())),
                 source_sha256: "a".repeat(64),
                 run: None,
@@ -4224,6 +4303,7 @@ mod event_import_tests {
                 ImportBatch {
                     source: source_name.clone(),
                     rows: vec![crate::import::ImportRow {
+                        _custody: None,
                         entity: Entity::Config(orch_core::store::ConfigEntry {
                             key: "synthetic".into(),
                             value: "true".into(),
@@ -4381,6 +4461,7 @@ mod event_import_tests {
                 ImportBatch {
                     source: "/synthetic".into(),
                     rows: vec![crate::import::ImportRow {
+                        _custody: None,
                         entity: Entity::Config(orch_core::store::ConfigEntry {
                             key: "synthetic".into(),
                             value: "true".into(),

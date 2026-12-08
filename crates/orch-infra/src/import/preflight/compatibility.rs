@@ -378,6 +378,10 @@ mod tests {
                 state_plan: None,
                 legacy_pins: Vec::new(),
                 listed: 0,
+                metadata: crate::import::preflight::source::Metadata::new(
+                    options.budget.clone(),
+                    options.metadata_limit,
+                ),
                 tasks: BTreeMap::new(),
                 auto_agent: false,
                 inherited_agent_policy: false,

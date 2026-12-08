@@ -1,8 +1,9 @@
 use orch_infra::data_dir::{DataDir, Holder, LockKind};
+use orch_infra::import::memory::{Budget, Mechanism};
 use orch_infra::sqlite::{
-    ConnectionRole, Synchronous,
+    ConnectionRole, SqliteError, SqliteMemory, Synchronous,
     migrations::{DiskSpace, INITIAL_SCHEMA, apply_migrations, migrate},
-    open_connection,
+    open_connection, open_connection_with_memory,
 };
 
 fn data(tmp: &tempfile::TempDir) -> DataDir {
@@ -1615,5 +1616,199 @@ fn message_upgrade_copies_all_sibling_authority_and_references_and_keeps_checked
             .unwrap()
             .count(),
         1
+    );
+}
+
+/// Tables and rows of a database, as one comparable value.
+fn catalogue(conn: &rusqlite::Connection) -> (i64, Vec<(String, i64)>) {
+    let version = conn
+        .query_row::<i64, _, _>("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    let tables: Vec<String> = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let counts = tables
+        .into_iter()
+        .map(|table| {
+            let rows = conn
+                .query_row::<i64, _, _>(&format!("SELECT count(*) FROM \"{table}\""), [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            (table, rows)
+        })
+        .collect();
+    (version, counts)
+}
+
+/// A writer on `dir` whose ledger has room for the connection and nothing more:
+/// the returned guard holds everything else, so the first reservation the
+/// migration makes is refused.
+fn starved_writer<'a>(
+    dir: &'a orch_infra::data_dir::DataDir,
+) -> (
+    orch_infra::sqlite::ConnectionHandle<'a>,
+    SqliteMemory,
+    orch_infra::import::memory::Reservation,
+) {
+    let budget = Budget::new(Default::default());
+    let memory = SqliteMemory::new(budget.clone()).unwrap();
+    let conn =
+        open_connection_with_memory(dir, ConnectionRole::Writer, Synchronous::Normal, &memory)
+            .unwrap();
+    let rest = budget.remaining().unwrap();
+    let filler = budget.reserve(Mechanism::Fixed, rest).unwrap();
+    (conn, memory, filler)
+}
+
+fn refused_for_memory(result: Result<(), SqliteError>) {
+    match result {
+        Err(SqliteError::Memory(failure)) => {
+            assert!(matches!(failure.mechanism, Mechanism::Orch), "{failure:?}");
+        }
+        other => panic!("expected the migration working set to be refused, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_refused_migration_working_set_is_not_a_destination_write_on_a_fresh_database() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = data(&tmp);
+    let (mut conn, memory, _filler) = starved_writer(&dir);
+    let before = catalogue(&rusqlite::Connection::open(dir.database_path()).unwrap());
+    assert_eq!(before, (0, vec![]));
+    refused_for_memory(apply_migrations(
+        &dir,
+        &mut conn,
+        &[INITIAL_SCHEMA],
+        plenty(),
+    ));
+    assert!(!memory.destination_written());
+    drop(conn);
+    assert_eq!(
+        catalogue(&rusqlite::Connection::open(dir.database_path()).unwrap()),
+        before,
+        "no table or row changed"
+    );
+}
+
+#[test]
+fn a_refused_migration_working_set_leaves_a_retained_older_schema_and_its_rows() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = data(&tmp);
+    let (before, steps) = {
+        let mut conn = open_connection(&dir, ConnectionRole::Writer, Synchronous::Normal).unwrap();
+        apply_migrations(&dir, &mut conn, &[INITIAL_SCHEMA], plenty()).unwrap();
+        project(&conn);
+        (
+            catalogue(&conn),
+            [
+                INITIAL_SCHEMA,
+                "INSERT INTO daemon_config VALUES('next','x',1)",
+            ],
+        )
+    };
+    assert!(
+        before
+            .1
+            .iter()
+            .any(|(table, rows)| table == "projects" && *rows == 1)
+    );
+    let (mut conn, memory, _filler) = starved_writer(&dir);
+    refused_for_memory(apply_migrations(&dir, &mut conn, &steps, plenty()));
+    assert!(!memory.destination_written());
+    assert_eq!(catalogue(&conn), before, "no table, row or version changed");
+    assert!(
+        !tmp.path().join("data/backups").exists()
+            || std::fs::read_dir(tmp.path().join("data/backups"))
+                .unwrap()
+                .count()
+                == 0,
+        "the refusal came before the checked copy"
+    );
+}
+
+#[test]
+fn known_read_only_refusals_and_a_current_schema_are_not_destination_writes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = data(&tmp);
+    let budget = Budget::new(Default::default());
+    let memory = SqliteMemory::new(budget).unwrap();
+    let mut conn =
+        open_connection_with_memory(&dir, ConnectionRole::Writer, Synchronous::Normal, &memory)
+            .unwrap();
+    apply_migrations(&dir, &mut conn, &[INITIAL_SCHEMA], plenty()).unwrap();
+    assert!(memory.destination_written(), "the first migration wrote");
+    // A fresh context on the same, now current, schema: nothing to do, nothing noted.
+    let current = SqliteMemory::new(Budget::new(Default::default())).unwrap();
+    let mut again =
+        open_connection_with_memory(&dir, ConnectionRole::Writer, Synchronous::Normal, &current)
+            .unwrap_or_else(|_| unreachable!("the first handle still holds the lock"));
+    apply_migrations(&dir, &mut again, &[INITIAL_SCHEMA], plenty()).unwrap();
+    assert!(
+        !current.destination_written(),
+        "a current schema is a no-op"
+    );
+    // A database newer than the binary, and a disk below its floor, refuse before any write.
+    let before = catalogue(&again);
+    let low = DiskSpace {
+        available: 1,
+        total: 200 * 1024 * 1024 * 1024,
+    };
+    project(&again);
+    let populated = catalogue(&again);
+    let floor = SqliteMemory::new(Budget::new(Default::default())).unwrap();
+    let mut third =
+        open_connection_with_memory(&dir, ConnectionRole::Writer, Synchronous::Normal, &floor)
+            .unwrap();
+    let error = apply_migrations(
+        &dir,
+        &mut third,
+        &[
+            INITIAL_SCHEMA,
+            "INSERT INTO daemon_config VALUES('n','x',1)",
+        ],
+        low,
+    )
+    .unwrap_err();
+    assert!(matches!(error, SqliteError::DiskFloor { .. }), "{error:?}");
+    assert!(!floor.destination_written());
+    assert_ne!(before, populated);
+    assert_eq!(catalogue(&third), populated);
+    let newer = SqliteMemory::new(Budget::new(Default::default())).unwrap();
+    let mut fourth =
+        open_connection_with_memory(&dir, ConnectionRole::Writer, Synchronous::Normal, &newer)
+            .unwrap();
+    let error = apply_migrations(&dir, &mut fourth, &[], plenty()).unwrap_err();
+    assert!(
+        matches!(error, SqliteError::NewerSchema { .. }),
+        "{error:?}"
+    );
+    assert!(!newer.destination_written());
+}
+
+#[test]
+fn a_migration_that_fails_after_it_started_stays_a_destination_write() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = data(&tmp);
+    let memory = SqliteMemory::new(Budget::new(Default::default())).unwrap();
+    let mut conn =
+        open_connection_with_memory(&dir, ConnectionRole::Writer, Synchronous::Normal, &memory)
+            .unwrap();
+    let error = apply_migrations(
+        &dir,
+        &mut conn,
+        &[INITIAL_SCHEMA, "THIS IS INVALID SQL"],
+        plenty(),
+    )
+    .unwrap_err();
+    assert!(matches!(error, SqliteError::Sql(_)), "{error:?}");
+    assert!(
+        memory.destination_written(),
+        "a failed migration may have changed the destination: never pre-write"
     );
 }
