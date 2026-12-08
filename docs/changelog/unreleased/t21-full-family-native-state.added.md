@@ -1,1 +1,1 @@
-Offline imports now preserve legacy retry diagnostics, historical totals and onboarding, and recover admitted interrupted work in bounded resumable database transactions. Imported projects remain unfinished until the remaining import phases complete.
+Offline imports preserve legacy retry diagnostics, historical totals and onboarding, and recover admitted interrupted work in bounded resumable database transactions. An interrupted prefix remains unfinished until import completion succeeds.

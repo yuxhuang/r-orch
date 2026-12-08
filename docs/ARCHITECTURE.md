@@ -324,12 +324,16 @@ container-less (`CONTAINER_LESS_COMMANDS` in `tree.rs`), sends no protocol opera
 `commands/import.rs` builds a typed `ImportRequest` from its flags and the environment (`ORCH_DATA_HOME`,
 else `$HOME/.orchestry/daemons`; `ORCH_DATA_DIR`; `ORCH_SOCKET`), calls `orch_daemon::import_offline(request,
 cancel)`, sets the cancel flag on SIGINT or SIGTERM and keeps awaiting the result, and prints the
-`ImportOutcome`. An explicit `ORCH_DATA_DIR` names the destination and leaves the data home unused. The facade in `crates/orch-daemon/src/import.rs` composes the whole-source preflight and the
+`ImportOutcome`. An explicit `ORCH_DATA_DIR` names the destination; completion still publishes the project
+record under the data home. The facade in `crates/orch-daemon/src/import.rs` composes the whole-source preflight and the
 native writer of `orch-infra`; its request and outcome carry no storage handle, callback or SQL, and the CLI
-gains no edge to `orch-infra`. The first caller is bounded: it checks a whole stopped 1.0 source, writes
-only templates and ends every run that wrote or may have written unfinished (exit 1); a known refusal that
-wrote nothing is exit 2. Its guard refuses an existing destination that lacks its lock rather than repairing it. The spec's "Offline importer first caller" has the
-contract and the plan's T21 row what remains.
+gains no edge to `orch-infra`. The offline caller checks a stopped 1.0 source and imports native config,
+indexed entities, teams, Runs, staged Tasks, state, events and attachments. Successful completion verifies
+the final transaction and destination before publishing `.orch-project` and exiting 0; interrupted or
+uncertain writes retain a prefix (exit 1), and pre-write refusals exit 2. `--yes` confirms the implicit trust
+of imported preapproval. Its guard refuses an existing destination that lacks its lock rather than repairing
+it. The spec's "Offline importer first caller" has the contract and the plan's T21 row what remains.
+The implementation of completion does not establish full T21 acceptance or authorize daemon cutover.
 
 The CLI's normal workspace dependencies are client, core, daemon, domain, proto and TUI. Engine and infra
 are dev dependencies only, and peer is absent. The gate checks declared dependency kinds, aliases,

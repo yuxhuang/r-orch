@@ -3733,42 +3733,34 @@ first to run it outside its tests.
 
 ### T21 first offline caller slice
 
-Status: a first, bounded slice that applies from the change that lands it. It activates nothing and uses no live
-copy. The spec's "Offline importer first caller (as built)" has the contract: `orch import` checks a whole
-stopped 1.0 project, can write only templates, and ends every run that wrote, or may have written, with exit 1
-and `unfinished: true`; exit 2 is a known refusal that wrote nothing. This slice does not complete T21 and closes no gate.
+Issue 541 reconciliation. Status: the template-only first slice has been superseded by the landed directory caller. Native config and
+five indexed families (#536), teams, Runs, staged Tasks, state, events, attachments and completion now have
+production callers. The spec's [offline caller contract](../specs/2026-11-20-sqlite-storage.md#offline-importer-first-caller-as-built)
+describes the current behavior. A successful import can exit 0 and publish discovery; unfinished prefixes
+and failed/unknown writes remain resumable or require the recovery named by their diagnostic.
+This is documentation reconciliation, not full T21 acceptance, cutover or release.
 
-What the slice adds, by crate:
+| Surface | As built | Source / focused verification target |
+|---|---|---|
+| CLI and facade | Container-less, owner-only, no daemon startup; `--yes` confirms implicit trust; `--memory-limit-bytes` selects an invocation-local limit, default 1 GiB | `orch-cli/src/commands/import.rs`, `orch-daemon/src/import.rs`; `import_offline`, `import_full_family` |
+| Native settings | Compact JSON dotted leaves; only `run_cap` represents the legacy concurrent-agent setting; unknown keys remain inert in `legacy.config`; absent prompt is a null parent row, a present object has only present known child rows | `orch-infra/src/import/preflight/compatibility.rs`; `import_reader_full_caller::known_config_values_keep_json_types_and_unknown_policy_keys_stay_inert` |
+| Source order and resume | Five indexed families retain dense source ranks; additions must preserve retained hashes, values and ranks. Adding an unlisted identity before a retained unlisted identity refuses rather than reorders it. Baseline and prefix checks impose additional conditions | `orch-infra/src/import/mod.rs` (`ImportInventory`), `preflight/check.rs`, `sqlite/storage/import_batch.rs`; `import_reader_full_caller` |
+| Remaining source families | Teams, Runs, staged Tasks, state recovery, events and attachments have bounded checkpoint paths and final validation | `orch-cli/tests/import_full_family/`, `import_native_teams.rs` |
+| Completion and replay | Final transaction validates its own writes; writer drain, durability and full destination verification precede pointer publication. A healthy replay repairs only a missing pointer; it does not reimport added source rows or reset policy | `orch-daemon/src/import.rs`, `orch-infra/src/import/completion.rs`; `import_full_family::completion` |
 
-| Crate | Addition |
-|---|---|
-| `orch-cli` | `commands/import.rs` (`ImportCmd`; builds an `ImportRequest`, calls `orch_daemon::import_offline`, sets the cancel flag on SIGINT or SIGTERM and keeps waiting, prints the `ImportOutcome`); `import` in `ALL_KNOWN_COMMANDS` and `CONTAINER_LESS_COMMANDS` (`tree.rs`); the dispatch arm in `lib.rs` |
-| `orch-daemon` | `import.rs`: `import_offline`, `ImportRequest`, `ImportOutcome`, re-exported from `lib.rs` behind a private `mod import`; composes the preflight, the guards and the native writer; no storage handle, protocol operation or callback leaves it. It resolves the destination outside the source, refuses a destination whose deepest existing entry is a symbolic link before resolving it, and creates the data home only when no explicit destination is set. Setup records each successful `mkdirat` and the holder publication, so a refusal before either is exit 2 and a failure after either, or a setup or worker task that fails with an unknown outcome, is exit 1 |
-| `orch-infra` | `import::preflight::{prepare_offline, PreparedImport}` (the check keeps its source descriptor, the 1.0 owner lock and the hash of each template; `verify_source`, `template_inventory`, `load_template`); the `utf8` refusal of a template stem or body; `data_dir::ImportGuard` (canonical path first, then the inode check; `into_data_dir` reports through `ImportTransitionError` whether the failure may already have written); `sqlite::storage::import_batch` (`check_import_source`, `import_batch`); `import::{ImportRow, ImportBatch}` |
-| `xtask` | `CLI_DAEMON_SITES` gains `commands/import.rs` with exactly `import_offline`, `ImportRequest` and `ImportOutcome`; the bootstrap contracts pin the facade's signature, both payload structs, the private module and its one `pub use`, and reject any other `pub use` that names the import module, a renamed one, and any public declaration in `import.rs` other than the two structs and the function (an added public struct, enum or type alias carrying a storage handle, or its reexport, fails); `ImportRequest` and `ImportOutcome` join `BOOTSTRAP_TYPES`. `ARCHITECTURE.md` §3.1 states the allowlist |
+Issue 541 retires the old template-only exit table and unsupported-family list and reconciles the
+`ImportInventory` comment with the necessary source-rank rule. The existing comment already states the
+append/no-reorder condition; the clarification makes the unlisted-ID boundary explicit. Tests listed here
+are code pointers, not evidence that this documentation pass ran them. Hosted Linux check and test on the
+actual merge remain required unless CI classifies the complete change docs-only; the shared spec is read
+by `import_index_reference`, so do not assume that exemption.
 
-What it proves, on synthetic sources only (a 1.0 directory with one template): the dry run and the real import
-share one check and one refusal set (the dry run checks the source only and does not open the destination's database, so a later resume can still refuse it); a dry run, or a refusal, creates nothing and leaves an existing
-destination byte-identical, with entries, sizes, modes, ownership, device and inode identity, link counts,
-and modification and change times preserved. Access times of source and destination are excluded, including
-for `--resume` dry runs and refusals ([ADR 0025](../decisions/0025-import-access-times.md)); no timestamp is
-restored to hide a change. An existing destination reached through an aliased parent resumes, and a missing parent of an explicit destination refuses with exit 2 and creates nothing, the data home included; a source's bytes, inodes, modes and write times survive every mode; a template
-row, its manifest row and the progress record commit or roll back together, including on a conflict; a resume
-checks every retained hash before it admits a new row, and refuses a changed or missing source; a SIGTERM
-that arrives while the writer is blocked waits for the writer and for both guards to drain; an explicit
-`ORCH_DATA_DIR` never creates a data home inside the source, and a destination that is a symbolic link is
-refused without changing its non-access-time metadata. Linux only.
-
-Not proven, and carried by T21 unchanged: every other family and its order; `config.yml`,
-`state.json`, events, attachments and the large-body registration of T11; R121 and R125; completion and the
-pointer file; the bounded-memory and hostile-corpus rows of R66; the integrated acceptance of issues 146 and
-192, which stay open; and the exit 4 and the holder of R30, which the caller replaces with exit 2 and a generic
-message, a bounded divergence that T21 must close by building R30 or amending it. Also open for T21: the
-fail-closed handling of an existing destination without its lock (an empty directory left by an interrupted
-creation is refused with exit 2 and removed by hand only after the owner has checked that it is empty and
-that nothing holds it; no automatic repair is allowed under the guard decision), which the manual and RUNBOOK
-must carry when the importer is complete. Issue 104 stays with T23 and
-T24 and issue 127 with the owner. Activation and the full-importer acceptance of T21 stay outstanding.
+Still owed by acceptance: the complete T21 evidence and issue 146 disposition, the bounded allocation
+proof (E26 / issue 680), issue 192's integrated obligations, and the separately authorized live-copy dry run
+and resume. The template-only unsupported-family list is no longer an implementation status. The R30
+held-lock divergence, export-file input and T24 activation/startup behavior remain open. Issue 104's
+remaining acceptance belongs to T23; this text grants no live-copy access, activation or release and changes
+none of the outstanding approval holds.
 
 ### Retry diagnostic format v2 (issue 546)
 
