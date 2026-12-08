@@ -420,20 +420,22 @@ async fn a_prepared_import_keeps_what_the_plan_owns_and_releases_it_with_the_pla
     .await
     .unwrap();
     assert!(!prepared.report.refused());
-    let held = prepared.held_state();
-    let hold = held
-        .as_ref()
-        .unwrap()
-        ._hold
-        .as_ref()
-        .expect("the plan is held");
-    assert_eq!(
-        hold.bytes(),
-        admission::state_plan_fixed(),
-        "no changes, no retries"
+    let settled = b.remaining().unwrap();
+    let handle = prepared.state_plan();
+    assert!(!prepared.release_state_plan());
+    assert_eq!(b.remaining().unwrap(), settled);
+    drop(handle);
+    assert_eq!(b.remaining().unwrap(), settled);
+    assert!(prepared.release_state_plan());
+    let released = b.remaining().unwrap();
+    let plan_charge = released - settled;
+    assert!(
+        plan_charge >= admission::state_plan_fixed(),
+        "the full charge includes the fixed plan and its shared index"
     );
-    assert!(b.remaining().unwrap() < AMPLE - hold.bytes());
-    drop(held);
+    assert!(settled < AMPLE - plan_charge);
+    assert!(prepared.release_state_plan());
+    assert_eq!(b.remaining().unwrap(), released);
     drop(prepared);
     assert_eq!(b.remaining().unwrap(), AMPLE);
 }
