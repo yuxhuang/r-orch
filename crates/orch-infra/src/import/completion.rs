@@ -459,6 +459,14 @@ pub fn reserve_snapshot_index(
     budget.reserve(super::memory::Mechanism::Log, shm.max(index))
 }
 
+/// Predict with the same WAL/SHM policy enforced by the storage owner.
+pub fn reserve_snapshot_index_limit(
+    budget: &super::memory::Budget,
+) -> Result<super::memory::Reservation, super::memory::MemoryFailure> {
+    let (wal, shm) = crate::sqlite::SqliteMemory::snapshot_log_limits();
+    reserve_snapshot_index(budget, wal, shm)
+}
+
 fn read_snapshot(
     destination: &std::path::Path,
     project: &str,
@@ -923,4 +931,37 @@ fn bounded_legacy_paths<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<St
         }
     }
     d.deserialize_seq(Paths)
+}
+
+#[cfg(test)]
+mod snapshot_admission_tests {
+    use super::*;
+    use crate::import::memory::{Budget, Mechanism};
+
+    #[test]
+    fn policy_snapshot_index_overlaps_fixed_and_uses_the_measured_formula() {
+        let budget = Budget::new(Default::default());
+        let before = budget.remaining().unwrap();
+        let fixed = reserve_snapshot_working(&budget).unwrap();
+        let (wal, shm) = crate::sqlite::SqliteMemory::snapshot_log_limits();
+        let predicted = reserve_snapshot_index_limit(&budget).unwrap();
+        let bytes = shm.max((wal / 512 / 4096 + 2) * 32768);
+        assert_eq!(predicted.bytes(), bytes);
+        assert_eq!(
+            budget.remaining().unwrap(),
+            before - 4 * 1024 * 1024 - bytes
+        );
+        drop(predicted);
+        let blocked = budget
+            .reserve(Mechanism::Orch, budget.remaining().unwrap() - bytes + 1)
+            .unwrap();
+        assert!(reserve_snapshot_index_limit(&budget).is_err());
+        drop(blocked);
+        for (wal, shm) in [(0, 0), (512 * 4096, 0), (0, bytes + 1)] {
+            let guard = reserve_snapshot_index(&budget, wal, shm).unwrap();
+            assert_eq!(guard.bytes(), shm.max((wal / 512 / 4096 + 2) * 32768));
+        }
+        drop(fixed);
+        assert_eq!(budget.remaining().unwrap(), before);
+    }
 }

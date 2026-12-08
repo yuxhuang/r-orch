@@ -336,6 +336,16 @@ fn row_charges(len: u64) -> Option<(u64, u64)> {
     Some((working, tree))
 }
 
+// A planned branch comes from Task scratch, independently of the Run's JSON.
+// Cover its loaded String, bootstrap clone and codec copies before read_text.
+// The row's shared custody keeps this charge through queued worker ownership.
+fn planned_branch_charge(planned: &super::run_plan::Planned) -> Option<u64> {
+    match planned.branch_len() {
+        Some(len) => u64::try_from(len).ok()?.checked_mul(128)?.checked_add(4096),
+        None => Some(0),
+    }
+}
+
 impl PreparedImport {
     /// Bytes admitted for the Task digest chain, its length and its capacity.
     #[cfg(test)]
@@ -677,8 +687,23 @@ impl PreparedImport {
     pub fn reserve_storage_working(
         &self,
     ) -> Result<super::memory::Reservation, super::memory::MemoryFailure> {
-        self.budget
-            .reserve(super::memory::Mechanism::Orch, self.storage_admission.codec)
+        let bytes = self
+            .storage_admission
+            .codec
+            .checked_add(self.max_branch_charge()?)
+            .ok_or_else(|| self.budget.overflow(super::memory::Mechanism::Orch))?;
+        self.budget.reserve(super::memory::Mechanism::Orch, bytes)
+    }
+
+    fn max_branch_charge(&self) -> Result<u64, super::memory::MemoryFailure> {
+        self.native
+            .iter()
+            .filter_map(|input| input.run.as_ref())
+            .try_fold(0, |peak, planned| {
+                planned_branch_charge(planned)
+                    .map(|bytes| peak.max(bytes))
+                    .ok_or_else(|| self.budget.overflow(super::memory::Mechanism::Orch))
+            })
     }
 
     /// The staging and final hydration owners reserve these same envelopes in
@@ -693,10 +718,13 @@ impl PreparedImport {
             .checked_mul(32)
             .and_then(|n| n.checked_add(4096))
             .ok_or_else(|| self.budget.overflow(Mechanism::Orch))?;
+        // The physical Run bootstrap contains the exact Task-derived branch.
+        // Its hydration is additional to the native Run value's frozen extent.
         let hydration = self
             .storage_admission
             .hydration
-            .checked_add(positions)
+            .checked_add(self.max_branch_charge()?)
+            .and_then(|n| n.checked_add(positions))
             .ok_or_else(|| self.budget.overflow(Mechanism::Orch))?;
         drop(self.budget.reserve(Mechanism::Orch, hydration)?);
         if self.report.counts.run_events > 0 {
@@ -740,7 +768,8 @@ impl PreparedImport {
                 .json_row
                 .or_else(|| row_charges(input.checked_bytes))
                 .and_then(|(working, retained)| working.checked_add(retained));
-            admit(total)?;
+            let branch = input.run.as_ref().map_or(Some(0), planned_branch_charge);
+            admit(total.and_then(|n| n.checked_add(branch?)))?;
         }
         if let Some(config) = self.config_rows().as_ref() {
             for row in &config.rows {
@@ -856,6 +885,16 @@ impl PreparedImport {
             .budget
             .reserve(super::memory::Mechanism::Orch, working)
             .map_err(PreflightError::Memory)?;
+        let branch = input
+            .run
+            .as_ref()
+            .map_or(Some(0), planned_branch_charge)
+            .ok_or_else(|| {
+                PreflightError::Memory(self.budget.overflow(super::memory::Mechanism::Orch))
+            })?;
+        let retained = retained.checked_add(branch).ok_or_else(|| {
+            PreflightError::Memory(self.budget.overflow(super::memory::Mechanism::Orch))
+        })?;
         let custody = self
             .budget
             .reserve(super::memory::Mechanism::Orch, retained)
@@ -1463,6 +1502,63 @@ mod allocation_tests {
             .unwrap();
         assert!(!value.report.refused(), "{:?}", value.report);
         value
+    }
+
+    #[tokio::test]
+    async fn planned_branch_is_admitted_before_load_and_shared_until_last_row() {
+        use super::super::memory::{Budget, Mechanism};
+        let root = tempfile::tempdir().unwrap();
+        let orch = root.path().join(".orchestry");
+        fs::create_dir_all(orch.join("tasks")).unwrap();
+        fs::create_dir_all(orch.join("runs")).unwrap();
+        let branch = "é".repeat(40_000);
+        fs::write(orch.join("tasks/task_a.yml"), format!(
+            "id: task_a\ntitle: synthetic\ndescription: synthetic\nattempts: 0\nmax_attempts: 3\nstatus: todo\npriority: 3\ncreated_at: '2025-01-01T00:00:00Z'\nupdated_at: '2025-01-01T00:00:00Z'\nproof:\n  files_changed: []\n  branch: {branch}\n"
+        )).unwrap();
+        fs::write(orch.join("runs/run_a.json"), serde_json::json!({
+            "id":"run_a", "task_id":"task_a", "agent_id":"missing", "attempt":0,
+            "status":"succeeded", "started_at":"opaque", "workspace_path":"/never/open", "prompt":"x"
+        }).to_string()).unwrap();
+        let budget = Budget::new(Default::default());
+        let value = prepared_within(root.path(), budget.clone()).await;
+        let index = value
+            .native
+            .iter()
+            .position(|input| input.store == "runs")
+            .unwrap();
+        let input = &value.native[index];
+        let extra = planned_branch_charge(input.run.as_ref().unwrap()).unwrap();
+        assert_eq!(extra, 128 * branch.len() as u64 + 4096);
+        let (working, retained) = input.json_row.unwrap();
+        let before = budget.remaining().unwrap();
+        let blocked = budget
+            .reserve(Mechanism::Orch, before - working - retained - extra + 1)
+            .unwrap();
+        let refused = std::thread::scope(|scope| {
+            scope
+                .spawn(|| value.load_row(value.templates.len() + index))
+                .join()
+                .unwrap()
+        });
+        assert!(matches!(refused, Err(PreflightError::Memory(_))));
+        drop(blocked);
+        let row = std::thread::scope(|scope| {
+            scope
+                .spawn(|| value.load_row(value.templates.len() + index))
+                .join()
+                .unwrap()
+        })
+        .unwrap();
+        assert_eq!(
+            row.run.as_ref().unwrap().branch.as_deref(),
+            Some(branch.as_str())
+        );
+        assert_eq!(budget.remaining().unwrap(), before - retained - extra);
+        let copy = row.clone();
+        drop(row);
+        assert_eq!(budget.remaining().unwrap(), before - retained - extra);
+        drop(copy);
+        assert_eq!(budget.remaining().unwrap(), before);
     }
 
     #[tokio::test]

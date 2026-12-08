@@ -1311,7 +1311,7 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
     }
     let prediction = (|| -> Result<(), MemoryFailure> {
         let _snapshot = orch_infra::import::completion::reserve_snapshot_working(&budget)?;
-        let _index = orch_infra::import::completion::reserve_snapshot_index(&budget, 0, 0)?;
+        let _index = orch_infra::import::completion::reserve_snapshot_index_limit(&budget)?;
         let _catalogues = admit_completion(&prepared, &budget).map_err(|error| match error {
             CatalogueError::Memory(failure) => failure,
             _ => budget.overflow(Mechanism::Orch),
