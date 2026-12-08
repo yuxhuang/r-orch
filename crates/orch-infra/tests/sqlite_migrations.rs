@@ -1371,16 +1371,16 @@ fn five_steps() -> [&'static str; 5] {
 }
 
 #[test]
-fn registry_reaches_nine_and_repeats_without_changes() {
+fn registry_reaches_ten_and_repeats_without_changes() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = data(&tmp);
     let mut conn = open_connection(&dir, ConnectionRole::Writer, Synchronous::Normal).unwrap();
     migrate(&dir, &mut conn).unwrap();
-    assert_eq!(orch_infra::sqlite::migrations::SCHEMA_VERSION, 9);
+    assert_eq!(orch_infra::sqlite::migrations::SCHEMA_VERSION, 10);
     assert_eq!(
         conn.query_row::<i64, _, _>("PRAGMA user_version", [], |r| r.get(0))
             .unwrap(),
-        9
+        10
     );
     let history = |conn: &rusqlite::Connection| -> Vec<(i64, i64)> {
         conn.prepare("SELECT version,applied_at FROM schema_migrations ORDER BY version")
@@ -1393,7 +1393,7 @@ fn registry_reaches_nine_and_repeats_without_changes() {
     let before = history(&conn);
     assert_eq!(
         before.iter().map(|r| r.0).collect::<Vec<_>>(),
-        [1, 2, 3, 4, 5, 6, 7, 8, 9]
+        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     );
     migrate(&dir, &mut conn).unwrap();
     assert_eq!(history(&conn), before);

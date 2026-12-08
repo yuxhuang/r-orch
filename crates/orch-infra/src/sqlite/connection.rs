@@ -164,6 +164,7 @@ pub fn open_connection_with_memory<'a>(
             data.database_path(),
             flags | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
+        crate::import::work::trace(&mut conn)?;
         if memory.is_offline() {
             super::heap::HeapPolicy::early_connection(&conn)?;
         }

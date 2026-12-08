@@ -1069,3 +1069,398 @@ async fn allocation_key_reuses_prechange_watermarks_across_reopen() {
         storage.close().await.unwrap();
     }
 }
+
+/// A fresh destination's schema as far as these tests need it: the native
+/// tables and migration 010, which indexes the position of every family table.
+fn indexed_conn() -> rusqlite::Connection {
+    let conn = native_conn();
+    conn.execute_batch(crate::sqlite::migrations::CONTEXT_CONFIG_TEMPLATE_GOAL)
+        .unwrap();
+    conn.execute_batch(crate::sqlite::migrations::IMPORT_POSITION_INDEXES)
+        .unwrap();
+    conn
+}
+
+/// A fresh native Run must cost the same whatever the project already holds:
+/// the counter proves the new position and two index descents prove the
+/// extrema, so nothing may visit the existing prefix. The work is the number of
+/// SQLite virtual-machine instructions the real `create` runs, observed inside
+/// the statements by a progress handler, not the number of statements.
+#[test]
+fn native_run_create_work_does_not_grow_with_existing_runs() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    let (_temp, data) = crate::sqlite::test_data();
+    let disk = DiskBlobStore::open(data.root()).unwrap();
+    let mut conn = indexed_conn();
+    // Installed before the transaction borrows the connection; it counts only
+    // while `watching` is set around one probe.
+    let ops = Arc::new(AtomicU64::new(0));
+    let watching = Arc::new(AtomicBool::new(false));
+    let (counted, armed) = (ops.clone(), watching.clone());
+    conn.progress_handler(
+        1,
+        Some(move || {
+            if armed.load(Ordering::SeqCst) {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }
+            false
+        }),
+    )
+    .unwrap();
+    let tx = conn.transaction().unwrap();
+    let mut sql = NativeSql::new(&tx, &disk, "p", 123);
+    let mut created = 0_u64;
+    let mut work = Vec::new();
+    for existing in [256_u64, 512, 1024] {
+        while created < existing {
+            created += 1;
+            let mut original = run();
+            original.id = format!("fill{created:05}");
+            sql.create(Entity::Run(Box::new(original))).unwrap();
+        }
+        ops.store(0, Ordering::SeqCst);
+        watching.store(true, Ordering::SeqCst);
+        let mut original = run();
+        original.id = format!("probe{existing:05}");
+        let saved = sql.create(Entity::Run(Box::new(original))).unwrap();
+        watching.store(false, Ordering::SeqCst);
+        assert_eq!(saved.position, existing + 1);
+        work.push(ops.load(Ordering::SeqCst));
+        // The probe is part of the prefix the next size must not revisit.
+        created += 1;
+    }
+    assert!(work[0] > 0, "the handler observed nothing: {work:?}");
+    assert_eq!(
+        work[0], work[1],
+        "create work grew from 1x to 2x existing Runs: {work:?}"
+    );
+    assert_eq!(
+        work[1], work[2],
+        "create work grew from 2x to 4x existing Runs: {work:?}"
+    );
+}
+
+/// The two statements `next_position` really runs for a Run each descend
+/// `runs_by_position` once: a covering-index plan with no table scan, a virtual
+/// machine step count that is the same at 1x, 2x and 4x rows, and no read of the
+/// rows of another project. The single statement that asked for both ends at
+/// once is the control: its step count does grow, so this measures real work.
+#[test]
+fn native_run_position_endpoints_are_independent_index_descents() {
+    let probe = |conn: &rusqlite::Connection, sql: &str| -> (Vec<String>, i32, Option<i64>) {
+        let plan = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap()
+            .query_map(["p"], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        let mut statement = conn.prepare(sql).unwrap();
+        let first = statement.query_row(["p"], |r| r.get(0)).unwrap();
+        (
+            plan,
+            statement.get_status(rusqlite::StatementStatus::VmStep),
+            first,
+        )
+    };
+    let combined = "SELECT MIN(position),MAX(position) FROM runs WHERE project_id=?1";
+    let mut steps = [Vec::new(), Vec::new()];
+    let mut control = Vec::new();
+    let mut filled = 0_i64;
+    let conn = indexed_conn();
+    for rows in [256_i64, 512, 1024] {
+        // Another project's positions lie far above, so a plan that ignores
+        // `project_id` returns a visibly wrong maximum.
+        for position in filled + 1..=rows {
+            for (project, offset) in [("p", 0), ("q", 1_000_000)] {
+                conn.execute(
+                    "INSERT INTO runs(project_id,id,task_id,agent_id,status,revision,position) VALUES(?1,?2,'t','a','failed',1,?3)",
+                    params![project, format!("{project}{position}"), position + offset],
+                )
+                .unwrap();
+            }
+        }
+        filled = rows;
+        for (slot, endpoint) in [PositionEndpoint::Min, PositionEndpoint::Max]
+            .into_iter()
+            .enumerate()
+        {
+            let sql = Family::Run.position_endpoint_sql(endpoint);
+            let (plan, vm_steps, value) = probe(&conn, &sql);
+            assert_eq!(value, Some(if slot == 0 { 1 } else { rows }), "{sql}");
+            assert!(
+                plan.iter()
+                    .any(|step| step.contains("USING COVERING INDEX runs_by_position")),
+                "{sql}: {plan:?}"
+            );
+            assert!(
+                plan.iter().all(|step| !step.starts_with("SCAN")),
+                "{sql}: {plan:?}"
+            );
+            steps[slot].push(vm_steps);
+        }
+        control.push(probe(&conn, combined).1);
+    }
+    for (name, steps) in ["MIN", "MAX"].into_iter().zip(&steps) {
+        assert!(
+            steps.windows(2).all(|pair| pair[0] == pair[1]),
+            "{name} work grew with rows: {steps:?}"
+        );
+        assert!(steps[0] < 40, "{name}: {steps:?}");
+    }
+    assert!(
+        control.windows(2).all(|pair| pair[0] < pair[1]),
+        "the combined statement was expected to grow with rows: {control:?}"
+    );
+}
+
+/// Splitting the position extrema into two statements keeps every refusal of
+/// the one that asked for both: a missing, negative or behind counter, a
+/// non-positive stored position, an exhausted counter, and the larger retained
+/// watermark that is honoured rather than refused. Each refusal names its
+/// counter, and the refused create leaves nothing behind.
+#[test]
+fn native_create_refuses_each_position_counter_damage_and_keeps_larger_watermarks() {
+    type Make = fn(&str) -> Entity;
+    let makers: [(Family, Make); 3] = [
+        (Family::Agent, |id| {
+            let mut v = agent();
+            v.id = id.into();
+            Entity::Agent(Box::new(v))
+        }),
+        (Family::Team, |id| {
+            let mut v = team();
+            v.id = id.into();
+            Entity::Team(Box::new(v))
+        }),
+        (Family::Run, |id| {
+            let mut v = run();
+            v.id = id.into();
+            Entity::Run(Box::new(v))
+        }),
+    ];
+    for (family, make) in makers {
+        let (_temp, data) = crate::sqlite::test_data();
+        let disk = DiskBlobStore::open(data.root()).unwrap();
+        let mut conn = indexed_conn();
+        let tx = conn.transaction().unwrap();
+        let mut sql = NativeSql::new(&tx, &disk, "p", 123);
+        for (id, position) in [("one", 1), ("two", 2)] {
+            assert_eq!(sql.create(make(id)).unwrap().position, position);
+        }
+        let (table, counter) = (family.table(), family.counter());
+        let count = || -> i64 {
+            tx.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap()
+        };
+        let set = |value: &str| format!("UPDATE counters SET value={value} WHERE name='{counter}'");
+        // `Some(value)` is an expected counter refusal; `None` a corrupt position.
+        for (damage, refusal) in [
+            (
+                format!("DELETE FROM counters WHERE name='{counter}'"),
+                "missing",
+            ),
+            (set("-1"), "negative"),
+            (set("1"), "behind"),
+            (
+                format!("UPDATE {table} SET position=0 WHERE id='one'"),
+                "corrupt",
+            ),
+            (set("9223372036854775807"), "exhausted"),
+        ] {
+            tx.execute_batch("SAVEPOINT damage").unwrap();
+            tx.execute_batch(&damage).unwrap();
+            let error = sql.create(make("three")).unwrap_err();
+            let matched = match (&error, refusal) {
+                (NativeError::Counter(inner), "missing") => matches!(
+                    **inner,
+                    super::super::SqliteError::CounterMissing { name, .. } if name == counter
+                ),
+                (NativeError::Counter(inner), "negative") => matches!(
+                    **inner,
+                    super::super::SqliteError::CounterNegative { name, value: -1, .. }
+                        if name == counter
+                ),
+                (NativeError::Counter(inner), "behind") => matches!(
+                    **inner,
+                    super::super::SqliteError::CounterBehind { name, value: 1, .. }
+                        if name == counter
+                ),
+                (NativeError::Corrupt { check, locator, .. }, "corrupt") => {
+                    *check == "counter" && locator == "position"
+                }
+                (NativeError::Store(StoreError::CounterExhausted), "exhausted") => true,
+                _ => false,
+            };
+            assert!(matched, "{} {refusal}: {error:?}", family.name());
+            assert_eq!(count(), 2, "{} {refusal} left a row", family.name());
+            tx.execute_batch("ROLLBACK TO damage; RELEASE damage")
+                .unwrap();
+        }
+        tx.execute_batch(&set("10")).unwrap();
+        assert_eq!(sql.create(make("three")).unwrap().position, 11);
+    }
+}
+
+type MakeEntity = fn(&str) -> Entity;
+/// The two families whose positions had no index until migration 010 added one.
+fn agent_and_team() -> [(Family, MakeEntity); 2] {
+    [
+        (Family::Agent, |id| {
+            let mut v = agent();
+            v.id = id.into();
+            Entity::Agent(Box::new(v))
+        }),
+        (Family::Team, |id| {
+            let mut v = team();
+            v.id = id.into();
+            Entity::Team(Box::new(v))
+        }),
+    ]
+}
+
+/// Another project's rows, positioned far above this one, so that an endpoint
+/// read that ignores `project_id` allocates from the wrong namespace and is
+/// refused as a counter behind its rows.
+fn crowd_other_project(tx: &rusqlite::Transaction<'_>, disk: &DiskBlobStore, family: Family, make: MakeEntity) {
+    let mut other = NativeSql::new(tx, disk, "q", 123);
+    for n in 0..3 {
+        other.create(make(&format!("other{n}"))).unwrap();
+    }
+    let table = family.table();
+    tx.execute(
+        &format!("UPDATE {table} SET position=position+1000000 WHERE project_id='q'"),
+        [],
+    )
+    .unwrap();
+    tx.execute(
+        "UPDATE counters SET value=value+1000000 WHERE project_id='q' AND name=?1",
+        [family.counter()],
+    )
+    .unwrap();
+}
+
+/// A fresh native Agent or Team must cost the same whatever the project already
+/// holds, exactly as a Run does: the counter proves the new position and two
+/// index descents prove its extrema. Virtual-machine instructions of the real
+/// `create` are counted inside its statements by a progress handler.
+#[test]
+fn native_agent_and_team_create_work_does_not_grow_with_existing_rows() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    for (family, make) in agent_and_team() {
+        let (_temp, data) = crate::sqlite::test_data();
+        let disk = DiskBlobStore::open(data.root()).unwrap();
+        let mut conn = indexed_conn();
+        let ops = Arc::new(AtomicU64::new(0));
+        let watching = Arc::new(AtomicBool::new(false));
+        let (counted, armed) = (ops.clone(), watching.clone());
+        conn.progress_handler(
+            1,
+            Some(move || {
+                if armed.load(Ordering::SeqCst) {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                }
+                false
+            }),
+        )
+        .unwrap();
+        let tx = conn.transaction().unwrap();
+        crowd_other_project(&tx, &disk, family, make);
+        let mut sql = NativeSql::new(&tx, &disk, "p", 123);
+        let mut created = 0_u64;
+        let mut work = Vec::new();
+        for existing in [256_u64, 512, 1024] {
+            while created < existing {
+                created += 1;
+                sql.create(make(&format!("fill{created:05}"))).unwrap();
+            }
+            ops.store(0, Ordering::SeqCst);
+            watching.store(true, Ordering::SeqCst);
+            let saved = sql.create(make(&format!("probe{existing:05}"))).unwrap();
+            watching.store(false, Ordering::SeqCst);
+            assert_eq!(saved.position, existing + 1, "{}", family.name());
+            work.push(ops.load(Ordering::SeqCst));
+            created += 1;
+        }
+        let name = family.name();
+        assert!(work[0] > 0, "{name}: the handler observed nothing: {work:?}");
+        assert_eq!(work[0], work[1], "{name} create work grew 1x to 2x: {work:?}");
+        assert_eq!(work[1], work[2], "{name} create work grew 2x to 4x: {work:?}");
+    }
+}
+
+/// The two statements `next_position` runs for an Agent or a Team each descend
+/// `<table>_by_position` once: a covering-index plan with no table scan, the same
+/// virtual-machine step count at 1x, 2x and 4x rows, and no read of another
+/// project's rows. The statement that asked for both ends at once is the control:
+/// its step count grows, so the measurement can fail.
+#[test]
+fn native_agent_and_team_position_endpoints_are_independent_index_descents() {
+    for (family, make) in agent_and_team() {
+        let (_temp, data) = crate::sqlite::test_data();
+        let disk = DiskBlobStore::open(data.root()).unwrap();
+        let mut conn = indexed_conn();
+        let tx = conn.transaction().unwrap();
+        crowd_other_project(&tx, &disk, family, make);
+        let mut sql = NativeSql::new(&tx, &disk, "p", 123);
+        let index = format!("{}_by_position", family.table());
+        let combined = format!(
+            "SELECT MIN(position),MAX(position) FROM {} WHERE project_id=?1",
+            family.table()
+        );
+        let steps_of = |query: &str| -> i32 {
+            let mut statement = tx.prepare(query).unwrap();
+            statement.query_row(["p"], |_| Ok(())).unwrap();
+            statement.get_status(rusqlite::StatementStatus::VmStep)
+        };
+        let mut steps = [Vec::new(), Vec::new()];
+        let mut control = Vec::new();
+        let mut filled = 0_u64;
+        for rows in [256_u64, 512, 1024] {
+            while filled < rows {
+                filled += 1;
+                sql.create(make(&format!("fill{filled:05}"))).unwrap();
+            }
+            for (slot, endpoint) in [PositionEndpoint::Min, PositionEndpoint::Max]
+                .into_iter()
+                .enumerate()
+            {
+                let query = family.position_endpoint_sql(endpoint);
+                let value: Option<i64> = tx.query_row(&query, ["p"], |r| r.get(0)).unwrap();
+                assert_eq!(value, Some(if slot == 0 { 1 } else { rows as i64 }), "{query}");
+                let plan = tx
+                    .prepare(&format!("EXPLAIN QUERY PLAN {query}"))
+                    .unwrap()
+                    .query_map(["p"], |r| r.get::<_, String>(3))
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap();
+                assert!(
+                    plan.iter()
+                        .any(|step| step.contains(&format!("USING COVERING INDEX {index}"))),
+                    "{query}: {plan:?}"
+                );
+                assert!(plan.iter().all(|step| !step.starts_with("SCAN")), "{query}: {plan:?}");
+                steps[slot].push(steps_of(&query));
+            }
+            control.push(steps_of(&combined));
+        }
+        for (name, steps) in ["MIN", "MAX"].into_iter().zip(&steps) {
+            assert!(
+                steps.windows(2).all(|pair| pair[0] == pair[1]),
+                "{} {name} work grew with rows: {steps:?}",
+                family.name()
+            );
+            assert!(steps[0] < 40, "{} {name}: {steps:?}", family.name());
+        }
+        assert!(
+            control.windows(2).all(|pair| pair[0] < pair[1]),
+            "{}: the combined statement was expected to grow: {control:?}",
+            family.name()
+        );
+    }
+}

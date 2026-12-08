@@ -1435,23 +1435,199 @@ fn import_barrier_reopens_and_shares_the_task_selection_snapshot() {
     ));
 }
 
+/// A database made by the production migration path, so the indexes measured
+/// here are the ones the importer finds. The v3 helper in `tests.rs` stops at
+/// the Task format and is not the schema a resume runs on.
+struct Current {
+    _root: tempfile::TempDir,
+    data: crate::data_dir::DataDir,
+    conn: rusqlite::Connection,
+}
+impl std::ops::Deref for Current {
+    type Target = rusqlite::Connection;
+    fn deref(&self) -> &Self::Target {
+        &self.conn
+    }
+}
+impl Current {
+    fn new() -> Self {
+        let (root, data) = crate::sqlite::test_data();
+        {
+            let mut conn = crate::sqlite::open_connection(
+                &data,
+                crate::sqlite::ConnectionRole::Writer,
+                crate::sqlite::Synchronous::Normal,
+            )
+            .unwrap();
+            crate::sqlite::migrations::migrate(&data, &mut conn).unwrap();
+        }
+        let conn = rusqlite::Connection::open(data.database_path()).unwrap();
+        Self {
+            _root: root,
+            data,
+            conn,
+        }
+    }
+    /// A new connection to the same file, as a restarted process would open it.
+    fn reopen(&mut self) {
+        self.conn = rusqlite::Connection::open(self.data.database_path()).unwrap();
+    }
+    fn add_tasks(&self, range: std::ops::RangeInclusive<i64>) {
+        for n in range {
+            self.execute(
+                "INSERT INTO tasks(project_id,id,title,description,status,priority,attempts,max_attempts,position,created_by_kind,created_at,updated_at,revision) VALUES ('p',?1,'','','todo',2,0,3,?2,'owner',0,0,1)",
+                params![format!("t{n}"), n],
+            )
+            .unwrap();
+        }
+    }
+    /// The answer and the VM steps one execution of `sql` takes.
+    fn measure(&self, sql: &str) -> (Vec<Option<i64>>, i32) {
+        let mut statement = self.prepare(sql).unwrap();
+        let columns = statement.column_count();
+        let values = statement
+            .query_row(["p"], |row| {
+                (0..columns)
+                    .map(|i| row.get(i))
+                    .collect::<std::result::Result<_, rusqlite::Error>>()
+            })
+            .unwrap();
+        (
+            values,
+            statement.get_status(rusqlite::StatementStatus::VmStep),
+        )
+    }
+    fn plan(&self, sql: &str) -> Vec<String> {
+        self.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap()
+            .query_map(["p"], |row| row.get::<_, String>(3))
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect()
+    }
+}
+
+/// `EXPLAIN QUERY PLAN` detail lines of `sql` bound to one project parameter.
+fn plan_of(conn: &rusqlite::Connection, sql: &str) -> Vec<String> {
+    conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+        .unwrap()
+        .query_map(["p"], |row| row.get::<_, String>(3))
+        .unwrap()
+        .map(|row| row.unwrap())
+        .collect()
+}
+
+/// Rows of an entity table for projects `p` (`n` rows, positions 1..=n) and `q`
+/// (positions far above `p`'s), so a plan that ignores `project_id` is visible.
+fn synthetic_positions(conn: &rusqlite::Connection, table: &str, n: i64) {
+    for (project, offset) in [("p", 0), ("q", 1_000_000)] {
+        for position in (1..=n).map(|i| i + offset) {
+            let id = format!("{project}{position}");
+            match table {
+                "tasks" => conn.execute(
+                    "INSERT INTO tasks(project_id,id,title,description,status,priority,attempts,max_attempts,position,created_by_kind,created_at,updated_at,revision) VALUES (?1,?2,'','','todo',2,0,3,?3,'owner',0,0,1)",
+                    rusqlite::params![project, id, position],
+                ),
+                _ => conn.execute(
+                    "INSERT INTO runs(project_id,id,task_id,agent_id,status,revision,position,run_no,attempt_no,counted,epoch) VALUES (?1,?2,'t','a','failed',1,?3,?3,?3,1,?3)",
+                    rusqlite::params![project, id, position],
+                ),
+            }
+            .unwrap();
+        }
+    }
+}
+
+/// The result and the SQLite virtual-machine step count of one execution.
+fn measure(conn: &rusqlite::Connection, sql: &str) -> (Vec<Option<i64>>, i32) {
+    let mut statement = conn.prepare(sql).unwrap();
+    let values = statement
+        .query_row(["p"], |row| {
+            (0..row.as_ref().column_count())
+                .map(|i| row.get::<_, Option<i64>>(i))
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .unwrap();
+    (
+        values,
+        statement.get_status(rusqlite::StatementStatus::VmStep),
+    )
+}
+
+/// Both import position maxima must be one index descent whatever the table
+/// holds: the VM step count of the real query must not grow from 256 to 1024
+/// rows, and rows of another project must not be read.
+fn assert_constant_descent(table: &str, index: &str, sql: &str) {
+    let mut steps = Vec::new();
+    for n in [256, 1024] {
+        let conn = conn();
+        synthetic_positions(&conn, table, n);
+        let plan = plan_of(&conn, sql);
+        assert!(
+            plan.iter()
+                .any(|step| step.contains(&format!("{table} USING COVERING INDEX {index}"))),
+            "{table}: the maximum position is not a covering-index descent: {plan:?}"
+        );
+        assert!(
+            plan.iter()
+                .all(|step| !step.starts_with(&format!("SCAN {table}"))),
+            "{table}: the watermark reads a whole table: {plan:?}"
+        );
+        let (values, vm_steps) = measure(&conn, sql);
+        assert_eq!(values.last().copied().flatten(), Some(n), "{values:?}");
+        steps.push(vm_steps);
+    }
+    assert_eq!(
+        steps[0], steps[1],
+        "{table}: VM steps grew with the table: {steps:?}"
+    );
+    assert!(steps[1] < 40, "{table}: {steps:?}");
+}
+
+#[test]
+fn the_task_position_maximum_stays_one_descent_over_synthetic_rows() {
+    assert_constant_descent("tasks", "tasks_by_position", super::writes::WATERMARK_SQL);
+}
+
+#[test]
+fn the_run_position_maximum_stays_one_descent_over_synthetic_rows() {
+    // The importer's run watermark query, spelled as in `import_run_watermarks`.
+    assert_constant_descent(
+        "runs",
+        "runs_by_position",
+        "SELECT max(position) FROM runs WHERE project_id=?1",
+    );
+}
+
 /// A sealed Task is checked against the position watermark once per resume, so
 /// the maximum must be one index descent. Without `tasks_by_position` the same
 /// query reads every Task of the project and a resume of N Tasks reads N * N.
 #[test]
 fn the_sealed_watermark_reads_the_position_maximum_by_index_descent() {
-    let conn = conn();
-    let mut statement = conn
-        .prepare(&format!(
-            "EXPLAIN QUERY PLAN {}",
-            super::writes::WATERMARK_SQL
-        ))
-        .unwrap();
-    let plan: Vec<String> = statement
-        .query_map(["p"], |row| row.get::<_, String>(3))
-        .unwrap()
-        .map(|row| row.unwrap())
-        .collect();
+    let mut db = Current::new();
+    let mut steps = Vec::new();
+    let mut taken = 0;
+    for size in [256, 512, 1024] {
+        db.execute_batch("BEGIN").unwrap();
+        db.add_tasks(taken + 1..=size);
+        db.execute_batch("COMMIT").unwrap();
+        taken = size;
+        // Cold, as a resumed import in a new process finds it.
+        db.reopen();
+        let (values, work) = db.measure(super::writes::WATERMARK_SQL);
+        assert_eq!(
+            values,
+            [None, Some(size)],
+            "the counter is unset, the maximum is stored"
+        );
+        steps.push(work);
+    }
+    assert!(
+        steps.windows(2).all(|w| w[0] == w[1]),
+        "work follows the Tasks: {steps:?}"
+    );
+    assert!(steps[0] < 100, "{steps:?}");
+    let plan = db.plan(super::writes::WATERMARK_SQL);
     assert!(
         plan.iter()
             .any(|step| step.contains("tasks USING COVERING INDEX tasks_by_position")),
@@ -1461,4 +1637,55 @@ fn the_sealed_watermark_reads_the_position_maximum_by_index_descent() {
         plan.iter().all(|step| !step.starts_with("SCAN tasks")),
         "the watermark reads a whole table: {plan:?}"
     );
+}
+
+/// Every fresh Task write asks for the next position. `MIN` and `MAX` together
+/// in one aggregate read the whole project; as two scalar subqueries each is
+/// one descent. A rolled back insert leaves no trace in either answer.
+#[test]
+fn the_position_range_of_a_fresh_write_is_two_index_descents_whatever_the_project_holds() {
+    const COMBINED: &str = "SELECT MIN(position),MAX(position) FROM tasks WHERE project_id=?1";
+    let mut db = Current::new();
+    let mut shipped = Vec::new();
+    let mut control = Vec::new();
+    let mut taken = 0;
+    for size in [256, 512, 1024] {
+        db.execute_batch("BEGIN").unwrap();
+        db.add_tasks(taken + 1..=size);
+        db.execute_batch("COMMIT").unwrap();
+        taken = size;
+        let (values, work) = db.measure(super::writes::POSITION_RANGE_SQL);
+        assert_eq!(values, [Some(1), Some(size)]);
+        shipped.push(work);
+        assert_eq!(
+            db.measure(COMBINED).0,
+            values,
+            "the control answers the same"
+        );
+        control.push(db.measure(COMBINED).1);
+    }
+    assert!(shipped.windows(2).all(|w| w[0] == w[1]), "{shipped:?}");
+    assert!(shipped[0] < 200, "{shipped:?}");
+    // The control can fail this check: the combined aggregate follows the project.
+    assert!(control[2] > 2 * control[0], "{control:?}");
+    let reads: Vec<_> = db.plan(super::writes::POSITION_RANGE_SQL);
+    let reads: Vec<_> = reads.iter().filter(|line| line.contains("tasks")).collect();
+    assert_eq!(reads.len(), 2, "{reads:?}");
+    assert!(
+        reads
+            .iter()
+            .all(|line| line.starts_with("SEARCH tasks USING COVERING INDEX tasks_by_position")),
+        "{reads:?}"
+    );
+    let before = db.measure(super::writes::POSITION_RANGE_SQL);
+    db.execute_batch("BEGIN").unwrap();
+    db.add_tasks(2000..=2999);
+    assert_eq!(
+        db.measure(super::writes::POSITION_RANGE_SQL).0,
+        [Some(1), Some(2999)]
+    );
+    db.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(db.measure(super::writes::POSITION_RANGE_SQL), before);
+    db.reopen();
+    assert_eq!(db.measure(super::writes::POSITION_RANGE_SQL), before);
 }

@@ -1625,3 +1625,263 @@ fn snapshot_and_unit_of_work_hydrate_one_state() {
         );
     }
 }
+
+/// The destination's schema as far as these tests need it: the family tables and
+/// migration 010, which indexes the position of every one of them.
+fn indexed_conn() -> Connection {
+    let c = conn();
+    c.execute_batch(crate::sqlite::migrations::IMPORT_POSITION_INDEXES)
+        .unwrap();
+    c
+}
+
+/// Another project's rows, positioned far above this one, so that an endpoint
+/// read that ignores `project_id` allocates from the wrong namespace and is
+/// refused as a counter behind its rows.
+fn crowd_other_project(tx: &Transaction<'_>, disk: &DiskBlobStore, family: Family) {
+    let who = owner();
+    let mut other = NativeSql::new(tx, disk, "q", Some(&who), 1_000);
+    for n in 0..3 {
+        other
+            .create(entity(family, &format!("other{n}"), "x"))
+            .unwrap();
+    }
+    let table = family.table();
+    tx.execute(
+        &format!("UPDATE {table} SET position=position+1000000 WHERE project_id='q'"),
+        [],
+    )
+    .unwrap();
+    tx.execute(
+        "UPDATE counters SET value=value+1000000 WHERE project_id='q' AND name=?1",
+        [family.counter()],
+    )
+    .unwrap();
+}
+
+/// A fresh Context, Config, Template or Goal, and a move to the end, must cost
+/// the same whatever the project already holds: the counter proves the new
+/// position and two index descents prove its extrema. Virtual-machine
+/// instructions of the real `create` and `move_to_end` are counted inside their
+/// statements by a progress handler.
+#[test]
+fn native_create_and_move_work_does_not_grow_with_existing_rows() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    for family in FAMILIES {
+        let (_temp, data) = crate::sqlite::test_data();
+        let disk = DiskBlobStore::open(data.root()).unwrap();
+        let mut conn = indexed_conn();
+        let ops = Arc::new(AtomicU64::new(0));
+        let watching = Arc::new(AtomicBool::new(false));
+        let (counted, armed) = (ops.clone(), watching.clone());
+        conn.progress_handler(
+            1,
+            Some(move || {
+                if armed.load(Ordering::SeqCst) {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                }
+                false
+            }),
+        )
+        .unwrap();
+        let tx = conn.transaction().unwrap();
+        crowd_other_project(&tx, &disk, family);
+        let who = owner();
+        let mut db = sql(&tx, &disk, &who);
+        let measured = |work: &mut dyn FnMut()| {
+            ops.store(0, Ordering::SeqCst);
+            watching.store(true, Ordering::SeqCst);
+            work();
+            watching.store(false, Ordering::SeqCst);
+            ops.load(Ordering::SeqCst)
+        };
+        let (mut rows, mut issued) = (0_u64, 0_u64);
+        let (mut created_work, mut moved_work) = (Vec::new(), Vec::new());
+        for existing in [256_u64, 512, 1024] {
+            while rows < existing {
+                rows += 1;
+                issued += 1;
+                db.create(entity(family, &format!("fill{rows:05}"), "x"))
+                    .unwrap();
+            }
+            let probe = format!("probe{existing:05}");
+            let mut saved = None;
+            created_work.push(measured(&mut || {
+                saved = Some(db.create(entity(family, &probe, "x")).unwrap());
+            }));
+            let saved = saved.unwrap();
+            issued += 1;
+            assert_eq!(saved.position, issued, "{family:?}");
+            let mut moved = None;
+            moved_work.push(measured(&mut || {
+                moved = Some(db.move_to_end(family, &probe, saved.revision).unwrap());
+            }));
+            issued += 1;
+            assert_eq!(moved.unwrap().position, issued, "{family:?}");
+            // The probe is part of the prefix the next size must not revisit.
+            rows += 1;
+        }
+        assert!(
+            created_work[0] > 0,
+            "{family:?}: the handler observed nothing"
+        );
+        for (what, work) in [("create", &created_work), ("move", &moved_work)] {
+            assert_eq!(
+                work[0], work[1],
+                "{family:?} {what} grew 1x to 2x: {work:?}"
+            );
+            assert_eq!(
+                work[1], work[2],
+                "{family:?} {what} grew 2x to 4x: {work:?}"
+            );
+        }
+    }
+}
+
+/// The two statements `next_position` runs for each family each descend
+/// `<table>_by_position` once: a covering-index plan with no table scan, the same
+/// virtual-machine step count at 1x, 2x and 4x rows, and no read of another
+/// project's rows. The statement that asked for both ends at once is the control:
+/// its step count grows, so the measurement can fail.
+#[test]
+fn native_position_endpoints_are_independent_index_descents() {
+    for family in FAMILIES {
+        let (_temp, data) = crate::sqlite::test_data();
+        let disk = DiskBlobStore::open(data.root()).unwrap();
+        let mut conn = indexed_conn();
+        let tx = conn.transaction().unwrap();
+        crowd_other_project(&tx, &disk, family);
+        let who = owner();
+        let mut db = sql(&tx, &disk, &who);
+        let index = format!("{}_by_position", family.table());
+        let combined = format!(
+            "SELECT MIN(position),MAX(position) FROM {} WHERE project_id=?1",
+            family.table()
+        );
+        let steps_of = |query: &str| -> i32 {
+            let mut statement = tx.prepare(query).unwrap();
+            statement.query_row([P], |_| Ok(())).unwrap();
+            statement.get_status(rusqlite::StatementStatus::VmStep)
+        };
+        let mut steps = [Vec::new(), Vec::new()];
+        let mut control = Vec::new();
+        let mut filled = 0_u64;
+        for rows in [256_u64, 512, 1024] {
+            while filled < rows {
+                filled += 1;
+                db.create(entity(family, &format!("fill{filled:05}"), "x"))
+                    .unwrap();
+            }
+            for (slot, endpoint) in [PositionEndpoint::Min, PositionEndpoint::Max]
+                .into_iter()
+                .enumerate()
+            {
+                let query = family.position_endpoint_sql(endpoint);
+                let value: Option<i64> = tx.query_row(&query, [P], |r| r.get(0)).unwrap();
+                assert_eq!(
+                    value,
+                    Some(if slot == 0 { 1 } else { rows as i64 }),
+                    "{query}"
+                );
+                let plan = tx
+                    .prepare(&format!("EXPLAIN QUERY PLAN {query}"))
+                    .unwrap()
+                    .query_map([P], |r| r.get::<_, String>(3))
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap();
+                assert!(
+                    plan.iter()
+                        .any(|step| step.contains(&format!("USING COVERING INDEX {index}"))),
+                    "{query}: {plan:?}"
+                );
+                assert!(
+                    plan.iter().all(|step| !step.starts_with("SCAN")),
+                    "{query}: {plan:?}"
+                );
+                steps[slot].push(steps_of(&query));
+            }
+            control.push(steps_of(&combined));
+        }
+        for (name, steps) in ["MIN", "MAX"].into_iter().zip(&steps) {
+            assert!(
+                steps.windows(2).all(|pair| pair[0] == pair[1]),
+                "{family:?} {name} work grew with rows: {steps:?}"
+            );
+            assert!(steps[0] < 40, "{family:?} {name}: {steps:?}");
+        }
+        assert!(
+            control.windows(2).all(|pair| pair[0] < pair[1]),
+            "{family:?}: the combined statement was expected to grow: {control:?}"
+        );
+    }
+}
+
+/// Reading the ends separately keeps the order in which damage is refused: a
+/// stored position of zero or less is corruption even when the counter is also
+/// behind the rows, and an exhausted counter refuses only after both checks.
+/// The refused create leaves no row behind.
+#[test]
+fn native_position_damage_is_refused_in_the_order_the_combined_read_did() {
+    for family in FAMILIES {
+        let (_temp, data) = crate::sqlite::test_data();
+        let disk = DiskBlobStore::open(data.root()).unwrap();
+        let mut conn = indexed_conn();
+        let tx = conn.transaction().unwrap();
+        let who = owner();
+        let mut db = sql(&tx, &disk, &who);
+        for id in ["one", "two"] {
+            db.create(entity(family, id, "x")).unwrap();
+        }
+        let (table, counter) = (family.table(), family.counter());
+        let identity = match family {
+            Family::Context | Family::Config => "key",
+            Family::Template => "name",
+            Family::Goal => "id",
+        };
+        let zero = format!("UPDATE {table} SET position=0 WHERE {identity}='one'");
+        let set = |value: &str| format!("UPDATE counters SET value={value} WHERE name='{counter}'");
+        let rows = || one::<i64>(&tx, &format!("SELECT COUNT(*) FROM {table}"));
+        // Corruption first, whatever the counter says.
+        for (damage, label) in [
+            (vec![zero.clone()], "zero"),
+            (vec![zero.clone(), set("1")], "zero and behind"),
+            (
+                vec![
+                    zero.clone(),
+                    format!("DELETE FROM counters WHERE name='{counter}'"),
+                ],
+                "zero and missing",
+            ),
+        ] {
+            tx.execute_batch("SAVEPOINT damage").unwrap();
+            for statement in &damage {
+                tx.execute_batch(statement).unwrap();
+            }
+            let error = db.create(entity(family, "three", "x")).unwrap_err();
+            assert_eq!(
+                corrupt(error),
+                ("counter", "position".to_owned()),
+                "{family:?} {label}"
+            );
+            assert_eq!(rows(), 2, "{family:?} {label} left a row");
+            tx.execute_batch("ROLLBACK TO damage; RELEASE damage")
+                .unwrap();
+        }
+        // A counter at the largest integer is exhausted, not corrupt.
+        tx.execute_batch(&set("9223372036854775807")).unwrap();
+        assert!(matches!(
+            db.create(entity(family, "three", "x")).unwrap_err(),
+            NativeError::Store(StoreError::CounterExhausted)
+        ));
+        assert_eq!(rows(), 2);
+        // A larger retained watermark is honoured, not refused.
+        tx.execute_batch(&set("10")).unwrap();
+        assert_eq!(
+            db.create(entity(family, "three", "x")).unwrap().position,
+            11
+        );
+    }
+}

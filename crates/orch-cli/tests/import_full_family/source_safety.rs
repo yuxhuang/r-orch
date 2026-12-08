@@ -218,7 +218,8 @@ int fstatvfs(int fd,struct statvfs *space) {
  if(result==0 && same(fd,getenv("IMPORT_FLOOR_DIR"))) {
   unsigned int count=__sync_add_and_fetch(&spaces,1);marker("IMPORT_FLOOR_COUNT",count);
   const char *after=getenv("IMPORT_FLOOR_AFTER");
-  if((after && count>=(unsigned int)atoi(after)) || (getenv("IMPORT_FLOOR_AFTER_RECORD") && record_published)){space->f_bavail=0;space->f_bfree=0;marker("IMPORT_FAULT_MARKER",count);}
+  const char *attachment_pass=getenv("IMPORT_FLOOR_ATTACHMENT_PASS");
+  if((attachment_pass && reads>=(unsigned int)atoi(attachment_pass)) || (after && count>=(unsigned int)atoi(after)) || (getenv("IMPORT_FLOOR_AFTER_RECORD") && record_published)){space->f_bavail=0;space->f_bfree=0;marker("IMPORT_FAULT_MARKER",count);}
  }
  return result;
 }
@@ -343,7 +344,14 @@ fn injected_floor_is_checked_per_batch_and_refuses_before_last_attachment() {
     let output = command(root.path(), "data", false)
         .env("LD_PRELOAD", &library)
         .env("IMPORT_FLOOR_DIR", root.path().join("data"))
-        .env("IMPORT_FLOOR_AFTER", (checks - 2).to_string())
+        // Observe the attachment's third read (preflight, cold validation,
+        // then writing). Later fixed-point checks must not move this fault.
+        .env(
+            "IMPORT_FAULT_FILE",
+            root.path()
+                .join("source/.orchestry/attachments/attached/bytes.bin"),
+        )
+        .env("IMPORT_FLOOR_ATTACHMENT_PASS", "3")
         .env("IMPORT_FAULT_MARKER", &marker)
         .output()
         .unwrap();

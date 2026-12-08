@@ -1,0 +1,1 @@
+The offline importer reads each Task's Run history, the Run position collision check and the next Task position with index descents, so its work no longer grows with the Task's imported Runs or with the project's Tasks.

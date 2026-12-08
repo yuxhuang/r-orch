@@ -13,15 +13,70 @@ pub(super) fn task(id: &str) -> Task {
     .unwrap()
 }
 
+/// The ten shipped migration scripts, in registry order. A fresh destination
+/// runs all of them before any row exists; this lists them independently of the
+/// production registry so `the_fixture_schema_equals_the_production_fresh_schema`
+/// can catch the two drifting apart.
+fn fresh_scripts() -> [&'static str; 10] {
+    use super::super::migrations as m;
+    [
+        m::INITIAL_SCHEMA,
+        m::ATTENTION_FACTS,
+        m::TASK_FORMAT,
+        m::AGENT_TEAM_RUN,
+        m::CONTEXT_CONFIG_TEMPLATE_GOAL,
+        m::MESSAGE_FORMAT,
+        m::RETRY_OCCURRENCES,
+        m::RESTART_SESSIONS,
+        m::PEER_RESERVATIONS,
+        m::IMPORT_POSITION_INDEXES,
+    ]
+}
+
+/// An empty in-memory database holding the complete fresh schema (001-010).
+/// DDL only: it has no migration ledger rows and is not a predecessor installer.
 pub(super) fn conn() -> rusqlite::Connection {
     let c = rusqlite::Connection::open_in_memory().unwrap();
-    c.execute_batch(super::super::migrations::INITIAL_SCHEMA)
-        .unwrap();
-    c.execute_batch(super::super::migrations::ATTENTION_FACTS)
-        .unwrap();
-    c.execute_batch(super::super::migrations::TASK_FORMAT)
-        .unwrap();
+    for script in fresh_scripts() {
+        c.execute_batch(script).unwrap();
+    }
     c
+}
+
+#[test]
+fn the_fixture_schema_equals_the_production_fresh_schema() {
+    use crate::data_dir::{DataDir, Holder, LockKind};
+    use crate::sqlite::{ConnectionRole, Synchronous, migrations, open_connection};
+    fn schema(c: &rusqlite::Connection) -> Vec<(String, String, String, Option<String>)> {
+        c.prepare("SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = DataDir::acquire(
+        &tmp.path().join("data"),
+        &Holder {
+            kind: LockKind::Daemon,
+            pid: std::process::id(),
+            started_at: "synthetic".into(),
+            binary_version: "test".into(),
+            executable: "/synthetic/orch".into(),
+        },
+    )
+    .unwrap();
+    let mut production =
+        open_connection(&dir, ConnectionRole::Writer, Synchronous::Normal).unwrap();
+    migrations::migrate(&dir, &mut production).unwrap();
+    assert_eq!(
+        production
+            .query_row::<i64, _, _>("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap(),
+        migrations::SCHEMA_VERSION as i64
+    );
+    assert_eq!(schema(&conn()), schema(&production));
 }
 
 fn seed(tx: &Transaction<'_>, disk: &DiskBlobStore, project: &str, task: &Task) {

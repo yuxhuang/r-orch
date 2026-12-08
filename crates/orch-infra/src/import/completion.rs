@@ -242,6 +242,27 @@ fn quick_check(conn: &rusqlite::Connection) -> Result<(), Box<dyn std::error::Er
     Ok(())
 }
 
+/// Full validation on the caller's transaction, including its latest writes.
+pub(crate) fn verify_transaction(
+    tx: &rusqlite::Transaction<'_>,
+    root: &crate::data_dir::confined::ConfinedDir,
+    project: &str,
+    budget: &super::memory::Budget,
+) -> Result<(), Box<dyn std::error::Error>> {
+    super::work::add(super::work::Counter::CompletionChecks, 1);
+    quick_check(tx)?;
+    if tx
+        .prepare("PRAGMA foreign_key_check")?
+        .query([])?
+        .next()?
+        .is_some()
+    {
+        return Err(Refusal::Integrity.into());
+    }
+    super::content::verify(tx, root, project)?;
+    crate::sqlite::import_integrity::verify(tx, root, project, budget)
+}
+
 /// Compatibility reader for non-selected callers. Production import always
 /// supplies its invocation ledger through `read_completion_with_budget`.
 pub fn read_completion(
@@ -312,6 +333,108 @@ pub fn verify_completion(
     Ok(found)
 }
 
+/// A completion record with the legacy manifests that accompany it.
+type Records = (ImportComplete, Vec<LegacyFile>);
+
+/// The completion marker and legacy manifests as persisted, read on `conn`'s own
+/// snapshot or transaction. `None` is a destination with no completed import; a
+/// marker beside an unfinished one, a second completion or any malformed
+/// manifest is an error. Bounded: one marker of at most 4096 bytes and at most
+/// six manifest rows are ever materialised.
+fn read_records(
+    tx: &rusqlite::Connection,
+    project: &str,
+) -> Result<Option<Records>, Box<dyn std::error::Error>> {
+    use rusqlite::OptionalExtension;
+    let value: Option<String> = tx
+        .query_row(
+            "SELECT value FROM daemon_config WHERE key=?1 AND length(CAST(value AS BLOB))<=4096",
+            [ImportComplete::key(project)],
+            |r| {
+                let value = r
+                    .get_ref(0)?
+                    .as_str()
+                    .map_err(|_| rusqlite::Error::InvalidQuery)?;
+                if value.len() > 4096 {
+                    return Err(rusqlite::Error::InvalidQuery);
+                }
+                Ok(value.to_owned())
+            },
+        )
+        .optional()?;
+    let count: i64 = tx.query_row(
+        "SELECT count(*) FROM daemon_config WHERE substr(key,1,16)='import-complete:'",
+        [],
+        |r| r.get(0),
+    )?;
+    let Some(value) = value else {
+        if count != 0 {
+            return Err("destination contains another completed import".into());
+        }
+        return Ok(None);
+    };
+    let unfinished: i64 = tx.query_row(
+        "SELECT count(*) FROM daemon_config WHERE substr(key,1,7)='import:'",
+        [],
+        |r| r.get(0),
+    )?;
+    if count != 1 || unfinished != 0 {
+        return Err("conflicting import markers".into());
+    }
+    let complete: ImportComplete = serde_json::from_str(&value)?;
+    let oversized: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM import_manifest WHERE project_id=?1 AND entity='legacy_file_v1' AND (length(CAST(entity_id AS BLOB))>128 OR length(CAST(source_sha256 AS BLOB))<>64))",[project],|r|r.get(0))?;
+    if oversized {
+        return Err("invalid legacy manifest length".into());
+    }
+    let mut statement = tx.prepare("SELECT entity_id,source_sha256,imported_at FROM import_manifest WHERE project_id=?1 AND entity='legacy_file_v1' ORDER BY entity_id")?;
+    let mut rows = statement.query([project])?;
+    let mut files = Vec::new();
+    while let Some(row) = rows.next()? {
+        if files.len() == LEGACY_PATHS.len() {
+            return Err("too many legacy manifests".into());
+        }
+        // Reserved tuples are tiny; reject corrupt oversized records before
+        // materializing their payload in the caller.
+        let id = row.get_ref(0)?.as_str()?;
+        let hash = row.get_ref(1)?.as_str()?;
+        if id.len() > 128 || hash.len() != 64 {
+            return Err("invalid manifest columns".into());
+        }
+        let (id, hash) = (id.to_owned(), hash.to_owned());
+        let timestamp: i64 = row.get(2)?;
+        if timestamp != complete.completed_at {
+            return Err("legacy manifest completion time differs".into());
+        }
+        files.push(LegacyFile::from_row(&id, hash)?);
+    }
+    complete.validate(project, &files)?;
+    Ok(Some((complete, files)))
+}
+
+/// After the final writes and inside the same transaction, the persisted
+/// completion metadata must be exactly what this completion meant to write: one
+/// completion record naming this project and directory identity, no unfinished
+/// marker, and the expected legacy manifests (never `legacy_file_v1` rows the
+/// native passes skip). A trigger or fault that damages any of them is refused
+/// here, before commit, so the unfinished prefix stays resumable.
+pub(crate) fn verify_records(
+    tx: &rusqlite::Transaction<'_>,
+    project: &str,
+    expected: &ImportComplete,
+    expected_files: &[LegacyFile],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Some((complete, mut files)) = read_records(tx, project)? else {
+        return Err(Refusal::Integrity.into());
+    };
+    let mut wanted = expected_files.to_vec();
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    wanted.sort_by(|a, b| a.path.cmp(&b.path));
+    if &complete != expected || files != wanted {
+        return Err(Refusal::Integrity.into());
+    }
+    Ok(())
+}
+
 fn read_snapshot(
     destination: &std::path::Path,
     project: &str,
@@ -366,7 +489,6 @@ fn read_snapshot(
         return Err(budget.opaque_heap_failure().to_string());
     }
     drop(bootstrap);
-    use rusqlite::OptionalExtension;
     let read = || -> Result<_, Box<dyn std::error::Error>> {
         let root = crate::data_dir::confined::ConfinedDir::open(destination)?;
         match root.check_file("orch.db", crate::data_dir::confined::FileAccess::Untrusted) {
@@ -392,64 +514,7 @@ fn read_snapshot(
         if admit_schema(&tx)? == Admission::Uninitialised {
             return Ok(None);
         }
-        let value: Option<String> = tx
-            .query_row(
-                "SELECT value FROM daemon_config WHERE key=?1 AND length(CAST(value AS BLOB))<=4096",
-                [ImportComplete::key(project)],
-                |r| {
-                    let value = r.get_ref(0)?.as_str().map_err(|_| rusqlite::Error::InvalidQuery)?;
-                    if value.len() > 4096 { return Err(rusqlite::Error::InvalidQuery); }
-                    Ok(value.to_owned())
-                },
-            )
-            .optional()?;
-        let count: i64 = tx.query_row(
-            "SELECT count(*) FROM daemon_config WHERE substr(key,1,16)='import-complete:'",
-            [],
-            |r| r.get(0),
-        )?;
-        let Some(value) = value else {
-            if count != 0 {
-                return Err("destination contains another completed import".into());
-            }
-            return Ok(None);
-        };
-        let unfinished: i64 = tx.query_row(
-            "SELECT count(*) FROM daemon_config WHERE substr(key,1,7)='import:'",
-            [],
-            |r| r.get(0),
-        )?;
-        if count != 1 || unfinished != 0 {
-            return Err("conflicting import markers".into());
-        }
-        let complete: ImportComplete = serde_json::from_str(&value)?;
-        let oversized: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM import_manifest WHERE project_id=?1 AND entity='legacy_file_v1' AND (length(CAST(entity_id AS BLOB))>128 OR length(CAST(source_sha256 AS BLOB))<>64))",[project],|r|r.get(0))?;
-        if oversized {
-            return Err("invalid legacy manifest length".into());
-        }
-        let mut statement = tx.prepare("SELECT entity_id,source_sha256,imported_at FROM import_manifest WHERE project_id=?1 AND entity='legacy_file_v1' ORDER BY entity_id")?;
-        let mut rows = statement.query([project])?;
-        let mut files = Vec::new();
-        while let Some(row) = rows.next()? {
-            if files.len() == LEGACY_PATHS.len() {
-                return Err("too many legacy manifests".into());
-            }
-            // Reserved tuples are tiny; reject corrupt oversized records before
-            // materializing their payload in the caller.
-            let id = row.get_ref(0)?.as_str()?;
-            let hash = row.get_ref(1)?.as_str()?;
-            if id.len() > 128 || hash.len() != 64 {
-                return Err("invalid manifest columns".into());
-            }
-            let (id, hash) = (id.to_owned(), hash.to_owned());
-            let timestamp: i64 = row.get(2)?;
-            if timestamp != complete.completed_at {
-                return Err("legacy manifest completion time differs".into());
-            }
-            files.push(LegacyFile::from_row(&id, hash)?);
-        }
-        complete.validate(project, &files)?;
-        Ok(Some((complete, files)))
+        read_records(&tx, project)
     };
     let check = |found: Option<_>| -> Result<_, Box<dyn std::error::Error>> {
         // The read snapshot above is closed, so its read mark cannot hold back
@@ -457,9 +522,7 @@ fn read_snapshot(
         if integrity && found.is_some() {
             let mut snapshot = ImportSnapshot::open_with(destination, true, None)?;
             let tx = snapshot.connection.transaction()?;
-            quick_check(&tx)?;
-            super::content::verify(&tx, &snapshot._root, project)?;
-            crate::sqlite::import_integrity::verify(&tx, &snapshot._root, project, budget)?;
+            verify_transaction(&tx, &snapshot._root, project, budget)?;
         }
         Ok(found)
     };
@@ -714,6 +777,94 @@ mod admission_tests {
             error.downcast_ref::<Refusal>(),
             Some(Refusal::Integrity)
         ));
+    }
+}
+
+#[cfg(test)]
+mod final_record_tests {
+    use super::*;
+    const HASH: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    fn record() -> (ImportComplete, Vec<LegacyFile>) {
+        let files = vec![LegacyFile {
+            path: "state.json".into(),
+            size: 2,
+            sha256: HASH.into(),
+        }];
+        let record = ImportComplete {
+            version: 1,
+            project_id: "synthetic".into(),
+            project_dir_dev: 1,
+            project_dir_ino: 2,
+            completed_at: 7,
+            legacy_files: vec!["state.json".into()],
+        };
+        (record, files)
+    }
+    /// The completed prefix the final transaction leaves: the record, the manifests
+    /// and no unfinished marker.
+    fn completed(record: &ImportComplete, files: &[LegacyFile]) -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE daemon_config(key TEXT PRIMARY KEY, value TEXT, revision INTEGER);
+             CREATE TABLE import_manifest(project_id TEXT, entity TEXT, entity_id TEXT, source_sha256 TEXT, imported_at INTEGER);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO daemon_config VALUES(?1,?2,1)",
+            (
+                ImportComplete::key("synthetic"),
+                serde_json::to_string(record).unwrap(),
+            ),
+        )
+        .unwrap();
+        for file in files {
+            conn.execute(
+                "INSERT INTO import_manifest VALUES('synthetic','legacy_file_v1',?1,?2,?3)",
+                (file.entity_id().unwrap(), &file.sha256, record.completed_at),
+            )
+            .unwrap();
+        }
+        conn
+    }
+    fn verdict(
+        conn: &mut rusqlite::Connection,
+        expected: &(ImportComplete, Vec<LegacyFile>),
+    ) -> bool {
+        let tx = conn.transaction().unwrap();
+        verify_records(&tx, "synthetic", &expected.0, &expected.1).is_ok()
+    }
+    #[test]
+    fn persisted_records_must_equal_the_completion_that_was_written() {
+        let expected = record();
+        let mut healthy = completed(&expected.0, &expected.1);
+        assert!(verdict(&mut healthy, &expected));
+        let damage = |statement: &str| {
+            let mut conn = completed(&expected.0, &expected.1);
+            conn.execute_batch(statement).unwrap();
+            !verdict(&mut conn, &expected)
+        };
+        // Absent record: the final insert did not persist.
+        assert!(damage("DELETE FROM daemon_config"));
+        // A different identity or time that still parses and validates.
+        assert!(damage(
+            "UPDATE daemon_config SET value=replace(value,'\"project_dir_ino\":2','\"project_dir_ino\":3')"
+        ));
+        // Unfinished marker beside the record; a second completion.
+        assert!(damage(
+            "INSERT INTO daemon_config VALUES('import:synthetic','{}',1)"
+        ));
+        assert!(damage(
+            "INSERT INTO daemon_config VALUES('import-complete:v1:other','{}',1)"
+        ));
+        // Manifests: wrong digest of the right shape, missing, extra, different time.
+        assert!(damage(
+            "UPDATE import_manifest SET source_sha256=replace(source_sha256,'0','1')"
+        ));
+        assert!(damage("DELETE FROM import_manifest"));
+        assert!(damage(
+            "INSERT INTO import_manifest VALUES('synthetic','legacy_file_v1','[\"state.json\",3]','0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',7)"
+        ));
+        assert!(damage("UPDATE import_manifest SET imported_at=8"));
     }
 }
 

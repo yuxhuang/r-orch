@@ -256,6 +256,15 @@ const LEDGER: &[(&str, Verdict)] = &[
         ),
     ),
     (
+        "crates/orch-cli/tests/t21_scaling/fixture.rs",
+        Verdict::PerProcess(
+            "ONE_AT_A_TIME serialises the tests of one `cargo test` process, because the \
+             importer's work counters are process-global atomics and each measured import \
+             resets them. Under nextest every test is its own process, so the lock never \
+             contends and no other test binary shares the counters",
+        ),
+    ),
+    (
         "crates/orch-cli/tests/token_eco_standalone_signal.rs",
         Verdict::Scoped("`ps -o stat= -p <pid>` at :229 for pids this test spawned"),
     ),

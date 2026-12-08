@@ -98,6 +98,77 @@ fn completed_manifest_pins_original_bytes_and_repairs_only_missing_pointer() {
     assert_eq!(fs::read(database(root.path())).unwrap(), database_bytes);
 }
 #[test]
+fn completed_pointer_repair_refuses_a_persistent_btree_fault() {
+    let root = tempfile::tempdir().unwrap();
+    source(root.path());
+    run(root.path(), &[], 0);
+    fs::remove_file(root.path().join("source/.orch-project")).unwrap();
+    // Give two tables one root page. Ordinary completion-marker queries still
+    // succeed, but quick_check detects that a page has multiple owners.
+    let output = Command::new("/usr/bin/python3").env_clear().args(["-I", "-c",
+        "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute('PRAGMA writable_schema=ON'); c.execute(\"UPDATE sqlite_master SET rootpage=(SELECT rootpage FROM sqlite_master WHERE name='identity_tokens') WHERE name='identities'\"); c.commit()"])
+        .arg(database(root.path())).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    run(root.path(), &[], 2);
+    assert!(!root.path().join("source/.orch-project").exists());
+}
+
+#[test]
+fn completed_pointer_repair_refuses_a_persistent_logical_projection_fault() {
+    let root = tempfile::tempdir().unwrap();
+    source(root.path());
+    run(root.path(), &[], 0);
+    fs::remove_file(root.path().join("source/.orch-project")).unwrap();
+    sql(
+        root.path(),
+        "UPDATE project_config SET value='false' WHERE key='onboarding_completed'",
+        true,
+    );
+    run(root.path(), &[], 2);
+    assert!(!root.path().join("source/.orch-project").exists());
+}
+
+#[test]
+fn completion_checks_its_own_final_writes_before_publication() {
+    let root = tempfile::tempdir().unwrap();
+    source(root.path());
+    super::legacy_runs::unfinished(root.path(), &[]);
+    sql(
+        root.path(),
+        "CREATE TRIGGER damage_final_policy AFTER DELETE ON daemon_config WHEN OLD.key LIKE 'import:%' BEGIN UPDATE project_config SET value='false' WHERE key='onboarding_completed'; END",
+        true,
+    );
+    let refused = run(root.path(), &["--resume"], 1);
+    assert_eq!(refused["unfinished"], true);
+    assert!(!root.path().join("source/.orch-project").exists());
+    assert_eq!(
+        sql(
+            root.path(),
+            "SELECT count(*) FROM daemon_config WHERE key LIKE 'import-complete:%'",
+            false
+        ),
+        json!([[0]])
+    );
+    sql(root.path(), "DROP TRIGGER damage_final_policy", true);
+    run(root.path(), &["--resume"], 0);
+}
+
+#[test]
+fn completed_pointer_repair_checks_events_before_the_paging_floor() {
+    let root = tempfile::tempdir().unwrap();
+    source(root.path());
+    run(root.path(), &[], 0);
+    fs::remove_file(root.path().join("source/.orch-project")).unwrap();
+    sql(
+        root.path(),
+        r#"INSERT INTO run_events(project_id,run_id,seq,at,type,payload) SELECT project_id,'synthetic',0,0,'done','{"timestamp":"opaque","type":"done","data":null}' FROM project_config WHERE key='onboarding_completed'"#,
+        true,
+    );
+    run(root.path(), &[], 2);
+    assert!(!root.path().join("source/.orch-project").exists());
+}
+
+#[test]
 fn invalid_completion_or_pointer_cannot_be_repaired() {
     for mutation in [
         "UPDATE import_manifest SET entity_id='[\"state.json\", 28]' WHERE entity='legacy_file_v1' AND entity_id LIKE '%state.json%'",
@@ -278,19 +349,19 @@ fn fresh_completion_withholds_the_pointer_after_persistent_damage() {
     let refused = run(root.path(), &["--resume"], 1);
     assert_eq!(refused["unfinished"], true, "{refused}");
     assert!(
-        detail(&refused).starts_with("completion durable; destination failed its integrity check"),
+        detail(&refused).starts_with("completion transaction did not confirm success"),
         "{refused}"
     );
     assert!(!pointer.exists());
-    // The completed prefix stays committed: the marker is durable, the unfinished
-    // barrier is gone, and no pointer was published.
+    // The completion transaction rolls back; the durable unfinished prefix
+    // remains resumable and no pointer is published.
     assert_eq!(
         sql(
             root.path(),
             "SELECT count(*) FROM daemon_config WHERE key LIKE 'import-complete:%'",
             false
         ),
-        json!([[1]])
+        json!([[0]])
     );
     assert_eq!(
         sql(
@@ -298,14 +369,14 @@ fn fresh_completion_withholds_the_pointer_after_persistent_damage() {
             "SELECT count(*) FROM daemon_config WHERE key LIKE 'import:%'",
             false
         ),
-        json!([[0]])
+        json!([[1]])
     );
     // Persistent damage keeps refusing; once healthy the same command repairs.
-    run(root.path(), &["--resume"], 2);
+    run(root.path(), &["--resume"], 1);
     assert!(!pointer.exists());
     restore(root.path(), healthy);
     let repaired = run(root.path(), &["--resume"], 0);
-    assert!(detail(&repaired).contains("repaired"), "{repaired}");
+    assert_eq!(repaired["unfinished"], false, "{repaired}");
     assert!(pointer.exists());
 }
 
@@ -415,7 +486,7 @@ fn fresh_completion_checks_registered_bytes_after_the_final_transaction() {
     );
     let refused = run(root.path(), &["--resume"], 1);
     assert!(
-        detail(&refused).starts_with("completion durable; destination failed its integrity check"),
+        detail(&refused).starts_with("completion transaction did not confirm success"),
         "{refused}"
     );
     assert!(!root.path().join("source/.orch-project").exists());
@@ -425,29 +496,127 @@ fn fresh_completion_checks_registered_bytes_after_the_final_transaction() {
             "SELECT count(*) FROM daemon_config WHERE key LIKE 'import-complete:%'",
             false
         ),
-        json!([[1]])
+        json!([[0]])
     );
     assert_eq!(
         sql(root.path(), "PRAGMA quick_check", true),
         json!([["ok"]])
     );
-    run(root.path(), &["--resume"], 2);
-    sql(root.path(), "UPDATE blobs SET size=size-1", true);
+    run(root.path(), &["--resume"], 1);
+    sql(root.path(), "DROP TRIGGER damage_at_completion", true);
     run(root.path(), &["--resume"], 0);
     assert!(root.path().join("source/.orch-project").exists());
 }
 
+/// Damage a final write the native passes cannot see: the completion record or a
+/// legacy manifest. Each variant must roll the whole completion back to the
+/// resumable prefix with no pointer, and resume once the damage is removed.
+#[test]
+fn final_completion_metadata_damage_rolls_back_to_a_resumable_prefix() {
+    let after_marker = |statement: &str| {
+        format!(
+            "CREATE TRIGGER damage_at_completion AFTER INSERT ON daemon_config WHEN NEW.key LIKE 'import-complete:%' BEGIN {statement} END"
+        )
+    };
+    for (name, trigger) in [
+        // A different, structurally valid identity for the pinned directory.
+        (
+            "record identity",
+            after_marker("UPDATE daemon_config SET value=replace(value,'\"project_dir_ino\":','\"project_dir_ino\":1') WHERE key=NEW.key;"),
+        ),
+        // A record the reader itself refuses.
+        (
+            "record version",
+            after_marker("UPDATE daemon_config SET value=replace(value,'\"version\":1','\"version\":2') WHERE key=NEW.key;"),
+        ),
+        // A valid lowercase digest of different bytes.
+        (
+            "manifest digest",
+            after_marker("UPDATE import_manifest SET source_sha256=lower(hex(zeroblob(32))) WHERE entity='legacy_file_v1';"),
+        ),
+        (
+            "manifest inventory",
+            after_marker("DELETE FROM import_manifest WHERE entity='legacy_file_v1' AND entity_id LIKE '[\"state.json\"%';"),
+        ),
+        (
+            "manifest time",
+            after_marker("UPDATE import_manifest SET imported_at=imported_at+1 WHERE entity='legacy_file_v1';"),
+        ),
+        // A second completion record for another project.
+        (
+            "second completion",
+            after_marker("INSERT INTO daemon_config(key,value,revision) VALUES('import-complete:v1:other','{}',1);"),
+        ),
+        // The unfinished marker survives the final delete, or comes back.
+        (
+            "unfinished marker",
+            "CREATE TRIGGER damage_at_completion AFTER DELETE ON daemon_config WHEN OLD.key LIKE 'import:%' BEGIN INSERT INTO daemon_config(key,value,revision) VALUES('import:synthetic','{}',1); END".to_owned(),
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        source(root.path());
+        super::legacy_runs::unfinished(root.path(), &[]);
+        let marker_rows = |root: &Path| {
+            sql(
+                root,
+                "SELECT key FROM daemon_config WHERE key LIKE 'import:%' OR key LIKE 'import-complete:%' ORDER BY key",
+                false,
+            )
+        };
+        let prefix = marker_rows(root.path());
+        assert_eq!(prefix.as_array().unwrap().len(), 1, "{name}: {prefix}");
+        sql(root.path(), &trigger, true);
+        let refused = run(root.path(), &["--resume"], 1);
+        assert!(
+            detail(&refused).starts_with("completion transaction did not confirm success"),
+            "{name}: {refused}"
+        );
+        assert!(!root.path().join("source/.orch-project").exists(), "{name}");
+        // Rolled back to exactly the prefix: its marker only, nothing completed.
+        assert_eq!(marker_rows(root.path()), prefix, "{name}");
+        assert_eq!(
+            sql(
+                root.path(),
+                "SELECT count(*) FROM import_manifest WHERE entity='legacy_file_v1'",
+                false
+            ),
+            json!([[0]]),
+            "{name}"
+        );
+        assert_eq!(
+            sql(root.path(), "PRAGMA quick_check", true),
+            json!([["ok"]]),
+            "{name}"
+        );
+        sql(root.path(), "DROP TRIGGER damage_at_completion", true);
+        run(root.path(), &["--resume"], 0);
+        assert!(root.path().join("source/.orch-project").exists(), "{name}");
+        let done = marker_rows(root.path());
+        let done = done.as_array().unwrap();
+        assert_eq!(done.len(), 1, "{name}: {done:?}");
+        assert!(done[0][0].as_str().unwrap().starts_with("import-complete:v1:"), "{name}");
+    }
+}
+
 #[test]
 fn incompatible_destination_schema_is_refused_before_any_replay_or_resume() {
+    // Derived from the binary's own schema so a new migration cannot make a
+    // "future" or "gapped" mutation coincide with a real version.
+    let version = orch_infra::sqlite::migrations::SCHEMA_VERSION;
     for mutation in [
-        "PRAGMA user_version=999",
-        "PRAGMA user_version=8",
-        "PRAGMA user_version=0",
-        "DELETE FROM schema_migrations WHERE version=9",
-        "INSERT INTO schema_migrations(version,applied_at) VALUES(10,0)",
-        "DROP TABLE schema_migrations",
-        "ALTER TABLE daemon_config RENAME TO daemon_config_synthetic",
+        "PRAGMA user_version=999".to_owned(),
+        format!("PRAGMA user_version={}", version + 1),
+        format!("PRAGMA user_version={}", version - 1),
+        "PRAGMA user_version=0".to_owned(),
+        format!("DELETE FROM schema_migrations WHERE version={version}"),
+        format!(
+            "INSERT INTO schema_migrations(version,applied_at) VALUES({},0)",
+            version + 1
+        ),
+        "DROP TABLE schema_migrations".to_owned(),
+        "ALTER TABLE daemon_config RENAME TO daemon_config_synthetic".to_owned(),
     ] {
+        let mutation = mutation.as_str();
         for unfinished in [false, true] {
             let root = tempfile::tempdir().unwrap();
             source(root.path());
@@ -479,6 +648,264 @@ fn incompatible_destination_schema_is_refused_before_any_replay_or_resume() {
                 source_before
             );
         }
+    }
+}
+
+// Escalation 83. Everything below a destination that SQLite may legitimately touch is
+// its own `-shm` and `-wal` (escalation 18); every other entry, with its bytes and
+// mode, must be exactly as it was.
+fn quiescent(root: &Path) -> std::collections::BTreeMap<PathBuf, (u32, Vec<u8>)> {
+    use std::os::unix::fs::MetadataExt;
+    let mut out = std::collections::BTreeMap::new();
+    for path in names(root) {
+        let name = path.file_name().unwrap().to_string_lossy();
+        if name == "orch.db-shm" || name == "orch.db-wal" {
+            continue;
+        }
+        let meta = fs::symlink_metadata(&path).unwrap();
+        let bytes = if meta.is_file() {
+            fs::read(&path).unwrap()
+        } else {
+            Vec::new()
+        };
+        out.insert(
+            path.strip_prefix(root).unwrap().to_owned(),
+            (meta.mode(), bytes),
+        );
+    }
+    out
+}
+// The importer's own destination, rewritten into the layout a previous schema-9
+// binary left: no ledger row or version beyond 9, and whichever of the two
+// position indexes that binary had. A real binary shipped them both, neither, or
+// (in an earlier draft) one at a time, so every shape is a genuine predecessor.
+fn predecessor(root: &Path, tasks_index: bool, runs_index: bool) {
+    let current = orch_infra::sqlite::migrations::SCHEMA_VERSION;
+    assert_eq!(
+        current, 10,
+        "update the predecessor shapes with the migration set"
+    );
+    sql(root, "DELETE FROM schema_migrations WHERE version=10", true);
+    sql(root, "PRAGMA user_version=9", true);
+    for (keep, index) in [
+        (tasks_index, "tasks_by_position"),
+        (runs_index, "runs_by_position"),
+    ] {
+        if !keep {
+            sql(root, &format!("DROP INDEX {index}"), true);
+        }
+    }
+    let have = sql(
+        root,
+        "SELECT name FROM sqlite_schema WHERE name IN ('tasks_by_position','runs_by_position') ORDER BY name",
+        false,
+    );
+    let want: Vec<_> = [
+        (runs_index, "runs_by_position"),
+        (tasks_index, "tasks_by_position"),
+    ]
+    .into_iter()
+    .filter(|(keep, _)| *keep)
+    .map(|(_, name)| json!([name]))
+    .collect();
+    assert_eq!(have, Value::Array(want), "fixture index shape");
+    assert_eq!(sql(root, "PRAGMA user_version", false), json!([[9]]));
+    assert_eq!(
+        sql(root, "SELECT max(version) FROM schema_migrations", false),
+        json!([[9]])
+    );
+    assert_eq!(sql(root, "PRAGMA quick_check", true), json!([["ok"]]));
+}
+
+#[test]
+fn every_entry_point_refuses_a_non_current_destination_unchanged_and_says_how_to_reimport() {
+    let mut shapes = 0;
+    for finished in [true, false] {
+        for (tasks_index, runs_index) in
+            [(true, true), (false, false), (true, false), (false, true)]
+        {
+            for pointer in [true, false] {
+                if pointer && !finished {
+                    continue; // an unfinished import never published a pointer
+                }
+                let root = tempfile::tempdir().unwrap();
+                source(root.path());
+                if finished {
+                    run(root.path(), &[], 0);
+                    if !pointer {
+                        fs::remove_file(root.path().join("source/.orch-project")).unwrap();
+                    }
+                } else {
+                    super::legacy_runs::unfinished(root.path(), &[]);
+                }
+                predecessor(root.path(), tasks_index, runs_index);
+                let before = quiescent(root.path());
+                let pointer_before = fs::read(root.path().join("source/.orch-project")).ok();
+                assert_eq!(pointer_before.is_some(), pointer);
+                for arguments in [
+                    &[][..],
+                    &["--dry-run"],
+                    &["--resume"],
+                    &["--dry-run", "--resume"],
+                    &["--resume", "--yes"],
+                ] {
+                    let refused = run(root.path(), arguments, 2);
+                    let text = detail(&refused);
+                    let ctx = format!(
+                        "finished={finished} {tasks_index}/{runs_index} pointer={pointer} {arguments:?}: {text}"
+                    );
+                    assert!(text.starts_with("incompatible destination schema"), "{ctx}");
+                    assert!(
+                        refused["preflight"].is_null() && refused["imported"] == 0,
+                        "{ctx}"
+                    );
+                    assert_eq!(refused["unfinished"], false, "{ctx}");
+                    // The guidance names every entry that blocks the next import, and
+                    // only those that exist.
+                    let dest = database(root.path()).parent().unwrap().to_owned();
+                    assert!(text.contains(&format!("{dest:?}")), "{ctx}");
+                    assert!(text.contains("its project record"), "{ctx}");
+                    assert_eq!(text.contains("the source pointer"), pointer, "{ctx}");
+                    assert!(
+                        text.contains("delete") && text.contains("import again"),
+                        "{ctx}"
+                    );
+                    assert_eq!(quiescent(root.path()), before, "{ctx}");
+                    assert_eq!(
+                        fs::read(root.path().join("source/.orch-project")).ok(),
+                        pointer_before,
+                        "{ctx}"
+                    );
+                    assert!(!root.path().join("data/backups").exists(), "{ctx}");
+                    assert_eq!(
+                        sql(root.path(), "PRAGMA user_version", false),
+                        json!([[9]]),
+                        "{ctx}"
+                    );
+                }
+                shapes += 1;
+            }
+        }
+    }
+    assert_eq!(shapes, 12);
+}
+
+#[test]
+fn a_newer_schema_is_refused_like_an_older_one() {
+    let current = orch_infra::sqlite::migrations::SCHEMA_VERSION;
+    for finished in [true, false] {
+        for ledger in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            source(root.path());
+            if finished {
+                run(root.path(), &[], 0);
+            } else {
+                super::legacy_runs::unfinished(root.path(), &[]);
+            }
+            if ledger {
+                sql(
+                    root.path(),
+                    &format!(
+                        "INSERT INTO schema_migrations(version,applied_at) VALUES({},0)",
+                        current + 1
+                    ),
+                    true,
+                );
+            }
+            sql(
+                root.path(),
+                &format!("PRAGMA user_version={}", current + 1),
+                true,
+            );
+            let before = quiescent(root.path());
+            for arguments in [
+                &[][..],
+                &["--dry-run"],
+                &["--resume"],
+                &["--dry-run", "--resume"],
+            ] {
+                let refused = run(root.path(), arguments, 2);
+                assert!(
+                    detail(&refused).starts_with("incompatible destination schema")
+                        && detail(&refused).contains("import again"),
+                    "{finished} {ledger} {arguments:?}: {refused}"
+                );
+                assert_eq!(quiescent(root.path()), before);
+            }
+        }
+    }
+}
+
+#[test]
+fn following_the_guidance_imports_again_and_the_current_schema_still_resumes_and_replays() {
+    // Unfinished, current schema: resume completes and publishes the pointer.
+    let root = tempfile::tempdir().unwrap();
+    source(root.path());
+    super::legacy_runs::unfinished(root.path(), &[]);
+    run(root.path(), &["--dry-run", "--resume"], 0);
+    assert!(!root.path().join("source/.orch-project").exists());
+    run(root.path(), &["--resume"], 0);
+    assert!(root.path().join("source/.orch-project").exists());
+    // Completed replay, pointer healthy and then missing: nothing else changes.
+    let before = quiescent(root.path());
+    let replay = run(root.path(), &[], 0);
+    assert_eq!(detail(&replay), "import already complete");
+    assert_eq!(quiescent(root.path()), before);
+    fs::remove_file(root.path().join("source/.orch-project")).unwrap();
+    let dry = run(root.path(), &["--dry-run"], 0);
+    assert!(detail(&dry).contains("repairable missing pointer"), "{dry}");
+    assert!(!root.path().join("source/.orch-project").exists());
+    let repaired = run(root.path(), &[], 0);
+    assert_eq!(
+        detail(&repaired),
+        "completed import; missing pointer repaired"
+    );
+    assert!(root.path().join("source/.orch-project").exists());
+
+    // A completed predecessor: delete exactly what the refusal names, then import again.
+    for finished in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        source(root.path());
+        if finished {
+            run(root.path(), &[], 0);
+        } else {
+            super::legacy_runs::unfinished(root.path(), &[]);
+        }
+        predecessor(root.path(), true, false);
+        let refused = run(root.path(), &[], 2);
+        let text = detail(&refused).to_owned();
+        let named: Vec<PathBuf> = text
+            .split('"')
+            .skip(1)
+            .step_by(2)
+            .map(PathBuf::from)
+            .collect();
+        assert_eq!(named.len(), if finished { 3 } else { 2 }, "{text}");
+        // Importing without following the guidance keeps refusing.
+        run(root.path(), &[], 2);
+        for path in &named {
+            assert!(path.starts_with(root.path()), "{path:?}");
+            if fs::symlink_metadata(path).unwrap().is_dir() {
+                fs::remove_dir_all(path).unwrap();
+            } else {
+                fs::remove_file(path).unwrap();
+            }
+        }
+        let fresh = run(root.path(), &[], 0);
+        assert_eq!(detail(&fresh), "import complete");
+        assert!(root.path().join("source/.orch-project").exists());
+        assert_eq!(
+            sql(root.path(), "PRAGMA user_version", false),
+            json!([[10]])
+        );
+        assert_eq!(
+            sql(
+                root.path(),
+                "SELECT count(*) FROM sqlite_schema WHERE name IN ('tasks_by_position','runs_by_position')",
+                false
+            ),
+            json!([[2]])
+        );
     }
 }
 
@@ -998,12 +1425,22 @@ fn zero_length_prompt_objects_still_reserve_the_native_reader_window() {
         json!([[1]])
     );
     let before = all_rows(&database(root.path()));
+    // The in-transaction native window now refuses before committing the
+    // completion marker. An unfinished dry run reads only its bounded baseline;
+    // it does not promise that the full completion pass fits this limit.
     run(
         root.path(),
         &["--dry-run", "--memory-limit-bytes", "419430400"],
-        2,
+        0,
     );
     assert_eq!(all_rows(&database(root.path())), before);
+    let refused = run(
+        root.path(),
+        &["--resume", "--memory-limit-bytes", "419430400"],
+        1,
+    );
+    assert_eq!(refused["memory_budget"]["mechanism"], "orch");
+    assert!(!root.path().join("source/.orch-project").exists());
     run(root.path(), &["--resume"], 0);
 }
 

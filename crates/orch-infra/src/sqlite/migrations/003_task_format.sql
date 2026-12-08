@@ -19,6 +19,3 @@ CREATE TABLE task_blob_refs (
   PRIMARY KEY (project_id, task_id, locator, ordinal)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX task_blob_refs_by_hash ON task_blob_refs (project_id, sha256);
-
--- Import fixed-point watermarks use index descents, never project scans.
-CREATE INDEX tasks_by_position ON tasks(project_id,position);
