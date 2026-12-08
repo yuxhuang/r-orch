@@ -1294,6 +1294,29 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
         result.unfinished = existing.is_some();
         return refuse_memory(result, failure, Phase::PreWrite);
     }
+    // The migration owner keeps this construction charge through startup. Probe
+    // that same envelope while the first row and workers are live, before either
+    // mode can succeed or create a destination. Startup takes its actual guard
+    // again below; the predictive probe must not charge that working set twice.
+    match orch_infra::sqlite::migrations::reserve_startup_working(
+        &budget,
+        &orch_infra::sqlite::migrations::SHIPPED_STEPS,
+    ) {
+        Ok(working) => drop(working),
+        Err(failure) => {
+            result.unfinished = existing.is_some();
+            return refuse_memory(result, failure, Phase::PreWrite);
+        }
+    }
+    // Share the completion owner's fixed working set too. The final snapshot
+    // takes its own guard for the real allocation lifetime after workers drain.
+    match orch_infra::import::completion::reserve_snapshot_working(&budget) {
+        Ok(working) => drop(working),
+        Err(failure) => {
+            result.unfinished = existing.is_some();
+            return refuse_memory(result, failure, Phase::PreWrite);
+        }
+    }
     if request.dry_run {
         result.unfinished = false;
         result.exit_code = 0;
@@ -2680,6 +2703,64 @@ mod native_tests {
             let destination = request.data_dir.clone();
             let result = run(request).await;
             assert_eq!(result.exit_code, 2, "{}", result.detail);
+            assert!(!result.unfinished);
+            assert_eq!(result.imported, 0);
+            if let Some(destination) = destination {
+                assert!(!destination.exists());
+            }
+            assert!(!root.path().join("unused").exists());
+            let refusal = refusal_of(&result);
+            assert_eq!(refusal["phase"], "pre_write");
+            refusals.push(refusal);
+        }
+        assert_eq!(refusals[0], refusals[1]);
+    }
+
+    #[tokio::test]
+    async fn dry_run_admits_migration_startup_before_creating_a_destination() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("tmp")).unwrap();
+        let source = root.path().join("source");
+        let templates = source.join(".orchestry/templates");
+        std::fs::create_dir_all(&templates).unwrap();
+        std::fs::write(templates.join("probe.md"), "synthetic template").unwrap();
+        // The worker and row-load admission fits here, but the shipped migration
+        // construction envelope does not. Neither mode may create a destination.
+        let mut refusals = Vec::new();
+        for dry in [true, false] {
+            let request = ledger_request(root.path(), &source, Some("404429824"), dry, false);
+            let destination = request.data_dir.clone();
+            let result = run(request).await;
+            assert_eq!(result.exit_code, 2, "dry={dry}: {}", result.detail);
+            assert!(!result.unfinished);
+            assert_eq!(result.imported, 0);
+            if let Some(destination) = destination {
+                assert!(!destination.exists());
+            }
+            assert!(!root.path().join("unused").exists());
+            let refusal = refusal_of(&result);
+            assert_eq!(refusal["phase"], "pre_write");
+            refusals.push(refusal);
+        }
+        assert_eq!(refusals[0], refusals[1]);
+    }
+
+    #[tokio::test]
+    async fn dry_run_admits_completion_snapshot_before_creating_a_destination() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("tmp")).unwrap();
+        let source = root.path().join("source");
+        let templates = source.join(".orchestry/templates");
+        std::fs::create_dir_all(&templates).unwrap();
+        std::fs::write(templates.join("probe.md"), "synthetic template").unwrap();
+        // Startup fits here, but the completion owner's fixed snapshot working
+        // set does not. Neither mode may create a destination.
+        let mut refusals = Vec::new();
+        for dry in [true, false] {
+            let request = ledger_request(root.path(), &source, Some("406000000"), dry, false);
+            let destination = request.data_dir.clone();
+            let result = run(request).await;
+            assert_eq!(result.exit_code, 2, "dry={dry}: {}", result.detail);
             assert!(!result.unfinished);
             assert_eq!(result.imported, 0);
             if let Some(destination) = destination {

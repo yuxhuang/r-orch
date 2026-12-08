@@ -435,6 +435,15 @@ pub(crate) fn verify_records(
     Ok(())
 }
 
+/// The snapshot owner's metadata, marker, manifest and traversal working set.
+/// Keep this guard through the returned completion value's lifetime. The SQLite
+/// heap and dynamic WAL index mapping have separate reservations on the ledger.
+pub fn reserve_snapshot_working(
+    budget: &super::memory::Budget,
+) -> Result<super::memory::Reservation, super::memory::MemoryFailure> {
+    budget.reserve(super::memory::Mechanism::Orch, 4 * 1024 * 1024)
+}
+
 fn read_snapshot(
     destination: &std::path::Path,
     project: &str,
@@ -445,9 +454,7 @@ fn read_snapshot(
     // Bounds metadata SQL strings, schema inventory, marker decode, manifests,
     // file descriptors and traversal state, including returned values. SQL's
     // process-wide heap is separately reserved once on this same ledger.
-    let reservation = budget
-        .reserve(super::memory::Mechanism::Orch, 4 * 1024 * 1024)
-        .map_err(|e| e.to_string())?;
+    let reservation = reserve_snapshot_working(budget).map_err(|e| e.to_string())?;
     // WAL index mappings are outside SQLite's malloc heap. Inspect lengths
     // without opening/closing a database inode (which could drop POSIX locks).
     let root = crate::data_dir::confined::ConfinedDir::open(destination)

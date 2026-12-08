@@ -1,1 +1,1 @@
-Native JSON row loading accounts for the checked document shape, and dry runs admit row loads and storage workers before reporting success.
+Native JSON row loading accounts for the checked document shape, and dry runs admit row loads and storage workers before reporting success. Dry runs also admit the shipped migration construction and the completion snapshot working set before reporting success.
