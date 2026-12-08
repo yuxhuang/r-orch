@@ -1349,6 +1349,36 @@ mod tests {
     }
 
     #[test]
+    fn the_count_reserves_the_structural_working_set_before_it_checks_a_line() {
+        use crate::import::document::check_json_working;
+        use crate::import::event::charge;
+        use crate::import::memory::{Mechanism, MemoryFailure, MemoryLimit};
+        let fixed = charge::line_working(&Limits::EVENT).unwrap();
+        let line = b"not json\n";
+        let need = fixed + check_json_working(line.len() - 1, Limits::EVENT).unwrap();
+        let budget = |bytes: u64| Budget::new(bytes.to_string().parse::<MemoryLimit>().unwrap());
+        // The line is a gap at exactly the need, and everything is released.
+        let b = budget(need);
+        assert_eq!(count_events(&line[..], &b).unwrap(), (0, 1));
+        assert_eq!(b.remaining().unwrap(), need);
+        // One byte below it, the structural reservation is refused before the check runs:
+        // a memory refusal, not a gap and not a refusal of the line.
+        let b = budget(need - 1);
+        let Err(EventError::Memory(failure)) = count_events(&line[..], &b) else {
+            panic!("expected a memory refusal");
+        };
+        assert_eq!(
+            failure,
+            MemoryFailure {
+                limit: need - 1,
+                observed: Some(need),
+                mechanism: Mechanism::Orch
+            }
+        );
+        assert_eq!(b.remaining().unwrap(), need - 1, "released");
+    }
+
+    #[test]
     fn a_read_error_in_the_middle_of_an_event_file_is_an_error_and_not_a_gap() {
         let event = br#"{"timestamp":"t","type":"done","data":"x"}"#;
         let mut text = event.to_vec();

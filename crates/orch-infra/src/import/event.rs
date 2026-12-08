@@ -2,10 +2,11 @@
 //!
 //! Every owner this stream creates is reserved on the invocation's `Budget` before
 //! it allocates (E38 G1), and released by drop: the reader and line buffers for the
-//! life of the stream, and for each row its retained tree plus the scratch that
-//! decoding and the readback check need. A reservation failure is a distinct
-//! `EventError::Memory`; it is never an `event_readback` refusal or a gap.
-use super::document::{Limits, Refusal, check_json};
+//! life of the stream, for each line the structural check's working set while the
+//! check runs, and for each row its retained tree plus the scratch that decoding and
+//! the readback check need. A reservation failure is a distinct `EventError::Memory`;
+//! it is never an `event_readback` refusal or a gap.
+use super::document::{Limits, Refusal, check_json, check_json_working};
 use super::literal::Literal;
 use super::memory::{Budget, Mechanism, MemoryFailure, Reservation};
 use std::io::{BufRead, BufReader, Read};
@@ -180,6 +181,33 @@ impl<R: Read, T: Decode> EventStream<R, T> {
             _working: working,
         })
     }
+    /// Whether one line passes `check_json`. The check's working set is reserved
+    /// before it runs and held until it returns, whether it accepts or refuses the
+    /// line, so a line that is not valid JSON is a gap and never an unreserved
+    /// allocation; a reservation the ledger refuses is `EventError::Memory`. A line
+    /// over the byte limit is not valid and the check is not called for it.
+    fn structurally_valid(&self, bytes: &[u8]) -> Result<bool, MemoryFailure> {
+        self.checked_with(bytes, check_json)
+    }
+    /// `structurally_valid` with the check passed in, so a test can look at the
+    /// ledger while the check runs, or see that it does not run. Production passes
+    /// `check_json`.
+    fn checked_with(
+        &self,
+        bytes: &[u8],
+        check: impl FnOnce(&[u8], Limits) -> Result<(), Refusal>,
+    ) -> Result<bool, MemoryFailure> {
+        let working = check_json_working(bytes.len(), self.limits)
+            .ok_or_else(|| self.budget.overflow(Mechanism::Orch))?;
+        // A line the check would refuse before it allocates needs nothing, and the
+        // check must not run: refusing it builds a formatted error `String` that no
+        // reservation covers. It is a gap, the same answer the refusal gave.
+        if working == 0 {
+            return Ok(false);
+        }
+        let _held = self.budget.reserve(Mechanism::Orch, working)?;
+        Ok(check(bytes, self.limits).is_ok())
+    }
     /// Reserve, decode and check one line that passed `check_json`. `Ok(None)` is a
     /// line that is not a row (a gap). The reservation precedes the first
     /// allocation it covers and is held across `reads_back`; the part that only the
@@ -301,15 +329,19 @@ impl<R: Read, T: Decode> Iterator for EventStream<R, T> {
                     return Some(Err(Refusal::invalid("lines", "line count overflow").into()));
                 }
             };
-            let admitted = match check_json(&bytes, self.limits) {
-                Ok(()) => match self.admit(&bytes) {
+            let admitted = match self.structurally_valid(&bytes) {
+                Ok(true) => match self.admit(&bytes) {
                     Ok(admitted) => admitted,
                     Err(error) => {
                         self.finished = true;
                         return Some(Err(error));
                     }
                 },
-                Err(_) => None,
+                Ok(false) => None,
+                Err(failure) => {
+                    self.finished = true;
+                    return Some(Err(failure.into()));
+                }
             };
             if let Some((value, held)) = admitted {
                 let event = Charged {
@@ -632,18 +664,143 @@ mod ledger_tests {
         }
     }
 
+    fn structural(line_len: usize) -> u64 {
+        crate::import::document::check_json_working(line_len, Limits::EVENT).unwrap()
+    }
+
     #[test]
-    fn a_line_that_is_not_a_row_reserves_nothing() {
+    fn an_oversize_line_reserves_nothing() {
         let b = budget(fixed());
-        // The budget holds only the stream's buffers: any row reservation would fail.
-        // Invalid JSON and an oversize line never reach the decoder.
+        // The budget holds only the stream's buffers: any reservation would fail. The
+        // check refuses an oversize line before it allocates, so it is a gap.
         let long = "x".repeat(65_537);
-        let source = format!("not json\n\n{long}\n");
+        let source = format!("{long}\n");
         let mut s = stream::<RunEvent>(source.as_bytes(), &b);
         let gap = s.next().unwrap().unwrap();
-        assert!(gap.held.is_none() && matches!(gap.item, EventItem::Gap { first: 1, last: 3 }));
+        assert!(gap.held.is_none() && matches!(gap.item, EventItem::Gap { first: 1, last: 1 }));
         assert!(s.next().is_none());
         assert_eq!(b.remaining().unwrap(), 0);
+        assert!(b.failure().is_none());
+    }
+
+    #[test]
+    fn an_oversize_line_never_reaches_the_structural_check() {
+        // The check's first refusal formats an error `String`, an allocation nothing
+        // reserves for an oversize line. It must not run, at the limit's edge either.
+        let b = budget(1 << 30);
+        let s = stream::<RunEvent>(b"", &b);
+        let before = b.remaining().unwrap();
+        for len in [Limits::EVENT.bytes + 1, Limits::EVENT.bytes * 2] {
+            let ran = std::cell::Cell::new(false);
+            let result = s.checked_with(&vec![b'x'; len], |_, _| {
+                ran.set(true);
+                Ok(())
+            });
+            assert!(!ran.get(), "{len}");
+            assert!(!result.unwrap(), "{len}");
+            assert_eq!(b.remaining().unwrap(), before, "{len}");
+        }
+        // A line exactly at the limit is in limit: the check runs and its answer stands.
+        let ran = std::cell::Cell::new(false);
+        let line = vec![b'x'; Limits::EVENT.bytes];
+        let accepted = s.checked_with(&line, |_, _| {
+            ran.set(true);
+            Ok(())
+        });
+        assert!(ran.get() && accepted.unwrap());
+        assert!(b.failure().is_none());
+    }
+
+    #[test]
+    fn a_line_that_is_not_json_reserves_the_structural_working_set_then_releases_it() {
+        for line in ["not json", "", "[1,", "{\"a\":\"b\\u12\"}"] {
+            let need = structural(line.len());
+            let source = format!("{line}\n");
+            let b = budget(fixed() + need);
+            let mut s = stream::<RunEvent>(source.as_bytes(), &b);
+            // A gap, not a refusal, and the reservation is gone when it is returned.
+            let gap = s.next().unwrap().unwrap();
+            assert!(gap.held.is_none() && matches!(gap.item, EventItem::Gap { first: 1, last: 1 }));
+            assert!(s.next().is_none());
+            assert_eq!(b.remaining().unwrap(), need, "released: {line:?}");
+            assert!(b.failure().is_none(), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn one_byte_below_the_structural_need_is_a_memory_refusal_before_the_check_and_the_decoder() {
+        // Valid JSON, an invalid line and an event alike: the structural reservation comes
+        // first, so the refusal names it (its `observed` is the structural total, not the
+        // row's) and the line is neither a gap nor a decoded row.
+        for line in ["not json", "[1]", EVENT] {
+            let need = structural(line.len());
+            let b = budget(fixed() + need - 1);
+            let source = format!("{line}\n{EVENT}\n");
+            let mut s = stream::<RunEvent>(source.as_bytes(), &b);
+            let Err(EventError::Memory(failure)) = s.next().unwrap() else {
+                panic!("one byte below the need must be a memory refusal: {line:?}");
+            };
+            assert_eq!(
+                failure,
+                MemoryFailure {
+                    limit: fixed() + need - 1,
+                    observed: Some(fixed() + need),
+                    mechanism: Mechanism::Orch
+                },
+                "{line:?}"
+            );
+            assert!(s.next().is_none(), "a memory refusal ends the stream");
+            assert_eq!(b.remaining().unwrap(), need - 1, "nothing leaked: {line:?}");
+            assert_eq!(b.failure(), Some(failure));
+        }
+    }
+
+    #[test]
+    fn a_pending_gap_does_not_survive_a_structural_memory_refusal() {
+        // A refusal ends the stream, as an admit refusal does; no item follows it.
+        let need = structural(EVENT.len());
+        let b = budget(fixed() + need - 1);
+        let source = format!("not json\n{EVENT}\n");
+        let mut s = stream::<RunEvent>(source.as_bytes(), &b);
+        assert!(matches!(s.next().unwrap(), Err(EventError::Memory(_))));
+        assert!(s.next().is_none());
+    }
+
+    #[test]
+    fn the_structural_working_set_is_held_while_the_check_runs_and_released_on_every_exit() {
+        for (line, accepted) in [(EVENT, true), ("not json", false)] {
+            let total = 1 << 30;
+            let b = budget(total);
+            let s = stream::<RunEvent>(b"", &b);
+            let working = structural(line.len());
+            let seen = std::cell::Cell::new(None);
+            let result = s.checked_with(line.as_bytes(), |bytes, limits| {
+                seen.set(Some(b.remaining().unwrap()));
+                check_json(bytes, limits)
+            });
+            assert_eq!(result.unwrap(), accepted, "{line:?}");
+            assert_eq!(
+                seen.get(),
+                Some(total - fixed() - working),
+                "held during the check: {line:?}"
+            );
+            assert_eq!(
+                b.remaining().unwrap(),
+                total - fixed(),
+                "released: {line:?}"
+            );
+            // A check that refuses releases too, and a refusal is not a memory failure.
+            let refused = s.checked_with(line.as_bytes(), |_, _| {
+                Err(Refusal::invalid("parse", "refused"))
+            });
+            assert!(!refused.unwrap());
+            assert_eq!(
+                b.remaining().unwrap(),
+                total - fixed(),
+                "released: {line:?}"
+            );
+            assert!(b.failure().is_none());
+        }
     }
 
     #[test]

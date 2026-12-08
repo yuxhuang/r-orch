@@ -174,6 +174,106 @@ async fn an_empty_batch_that_cannot_admit_one_event_is_a_memory_refusal() {
     assert_eq!(lines, [1, 2, 3]);
 }
 
+/// The structural check's working set for a line of `len` bytes (`check_json` holds it
+/// while it runs): what the stream reserves before the check, ahead of any row.
+fn structural(len: usize) -> u64 {
+    crate::import::document::check_json_working(len, crate::import::document::Limits::EVENT)
+        .unwrap()
+}
+
+#[tokio::test]
+async fn the_write_and_resume_stream_refuses_on_the_structural_reservation_before_any_row() {
+    // Resume reads a file from its first line again, so it takes this path too.
+    let dir = project(&[("run_a", 3)]);
+    const LIMIT: u64 = 1 << 30;
+    let b = budget(LIMIT);
+    let prepared = prepared(&dir, &b).await.unwrap();
+    assert!(!prepared.report.refused(), "{:?}", prepared.report.refusals);
+    let mut stream = prepared.open_events(0).unwrap();
+    // Leave the batch its slots and one byte less than the structural check needs. The
+    // first item of a batch has no headroom test before it, so the structural
+    // reservation is the first thing it asks for after the slots.
+    let need = slots() + structural(LINE.len());
+    let room = b.remaining().unwrap();
+    let hog = b.reserve(Mechanism::Orch, room - need + 1).unwrap();
+    let Err(PreflightError::Memory(failure)) = stream.next_batch() else {
+        panic!("expected a memory refusal");
+    };
+    assert_eq!(
+        (failure.limit, failure.observed, failure.mechanism),
+        (LIMIT, Some(LIMIT + 1), Mechanism::Orch),
+        "the refusal names the structural reservation, not the row's"
+    );
+    assert_eq!(b.remaining().unwrap(), need - 1, "nothing leaked");
+    assert!(stream.next_batch().unwrap().is_none());
+    drop(hog);
+
+    // One byte more and the structural reservation is granted; it is the row that does not fit.
+    let b = budget(LIMIT);
+    let prepared = self::prepared(&dir, &b).await.unwrap();
+    let mut stream = prepared.open_events(0).unwrap();
+    let room = b.remaining().unwrap();
+    let hog = b.reserve(Mechanism::Orch, room - need).unwrap();
+    let Err(PreflightError::Memory(failure)) = stream.next_batch() else {
+        panic!("expected a memory refusal");
+    };
+    assert_eq!(
+        failure.observed,
+        Some(LIMIT - need + slots() + row_with_scratch()),
+        "the structural reservation was granted and released before the row's"
+    );
+    drop(hog);
+}
+
+#[tokio::test]
+async fn preflight_refuses_on_the_structural_reservation_of_a_line_that_is_not_an_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let runs = dir.path().join(".orchestry/runs");
+    fs::create_dir_all(&runs).unwrap();
+    // One damaged line, which is a gap on a ledger that can hold the check's working set.
+    fs::write(runs.join("run_a.jsonl"), "not json\n").unwrap();
+    // One byte below the stream's buffers and the check's working set. Every other
+    // charge the preflight holds only adds to the need, so the refusal does not depend on them.
+    let limit = line_working() + structural("not json".len()) - 1;
+    let b = budget(limit);
+    let report = preflight(
+        dir.path().to_owned(),
+        Options::new(b.clone()),
+        Arc::new(SystemProbe),
+    )
+    .await
+    .unwrap();
+    let rules: Vec<_> = report
+        .refusals
+        .listed
+        .iter()
+        .map(|f| (f.path.as_str(), f.rule))
+        .collect();
+    assert_eq!(rules, [("runs/run_a.jsonl", "memory_budget")]);
+    let finding = &report.refusals.listed[0];
+    assert_eq!(finding.limit, Some(limit));
+    assert_eq!(
+        (finding.mechanism, finding.phase),
+        (Some(Mechanism::Orch), Some(Phase::PreWrite))
+    );
+    assert_eq!(report.counts.run_event_files, 0, "the scan stopped there");
+    assert_eq!(b.remaining().unwrap(), limit, "everything was released");
+
+    // With room, the damaged line is the gap it always was.
+    let report = preflight(
+        dir.path().to_owned(),
+        Options::new(budget(1 << 30)),
+        Arc::new(SystemProbe),
+    )
+    .await
+    .unwrap();
+    assert!(!report.refused(), "{:?}", report.refusals);
+    assert_eq!(
+        (report.counts.run_events, report.counts.run_event_gaps),
+        (0, 1)
+    );
+}
+
 #[tokio::test]
 async fn the_writer_step_is_reserved_exactly_and_released_by_drop() {
     let dir = project(&[("run_a", 1)]);
