@@ -68,7 +68,7 @@ What gets easier, what gets harder, what must change as a result.
 | [0022](0022-adopt-cargo-nextest.md) | cargo-nextest, pinned to 0.9.152, is the one test runner of the gate and the ambient run | accepted. Amends 0013 decisions 24 (the owner's reversal of the 2026-11-17 deferral and the 5-run Linux bar) and 25 (the ambient command); replaces no other word of 0013 |
 | [0023](0023-unit-of-work-on-the-writer-thread.md) | The unit of work stays on the writer's thread: Amendment 3 of the frozen port | accepted. Removes the `Send` bound from `UnitOfWork` and its six write traits (the owner's ruling of 2026-11-26); adds to 0017 decision 3 and 0020, supersedes no accepted ADR |
 | [0024](0024-non-task-cursors.md) | Cursors of the eight families other than Task: inline, retained and by lookup | accepted. The owner's rulings of 2026-11-26 on option P, large anchors and inline expiry; amends the `Cursor` contract of 0017 decision 3 and of 0020 for the families other than Task; Task keeps issue 277 |
-
+| [0025](0025-import-access-times.md) | Import preservation excludes access time | accepted |
 | [0026](0026-owner-selected-import-memory.md) | Owner-selected import memory ceiling | proposed. Records the binding owner ruling of 2026-12-02; CLI/JSON details await independent dispositions; adds to 0017 and supersedes no accepted ADR |
 | [0027](0027-yaml-construction-budgets.md) | Budget YAML value construction | proposed. Records the approved constructing-decoder contract and validation-order amendment; qualification pending; supersedes no accepted ADR |
 

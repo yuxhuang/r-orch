@@ -8344,14 +8344,22 @@ this documentation. An unfinished prefix is not a usable imported project.
   `$HOME/.orchestry/daemons`. The destination must be outside the source: it is compared after the deepest
   existing part of its path is resolved, so an alias above a missing destination counts. A destination whose
   deepest existing entry is itself a symbolic link is refused (exit 2) before that entry is resolved. When the
-  entry is the destination itself, dangling or not, the link's metadata, its read time included, is not
-  touched. When the destination is absent and the entry is a link above it, finding that the destination is
-  absent has already followed the link, so the link's read time may advance (on Linux, as the mount's
-  access-time options allow). The refusal still writes no byte, in the source or at any destination, and
-  creates nothing. An existing destination below an aliased ancestor is not refused for the alias: it resumes
-  as any existing destination does. The data home must always be absolute, as must `ORCH_DATA_DIR`. The data
+  entry is the destination itself, dangling or not, refusal preserves its non-access-time metadata under
+  [ADR 0025](../decisions/0025-import-access-times.md); the overall refusal guarantee excludes access time
+  for that link as well as for the source and destination. When the destination is absent and the entry is
+  a link above it, finding that the destination is absent has already followed the link, so the link's access
+  time may advance (on Linux, as the mount's access-time options allow). The refusal still writes no byte,
+  in the source or at any destination, and creates nothing. An existing destination below an aliased ancestor
+  is not refused for the alias: it resumes as any existing destination does. The data home must always be absolute, as must `ORCH_DATA_DIR`. The data
   home locates the default destination and holds the project record published at completion, including
   when `ORCH_DATA_DIR` selects the destination. A project record that is present but invalid refuses (exit 2) and is never read as "no record".
+  Narrower operations retain their own checks: `read_project_record_for_import` sets `O_NOATIME` on
+  Linux before reading the checked descriptor and refuses if that fails, with no ordinary-read fallback.
+  `ImportGuard::acquire` does not read a contended lock's holder bytes; its direct acquisition/refusal/drop
+  test checks the root and lock metadata, including access time. These operation-specific properties do
+  not extend the overall preservation guarantee. Direct observer checks also remain: the snapshot tests
+  assert that observation itself preserves stale access times, and the observers keep `O_NOATIME` for
+  file reads and directory enumeration. No timestamp is restored to satisfy a check.
 - Output: `--json` prints one object with `preflight`, `imported`, `unfinished`, `procedural_exclusion`,
   `detail` and `exit_code`. Memory refusals also expose `memory_budget`. Without `--json` the command prints
   the escaped `detail` and then the same object. A completed replay can have `preflight: null` and
