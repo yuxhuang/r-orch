@@ -29,6 +29,10 @@
 //! - the offline facade retains these guards through native batches and completion;
 //!   final integrated #146/#192 qualification remains a separate obligation.
 mod admission;
+/// The fixed-heap figures, for the test beside the native allocation keys that pins them to the
+/// real cap and the real key lengths (`sqlite::agent_team_run`).
+#[cfg(test)]
+pub(crate) use admission::{SQLITE_HEAP_BYTES, fresh_key_heap_refusal};
 mod check;
 mod inflight;
 mod names;
@@ -172,6 +176,23 @@ struct NativeSource {
     position: u64,
     run: Option<super::run_plan::Planned>,
     task_file: Option<TaskFile>,
+    /// Frozen from the checked bytes; decode verifies their hash before using the shape.
+    json_row: Option<(u64, u64)>,
+    checked_bytes: u64,
+    /// A Run's decoded Task ID length in UTF-8 bytes, from the authenticated check.
+    task_bytes: Option<u64>,
+}
+
+/// The Run that [`PreparedImport::fixed_heap_refusal`] names. `lower_bound` is a proved lower
+/// bound on the accounted SQLite heap that the Run's first allocation-key write needs, not a
+/// measurement; it exceeds the fixed heap, which no memory limit raises.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FixedHeapRefusal {
+    /// Relative to `.orchestry/`. Run stems are IDs, so this is short and plain.
+    pub path: String,
+    /// The Task ID's decoded UTF-8 byte length.
+    pub task_bytes: u64,
+    pub lower_bound: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -210,6 +231,7 @@ struct AttachmentSource {
 }
 
 struct TemplateSource {
+    bytes: u64,
     name: std::ffi::OsString,
     hash: String,
 }
@@ -285,6 +307,7 @@ impl RepairGuard {
 /// A check and its confined source, retained until all admitted work drains.
 /// Templates, config, teams and the five indexed families are loadable one row at a time.
 pub struct PreparedImport {
+    storage_admission: crate::sqlite::import_integrity::ImportAdmission,
     legacy_pins: Vec<super::completion::LegacyPin>,
     pub report: Report,
     orch: crate::data_dir::confined::ConfinedDir,
@@ -316,7 +339,7 @@ pub struct PreparedImport {
     /// live on in the sources above, so the charge lives as long as this value does.
     _listing_metadata: Option<super::memory::Reservation>,
 }
-/// Source-derived envelopes for loading one native row (not RSS measurements): the
+/// Conservative YAML envelopes (JSON rows use their checked shape instead): the
 /// read buffer grows by doubling, so its old and new blocks coexist (twice the file);
 /// decoding builds a tree at the shared per-byte rate plus the parser's scratch; the
 /// row it returns keeps at most that tree. Returns the working set, released when
@@ -329,6 +352,16 @@ fn row_charges(len: u64) -> Option<(u64, u64)> {
         .checked_add(tree)?
         .checked_add(PARSE_SCRATCH)?;
     Some((working, tree))
+}
+
+// A planned branch comes from Task scratch, independently of the Run's JSON.
+// Cover its loaded String, bootstrap clone and codec copies before read_text.
+// The row's shared custody keeps this charge through queued worker ownership.
+fn planned_branch_charge(planned: &super::run_plan::Planned) -> Option<u64> {
+    match planned.branch_len() {
+        Some(len) => u64::try_from(len).ok()?.checked_mul(128)?.checked_add(4096),
+        None => Some(0),
+    }
 }
 
 impl PreparedImport {
@@ -667,8 +700,159 @@ impl PreparedImport {
             .unwrap_or_else(|| format!("{:x}", Sha256::digest(b"missing config.yml")))
     }
 
+    /// E104: the first accepted Run, in import order, whose Task ID is too long for the
+    /// SQLite heap to hold the first write of its three allocation keys (see
+    /// [`FixedHeapRefusal`]). It reads no source, writes nothing and reserves nothing; the
+    /// answer depends on the authenticated source alone, so a dry run and an import agree
+    /// and a destination, fresh or retained, cannot change it.
+    pub fn fixed_heap_refusal(&self) -> Option<FixedHeapRefusal> {
+        self.native
+            .iter()
+            .filter(|input| input.store == "runs")
+            .filter_map(|input| {
+                let task_bytes = input.task_bytes?;
+                let lower_bound = admission::fresh_key_heap_refusal(task_bytes)?;
+                // Import order is the planner's own numbering of the accepted Runs.
+                let position = input
+                    .run
+                    .as_ref()
+                    .map_or(input.position, |planned| planned.metadata.position);
+                Some((
+                    position,
+                    FixedHeapRefusal {
+                        path: format!("runs/{}", input.name.to_string_lossy()),
+                        task_bytes,
+                        lower_bound,
+                    },
+                ))
+            })
+            .min_by_key(|(position, _)| *position)
+            .map(|(_, refusal)| refusal)
+    }
+
     pub fn row_count(&self) -> usize {
         self.templates.len() + self.native.len() + self.config_count
+    }
+
+    /// Actual codec/recovery overlap, held by the caller until storage worker
+    /// drain. This is a retained guard, not merely a predictive probe.
+    pub fn reserve_storage_working(
+        &self,
+    ) -> Result<super::memory::Reservation, super::memory::MemoryFailure> {
+        let bytes = self
+            .storage_admission
+            .codec
+            .checked_add(self.max_branch_charge()?)
+            .ok_or_else(|| self.budget.overflow(super::memory::Mechanism::Orch))?;
+        self.budget.reserve(super::memory::Mechanism::Orch, bytes)
+    }
+
+    pub fn reserve_storage_window(
+        &self,
+        fresh: bool,
+    ) -> Result<crate::sqlite::ImportReadWindow, super::memory::MemoryFailure> {
+        // A retained destination may contain corrupt physical references, even
+        // when today's source is small. Never infer its read mode from source.
+        let inline = fresh
+            && !self.storage_admission.objects
+            && self.native.is_empty()
+            && self.events.is_empty()
+            && self.attachments.is_empty()
+            && self.state_plan().groups() == 0
+            && self.state_plan().retries() == 0;
+        if inline {
+            crate::sqlite::ImportReadWindow::inline_only(&self.budget)
+        } else {
+            crate::sqlite::ImportReadWindow::reserve(&self.budget)
+        }
+    }
+
+    fn max_branch_charge(&self) -> Result<u64, super::memory::MemoryFailure> {
+        self.native
+            .iter()
+            .filter_map(|input| input.run.as_ref())
+            .try_fold(0, |peak, planned| {
+                planned_branch_charge(planned)
+                    .map(|bytes| peak.max(bytes))
+                    .ok_or_else(|| self.budget.overflow(super::memory::Mechanism::Orch))
+            })
+    }
+
+    /// The staging and final hydration owners reserve these same envelopes in
+    /// their real paths. Probe beside all caller custody before either mode opens
+    /// the destination. Positions reserves two arrays over at most all rows.
+    pub fn check_storage_admission(&self) -> Result<(), super::memory::MemoryFailure> {
+        use super::memory::Mechanism;
+        // A staged Task and its compiled plan die when the Task seals. Final
+        // completion hydration starts only after that session has ended; probe
+        // each peak beside caller + invocation custody, not beside each other.
+        drop(
+            self.budget
+                .reserve(Mechanism::Orch, self.storage_admission.staging)?,
+        );
+        let positions = (self.row_count() as u64)
+            .checked_mul(32)
+            .and_then(|n| n.checked_add(4096))
+            .ok_or_else(|| self.budget.overflow(Mechanism::Orch))?;
+        // The physical Run bootstrap contains the exact Task-derived branch.
+        // Its hydration is additional to the native Run value's frozen extent.
+        let hydration = self
+            .storage_admission
+            .hydration
+            .checked_add(self.max_branch_charge()?)
+            .and_then(|n| n.checked_add(positions))
+            .ok_or_else(|| self.budget.overflow(Mechanism::Orch))?;
+        drop(self.budget.reserve(Mechanism::Orch, hydration)?);
+        if self.report.counts.run_events > 0 {
+            // One maximum encoded event, including a possible external payload,
+            // is hydrated at a time during the final snapshot walk.
+            let event =
+                crate::sqlite::import_integrity::hydration_working_bytes(1_048_576 + 256, false)
+                    .and_then(|n| n.checked_add(positions))
+                    .ok_or_else(|| self.budget.overflow(Mechanism::Orch))?;
+            drop(self.budget.reserve(Mechanism::Orch, event)?);
+            let slots = (std::mem::size_of::<super::ImportEvent<orch_domain::RunEvent>>() as u64)
+                .checked_mul(64)
+                .ok_or_else(|| self.budget.overflow(Mechanism::Orch))?;
+            let batch = events::event_worst()
+                .and_then(|n| n.checked_add(events::WRITER_STEP_BYTES))
+                .and_then(|n| n.checked_add(slots))
+                .ok_or_else(|| self.budget.overflow(Mechanism::Orch))?;
+            drop(self.budget.reserve(Mechanism::Orch, batch)?);
+        }
+        self.check_row_admission()
+    }
+
+    /// Probe each later load's frozen charge beside the caller's live first row and
+    /// workers, without reading the source again or changing fault/read boundaries.
+    pub fn check_row_admission(&self) -> Result<(), super::memory::MemoryFailure> {
+        use super::memory::Mechanism;
+        let admit = |bytes: Option<u64>| {
+            let bytes = bytes.ok_or_else(|| self.budget.overflow(Mechanism::Orch))?;
+            drop(self.budget.reserve(Mechanism::Orch, bytes)?);
+            Ok(())
+        };
+        for input in &self.templates {
+            admit(admission::template_row(
+                input.bytes,
+                input.name.len(),
+                input.hash.len(),
+            ))?;
+        }
+        for input in &self.native {
+            let total = input
+                .json_row
+                .or_else(|| row_charges(input.checked_bytes))
+                .and_then(|(working, retained)| working.checked_add(retained));
+            let branch = input.run.as_ref().map_or(Some(0), planned_branch_charge);
+            admit(total.and_then(|n| n.checked_add(branch?)))?;
+        }
+        if let Some(config) = self.config_rows().as_ref() {
+            for row in &config.rows {
+                admit(admission::config_row(row))?;
+            }
+        }
+        Ok(())
     }
 
     /// One descriptor-relative, bounded second read. Never load report paths.
@@ -764,8 +948,10 @@ impl PreparedImport {
         // the selected ledger before the first byte is read. The working set is
         // released when this function returns; the custody travels with the row.
         let size = file.metadata()?.len();
-        let admitted = size.min(limits.bytes as u64);
-        let (working, retained) = row_charges(admitted)
+        let admitted = size.min(input.checked_bytes).min(limits.bytes as u64);
+        let (working, retained) = input
+            .json_row
+            .or_else(|| row_charges(admitted))
             .ok_or_else(|| PreflightError::Source("entity size overflow".into()))?;
         // The read may take no more than was admitted, whatever the file has grown to
         // since: the reservation covers `admitted` bytes, not the content ceiling.
@@ -775,6 +961,16 @@ impl PreparedImport {
             .budget
             .reserve(super::memory::Mechanism::Orch, working)
             .map_err(PreflightError::Memory)?;
+        let branch = input
+            .run
+            .as_ref()
+            .map_or(Some(0), planned_branch_charge)
+            .ok_or_else(|| {
+                PreflightError::Memory(self.budget.overflow(super::memory::Mechanism::Orch))
+            })?;
+        let retained = retained.checked_add(branch).ok_or_else(|| {
+            PreflightError::Memory(self.budget.overflow(super::memory::Mechanism::Orch))
+        })?;
         let custody = self
             .budget
             .reserve(super::memory::Mechanism::Orch, retained)
@@ -1087,6 +1283,7 @@ async fn prepare_inner(
         let mut options = options;
         options.scratch_exclusions.push(project.canonicalize()?);
         let check::CheckedSources {
+            mut storage_admission,
             mut legacy_pins,
             report,
             templates,
@@ -1232,7 +1429,24 @@ async fn prepare_inner(
             pin.root = identity(&root)?;
         }
         legacy_pins.sort_by(|a, b| a.path.cmp(&b.path));
+        for row in &config.rows {
+            storage_admission
+                .observe(row, 0, row.key.len() as u64, false, &options.budget)
+                .map_err(PreflightError::Memory)?;
+        }
+        for retry in &state.retries {
+            storage_admission
+                .observe(
+                    &(&retry.task, retry.attempt, retry.due_at, &retry.error),
+                    0,
+                    retry.task.len() as u64,
+                    false,
+                    &options.budget,
+                )
+                .map_err(PreflightError::Memory)?;
+        }
         Ok(PreparedImport {
+            storage_admission,
             legacy_pins,
             state: std::sync::Mutex::new(Some(HeldState {
                 plan: Arc::new(state),
@@ -1380,6 +1594,104 @@ mod allocation_tests {
     }
 
     #[tokio::test]
+    async fn planned_branch_is_admitted_before_load_and_shared_until_last_row() {
+        use super::super::memory::{Budget, Mechanism};
+        let root = tempfile::tempdir().unwrap();
+        let orch = root.path().join(".orchestry");
+        fs::create_dir_all(orch.join("tasks")).unwrap();
+        fs::create_dir_all(orch.join("runs")).unwrap();
+        let branch = "é".repeat(40_000);
+        fs::write(orch.join("tasks/task_a.yml"), format!(
+            "id: task_a\ntitle: synthetic\ndescription: synthetic\nattempts: 0\nmax_attempts: 3\nstatus: todo\npriority: 3\ncreated_at: '2025-01-01T00:00:00Z'\nupdated_at: '2025-01-01T00:00:00Z'\nproof:\n  files_changed: []\n  branch: {branch}\n"
+        )).unwrap();
+        fs::write(orch.join("runs/run_a.json"), serde_json::json!({
+            "id":"run_a", "task_id":"task_a", "agent_id":"missing", "attempt":0,
+            "status":"succeeded", "started_at":"opaque", "workspace_path":"/never/open", "prompt":"x"
+        }).to_string()).unwrap();
+        let budget = Budget::new(Default::default());
+        let value = prepared_within(root.path(), budget.clone()).await;
+        let index = value
+            .native
+            .iter()
+            .position(|input| input.store == "runs")
+            .unwrap();
+        let input = &value.native[index];
+        let extra = planned_branch_charge(input.run.as_ref().unwrap()).unwrap();
+        assert_eq!(extra, 128 * branch.len() as u64 + 4096);
+        let (working, retained) = input.json_row.unwrap();
+        let before = budget.remaining().unwrap();
+        let blocked = budget
+            .reserve(Mechanism::Orch, before - working - retained - extra + 1)
+            .unwrap();
+        let refused = std::thread::scope(|scope| {
+            scope
+                .spawn(|| value.load_row(value.templates.len() + index))
+                .join()
+                .unwrap()
+        });
+        assert!(matches!(refused, Err(PreflightError::Memory(_))));
+        drop(blocked);
+        let row = std::thread::scope(|scope| {
+            scope
+                .spawn(|| value.load_row(value.templates.len() + index))
+                .join()
+                .unwrap()
+        })
+        .unwrap();
+        assert_eq!(
+            row.run.as_ref().unwrap().branch.as_deref(),
+            Some(branch.as_str())
+        );
+        assert_eq!(budget.remaining().unwrap(), before - retained - extra);
+        let copy = row.clone();
+        drop(row);
+        assert_eq!(budget.remaining().unwrap(), before - retained - extra);
+        drop(copy);
+        assert_eq!(budget.remaining().unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn json_row_uses_the_checked_shape_and_refuses_before_reading() {
+        use super::super::memory::{Budget, Mechanism};
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join(".orchestry/context");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.json");
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "key": "a", "value": "x".repeat(3_000_000),
+            "created_at": "2025-01-01T00:00:00Z",
+            "updated_at": "2025-01-01T00:00:00Z"
+        }))
+        .unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let budget = Budget::new(Default::default());
+        let value = prepared_within(root.path(), budget.clone()).await;
+        let (working, retained) = value.native[0].json_row.unwrap();
+        assert!(working + retained < bytes.len() as u64 * 10);
+        let before = budget.remaining().unwrap();
+        let blocked = budget
+            .reserve(Mechanism::Orch, before - working - retained + 1)
+            .unwrap();
+        reset_largest_read();
+        let refused = std::thread::scope(|scope| scope.spawn(|| value.load_row(0)).join().unwrap());
+        assert!(matches!(refused, Err(PreflightError::Memory(_))));
+        assert_eq!(largest_read(), 0);
+        drop(blocked);
+        let row =
+            std::thread::scope(|scope| scope.spawn(|| value.load_row(0)).join().unwrap()).unwrap();
+        assert_eq!(budget.remaining().unwrap(), before - retained);
+        drop(row);
+        assert_eq!(budget.remaining().unwrap(), before);
+        // A same-length replacement cannot borrow the old document's shape for decoding.
+        let mut changed = bytes;
+        changed[0] = b' ';
+        fs::write(path, changed).unwrap();
+        let refused = std::thread::scope(|scope| scope.spawn(|| value.load_row(0)).join().unwrap());
+        assert!(matches!(refused, Err(PreflightError::Source(_))));
+        assert_eq!(budget.remaining().unwrap(), before);
+    }
+
+    #[tokio::test]
     async fn source_rows_construct_runtimes_only_for_yaml() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join(".orchestry");
@@ -1509,18 +1821,22 @@ mod allocation_tests {
         // Include duplicate stems and rejected names to preserve the old map semantics.
         value.templates = vec![
             TemplateSource {
+                bytes: 0,
                 name: "b.md".into(),
                 hash: "first".into(),
             },
             TemplateSource {
+                bytes: 0,
                 name: "a.md".into(),
                 hash: "a hash".into(),
             },
             TemplateSource {
+                bytes: 0,
                 name: "b.md".into(),
                 hash: "last".into(),
             },
             TemplateSource {
+                bytes: 0,
                 name: "ignored.txt".into(),
                 hash: "ignored".into(),
             },

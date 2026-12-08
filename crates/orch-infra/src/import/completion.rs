@@ -249,6 +249,20 @@ pub(crate) fn verify_transaction(
     project: &str,
     budget: &super::memory::Budget,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    verify_transaction_with_window(tx, root, project, budget, None)
+}
+
+pub(crate) fn verify_transaction_with_window(
+    tx: &rusqlite::Transaction<'_>,
+    root: &crate::data_dir::confined::ConfinedDir,
+    project: &str,
+    budget: &super::memory::Budget,
+    window: Option<&crate::sqlite::ImportReadLease<'_>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(window) = window {
+        window.credit(budget)?;
+        window.check_objects(tx, project)?;
+    }
     super::work::add(super::work::Counter::CompletionChecks, 1);
     quick_check(tx)?;
     if tx
@@ -260,7 +274,7 @@ pub(crate) fn verify_transaction(
         return Err(Refusal::Integrity.into());
     }
     super::content::verify(tx, root, project)?;
-    crate::sqlite::import_integrity::verify(tx, root, project, budget)
+    crate::sqlite::import_integrity::verify_with_window(tx, root, project, budget, window)
 }
 
 /// Compatibility reader for non-selected callers. Production import always
@@ -289,7 +303,7 @@ pub fn read_completion_with_budget(
     project: &str,
     budget: &super::memory::Budget,
 ) -> Result<BudgetedCompletion, String> {
-    read_snapshot(destination, project, false, budget, None)
+    read_snapshot(destination, project, false, budget, None, None)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -311,12 +325,18 @@ pub fn read_completion_with_memory(
     project: &str,
     memory: &crate::sqlite::SqliteMemory,
 ) -> Result<BudgetedCompletion, CompletionError> {
-    read_snapshot(destination, project, false, memory.budget(), Some(memory)).map_err(|reason| {
-        match memory.budget().failure() {
-            Some(error) => error.into(),
-            None if reason == INCOMPATIBLE_SCHEMA => CompletionError::Schema,
-            None => CompletionError::InvalidSnapshot,
-        }
+    read_snapshot(
+        destination,
+        project,
+        false,
+        memory.budget(),
+        Some(memory),
+        None,
+    )
+    .map_err(|reason| match memory.budget().failure() {
+        Some(error) => error.into(),
+        None if reason == INCOMPATIBLE_SCHEMA => CompletionError::Schema,
+        None => CompletionError::InvalidSnapshot,
     })
 }
 
@@ -326,7 +346,23 @@ pub fn verify_completion(
     project: &str,
     budget: &super::memory::Budget,
 ) -> Result<BudgetedCompletion, String> {
-    let found = read_snapshot(destination, project, true, budget, None)?;
+    let found = read_snapshot(destination, project, true, budget, None, None)?;
+    if found.completion.is_none() {
+        return Err("invalid import completion snapshot".into());
+    }
+    Ok(found)
+}
+
+/// Same terminal walk with exclusive physical capacity retained by this actual
+/// blocking worker. A competing/nested reader refuses before opening objects.
+pub fn verify_completion_with_window(
+    destination: &std::path::Path,
+    project: &str,
+    budget: &super::memory::Budget,
+    window: &crate::sqlite::ImportReadWindow,
+) -> Result<BudgetedCompletion, String> {
+    let lease = window.borrow(budget).map_err(|e| e.to_string())?;
+    let found = read_snapshot(destination, project, true, budget, None, Some(&lease))?;
     if found.completion.is_none() {
         return Err("invalid import completion snapshot".into());
     }
@@ -435,19 +471,50 @@ pub(crate) fn verify_records(
     Ok(())
 }
 
+/// The snapshot owner's metadata, marker, manifest and traversal working set.
+/// Keep this guard through the returned completion value's lifetime. The SQLite
+/// heap and dynamic WAL index mapping have separate reservations on the ledger.
+pub fn reserve_snapshot_working(
+    budget: &super::memory::Budget,
+) -> Result<super::memory::Reservation, super::memory::MemoryFailure> {
+    budget.reserve(super::memory::Mechanism::Orch, 4 * 1024 * 1024)
+}
+
+/// Reserve the mapping admitted by the snapshot owner at either measured file
+/// lengths or the storage owner's enforced limits. It overlaps the fixed
+/// snapshot guard and every hydrated row. Integer divisions retain their order.
+pub fn reserve_snapshot_index(
+    budget: &super::memory::Budget,
+    wal: u64,
+    shm: u64,
+) -> Result<super::memory::Reservation, super::memory::MemoryFailure> {
+    let index = (wal / 512 / 4096)
+        .checked_add(2)
+        .and_then(|n| n.checked_mul(32768))
+        .ok_or_else(|| budget.overflow(super::memory::Mechanism::Log))?;
+    budget.reserve(super::memory::Mechanism::Log, shm.max(index))
+}
+
+/// Predict with the same WAL/SHM policy enforced by the storage owner.
+pub fn reserve_snapshot_index_limit(
+    budget: &super::memory::Budget,
+) -> Result<super::memory::Reservation, super::memory::MemoryFailure> {
+    let (wal, shm) = crate::sqlite::SqliteMemory::snapshot_log_limits();
+    reserve_snapshot_index(budget, wal, shm)
+}
+
 fn read_snapshot(
     destination: &std::path::Path,
     project: &str,
     integrity: bool,
     budget: &super::memory::Budget,
     memory: Option<&crate::sqlite::SqliteMemory>,
+    window: Option<&crate::sqlite::ImportReadLease<'_>>,
 ) -> Result<BudgetedCompletion, String> {
     // Bounds metadata SQL strings, schema inventory, marker decode, manifests,
     // file descriptors and traversal state, including returned values. SQL's
     // process-wide heap is separately reserved once on this same ledger.
-    let reservation = budget
-        .reserve(super::memory::Mechanism::Orch, 4 * 1024 * 1024)
-        .map_err(|e| e.to_string())?;
+    let reservation = reserve_snapshot_working(budget).map_err(|e| e.to_string())?;
     // WAL index mappings are outside SQLite's malloc heap. Inspect lengths
     // without opening/closing a database inode (which could drop POSIX locks).
     let root = crate::data_dir::confined::ConfinedDir::open(destination)
@@ -462,18 +529,8 @@ fn read_snapshot(
         }
     };
     let wal = length("orch.db-wal")?;
-    // Minimum page size is 512. Each 4096 frames uses 32768 index bytes;
-    // include an extra region for the smaller first region and headers.
-    let index = (wal / 512 / 4096)
-        .checked_add(2)
-        .and_then(|n| n.checked_mul(32768))
-        .ok_or_else(|| budget.overflow(super::memory::Mechanism::Log).to_string())?;
-    let shm = budget
-        .reserve(
-            super::memory::Mechanism::Log,
-            length("orch.db-shm")?.max(index),
-        )
-        .map_err(|e| e.to_string())?;
+    let shm =
+        reserve_snapshot_index(budget, wal, length("orch.db-shm")?).map_err(|e| e.to_string())?;
     let heap = budget
         .sqlite_heap(128 * 1024 * 1024)
         .map_err(|e| e.to_string())?;
@@ -527,7 +584,16 @@ fn read_snapshot(
             let mut snapshot = ImportSnapshot::open_with(destination, true, None)?;
             crate::sqlite::statement_cache::enable(&snapshot.connection);
             let tx = snapshot.connection.transaction()?;
-            verify_transaction(&tx, &snapshot._root, project, budget)?;
+            match window {
+                Some(window) => verify_transaction_with_window(
+                    &tx,
+                    &snapshot._root,
+                    project,
+                    budget,
+                    Some(window),
+                )?,
+                None => verify_transaction(&tx, &snapshot._root, project, budget)?,
+            }
         }
         Ok(found)
     };
@@ -924,4 +990,37 @@ fn bounded_legacy_paths<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<St
         }
     }
     d.deserialize_seq(Paths)
+}
+
+#[cfg(test)]
+mod snapshot_admission_tests {
+    use super::*;
+    use crate::import::memory::{Budget, Mechanism};
+
+    #[test]
+    fn policy_snapshot_index_overlaps_fixed_and_uses_the_measured_formula() {
+        let budget = Budget::new(Default::default());
+        let before = budget.remaining().unwrap();
+        let fixed = reserve_snapshot_working(&budget).unwrap();
+        let (wal, shm) = crate::sqlite::SqliteMemory::snapshot_log_limits();
+        let predicted = reserve_snapshot_index_limit(&budget).unwrap();
+        let bytes = shm.max((wal / 512 / 4096 + 2) * 32768);
+        assert_eq!(predicted.bytes(), bytes);
+        assert_eq!(
+            budget.remaining().unwrap(),
+            before - 4 * 1024 * 1024 - bytes
+        );
+        drop(predicted);
+        let blocked = budget
+            .reserve(Mechanism::Orch, budget.remaining().unwrap() - bytes + 1)
+            .unwrap();
+        assert!(reserve_snapshot_index_limit(&budget).is_err());
+        drop(blocked);
+        for (wal, shm) in [(0, 0), (512 * 4096, 0), (0, bytes + 1)] {
+            let guard = reserve_snapshot_index(&budget, wal, shm).unwrap();
+            assert_eq!(guard.bytes(), shm.max((wal / 512 / 4096 + 2) * 32768));
+        }
+        drop(fixed);
+        assert_eq!(budget.remaining().unwrap(), before);
+    }
 }

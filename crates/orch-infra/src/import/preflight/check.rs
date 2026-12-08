@@ -29,6 +29,16 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+struct CheckedDocument {
+    content: DocumentContent,
+    task_file: Option<super::TaskFile>,
+    json_row: Option<(u64, u64)>,
+    bytes: u64,
+    /// The decoded UTF-8 byte length of a Run's Task ID. It exists only on a document
+    /// that decoded, matched its own ID and kept its hash, so a refused Run never has it.
+    task_bytes: Option<u64>,
+}
+
 /// "Import bounds": an attachment and a template.
 const ATTACHMENT_BYTES: u64 = 67_108_864;
 const TEMPLATE_BYTES: usize = 65_536;
@@ -273,6 +283,7 @@ pub(super) fn run(
 }
 
 pub(super) struct CheckedSources {
+    pub(super) storage_admission: crate::sqlite::import_integrity::ImportAdmission,
     pub(super) legacy_pins: Vec<crate::import::completion::LegacyPin>,
     pub(super) report: Report,
     pub(super) events: Vec<super::events::EventSource>,
@@ -343,6 +354,7 @@ pub(super) fn run_on(
 }
 
 pub(super) struct Check<'a> {
+    storage_admission: crate::sqlite::import_integrity::ImportAdmission,
     pub(super) legacy_pins: Vec<crate::import::completion::LegacyPin>,
     pub(super) options: &'a Options,
     pub(super) probe: &'a dyn ProcessProbe,
@@ -382,6 +394,7 @@ impl<'a> Check<'a> {
         runtime: &'a tokio::runtime::Runtime,
     ) -> Self {
         Check {
+            storage_admission: Default::default(),
             options,
             probe,
             runtime,
@@ -463,6 +476,7 @@ impl Check<'_> {
 
     fn into_sources(self) -> CheckedSources {
         CheckedSources {
+            storage_admission: self.storage_admission,
             legacy_pins: self.legacy_pins,
             events: self.events,
             attachments: self.attachments,
@@ -999,7 +1013,20 @@ impl Check<'_> {
                             );
                             continue;
                         }
+                        self.storage_admission
+                            .observe(
+                                &(
+                                    name.to_str().expect("checked UTF-8"),
+                                    std::str::from_utf8(&bytes).expect("checked UTF-8"),
+                                ),
+                                0,
+                                name.len() as u64,
+                                false,
+                                &self.options.budget,
+                            )
+                            .map_err(PreflightError::Memory)?;
                         self.templates.push(super::TemplateSource {
+                            bytes: bytes.len() as u64,
                             name: name.to_owned(),
                             hash: format!("{:x}", Sha256::digest(&bytes)),
                         });
@@ -1044,17 +1071,20 @@ impl Check<'_> {
                         match value {
                             Some(value) => {
                                 if let Some(position) =
-                                    self.index_file(store.dir(), index, stem, &value.0)?
+                                    self.index_file(store.dir(), index, stem, &value.content)?
                                 {
                                     self.native.push(super::NativeSource {
                                         store: store.dir(),
                                         name: name.to_owned(),
                                         id: String::from_utf8(stem.to_vec())
                                             .expect("validated stem"),
-                                        hash: value.0.1,
+                                        hash: value.content.1,
                                         position,
                                         run: None,
-                                        task_file: value.1,
+                                        task_file: value.task_file,
+                                        json_row: value.json_row,
+                                        checked_bytes: value.bytes,
+                                        task_bytes: value.task_bytes,
                                     });
                                 }
                             }
@@ -1069,10 +1099,13 @@ impl Check<'_> {
                             store: store.dir(),
                             name: name.to_owned(),
                             id: String::from_utf8(stem.to_vec()).expect("validated stem"),
-                            hash: value.0.1,
+                            hash: value.content.1,
                             position: file_position as u64,
                             run: None,
-                            task_file: value.1,
+                            task_file: value.task_file,
+                            json_row: value.json_row,
+                            checked_bytes: value.bytes,
+                            task_bytes: value.task_bytes,
                         });
                     }
                 }
@@ -1122,7 +1155,7 @@ impl Check<'_> {
         name: &OsStr,
         stem: &[u8],
         path: &str,
-    ) -> Result<Option<(DocumentContent, Option<super::TaskFile>)>, PreflightError> {
+    ) -> Result<Option<CheckedDocument>, PreflightError> {
         let Some(file) = self.acquire(dir, name, path) else {
             return Ok(None);
         };
@@ -1153,6 +1186,8 @@ impl Check<'_> {
         // silently accept repeated known members of a JSON entity.
         let mut agent_policy = None;
         let len = bytes.len() as u64;
+        let mut json_row = None;
+        let mut task_bytes = None;
         let (own, value, nodes, view) = if yaml {
             // The structural pass says how large the tree will be; what the decode, the
             // JSON copy, its text and the typed value hold together is admitted from that
@@ -1191,6 +1226,9 @@ impl Check<'_> {
                         }
                         _ => None,
                     };
+                    if let Ok(d) = &task {
+                        self.storage_admission.observe_task(d, &self.options.budget).map_err(PreflightError::Memory)?;
+                    }
                     if let Ok(d) = &task
                         && d.id.as_bytes() == stem
                     {
@@ -1225,6 +1263,10 @@ impl Check<'_> {
                         }
                         _ => None,
                     };
+                    if let Ok(d) = &agent {
+                        self.storage_admission.observe(d, 0, d.id.len() as u64, false, &self.options.budget)
+                            .map_err(PreflightError::Memory)?;
+                    }
                     agent.map(|d| {
                     agent_policy = Some(d.config.approval_policy);
                     if d.id.as_bytes() == stem {
@@ -1241,8 +1283,22 @@ impl Check<'_> {
                     d.id
                     })
                 }
-                Store::Goals => serde_yaml_ng::from_value::<orch_domain::Goal>(value).map(|d| d.id),
-                Store::Teams => serde_yaml_ng::from_value::<orch_domain::Team>(value).map(|d| d.id),
+                Store::Goals => {
+                    let decoded = serde_yaml_ng::from_value::<orch_domain::Goal>(value);
+                    if let Ok(d) = &decoded {
+                        self.storage_admission.observe(d, 0, d.id.len() as u64, false, &self.options.budget)
+                            .map_err(PreflightError::Memory)?;
+                    }
+                    decoded.map(|d| d.id)
+                }
+                Store::Teams => {
+                    let decoded = serde_yaml_ng::from_value::<orch_domain::Team>(value);
+                    if let Ok(d) = &decoded {
+                        self.storage_admission.observe(d, (d.members.len() + d.task_pool.len()) as u64,
+                            d.id.len() as u64, false, &self.options.budget).map_err(PreflightError::Memory)?;
+                    }
+                    decoded.map(|d| d.id)
+                }
                 _ => unreachable!("YAML store"),
             }
             .map_err(|e| e.to_string());
@@ -1251,19 +1307,40 @@ impl Check<'_> {
             let Some(shape) = self.json_pass(&bytes, path)? else {
                 return Ok(None);
             };
+            json_row = Some(
+                super::admission::json_row(len, &shape, store == Store::Runs).ok_or_else(|| {
+                    PreflightError::Memory(
+                        self.options
+                            .budget
+                            .overflow(crate::import::memory::Mechanism::Orch),
+                    )
+                })?,
+            );
             let sizes = super::admission::json_document(len, &shape, store == Store::Runs);
             let mut hold = self.admit(path, sizes.map(|(working, _)| working))?;
             let view = hold.split_off(sizes.map_or(0, |(_, kept)| kept));
             let own = match store {
                 Store::Messages => {
-                    serde_json::from_slice::<orch_domain::Message>(&bytes).map(|d| d.id)
+                    let decoded = serde_json::from_slice::<orch_domain::Message>(&bytes);
+                    if let Ok(d) = &decoded {
+                        self.storage_admission.observe(d, 0, d.id.len() as u64, false, &self.options.budget)
+                            .map_err(PreflightError::Memory)?;
+                    }
+                    decoded.map(|d| d.id)
                 }
                 Store::Context => {
-                    serde_json::from_slice::<orch_core::storage::ContextEntry>(&bytes)
-                        .map(|d| d.key)
+                    let decoded = serde_json::from_slice::<orch_core::storage::ContextEntry>(&bytes);
+                    if let Ok(d) = &decoded {
+                        self.storage_admission.observe(d, 0, d.key.len() as u64, false, &self.options.budget)
+                            .map_err(PreflightError::Memory)?;
+                    }
+                    decoded.map(|d| d.key)
                 }
                 Store::Runs => match crate::import::legacy_run::decode(&bytes) {
                     Ok((run, discarded)) => {
+                        self.storage_admission.observe_run(&run, &self.options.budget)
+                            .map_err(PreflightError::Memory)?;
+                        task_bytes = Some(run.task_id.len() as u64);
                         if discarded {
                             self.note(path, "legacy_run_process_start", None,
                                 "ignored legacy-unknown process_start; source identity grants no process authority");
@@ -1313,10 +1390,13 @@ impl Check<'_> {
             Store::Runs => counts.runs += 1,
             Store::Templates => {}
         }
-        Ok(Some((
-            DocumentContent(value, format!("{:x}", Sha256::digest(&bytes)), nodes, view),
+        Ok(Some(CheckedDocument {
+            content: DocumentContent(value, format!("{:x}", Sha256::digest(&bytes)), nodes, view),
             task_file,
-        )))
+            json_row,
+            bytes: len,
+            task_bytes,
+        }))
     }
 
     fn config(&mut self, orch: &ConfinedDir, present: bool) -> Result<(), PreflightError> {

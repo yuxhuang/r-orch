@@ -374,3 +374,168 @@ async fn ordinary_reserved_key_data_imports_and_reads_back_equal_through_both_re
     drop(view);
     storage.close().await.unwrap();
 }
+
+/// One physical line of a synthetic run file.
+#[derive(Clone, Copy)]
+enum Physical {
+    /// A stored event. Its text carries the line number so a mix-up shows in the payload.
+    Event,
+    /// A blank or whitespace-only line, in the spelling of the round.
+    Blank,
+    /// A line that is not JSON.
+    Invalid,
+}
+
+fn render(lines: &[Physical], blank: &str, eol: &str, final_eol: bool) -> Vec<u8> {
+    let mut out = String::new();
+    for (index, line) in lines.iter().enumerate() {
+        match line {
+            Physical::Event => out.push_str(&format!(
+                r#"{{"timestamp":"t{0}","type":"agent_output","data":"line {0}"}}"#,
+                index + 1
+            )),
+            Physical::Blank => out.push_str(blank),
+            Physical::Invalid => out.push_str("invalid"),
+        }
+        if index + 1 < lines.len() || final_eol {
+            out.push_str(eol);
+        }
+    }
+    out.into_bytes()
+}
+
+/// The rows R111 prescribes, derived from the physical lines alone: an event keeps its
+/// physical line number, and unusable lines that follow one another are one gap that
+/// follows the last stored line (0 before the first) and counts its lines.
+fn expected(lines: &[Physical]) -> (Vec<u64>, Vec<(u64, u64)>) {
+    let mut events = Vec::new();
+    let mut gaps: Vec<(u64, u64)> = Vec::new();
+    let mut in_gap = false;
+    for (index, line) in lines.iter().enumerate() {
+        match line {
+            Physical::Event => {
+                events.push(index as u64 + 1);
+                in_gap = false;
+            }
+            _ if in_gap => gaps.last_mut().unwrap().1 += 1,
+            _ => {
+                gaps.push((events.last().copied().unwrap_or(0), 1));
+                in_gap = true;
+            }
+        }
+    }
+    (events, gaps)
+}
+
+fn persisted_rows_follow_physical_lines(
+    lines: &[Physical],
+    blank: &str,
+    eol: &str,
+    final_eol: bool,
+) {
+    let label = format!(
+        "lines={} blank={blank:?} eol={eol:?} final_eol={final_eol}",
+        {
+            lines
+                .iter()
+                .map(|l| match l {
+                    Physical::Event => 'E',
+                    Physical::Blank => 'b',
+                    Physical::Invalid => 'x',
+                })
+                .collect::<String>()
+        }
+    );
+    let root = tempfile::tempdir().unwrap();
+    source(root.path());
+    let file = root.path().join("source/.orchestry/runs/run_events.jsonl");
+    let bytes = render(lines, blank, eol, final_eol);
+    fs::write(&file, &bytes).unwrap();
+    let (events, gaps) = expected(lines);
+    let dry = run(root.path(), &["--dry-run"], 0);
+    assert_eq!(
+        dry["preflight"]["counts"]["run_events"],
+        events.len(),
+        "{label}"
+    );
+    assert_eq!(
+        dry["preflight"]["counts"]["run_event_gaps"],
+        gaps.len(),
+        "{label}"
+    );
+    assert!(
+        !root.path().join("data").exists(),
+        "{label}: a dry run wrote"
+    );
+    run(root.path(), &[], 0);
+    let rows = observe(root.path());
+    let stored: Vec<u64> = rows["run_events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row[2].as_u64().unwrap())
+        .collect();
+    assert_eq!(stored, events, "{label}");
+    let stored_gaps: Vec<(u64, u64)> = rows["run_event_gaps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| (row[2].as_u64().unwrap(), row[3].as_u64().unwrap()))
+        .collect();
+    assert_eq!(stored_gaps, gaps, "{label}");
+    run(root.path(), &["--resume"], 0);
+    assert_eq!(observe(root.path()), rows, "{label}: a resume changed rows");
+    assert_eq!(
+        fs::read(&file).unwrap(),
+        bytes,
+        "{label}: the source changed"
+    );
+}
+
+// Issue 146 N1. 1.0's reader skips a line that Rust's Unicode-aware `trim()` empties. The
+// importer does not: such a line cannot be stored, so it joins the adjacent gap, and every
+// stored event keeps the number of its physical line. The report-level test
+// `r111_adjacent_blank_and_malformed_lines_form_one_gap_in_both_mode_reports` stops at
+// the counts; this one reads the persisted rows after a write and after a resume.
+#[test]
+fn every_spelling_of_a_blank_line_joins_the_adjacent_gap_with_exact_persisted_positions() {
+    use Physical::{Blank, Event, Invalid};
+    for blank in ["", " ", "\t", "\u{2003}", "\u{a0}", "\u{85}"] {
+        for eol in ["\n", "\r\n"] {
+            persisted_rows_follow_physical_lines(
+                &[Event, Blank, Blank, Invalid, Event],
+                blank,
+                eol,
+                true,
+            );
+        }
+    }
+}
+
+#[test]
+fn blank_lines_at_the_edges_of_a_file_and_a_missing_final_newline_keep_physical_numbering() {
+    use Physical::{Blank, Event, Invalid};
+    let scenarios: [&[Physical]; 8] = [
+        &[Event, Blank, Event],
+        &[Blank, Blank, Event],
+        &[Event, Blank, Blank],
+        &[Event, Blank, Event, Blank, Invalid, Event],
+        &[Blank, Blank, Blank],
+        &[Event, Event, Event],
+        &[Event],
+        &[Invalid, Blank, Event, Blank],
+    ];
+    for lines in scenarios {
+        for eol in ["\n", "\r\n"] {
+            for final_eol in [true, false] {
+                // A blank last line with no ending after it is an empty unterminated tail,
+                // which is not a line, so that spelling is the file that ends with the
+                // previous line's ending. It is the same file as the `final_eol` one.
+                if !final_eol && matches!(lines.last(), Some(Blank)) {
+                    continue;
+                }
+                persisted_rows_follow_physical_lines(lines, " ", eol, final_eol);
+            }
+        }
+    }
+}

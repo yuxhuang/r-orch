@@ -139,6 +139,21 @@ const PRE_WRITE_MEMORY: &str =
 /// marked unfinished.
 const PRE_WRITE_RESIDUE: &str = "memory budget exhausted before any table or row write, but the new destination could not be removed; remove it before importing again";
 const POST_WRITE_MEMORY: &str = "memory budget exhausted after writes began; import unfinished; resume with a larger --memory-limit-bytes";
+/// The SQLite heap is fixed whatever `--memory-limit-bytes` says, so for that mechanism the
+/// advice to resume with a larger limit would send the owner round again. The figure is the
+/// real cap, pinned by a test.
+const POST_WRITE_SQLITE_HEAP: &str = "SQLite heap exhausted after writes began; import unfinished. The SQLite heap is at most 134217728 bytes whatever --memory-limit-bytes, so a larger limit helps only when the selected limit left the heap below that cap";
+/// E104: a Run's Task ID is too long for the fixed SQLite heap to hold the first write of its
+/// allocation keys. Refused before any write, in a dry run as in an import.
+const FIXED_HEAP_PRE_WRITE: &str = "SQLite heap cannot hold a Run's first Task-identity key write: observed is a lower bound on the bytes it needs (not a measurement), and the SQLite heap is fixed at 134217728 bytes whatever --memory-limit-bytes; nothing was changed";
+
+/// What a refusal after the first write says, by the mechanism that ran out.
+fn post_write_text(mechanism: Mechanism) -> &'static str {
+    match mechanism {
+        Mechanism::SqliteHeap => POST_WRITE_SQLITE_HEAP,
+        _ => POST_WRITE_MEMORY,
+    }
+}
 
 /// Exit 2, before the first destination write. After a write the refusal is an
 /// `EventFailure`, which leaves the import unfinished and resumable (R112).
@@ -203,7 +218,7 @@ fn refuse_memory(mut result: ImportOutcome, failure: MemoryFailure, phase: Phase
     }
     result.detail = match phase {
         Phase::PreWrite => PRE_WRITE_MEMORY,
-        Phase::PostWrite => POST_WRITE_MEMORY,
+        Phase::PostWrite => post_write_text(failure.mechanism),
     }
     .into();
     match phase {
@@ -1252,19 +1267,6 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
             }
         }
     }
-    if request.dry_run {
-        result.exit_code = 0;
-        result.detail = "dry run; no import batches admitted".into();
-        return result;
-    }
-    if prepared.report.preapproval_requires_confirmation && !request.confirm_preapproval {
-        result.detail = "owner confirmation of preapproval is required: it grants implicit trust to agents; confirm with --yes".into();
-        return result;
-    }
-    if existing.is_some() && !request.resume {
-        result.detail = "existing destination requires --resume; no import batches admitted".into();
-        return result;
-    }
     if prepared.row_count() == 0 {
         result.detail = "bounded caller has no supported rows to import".into();
         return result;
@@ -1307,7 +1309,7 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
     // is created or acquired, so a limit that cannot hold it refuses with nothing
     // changed (a fresh path stays absent, a retained prefix stays as it was). The
     // guard moves into the storage below and lives until its last worker stops.
-    let storage_options = StorageOptions::default();
+    let mut storage_options = StorageOptions::default();
     let workers = {
         let _held = stage(&dest, "workers", &budget);
         match SqliteStorage::reserve_workers(&storage_options, &memory) {
@@ -1318,6 +1320,91 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
             Err(_) => return outcome(2, "cannot admit the storage workers"),
         }
     };
+    // Every codec and recovery copy is covered while any blocking/queued owner
+    // may retain it. The immutable maxima came from authenticated typed values,
+    // so this acquisition introduces no source read or destination write.
+    let _storage_working = match prepared.reserve_storage_working() {
+        Ok(working) => Arc::new(working),
+        Err(failure) => {
+            result.unfinished = existing.is_some();
+            return refuse_memory(result, failure, Phase::PreWrite);
+        }
+    };
+    #[cfg(test)]
+    native_tests::observe_codec(&dest, &_storage_working);
+    storage_options.import_custody = Some(_storage_working.clone());
+    let storage_window = match prepared.reserve_storage_window(existing.is_none()) {
+        Ok(window) => Arc::new(window),
+        Err(failure) => {
+            result.unfinished = existing.is_some();
+            return refuse_memory(result, failure, Phase::PreWrite);
+        }
+    };
+    storage_options.import_read_window = Some(storage_window.clone());
+    // The first row remains live through resume validation. Probe the same later
+    // load charges beside it and the worker envelope, without extra source reads.
+    // The migration owner keeps this construction charge through startup. Probe
+    // that same envelope while the first row and workers are live, before either
+    // mode can succeed or create a destination. Startup takes its actual guard
+    // again below; the predictive probe must not charge that working set twice.
+    match orch_infra::sqlite::migrations::reserve_startup_working(
+        &budget,
+        &orch_infra::sqlite::migrations::SHIPPED_STEPS,
+    ) {
+        Ok(working) => drop(working),
+        Err(failure) => {
+            result.unfinished = existing.is_some();
+            return refuse_memory(result, failure, Phase::PreWrite);
+        }
+    }
+    let prediction = (|| -> Result<(), MemoryFailure> {
+        let _snapshot = orch_infra::import::completion::reserve_snapshot_working(&budget)?;
+        let _index = orch_infra::import::completion::reserve_snapshot_index_limit(&budget)?;
+        let _catalogues = admit_completion(&prepared, &budget).map_err(|error| match error {
+            CatalogueError::Memory(failure) => failure,
+            _ => budget.overflow(Mechanism::Orch),
+        })?;
+        prepared.check_storage_admission()
+    })();
+    if let Err(failure) = prediction {
+        result.unfinished = existing.is_some();
+        return refuse_memory(result, failure, Phase::PreWrite);
+    }
+    // E104: the last pre-write gate, after every ledger probe and before the dry-run return, so
+    // a dry run and an import reach it with the same facts. It reads the authenticated source
+    // alone and writes nothing: a Run whose Task ID is too long for the fixed SQLite heap could
+    // never commit its allocation keys, however large the selected limit. A retained
+    // destination stays as it was and stays unfinished. Nothing earlier can have latched a
+    // failure on the ledger, because each earlier failure returned.
+    if let Some(refusal) = prepared.fixed_heap_refusal() {
+        let failure = MemoryFailure {
+            limit: budget.limit().bytes(),
+            observed: Some(refusal.lower_bound),
+            mechanism: Mechanism::SqliteHeap,
+        };
+        result.unfinished = existing.is_some();
+        result.exit_code = 2;
+        result.detail = FIXED_HEAP_PRE_WRITE.into();
+        attach_refusal(
+            &mut result,
+            &MemoryRefusal::new(failure, Phase::PreWrite, &refusal.path),
+        );
+        return result;
+    }
+    if request.dry_run {
+        result.unfinished = false;
+        result.exit_code = 0;
+        result.detail = "dry run; no import batches admitted".into();
+        return result;
+    }
+    if prepared.report.preapproval_requires_confirmation && !request.confirm_preapproval {
+        result.detail = "owner confirmation of preapproval is required: it grants implicit trust to agents; confirm with --yes".into();
+        return result;
+    }
+    if existing.is_some() && !request.resume {
+        result.detail = "existing destination requires --resume; no import batches admitted".into();
+        return result;
+    }
     // Only a successful mkdir or holder publication makes the destination exist.
     // Unknown publication/startup outcomes remain conservatively unfinished; whether a
     // later memory refusal is pre- or post-write is decided by the first table or row
@@ -1516,6 +1603,7 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
         .await;
     }
     for index in 0..prepared.event_file_count() {
+        let _held = stage(&dest, "event_validation", &budget);
         if let Err(failure) =
             import_event_file(&prepared, &storage, &caller, &data, &cancel, index, true).await
         {
@@ -1841,6 +1929,7 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
 
     if result.detail.is_empty() {
         for index in 0..prepared.event_file_count() {
+            let _held = stage(&dest, "event_write", &budget);
             if let Err(failure) =
                 import_event_file(&prepared, &storage, &caller, &data, &cancel, index, false).await
             {
@@ -2000,11 +2089,17 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
             let path = dest.clone();
             let id = caller.project.clone();
             let selected = budget.clone();
+            let window = storage_window.clone();
+            let codec = _storage_working.clone();
             tokio::task::spawn_blocking(move || {
+                // This worker may outlive its async caller and all storage
+                // clients. Retain the original codec ledger until hydration ends.
+                let _codec = codec;
                 #[cfg(test)]
                 native_tests::pause_fresh_completion(&path);
-                let checked =
-                    orch_infra::import::completion::verify_completion(&path, &id, &selected);
+                let checked = orch_infra::import::completion::verify_completion_with_window(
+                    &path, &id, &selected, &window,
+                );
                 drop(held);
                 checked.map(|_| ())
             })
@@ -2114,7 +2209,7 @@ impl EventFailure {
                 let phase = phase_of(memory);
                 result.detail = match phase {
                     Phase::PreWrite => PRE_WRITE_MEMORY,
-                    Phase::PostWrite => POST_WRITE_MEMORY,
+                    Phase::PostWrite => post_write_text(failure.mechanism),
                 }
                 .into();
                 // Exit 2 before the first destination write, 1 (unfinished) after it.
@@ -2243,6 +2338,84 @@ fn read_pointer(root: &ConfinedDir) -> Result<Option<String>, ()> {
 #[cfg(test)]
 mod native_tests {
     use super::*;
+    type CodecWeak = std::sync::Weak<orch_infra::import::memory::Reservation>;
+    type CodecObserver = (std::path::PathBuf, tokio::sync::oneshot::Sender<CodecWeak>);
+    static CODEC_OBSERVER: std::sync::Mutex<Option<CodecObserver>> = std::sync::Mutex::new(None);
+    pub(super) fn observe_codec(
+        destination: &Path,
+        codec: &Arc<orch_infra::import::memory::Reservation>,
+    ) {
+        let mut observer = CODEC_OBSERVER.lock().unwrap();
+        if observer
+            .as_ref()
+            .is_some_and(|(path, _)| path == destination)
+        {
+            let (_, sender) = observer.take().unwrap();
+            let _ = sender.send(Arc::downgrade(codec));
+        }
+    }
+
+    #[tokio::test]
+    async fn abandoned_terminal_worker_keeps_the_original_codec_custody() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        std::fs::create_dir_all(source.join(".orchestry/templates")).unwrap();
+        std::fs::write(source.join(".orchestry/templates/probe.md"), "small").unwrap();
+        let tmp = root.path().join("tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        let destination = root.path().join("destination");
+        let (entered, observed) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        *FRESH_COMPLETION_PAUSE.lock().unwrap() = Some(CompletionPause {
+            destination: destination.clone(),
+            entered,
+            release: wait,
+        });
+        let (send_codec, codec) = tokio::sync::oneshot::channel();
+        *CODEC_OBSERVER.lock().unwrap() = Some((destination.clone(), send_codec));
+        let importing = tokio::spawn(execute(
+            ImportRequest {
+                source: source.clone(),
+                data_home: root.path().join("home"),
+                data_dir: Some(destination.clone()),
+                tmp_dir: tmp,
+                socket: None,
+                dry_run: false,
+                resume: false,
+                confirm_preapproval: false,
+                assume_stopped: vec![],
+                memory_limit: None,
+            },
+            Arc::new(AtomicBool::new(false)),
+        ));
+        let codec = tokio::time::timeout(std::time::Duration::from_secs(10), codec)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), observed)
+            .await
+            .unwrap()
+            .unwrap();
+        importing.abort();
+        assert!(matches!(importing.await, Err(error) if error.is_cancelled()));
+        // Allow the ordinary storage workers to drain, leaving the actual
+        // detached terminal worker as the only legitimate codec custodian.
+        let alive = codec.upgrade().is_some();
+        release.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while codec.upgrade().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            alive,
+            "codec released while abandoned terminal worker can still hydrate"
+        );
+        assert!(!source.join(".orch-project").exists());
+    }
+
     struct CompletionPause {
         destination: std::path::PathBuf,
         entered: tokio::sync::oneshot::Sender<()>,
@@ -2663,6 +2836,124 @@ mod native_tests {
     }
 
     #[tokio::test]
+    async fn dry_run_admits_storage_workers_even_without_a_native_json_row() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("tmp")).unwrap();
+        let source = root.path().join("source");
+        let templates = source.join(".orchestry/templates");
+        std::fs::create_dir_all(&templates).unwrap();
+        std::fs::write(templates.join("probe.md"), "synthetic template").unwrap();
+        let mut refusals = Vec::new();
+        for dry in [true, false] {
+            let request = ledger_request(root.path(), &source, Some("402653184"), dry, false);
+            let destination = request.data_dir.clone();
+            let result = run(request).await;
+            assert_eq!(result.exit_code, 2, "{}", result.detail);
+            assert!(!result.unfinished);
+            assert_eq!(result.imported, 0);
+            if let Some(destination) = destination {
+                assert!(!destination.exists());
+            }
+            assert!(!root.path().join("unused").exists());
+            let refusal = refusal_of(&result);
+            assert_eq!(refusal["phase"], "pre_write");
+            refusals.push(refusal);
+        }
+        assert_eq!(refusals[0], refusals[1]);
+    }
+
+    #[tokio::test]
+    async fn dry_run_admits_migration_startup_before_creating_a_destination() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("tmp")).unwrap();
+        let source = root.path().join("source");
+        let templates = source.join(".orchestry/templates");
+        std::fs::create_dir_all(&templates).unwrap();
+        std::fs::write(templates.join("probe.md"), "synthetic template").unwrap();
+        // The worker and row-load admission fits here, but the shipped migration
+        // construction envelope does not. Neither mode may create a destination.
+        let mut refusals = Vec::new();
+        for dry in [true, false] {
+            let request = ledger_request(root.path(), &source, Some("404429824"), dry, false);
+            let destination = request.data_dir.clone();
+            let result = run(request).await;
+            assert_eq!(result.exit_code, 2, "dry={dry}: {}", result.detail);
+            assert!(!result.unfinished);
+            assert_eq!(result.imported, 0);
+            if let Some(destination) = destination {
+                assert!(!destination.exists());
+            }
+            assert!(!root.path().join("unused").exists());
+            let refusal = refusal_of(&result);
+            assert_eq!(refusal["phase"], "pre_write");
+            refusals.push(refusal);
+        }
+        assert_eq!(refusals[0], refusals[1]);
+    }
+
+    #[tokio::test]
+    async fn dry_run_admits_completion_snapshot_before_creating_a_destination() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("tmp")).unwrap();
+        let source = root.path().join("source");
+        let templates = source.join(".orchestry/templates");
+        std::fs::create_dir_all(&templates).unwrap();
+        std::fs::write(templates.join("probe.md"), "synthetic template").unwrap();
+        // Startup fits here, but the completion owner's fixed snapshot working
+        // set does not. Neither mode may create a destination.
+        let mut refusals = Vec::new();
+        for dry in [true, false] {
+            let request = ledger_request(root.path(), &source, Some("406000000"), dry, false);
+            let destination = request.data_dir.clone();
+            let result = run(request).await;
+            assert_eq!(result.exit_code, 2, "dry={dry}: {}", result.detail);
+            assert!(!result.unfinished);
+            assert_eq!(result.imported, 0);
+            if let Some(destination) = destination {
+                assert!(!destination.exists());
+            }
+            assert!(!root.path().join("unused").exists());
+            let refusal = refusal_of(&result);
+            assert_eq!(refusal["phase"], "pre_write");
+            refusals.push(refusal);
+        }
+        assert_eq!(refusals[0], refusals[1]);
+    }
+
+    #[tokio::test]
+    async fn dry_run_admits_physical_hydration_before_creating_a_destination() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("tmp")).unwrap();
+        let source = root.path().join("source");
+        let state = source.join(".orchestry");
+        std::fs::create_dir_all(state.join("templates")).unwrap();
+        std::fs::create_dir_all(state.join("context")).unwrap();
+        std::fs::write(state.join("templates/probe.md"), "synthetic template").unwrap();
+        std::fs::write(
+            state.join("context/a.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "key": "a", "value": "x".repeat(8 * 1024 * 1024),
+                "created_at": "2025-01-01T00:00:00.000Z",
+                "updated_at": "2025-01-01T00:00:00.000Z"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut refusals = Vec::new();
+        for dry in [true, false] {
+            let result = run(ledger_request(root.path(), &source, None, dry, false)).await;
+            assert_eq!(result.exit_code, 2, "dry={dry}: {}", result.detail);
+            assert!(!result.unfinished);
+            assert_eq!(result.imported, 0);
+            assert!(!root.path().join("unused").exists());
+            let refusal = refusal_of(&result);
+            assert_eq!(refusal["phase"], "pre_write");
+            refusals.push(refusal);
+        }
+        assert_eq!(refusals[0], refusals[1]);
+    }
+
+    #[tokio::test]
     async fn a_limit_below_the_fixed_reserve_is_refused_first_in_every_mode() {
         let root = tempfile::tempdir().unwrap();
         let source = ledger_source(root.path(), 1);
@@ -2917,6 +3208,24 @@ mod native_tests {
     /// passed and before the destination is touched. The outcome keeps the signed fields
     /// and guidance, for a fresh import and for a resume; a source that really changed
     /// stays an ordinary refusal.
+    // Earlier fixed small limits now deliberately refuse in the pre-write
+    // prediction. To exercise a shortage after schema writes, let that admission
+    // finish and inject competing custody at the event validation boundary.
+    async fn unfinished_event_prefix(root: &Path, source: &Path, resume: bool) -> ImportOutcome {
+        let _hook = staged(
+            root.join("destination"),
+            leave_at("event_validation", 1_000_000),
+        );
+        run(ledger_request(
+            root,
+            source,
+            Some("900000000"),
+            false,
+            resume,
+        ))
+        .await
+    }
+
     #[tokio::test]
     async fn a_refused_first_native_load_is_a_pre_write_resource_refusal_fresh_and_resumed() {
         let root = tempfile::tempdir().unwrap();
@@ -2965,19 +3274,7 @@ mod native_tests {
         assert!(!dest.exists(), "a fresh destination stays absent");
 
         // Resume: leave a prefix, refuse the first load again, and every byte stays.
-        let limit = (preflight::TERMINAL_RESERVE_BYTES
-            + sqlite_charge()
-            + storage_workers_charge()
-            + 12_000_000)
-            .to_string();
-        let first = run(ledger_request(
-            root.path(),
-            &source,
-            Some(&limit),
-            false,
-            false,
-        ))
-        .await;
+        let first = unfinished_event_prefix(root.path(), &source, false).await;
         assert_eq!(first.exit_code, 1, "{}", first.detail);
         let before = fingerprint(&dest);
         let seen = SeenLedger::default();
@@ -3046,21 +3343,9 @@ mod native_tests {
     {
         let root = tempfile::tempdir().unwrap();
         let source = ledger_source(root.path(), 3);
-        // Preflight, SQLite's allowances, the storage workers and the first rows fit;
-        // the writer's step for the events does not.
-        let limit = (preflight::TERMINAL_RESERVE_BYTES
-            + sqlite_charge()
-            + storage_workers_charge()
-            + 12_000_000)
-            .to_string();
-        let first = run(ledger_request(
-            root.path(),
-            &source,
-            Some(&limit),
-            false,
-            false,
-        ))
-        .await;
+        // Admission fits, then competing custody leaves too little room for
+        // event validation after the schema has been written.
+        let first = unfinished_event_prefix(root.path(), &source, false).await;
         assert_eq!(first.exit_code, 1, "{}", first.detail);
         assert!(first.unfinished);
         let refusal = refusal_of(&first);
@@ -3076,18 +3361,11 @@ mod native_tests {
                 .contains("resume with a larger --memory-limit-bytes")
         );
         assert!(root.path().join("destination").exists());
-        // The same low limit on a resume refuses again at the same step. This invocation
+        // The same selected limit and competing custody refuse a resume again. This invocation
         // has changed no destination table or row by then, so the phase is pre_write
         // (exit 2) although the retained prefix was written by the first one.
         let before = fingerprint(&root.path().join("destination"));
-        let again = run(ledger_request(
-            root.path(),
-            &source,
-            Some(&limit),
-            false,
-            true,
-        ))
-        .await;
+        let again = unfinished_event_prefix(root.path(), &source, true).await;
         assert_eq!(again.exit_code, 2, "{}", again.detail);
         assert_eq!(refusal_of(&again)["phase"], "pre_write");
         assert_eq!(refusal_of(&again)["path"], ".orchestry/runs/run_a.jsonl");
@@ -3143,14 +3421,15 @@ mod native_tests {
                 + storage_workers_charge()
                 + headroom)
                 .to_string();
-            let first = run(ledger_request(
-                root.path(),
-                &source,
-                Some(&limit),
-                false,
-                false,
-            ))
-            .await;
+            let first = {
+                // Admission now catches a fixed low selection before writes. Inject
+                // the shortage after writes to keep testing rollback and resume.
+                let _hook = staged(
+                    root.path().join("destination"),
+                    leave_at("validation", headroom),
+                );
+                run(ledger_request(root.path(), &source, None, false, false)).await
+            };
             assert_eq!(first.exit_code, 1, "{}", first.detail);
             assert!(first.unfinished);
             let refusal = refusal_of(&first);
@@ -3622,19 +3901,7 @@ mod native_tests {
         let root = tempfile::tempdir().unwrap();
         let source = ledger_source(root.path(), 3);
         let dest = root.path().join("destination");
-        let limit = (preflight::TERMINAL_RESERVE_BYTES
-            + sqlite_charge()
-            + storage_workers_charge()
-            + 12_000_000)
-            .to_string();
-        let first = run(ledger_request(
-            root.path(),
-            &source,
-            Some(&limit),
-            false,
-            false,
-        ))
-        .await;
+        let first = unfinished_event_prefix(root.path(), &source, false).await;
         assert_eq!(first.exit_code, 1, "{}", first.detail);
         assert_eq!(first.imported, 0, "the prefix holds no row yet");
         let resumed = {
@@ -3696,11 +3963,14 @@ mod native_tests {
                 assert_eq!(refusal["phase"], "post_write", "{what}");
                 assert_eq!(refusal["observed"].is_null(), observed_null, "{what}");
                 assert_eq!(refusal["limit"], MemoryLimit::DEFAULT.bytes(), "{what}");
-                assert!(
-                    result
-                        .detail
-                        .contains("resume with a larger --memory-limit-bytes")
-                );
+                // E104 D-A3': the fixed SQLite heap does not grow with the limit, so its
+                // refusal after a write does not advise one.
+                let expected = if mechanism == "sqlite_heap" {
+                    POST_WRITE_SQLITE_HEAP
+                } else {
+                    POST_WRITE_MEMORY
+                };
+                assert_eq!(result.detail, expected, "{what}");
                 // The generic text of the step is not what the user is told.
                 assert!(!result.detail.contains("did not confirm"), "{what}");
                 assert!(!source.join(".orch-project").exists(), "{what}");
@@ -3744,20 +4014,8 @@ mod native_tests {
         let root = tempfile::tempdir().unwrap();
         let source = ledger_source(root.path(), 3);
         let dest = root.path().join("destination");
-        // Leave an unfinished prefix to resume: the low limit of the exhaustion test.
-        let limit = (preflight::TERMINAL_RESERVE_BYTES
-            + sqlite_charge()
-            + storage_workers_charge()
-            + 12_000_000)
-            .to_string();
-        let first = run(ledger_request(
-            root.path(),
-            &source,
-            Some(&limit),
-            false,
-            false,
-        ))
-        .await;
+        // Leave an unfinished prefix with a post-admission event shortage.
+        let first = unfinished_event_prefix(root.path(), &source, false).await;
         assert_eq!(first.exit_code, 1, "{}", first.detail);
         // Control: an ordinary baseline change keeps its own diagnostic and exit.
         std::fs::write(
@@ -3900,17 +4158,7 @@ mod native_tests {
         assert!(refused.detail.contains("raise --memory-limit-bytes"));
         assert!(!dest.exists(), "a fresh destination stays absent");
         // Retained resume: leave a prefix, then refuse the workers; every byte stays.
-        let first_limit =
-            (preflight::TERMINAL_RESERVE_BYTES + sqlite_charge() + workers + 12_000_000)
-                .to_string();
-        let first = run(ledger_request(
-            root.path(),
-            &source,
-            Some(&first_limit),
-            false,
-            false,
-        ))
-        .await;
+        let first = unfinished_event_prefix(root.path(), &source, false).await;
         assert_eq!(first.exit_code, 1, "{}", first.detail);
         let before = fingerprint(&dest);
         let held = {
@@ -4142,19 +4390,7 @@ mod native_tests {
         let source = ledger_source(root.path(), 3);
         let dest = root.path().join("destination");
         // A stopped import: the schema is current and no row is stored.
-        let limit = (preflight::TERMINAL_RESERVE_BYTES
-            + sqlite_charge()
-            + storage_workers_charge()
-            + 12_000_000)
-            .to_string();
-        let first = run(ledger_request(
-            root.path(),
-            &source,
-            Some(&limit),
-            false,
-            false,
-        ))
-        .await;
+        let first = unfinished_event_prefix(root.path(), &source, false).await;
         assert_eq!(first.exit_code, 1, "{}", first.detail);
         let before = fingerprint(&dest);
         let held = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -4801,7 +5037,8 @@ mod native_tests {
         for default_layout in [false, true] {
             let root = tempfile::tempdir().unwrap();
             let source = ledger_source(root.path(), 0);
-            // The task whose envelope the limit below cannot admit leaves a prefix.
+            // Inject a shortage after shared pre-write admission to leave the
+            // unfinished prefix whose data-home protection this test exercises.
             std::fs::remove_file(source.join(".orchestry/runs/run_a.jsonl")).unwrap();
             std::fs::write(
                 source.join(".orchestry/tasks/alpha.yml"),
@@ -4811,17 +5048,16 @@ mod native_tests {
                 ),
             )
             .unwrap();
-            let limit = (preflight::TERMINAL_RESERVE_BYTES
-                + sqlite_charge()
-                + storage_workers_charge()
-                + 22_000_000u64)
-                .to_string();
             let home = root.path().join("home");
             populate_home(&home, 0o700);
-            let mut first =
-                home_request(root.path(), &source, &home, default_layout, (false, false));
-            first.memory_limit = Some(limit);
-            let first = run(first).await;
+            let first = home_request(root.path(), &source, &home, default_layout, (false, false));
+            let dest = first.data_dir.clone().unwrap_or_else(|| {
+                home.join(paths::default_name(&source.canonicalize().unwrap()).unwrap())
+            });
+            let first = {
+                let _hook = staged(dest, leave_at("validation", 22_000_000));
+                run(first).await
+            };
             assert_eq!(first.exit_code, 1, "{default_layout}: {}", first.detail);
             assert!(first.unfinished);
 
@@ -5436,6 +5672,473 @@ mod native_tests {
         let refused = import_offline(request(), Arc::new(AtomicBool::new(false))).await;
         assert_eq!(refused.exit_code, 2, "{}", refused.detail);
         assert!(!source.join(".orch-project").exists());
+    }
+
+    // ---- E104: the fixed-heap Task-identity gate ----
+
+    /// The original E26 fixture's Task identity length, one past 12 MiB.
+    const LONG_TASK_BYTES: usize = 12_582_913;
+
+    /// One Run file whose Task ID has `task_bytes` bytes. Synthetic.
+    fn write_run(source: &Path, name: &str, id: &str, task_bytes: usize) {
+        std::fs::create_dir_all(source.join(".orchestry/runs")).unwrap();
+        std::fs::write(
+            source.join(format!(".orchestry/runs/{name}.json")),
+            serde_json::json!({
+                "id": id, "task_id": "x".repeat(task_bytes), "agent_id": "agent", "attempt": 1,
+                "status": "failed", "started_at": "2025-01-01T00:00:00.000Z",
+                "workspace_path": "/tmp/ws", "prompt": "p"
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+    fn is_fixed_heap_refusal(result: &ImportOutcome) -> bool {
+        result.detail == FIXED_HEAP_PRE_WRITE
+    }
+
+    #[tokio::test]
+    async fn a_task_id_beyond_the_fixed_heap_is_refused_before_any_write_in_both_modes() {
+        // E104 TV-1.
+        let root = tempfile::tempdir().unwrap();
+        let source = ledger_source(root.path(), 1);
+        write_run(&source, "run_long", "run_long", LONG_TASK_BYTES);
+        let before = std::fs::read(source.join(".orchestry/runs/run_long.json")).unwrap();
+        let mut reports = Vec::new();
+        for dry_run in [true, false] {
+            let result = run(ledger_request(root.path(), &source, None, dry_run, false)).await;
+            assert_eq!(result.exit_code, 2, "{dry_run}: {}", result.detail);
+            assert!(
+                is_fixed_heap_refusal(&result),
+                "{dry_run}: {}",
+                result.detail
+            );
+            assert!(!result.unfinished && result.imported == 0, "{dry_run}");
+            let refusal = refusal_of(&result);
+            assert_eq!(refusal["mechanism"], "sqlite_heap");
+            assert_eq!(refusal["phase"], "pre_write");
+            assert_eq!(refusal["limit"], MemoryLimit::DEFAULT.bytes());
+            assert_eq!(refusal["observed"], "138019129");
+            assert_eq!(refusal["path"], ".orchestry/runs/run_long.json");
+            assert!(!root.path().join("destination").exists(), "{dry_run}");
+            assert!(!source.join(".orch-project").exists(), "{dry_run}");
+            reports.push(result.report_json);
+        }
+        assert_eq!(
+            reports[0], reports[1],
+            "a dry run and an import report alike"
+        );
+        assert_eq!(
+            std::fs::read(source.join(".orchestry/runs/run_long.json")).unwrap(),
+            before
+        );
+        // The limit changes nothing: the heap is fixed whatever the selection.
+        let large = run(ledger_request(
+            root.path(),
+            &source,
+            Some("9223372036854775807"),
+            true,
+            false,
+        ))
+        .await;
+        assert!(is_fixed_heap_refusal(&large), "{}", large.detail);
+        assert_eq!(refusal_of(&large)["limit"], 9_223_372_036_854_775_807u64);
+    }
+
+    #[tokio::test]
+    async fn the_gate_names_the_first_offending_run_in_import_order() {
+        let root = tempfile::tempdir().unwrap();
+        let source = ledger_source(root.path(), 1);
+        // Listed in file-name order: the short Run first, then two offenders.
+        write_run(&source, "run_a1", "run_a1", 1_000);
+        write_run(&source, "run_b2", "run_b2", 12_237_332);
+        write_run(&source, "run_c3", "run_c3", 12_237_333);
+        let result = run(ledger_request(root.path(), &source, None, true, false)).await;
+        assert!(is_fixed_heap_refusal(&result), "{}", result.detail);
+        let refusal = refusal_of(&result);
+        assert_eq!(refusal["path"], ".orchestry/runs/run_b2.json");
+        assert_eq!(refusal["observed"], "134217738");
+    }
+
+    #[tokio::test]
+    async fn the_gate_refuses_a_retained_destination_and_leaves_it_as_it_was() {
+        // E104 TV-6 in kind (the nonempty prefix here comes from an event file, not from
+        // the old binary), and the policy that a source-only gate also refuses an
+        // out-of-policy retained destination.
+        let root = tempfile::tempdir().unwrap();
+        let source = ledger_source(root.path(), 3);
+        let dest = root.path().join("destination");
+        let first = unfinished_event_prefix(root.path(), &source, false).await;
+        assert_eq!(first.exit_code, 1, "{}", first.detail);
+        write_run(&source, "run_long", "run_long", LONG_TASK_BYTES);
+        let before = fingerprint(&dest);
+        // Both modes, and the write without --resume, which would otherwise be refused for
+        // lacking it: the gate comes first.
+        for (dry_run, resume) in [(true, true), (false, true), (false, false)] {
+            let result = run(ledger_request(root.path(), &source, None, dry_run, resume)).await;
+            let context = format!("dry {dry_run}, resume {resume}: {}", result.detail);
+            assert_eq!(result.exit_code, 2, "{context}");
+            assert!(is_fixed_heap_refusal(&result), "{context}");
+            assert!(result.unfinished, "{context}");
+            assert_eq!(result.imported, 0, "{context}");
+            assert_eq!(refusal_of(&result)["phase"], "pre_write", "{context}");
+            assert_eq!(fingerprint(&dest), before, "{context}");
+        }
+        // With the Run gone, the same prefix still resumes to completion.
+        std::fs::remove_file(source.join(".orchestry/runs/run_long.json")).unwrap();
+        let done = run(ledger_request(root.path(), &source, None, false, true)).await;
+        assert_eq!(done.exit_code, 0, "{}", done.detail);
+        assert!(!done.unfinished);
+    }
+
+    #[tokio::test]
+    async fn earlier_refusals_outrank_the_gate_and_later_ones_yield_to_it() {
+        // E104 TV-7, the pairs a fresh destination can reach.
+        let root = tempfile::tempdir().unwrap();
+        let source = ledger_source(root.path(), 1);
+        write_run(&source, "run_long", "run_long", LONG_TASK_BYTES);
+        // Outranks the gate: a ledger refusal of the storage workers (G10).
+        let dest = root.path().join("destination");
+        let workers = {
+            let _hook = staged(
+                dest.clone(),
+                leave_at("workers", storage_workers_charge() - 1),
+            );
+            run(ledger_request(root.path(), &source, None, false, false)).await
+        };
+        assert_eq!(workers.exit_code, 2, "{}", workers.detail);
+        assert_eq!(workers.detail, PRE_WRITE_MEMORY);
+        assert_eq!(refusal_of(&workers)["mechanism"], "fixed");
+        // Outranks the gate: a source refusal. A Run that is not its own file's ID.
+        write_run(&source, "run_liar", "run_other", 10);
+        let liar = run(ledger_request(root.path(), &source, None, true, false)).await;
+        assert_eq!(liar.exit_code, 2, "{}", liar.detail);
+        assert!(!is_fixed_heap_refusal(&liar), "{}", liar.detail);
+        assert!(!has_refusal(&liar));
+        std::fs::remove_file(source.join(".orchestry/runs/run_liar.json")).unwrap();
+        // Outranks the gate: a malformed member.
+        std::fs::write(source.join(".orchestry/runs/run_bad.json"), "{").unwrap();
+        let bad = run(ledger_request(root.path(), &source, None, true, false)).await;
+        assert_eq!(bad.exit_code, 2, "{}", bad.detail);
+        assert!(!is_fixed_heap_refusal(&bad), "{}", bad.detail);
+        std::fs::remove_file(source.join(".orchestry/runs/run_bad.json")).unwrap();
+        // Yields to the gate: the preapproval confirmation (G22) an `auto` agent needs.
+        std::fs::create_dir_all(source.join(".orchestry/agents")).unwrap();
+        std::fs::write(
+            source.join(".orchestry/agents/auto.yml"),
+            serde_json::json!({
+                "id": "auto", "name": "auto", "adapter": "shell",
+                "config": {"approval_policy": "auto"}, "status": "idle",
+                "stats": {"tasks_completed": 0, "tasks_failed": 0,
+                          "total_runs": 0, "total_runtime_ms": 0},
+                "capabilities": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let unconfirmed = run(ledger_request(root.path(), &source, None, false, false)).await;
+        assert_eq!(unconfirmed.exit_code, 2, "{}", unconfirmed.detail);
+        assert!(
+            is_fixed_heap_refusal(&unconfirmed),
+            "{}",
+            unconfirmed.detail
+        );
+        assert!(!dest.exists());
+    }
+
+    /// Hash every source file, including names, without normalizing its contents.
+    fn tv7_source_files(source: &Path) -> Vec<(PathBuf, String)> {
+        use sha2::{Digest, Sha256};
+        fn walk(base: &Path, dir: &Path, files: &mut Vec<(PathBuf, String)>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(base, &path, files);
+                } else {
+                    files.push((
+                        path.strip_prefix(base).unwrap().to_owned(),
+                        format!("{:x}", Sha256::digest(std::fs::read(&path).unwrap())),
+                    ));
+                }
+            }
+        }
+        let mut files = Vec::new();
+        walk(source, source, &mut files);
+        files.sort();
+        files
+    }
+
+    async fn tv7_oversized_control(root: &Path, source: &Path, retained: bool) {
+        let before = tv7_source_files(source);
+        let destination = root.join("destination");
+        let d0 = retained.then(|| fingerprint(&destination));
+        for dry_run in [true, false] {
+            let result = run(ledger_request(root, source, None, dry_run, retained)).await;
+            assert_eq!(result.exit_code, 2, "{}", result.detail);
+            assert!(is_fixed_heap_refusal(&result), "{}", result.detail);
+            assert_eq!(refusal_of(&result)["observed"], "138019129");
+            assert_eq!(refusal_of(&result)["path"], ".orchestry/runs/run_long.json");
+            assert_eq!(tv7_source_files(source), before);
+            if let Some(d0) = &d0 {
+                assert_eq!(&fingerprint(&destination), d0);
+            } else {
+                assert!(!destination.exists());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn tv7_changed_retained_baseline_outranks_an_oversized_run_in_both_modes() {
+        let probe = tempfile::tempdir().unwrap();
+        let need = completion_need(&ledger_source(probe.path(), 3)).await;
+        let root = tempfile::tempdir().unwrap();
+        let source = ledger_source(root.path(), 3);
+        let first = unfinished_event_prefix(root.path(), &source, false).await;
+        assert_eq!(first.exit_code, 1, "{}", first.detail);
+        // The event prefix holds the genuine baseline but no native rows yet.
+        // The existing completion shortage helper then retains committed native rows.
+        let first = {
+            let _hook = staged(
+                root.path().join("destination"),
+                leave_at("completion", need - 1),
+            );
+            run(ledger_request(root.path(), &source, None, false, true)).await
+        };
+        assert_eq!(first.exit_code, 1, "{}", first.detail);
+        assert!(first.unfinished && first.imported > 0, "{}", first.detail);
+        write_run(&source, "run_long", "run_long", LONG_TASK_BYTES);
+        tv7_oversized_control(root.path(), &source, true).await;
+        // Deliberate fixture edit after the real retained baseline was established.
+        std::fs::write(
+            source.join(".orchestry/tasks/_index.json"),
+            r#"[ {"id":"alpha"} ]"#,
+        )
+        .unwrap();
+        let before = tv7_source_files(&source);
+        let d0 = fingerprint(&root.path().join("destination"));
+        for dry_run in [true, false] {
+            let result = run(ledger_request(root.path(), &source, None, dry_run, true)).await;
+            assert_eq!(result.exit_code, 2, "{}", result.detail);
+            assert_eq!(
+                result.detail,
+                "legacy source baseline changed; resume refused before writing"
+            );
+            assert!(!has_refusal(&result));
+            assert_eq!(tv7_source_files(&source), before);
+            assert_eq!(fingerprint(&root.path().join("destination")), d0);
+            eprintln!(
+                "TV7 G11 dry={dry_run} resume=true winner={} source={before:?} D1=D0",
+                result.detail
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn tv7_row_zero_hash_change_outranks_an_oversized_run_in_both_modes() {
+        let root = tempfile::tempdir().unwrap();
+        let source = ledger_source(root.path(), 1);
+        write_run(&source, "run_000", "run_000", 10);
+        write_run(&source, "run_long", "run_long", LONG_TASK_BYTES);
+        tv7_oversized_control(root.path(), &source, false).await;
+        let task = source.join(".orchestry/runs/run_000.json");
+        let original = std::fs::read(&task).unwrap();
+        let changed = String::from_utf8(original.clone())
+            .unwrap()
+            .replace("\"prompt\":\"p\"", "\"prompt\":\"q\"")
+            .into_bytes();
+        assert_ne!(original, changed);
+        assert_eq!(
+            original.len(),
+            changed.len(),
+            "isolate hash verification from size checks"
+        );
+        for dry_run in [true, false] {
+            std::fs::write(&task, &original).unwrap();
+            let before = tv7_source_files(&source);
+            let task = task.clone();
+            let staged_bytes = changed.clone();
+            let reached = Arc::new(AtomicBool::new(false));
+            let seen = reached.clone();
+            let _hook = staged(
+                root.path().join("destination"),
+                Box::new(move |at, _| {
+                    if at == "first_row" {
+                        // Row zero is run_000: change only its hash after preflight pinned it,
+                        // immediately before load_row(0)'s verified second read.
+                        std::fs::write(&task, &staged_bytes).unwrap();
+                        seen.store(true, Ordering::Relaxed);
+                    }
+                    Vec::new()
+                }),
+            );
+            let result = run(ledger_request(root.path(), &source, None, dry_run, false)).await;
+            assert!(reached.load(Ordering::Relaxed));
+            assert_eq!(result.exit_code, 2, "{}", result.detail);
+            assert_eq!(
+                result.detail,
+                "source changed or load was cancelled before writing"
+            );
+            assert!(!has_refusal(&result));
+            let after = tv7_source_files(&source);
+            assert_ne!(after, before);
+            assert_eq!(
+                std::fs::read(source.join(".orchestry/runs/run_000.json")).unwrap(),
+                changed
+            );
+            // Undo only the intentional stage edit; all original source bytes must match.
+            std::fs::write(source.join(".orchestry/runs/run_000.json"), &original).unwrap();
+            assert_eq!(tv7_source_files(&source), before);
+            assert!(!root.path().join("destination").exists());
+            eprintln!(
+                "TV7 G14 dry={dry_run} row=0 first_row=true same_length_hash_change=true winner={} source_before={before:?} source_after_staged_edit={after:?} destination=absent",
+                result.detail
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn tv7_duplicate_member_outranks_an_oversized_run_in_both_modes() {
+        let root = tempfile::tempdir().unwrap();
+        let source = ledger_source(root.path(), 1);
+        write_run(&source, "run_long", "run_long", LONG_TASK_BYTES);
+        tv7_oversized_control(root.path(), &source, false).await;
+        write_run(&source, "run_duplicate", "run_duplicate", 10);
+        let path = source.join(".orchestry/runs/run_duplicate.json");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let duplicate = text.replacen(
+            "\"status\":\"failed\"",
+            "\"status\":\"failed\",\"status\":\"failed\"",
+            1,
+        );
+        assert_ne!(duplicate, text);
+        // It remains syntactically valid JSON: only the typed decoder rejects it.
+        assert!(serde_json::from_str::<serde_json::Value>(&duplicate).is_ok());
+        std::fs::write(&path, duplicate).unwrap();
+        let before = tv7_source_files(&source);
+        for dry_run in [true, false] {
+            let result = run(ledger_request(root.path(), &source, None, dry_run, false)).await;
+            assert_eq!(result.exit_code, 2, "{}", result.detail);
+            assert_eq!(result.detail, "source refused; no import batches admitted");
+            assert!(!has_refusal(&result));
+            let report: serde_json::Value = serde_json::from_str(&result.report_json).unwrap();
+            assert!(
+                report["refusals"]["listed"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|finding| {
+                        finding["path"] == ".orchestry/runs/run_duplicate.json"
+                            && finding["detail"]
+                                .as_str()
+                                .is_some_and(|detail| detail.contains("duplicate field `status`"))
+                    }),
+                "{}",
+                result.report_json
+            );
+            assert_eq!(tv7_source_files(&source), before);
+            assert!(!root.path().join("destination").exists());
+            eprintln!(
+                "TV7 duplicate dry={dry_run} winner=duplicate field `status` report={} source={before:?} destination=absent",
+                result.report_json
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn tv7_live_listener_outranks_an_oversized_run_in_both_modes() {
+        let root = tempfile::tempdir().unwrap();
+        let source = ledger_source(root.path(), 1);
+        write_run(&source, "run_long", "run_long", LONG_TASK_BYTES);
+        tv7_oversized_control(root.path(), &source, false).await;
+        let socket = root.path().join("live.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let before = tv7_source_files(&source);
+        for dry_run in [true, false] {
+            assert_eq!(
+                crate::discovery::classify_socket(&socket).await.unwrap(),
+                crate::discovery::SocketState::Live
+            );
+            let mut request = ledger_request(root.path(), &source, None, dry_run, false);
+            request.socket = Some(socket.clone());
+            let result = run(request).await;
+            assert_eq!(result.exit_code, 2, "{}", result.detail);
+            assert_eq!(
+                result.detail,
+                "a daemon may still be listening; stop both daemons before import"
+            );
+            assert!(!has_refusal(&result));
+            assert_eq!(tv7_source_files(&source), before);
+            assert!(!root.path().join("destination").exists());
+            assert_eq!(
+                crate::discovery::classify_socket(&socket).await.unwrap(),
+                crate::discovery::SocketState::Live
+            );
+            eprintln!(
+                "TV7 G6 dry={dry_run} listener=live winner={} source={before:?} destination=absent",
+                result.detail
+            );
+        }
+        drop(listener);
+    }
+
+    #[tokio::test]
+    async fn a_completed_import_replays_unchanged_whatever_the_source_gained() {
+        // E104 F-7: the completed-destination branch precedes all source preflight.
+        let root = tempfile::tempdir().unwrap();
+        let source = ledger_source(root.path(), 1);
+        let first = run(ledger_request(root.path(), &source, None, false, false)).await;
+        assert_eq!(first.exit_code, 0, "{}", first.detail);
+        write_run(&source, "run_long", "run_long", LONG_TASK_BYTES);
+        let again = run(ledger_request(root.path(), &source, None, false, false)).await;
+        assert!(!is_fixed_heap_refusal(&again), "{}", again.detail);
+        assert!(!has_refusal(&again));
+    }
+
+    #[test]
+    fn the_text_that_names_the_heap_names_the_heap_it_really_has() {
+        // E104 TV-12: the constants carry the figure the invocation's heap is held at.
+        let budget = Budget::new(MemoryLimit::DEFAULT);
+        let _memory = SqliteMemory::new(budget.clone()).unwrap();
+        let heap = budget.sqlite_heap(u64::MAX).unwrap();
+        assert_eq!(heap, 134_217_728);
+        for text in [FIXED_HEAP_PRE_WRITE, POST_WRITE_SQLITE_HEAP] {
+            assert!(text.contains(&heap.to_string()), "{text}");
+        }
+    }
+
+    #[test]
+    fn only_the_sqlite_heap_drops_the_advice_to_raise_the_limit_after_a_write() {
+        // E104 D-A3': other mechanisms keep today's text.
+        let failure = |mechanism| MemoryFailure {
+            limit: 1,
+            observed: Some(2),
+            mechanism,
+        };
+        for mechanism in [
+            Mechanism::Fixed,
+            Mechanism::Log,
+            Mechanism::Metadata,
+            Mechanism::Orch,
+        ] {
+            let result = refuse_memory(outcome(0, "x"), failure(mechanism), Phase::PostWrite);
+            assert_eq!(result.detail, POST_WRITE_MEMORY);
+            assert_eq!((result.exit_code, result.unfinished), (1, true));
+        }
+        let heap = refuse_memory(
+            outcome(0, "x"),
+            failure(Mechanism::SqliteHeap),
+            Phase::PostWrite,
+        );
+        assert_eq!(heap.detail, POST_WRITE_SQLITE_HEAP);
+        assert!(!heap.detail.contains("resume with a larger"));
+        assert_eq!((heap.exit_code, heap.unfinished), (1, true));
+        // Before a write the heap refusal keeps the ordinary text.
+        let before = refuse_memory(
+            outcome(0, "x"),
+            failure(Mechanism::SqliteHeap),
+            Phase::PreWrite,
+        );
+        assert_eq!(before.detail, PRE_WRITE_MEMORY);
     }
 }
 

@@ -115,28 +115,22 @@ struct ActiveTask {
 /// serialised byte cover the retained value, the compiled rows and their slots,
 /// the cold check's clones and the codec detail while they coexist. Fixed headers
 /// and metadata have a separate 64 KiB allowance.
-fn task_envelope(entity: &Entity) -> store::Result<u64> {
-    struct Count(u64);
-    impl std::io::Write for Count {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0 = self
-                .0
-                .checked_add(bytes.len() as u64)
-                .ok_or_else(|| std::io::Error::other("Task size overflow"))?;
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
+/// The storage owner's serialization/plan/codec envelope. Callers predicting
+/// staged import overlap use this same checked calculation, never a private copy.
+pub fn import_working_bytes(serialized: u64) -> Option<u64> {
+    serialized.checked_mul(128)?.checked_add(65_536)
+}
+
+fn task_envelope(entity: &Entity, own_window: bool) -> store::Result<u64> {
+    match entity {
+        Entity::Task(task) => (if own_window {
+            super::super::import_integrity::task_codec_bytes(task)
+        } else {
+            super::super::import_integrity::task_codec_bytes_with_window(task, false)
+        })
+        .ok_or_else(|| backend("Task memory size overflow")),
+        _ => Err(backend("Task staging requires a Task")),
     }
-    let mut count = Count(0);
-    serde_json::to_writer(&mut count, entity)
-        .map_err(|_| backend("Task input cannot be encoded"))?;
-    count
-        .0
-        .checked_mul(128)
-        .and_then(|bytes| bytes.checked_add(65_536))
-        .ok_or_else(|| backend("Task memory size overflow"))
 }
 
 /// Task import authority confined to one storage owner, source and locked
@@ -186,6 +180,15 @@ impl SqliteStorage {
         let attempt = self
             .retained_write(caller.clone(), store::Lane::Entities, None)
             .attempt_unit(Box::new(move |unit| {
+                let import_window = unit.shared.import_read_window.clone();
+                let _import_read = import_window
+                    .as_ref()
+                    .map(|window| window.borrow(unit.shared.memory.budget()))
+                    .transpose()?;
+                if let Some(lease) = &_import_read {
+                    lease.check_objects(unit.tx, &unit.caller().project)?;
+                }
+
                 let _queued_hold = queued_hold;
                 let project = unit.caller().project.clone();
                 let key = format!("import:{project}");
@@ -245,6 +248,15 @@ impl SqliteStorage {
         let attempt = self
             .retained_write(session.caller.clone(), store::Lane::Entities, None)
             .attempt_unit(Box::new(move |unit| {
+                let import_window = unit.shared.import_read_window.clone();
+                let _import_read = import_window
+                    .as_ref()
+                    .map(|window| window.borrow(unit.shared.memory.budget()))
+                    .transpose()?;
+                if let Some(lease) = &_import_read {
+                    lease.check_objects(unit.tx, &unit.caller().project)?;
+                }
+
                 let _queued_hold = queued_hold;
                 let plan = prepared.state_plan();
                 let status = unit.state_checkpoint(&source, &plan)?;
@@ -267,7 +279,7 @@ impl SqliteStorage {
                         let _row_charge = budget
                             .reserve(
                                 crate::import::memory::Mechanism::Orch,
-                                task_envelope(&row.entity)?,
+                                task_envelope(&row.entity, import_window.is_none())?,
                             )
                             .map_err(|_| backend("import memory budget exhausted"))?;
                         unit.stage_import_task_checked(
@@ -304,6 +316,7 @@ impl SqliteStorage {
         row: crate::import::ImportRow,
         check_only: bool,
     ) -> store::Result<(WriteAttempt, bool)> {
+        self.owner.shared.require_import_physical()?;
         if session.active.is_some() {
             session.valid = false;
             return Err(backend("Task session already has an unsealed Task"));
@@ -317,7 +330,7 @@ impl SqliteStorage {
                 .budget()
                 .reserve(
                     crate::import::memory::Mechanism::Orch,
-                    task_envelope(&row.entity)?,
+                    task_envelope(&row.entity, self.owner.shared.import_read_window.is_none())?,
                 )
                 .map_err(|_| backend("import memory budget exhausted"))?,
         );
@@ -345,6 +358,7 @@ impl SqliteStorage {
         &self,
         session: &mut ImportTaskSession,
     ) -> store::Result<(WriteAttempt, bool)> {
+        self.owner.shared.require_import_physical()?;
         let Some(active) = session.active.take() else {
             session.valid = false;
             return Err(backend("Task session has no unsealed Task"));
@@ -399,6 +413,15 @@ impl SqliteStorage {
         let attempt = self
             .retained_write(session.caller.clone(), store::Lane::Entities, None)
             .attempt_unit(Box::new(move |unit| {
+                let import_window = unit.shared.import_read_window.clone();
+                let _import_read = import_window
+                    .as_ref()
+                    .map(|window| window.borrow(unit.shared.memory.budget()))
+                    .transpose()?;
+                if let Some(lease) = &_import_read {
+                    lease.check_objects(unit.tx, &unit.caller().project)?;
+                }
+
                 let _queued_base = queued_base;
                 let _queued_charge = charge;
                 let step =
@@ -432,6 +455,7 @@ impl SqliteStorage {
         row: crate::import::ImportRow,
         check_only: bool,
     ) -> store::Result<(WriteAttempt, bool)> {
+        self.owner.shared.require_import_physical()?;
         if !matches!(caller.principal, Principal::Owner { .. })
             || !std::path::Path::new(&source).is_absolute()
             || row.source_sha256.len() != 64
@@ -447,6 +471,15 @@ impl SqliteStorage {
         let attempt = self
             .retained_write(caller, store::Lane::Entities, None)
             .attempt_unit(Box::new(move |unit| {
+                let import_window = unit.shared.import_read_window.clone();
+                let _import_read = import_window
+                    .as_ref()
+                    .map(|window| window.borrow(unit.shared.memory.budget()))
+                    .transpose()?;
+                if let Some(lease) = &_import_read {
+                    lease.check_objects(unit.tx, &unit.caller().project)?;
+                }
+
                 let complete = unit.stage_import_task(source, row, check_only)?;
                 result.store(complete, Ordering::Release);
                 Ok(())
@@ -665,6 +698,15 @@ impl SqliteStorage {
         }
         self.retained_write(caller, store::Lane::Entities, None)
             .attempt_unit(Box::new(move |unit| {
+                let import_window = unit.shared.import_read_window.clone();
+                let _import_read = import_window
+                    .as_ref()
+                    .map(|window| window.borrow(unit.shared.memory.budget()))
+                    .transpose()?;
+                if let Some(lease) = &_import_read {
+                    lease.check_objects(unit.tx, &unit.caller().project)?;
+                }
+
                 unit.check_import_source(&source, inventory.as_catalogue())
             }))
             .await
@@ -709,6 +751,7 @@ impl SqliteStorage {
             return Err(backend("import source must be absolute"));
         }
         for row in &batch.rows {
+            self.owner.shared.check_import_entity(&row.entity)?;
             if row.source_sha256.len() != 64
                 || !row
                     .source_sha256
@@ -720,6 +763,15 @@ impl SqliteStorage {
         }
         self.retained_write(caller, store::Lane::Entities, None)
             .attempt_unit(Box::new(move |unit| {
+                let import_window = unit.shared.import_read_window.clone();
+                let _import_read = import_window
+                    .as_ref()
+                    .map(|window| window.borrow(unit.shared.memory.budget()))
+                    .transpose()?;
+                if let Some(lease) = &_import_read {
+                    lease.check_objects(unit.tx, &unit.caller().project)?;
+                }
+
                 unit.apply_import_batch(batch, check_only)
             }))
             .await
@@ -2586,6 +2638,10 @@ impl SqliteStorage {
         source: String,
         plan: Arc<crate::import::StatePlan>,
     ) -> store::Result<(WriteAttempt, Option<ImportStateSession>)> {
+        if plan.groups() > 0 || plan.retries() > 0 {
+            self.owner.shared.require_import_physical()?;
+        }
+
         let slot = Arc::new(Mutex::new(None));
         let output = slot.clone();
         let input_source = source.clone();
@@ -2593,6 +2649,15 @@ impl SqliteStorage {
         let attempt = self
             .retained_write(caller.clone(), store::Lane::Entities, None)
             .attempt_unit(Box::new(move |unit| {
+                let import_window = unit.shared.import_read_window.clone();
+                let _import_read = import_window
+                    .as_ref()
+                    .map(|window| window.borrow(unit.shared.memory.budget()))
+                    .transpose()?;
+                if let Some(lease) = &_import_read {
+                    lease.check_objects(unit.tx, &unit.caller().project)?;
+                }
+
                 *output.lock().map_err(|_| backend("state receipt lock"))? =
                     Some(unit.state_progress(&input_source, &input_plan)?);
                 Ok(())
@@ -2625,6 +2690,14 @@ impl SqliteStorage {
         session: &mut ImportStateSession,
         rows: Vec<crate::import::ImportRow>,
     ) -> store::Result<WriteAttempt> {
+        if session.plan.groups() > 0 || session.plan.retries() > 0 {
+            self.owner.shared.require_import_physical()?;
+        }
+
+        for row in &rows {
+            self.owner.shared.check_import_entity(&row.entity)?;
+        }
+
         if !session.valid || !Arc::ptr_eq(&session.owner, &self.owner) {
             return Err(backend("invalid locked import state session"));
         }
@@ -2637,6 +2710,15 @@ impl SqliteStorage {
         let attempt = self
             .retained_write(session.caller.clone(), store::Lane::Entities, None)
             .attempt_unit(Box::new(move |unit| {
+                let import_window = unit.shared.import_read_window.clone();
+                let _import_read = import_window
+                    .as_ref()
+                    .map(|window| window.borrow(unit.shared.memory.budget()))
+                    .transpose()?;
+                if let Some(lease) = &_import_read {
+                    lease.check_objects(unit.tx, &unit.caller().project)?;
+                }
+
                 let next = unit.apply_state_step_checked(&source, &plan, rows, Some(progress))?;
                 *output.lock().map_err(|_| backend("state receipt lock"))? = Some(next);
                 Ok(())
@@ -2668,6 +2750,15 @@ impl SqliteStorage {
         let attempt = self
             .retained_write(caller, store::Lane::Entities, None)
             .attempt_unit(Box::new(move |unit| {
+                let import_window = unit.shared.import_read_window.clone();
+                let _import_read = import_window
+                    .as_ref()
+                    .map(|window| window.borrow(unit.shared.memory.budget()))
+                    .transpose()?;
+                if let Some(lease) = &_import_read {
+                    lease.check_objects(unit.tx, &unit.caller().project)?;
+                }
+
                 let progress = unit.state_progress(&source, &plan)?;
                 *result.lock().map_err(|_| backend("state receipt lock"))? =
                     (progress.groups, progress.retries, progress.complete);
@@ -2689,6 +2780,15 @@ impl SqliteStorage {
     ) -> store::Result<WriteAttempt> {
         self.retained_write(caller, store::Lane::Entities, None)
             .attempt_unit(Box::new(move |unit| {
+                let import_window = unit.shared.import_read_window.clone();
+                let _import_read = import_window
+                    .as_ref()
+                    .map(|window| window.borrow(unit.shared.memory.budget()))
+                    .transpose()?;
+                if let Some(lease) = &_import_read {
+                    lease.check_objects(unit.tx, &unit.caller().project)?;
+                }
+
                 let progress = unit.state_checkpoint(&source, &plan)?;
                 let group = plan
                     .group_for(&row.entity)
@@ -2711,8 +2811,25 @@ impl SqliteStorage {
         plan: Arc<crate::import::StatePlan>,
         rows: Vec<crate::import::ImportRow>,
     ) -> store::Result<WriteAttempt> {
+        if plan.groups() > 0 || plan.retries() > 0 {
+            self.owner.shared.require_import_physical()?;
+        }
+
+        for row in &rows {
+            self.owner.shared.check_import_entity(&row.entity)?;
+        }
+
         self.retained_write(caller, store::Lane::Entities, None)
             .attempt_unit(Box::new(move |unit| {
+                let import_window = unit.shared.import_read_window.clone();
+                let _import_read = import_window
+                    .as_ref()
+                    .map(|window| window.borrow(unit.shared.memory.budget()))
+                    .transpose()?;
+                if let Some(lease) = &_import_read {
+                    lease.check_objects(unit.tx, &unit.caller().project)?;
+                }
+
                 unit.apply_state_step(&source, &plan, rows)
             }))
             .await
@@ -3573,6 +3690,211 @@ mod state_tests {
             );
             TARGET_UPDATES.set(Some(count + 1));
         }
+    }
+
+    async fn fixed_point_fixture(
+        budget: &crate::import::memory::Budget,
+    ) -> (tempfile::TempDir, Arc<preflight::PreparedImport>) {
+        let source = tempfile::tempdir().unwrap();
+        let tasks = source.path().join(".orchestry/tasks");
+        std::fs::create_dir_all(&tasks).unwrap();
+        let task = orch_core::test_support::make_task();
+        std::fs::write(
+            tasks.join(format!("{}.yml", task.id)),
+            serde_json::to_vec(&task).unwrap(),
+        )
+        .unwrap();
+        let prepared = Arc::new(
+            preflight::prepare(
+                source.path().into(),
+                preflight::Options::new(budget.clone()),
+                Arc::new(preflight::SystemProbe),
+            )
+            .await
+            .unwrap(),
+        );
+        assert!(!prepared.report.refused());
+        (source, prepared)
+    }
+
+    #[tokio::test]
+    async fn fixed_point_refuses_busy_window_and_inline_objects_before_source_access() {
+        let budget = crate::import::memory::Budget::new(Default::default());
+        let source = tempfile::tempdir().unwrap();
+        let templates = source.path().join(".orchestry/templates");
+        std::fs::create_dir_all(&templates).unwrap();
+        std::fs::write(templates.join("probe.md"), "small").unwrap();
+        let prepared = Arc::new(
+            preflight::prepare(
+                source.path().into(),
+                preflight::Options::new(budget.clone()),
+                Arc::new(preflight::SystemProbe),
+            )
+            .await
+            .unwrap(),
+        );
+        assert!(!prepared.report.refused());
+        let source_path = source.path().to_str().unwrap().to_owned();
+        let window = Arc::new(ImportReadWindow::inline_only(&budget).unwrap());
+        let (_root, data) = crate::sqlite::test_data();
+        let data = Arc::new(data);
+        let storage = SqliteStorage::open_with_memory(
+            data.clone(),
+            StorageOptions {
+                import_read_window: Some(window.clone()),
+                ..Default::default()
+            },
+            SqliteMemory::new(budget.clone()).unwrap(),
+        )
+        .unwrap();
+        originals(&storage, &source_path, prepared.clone()).await;
+        for objects in [false, true] {
+            let (attempt, session) = storage
+                .begin_import_tasks(caller(), source_path.clone())
+                .await
+                .unwrap();
+            attempt.result.unwrap();
+            let mut session = session.unwrap();
+            let reader = (!objects).then(|| window.borrow(&budget).unwrap());
+            if objects {
+                rusqlite::Connection::open(data.database_path())
+                    .unwrap()
+                    .execute(
+                        "INSERT INTO blobs VALUES('synthetic',?1,0,'disk',0,NULL)",
+                        ["a".repeat(64)],
+                    )
+                    .unwrap();
+            }
+            // A bad source must not mask a custody refusal from the queued callback.
+            let task_path = source.path().join(".orchestry/templates/probe.md");
+            let bytes = std::fs::read(&task_path).unwrap();
+            std::fs::remove_file(&task_path).unwrap();
+            let result = storage
+                .validate_import_source_in_session(&mut session, prepared.clone())
+                .await
+                .unwrap();
+            let detail = result.result.unwrap_err().to_string();
+            assert!(
+                detail.contains(if objects {
+                    "inline import cannot read physical objects"
+                } else {
+                    "import reader window busy"
+                }),
+                "{detail}"
+            );
+            assert!(!session.valid);
+            drop(reader);
+            std::fs::write(task_path, bytes).unwrap();
+            if objects {
+                rusqlite::Connection::open(data.database_path())
+                    .unwrap()
+                    .execute("DELETE FROM blobs WHERE project_id='synthetic'", [])
+                    .unwrap();
+            }
+            assert!(
+                window.borrow(&budget).is_ok(),
+                "early return releases lease"
+            );
+        }
+        storage.close().await.unwrap();
+    }
+
+    async fn fixed_point_ledger(shared: bool) {
+        use crate::import::memory::Budget;
+        let budget = Budget::new(Default::default());
+        let (source, prepared) = fixed_point_fixture(&budget).await;
+        let source_path = source.path().to_str().unwrap().to_owned();
+        let window = shared.then(|| Arc::new(ImportReadWindow::reserve(&budget).unwrap()));
+        let (_root, data) = crate::sqlite::test_data();
+        let armed = Arc::new(AtomicBool::new(false));
+        let baseline = Arc::new(AtomicU64::new(0));
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (watch, start, observations) = (armed.clone(), baseline.clone(), seen.clone());
+        let (ledger, lease) = (budget.clone(), window.clone());
+        let storage = SqliteStorage::open_with_memory(
+            Arc::new(data),
+            StorageOptions {
+                import_read_window: window.clone(),
+                writer_setup: Some(Box::new(move |connection| {
+                    connection
+                        .progress_handler(
+                            1,
+                            Some(move || {
+                                if watch.load(Ordering::SeqCst) {
+                                    let charge = start
+                                        .load(Ordering::SeqCst)
+                                        .saturating_sub(ledger.remaining().unwrap());
+                                    let busy =
+                                        lease.as_ref().is_some_and(|w| w.borrow(&ledger).is_err());
+                                    observations.lock().unwrap().push((charge, busy));
+                                }
+                                false
+                            }),
+                        )
+                        .unwrap();
+                })),
+                ..Default::default()
+            },
+            SqliteMemory::new(budget.clone()).unwrap(),
+        )
+        .unwrap();
+        originals(&storage, &source_path, prepared.clone()).await;
+        let (attempt, session) = storage
+            .begin_import_tasks(caller(), source_path)
+            .await
+            .unwrap();
+        attempt.result.unwrap();
+        let mut session = session.unwrap();
+        let input = prepared.clone();
+        let row = tokio::task::spawn_blocking(move || {
+            (0..input.row_count())
+                .map(|i| input.load_row(i).unwrap())
+                .find(|r| matches!(r.entity, Entity::Task(_)))
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        let envelope = task_envelope(&row.entity, !shared).unwrap();
+        assert_ne!(envelope, task_envelope(&row.entity, shared).unwrap());
+        let expected = envelope + row._custody.as_ref().unwrap().bytes();
+        drop(row);
+        // Observe the real row custody and codec charges together at SQL entry.
+
+        baseline.store(budget.remaining().unwrap(), Ordering::SeqCst);
+        armed.store(true, Ordering::SeqCst);
+        let result = storage
+            .validate_import_source_in_session(&mut session, prepared)
+            .await
+            .unwrap();
+        armed.store(false, Ordering::SeqCst);
+        result.result.unwrap();
+        {
+            let samples = seen.lock().unwrap();
+            let row_samples: Vec<_> = samples
+                .iter()
+                .filter(|(charge, _)| *charge == expected)
+                .collect();
+            assert!(
+                !row_samples.is_empty(),
+                "missing exact row charge {expected}"
+            );
+            assert!(
+                row_samples.iter().all(|(_, busy)| *busy == shared),
+                "row reads lost custody"
+            );
+        }
+        assert!(window.as_ref().is_none_or(|w| w.borrow(&budget).is_ok()));
+        storage.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fixed_point_default_session_charges_its_own_window() {
+        fixed_point_ledger(false).await;
+    }
+
+    #[tokio::test]
+    async fn fixed_point_shared_session_holds_window_through_row_reads_without_double_charge() {
+        fixed_point_ledger(true).await;
     }
 
     #[tokio::test]
@@ -4756,6 +5078,15 @@ impl SqliteStorage {
 
         self.retained_write(caller, store::Lane::Entities, None)
             .attempt_unit(Box::new(move |unit| {
+                let import_window = unit.shared.import_read_window.clone();
+                let _import_read = import_window
+                    .as_ref()
+                    .map(|window| window.borrow(unit.shared.memory.budget()))
+                    .transpose()?;
+                if let Some(lease) = &_import_read {
+                    lease.check_objects(unit.tx, &unit.caller().project)?;
+                }
+
                 unit.check_event_inventory(&source, inventory.as_catalogue())
             }))
             .await
@@ -4768,9 +5099,19 @@ impl SqliteStorage {
         batch: crate::import::ImportEventBatch,
         check_only: bool,
     ) -> store::Result<WriteAttempt> {
+        self.owner.shared.require_import_physical()?;
         let shared = self.owner.shared.clone();
         self.retained_write(caller, store::Lane::Entities, None)
             .attempt_unit(Box::new(move |unit| {
+                let import_window = unit.shared.import_read_window.clone();
+                let _import_read = import_window
+                    .as_ref()
+                    .map(|window| window.borrow(unit.shared.memory.budget()))
+                    .transpose()?;
+                if let Some(lease) = &_import_read {
+                    lease.check_objects(unit.tx, &unit.caller().project)?;
+                }
+
                 unit.apply_event_batch(batch, check_only, &shared.disk)
             }))
             .await
@@ -5331,6 +5672,15 @@ impl SqliteStorage {
 
         self.retained_write(caller, store::Lane::Entities, None)
             .attempt_unit(Box::new(move |unit| {
+                let import_window = unit.shared.import_read_window.clone();
+                let _import_read = import_window
+                    .as_ref()
+                    .map(|window| window.borrow(unit.shared.memory.budget()))
+                    .transpose()?;
+                if let Some(lease) = &_import_read {
+                    lease.check_objects(unit.tx, &unit.caller().project)?;
+                }
+
                 unit.check_attachment_inventory(&source, inventory.as_catalogue())
             }))
             .await
@@ -5343,9 +5693,19 @@ impl SqliteStorage {
         attachment: crate::import::ImportAttachment,
         check_only: bool,
     ) -> store::Result<WriteAttempt> {
+        self.owner.shared.require_import_physical()?;
         let shared = self.owner.shared.clone();
         self.retained_write(caller, store::Lane::Entities, None)
             .attempt_unit(Box::new(move |unit| {
+                let import_window = unit.shared.import_read_window.clone();
+                let _import_read = import_window
+                    .as_ref()
+                    .map(|window| window.borrow(unit.shared.memory.budget()))
+                    .transpose()?;
+                if let Some(lease) = &_import_read {
+                    lease.check_objects(unit.tx, &unit.caller().project)?;
+                }
+
                 let result = unit.apply_attachment(
                     attachment,
                     check_only,
@@ -5816,6 +6176,15 @@ impl SqliteStorage {
     ) -> store::Result<WriteAttempt> {
         self.retained_write(caller, store::Lane::Entities, None)
             .attempt_unit(Box::new(move |unit| {
+                let import_window = unit.shared.import_read_window.clone();
+                let _import_read = import_window
+                    .as_ref()
+                    .map(|window| window.borrow(unit.shared.memory.budget()))
+                    .transpose()?;
+                if let Some(lease) = &_import_read {
+                    lease.check_objects(unit.tx, &unit.caller().project)?;
+                }
+
                 port(unit.ensure_committable())?;
                 let result: Result<()> = (|| {
                     if !matches!(unit.caller().principal, Principal::Owner { .. })
@@ -5941,6 +6310,12 @@ impl SqliteStorage {
             preapproval,
         } = input;
         self.retained_write(caller,store::Lane::Entities,None).attempt_unit(Box::new(move |unit| {
+                let import_window = unit.shared.import_read_window.clone();
+                let _import_read = import_window.as_ref().map(|window| window.borrow(unit.shared.memory.budget())).transpose()?;
+                if let Some(lease) = &_import_read {
+                    lease.check_objects(unit.tx, &unit.caller().project)?;
+                }
+
             let before = unit.tx.total_changes();
             unit.check_import_source(&source,inventory.as_catalogue())?;
             unit.check_event_inventory(&source,events.as_catalogue())?;
@@ -5988,7 +6363,7 @@ impl SqliteStorage {
                 // Validate the completed transaction, including policy/marker
                 // writes and trigger effects, before committing any of them.
                 let data = unit.shared.restart_owner.upgrade().ok_or_else(|| backend("import data directory closed"))?;
-                crate::import::completion::verify_transaction(unit.tx,data.root(),&project,unit.shared.memory.budget())
+                crate::import::completion::verify_transaction_with_window(unit.tx,data.root(),&project,unit.shared.memory.budget(),_import_read.as_ref())
                     .map_err(|_| backend("import completion integrity check failed"))?;
                 // The marker, unfinished-marker absence and legacy manifests the
                 // native passes do not cover, as persisted after the final writes.
@@ -6361,5 +6736,380 @@ mod attachment_declaration_tests {
         // stored Task was read again rather than trusted from the witness.
         let _ = fixture.import(1).await;
         assert_eq!(fixture.work().0, 2);
+    }
+}
+
+#[cfg(test)]
+mod import_custody_tests {
+    use super::*;
+    use crate::import::memory::{Budget, Mechanism};
+
+    #[tokio::test]
+    async fn inline_import_checks_real_queued_reads_and_zero_object_refusals() {
+        let budget = Budget::new(Default::default());
+        let memory = SqliteMemory::new(budget.clone()).unwrap();
+        let baseline = budget.remaining().unwrap();
+        let window = Arc::new(ImportReadWindow::inline_only(&budget).unwrap());
+        assert_eq!(budget.remaining().unwrap(), baseline);
+        let (_temp, data) = crate::sqlite::test_data();
+        let db = data.database_path();
+        let storage = SqliteStorage::open_with_memory(
+            Arc::new(data),
+            StorageOptions {
+                import_read_window: Some(window.clone()),
+                ..Default::default()
+            },
+            memory.clone(),
+        )
+        .unwrap();
+        let caller = Caller {
+            project: "p".into(),
+            principal: Principal::Owner {
+                identity: "test".into(),
+            },
+        };
+        let batch = || ImportBatch {
+            source: "/synthetic/source".into(),
+            rows: vec![crate::import::ImportRow {
+                _custody: None,
+                entity: Entity::Template(store::TemplateEntry {
+                    name: "probe".into(),
+                    body: "small".into(),
+                }),
+                source_sha256: "a".repeat(64),
+                task_source: None,
+                run: None,
+            }],
+        };
+        {
+            let _reader = window.borrow(&budget).unwrap();
+            let refused = storage.import_batch(caller.clone(), batch()).await.unwrap();
+            assert!(
+                refused.result.is_err(),
+                "even a no-read witness is exclusive"
+            );
+        }
+        storage
+            .import_batch(caller.clone(), batch())
+            .await
+            .unwrap()
+            .result
+            .unwrap();
+        storage
+            .validate_import_batch(caller.clone(), batch())
+            .await
+            .unwrap()
+            .result
+            .unwrap();
+        let mut oversized = batch();
+        if let Entity::Template(t) = &mut oversized.rows[0].entity {
+            t.body = "x".repeat(65_537);
+        }
+        assert!(
+            storage
+                .import_batch(caller.clone(), oversized)
+                .await
+                .is_err()
+        );
+        let conn = rusqlite::Connection::open(db).unwrap();
+        // A zero-byte registration still invalidates the no-object proof,
+        // including when no physical file exists. Refuse before a codec read.
+        conn.execute(
+            "INSERT INTO blobs VALUES('p',?1,0,'disk',0,NULL)",
+            ["a".repeat(64)],
+        )
+        .unwrap();
+        let refused = storage
+            .validate_import_batch(caller.clone(), batch())
+            .await
+            .unwrap();
+        assert!(refused.result.is_err());
+        conn.execute("DELETE FROM blobs WHERE project_id='p'", [])
+            .unwrap();
+        drop(conn);
+        storage
+            .validate_import_batch(caller, batch())
+            .await
+            .unwrap()
+            .result
+            .unwrap();
+        let shared = Arc::downgrade(&storage.owner.shared);
+        storage.close().await.unwrap();
+        drop(storage);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while shared.upgrade().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(window);
+        assert_eq!(budget.remaining().unwrap(), baseline);
+    }
+
+    #[tokio::test]
+    async fn queued_native_import_refuses_a_competing_reader_then_makes_progress() {
+        let budget = Budget::new(Default::default());
+        let memory = SqliteMemory::new(budget.clone()).unwrap();
+        let baseline = budget.remaining().unwrap();
+        let window = Arc::new(ImportReadWindow::reserve(&budget).unwrap());
+        let (_temp, data) = crate::sqlite::test_data();
+        let storage = SqliteStorage::open_with_memory(
+            Arc::new(data),
+            StorageOptions {
+                import_read_window: Some(window.clone()),
+                ..Default::default()
+            },
+            memory.clone(),
+        )
+        .unwrap();
+        let caller = Caller {
+            project: "p".into(),
+            principal: Principal::Owner {
+                identity: "test".into(),
+            },
+        };
+        let row = || crate::import::ImportRow {
+            _custody: None,
+            entity: Entity::Run(Box::new(
+                serde_json::from_value(serde_json::json!({
+                    "id":"run_window", "task_id":"task_missing", "agent_id":"agent_missing",
+                    "attempt":0, "status":"succeeded", "started_at":"opaque",
+                    "workspace_path":"/never/open", "prompt":""
+                }))
+                .unwrap(),
+            )),
+            source_sha256: "a".repeat(64),
+            task_source: None,
+            run: Some(crate::import::ImportRun {
+                number: 1,
+                position: 1,
+                attempt: None,
+                branch: None,
+            }),
+        };
+        let batch = || ImportBatch {
+            source: "/synthetic/source".into(),
+            rows: vec![row()],
+        };
+        {
+            let _reader = window.borrow(&budget).unwrap();
+            let refused = tokio::time::timeout(
+                Duration::from_secs(10),
+                storage.import_batch(caller.clone(), batch()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(
+                refused.result.is_err(),
+                "queued native codec must not read without an exclusive lease"
+            );
+        }
+        let written = storage.import_batch(caller.clone(), batch()).await.unwrap();
+        written.result.unwrap();
+        {
+            let _reader = window.borrow(&budget).unwrap();
+            let refused = storage
+                .validate_import_batch(caller.clone(), batch())
+                .await
+                .unwrap();
+            assert!(
+                refused.result.is_err(),
+                "actual native replay reader must borrow too"
+            );
+        }
+        storage
+            .validate_import_batch(caller, batch())
+            .await
+            .unwrap()
+            .result
+            .unwrap();
+        storage.close().await.unwrap();
+        drop(storage);
+        drop(window);
+        assert_eq!(budget.remaining().unwrap(), baseline);
+    }
+
+    #[test]
+    fn import_custody_releases_on_each_construction_failure_and_rejects_foreign_ledger() {
+        for fail_at in 0..6 {
+            let budget = Budget::new(Default::default());
+            let memory = SqliteMemory::new(budget.clone()).unwrap();
+            let before = budget.remaining().unwrap();
+            let charge = Arc::new(budget.reserve(Mechanism::Orch, 1234567).unwrap());
+            let weak = Arc::downgrade(&charge);
+            let window = Arc::new(ImportReadWindow::reserve(&budget).unwrap());
+            let weak_window = Arc::downgrade(&window);
+            let (_temp, data) = crate::sqlite::test_data();
+            let result = SqliteStorage::open_with_memory(
+                Arc::new(data),
+                StorageOptions {
+                    import_custody: Some(charge),
+                    import_read_window: Some(window),
+                    construction_probe: Some(Arc::new(ConstructionProbe {
+                        fail_at: Some(fail_at),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+                memory,
+            );
+            assert!(result.is_err(), "spawn {fail_at}");
+            assert!(weak.upgrade().is_none(), "spawn {fail_at}");
+            assert!(weak_window.upgrade().is_none(), "window on spawn {fail_at}");
+            // Context's fixed/log guards have now dropped; heap is intentionally
+            // invocation-sticky. Compare against the post-context ledger below.
+            let remaining = budget.remaining().unwrap();
+            let fresh = SqliteMemory::new(budget.clone()).unwrap();
+            assert_eq!(budget.remaining().unwrap(), before);
+            drop(fresh);
+            assert_eq!(budget.remaining().unwrap(), remaining);
+        }
+        let budget = Budget::new(Default::default());
+        let memory = SqliteMemory::new(budget).unwrap();
+        let foreign = Budget::new(Default::default());
+        let before = foreign.remaining().unwrap();
+        let charge = Arc::new(foreign.reserve(Mechanism::Orch, 17).unwrap());
+        let (_temp, data) = crate::sqlite::test_data();
+        let result = SqliteStorage::open_with_memory(
+            Arc::new(data),
+            StorageOptions {
+                import_custody: Some(charge),
+                ..Default::default()
+            },
+            memory,
+        );
+        assert!(matches!(result, Err(SqliteError::InvalidCapacity)));
+        assert_eq!(foreign.remaining().unwrap(), before);
+        let budget = Budget::new(Default::default());
+        let memory = SqliteMemory::new(budget).unwrap();
+        let window = Arc::new(ImportReadWindow::reserve(&foreign).unwrap());
+        let (_temp, data) = crate::sqlite::test_data();
+        let result = SqliteStorage::open_with_memory(
+            Arc::new(data),
+            StorageOptions {
+                import_read_window: Some(window),
+                ..Default::default()
+            },
+            memory,
+        );
+        assert!(matches!(result, Err(SqliteError::InvalidCapacity)));
+        assert_eq!(foreign.remaining().unwrap(), before);
+    }
+
+    // A waiter can disappear while its admitted callback is still executing.
+    // Removing Shared's import custody must fail the original-ledger assertion.
+    #[tokio::test]
+    async fn invocation_codec_survives_abandoned_blocked_worker() {
+        for (physical, outcome) in (0..6).map(|case| (case < 3, case % 3)) {
+            let budget = Budget::new(Default::default());
+            let memory = SqliteMemory::new(budget.clone()).unwrap();
+            let baseline = budget.remaining().unwrap();
+            let custody = Arc::new(budget.reserve(Mechanism::Orch, 1234567).unwrap());
+            let weak = Arc::downgrade(&custody);
+            let window = Arc::new(if physical {
+                ImportReadWindow::reserve(&budget).unwrap()
+            } else {
+                ImportReadWindow::inline_only(&budget).unwrap()
+            });
+            let weak_window = Arc::downgrade(&window);
+            let (_temp, data) = crate::sqlite::test_data();
+            let storage = SqliteStorage::open_with_memory(
+                Arc::new(data),
+                StorageOptions {
+                    import_custody: Some(custody.clone()),
+                    import_read_window: Some(window.clone()),
+                    ..Default::default()
+                },
+                memory.clone(),
+            )
+            .unwrap();
+            drop(custody);
+            let (entered, arrived) = tokio::sync::oneshot::channel();
+            let (release, blocked) = std::sync::mpsc::channel();
+            let worker = storage.clone();
+            let waiter = tokio::spawn(async move {
+                worker
+                    .retained_write(
+                        Caller {
+                            project: "synthetic".into(),
+                            principal: Principal::Owner {
+                                identity: "test".into(),
+                            },
+                        },
+                        store::Lane::Entities,
+                        None,
+                    )
+                    .attempt_unit(Box::new(move |unit| {
+                        let window = unit.shared.import_read_window.clone().unwrap();
+                        let _lease = window.borrow(unit.shared.memory.budget())?;
+                        entered.send(()).unwrap();
+                        blocked.recv_timeout(Duration::from_secs(10)).unwrap();
+                        match outcome {
+                            0 => Ok(()),
+                            1 => Err(backend("synthetic callback failure")),
+                            _ => panic!("synthetic callback unwind"),
+                        }
+                    }))
+                    .await
+            });
+            tokio::time::timeout(Duration::from_secs(10), arrived)
+                .await
+                .unwrap()
+                .unwrap();
+            // Actual admitted worker holds the exclusive lease even after its
+            // async waiter is abandoned. No competing reader may start.
+            assert!(window.borrow(&budget).is_err());
+            waiter.abort();
+            assert!(matches!(waiter.await, Err(error) if error.is_cancelled()));
+            let shared = Arc::downgrade(&storage.owner.shared);
+            // Move the thread handle out without retaining an Owner, then stop
+            // the last storage client while its callback is blocked.
+            let thread = storage.owner.thread.lock().unwrap().take().unwrap();
+            drop(storage);
+            assert!(window.borrow(&budget).is_err());
+            drop(window);
+            let window_held = weak_window.upgrade().is_some();
+            let live = weak.upgrade();
+            let charged = live
+                .as_ref()
+                .is_some_and(|guard| guard.belongs_to(&budget) && guard.bytes() == 1234567);
+            drop(live);
+            let remaining = budget.remaining().unwrap();
+            release.send(()).unwrap();
+            tokio::task::spawn_blocking(move || thread.join().unwrap())
+                .await
+                .unwrap();
+            // pending receipt settlement can retain Shared briefly after join.
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while shared.upgrade().is_some() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(
+                charged,
+                "codec charge released before blocked worker on outcome {outcome}"
+            );
+            assert!(
+                window_held,
+                "physical window released before blocked worker"
+            );
+            assert!(
+                remaining
+                    <= baseline
+                        - 1234567
+                        - if physical {
+                            ImportReadWindow::bytes().unwrap()
+                        } else {
+                            0
+                        }
+            );
+            assert!(weak.upgrade().is_none());
+            assert!(weak_window.upgrade().is_none());
+            assert_eq!(budget.remaining().unwrap(), baseline);
+        }
     }
 }

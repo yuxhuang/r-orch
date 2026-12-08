@@ -27,6 +27,15 @@ pub(super) struct Planned {
     pub branch: Option<Span>,
 }
 
+impl Planned {
+    /// Exact byte length of the Task branch this Run will load, `Some(0)` for an
+    /// empty branch and `None` when no branch is attached. It reads only the
+    /// stored span: no allocation, no scratch read.
+    pub(super) fn branch_len(&self) -> Option<usize> {
+        self.branch.map(|span| span.len)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Planner {
     scratch: Option<Arc<File>>,
@@ -579,6 +588,51 @@ mod tests {
                 io::ErrorKind::UnexpectedEof
             );
         }
+    }
+
+    #[test]
+    fn branch_len_is_the_exact_span_length_without_reading_scratch() {
+        let mut plan = Planner::default();
+        // Distinct Tasks: a multi-byte branch (bytes, not chars), an empty
+        // branch, and a Task whose Run has no recorded branch.
+        plan.branch("task_utf8", "é\u{1F980}x").unwrap();
+        plan.branch("task_empty", "").unwrap();
+        let runs = [
+            ("run_utf8", "task_utf8"),
+            ("run_empty", "task_empty"),
+            ("run_none", "task_without_branch"),
+        ];
+        for (id, task) in runs {
+            plan.run(&run(id, task, "opaque", 0)).unwrap();
+        }
+        let file = plan.file().unwrap();
+        let result: BTreeMap<_, _> = runs
+            .into_iter()
+            .map(|(id, _)| id)
+            .zip(plan.finish().unwrap())
+            .collect();
+        assert_eq!(result["run_utf8"].branch_len(), Some(2 + 4 + 1));
+        assert_eq!(result["run_empty"].branch_len(), Some(0));
+        assert!(result["run_empty"].branch.is_some());
+        assert_eq!(result["run_none"].branch_len(), None);
+        // The accessor must agree with what a later load actually reads.
+        let span = result["run_utf8"].branch.unwrap();
+        assert_eq!(read_text(&file, span).unwrap().len(), 7);
+        // Truncating the scratch cannot change the stored length: nothing is read.
+        file.set_len(0).unwrap();
+        assert_eq!(result["run_utf8"].branch_len(), Some(7));
+        assert_eq!(result["run_none"].branch_len(), None);
+    }
+
+    #[test]
+    fn branch_len_reports_a_branch_longer_than_the_scratch_chunk_exactly() {
+        let long = "é".repeat(40_000) + "z";
+        let mut plan = Planner::default();
+        plan.branch("task", &long).unwrap();
+        plan.run(&run("run_a", "task", "opaque", 0)).unwrap();
+        let rows = plan.finish().unwrap();
+        assert_eq!(rows[0].branch_len(), Some(long.len()));
+        assert_eq!(long.len(), 80_001);
     }
 
     #[test]

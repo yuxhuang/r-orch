@@ -4378,6 +4378,13 @@ impl<'a, 'conn> NativeSql<'a, 'conn> {
         result
     }
 
+    /// Exact byte length of `allocation_key(task, kind)` for a Task of `task_bytes` UTF-8
+    /// bytes: `claimed_run:` + kind + `:` + one form digit + `:` + two hex digits per
+    /// byte. Pure and total: it never builds the key, and a u128 holds any u64 input.
+    pub(crate) fn allocation_key_len(task_bytes: u64, kind: &str) -> u128 {
+        15 + kind.len() as u128 + 2 * u128::from(task_bytes)
+    }
+
     fn bind_claim(&self, run: &Run, lease: &orch_core::store::leases::Lease) -> NativeResult<()> {
         let (form, task) = key(&run.task_id);
         let tuples = self.rows("SELECT run_no,counted,epoch,attempt_no FROM runs WHERE project_id=?1 AND task_id_form=?2 AND task_id=?3", &[
@@ -4667,5 +4674,80 @@ impl<'a, 'conn> NativeSql<'a, 'conn> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod allocation_key_len_tests {
+    //! E104: the length the import's pre-write gate counts is the length of the real key.
+    use super::NativeSql;
+    use crate::import::preflight::{SQLITE_HEAP_BYTES, fresh_key_heap_refusal};
+
+    const KINDS: [&str; 2] = ["run_no", "attempt_no"];
+
+    #[test]
+    fn the_length_of_every_key_form_is_computed_without_building_it() {
+        // E104 TV-5: empty, ASCII, multibyte, the inline limit and past it (form 1), a
+        // literal 64-hex id and an indirect long one, for both counter kinds.
+        let literal = "ab".repeat(32);
+        let tasks = [
+            String::new(),
+            "t".into(),
+            "é".into(),
+            "é".repeat(32_768) + "0",
+            "é".repeat(32_768),
+            "x".repeat(65_536),
+            "x".repeat(65_537),
+            literal.clone(),
+            "x".repeat(300_000),
+        ];
+        for task in &tasks {
+            for kind in KINDS {
+                let key = NativeSql::allocation_key(task, kind);
+                assert_eq!(
+                    NativeSql::allocation_key_len(task.len() as u64, kind),
+                    key.len() as u128,
+                    "{} bytes, {kind}",
+                    task.len()
+                );
+            }
+        }
+        // A literal digest-looking id and a long indirect id keep distinct names.
+        assert_ne!(
+            NativeSql::allocation_key(&literal, "run_no"),
+            NativeSql::allocation_key(&"x".repeat(65_537), "run_no")
+        );
+        // A length no string can have is still computed, and cannot overflow.
+        assert_eq!(
+            NativeSql::allocation_key_len(u64::MAX, "attempt_no"),
+            25 + 2 * u128::from(u64::MAX)
+        );
+    }
+
+    #[test]
+    fn the_fixed_heap_bound_counts_the_real_keys_at_the_threshold() {
+        // E104 TV-2 against real strings: six copies of the two names, the epoch key and
+        // the live record are `2 (run_no + attempt_no + L) + L` bytes.
+        let copies = |task: &str| -> u128 {
+            let names: usize = KINDS
+                .iter()
+                .map(|kind| NativeSql::allocation_key(task, kind).len())
+                .sum();
+            2 * (names as u128 + task.len() as u128) + task.len() as u128
+        };
+        let below = "x".repeat(12_237_331);
+        assert_eq!(copies(&below), 11 * 12_237_331 + 92);
+        assert_eq!(fresh_key_heap_refusal(below.len() as u64), None);
+        let at = "x".repeat(12_237_332);
+        assert_eq!(copies(&at), 134_610_744);
+        assert_eq!(
+            fresh_key_heap_refusal(at.len() as u64),
+            Some(copies(&at) as u64 - 6 * 65_501)
+        );
+    }
+
+    #[test]
+    fn the_gate_uses_the_cap_the_sqlite_heap_really_has() {
+        assert_eq!(SQLITE_HEAP_BYTES, crate::sqlite::growth::HEAP);
     }
 }

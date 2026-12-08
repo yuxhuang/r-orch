@@ -551,3 +551,85 @@ fn the_report_of_refusals_is_bounded_in_a_child() {
     assert_eq!(out.refusals().len(), 1000);
     assert_eq!(out.report["refusals"]["more"], 1000);
 }
+
+// E104: the fact the pre-write gate reads, taken from the authenticated Run and counted
+// in UTF-8 bytes. The arithmetic is exercised on its own in the crate; here it is the
+// whole check of a real source, in this process.
+
+fn prepared(source: &Path) -> orch_infra::import::preflight::PreparedImport {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(orch_infra::import::preflight::prepare_offline(
+            source.canonicalize().unwrap(),
+            Options::default(),
+            Arc::new(SystemProbe),
+        ))
+        .unwrap()
+}
+
+fn run_with_task(dir: &Path, name: &str, id: &str, task: &str) {
+    let path = dir.join(format!(".orchestry/runs/{name}.json"));
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(
+        path,
+        serde_json::json!({
+            "id": id, "task_id": task, "agent_id": "agent", "attempt": 1, "status": "failed",
+            "started_at": "2025-01-01T00:00:00.000Z", "workspace_path": "/tmp/ws", "prompt": "p"
+        })
+        .to_string(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn e104_the_gate_fact_is_exact_one_byte_below_and_at_the_threshold() {
+    let dir = tempfile::tempdir().unwrap();
+    run_with_task(dir.path(), "run_a", "run_a", &"x".repeat(12_237_331));
+    let below = prepared(dir.path());
+    assert!(!below.report.refused());
+    assert_eq!(below.fixed_heap_refusal(), None);
+    drop(below);
+    // 6,118,666 two-byte characters are 12,237,332 bytes: counted as bytes, not as characters.
+    run_with_task(dir.path(), "run_b", "run_b", &"é".repeat(6_118_666));
+    let at = prepared(dir.path());
+    assert!(!at.report.refused());
+    let refusal = at.fixed_heap_refusal().expect("the Run at the threshold");
+    assert_eq!(refusal.path, "runs/run_b.json");
+    assert_eq!(refusal.task_bytes, 12_237_332);
+    assert_eq!(refusal.lower_bound, 134_217_738);
+}
+
+#[test]
+fn e104_the_gate_names_the_first_offender_and_ignores_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    run_with_task(dir.path(), "run_a", "run_a", "short");
+    run_with_task(dir.path(), "run_b", "run_b", &"x".repeat(12_237_333));
+    run_with_task(dir.path(), "run_c", "run_c", &"x".repeat(12_237_332));
+    let prepared = prepared(dir.path());
+    let refusal = prepared.fixed_heap_refusal().expect("two offenders");
+    assert_eq!(refusal.path, "runs/run_b.json");
+    assert_eq!(refusal.lower_bound, 134_217_749);
+}
+
+#[test]
+fn e104_no_run_or_a_short_one_has_nothing_to_refuse() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join(".orchestry")).unwrap();
+    assert_eq!(prepared(dir.path()).fixed_heap_refusal(), None);
+    run_with_task(dir.path(), "run_a", "run_a", "");
+    run_with_task(dir.path(), "run_b", "run_b", &"é".repeat(32_768));
+    assert_eq!(prepared(dir.path()).fixed_heap_refusal(), None);
+}
+
+#[test]
+fn e104_a_refused_run_carries_no_fact() {
+    // A Run that is not its file's own ID is refused by the check, so its length is
+    // never recorded and the gate cannot name it.
+    let dir = tempfile::tempdir().unwrap();
+    run_with_task(dir.path(), "run_a", "run_other", &"x".repeat(12_237_332));
+    let prepared = prepared(dir.path());
+    assert!(prepared.report.refused());
+    assert_eq!(prepared.fixed_heap_refusal(), None);
+}

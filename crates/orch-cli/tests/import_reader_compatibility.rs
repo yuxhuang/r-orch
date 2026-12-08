@@ -903,6 +903,8 @@ fn x_v12_depth_and_node_boundaries_keep_budget_precedence_in_both_modes() {
 
 // Issue 271's full bounded comparison is intentionally opt-in: it is a retained
 // compatibility/resource case, not a new latency promise or a comparison rewrite.
+//
+// Run the original nested opaque fixture at the default selected memory limit.
 #[test]
 #[ignore = "bounded issue 271 comparison; run explicitly on Linux"]
 fn issue_271_nested_opaque_comparison_survives_the_real_caller() {
@@ -930,9 +932,187 @@ fn issue_271_nested_opaque_comparison_survives_the_real_caller() {
     assert_eq!(dry["preflight"], written["preflight"]);
     assert_eq!(dry["preflight"]["counts"]["context"], 1);
     assert_eq!(notes(&dry["preflight"], "index_differs").count(), 0);
-    assert_eq!(written["imported"], 1);
+    assert_eq!(written["imported"], FIXTURE_ROWS + 1);
     assert_eq!(written["unfinished"], false);
     assert_completed_source(snapshot(&root.path().join("source")), &before);
+}
+
+// E104: a Run whose Task ID the fixed SQLite heap cannot hold is refused before any write,
+// in both modes and whatever the destination is. Synthetic IDs only.
+const E104_LONG_TASK: usize = 12_582_913;
+
+fn task_run(id: &str, task: &str) -> String {
+    json!({
+        "id": id, "task_id": task, "agent_id": "agent", "attempt": 1, "status": "failed",
+        "started_at": "2025-01-01T00:00:00.000Z", "workspace_path": "/tmp/ws", "prompt": "p"
+    })
+    .to_string()
+}
+
+fn assert_fixed_heap_refusal(value: &Value, unfinished: bool, path: &str, observed: &str) {
+    assert_eq!(value["exit_code"], 2, "{value}");
+    assert_eq!(value["unfinished"], unfinished, "{value}");
+    assert_eq!(value["imported"], 0, "{value}");
+    assert!(
+        value["detail"]
+            .as_str()
+            .unwrap()
+            .contains("SQLite heap cannot hold a Run's first Task-identity key write"),
+        "{value}"
+    );
+    let budget = &value["memory_budget"];
+    assert_eq!(budget["mechanism"], "sqlite_heap", "{value}");
+    assert_eq!(budget["phase"], "pre_write", "{value}");
+    assert_eq!(budget["limit"], 1_073_741_824u64, "{value}");
+    assert_eq!(budget["observed"], observed, "{value}");
+    assert_eq!(budget["path"], path, "{value}");
+}
+
+#[test]
+fn e104_a_long_task_id_is_refused_before_any_write_in_both_modes() {
+    let root = fixture();
+    put(
+        root.path(),
+        "runs/run_long.json",
+        task_run("run_long", &"x".repeat(E104_LONG_TASK)),
+    );
+    let report = refusal_parity(root.path(), false);
+    assert_eq!(report["counts"]["runs"], 1);
+    let dry = run(root.path(), &["--dry-run"], 2);
+    assert_fixed_heap_refusal(&dry, false, ".orchestry/runs/run_long.json", "138019129");
+    let written = run(root.path(), &[], 2);
+    assert_fixed_heap_refusal(
+        &written,
+        false,
+        ".orchestry/runs/run_long.json",
+        "138019129",
+    );
+    assert_eq!(dry["memory_budget"], written["memory_budget"]);
+    assert!(!root.path().join("data").exists());
+    assert!(!root.path().join("source/.orch-project").exists());
+}
+
+#[test]
+fn e104_a_long_task_id_is_refused_on_a_retained_destination_which_stays_as_it_was() {
+    let root = prepare(true);
+    put(
+        root.path(),
+        "runs/run_long.json",
+        task_run(
+            "run_long",
+            // The same length in bytes, in two-byte characters and one more byte.
+            &format!("{}x", "é".repeat(E104_LONG_TASK / 2)),
+        ),
+    );
+    let source = snapshot(&root.path().join("source"));
+    let destination = destination_snapshot(&root.path().join("data"));
+    for args in [&["--resume", "--dry-run"][..], &["--resume"][..], &[][..]] {
+        let value = run(root.path(), args, 2);
+        assert_fixed_heap_refusal(&value, true, ".orchestry/runs/run_long.json", "138019129");
+        assert_snapshot_eq(
+            snapshot(&root.path().join("source")),
+            &source,
+            "source",
+            args,
+        );
+        assert_destination_eq(
+            destination_snapshot(&root.path().join("data")),
+            &destination,
+            &root.path().join("data"),
+        );
+    }
+}
+
+#[test]
+fn e104_a_task_id_below_the_threshold_by_bytes_not_characters_is_not_refused() {
+    // 65,537 bytes in 32,769 characters and 65,536 bytes in 32,768: far below the threshold
+    // whichever unit is counted, and past and at the inline text limit of the key.
+    let root = fixture();
+    let long = format!("{}0", "é".repeat(32_768));
+    put(root.path(), "runs/run_a.json", task_run("run_a", &long));
+    put(
+        root.path(),
+        "runs/run_b.json",
+        task_run("run_b", &"é".repeat(32_768)),
+    );
+    let dry = run(root.path(), &["--dry-run"], 0);
+    assert_eq!(dry["preflight"]["counts"]["runs"], 2);
+    assert!(dry.get("memory_budget").is_none_or(Value::is_null), "{dry}");
+    let written = run(root.path(), &[], 0);
+    assert_eq!(written["imported"], FIXTURE_ROWS + 2);
+    // The keys the importer wrote are the names a later claim of the same Task derives:
+    // `claimed_run:<kind>:<form>:<hex of the UTF-8 bytes>`.
+    let (_, rows) = destination_snapshot(&root.path().join("data"));
+    let counters: Vec<&str> = rows["counters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|row| row[1].as_str())
+        .collect();
+    let hex = |text: &str| text.bytes().map(|b| format!("{b:02x}")).collect::<String>();
+    for (form, task) in [(1, long.as_str()), (0, &*"é".repeat(32_768))] {
+        for kind in ["run_no", "attempt_no"] {
+            let name = format!("claimed_run:{kind}:{form}:{}", hex(task));
+            assert!(counters.contains(&name.as_str()), "{kind} form {form}");
+        }
+    }
+}
+
+// The gray zone between what the gate admits and what is proved to fail: the gate admits
+// it, and the outcome is either a complete import or the heap refusal after writes began,
+// with no committed row of that Run and the text that says a larger limit does not help.
+#[test]
+#[ignore = "bounded E104 gray-zone write of a 10 MB Task ID; run explicitly on Linux"]
+fn e104_a_task_id_in_the_gray_zone_is_admitted_by_the_gate() {
+    let root = fixture();
+    put(
+        root.path(),
+        "runs/run_gray.json",
+        task_run("run_gray", &"x".repeat(10_000_000)),
+    );
+    let dry = run(root.path(), &["--dry-run"], 0);
+    assert_eq!(dry["preflight"]["counts"]["runs"], 1);
+    let output = Command::new(env!("CARGO_BIN_EXE_orch"))
+        .env_clear()
+        .env("HOME", root.path().join("home"))
+        .env("TMPDIR", root.path())
+        .env("XDG_CONFIG_HOME", root.path().join("xdg"))
+        .env("XDG_CACHE_HOME", root.path().join("xdg"))
+        .env("XDG_RUNTIME_DIR", root.path().join("run"))
+        .env(
+            "ORCHESTRY_GLOBAL_CONFIG_PATH",
+            root.path().join("global.yml"),
+        )
+        .env("ORCH_DATA_HOME", root.path().join("data"))
+        .env("ORCH_SOCKET", root.path().join("socket"))
+        .current_dir(root.path())
+        .args(["--json", "import", "--from"])
+        .arg(root.path().join("source"))
+        .output()
+        .unwrap();
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    match output.status.code() {
+        Some(0) => assert_eq!(value["imported"], FIXTURE_ROWS + 1, "{value}"),
+        Some(1) => {
+            assert_eq!(
+                value["memory_budget"]["mechanism"], "sqlite_heap",
+                "{value}"
+            );
+            assert_eq!(value["memory_budget"]["phase"], "post_write", "{value}");
+            assert_eq!(value["unfinished"], true, "{value}");
+            assert!(
+                value["detail"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("SQLite heap exhausted after writes began"),
+                "{value}"
+            );
+            let (_, rows) = destination_snapshot(&root.path().join("data"));
+            let runs = rows["runs"].as_array().map_or(0, Vec::len);
+            assert_eq!(runs, 0, "no committed row of the Run: {rows}");
+        }
+        other => panic!("{other:?}: {value}"),
+    }
 }
 
 // Only the computed destination's exact WAL/SHM may undergo SQLite housekeeping.
@@ -1002,4 +1182,202 @@ fn assert_destination_eq(
         }
     }
     assert_eq!(actual, expected, "destination files or metadata changed");
+}
+
+// SQL mutations deliberately manufacture out-of-policy destinations. They are
+// policy witnesses, not evidence that an in-policy import can create long keys.
+fn e104_sql(root: &Path, script: &str) -> Value {
+    let name = orch_infra::data_dir::paths::default_name(&root.join("source")).unwrap();
+    let output = Command::new("/usr/bin/python3")
+        .env_clear()
+        .args(["-I", "-c", script])
+        .arg(root.join("data").join(name).join("orch.db"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn e104_retained_row_damage_yields_to_the_source_gate_without_writes() {
+    for damage in [
+        "DELETE FROM counters WHERE name LIKE 'claimed_run:run_no:%'",
+        "UPDATE counters SET value=-1 WHERE name LIKE 'claimed_run:run_no:%'",
+        "UPDATE counters SET value=0 WHERE name LIKE 'claimed_run:run_no:%'",
+        "DELETE FROM counters WHERE name='position:run'",
+        "UPDATE counters SET value=-1 WHERE name='position:run'",
+        "UPDATE counters SET value=0 WHERE name='position:run'",
+        "DELETE FROM counters WHERE name LIKE 'claimed_run:attempt_no:%'",
+        "UPDATE counters SET value=-1 WHERE name LIKE 'claimed_run:attempt_no:%'",
+        "UPDATE counters SET value=0 WHERE name LIKE 'claimed_run:attempt_no:%'",
+        "UPDATE task_epochs SET next_epoch=0",
+        "UPDATE import_manifest SET source_sha256=printf('%064d',0) WHERE entity='run'",
+        "DELETE FROM import_manifest WHERE entity='run'",
+        "UPDATE runs SET position=99",
+        "UPDATE runs SET run_no=99",
+    ] {
+        let root = fixture();
+        put(root.path(), "runs/run_a.json", task_run("run_a", "short"));
+        unfinished(root.path(), &[]);
+        let script = format!(
+            "import sqlite3,sys,json\nc=sqlite3.connect(sys.argv[1]);c.executescript({damage:?});assert c.total_changes>0, 'damage must affect retained rows';c.commit();print('null')"
+        );
+        e104_sql(root.path(), &script);
+        put(
+            root.path(),
+            "runs/run_long.json",
+            task_run("run_long", &"x".repeat(E104_LONG_TASK)),
+        );
+        let before = destination_snapshot(&root.path().join("data"));
+        for args in [&["--resume", "--dry-run"][..], &["--resume"][..]] {
+            let result = run(root.path(), args, 2);
+            assert_fixed_heap_refusal(&result, true, ".orchestry/runs/run_long.json", "138019129");
+            assert_destination_eq(
+                destination_snapshot(&root.path().join("data")),
+                &before,
+                &root.path().join("data"),
+            );
+        }
+    }
+}
+
+#[test]
+fn e104_out_of_policy_long_keys_are_refused_even_when_the_keys_already_exist() {
+    let root = fixture();
+    put(root.path(), "runs/run_a.json", task_run("run_a", "short"));
+    unfinished(root.path(), &[]);
+    e104_sql(
+        root.path(),
+        r#"
+import sqlite3,sys
+c=sqlite3.connect(sys.argv[1]);p=c.execute('SELECT project_id FROM runs').fetchone()[0]
+t='x'*12582913
+for k in ['run_no','attempt_no']:
+ c.execute('INSERT INTO counters(project_id,name,value) VALUES(?,?,?)',(p,'claimed_run:'+k+':1:'+t.encode().hex(),1))
+c.execute('INSERT INTO task_epochs(project_id,task_id,next_epoch) VALUES(?,?,?)',(p,t,2))
+c.commit()
+assert c.execute('SELECT max(length(name)) FROM counters').fetchone()[0]>25000000
+assert c.execute('SELECT count(*) FROM import_manifest').fetchone()[0]>0
+print('null')
+"#,
+    );
+    put(
+        root.path(),
+        "runs/run_long.json",
+        task_run("run_long", &"x".repeat(E104_LONG_TASK)),
+    );
+    let before = destination_snapshot(&root.path().join("data"));
+    for args in [&["--resume", "--dry-run"][..], &["--resume"][..]] {
+        let result = run(root.path(), args, 2);
+        assert_fixed_heap_refusal(&result, true, ".orchestry/runs/run_long.json", "138019129");
+        assert_destination_eq(
+            destination_snapshot(&root.path().join("data")),
+            &before,
+            &root.path().join("data"),
+        );
+    }
+}
+
+#[test]
+fn e104_admissible_task_import_continues_the_same_keys_through_bind_claim() {
+    use orch_core::store::leases::ClaimedRunOutcome;
+    use orch_core::store::{Caller, Lane, Principal, StorageExt};
+    use orch_infra::data_dir::{DataDir, Holder, LockKind};
+    use orch_infra::sqlite::{SqliteStorage, StorageOptions};
+    let root = fixture();
+    let tasks = [
+        format!("{}0", "é".repeat(32_768)),
+        format!("{}00", "é".repeat(499_999)),
+    ];
+    for n in 0..48 {
+        let id = format!("run_{n:03}");
+        put(
+            root.path(),
+            &format!("runs/{id}.json"),
+            task_run(&id, &tasks[n % 2]),
+        );
+    }
+    run(root.path(), &[], 0);
+    // Every source Run has attempt=1. Run ordinals and epochs advance per Task,
+    // while the imported attempt watermark is the maximum source attempt.
+    let imported = e104_sql(
+        root.path(),
+        r#"
+import sqlite3,sys,json
+c=sqlite3.connect(sys.argv[1])
+assert c.execute('SELECT count(*) FROM runs').fetchone()[0]==48
+assert c.execute('SELECT min(next_epoch),max(next_epoch) FROM task_epochs').fetchone()==(25,25)
+print(json.dumps(c.execute('SELECT max(run_no),max(attempt_no),max(epoch) FROM runs GROUP BY task_id ORDER BY task_id').fetchall()))
+"#,
+    );
+    assert_eq!(imported, json!([[24, 1, 24], [24, 1, 24]]));
+    let project = e104_sql(
+        root.path(),
+        "import sqlite3,sys,json\nc=sqlite3.connect(sys.argv[1]);print(json.dumps(c.execute('SELECT DISTINCT project_id FROM runs').fetchone()[0]))",
+    );
+    let project = project.as_str().unwrap().to_owned();
+    let name = orch_infra::data_dir::paths::default_name(&root.path().join("source")).unwrap();
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let data = std::sync::Arc::new(
+            DataDir::acquire(
+                &root.path().join("data").join(name),
+                &Holder {
+                    kind: LockKind::Daemon,
+                    pid: std::process::id(),
+                    started_at: "synthetic".into(),
+                    binary_version: "test".into(),
+                    executable: "claim continuity test".into(),
+                },
+            )
+            .unwrap(),
+        );
+        let storage = SqliteStorage::open(data, StorageOptions::default()).unwrap();
+        for (n, task) in tasks.iter().enumerate() {
+            let new: orch_domain::Run =
+                serde_json::from_str(&task_run(&format!("claimed_{n}"), task)).unwrap();
+            let caller = Caller {
+                project: project.clone(),
+                principal: Principal::Owner {
+                    identity: "test".into(),
+                },
+            };
+            let outcome = storage
+                .transaction(caller, Lane::Entities, move |unit| {
+                    unit.allocate_claimed_run(new, 0)
+                })
+                .await
+                .unwrap();
+            let ClaimedRunOutcome::Granted { lease, .. } = outcome else {
+                panic!("held")
+            };
+            assert_eq!(lease.epoch, 25);
+            // Release so the same synthetic agent can claim the other Task.
+            let caller = Caller {
+                project: project.clone(),
+                principal: Principal::Owner {
+                    identity: "test".into(),
+                },
+            };
+            storage
+                .transaction(caller, Lane::Entities, move |unit| {
+                    unit.release_lease(&lease.task, &lease.lineage, lease.epoch)
+                })
+                .await
+                .unwrap();
+        }
+        storage.close().await.unwrap();
+    });
+    let result = e104_sql(
+        root.path(),
+        r#"
+import sqlite3,sys,json
+c=sqlite3.connect(sys.argv[1])
+assert c.execute("SELECT count(*) FROM runs WHERE id LIKE 'run_%' AND run_no<=24 AND epoch<=24").fetchone()[0]==48
+assert c.execute("SELECT count(*) FROM counters WHERE name LIKE 'claimed_run:%'").fetchone()[0]==4
+assert c.execute('SELECT count(*) FROM task_epochs').fetchone()[0]==2
+assert c.execute('SELECT min(next_epoch),max(next_epoch) FROM task_epochs').fetchone()==(26,26)
+print(json.dumps(c.execute("SELECT run_no,attempt_no,epoch FROM runs WHERE id LIKE 'claimed_%' ORDER BY id").fetchall()))
+"#,
+    );
+    assert_eq!(result, json!([[25, 2, 25], [25, 2, 25]]));
 }

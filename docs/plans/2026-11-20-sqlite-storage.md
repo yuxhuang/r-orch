@@ -3762,6 +3762,42 @@ held-lock divergence, export-file input and T24 activation/startup behavior rema
 remaining acceptance belongs to T23; this text grants no live-copy access, activation or release and changes
 none of the outstanding approval holds.
 
+### T21 issue 680: E104 signed Task-identity refusal and qualification
+
+Status: owner-signed option 1 (A-broad), OC-A1–OC-A6, 2026-12-08; current-main integration and
+qualification pending. Preserve the issue-541/#683 reconciliation above. The candidate contains the
+E104 gate; this plan does not assert that it has landed or passed integrated acceptance. The
+[spec's E104 contract](../specs/2026-11-20-sqlite-storage.md#escalation-104-fixed-heap-task-identity-refusal-2026-12-08)
+is authoritative for the boundary, report, precedence and amended matrix.
+
+The T0 check refuses decoded Run `task_id` lengths **≥ 12,237,332 UTF-8 bytes**; 12,237,331 is
+admitted by this check only. It runs after the existing prediction/ledger probes and before the dry-run
+return, so dry and write agree. Earlier source/schema/baseline/ledger refusals retain precedence;
+preapproval, missing `--resume`, later destination/prefix and row-corruption checks yield to this
+source-only refusal. Fresh refusal creates no destination; retained refusal preserves the logical prefix
+and reports `unfinished = true`. Broad refusal of native-created and other out-of-policy destinations is
+explicit policy, not a fresh-key proof for all updates. Completed replay takes an earlier branch.
+Keep the 1 GiB default shared ledger, 128 MiB heap maximum, 192 MiB log allowance, spill off, unchanged
+key bytes/schema/dependencies and every inherited boundary. A larger selected limit cannot remove the
+fixed-heap refusal; post-write SQLite-heap text must explain the cap rather than promise that retry helps.
+
+| Work | Scope / dependencies | Required verification | Delivery |
+|---|---|---|---|
+| Integrate bounded candidate | Original eight-path E104 grant plus explicitly admitted SQLite conflict hunks; preserve candidate custody/accounting and landed compiled preparation/session support | Record both-parent provenance, protected-file candidate/main/final blobs and permitted exact-main substitutions | One combined issue-680 draft on #683, with this spec/plan overlay applied before final-tree qualification |
+| Qualify amended E26 | Integrated frozen head/tree; deterministic public-safe fixtures, retained predecessor binary | All 30 cases: nine opaque successes, nine original long-Task refusals, three RW retained-prefix refusal witnesses, nine AT admissible Task cases. Require six genuine nonempty resumes (three opaque + three AT); neither RW nor zero-row markers count | Per-case Linux identity, RSS/time/exit/report and source/prefix evidence; earlier reds retained |
+| Close security execution conditions | S O1–O4; signed design v2 §§7–12 | TV-1–12, especially TV-7 precedence, TV-8 out-of-policy policy states, TV-11 native counter/epoch continuity; exact boundary, saturation, tiny lengths, diagnostic parity and cap pin | Results and dispositions on the exact integrated head, not static assertions |
+| Retain inherited acceptance | Same frozen implementation | Four fixed successes/six refusals, 27 issue-146 outcomes (8/19), issue 271, 12 MiB Run, full family, compatibility, ordinary replay/resume controls and same-tree fast | Code and security review; successful actual-merge Linux check/test under the current merge rules |
+
+Historical E26 remains 10 passed, 1 failed and 7 unexecuted on predecessor `c5b93443` / binary
+`3d509ef5`. The 30-case amendment changes expectations; it does not turn that failure into a pass.
+RW must use that frozen binary to commit short-ID Runs before the unchanged long-Task source fails,
+then prove both amended refusal modes preserve its logical dump. AT uses 48 Runs (two multibyte IDs,
+65,537 and 1,000,000 UTF-8 bytes, 24 Runs each) and the opaque SIGKILL rule. Record db/WAL hashes
+without promising byte equality after inherited baseline opens. Keep the existing 1 GiB RSS and timing
+limits. T23 owns the potential export/re-import impact; live-copy access, T24 activation and full T21
+acceptance remain outstanding. A published freeze, not this overlay or a blocked receipt, is the event
+for the supervisor to consider releasing held sibling work. No separate documentation PR is planned.
+
 ### Retry diagnostic format v2 (issue 546)
 
 [ADR 0020](../decisions/0020-storage-consumer-contracts.md) decision 11 records the lead's rulings of 2026-11-29, and the

@@ -1412,36 +1412,22 @@ fn zero_length_prompt_objects_still_reserve_the_native_reader_window() {
     let base = root.path().join("source/.orchestry/runs");
     fs::create_dir_all(&base).unwrap();
     fs::write(base.join("run_empty.json"),serde_json::to_vec(&json!({"id":"run_empty","task_id":"task_missing","agent_id":"agent_missing","attempt":0,"status":"succeeded","started_at":"opaque","workspace_path":"/never/open","prompt":""})).unwrap()).unwrap();
-    let refusal = run(root.path(), &["--memory-limit-bytes", "419430400"], 1);
-    assert_eq!(refusal["memory_budget"]["phase"], "post_write");
-    assert_eq!(refusal["memory_budget"]["mechanism"], "orch");
-    assert!(!root.path().join("source/.orch-project").exists());
-    assert_eq!(
-        sql(
-            root.path(),
-            "SELECT count(*) FROM entity_blob_refs WHERE family='run' AND locator='/prompt' AND size=0",
-            false
-        ),
-        json!([[1]])
-    );
-    let before = all_rows(&database(root.path()));
-    // The in-transaction native window now refuses before committing the
-    // completion marker. An unfinished dry run reads only its bounded baseline;
-    // it does not promise that the full completion pass fits this limit.
-    run(
-        root.path(),
-        &["--dry-run", "--memory-limit-bytes", "419430400"],
-        0,
-    );
-    assert_eq!(all_rows(&database(root.path())), before);
-    let refused = run(
-        root.path(),
-        &["--resume", "--memory-limit-bytes", "419430400"],
-        1,
-    );
-    assert_eq!(refused["memory_budget"]["mechanism"], "orch");
-    assert!(!root.path().join("source/.orch-project").exists());
-    run(root.path(), &["--resume"], 0);
+    let source_before = super::source_safety::source_snapshot(root.path());
+    for flags in [
+        vec!["--dry-run", "--memory-limit-bytes", "419430400"],
+        vec!["--memory-limit-bytes", "419430400"],
+    ] {
+        let refused = run(root.path(), &flags, 2);
+        assert_eq!(refused["memory_budget"]["phase"], "pre_write");
+        assert_eq!(refused["memory_budget"]["mechanism"], "orch");
+        assert!(!root.path().join("data").exists());
+        assert!(!root.path().join("source/.orch-project").exists());
+        assert_eq!(
+            super::source_safety::source_snapshot(root.path()),
+            source_before
+        );
+    }
+    run(root.path(), &[], 0);
 }
 
 /// Listing metadata is one aggregate ledger, so exhausting it implicates no source
