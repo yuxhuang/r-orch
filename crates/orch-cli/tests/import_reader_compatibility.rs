@@ -1003,17 +1003,186 @@ fn auto_agent_source(existing: bool) -> tempfile::TempDir {
     root
 }
 
+// Read named columns from the importer's database through the same read-only
+// handle the destination observer uses, so expectations never depend on the
+// physical column order of a table.
+fn native_query(root: &Path, sql: &str) -> Value {
+    let name = orch_infra::data_dir::paths::default_name(&root.join("source")).unwrap();
+    let output = Command::new("/usr/bin/python3")
+        .env_clear()
+        .args([
+            "-I",
+            "-c",
+            r#"
+import sqlite3,json,sys
+c=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True)
+print(json.dumps([list(r) for r in c.execute(sys.argv[2])]))
+"#,
+        ])
+        .arg(root.join("data").join(name).join("orch.db"))
+        .arg(sql)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn sha256_hex(bytes: impl AsRef<[u8]>) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+// The 18 settings 1.0 ran a project with plus the inert legacy.config object
+// (R70); `run_cap` stands in for scheduling.max_concurrent_agents. Values are
+// 1.0's own defaults (orch-domain config defaults) unless the fixture's
+// config.yml sets them; each is compact JSON.
+const NATIVE_CONFIG_KEYS: [&str; 19] = [
+    "defaults.agent.adapter",
+    "defaults.agent.approval_policy",
+    "defaults.agent.max_turns",
+    "defaults.agent.prompt_mode",
+    "defaults.agent.stall_timeout_ms",
+    "defaults.agent.timeout_ms",
+    "defaults.agent.workspace_mode",
+    "defaults.task.max_attempts",
+    "defaults.task.priority",
+    "legacy.config",
+    "peer.listen",
+    "peer.name",
+    "project.description",
+    "project.name",
+    "prompt",
+    "run_cap",
+    "scheduling.poll_interval_ms",
+    "scheduling.retry_base_delay_ms",
+    "scheduling.retry_max_delay_ms",
+];
+
 #[test]
-fn confirmed_auto_agent_write_is_visible_to_the_native_observer_as_an_agent_and_a_preapproval_row()
-{
-    // Control for the two refusal tests below: the observer does see these rows
-    // when the owner confirms, so their absence there is not a blind spot.
+fn confirmed_auto_agent_write_stores_the_template_settings_agent_and_preapproval() {
+    // Issue 532, current contract (R70, R93, R133). The control for the two
+    // refusal tests below: the native observer sees every row a confirmed import
+    // owes, so their absence there is not a blind spot. Each expectation is
+    // derived from the synthetic source bytes and the contract, never read back
+    // from the importer's own report.
     let root = auto_agent_source(false);
+    let config = "project: {name: synthetic-owner-project}\nscheduling: {max_concurrent_agents: 2}\nextension_key: {preapproval: false}\n";
+    put(root.path(), "config.yml", config);
+    let agent_bytes = fs::read(root.path().join("source/.orchestry/agents/a.yml")).unwrap();
     let write = run(root.path(), &["--yes"], 0);
     assert_eq!(write["unfinished"], false);
-    let rows = destination_snapshot(&root.path().join("data")).1;
-    assert_eq!(rows["agents"].as_array().unwrap().len(), 1, "{rows}");
-    assert!(project_config_has(&rows, "preapproval"), "{rows}");
+    let root = root.path();
+
+    // Everything is one project's, and the completion left no unfinished marker.
+    assert_eq!(
+        native_query(
+            root,
+            "SELECT count(DISTINCT project_id) FROM (\
+             SELECT project_id FROM templates UNION ALL SELECT project_id FROM agents \
+             UNION ALL SELECT project_id FROM project_config \
+             UNION ALL SELECT project_id FROM import_manifest)"
+        ),
+        json!([[1]])
+    );
+    assert_eq!(
+        native_query(
+            root,
+            "SELECT count(*) FROM daemon_config WHERE key LIKE 'import:%'"
+        ),
+        json!([[0]])
+    );
+
+    // The one template: its name is the file name without ".md", its body is the
+    // file's exact bytes, and it is the first of its family.
+    assert_eq!(
+        native_query(
+            root,
+            "SELECT name, name_form, body, body_form, position, revision FROM templates"
+        ),
+        json!([["probe", 0, "synthetic template", 0, 1, 1]])
+    );
+
+    // The one agent keeps its identity, is the first of its family and keeps its
+    // own `auto` policy in its stored detail (its row's `config` column is the
+    // constant `{}`).
+    assert_eq!(
+        native_query(
+            root,
+            "SELECT id, name, adapter, role, status, position, revision FROM agents"
+        ),
+        json!([["a", "a", "shell", "r", "idle", 1, 1]])
+    );
+    let detail = native_query(
+        root,
+        "SELECT detail FROM entity_details WHERE family = 'agent' AND entity_key = 'a'",
+    );
+    let detail: Value = serde_json::from_str(detail[0][0].as_str().unwrap()).unwrap();
+    assert_eq!(detail["config"]["approval_policy"], "auto", "{detail}");
+
+    // Native settings: the keys the file sets are imported at their values, every
+    // other key at 1.0's default, the unknown key only inside the inert
+    // legacy.config object. `onboarding_completed` comes from the absent
+    // state.json (false) and `preapproval` from the confirmed auto agent (true):
+    // the extension key that says false cannot decide it.
+    let expected: BTreeMap<&str, &str> = BTreeMap::from([
+        ("defaults.agent.adapter", "\"claude\""),
+        ("defaults.agent.approval_policy", "\"auto\""),
+        ("defaults.agent.max_turns", "50"),
+        ("defaults.agent.prompt_mode", "\"normal\""),
+        ("defaults.agent.stall_timeout_ms", "600000"),
+        ("defaults.agent.timeout_ms", "3600000"),
+        ("defaults.agent.workspace_mode", "\"worktree\""),
+        ("defaults.task.max_attempts", "3"),
+        ("defaults.task.priority", "3"),
+        (
+            "legacy.config",
+            r#"{"extension_key":{"preapproval":false}}"#,
+        ),
+        ("onboarding_completed", "false"),
+        ("peer.listen", "null"),
+        ("peer.name", "null"),
+        ("preapproval", "true"),
+        ("project.description", "null"),
+        ("project.name", "\"synthetic-owner-project\""),
+        ("prompt", "null"),
+        ("run_cap", "2"),
+        ("scheduling.poll_interval_ms", "10000"),
+        ("scheduling.retry_base_delay_ms", "10000"),
+        ("scheduling.retry_max_delay_ms", "300000"),
+    ]);
+    let settings = native_query(root, "SELECT key, value FROM project_config");
+    let settings: BTreeMap<&str, &str> = settings
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| (row[0].as_str().unwrap(), row[1].as_str().unwrap()))
+        .collect();
+    assert_eq!(settings, expected);
+
+    // Manifest: each source entity is recorded under the hash of its own bytes;
+    // the absent state.json under the hash of no bytes. The derived preapproval
+    // and onboarding rows have no source file of their own.
+    let mut expected = vec![
+        json!(["agent", "a", sha256_hex(&agent_bytes)]),
+        json!(["state", "state.json", sha256_hex("")]),
+        json!(["template", "probe", sha256_hex("synthetic template")]),
+    ];
+    expected.extend(
+        NATIVE_CONFIG_KEYS
+            .iter()
+            .map(|key| json!(["config", key, sha256_hex(config)])),
+    );
+    expected.sort_by_key(|row| (row[0].to_string(), row[1].to_string()));
+    let mut actual = native_query(
+        root,
+        "SELECT entity, entity_id, source_sha256 FROM import_manifest \
+         WHERE entity IN ('agent','template','config','state')",
+    )
+    .as_array()
+    .unwrap()
+    .clone();
+    actual.sort_by_key(|row| (row[0].to_string(), row[1].to_string()));
+    assert_eq!(actual, expected);
 }
 
 #[test]
