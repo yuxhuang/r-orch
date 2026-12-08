@@ -139,6 +139,21 @@ const PRE_WRITE_MEMORY: &str =
 /// marked unfinished.
 const PRE_WRITE_RESIDUE: &str = "memory budget exhausted before any table or row write, but the new destination could not be removed; remove it before importing again";
 const POST_WRITE_MEMORY: &str = "memory budget exhausted after writes began; import unfinished; resume with a larger --memory-limit-bytes";
+/// The SQLite heap is fixed whatever `--memory-limit-bytes` says, so for that mechanism the
+/// advice to resume with a larger limit would send the owner round again. The figure is the
+/// real cap, pinned by a test.
+const POST_WRITE_SQLITE_HEAP: &str = "SQLite heap exhausted after writes began; import unfinished. The SQLite heap is at most 134217728 bytes whatever --memory-limit-bytes, so a larger limit helps only when the selected limit left the heap below that cap";
+/// E104: a Run's Task ID is too long for the fixed SQLite heap to hold the first write of its
+/// allocation keys. Refused before any write, in a dry run as in an import.
+const FIXED_HEAP_PRE_WRITE: &str = "SQLite heap cannot hold a Run's first Task-identity key write: observed is a lower bound on the bytes it needs (not a measurement), and the SQLite heap is fixed at 134217728 bytes whatever --memory-limit-bytes; nothing was changed";
+
+/// What a refusal after the first write says, by the mechanism that ran out.
+fn post_write_text(mechanism: Mechanism) -> &'static str {
+    match mechanism {
+        Mechanism::SqliteHeap => POST_WRITE_SQLITE_HEAP,
+        _ => POST_WRITE_MEMORY,
+    }
+}
 
 /// Exit 2, before the first destination write. After a write the refusal is an
 /// `EventFailure`, which leaves the import unfinished and resumable (R112).
@@ -203,7 +218,7 @@ fn refuse_memory(mut result: ImportOutcome, failure: MemoryFailure, phase: Phase
     }
     result.detail = match phase {
         Phase::PreWrite => PRE_WRITE_MEMORY,
-        Phase::PostWrite => POST_WRITE_MEMORY,
+        Phase::PostWrite => post_write_text(failure.mechanism),
     }
     .into();
     match phase {
@@ -1336,6 +1351,27 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
         result.unfinished = existing.is_some();
         return refuse_memory(result, failure, Phase::PreWrite);
     }
+    // E104: the last pre-write gate, after every ledger probe and before the dry-run return, so
+    // a dry run and an import reach it with the same facts. It reads the authenticated source
+    // alone and writes nothing: a Run whose Task ID is too long for the fixed SQLite heap could
+    // never commit its allocation keys, however large the selected limit. A retained
+    // destination stays as it was and stays unfinished. Nothing earlier can have latched a
+    // failure on the ledger, because each earlier failure returned.
+    if let Some(refusal) = prepared.fixed_heap_refusal() {
+        let failure = MemoryFailure {
+            limit: budget.limit().bytes(),
+            observed: Some(refusal.lower_bound),
+            mechanism: Mechanism::SqliteHeap,
+        };
+        result.unfinished = existing.is_some();
+        result.exit_code = 2;
+        result.detail = FIXED_HEAP_PRE_WRITE.into();
+        attach_refusal(
+            &mut result,
+            &MemoryRefusal::new(failure, Phase::PreWrite, &refusal.path),
+        );
+        return result;
+    }
     if request.dry_run {
         result.unfinished = false;
         result.exit_code = 0;
@@ -2168,7 +2204,7 @@ impl EventFailure {
                 let phase = phase_of(memory);
                 result.detail = match phase {
                     Phase::PreWrite => PRE_WRITE_MEMORY,
-                    Phase::PostWrite => POST_WRITE_MEMORY,
+                    Phase::PostWrite => post_write_text(failure.mechanism),
                 }
                 .into();
                 // Exit 2 before the first destination write, 1 (unfinished) after it.
@@ -3922,11 +3958,14 @@ mod native_tests {
                 assert_eq!(refusal["phase"], "post_write", "{what}");
                 assert_eq!(refusal["observed"].is_null(), observed_null, "{what}");
                 assert_eq!(refusal["limit"], MemoryLimit::DEFAULT.bytes(), "{what}");
-                assert!(
-                    result
-                        .detail
-                        .contains("resume with a larger --memory-limit-bytes")
-                );
+                // E104 D-A3': the fixed SQLite heap does not grow with the limit, so its
+                // refusal after a write does not advise one.
+                let expected = if mechanism == "sqlite_heap" {
+                    POST_WRITE_SQLITE_HEAP
+                } else {
+                    POST_WRITE_MEMORY
+                };
+                assert_eq!(result.detail, expected, "{what}");
                 // The generic text of the step is not what the user is told.
                 assert!(!result.detail.contains("did not confirm"), "{what}");
                 assert!(!source.join(".orch-project").exists(), "{what}");
@@ -5580,6 +5619,238 @@ mod native_tests {
         let refused = import_offline(request(), Arc::new(AtomicBool::new(false))).await;
         assert_eq!(refused.exit_code, 2, "{}", refused.detail);
         assert!(!source.join(".orch-project").exists());
+    }
+
+    // ---- E104: the fixed-heap Task-identity gate ----
+
+    /// The original E26 fixture's Task identity length, one past 12 MiB.
+    const LONG_TASK_BYTES: usize = 12_582_913;
+
+    /// One Run file whose Task ID has `task_bytes` bytes. Synthetic.
+    fn write_run(source: &Path, name: &str, id: &str, task_bytes: usize) {
+        std::fs::create_dir_all(source.join(".orchestry/runs")).unwrap();
+        std::fs::write(
+            source.join(format!(".orchestry/runs/{name}.json")),
+            serde_json::json!({
+                "id": id, "task_id": "x".repeat(task_bytes), "agent_id": "agent", "attempt": 1,
+                "status": "failed", "started_at": "2025-01-01T00:00:00.000Z",
+                "workspace_path": "/tmp/ws", "prompt": "p"
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+    fn is_fixed_heap_refusal(result: &ImportOutcome) -> bool {
+        result.detail == FIXED_HEAP_PRE_WRITE
+    }
+
+    #[tokio::test]
+    async fn a_task_id_beyond_the_fixed_heap_is_refused_before_any_write_in_both_modes() {
+        // E104 TV-1.
+        let root = tempfile::tempdir().unwrap();
+        let source = ledger_source(root.path(), 1);
+        write_run(&source, "run_long", "run_long", LONG_TASK_BYTES);
+        let before = std::fs::read(source.join(".orchestry/runs/run_long.json")).unwrap();
+        let mut reports = Vec::new();
+        for dry_run in [true, false] {
+            let result = run(ledger_request(root.path(), &source, None, dry_run, false)).await;
+            assert_eq!(result.exit_code, 2, "{dry_run}: {}", result.detail);
+            assert!(
+                is_fixed_heap_refusal(&result),
+                "{dry_run}: {}",
+                result.detail
+            );
+            assert!(!result.unfinished && result.imported == 0, "{dry_run}");
+            let refusal = refusal_of(&result);
+            assert_eq!(refusal["mechanism"], "sqlite_heap");
+            assert_eq!(refusal["phase"], "pre_write");
+            assert_eq!(refusal["limit"], MemoryLimit::DEFAULT.bytes());
+            assert_eq!(refusal["observed"], "138019129");
+            assert_eq!(refusal["path"], ".orchestry/runs/run_long.json");
+            assert!(!root.path().join("destination").exists(), "{dry_run}");
+            assert!(!source.join(".orch-project").exists(), "{dry_run}");
+            reports.push(result.report_json);
+        }
+        assert_eq!(
+            reports[0], reports[1],
+            "a dry run and an import report alike"
+        );
+        assert_eq!(
+            std::fs::read(source.join(".orchestry/runs/run_long.json")).unwrap(),
+            before
+        );
+        // The limit changes nothing: the heap is fixed whatever the selection.
+        let large = run(ledger_request(
+            root.path(),
+            &source,
+            Some("9223372036854775807"),
+            true,
+            false,
+        ))
+        .await;
+        assert!(is_fixed_heap_refusal(&large), "{}", large.detail);
+        assert_eq!(refusal_of(&large)["limit"], 9_223_372_036_854_775_807u64);
+    }
+
+    #[tokio::test]
+    async fn the_gate_names_the_first_offending_run_in_import_order() {
+        let root = tempfile::tempdir().unwrap();
+        let source = ledger_source(root.path(), 1);
+        // Listed in file-name order: the short Run first, then two offenders.
+        write_run(&source, "run_a1", "run_a1", 1_000);
+        write_run(&source, "run_b2", "run_b2", 12_237_332);
+        write_run(&source, "run_c3", "run_c3", 12_237_333);
+        let result = run(ledger_request(root.path(), &source, None, true, false)).await;
+        assert!(is_fixed_heap_refusal(&result), "{}", result.detail);
+        let refusal = refusal_of(&result);
+        assert_eq!(refusal["path"], ".orchestry/runs/run_b2.json");
+        assert_eq!(refusal["observed"], "134217738");
+    }
+
+    #[tokio::test]
+    async fn the_gate_refuses_a_retained_destination_and_leaves_it_as_it_was() {
+        // E104 TV-6 in kind (the nonempty prefix here comes from an event file, not from
+        // the old binary), and the policy that a source-only gate also refuses an
+        // out-of-policy retained destination.
+        let root = tempfile::tempdir().unwrap();
+        let source = ledger_source(root.path(), 3);
+        let dest = root.path().join("destination");
+        let first = unfinished_event_prefix(root.path(), &source, false).await;
+        assert_eq!(first.exit_code, 1, "{}", first.detail);
+        write_run(&source, "run_long", "run_long", LONG_TASK_BYTES);
+        let before = fingerprint(&dest);
+        // Both modes, and the write without --resume, which would otherwise be refused for
+        // lacking it: the gate comes first.
+        for (dry_run, resume) in [(true, true), (false, true), (false, false)] {
+            let result = run(ledger_request(root.path(), &source, None, dry_run, resume)).await;
+            let context = format!("dry {dry_run}, resume {resume}: {}", result.detail);
+            assert_eq!(result.exit_code, 2, "{context}");
+            assert!(is_fixed_heap_refusal(&result), "{context}");
+            assert!(result.unfinished, "{context}");
+            assert_eq!(result.imported, 0, "{context}");
+            assert_eq!(refusal_of(&result)["phase"], "pre_write", "{context}");
+            assert_eq!(fingerprint(&dest), before, "{context}");
+        }
+        // With the Run gone, the same prefix still resumes to completion.
+        std::fs::remove_file(source.join(".orchestry/runs/run_long.json")).unwrap();
+        let done = run(ledger_request(root.path(), &source, None, false, true)).await;
+        assert_eq!(done.exit_code, 0, "{}", done.detail);
+        assert!(!done.unfinished);
+    }
+
+    #[tokio::test]
+    async fn earlier_refusals_outrank_the_gate_and_later_ones_yield_to_it() {
+        // E104 TV-7, the pairs a fresh destination can reach.
+        let root = tempfile::tempdir().unwrap();
+        let source = ledger_source(root.path(), 1);
+        write_run(&source, "run_long", "run_long", LONG_TASK_BYTES);
+        // Outranks the gate: a ledger refusal of the storage workers (G10).
+        let dest = root.path().join("destination");
+        let workers = {
+            let _hook = staged(
+                dest.clone(),
+                leave_at("workers", storage_workers_charge() - 1),
+            );
+            run(ledger_request(root.path(), &source, None, false, false)).await
+        };
+        assert_eq!(workers.exit_code, 2, "{}", workers.detail);
+        assert_eq!(workers.detail, PRE_WRITE_MEMORY);
+        assert_eq!(refusal_of(&workers)["mechanism"], "fixed");
+        // Outranks the gate: a source refusal. A Run that is not its own file's ID.
+        write_run(&source, "run_liar", "run_other", 10);
+        let liar = run(ledger_request(root.path(), &source, None, true, false)).await;
+        assert_eq!(liar.exit_code, 2, "{}", liar.detail);
+        assert!(!is_fixed_heap_refusal(&liar), "{}", liar.detail);
+        assert!(!has_refusal(&liar));
+        std::fs::remove_file(source.join(".orchestry/runs/run_liar.json")).unwrap();
+        // Outranks the gate: a malformed member.
+        std::fs::write(source.join(".orchestry/runs/run_bad.json"), "{").unwrap();
+        let bad = run(ledger_request(root.path(), &source, None, true, false)).await;
+        assert_eq!(bad.exit_code, 2, "{}", bad.detail);
+        assert!(!is_fixed_heap_refusal(&bad), "{}", bad.detail);
+        std::fs::remove_file(source.join(".orchestry/runs/run_bad.json")).unwrap();
+        // Yields to the gate: the preapproval confirmation (G22) an `auto` agent needs.
+        std::fs::create_dir_all(source.join(".orchestry/agents")).unwrap();
+        std::fs::write(
+            source.join(".orchestry/agents/auto.yml"),
+            serde_json::json!({
+                "id": "auto", "name": "auto", "adapter": "shell",
+                "config": {"approval_policy": "auto"}, "status": "idle",
+                "stats": {"tasks_completed": 0, "tasks_failed": 0,
+                          "total_runs": 0, "total_runtime_ms": 0},
+                "capabilities": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let unconfirmed = run(ledger_request(root.path(), &source, None, false, false)).await;
+        assert_eq!(unconfirmed.exit_code, 2, "{}", unconfirmed.detail);
+        assert!(
+            is_fixed_heap_refusal(&unconfirmed),
+            "{}",
+            unconfirmed.detail
+        );
+        assert!(!dest.exists());
+    }
+
+    #[tokio::test]
+    async fn a_completed_import_replays_unchanged_whatever_the_source_gained() {
+        // E104 F-7: the completed-destination branch precedes all source preflight.
+        let root = tempfile::tempdir().unwrap();
+        let source = ledger_source(root.path(), 1);
+        let first = run(ledger_request(root.path(), &source, None, false, false)).await;
+        assert_eq!(first.exit_code, 0, "{}", first.detail);
+        write_run(&source, "run_long", "run_long", LONG_TASK_BYTES);
+        let again = run(ledger_request(root.path(), &source, None, false, false)).await;
+        assert!(!is_fixed_heap_refusal(&again), "{}", again.detail);
+        assert!(!has_refusal(&again));
+    }
+
+    #[test]
+    fn the_text_that_names_the_heap_names_the_heap_it_really_has() {
+        // E104 TV-12: the constants carry the figure the invocation's heap is held at.
+        let budget = Budget::new(MemoryLimit::DEFAULT);
+        let _memory = SqliteMemory::new(budget.clone()).unwrap();
+        let heap = budget.sqlite_heap(u64::MAX).unwrap();
+        assert_eq!(heap, 134_217_728);
+        for text in [FIXED_HEAP_PRE_WRITE, POST_WRITE_SQLITE_HEAP] {
+            assert!(text.contains(&heap.to_string()), "{text}");
+        }
+    }
+
+    #[test]
+    fn only_the_sqlite_heap_drops_the_advice_to_raise_the_limit_after_a_write() {
+        // E104 D-A3': other mechanisms keep today's text.
+        let failure = |mechanism| MemoryFailure {
+            limit: 1,
+            observed: Some(2),
+            mechanism,
+        };
+        for mechanism in [
+            Mechanism::Fixed,
+            Mechanism::Log,
+            Mechanism::Metadata,
+            Mechanism::Orch,
+        ] {
+            let result = refuse_memory(outcome(0, "x"), failure(mechanism), Phase::PostWrite);
+            assert_eq!(result.detail, POST_WRITE_MEMORY);
+            assert_eq!((result.exit_code, result.unfinished), (1, true));
+        }
+        let heap = refuse_memory(
+            outcome(0, "x"),
+            failure(Mechanism::SqliteHeap),
+            Phase::PostWrite,
+        );
+        assert_eq!(heap.detail, POST_WRITE_SQLITE_HEAP);
+        assert!(!heap.detail.contains("resume with a larger"));
+        assert_eq!((heap.exit_code, heap.unfinished), (1, true));
+        // Before a write the heap refusal keeps the ordinary text.
+        let before = refuse_memory(
+            outcome(0, "x"),
+            failure(Mechanism::SqliteHeap),
+            Phase::PreWrite,
+        );
+        assert_eq!(before.detail, PRE_WRITE_MEMORY);
     }
 }
 

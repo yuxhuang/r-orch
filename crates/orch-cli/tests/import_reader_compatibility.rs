@@ -937,6 +937,184 @@ fn issue_271_nested_opaque_comparison_survives_the_real_caller() {
     assert_completed_source(snapshot(&root.path().join("source")), &before);
 }
 
+// E104: a Run whose Task ID the fixed SQLite heap cannot hold is refused before any write,
+// in both modes and whatever the destination is. Synthetic IDs only.
+const E104_LONG_TASK: usize = 12_582_913;
+
+fn task_run(id: &str, task: &str) -> String {
+    json!({
+        "id": id, "task_id": task, "agent_id": "agent", "attempt": 1, "status": "failed",
+        "started_at": "2025-01-01T00:00:00.000Z", "workspace_path": "/tmp/ws", "prompt": "p"
+    })
+    .to_string()
+}
+
+fn assert_fixed_heap_refusal(value: &Value, unfinished: bool, path: &str, observed: &str) {
+    assert_eq!(value["exit_code"], 2, "{value}");
+    assert_eq!(value["unfinished"], unfinished, "{value}");
+    assert_eq!(value["imported"], 0, "{value}");
+    assert!(
+        value["detail"]
+            .as_str()
+            .unwrap()
+            .contains("SQLite heap cannot hold a Run's first Task-identity key write"),
+        "{value}"
+    );
+    let budget = &value["memory_budget"];
+    assert_eq!(budget["mechanism"], "sqlite_heap", "{value}");
+    assert_eq!(budget["phase"], "pre_write", "{value}");
+    assert_eq!(budget["limit"], 1_073_741_824u64, "{value}");
+    assert_eq!(budget["observed"], observed, "{value}");
+    assert_eq!(budget["path"], path, "{value}");
+}
+
+#[test]
+fn e104_a_long_task_id_is_refused_before_any_write_in_both_modes() {
+    let root = fixture();
+    put(
+        root.path(),
+        "runs/run_long.json",
+        task_run("run_long", &"x".repeat(E104_LONG_TASK)),
+    );
+    let report = refusal_parity(root.path(), false);
+    assert_eq!(report["counts"]["runs"], 1);
+    let dry = run(root.path(), &["--dry-run"], 2);
+    assert_fixed_heap_refusal(&dry, false, ".orchestry/runs/run_long.json", "138019129");
+    let written = run(root.path(), &[], 2);
+    assert_fixed_heap_refusal(
+        &written,
+        false,
+        ".orchestry/runs/run_long.json",
+        "138019129",
+    );
+    assert_eq!(dry["memory_budget"], written["memory_budget"]);
+    assert!(!root.path().join("data").exists());
+    assert!(!root.path().join("source/.orch-project").exists());
+}
+
+#[test]
+fn e104_a_long_task_id_is_refused_on_a_retained_destination_which_stays_as_it_was() {
+    let root = prepare(true);
+    put(
+        root.path(),
+        "runs/run_long.json",
+        task_run(
+            "run_long",
+            // The same length in bytes, in two-byte characters and one more byte.
+            &format!("{}x", "é".repeat(E104_LONG_TASK / 2)),
+        ),
+    );
+    let source = snapshot(&root.path().join("source"));
+    let destination = destination_snapshot(&root.path().join("data"));
+    for args in [&["--resume", "--dry-run"][..], &["--resume"][..], &[][..]] {
+        let value = run(root.path(), args, 2);
+        assert_fixed_heap_refusal(&value, true, ".orchestry/runs/run_long.json", "138019129");
+        assert_snapshot_eq(
+            snapshot(&root.path().join("source")),
+            &source,
+            "source",
+            args,
+        );
+        assert_destination_eq(
+            destination_snapshot(&root.path().join("data")),
+            &destination,
+            &root.path().join("data"),
+        );
+    }
+}
+
+#[test]
+fn e104_a_task_id_below_the_threshold_by_bytes_not_characters_is_not_refused() {
+    // 65,537 bytes in 32,769 characters and 65,536 bytes in 32,768: far below the threshold
+    // whichever unit is counted, and past and at the inline text limit of the key.
+    let root = fixture();
+    let long = format!("{}0", "é".repeat(32_768));
+    put(root.path(), "runs/run_a.json", task_run("run_a", &long));
+    put(
+        root.path(),
+        "runs/run_b.json",
+        task_run("run_b", &"é".repeat(32_768)),
+    );
+    let dry = run(root.path(), &["--dry-run"], 0);
+    assert_eq!(dry["preflight"]["counts"]["runs"], 2);
+    assert!(dry.get("memory_budget").is_none_or(Value::is_null), "{dry}");
+    let written = run(root.path(), &[], 0);
+    assert_eq!(written["imported"], FIXTURE_ROWS + 2);
+    // The keys the importer wrote are the names a later claim of the same Task derives:
+    // `claimed_run:<kind>:<form>:<hex of the UTF-8 bytes>`.
+    let (_, rows) = destination_snapshot(&root.path().join("data"));
+    let counters: Vec<&str> = rows["counters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|row| row[1].as_str())
+        .collect();
+    let hex = |text: &str| text.bytes().map(|b| format!("{b:02x}")).collect::<String>();
+    for (form, task) in [(1, long.as_str()), (0, &*"é".repeat(32_768))] {
+        for kind in ["run_no", "attempt_no"] {
+            let name = format!("claimed_run:{kind}:{form}:{}", hex(task));
+            assert!(counters.contains(&name.as_str()), "{kind} form {form}");
+        }
+    }
+}
+
+// The gray zone between what the gate admits and what is proved to fail: the gate admits
+// it, and the outcome is either a complete import or the heap refusal after writes began,
+// with no committed row of that Run and the text that says a larger limit does not help.
+#[test]
+#[ignore = "bounded E104 gray-zone write of a 10 MB Task ID; run explicitly on Linux"]
+fn e104_a_task_id_in_the_gray_zone_is_admitted_by_the_gate() {
+    let root = fixture();
+    put(
+        root.path(),
+        "runs/run_gray.json",
+        task_run("run_gray", &"x".repeat(10_000_000)),
+    );
+    let dry = run(root.path(), &["--dry-run"], 0);
+    assert_eq!(dry["preflight"]["counts"]["runs"], 1);
+    let output = Command::new(env!("CARGO_BIN_EXE_orch"))
+        .env_clear()
+        .env("HOME", root.path().join("home"))
+        .env("TMPDIR", root.path())
+        .env("XDG_CONFIG_HOME", root.path().join("xdg"))
+        .env("XDG_CACHE_HOME", root.path().join("xdg"))
+        .env("XDG_RUNTIME_DIR", root.path().join("run"))
+        .env(
+            "ORCHESTRY_GLOBAL_CONFIG_PATH",
+            root.path().join("global.yml"),
+        )
+        .env("ORCH_DATA_HOME", root.path().join("data"))
+        .env("ORCH_SOCKET", root.path().join("socket"))
+        .current_dir(root.path())
+        .args(["--json", "import", "--from"])
+        .arg(root.path().join("source"))
+        .output()
+        .unwrap();
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    match output.status.code() {
+        Some(0) => assert_eq!(value["imported"], FIXTURE_ROWS + 1, "{value}"),
+        Some(1) => {
+            assert_eq!(
+                value["memory_budget"]["mechanism"], "sqlite_heap",
+                "{value}"
+            );
+            assert_eq!(value["memory_budget"]["phase"], "post_write", "{value}");
+            assert_eq!(value["unfinished"], true, "{value}");
+            assert!(
+                value["detail"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("SQLite heap exhausted after writes began"),
+                "{value}"
+            );
+            let (_, rows) = destination_snapshot(&root.path().join("data"));
+            let runs = rows["runs"].as_array().map_or(0, Vec::len);
+            assert_eq!(runs, 0, "no committed row of the Run: {rows}");
+        }
+        other => panic!("{other:?}: {value}"),
+    }
+}
+
 // Only the computed destination's exact WAL/SHM may undergo SQLite housekeeping.
 // Read every table in one transaction, including committed WAL rows. Keep the
 // ordinary file snapshot intact until comparison so directory changes are

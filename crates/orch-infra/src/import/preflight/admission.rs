@@ -625,3 +625,82 @@ pub(super) fn attachment_row(
         .checked_add(size_of::<crate::import::ImportAttachment>() as u64)?
         .checked_add(block(admitted))
 }
+
+/// The SQLite heap cap the import runs under whatever `--memory-limit-bytes` says. The
+/// real cap is private to `crate::sqlite`, which this module cannot name, so a test next
+/// to the native allocation keys pins this copy to it.
+pub(crate) const SQLITE_HEAP_BYTES: u64 = 128 * 1024 * 1024;
+
+/// The most a page-sized cell can leave on the first page of a chain: the legal local
+/// payload of one cell (premise iii of Theorem I′, E104 design v2 §5.1). Six overflow
+/// chains each keep their first page's worth outside the accounted pinned pages.
+const CHAIN_LOCAL_PAYLOAD: u128 = 65_501;
+const FRESH_KEY_CHAINS: u128 = 6;
+const FRESH_KEY_SLACK: u128 = FRESH_KEY_CHAINS * CHAIN_LOCAL_PAYLOAD;
+
+/// Byte length of the `claimed_run:<kind>:<form>:<hex>` name of a Task of `task_bytes` bytes. It
+/// mirrors `NativeSql::allocation_key_len`, which a test next to the key itself checks
+/// against the real key, and builds nothing.
+fn allocation_key_len(task_bytes: u64, kind: &str) -> u128 {
+    15 + kind.len() as u128 + 2 * u128::from(task_bytes)
+}
+
+/// E104 (Theorem I′, tier T0): a lower bound on the accounted SQLite heap that the first
+/// transaction of a Run whose Task has `task_bytes` UTF-8 bytes needs, when none of the
+/// Task's keys exist yet. That transaction holds six key copies (two names for each of
+/// the `run_no` and `attempt_no` counters, the epoch key) plus the live record, so the
+/// bound is `11L + 92` less the six chains' local payload. It is `Some` only when the bound
+/// exceeds the fixed heap, and then it is the figure to report. The test is made by
+/// addition alone, in `u128`, so every `u64` input is total: a tiny Task cannot wrap, and a
+/// huge one saturates the diagnostic at `u64::MAX`.
+pub(crate) fn fresh_key_heap_refusal(task_bytes: u64) -> Option<u64> {
+    let copies = 2
+        * (allocation_key_len(task_bytes, "run_no")
+            + allocation_key_len(task_bytes, "attempt_no")
+            + u128::from(task_bytes))
+        + u128::from(task_bytes);
+    (copies > u128::from(SQLITE_HEAP_BYTES) + FRESH_KEY_SLACK)
+        .then(|| u64::try_from(copies - FRESH_KEY_SLACK).unwrap_or(u64::MAX))
+}
+
+#[cfg(test)]
+mod fresh_key_heap_tests {
+    use super::*;
+
+    #[test]
+    fn the_threshold_is_exact_on_both_sides() {
+        // E104 TV-2.
+        assert_eq!(fresh_key_heap_refusal(12_237_331), None);
+        assert_eq!(fresh_key_heap_refusal(12_237_332), Some(134_217_738));
+        // E104 TV-1: the original fixture's Task of 12,582,913 bytes.
+        assert_eq!(fresh_key_heap_refusal(12_582_913), Some(138_019_129));
+    }
+
+    #[test]
+    fn a_tiny_task_neither_wraps_nor_panics() {
+        // E104 TV-3: the bound crosses zero at 35,719; none of these is refused.
+        for bytes in [0, 1, 255, 35_719, 35_720, 65_536, 65_537] {
+            assert_eq!(fresh_key_heap_refusal(bytes), None, "{bytes}");
+        }
+    }
+
+    #[test]
+    fn a_huge_length_saturates_the_diagnostic() {
+        // E104 TV-4: no string of that length exists anywhere in this test.
+        assert_eq!(fresh_key_heap_refusal(u64::MAX), Some(u64::MAX));
+        assert_eq!(fresh_key_heap_refusal(u64::MAX / 2), Some(u64::MAX));
+        let edge = u64::MAX / 11;
+        assert!(fresh_key_heap_refusal(edge).is_some());
+    }
+
+    #[test]
+    fn the_bound_never_decreases_with_the_length() {
+        let mut last = 0;
+        for bytes in (12_237_332..12_237_400).chain([13_000_000, 100_000_000]) {
+            let now = fresh_key_heap_refusal(bytes).expect("refused above the threshold");
+            assert!(now > last, "{bytes}");
+            assert!(now > SQLITE_HEAP_BYTES);
+            last = now;
+        }
+    }
+}

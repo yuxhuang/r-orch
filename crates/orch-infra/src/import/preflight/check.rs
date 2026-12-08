@@ -34,6 +34,9 @@ struct CheckedDocument {
     task_file: Option<super::TaskFile>,
     json_row: Option<(u64, u64)>,
     bytes: u64,
+    /// The decoded UTF-8 byte length of a Run's Task ID. It exists only on a document
+    /// that decoded, matched its own ID and kept its hash, so a refused Run never has it.
+    task_bytes: Option<u64>,
 }
 
 /// "Import bounds": an attachment and a template.
@@ -1081,6 +1084,7 @@ impl Check<'_> {
                                         task_file: value.task_file,
                                         json_row: value.json_row,
                                         checked_bytes: value.bytes,
+                                        task_bytes: value.task_bytes,
                                     });
                                 }
                             }
@@ -1101,6 +1105,7 @@ impl Check<'_> {
                             task_file: value.task_file,
                             json_row: value.json_row,
                             checked_bytes: value.bytes,
+                            task_bytes: value.task_bytes,
                         });
                     }
                 }
@@ -1182,6 +1187,7 @@ impl Check<'_> {
         let mut agent_policy = None;
         let len = bytes.len() as u64;
         let mut json_row = None;
+        let mut task_bytes = None;
         let (own, value, nodes, view) = if yaml {
             // The structural pass says how large the tree will be; what the decode, the
             // JSON copy, its text and the typed value hold together is admitted from that
@@ -1334,6 +1340,7 @@ impl Check<'_> {
                     Ok((run, discarded)) => {
                         self.storage_admission.observe_run(&run, &self.options.budget)
                             .map_err(PreflightError::Memory)?;
+                        task_bytes = Some(run.task_id.len() as u64);
                         if discarded {
                             self.note(path, "legacy_run_process_start", None,
                                 "ignored legacy-unknown process_start; source identity grants no process authority");
@@ -1388,6 +1395,7 @@ impl Check<'_> {
             task_file,
             json_row,
             bytes: len,
+            task_bytes,
         }))
     }
 

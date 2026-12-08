@@ -29,6 +29,10 @@
 //! - the offline facade retains these guards through native batches and completion;
 //!   final integrated #146/#192 qualification remains a separate obligation.
 mod admission;
+/// The fixed-heap figures, for the test beside the native allocation keys that pins them to the
+/// real cap and the real key lengths (`sqlite::agent_team_run`).
+#[cfg(test)]
+pub(crate) use admission::{SQLITE_HEAP_BYTES, fresh_key_heap_refusal};
 mod check;
 mod inflight;
 mod names;
@@ -175,6 +179,20 @@ struct NativeSource {
     /// Frozen from the checked bytes; decode verifies their hash before using the shape.
     json_row: Option<(u64, u64)>,
     checked_bytes: u64,
+    /// A Run's decoded Task ID length in UTF-8 bytes, from the authenticated check.
+    task_bytes: Option<u64>,
+}
+
+/// The Run that [`PreparedImport::fixed_heap_refusal`] names. `lower_bound` is a proved lower
+/// bound on the accounted SQLite heap that the Run's first allocation-key write needs, not a
+/// measurement; it exceeds the fixed heap, which no memory limit raises.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FixedHeapRefusal {
+    /// Relative to `.orchestry/`. Run stems are IDs, so this is short and plain.
+    pub path: String,
+    /// The Task ID's decoded UTF-8 byte length.
+    pub task_bytes: u64,
+    pub lower_bound: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -676,6 +694,36 @@ impl PreparedImport {
         self.config_hash
             .clone()
             .unwrap_or_else(|| format!("{:x}", Sha256::digest(b"missing config.yml")))
+    }
+
+    /// E104: the first accepted Run, in import order, whose Task ID is too long for the
+    /// SQLite heap to hold the first write of its three allocation keys (see
+    /// [`FixedHeapRefusal`]). It reads no source, writes nothing and reserves nothing; the
+    /// answer depends on the authenticated source alone, so a dry run and an import agree
+    /// and a destination, fresh or retained, cannot change it.
+    pub fn fixed_heap_refusal(&self) -> Option<FixedHeapRefusal> {
+        self.native
+            .iter()
+            .filter(|input| input.store == "runs")
+            .filter_map(|input| {
+                let task_bytes = input.task_bytes?;
+                let lower_bound = admission::fresh_key_heap_refusal(task_bytes)?;
+                // Import order is the planner's own numbering of the accepted Runs.
+                let position = input
+                    .run
+                    .as_ref()
+                    .map_or(input.position, |planned| planned.metadata.position);
+                Some((
+                    position,
+                    FixedHeapRefusal {
+                        path: format!("runs/{}", input.name.to_string_lossy()),
+                        task_bytes,
+                        lower_bound,
+                    },
+                ))
+            })
+            .min_by_key(|(position, _)| *position)
+            .map(|(_, refusal)| refusal)
     }
 
     pub fn row_count(&self) -> usize {
