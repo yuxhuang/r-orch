@@ -252,7 +252,24 @@ pub(crate) fn verify_transaction(
     verify_transaction_with_window(tx, root, project, budget, None)
 }
 
+/// A SQLite out-of-memory refusal anywhere in the checks is latched on `budget`
+/// here, once, so the final transaction and the locked snapshot classify it
+/// alike whatever the caller does with the returned error.
 pub(crate) fn verify_transaction_with_window(
+    tx: &rusqlite::Transaction<'_>,
+    root: &crate::data_dir::confined::ConfinedDir,
+    project: &str,
+    budget: &super::memory::Budget,
+    window: Option<&crate::sqlite::ImportReadLease<'_>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let result = verify_transaction_checks(tx, root, project, budget, window);
+    if let Err(error) = &result {
+        crate::sqlite::import_integrity::observe_memory(budget, error.as_ref());
+    }
+    result
+}
+
+fn verify_transaction_checks(
     tx: &rusqlite::Transaction<'_>,
     root: &crate::data_dir::confined::ConfinedDir,
     project: &str,
@@ -605,15 +622,7 @@ fn read_snapshot(
             _shm: shm,
         })
         .map_err(|error| {
-            let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(error.as_ref());
-            while let Some(current) = cause {
-                if let Some(sql) = current.downcast_ref::<rusqlite::Error>()
-                    && sql.sqlite_error_code() == Some(rusqlite::ErrorCode::OutOfMemory)
-                {
-                    budget.opaque_heap_failure();
-                }
-                cause = current.source();
-            }
+            crate::sqlite::import_integrity::observe_memory(budget, error.as_ref());
             match error.downcast_ref::<Refusal>() {
                 Some(refusal) => refusal.to_string(),
                 None if integrity => Refusal::Integrity.to_string(),
@@ -1022,5 +1031,83 @@ mod snapshot_admission_tests {
         }
         drop(fixed);
         assert_eq!(budget.remaining().unwrap(), before);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod classification_tests {
+    //! A SQLite out-of-memory refusal is a memory failure on the invocation's
+    //! ledger, in the final transaction as in the locked snapshot; any other
+    //! validation refusal is ordinary and latches nothing. Either refuses with
+    //! content-free text. Synthetic data only.
+    use super::*;
+    use crate::import::memory::{Budget, Mechanism};
+
+    /// The two NOMEM checks. SQLite's heap cap is process-wide and only lowers,
+    /// so the one fresh child that already probes it
+    /// (`import_integrity::tests::sqlite_heap_refusals_survive_transparent_native_error_wrappers`)
+    /// runs this last; calling it anywhere else would starve the whole suite.
+    pub(crate) fn sqlite_nomem_is_a_memory_failure_at_both_sites() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let root = crate::data_dir::confined::ConfinedDir::open(dir.path()).unwrap();
+        {
+            let conn = rusqlite::Connection::open(dir.path().join("orch.db")).unwrap();
+            conn.execute_batch("CREATE TABLE t(a); INSERT INTO t VALUES('secret-stored-value');")
+                .unwrap();
+        }
+        let mut conn = rusqlite::Connection::open(dir.path().join("p.db")).unwrap();
+        conn.execute_batch("CREATE TABLE t(a); INSERT INTO t VALUES(1);")
+            .unwrap();
+        let tx = conn.transaction().unwrap();
+        tx.pragma_update(None, "hard_heap_limit", 1i64).unwrap();
+
+        // Final transaction: the caller discards the error, so the ledger is
+        // where the classification must already be.
+        let budget = Budget::new(Default::default());
+        let error = verify_transaction(&tx, &root, "synthetic", &budget).unwrap_err();
+        assert_eq!(
+            budget.failure().map(|failure| failure.mechanism),
+            Some(Mechanism::SqliteHeap)
+        );
+        assert!(error.downcast_ref::<Refusal>().is_none());
+
+        // Locked snapshot: classified the same way, with the fixed refusal text.
+        let budget = Budget::new(Default::default());
+        let reason = match verify_completion(dir.path(), "synthetic", &budget) {
+            Ok(_) => panic!("a starved snapshot must refuse"),
+            Err(reason) => reason,
+        };
+        assert_eq!(
+            budget.failure().map(|failure| failure.mechanism),
+            Some(Mechanism::SqliteHeap)
+        );
+        assert!(!reason.contains("secret-stored-value"), "{reason}");
+    }
+
+    #[test]
+    fn ordinary_validation_refusal_is_not_a_memory_failure_and_is_content_free() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::data_dir::confined::ConfinedDir::open(dir.path()).unwrap();
+        let mut conn = rusqlite::Connection::open(dir.path().join("p.db")).unwrap();
+        // A dangling foreign key carrying a recognisable stored value.
+        conn.execute_batch(
+            "PRAGMA foreign_keys = OFF; \
+             CREATE TABLE parent(id PRIMARY KEY); \
+             CREATE TABLE child(p REFERENCES parent(id)); \
+             INSERT INTO child VALUES('secret-stored-value');",
+        )
+        .unwrap();
+        let tx = conn.transaction().unwrap();
+        let budget = Budget::new(Default::default());
+        let error = verify_transaction(&tx, &root, "synthetic", &budget).unwrap_err();
+        assert_eq!(budget.failure(), None);
+        assert!(matches!(
+            error.downcast_ref::<Refusal>(),
+            Some(Refusal::Integrity)
+        ));
+        assert!(!error.to_string().contains("secret-stored-value"));
+        assert!(!format!("{error:?}").contains("secret-stored-value"));
     }
 }

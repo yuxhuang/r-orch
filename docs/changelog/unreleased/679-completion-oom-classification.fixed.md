@@ -1,0 +1,1 @@
+A SQLite out-of-memory error while an import validates its final transaction is now reported as a memory refusal, as it already was in the completion snapshot check, instead of as an ordinary integrity failure. Either way nothing is committed or published, and a refusal still carries no stored content.
