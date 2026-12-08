@@ -4,7 +4,7 @@ use orch_infra::data_dir::confined::{ConfinedDir, ConfinedError};
 use orch_infra::data_dir::{DataDir, Holder, ImportGuard, LockKind, paths};
 use orch_infra::import::memory::{Budget, Mechanism, MemoryFailure, MemoryLimit, Phase};
 use orch_infra::import::{ImportBatch, preflight};
-use orch_infra::sqlite::{SqliteStorage, StorageOptions, WriteOutcome};
+use orch_infra::sqlite::{SqliteError, SqliteStorage, StorageOptions, WriteOutcome};
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
@@ -336,12 +336,59 @@ fn ensure_data_home(path: &Path, wrote: &mut bool) -> Result<ConfinedDir, ()> {
     }
 }
 
-fn disk_floor(data: &DataDir) -> Result<(), ()> {
-    let space = orch_infra::sqlite::migrations::DiskSpace::read(data).map_err(|_| ())?;
+/// Why the free-space check refused: the size could not be read, or it is under
+/// the floor. Callers that only need the refusal use `is_err()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FloorRefusal {
+    Unreadable,
+    Below,
+}
+
+fn disk_floor(data: &DataDir) -> Result<(), FloorRefusal> {
+    let space = orch_infra::sqlite::migrations::DiskSpace::read(data)
+        .map_err(|_| FloorRefusal::Unreadable)?;
     if space.available < (5 * 1024 * 1024 * 1024).max(space.total / 20) {
-        return Err(());
+        return Err(FloorRefusal::Below);
     }
     Ok(())
+}
+
+/// The stage at which opening the native writer stopped. A fixed set of categories:
+/// the detail names the stage and the kind of refusal, never an error text, a path
+/// or a value, so it is safe to print and to compare.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartupStop {
+    FloorBelow,
+    FloorUnreadable,
+    /// Another connection was attached to the destination for the whole
+    /// retry window of a startup statement.
+    DatabaseBusy,
+    /// Any other error from the open, the configuration or the migration.
+    OpenFailed,
+    /// The blocking worker did not return.
+    WorkerFailed,
+}
+
+impl StartupStop {
+    fn of_open(error: &SqliteError) -> Self {
+        match error {
+            SqliteError::DiskFloor { .. } => Self::FloorBelow,
+            error if error.is_busy() => Self::DatabaseBusy,
+            _ => Self::OpenFailed,
+        }
+    }
+
+    fn detail(self) -> &'static str {
+        match self {
+            Self::FloorBelow => "cannot start native writer: free disk space is below the floor",
+            Self::FloorUnreadable => "cannot start native writer: free disk space cannot be read",
+            Self::DatabaseBusy => {
+                "cannot start native writer: the database stayed busy; another connection is attached"
+            }
+            Self::OpenFailed => "cannot start native writer: the database did not open",
+            Self::WorkerFailed => "cannot start native writer: the startup worker failed",
+        }
+    }
 }
 
 async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutcome {
@@ -773,14 +820,22 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
     result.unfinished = true;
     let owned = data.clone();
     let storage = match tokio::task::spawn_blocking(move || {
-        disk_floor(&owned)?;
-        SqliteStorage::open(owned, StorageOptions::default()).map_err(|_| ())
+        disk_floor(&owned).map_err(|refusal| match refusal {
+            FloorRefusal::Below => StartupStop::FloorBelow,
+            FloorRefusal::Unreadable => StartupStop::FloorUnreadable,
+        })?;
+        SqliteStorage::open(owned, StorageOptions::default())
+            .map_err(|error| StartupStop::of_open(&error))
     })
     .await
     {
         Ok(Ok(storage)) => storage,
-        _ => {
-            result.detail = "cannot open native writer or disk is below floor".into();
+        Ok(Err(stop)) => {
+            result.detail = stop.detail().into();
+            return result;
+        }
+        Err(_) => {
+            result.detail = StartupStop::WorkerFailed.detail().into();
             return result;
         }
     };
@@ -1431,10 +1486,20 @@ mod native_tests {
         }
     }
 
+    /// The one place a test starts the system python3: an isolated interpreter with
+    /// an emptied environment, working on a synthetic SQLite fixture.
+    fn python(home: &Path, script: &str) -> std::process::Command {
+        let mut command = std::process::Command::new("/usr/bin/python3");
+        command
+            .env_clear()
+            .env("HOME", home)
+            .env("TMPDIR", home)
+            .args(["-I", "-c", script]);
+        command
+    }
+
     fn change_projection(destination: &Path, title: &str) {
-        let output=std::process::Command::new("/usr/bin/python3").env_clear()
-            .env("HOME",destination.parent().unwrap()).env("TMPDIR",destination.parent().unwrap())
-            .args(["-I","-c","import sqlite3,sys;c=sqlite3.connect(sys.argv[1]);c.execute('UPDATE tasks SET title=?',(sys.argv[2],));c.commit();assert c.execute('PRAGMA quick_check').fetchall()==[('ok',)];c.close()"])
+        let output = python(destination.parent().unwrap(), "import sqlite3,sys;c=sqlite3.connect(sys.argv[1]);c.execute('UPDATE tasks SET title=?',(sys.argv[2],));c.commit();assert c.execute('PRAGMA quick_check').fetchall()==[('ok',)];c.close()")
             .arg(destination.join("orch.db")).arg(title).output().unwrap();
         assert!(output.status.success(), "{output:?}");
     }
@@ -2170,6 +2235,37 @@ mod native_tests {
             assert!(pair[1].2 <= 2 * pair[0].2 + 64);
             assert!(pair[1].3 <= 2 * pair[0].3 + 1024);
             assert_eq!((pair[0].5, pair[0].6), (pair[1].5, pair[1].6));
+        }
+    }
+
+    #[test]
+    fn every_startup_stage_has_its_own_fixed_detail() {
+        let floor = SqliteError::DiskFloor {
+            available: 1,
+            required: 2,
+        };
+        let stages = [
+            StartupStop::of_open(&floor),
+            StartupStop::FloorUnreadable,
+            StartupStop::of_open(&SqliteError::Overloaded),
+            StartupStop::WorkerFailed,
+        ];
+        assert_eq!(stages[0], StartupStop::FloorBelow);
+        assert_eq!(stages[2], StartupStop::OpenFailed);
+        let mut details: Vec<&str> = [StartupStop::DatabaseBusy]
+            .into_iter()
+            .chain(stages)
+            .map(StartupStop::detail)
+            .collect();
+        details.sort();
+        details.dedup();
+        assert_eq!(details.len(), 5, "{details:?}");
+        for detail in details {
+            assert!(
+                detail.starts_with("cannot start native writer: "),
+                "{detail}"
+            );
+            assert!(!detail.contains(['/', '\\']) && !detail.chars().any(|c| c.is_ascii_digit()));
         }
     }
 
