@@ -817,6 +817,25 @@ fn sqlite_memory(
     }
 }
 
+async fn validate_native_source(
+    prepared: &Arc<preflight::PreparedImport>,
+    storage: &SqliteStorage,
+    task_session: &mut orch_infra::sqlite::ImportTaskSession,
+    cancel: &Arc<AtomicBool>,
+) -> Result<(), &'static str> {
+    if cancelled(cancel) {
+        return Err("source changed or load cancelled during resume validation; import unfinished");
+    }
+    let checked = storage
+        .validate_import_source_in_session(task_session, prepared.clone())
+        .await;
+    if !matches!(checked, Ok(ref attempt) if attempt.outcome == WriteOutcome::Committed && attempt.result.is_ok())
+    {
+        return Err("native payload check refused resume; import unfinished");
+    }
+    Ok(())
+}
+
 async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutcome {
     if std::env::var_os("ORCH_TASK_ID").is_some() || std::env::var_os("ORCH_AGENT_ID").is_some() {
         return outcome(2, "import is an owner-only offline operation");
@@ -1693,54 +1712,11 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
         )
         .await;
     }
-    // Validate every retained payload before admitting any newly added source row.
-    // Each load remains bounded and the source guards survive every awaited receipt.
     let _held = stage(&dest, "validation", &budget);
-    for index in 0..prepared.row_count() {
-        let input = prepared.clone();
-        let row = match tokio::task::spawn_blocking(move || input.load_row(index)).await {
-            Ok(Ok(row)) if !cancelled(&cancel) => row,
-            _ => {
-                result.detail =
-                    "source changed or load cancelled during resume validation; import unfinished"
-                        .into();
-                break;
-            }
-        };
-        let recovered = state_plan
-            .group_for(&row.entity)
-            .is_some_and(|group| group < state_status.0)
-            && state_plan.target(&row.entity) != row.entity;
-        let checked = if recovered {
-            storage
-                .validate_recovered_import_row(
-                    caller.clone(),
-                    source.to_string_lossy().into_owned(),
-                    state_plan.clone(),
-                    row,
-                )
-                .await
-        } else if matches!(row.entity, orch_core::store::Entity::Task(_)) {
-            storage
-                .stage_import_task_in_session(&mut task_session, row, true)
-                .await
-                .map(|(attempt, _)| attempt)
-        } else {
-            storage
-                .validate_import_batch(
-                    caller.clone(),
-                    ImportBatch {
-                        source: source.to_string_lossy().into_owned(),
-                        rows: vec![row],
-                    },
-                )
-                .await
-        };
-        if !matches!(checked, Ok(ref attempt) if attempt.outcome == WriteOutcome::Committed && attempt.result.is_ok())
-        {
-            result.detail = "native payload check refused resume; import unfinished".into();
-            break;
-        }
+    if let Err(detail) =
+        validate_native_source(&prepared, &storage, &mut task_session, &cancel).await
+    {
+        result.detail = detail.into();
     }
     if !result.detail.is_empty() {
         let closed = storage.close().await.is_ok();
@@ -1966,6 +1942,35 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
         for index in 0..prepared.attachment_count() {
             if let Err(detail) =
                 import_attachment(&prepared, &storage, &caller, &data, &cancel, index, false).await
+            {
+                result.detail = detail;
+                break;
+            }
+        }
+    }
+    // Final fixed point: compare every retained native value to authenticated
+    // source/target values again. A coherent but persistent payload change must
+    // not pass merely because SQLite and its projections agree with each other.
+    if result.detail.is_empty()
+        && let Err(detail) =
+            validate_native_source(&prepared, &storage, &mut task_session, &cancel).await
+    {
+        result.detail = detail.into();
+    }
+    if result.detail.is_empty() {
+        for index in 0..prepared.event_file_count() {
+            if let Err(failure) =
+                import_event_file(&prepared, &storage, &caller, &data, &cancel, index, true).await
+            {
+                failure.apply(&mut result, &memory);
+                break;
+            }
+        }
+    }
+    if result.detail.is_empty() {
+        for index in 0..prepared.attachment_count() {
+            if let Err(detail) =
+                import_attachment(&prepared, &storage, &caller, &data, &cancel, index, true).await
             {
                 result.detail = detail;
                 break;
@@ -4252,10 +4257,58 @@ mod native_tests {
         behind
     }
 
+    fn migration_connection_charge() -> u64 {
+        use orch_infra::sqlite::{ConnectionRole, Synchronous, open_connection_with_memory};
+
+        // Migration opens one writer-role connection before any readers or final
+        // writer exist. Measure that connection on a separate selected ledger,
+        // rather than granting the later storage's retained caches as allowance.
+        let root = tempfile::tempdir().unwrap();
+        let budget = Budget::new(MemoryLimit::DEFAULT);
+        let memory = SqliteMemory::new(budget.clone()).unwrap();
+        let identity = budget.reserve(Mechanism::Orch, 1).unwrap();
+        assert!(identity.belongs_to(memory.budget()));
+        drop(identity);
+        let holder = Holder {
+            kind: LockKind::Import,
+            pid: std::process::id(),
+            started_at: "synthetic".into(),
+            binary_version: "test".into(),
+            executable: "orch import".into(),
+        };
+        let data = DataDir::acquire(&root.path().join("calibration"), &holder).unwrap();
+        let before = budget.remaining().unwrap();
+        let conn = open_connection_with_memory(
+            &data,
+            ConnectionRole::Writer,
+            Synchronous::Normal,
+            &memory,
+        )
+        .unwrap();
+        let live = budget.remaining().unwrap();
+        let behind = before - live;
+        assert!(
+            behind > 0,
+            "the migration connection is charged to the ledger"
+        );
+        assert_eq!(memory.budget().remaining().unwrap(), live);
+        drop(conn);
+        let released = budget.remaining().unwrap();
+        assert_eq!(
+            released, before,
+            "dropping the connection releases its charge"
+        );
+        eprintln!(
+            "migration connection calibration: before={before} live={live} charge={behind} released={released}"
+        );
+
+        behind
+    }
+
     #[tokio::test]
     async fn a_refused_migration_working_set_is_pre_write_exit_2_and_leaves_a_fresh_destination_absent()
      {
-        let behind = startup_behind().await;
+        let behind = migration_connection_charge();
         // Below the migration's own deterministic working set (it is at least 160 KiB).
         for slack in [1, 100_000] {
             let root = tempfile::tempdir().unwrap();
@@ -4294,7 +4347,7 @@ mod native_tests {
 
     #[tokio::test]
     async fn a_refused_fresh_start_removes_the_data_home_it_made_and_keeps_what_it_did_not() {
-        let behind = startup_behind().await;
+        let behind = migration_connection_charge();
         for pre_existing in [false, true] {
             let root = tempfile::tempdir().unwrap();
             let source = ledger_source(root.path(), 1);

@@ -3,6 +3,7 @@
 //! shared memory ledger, checked before a write transaction begins and again
 //! before each COMMIT attempt.
 use super::{Result, SqliteError};
+use crate::sqlite::statement_cache::CompiledQuery as _;
 use rusqlite::Connection;
 pub(super) const HEAP: u64 = 128 * 1024 * 1024;
 pub(super) const ALLOWANCE: u64 = 192 * 1024 * 1024;
@@ -40,7 +41,7 @@ pub(super) fn admit(
     if fits(before) {
         return Ok(());
     }
-    let checkpoint = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+    let checkpoint = conn.compiled_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
         Ok((
             r.get::<_, i64>(0)?,
             r.get::<_, i64>(1)?,
@@ -58,14 +59,14 @@ pub(super) fn admit(
 }
 
 fn reservation(conn: &Connection) -> Result<u64> {
-    let spill: i64 = conn.pragma_query_value(None, "cache_spill", |r| r.get(0))?;
-    let heap: i64 = conn.pragma_query_value(None, "hard_heap_limit", |r| r.get(0))?;
-    let page: u32 = conn.pragma_query_value(None, "page_size", |r| r.get(0))?;
+    let spill: i64 = conn.compiled_row("PRAGMA cache_spill", [], |r| r.get(0))?;
+    let heap: i64 = conn.compiled_row("PRAGMA hard_heap_limit", [], |r| r.get(0))?;
+    let page: u32 = conn.compiled_row("PRAGMA page_size", [], |r| r.get(0))?;
     if spill != 0 || heap <= 0 || heap as u64 > HEAP {
         return Err(SqliteError::Overloaded);
     }
-    let mode: String = conn.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
-    let bulk_disabled: bool = conn.query_row(
+    let mode: String = conn.compiled_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+    let bulk_disabled: bool = conn.compiled_row(
         "SELECT sqlite_compileoption_used('DEFAULT_PCACHE_INITSZ=0')",
         [],
         |r| r.get(0),
@@ -119,7 +120,7 @@ fn rollback_journal_with(conn: &Connection, mut busy: impl FnMut()) -> Result<()
     let deadline = std::time::Instant::now()
         + std::time::Duration::from_millis(u64::try_from(budget).unwrap_or(0));
     let mode: String = loop {
-        match conn.query_row("PRAGMA journal_mode=DELETE", [], |r| r.get(0)) {
+        match conn.compiled_row("PRAGMA journal_mode=DELETE", [], |r| r.get(0)) {
             Err(rusqlite::Error::SqliteFailure(e, _))
                 if e.code == rusqlite::ErrorCode::DatabaseBusy
                     && std::time::Instant::now() < deadline =>

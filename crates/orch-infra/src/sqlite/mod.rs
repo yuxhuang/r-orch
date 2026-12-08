@@ -4,6 +4,7 @@ mod connection;
 mod finish;
 pub mod import_integrity;
 mod memory;
+pub(crate) mod statement_cache;
 pub use memory::SqliteMemory;
 mod growth;
 pub(crate) mod heap;
@@ -301,7 +302,8 @@ mod non_task_cursor;
 )]
 mod storage;
 pub use storage::{
-    RetainedWrite, SqliteStorage, StorageOptions, WriteAttempt, import_working_bytes,
+    ImportTaskSession, RetainedWrite, SqliteStorage, StorageOptions, WriteAttempt,
+    import_working_bytes,
 };
 
 #[cfg(test)]

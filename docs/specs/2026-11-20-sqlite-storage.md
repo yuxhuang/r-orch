@@ -8325,15 +8325,20 @@ The new operations are in no MCP allowlist.
 
 ### Offline importer first caller (as built)
 
-Status: a first slice, bounded and unfinished. `orch import` is registered and runs end to end on a stopped
-1.0 project directory, but it writes **templates only** and never reports a finished import. This text
-applies from the change that lands that code. It does not complete T21 and closes no gate: the rows above stay
-the target, and "Not yet built" lists what is missing.
+Status: the offline directory caller now writes all source families and can report a completed import.
+PR #536 added native config and the five indexed families; subsequent changes added teams, Runs, staged
+Tasks, state recovery, events, attachments and completion. This describes the landed directory caller,
+not full T21 acceptance. Integrated acceptance, the memory/allocation proof (including issue 680 and E26),
+issue 146, authorized live-copy evidence, activation and release remain outstanding. No gate is closed by
+this documentation. An unfinished prefix is not a usable imported project.
 
-- Command: `orch [--json] import [--from <project directory>] [--dry-run] [--resume] [--assume-stopped <run id>]...`.
-  `--from` takes a 1.0 project directory (default: the current directory); an export file is not accepted yet.
-  The command is container-less: it sends no protocol operation and starts no daemon. It is owner-only and exits 2
-  under `--agent` or with `ORCH_TASK_ID` or `ORCH_AGENT_ID` set.
+- Command: `orch [--json] import [--from <project directory>] [--dry-run] [--resume] [--yes]
+  [--assume-stopped <run id>]... [--memory-limit-bytes <bytes>]`.
+  `--from` takes a 1.0 project directory (default: the current directory); an export file is not accepted.
+  The command is container-less: it sends no protocol operation and starts no daemon. It is owner-only and
+  exits 2 under `--agent` or with `ORCH_TASK_ID` or `ORCH_AGENT_ID` set. The selected memory limit defaults
+  to 1,073,741,824 bytes (1 GiB), applies to dry run, write and resume, and is not retained between invocations.
+  The import-bounds section governs its accounting and refusals; a default value is not proof of E26.
 - Destination: `ORCH_DATA_DIR` when set; otherwise the target of the project's existing record under the data
   home; otherwise `<data home>/<default name of the canonical source>`. The data home is `ORCH_DATA_HOME`, else
   `$HOME/.orchestry/daemons`. The destination must be outside the source: it is compared after the deepest
@@ -8345,50 +8350,50 @@ the target, and "Not yet built" lists what is missing.
   access-time options allow). The refusal still writes no byte, in the source or at any destination, and
   creates nothing. An existing destination below an aliased ancestor is not refused for the alias: it resumes
   as any existing destination does. The data home must always be absolute, as must `ORCH_DATA_DIR`. The data
-  home is used only to find or create the default destination: when `ORCH_DATA_DIR` selects the destination,
-  the command neither creates nor otherwise touches the data home, wherever it points, even inside the
-  source. A project record that is present but invalid refuses (exit 2) and is never read as "no record".
-- Output: `--json` prints one object, `{"preflight": <report>, "imported": n, "unfinished": bool,
-  "procedural_exclusion": bool, "detail": "...", "exit_code": n}`. Without `--json` the command prints
-  `detail` (escaped, because source names are untrusted terminal text) and then the same object. The report
-  is the whole-source check of R65 and R112, with each path prefixed `.orchestry/`.
+  home locates the default destination and holds the project record published at completion, including
+  when `ORCH_DATA_DIR` selects the destination. A project record that is present but invalid refuses (exit 2) and is never read as "no record".
+- Output: `--json` prints one object with `preflight`, `imported`, `unfinished`, `procedural_exclusion`,
+  `detail` and `exit_code`. Memory refusals also expose `memory_budget`. Without `--json` the command prints
+  the escaped `detail` and then the same object. A completed replay can have `preflight: null` and
+  `imported: 0`: it verifies the destination rather than importing the source again.
 
 | Exit | When | What was written |
 |---|---|---|
-| 0 | `--dry-run`, and the source check found no refusal and no confirmation. The destination's database is not opened, so this says nothing about it (see "Dry run is source-only") | Nothing, anywhere |
-| 2 | A known stop before any write, with `unfinished: false`: the check refuses or asks for a confirmation, a non-UTF-8 template stem or body (rule `utf8`), a template over 65,536 bytes (rule `bytes`), a listener on a daemon socket, a destination inside the source or whose deepest existing entry is a symbolic link, an existing destination without `--resume` (writing run only), an existing destination the guard refuses (held, unsafe, or lacking `orch.lock`: see "Interrupted destination"), a missing parent of an explicit destination (writing run only), a source with no template, cancellation before writing, a held or unsafe source lock, and a destination setup that failed before its first successful `mkdir` or holder publication | Nothing at the destination or in the source |
-| 1 | A run that wrote, or that cannot show it did not: `unfinished` is `true`. Setup records the first successful `mkdir` (a data-home ancestor or the destination) or holder publication, so a setup failure after one of them is exit 1; so is a setup or worker task that failed with an unknown outcome (`offline import worker failed; write outcome unknown`, `destination setup failed; write outcome unknown`); every later stop, successful or not, is exit 1 too | Templates, their manifest rows and the progress record (below), plus any directory the run created and the holder it published on `orch.lock` |
+| 0 | A successful dry run, or a completed import or healthy completed replay | Dry run leaves source and destination unchanged; permitted private planning scratch may be used. Successful writing completion retains native rows, manifests and discovery records, and publishes `.orch-project`; replay may repair only a missing pointer |
+| 2 | A refusal before writing, such as source/guard/schema refusal, missing owner confirmation on a writing run, or pre-write memory exhaustion with successful cleanup | No import rows are admitted by this invocation. An existing prefix stays retained; a completed destination that fails validation is not repaired |
+| 1 | An unfinished import, a write whose outcome is unknown, or a failure after completion became durable but before the pointer could be published | The confirmed prefix remains resumable. A durable completion with no pointer requires a checked replay. A pre-table-write memory refusal can also leave an empty destination if cleanup fails; its diagnostic names that residue |
 
-- Order, which is the reason a refusal leaves nothing behind: (1) resolve the canonical source and the
-  destination; (2) for an existing destination, open it through the import guard, which locks `orch.lock`
-  without writing, reading the holder or changing any metadata, and checks ownership, mode and a local
-  filesystem. The guard resolves the destination path to its canonical form first and only then checks that
-  the opened root and lock are the inodes that path names, so a destination reached through a symbolic link
-  or alias in an ancestor resumes, and a root replaced between the open and the check refuses. The locked open
-  description itself is handed on to the writer, as before; (3) run the whole-source check, with the 1.0 owner lock (`.orchestry/.daemon-owner.lock`) taken
-  from the same pinned descriptor that the check and every later read use; (4) refuse while a daemon may be
-  listening; (5) stop at `--dry-run`, or at an existing destination without `--resume`; (6) read the first
-  template a second time, by descriptor and against the hash the check took; (7) only then create a missing
-  destination and lock it, publishing the holder on the same locked inode; the missing ancestors of the data
-  home are created here too, but only when `ORCH_DATA_DIR` is not set, and the parent of an explicit
-  `ORCH_DATA_DIR` must already exist (exit 2 otherwise). Each directory is created with `mkdirat` so that its
-  success is recorded before the open and the mode change that follow, and an existing entry is never
-  repaired; (8) open the native writer, after a free-space check against the disk floor of decision 11 (5 GiB or 5%, whichever is larger), repeated before each batch.
+A source with no template is supported: effective default config supplies native settings rows. It is not
+an exit-2 refusal solely for lacking a template. Exit 1 no longer means that only templates were written.
+For memory refusals the phase is relative to this invocation's first destination table or row write,
+not a retained prefix or a newly published holder; the selected-memory contract below takes precedence
+over a generic post-setup failure description.
+
+- Order. Resolve and guard the source and destination, check stopped-source exclusion, and run whole-source
+  preflight before admitting writes. On an existing destination, check the exact schema and legacy baseline
+  read-only, including for a dry run. A fresh dry run stops before destination database creation. A writing run then
+  requires owner confirmation when applicable and `--resume` for an unfinished existing destination,
+  verifies the first supported row by descriptor/hash before setup, and opens the native writer under the
+  destination lock. The disk floor (5 GiB or 5%, whichever is larger) is checked before batches.
+  Rows load as templates, native families ordered by store name and dense per-family source rank, then
+  settings. The native families are agents, context, goals, messages, runs, tasks and teams. Staged Task
+  receipts are drained before continuing. State recovery groups precede event files and attachments;
+  final native, event and attachment validation precedes completion.
 - Locks. A held 1.0 owner lock, or a destination that another process holds, stops the command with exit 2 and
   a generic `detail`; neither names its holder. This is a bounded divergence from R30, which asks for exit 4
-  and the holder's kind, pid and start time: the first caller does not build that, and the final T21 work must
+  and the holder's kind, pid and start time: the landed caller does not build that, and the final T21 work must
   either build it or amend R30. When `.daemon-owner.lock` is absent the command cannot lock the
   source, says so with `"procedural_exclusion": true`, and relies on its refusal while a socket answers: the
   project's default socket, `ORCH_SOCKET` and the socket that `daemon.json` records. An absent or stale socket
   passes. Project, `.orchestry/` and lock identities are compared again before each load and each batch.
-- Dry run is source-only. `--dry-run` runs the whole-source check (and, for an existing destination, the guard
-  of step 2), then stops. It never opens the destination's SQLite database, so it does not read the progress
-  record or the manifest rows, and it cannot tell whether a later `--resume` will accept the destination.
-  `--dry-run` can exit 0 and the writing `--resume` that follows can still exit 1 with "native source/manifest
-  check refused resume; import unfinished": a retained template that the source has since changed or lost, or
-  a native row that no longer matches its manifest, is found only by the resume's own check, after the
-  destination is locked and the writer is open.
-- Interrupted destination (fail-closed by design). The guard of step 2 is not a repair. An existing destination
+- Dry run. A fresh dry run checks source input and selected-memory admission without opening a new
+  destination database. The private native Run planning scratch permitted by Escalation 15 is an
+  explicit exception to writing nothing anywhere. With an unfinished destination it additionally reads the exact schema and retained
+  legacy baseline; a changed baseline refuses before writing. It does not exercise every writing-resume
+  payload check. With a completed destination it runs the full completion check, including registered blob
+  bytes, native references and SQLite integrity, and reports a repairable missing pointer without publishing
+  it. Therefore dry-run success alone proves neither that a later writing resume will succeed nor T21 acceptance.
+- Interrupted destination (fail-closed by design). The destination guard is not a repair. An existing destination
   that lacks its `orch.lock`, or whose owner, mode or filesystem the guard refuses, stops with exit 2 and
   `cannot acquire existing destination without modification`, for a plain import, `--resume` and `--dry-run`
   alike. That includes the empty directory that a crash or SIGKILL leaves between the exclusive `mkdir` of the
@@ -8401,57 +8406,65 @@ the target, and "Not yet built" lists what is missing.
   from the start. For a directory that holds entries but no lock, the command offers no recovery: leave it as it
   is and choose another destination, or have the owner inspect it. A destination that has its lock and is merely
   unfinished is not this case: it resumes.
-- Templates. The stem is the file name without `.md` and is kept as the template name; the body is UTF-8 text of
-  at most 65,536 bytes (R99, issue 192). Both rules are part of the check, so `--dry-run` and a real import
-  refuse the same source in the same way. Each template is read twice, the second time under the hash of the
-  first, and a mismatch stops the import as a change.
-- Atomicity. For each template one writer transaction commits three things together or none: the `templates`
-  row, an `import_manifest` row (entity `template`, the stem, the SHA-256 of the body) and the
-  `daemon_config` record `import:<project>` holding `{"source": <canonical source>, "status": "unfinished"}`.
-  The command never retries a batch whose receipt is unknown.
-- Resume. An existing destination needs `--resume`. Before any new row, one transaction that changes nothing
-  checks that the progress record names this source, that every retained manifest row is a template that the
-  source still has under the same hash, and that its native body still hashes the same. A missing or changed
-  template, or a native row that no longer matches, stops with exit 1 and the `detail` "native
-  source/manifest check refused resume; import unfinished", before any new template is written. A template already imported is not written again, but it is
-  counted in `imported`, which is the number of batches the writer committed.
+- Templates. The stem is the name without `.md`; both stem and body must be UTF-8 and the body at most
+  65,536 bytes (R99, issue 192). The second descriptor-relative read checks the authenticated hash.
+- Indexed families. Tasks, agents, goals, messages and context follow the usable index entries whose files
+  exist, then unlisted identities in binary ID order. Missing index entries do not leave holes: native source
+  ranks are dense from 1 per family. Teams and Runs use their own checked source order, not an index.
+- Settings. The effective frozen 1.0 config becomes dotted native keys with compact JSON values preserving
+  JSON types. Only `run_cap` represents `scheduling.max_concurrent_agents`; there is no second native key of
+  that dotted name. Unknown keys, including policy-looking names, stay only in the inert `legacy.config`.
+  An absent `prompt` becomes compact JSON `null` at key `prompt`. A present prompt object instead emits
+  only its present known children (`prompt.template`, `prompt.system_template`, `prompt.user_template`),
+  with no parent `prompt` row. An empty object or one containing only unknown children emits no known
+  prompt row; unknown children remain in `legacy.config`. Readers must accept these alternative shapes.
+- Preapproval. A dry run previews `preapproval_requires_confirmation` without granting trust. A writing
+  run requiring that policy refuses with exit 2 before destination creation unless the owner passes `--yes`.
+  The confirmation names implicit trust of agents; successful completion commits the derived `preapproval`
+  value. Unknown source config cannot enable it. A completed replay does not change the policy again
+  (R93/R133). Confirmation is implemented; its existence does not waive full acceptance or authorize activation.
+- Atomicity. Native rows and their source manifests/progress commit together. Tasks use bounded staged
+  transactions and a verified seal; state, events and attachments have their own durable checkpoints.
+  An unknown receipt is never automatically retried. `imported` counts confirmed logical row progress,
+  not every physical staged transaction or every event/attachment.
+- Resume. Before adding rows, read-only legacy-baseline validation is followed by writer-side inventory,
+  native payload, Task prefix, state, event and attachment checks. Retained hashes, values and source ranks
+  must still agree. A retained source removal/change, native damage or rank shift refuses; depending on the
+  boundary it is exit 2 before writing or exit 1 after writer setup. `ImportInventory` records source hashes
+  and optional dense ranks, not permission to insert at any position. A new indexed or unlisted row must
+  follow retained rows in that family's source order. For example, adding unlisted `zzz` after retained
+  unlisted `beta` preserves its rank, whereas adding unlisted `aaa` before `beta` shifts that rank and refuses.
+  This rank condition is necessary, not sufficient: baseline hashes, Task/state checkpoints and all other
+  guards must also accept the addition. A completed replay validates the completed destination and does
+  not append newly added source rows.
+- Completion. The final transaction checks its own final writes before committing the completion marker.
+  After writer drain, a durability barrier and full destination verification precede pointer publication.
+  A healthy completed replay can repair a missing pointer; conflicting pointers or records are refused,
+  not replaced. The source `.orchestry/` is never written. The successful publication of `.orch-project`
+  in the project root is the discovery exception to a wholly unchanged source tree.
 - Cancellation. SIGINT and SIGTERM set a flag and the command keeps waiting: it finishes the blocking read,
   waits for the receipt of a batch the writer has admitted, closes the writer and only then releases both
   locks. Before the first write that is exit 2; after it, exit 1.
-- The source is never written, and the command creates nothing it does not use: the tests compare bytes,
-  inodes, modes and write times before and after a dry run, an import, a resume and each refusal. A dry run or
-  refusal, including `--resume`, preserves destination bytes, entries, sizes, modes, ownership, device and inode
-  identity, link counts, and modification and change times. Source and destination access times are excluded:
-  ordinary reads may advance them ([ADR 0025](../decisions/0025-import-access-times.md), owner decision 2026-11-28).
-  No timestamp is restored to hide a change. An explicit destination leaves an unused data home inside the
-  source uncreated. A refused destination that is itself a symbolic link keeps its non-access-time metadata;
-  a link above an absent destination is not covered by that test (see "Destination").
+- Metadata. Reads may advance source/destination access times; none are restored to conceal a change
+  ([ADR 0025](../decisions/0025-import-access-times.md)). Refusal and dry-run tests check their stated
+  byte, inventory, inode, mode and write-time invariants. Successful completion separately accounts for
+  the new project pointer. Setup creates missing entries exclusively and does not repair existing entries.
 
-Not yet built, so that no reader takes this slice for the importer of R64 to R70, R99 and R112: every family
-but templates (tasks, agents, goals, teams, messages, context, runs, run events, attachments, `config.yml`
-and its settings, `state.json` and the retry queue, the `legacy.config` object, the order of each
-`_index.json`); the pre-approval policy (R93) and the closing of in-flight state (R69, R105); imported
-leases and intents; the record of `state.json` and index hashes (R121); the pointer file, the project record
-and the repair of R125; completion and the second-project refusal (R68); an export file as `--from` (R115);
-a holder named on a held lock with exit 4 (R30); and the refusal of the 1.1 daemon to start on an unfinished
-import (R67, T24). A source that holds other families still reaches exit 1 with its templates written; those
-rows are not a usable project, and nothing reads them until the daemon switches to SQLite (T24). The bounded
-memory, hostile-corpus and live-copy rows (R66, issue 146, issue 192 integrated acceptance) stay open and are
-owned by T21.
+Still outstanding: full T21 acceptance and its bounded-memory/hostile-corpus proof (R66, issues 146 and
+192, E26 and issue 680); separately authorized live-copy dry run and resume; an export file as `--from`
+(R115); the held-lock R30 divergence (generic exit 2 rather than exit 4 naming the holder); and daemon
+cutover/unfinished-import startup refusal (T24). Completion code is built; release acceptance is not.
+No live-copy access, policy bypass, activation or release is authorized here.
 
-Tests of this slice, all on synthetic sources and none naming a row above as satisfied:
-`crates/orch-cli/tests/import_offline.rs` (dry run, refusals, import, resume, guards, source and destination
-metadata, native rollback, cancellation with a blocked writer, and two regressions for the destination rules
-above, `explicit_destination_never_initializes_an_unused_home_in_the_source` and
-`refused_destination_symlink_preserves_even_its_read_time`, and the two setup regressions
-`existing_destination_with_an_aliased_parent_resumes_on_the_native_writer` and
-`missing_explicit_parent_is_a_prewrite_refusal_without_initializing_home`),
-`crates/orch-infra/src/sqlite/storage/import_batch.rs` (batch, manifest and progress atomicity),
-`crates/orch-infra/src/import/preflight/tests.rs` and `crates/orch-infra/src/data_dir/mod.rs` (the guards),
-and `xtask/src/crate_graph.rs` (the facade boundary, "Crate graph" in ARCHITECTURE §3.1, including
-`offline_import_cannot_add_public_types_or_reexports`). Nothing tests the manual recovery of an interrupted
-destination or the setup's exit 1 after a successful `mkdir`; the refusal itself is checked by hand on a
-synthetic directory (not a repository test), and the exit 1 path rests on the code.
+Source and test pointers (checked in the tree, not claims of a new run):
+`crates/orch-daemon/src/import.rs` (composition and completion),
+`crates/orch-infra/src/import/preflight/compatibility.rs` (config rows),
+`crates/orch-infra/src/import/mod.rs` (`ImportInventory`),
+`crates/orch-cli/tests/import_reader_full_caller.rs` (native values, config, ranks and resume),
+`crates/orch-cli/tests/import_full_family/` (staging, state, events, attachments, completion and refusals),
+`crates/orch-cli/tests/import_offline.rs` (guards and cancellation),
+`crates/orch-infra/src/import/preflight/native_tests.rs` (dense ranks and native settings), and
+`crates/orch-infra/tests/import_index_reference.rs` (legacy/index contract).
 
 ## Import bounds
 

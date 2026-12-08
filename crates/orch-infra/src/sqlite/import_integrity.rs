@@ -1,6 +1,7 @@
 //! Read-only completion walks on the caller's selecting transaction. Native
 //! readers remain the authority for decode, projections and chunk structure.
 use super::{FailureSource, FailureState, agent_team_run, cctg, retry_message, task_sql};
+use crate::sqlite::statement_cache::CompiledQuery as _;
 use crate::{
     blob::DiskBlobStore,
     data_dir::confined::ConfinedDir,
@@ -480,7 +481,7 @@ struct Measure {
 }
 impl Measure {
     fn new(tx: &Transaction<'_>, table: &str, predicate: &str) -> Result<Self> {
-        let mut statement = tx.prepare(&format!("PRAGMA table_info({table})"))?;
+        let mut statement = tx.compiled_prepare(&format!("PRAGMA table_info({table})"))?;
         let mut rows = statement.query([])?;
         let mut sql = String::from("SELECT ");
         let mut count = 0;
@@ -519,7 +520,7 @@ impl Measure {
         family: &str,
         budget: &Budget,
     ) -> Result<(u64, u64)> {
-        let mut statement = tx.prepare(&self.sql)?;
+        let mut statement = tx.compiled_prepare(&self.sql)?;
         // Numbered placeholders allow the same bound identity in every query.
         statement.raw_bind_parameter(1, project)?;
         if statement.parameter_count() >= 2 {
@@ -760,7 +761,7 @@ pub(crate) fn verify_with_window(
         };
         let position = if family == "retry" { "0" } else { "position" };
         let mut max_position = None::<i64>;
-        let mut statement = tx.prepare(&format!(
+        let mut statement = tx.compiled_prepare(&format!(
             "SELECT {key},{form},{position} FROM {table} WHERE project_id=?1"
         ))?;
         let mut rows = statement.query([project])?;
@@ -810,9 +811,9 @@ pub(crate) fn verify_with_window(
             };
             if let Some(query) = query {
                 let declared: i64 = if is_task {
-                    tx.query_row(query, params![project, stored], |r| r.get(0))?
+                    tx.compiled_row(query, params![project, stored], |r| r.get(0))?
                 } else {
-                    tx.query_row(query, params![project, stored, form, family], |r| r.get(0))?
+                    tx.compiled_row(query, params![project, stored, form, family], |r| r.get(0))?
                 };
                 extent = extent
                     .checked_add(u64::try_from(declared)?)
@@ -830,11 +831,11 @@ pub(crate) fn verify_with_window(
                 }
             };
             let (object_count, objects): (i64, i64) = if matches!(family, "task" | "retry") {
-                tx.query_row(query, params![project, stored], |r| {
+                tx.compiled_row(query, params![project, stored], |r| {
                     Ok((r.get(0)?, r.get(1)?))
                 })?
             } else {
-                tx.query_row(query, params![project, stored, form, family], |r| {
+                tx.compiled_row(query, params![project, stored, form, family], |r| {
                     Ok((r.get(0)?, r.get(1)?))
                 })?
             };
@@ -919,7 +920,7 @@ pub(crate) fn verify_with_window(
             // Same floor as the native writers: never reconstruct a missing or
             // lagging watermark from current rows, and accept a larger one.
             let counter: Option<i64> = tx
-                .query_row(
+                .compiled_row(
                     "SELECT value FROM counters WHERE project_id=?1 AND name=?2",
                     params![project, format!("position:{family}")],
                     |r| r.get(0),
@@ -940,7 +941,7 @@ pub(crate) fn verify_with_window(
 // ordinary creates have none and ordinary deletes retain them. Validate their
 // byte-format contract without rejecting valid post-import native changes.
 fn manifest_formats(tx: &Transaction<'_>, project: &str) -> Result<()> {
-    let mut stmt=tx.prepare("SELECT source_sha256 FROM import_manifest WHERE project_id=?1 AND entity IN ('task','agent','team','run','context','config','template','goal','message')")?;
+    let mut stmt=tx.compiled_prepare("SELECT source_sha256 FROM import_manifest WHERE project_id=?1 AND entity IN ('task','agent','team','run','context','config','template','goal','message')")?;
     let mut rows = stmt.query([project])?;
     while let Some(row) = rows.next()? {
         let hash = row.get_ref(0)?.as_str()?;
@@ -991,7 +992,7 @@ fn reverse(tx: &Transaction<'_>, project: &str) -> Result<()> {
         "SELECT EXISTS(SELECT 1 FROM team_members r WHERE r.project_id=?1 AND NOT EXISTS(SELECT 1 FROM teams n WHERE n.project_id=r.project_id AND n.id_form=r.team_id_form AND n.id=r.team_id))",
         "SELECT EXISTS(SELECT 1 FROM team_tasks r WHERE r.project_id=?1 AND NOT EXISTS(SELECT 1 FROM teams n WHERE n.project_id=r.project_id AND n.id_form=r.team_id_form AND n.id=r.team_id))",
     ] {
-        if tx.query_row(query, [project], |r| r.get::<_, bool>(0))? {
+        if tx.compiled_row(query, [project], |r| r.get::<_, bool>(0))? {
             return damaged();
         }
     }
@@ -1007,7 +1008,7 @@ fn events(
     budget: &Budget,
     window: Option<&super::storage::ImportReadLease<'_>>,
 ) -> Result<()> {
-    let mut stmt=tx.prepare("SELECT e.run_id,e.seq,e.at,e.type,e.payload,length(CAST(e.payload AS BLOB)),coalesce(b.size,0),b.sha256 IS NOT NULL FROM run_events e LEFT JOIN blobs b ON b.project_id=e.project_id AND b.sha256=CASE WHEN json_valid(e.payload) THEN json_extract(e.payload,'$[1]') END WHERE e.project_id=?1 ORDER BY e.run_id,e.seq")?;
+    let mut stmt=tx.compiled_prepare("SELECT e.run_id,e.seq,e.at,e.type,e.payload,length(CAST(e.payload AS BLOB)),coalesce(b.size,0),b.sha256 IS NOT NULL FROM run_events e LEFT JOIN blobs b ON b.project_id=e.project_id AND b.sha256=CASE WHEN json_valid(e.payload) THEN json_extract(e.payload,'$[1]') END WHERE e.project_id=?1 ORDER BY e.run_id,e.seq")?;
     let mut rows = stmt.query([project])?;
     while let Some(row) = rows.next()? {
         let kind = row.get_ref(3)?.as_str()?;
@@ -1051,9 +1052,10 @@ fn events(
     // Merge the two primary-key cursors without a UNION sort or retaining
     // the event inventory. Each row is visited once and each run key is held
     // only until the next run, charged before cloning.
-    let mut event_stmt =
-        tx.prepare("SELECT run_id,seq FROM run_events WHERE project_id=?1 ORDER BY run_id,seq")?;
-    let mut gap_stmt=tx.prepare("SELECT run_id,after_seq,dropped FROM run_event_gaps WHERE project_id=?1 ORDER BY run_id,after_seq")?;
+    let mut event_stmt = tx.compiled_prepare(
+        "SELECT run_id,seq FROM run_events WHERE project_id=?1 ORDER BY run_id,seq",
+    )?;
+    let mut gap_stmt=tx.compiled_prepare("SELECT run_id,after_seq,dropped FROM run_event_gaps WHERE project_id=?1 ORDER BY run_id,after_seq")?;
     let mut event_rows = event_stmt.query([project])?;
     let mut gap_rows = gap_stmt.query([project])?;
     let mut event = event_rows.next()?;
@@ -1623,7 +1625,7 @@ mod tests {
         pin(&tx, "task", &id);
         writer.delete(&id, orch_core::store::Revision::ONE).unwrap();
         assert_eq!(
-            tx.query_row("SELECT count(*) FROM import_manifest", [], |r| r
+            tx.compiled_row("SELECT count(*) FROM import_manifest", [], |r| r
                 .get::<_, i64>(0))
                 .unwrap(),
             1
@@ -1663,7 +1665,7 @@ mod tests {
             .unwrap();
         let oom = || {
             let error = conn
-                .query_row("SELECT hex(zeroblob(10000000))", [], |r| {
+                .compiled_row("SELECT hex(zeroblob(10000000))", [], |r| {
                     r.get::<_, String>(0)
                 })
                 .unwrap_err();
@@ -1709,7 +1711,7 @@ mod tests {
         }
         tx.execute("UPDATE tasks SET position=1", []).unwrap();
         assert_eq!(
-            tx.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))
+            tx.compiled_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))
                 .unwrap(),
             "ok"
         );
@@ -1732,7 +1734,7 @@ mod tests {
             .unwrap();
         pin(&tx, "task", record.entity.id());
         let text: String = tx
-            .query_row("SELECT detail FROM task_details", [], |r| r.get(0))
+            .compiled_row("SELECT detail FROM task_details", [], |r| r.get(0))
             .unwrap();
         let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
         value["priority"] = serde_json::json!("invalid");
@@ -1744,7 +1746,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            tx.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))
+            tx.compiled_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))
                 .unwrap(),
             "ok"
         );

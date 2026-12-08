@@ -2,6 +2,7 @@
 use super::*;
 #[cfg(test)]
 mod position_work_tests;
+use crate::sqlite::statement_cache::CompiledQuery as _;
 mod progress_bounds;
 use crate::import::ImportBatch;
 use orch_core::store::{Principal, UnitOfWork};
@@ -193,7 +194,7 @@ impl SqliteStorage {
                 let key = format!("import:{project}");
                 let value: Option<String> = unit
                     .tx
-                    .query_row(
+                    .compiled_row(
                         "SELECT value FROM daemon_config WHERE key=?1",
                         [&key],
                         |r| r.get(0),
@@ -222,6 +223,79 @@ impl SqliteStorage {
             _reservation: held,
         });
         Ok((attempt, session))
+    }
+
+    /// Validate one complete fixed point on a single writer snapshot. Only one
+    /// source row is live at a time; the selected Task envelope follows that row.
+    /// A failed receipt invalidates the invocation's authority just as a step does.
+    pub async fn validate_import_source_in_session(
+        &self,
+        session: &mut ImportTaskSession,
+        prepared: Arc<crate::import::preflight::PreparedImport>,
+    ) -> store::Result<WriteAttempt> {
+        if !session.valid
+            || session.active.is_some()
+            || !Arc::ptr_eq(&session.owner, &self.owner)
+            || !prepared.belongs_to(&session.source, self.owner.shared.memory.budget())
+        {
+            session.valid = false;
+            return Err(backend("invalid locked Task validation session"));
+        }
+        session.valid = false;
+        let source = session.source.clone();
+        let queued_hold = session._reservation.clone();
+        let budget = self.owner.shared.memory.budget().clone();
+        let attempt = self
+            .retained_write(session.caller.clone(), store::Lane::Entities, None)
+            .attempt_unit(Box::new(move |unit| {
+                let _queued_hold = queued_hold;
+                let plan = prepared.state_plan();
+                let status = unit.state_checkpoint(&source, &plan)?;
+                for index in 0..prepared.row_count() {
+                    let row = prepared
+                        .load_row(index)
+                        .map_err(|_| backend("source changed during fixed-point validation"))?;
+                    let recovered_target = if plan
+                        .group_for(&row.entity)
+                        .is_some_and(|group| group < status.groups)
+                    {
+                        let target = plan.target(&row.entity);
+                        (target != row.entity).then_some(target)
+                    } else {
+                        None
+                    };
+                    if let Some(target) = recovered_target {
+                        unit.verify_state_entity(&row, &target, true)?;
+                    } else if matches!(row.entity, Entity::Task(_)) {
+                        let _row_charge = budget
+                            .reserve(
+                                crate::import::memory::Mechanism::Orch,
+                                task_envelope(&row.entity)?,
+                            )
+                            .map_err(|_| backend("import memory budget exhausted"))?;
+                        unit.stage_import_task_checked(
+                            source.clone(),
+                            Arc::new(row),
+                            true,
+                            true,
+                            None,
+                        )?;
+                    } else {
+                        unit.apply_import_batch(
+                            ImportBatch {
+                                source: source.clone(),
+                                rows: vec![row],
+                            },
+                            true,
+                        )?;
+                    }
+                }
+                Ok(())
+            }))
+            .await?;
+        session.valid =
+            attempt.outcome == crate::sqlite::WriteOutcome::Committed && attempt.result.is_ok();
+        Ok(attempt)
     }
 
     /// Start one Task. `check_only` is always a cold comparison against the
@@ -457,7 +531,7 @@ impl Unit<'_, '_> {
             let key = format!("import:{project}");
             let previous: Option<String> = self
                 .tx
-                .query_row(
+                .compiled_row(
                     "SELECT value FROM daemon_config WHERE key=?1",
                     [&key],
                     |r| progress_bounds::row(r, 0, &source),
@@ -484,7 +558,7 @@ impl Unit<'_, '_> {
             if !session && !self.task_parents_accounted(&project, progress.task.is_some())? {
                 return Err(backend("unaccounted Task parents; staging refused").into());
             }
-            let manifest: Option<String> = self.tx.query_row("SELECT source_sha256 FROM import_manifest WHERE project_id=?1 AND entity='task' AND entity_id=?2",params![project,task.id],|row| row.get(0)).optional()?;
+            let manifest: Option<String> = self.tx.compiled_row("SELECT source_sha256 FROM import_manifest WHERE project_id=?1 AND entity='task' AND entity_id=?2",params![project,task.id],|row| row.get(0)).optional()?;
             if let Some(hash) = manifest {
                 if progress
                     .task
@@ -565,7 +639,7 @@ impl Unit<'_, '_> {
     /// Every Task parent has a manifest row, except the one active staged Task.
     fn task_parents_accounted(&self, project: &str, active: bool) -> rusqlite::Result<bool> {
         crate::import::work::add(crate::import::work::Counter::AccountingScans, 1);
-        self.tx.query_row(
+        self.tx.compiled_row(
             "SELECT (SELECT count(*) FROM tasks WHERE project_id=?1)=(SELECT count(*) FROM import_manifest WHERE project_id=?1 AND entity='task')+?2",
             params![project, i64::from(active)],
             |row| row.get(0),
@@ -735,7 +809,7 @@ impl Unit<'_, '_> {
             let project = &self.caller().project;
             let progress: Option<String> = self
                 .tx
-                .query_row(
+                .compiled_row(
                     "SELECT value FROM daemon_config WHERE key=?1",
                     [format!("import:{project}")],
                     |r| progress_bounds::row(r, 0, source),
@@ -747,7 +821,7 @@ impl Unit<'_, '_> {
                     backend("import Task recovery requires sealed unfinished source").into(),
                 );
             }
-            let manifest: Option<String> = self.tx.query_row(
+            let manifest: Option<String> = self.tx.compiled_row(
                 "SELECT source_sha256 FROM import_manifest WHERE project_id=?1 AND entity='task' AND entity_id=?2",
                 params![project, original.id], |r| r.get(0),
             ).optional()?;
@@ -759,7 +833,7 @@ impl Unit<'_, '_> {
                 .filter(|p| *p > 0)
                 .ok_or_else(|| backend("invalid imported Task source position"))?;
             let landing = (original.status == orch_domain::TaskStatus::Done).then_some("skipped");
-            let bootstrap: Option<bool> = self.tx.query_row(
+            let bootstrap: Option<bool> = self.tx.compiled_row(
                 "SELECT coalesce(revision=1 AND position=?3 AND created_by_kind='owner' AND created_by_run_id IS NULL AND landing_state IS ?4,0) FROM tasks WHERE project_id=?1 AND id=?2",
                 params![project, original.id, position, landing], |r| r.get(0),
             ).optional()?;
@@ -768,13 +842,13 @@ impl Unit<'_, '_> {
             }
             let watermark: Option<i64> = self
                 .tx
-                .query_row(
+                .compiled_row(
                     "SELECT value FROM counters WHERE project_id=?1 AND name='position:task'",
                     [project],
                     |r| r.get(0),
                 )
                 .optional()?;
-            let highest: i64 = self.tx.query_row(
+            let highest: i64 = self.tx.compiled_row(
                 "SELECT coalesce(max(position),0) FROM tasks WHERE project_id=?1",
                 [project],
                 |r| r.get(0),
@@ -798,9 +872,9 @@ impl Unit<'_, '_> {
             let project = self.caller().project.clone();
             let expected_key = format!("import:{project}");
 
-            let mut progress = self
-                .tx
-                .prepare("SELECT key,value FROM daemon_config WHERE key LIKE 'import:%'")?;
+            let mut progress = self.tx.compiled_prepare(
+                "SELECT key,value FROM daemon_config WHERE key LIKE 'import:%'",
+            )?;
             let rows = progress.query_map([], |r| {
                 let key = r
                     .get_ref(0)?
@@ -830,7 +904,7 @@ impl Unit<'_, '_> {
                     .into());
                 }
             }
-            let mut manifest = self.tx.prepare(
+            let mut manifest = self.tx.compiled_prepare(
                 "SELECT entity,entity_id,source_sha256 FROM import_manifest WHERE project_id=?1",
             )?;
             let rows = manifest.query_map([&project], |r| {
@@ -888,7 +962,7 @@ impl Unit<'_, '_> {
 
             let prior: Option<String> = self
                 .tx
-                .query_row(
+                .compiled_row(
                     "SELECT value FROM daemon_config WHERE key=?1",
                     [&key],
                     |r| progress_bounds::row(r, 0, &batch.source),
@@ -914,7 +988,7 @@ impl Unit<'_, '_> {
                     EntityKind::Template => "template",
                 };
                 let id = row.entity.id().to_owned();
-                let previous: Option<String> = self.tx.query_row(
+                let previous: Option<String> = self.tx.compiled_row(
                     "SELECT source_sha256 FROM import_manifest WHERE project_id=?1 AND entity=?2 AND entity_id=?3",
                     params![project, family, id], |r| r.get(0)).optional()?;
                 let run = match (&row.entity, &row.run) {
@@ -957,7 +1031,7 @@ impl Unit<'_, '_> {
                         )
                         .into());
                     }
-                    let collision: bool = self.tx.query_row(
+                    let collision: bool = self.tx.compiled_row(
                         RUN_POSITION_TAKEN_SQL,
                         params![project, metadata.position as i64],
                         |r| r.get(0),
@@ -973,10 +1047,12 @@ impl Unit<'_, '_> {
                 }
                 // The native codec, quartet, watermarks and manifest share the
                 // writer transaction; no lease or finish service participates.
-                let bootstrap = run
-                    .map(|(run, metadata, watermarks)| (run.clone(), metadata.clone(), watermarks));
-                self.create(row.entity)?;
-                if let Some((run, metadata, watermarks)) = bootstrap {
+                let watermarks = run.map(|(_, _, watermarks)| watermarks);
+                // Native create returns the original owned entity. Bootstrap
+                // borrows it and the row metadata without copying either.
+                if let (Entity::Run(run), Some(metadata), Some(watermarks)) =
+                    (self.create(row.entity)?.entity, row.run, watermarks)
+                {
                     self.bootstrap_import_run(&run, &metadata, watermarks)?;
                 }
                 self.tx.execute("INSERT INTO import_manifest(project_id,entity,entity_id,source_sha256,imported_at) VALUES(?1,?2,?3,?4,?5)", params![project,family,id,row.source_sha256,self.now])?;
@@ -1023,14 +1099,14 @@ impl Unit<'_, '_> {
         use crate::sqlite::agent_team_run::NativeSql;
         let project = &self.caller().project;
         let (form, task) = import_key(&run.task_id);
-        let highest_position: Option<i64> = self.tx.query_row(
+        let highest_position: Option<i64> = self.tx.compiled_row(
             "SELECT max(position) FROM runs WHERE project_id=?1",
             [project],
             |r| r.get(0),
         )?;
         let position: Option<i64> = self
             .tx
-            .query_row(
+            .compiled_row(
                 "SELECT value FROM counters WHERE project_id=?1 AND name='position:run'",
                 [project],
                 |r| r.get(0),
@@ -1061,14 +1137,14 @@ impl Unit<'_, '_> {
         }
         let (history, highest_run, highest_attempt, highest_epoch): (i64, i64, i64, i64) = self
             .tx
-            .query_row(RUN_HISTORY_SQL, params![project, form, task], |r| {
+            .compiled_row(RUN_HISTORY_SQL, params![project, form, task], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
             })?;
         let counter = |kind: &'static str, highest| -> Result<(String, i64)> {
             let name = NativeSql::allocation_key(&run.task_id, kind);
             let value: Option<i64> = self
                 .tx
-                .query_row(
+                .compiled_row(
                     "SELECT value FROM counters WHERE project_id=?1 AND name=?2",
                     params![project, name],
                     |r| r.get(0),
@@ -1103,7 +1179,7 @@ impl Unit<'_, '_> {
         let attempt_counter = counter("attempt_no", highest_attempt)?;
         let epoch: Option<i64> = self
             .tx
-            .query_row(
+            .compiled_row(
                 "SELECT next_epoch FROM task_epochs WHERE project_id=?1 AND task_id=?2",
                 params![project, run.task_id],
                 |r| r.get(0),
@@ -1127,7 +1203,7 @@ impl Unit<'_, '_> {
         metadata: &crate::import::ImportRun,
     ) -> Result<()> {
         let (form, id) = import_key(&run.id);
-        let matches: bool = self.tx.query_row(
+        let matches: bool = self.tx.compiled_row(
             "SELECT coalesce(run_no=?4 AND epoch=?4 AND counted=?5 AND attempt_no IS ?6 AND branch IS ?7 AND position=?8 AND tokens_input IS NULL AND tokens_output IS NULL AND tokens_reasoning IS NULL AND tokens_cache_read IS NULL AND tokens_cache_write IS NULL AND model IS NULL AND adapter_version IS NULL AND worker_id IS NULL AND goal_id IS NULL AND base_sha IS NULL AND head_sha IS NULL AND head_verified_at IS NULL AND push_window_until IS NULL AND events_pruned_at IS NULL AND events_pruned_count IS NULL,0) FROM runs WHERE project_id=?1 AND id_form=?2 AND id=?3",
             params![self.caller().project, form, id, metadata.number as i64, i64::from(metadata.attempt.is_some()), metadata.attempt.map(i64::from), metadata.branch, metadata.position as i64], |r| r.get(0))?;
         if !matches {
@@ -1141,6 +1217,8 @@ impl Unit<'_, '_> {
         metadata: &crate::import::ImportRun,
         prior: RunWatermarks,
     ) -> Result<()> {
+        #[cfg(test)]
+        run_tests::observe_bootstrap(run, metadata);
         let (form, id) = import_key(&run.id);
         let project = &self.caller().project;
         self.tx.execute("UPDATE runs SET run_no=?4,counted=?5,epoch=?4,attempt_no=?6,branch=?7,position=?8 WHERE project_id=?1 AND id_form=?2 AND id=?3",
@@ -1604,6 +1682,58 @@ mod run_tests {
     use crate::import::{ImportRow, ImportRun, preflight};
     use crate::sqlite::agent_team_run::{Family, NativeSql};
     use orch_core::store::leases::{ClaimedRunOutcome, LeaseWrite};
+
+    thread_local! {
+        static BOOTSTRAP_INPUT: std::cell::Cell<Option<(usize, usize, usize)>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn observe_bootstrap(run: &orch_domain::Run, metadata: &ImportRun) {
+        if let Some(expected) = BOOTSTRAP_INPUT.take() {
+            assert_eq!(
+                (
+                    run as *const _ as usize,
+                    run.prompt.as_ptr() as usize,
+                    metadata.branch.as_ref().unwrap().as_ptr() as usize
+                ),
+                expected,
+                "bootstrap must borrow the original row allocations",
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn bootstrap_keeps_original_run_and_metadata_allocations() {
+        let (_root, data) = crate::sqlite::test_data();
+        let storage = SqliteStorage::open(Arc::new(data), StorageOptions::default()).unwrap();
+        let mut row = run(7, Some(3));
+        if let Entity::Run(run) = &mut row.entity {
+            run.prompt = "synthetic original prompt ".repeat(4000);
+        }
+        row.run.as_mut().unwrap().branch = Some("synthetic branch ".repeat(5000));
+        storage
+            .retained_write(caller(), store::Lane::Entities, None)
+            .attempt_unit(Box::new(move |unit| {
+                let Entity::Run(run) = &row.entity else {
+                    unreachable!()
+                };
+                BOOTSTRAP_INPUT.set(Some((
+                    run.as_ref() as *const _ as usize,
+                    run.prompt.as_ptr() as usize,
+                    row.run.as_ref().unwrap().branch.as_ref().unwrap().as_ptr() as usize,
+                )));
+                let result = unit.apply_import_batch(batch(vec![row]), false);
+                assert!(
+                    BOOTSTRAP_INPUT.take().is_none(),
+                    "bootstrap observation must run"
+                );
+                result
+            }))
+            .await
+            .unwrap()
+            .result
+            .unwrap();
+        storage.close().await.unwrap();
+    }
 
     fn caller() -> Caller {
         Caller {
@@ -2712,7 +2842,7 @@ impl Unit<'_, '_> {
             let project = &self.caller().project;
             let marker: Option<String> = self
                 .tx
-                .query_row(
+                .compiled_row(
                     "SELECT value FROM daemon_config WHERE key=?1",
                     [format!("import:{project}")],
                     |r| progress_bounds::row(r, 0, source),
@@ -2722,7 +2852,7 @@ impl Unit<'_, '_> {
 
             let stored: Option<String> = self
                 .tx
-                .query_row(
+                .compiled_row(
                     "SELECT value FROM daemon_config WHERE key=?1",
                     [format!("import-state:{project}")],
                     |r| progress_bounds::checkpoint_row(r, 0, source, "state"),
@@ -2779,7 +2909,7 @@ impl Unit<'_, '_> {
             crate::import::work::add(crate::import::work::Counter::StateColdTransitions, 1);
             let progress = self.state_checkpoint(source, plan)?;
             let project = &self.caller().project;
-            let proofs: i64 = self.tx.query_row("SELECT count(*) FROM import_manifest WHERE project_id=?1 AND entity IN ('state_task','state_run','state_agent')", [project], |r|r.get(0))?;
+            let proofs: i64 = self.tx.compiled_row("SELECT count(*) FROM import_manifest WHERE project_id=?1 AND entity IN ('state_task','state_run','state_agent')", [project], |r|r.get(0))?;
             let committed = plan
                 .changes
                 .iter()
@@ -2803,24 +2933,24 @@ impl Unit<'_, '_> {
                 if change.kind == EntityKind::Task {
                     self.check_state_task_metadata(&change.id)?;
                 }
-                let hash: String = self.tx.query_row("SELECT source_sha256 FROM import_manifest WHERE project_id=?1 AND entity=?2 AND entity_id=?3",params![project,format!("state_{family}"),change.id], |r|r.get(0))?;
-                let original: String = self.tx.query_row("SELECT source_sha256 FROM import_manifest WHERE project_id=?1 AND entity=?2 AND entity_id=?3",params![project,family,change.id], |r|r.get(0))?;
+                let hash: String = self.tx.compiled_row("SELECT source_sha256 FROM import_manifest WHERE project_id=?1 AND entity=?2 AND entity_id=?3",params![project,format!("state_{family}"),change.id], |r|r.get(0))?;
+                let original: String = self.tx.compiled_row("SELECT source_sha256 FROM import_manifest WHERE project_id=?1 AND entity=?2 AND entity_id=?3",params![project,family,change.id], |r|r.get(0))?;
                 if hash != self.recovery_digest(&original, &record)? {
                     return Err(backend("committed recovery payload or provenance differs").into());
                 }
             }
             // Claims in 1.0 are reservations only. This offline conversion never
             // creates native claims, leases or effects, nor borrows existing ones.
-            let effects: bool = self.tx.query_row("SELECT EXISTS(SELECT 1 FROM leases WHERE project_id=?1) OR EXISTS(SELECT 1 FROM intents WHERE project_id=?1)", [project], |r|r.get(0))?;
+            let effects: bool = self.tx.compiled_row("SELECT EXISTS(SELECT 1 FROM leases WHERE project_id=?1) OR EXISTS(SELECT 1 FROM intents WHERE project_id=?1)", [project], |r|r.get(0))?;
             if effects {
                 return Err(backend("state destination has leases or intents").into());
             }
-            let orphan_refs: bool = self.tx.query_row("SELECT EXISTS(SELECT 1 FROM retry_blob_refs r LEFT JOIN retry_queue q ON q.project_id=r.project_id AND q.task_id=r.task_id WHERE r.project_id=?1 AND q.task_id IS NULL)",[project],|r|r.get(0))?;
+            let orphan_refs: bool = self.tx.compiled_row("SELECT EXISTS(SELECT 1 FROM retry_blob_refs r LEFT JOIN retry_queue q ON q.project_id=r.project_id AND q.task_id=r.task_id WHERE r.project_id=?1 AND q.task_id IS NULL)",[project],|r|r.get(0))?;
             if orphan_refs {
                 return Err(backend("unaccounted state retry reference").into());
             }
             use orch_core::store::retries::RetryWrite;
-            let count: i64 = self.tx.query_row(
+            let count: i64 = self.tx.compiled_row(
                 "SELECT count(*) FROM retry_queue WHERE project_id=?1",
                 [project],
                 |r| r.get(0),
@@ -2834,7 +2964,7 @@ impl Unit<'_, '_> {
                     return Err(backend("state retry payload or references differ").into());
                 }
             }
-            let totals: i64 = self.tx.query_row(
+            let totals: i64 = self.tx.compiled_row(
                 "SELECT count(*) FROM counters WHERE project_id=?1 AND name LIKE 'total:%'",
                 [project],
                 |r| r.get(0),
@@ -2845,7 +2975,7 @@ impl Unit<'_, '_> {
             for (name, expected) in &plan.totals {
                 let actual: Option<i64> = self
                     .tx
-                    .query_row(
+                    .compiled_row(
                         "SELECT value FROM counters WHERE project_id=?1 AND name=?2",
                         params![project, name],
                         |r| r.get(0),
@@ -2870,7 +3000,7 @@ impl Unit<'_, '_> {
                 {
                     return Err(backend("state onboarding differs").into());
                 }
-                let last: i64 = self.tx.query_row(
+                let last: i64 = self.tx.compiled_row(
                     "SELECT value FROM counters WHERE project_id=?1 AND name='position:config'",
                     [project],
                     |r| r.get(0),
@@ -2883,7 +3013,7 @@ impl Unit<'_, '_> {
             }
             // Completion is a closed family: no keys before the final commit,
             // exactly state.json with the pinned source hash afterwards.
-            let manifests: i64 = self.tx.query_row(
+            let manifests: i64 = self.tx.compiled_row(
                 "SELECT count(*) FROM import_manifest WHERE project_id=?1 AND entity='state'",
                 [project],
                 |r| r.get(0),
@@ -2891,7 +3021,7 @@ impl Unit<'_, '_> {
             if manifests != i64::from(progress.complete) {
                 return Err(backend("state completion provenance count differs").into());
             }
-            let manifest: Option<String> = self.tx.query_row("SELECT source_sha256 FROM import_manifest WHERE project_id=?1 AND entity='state' AND entity_id='state.json'", [project], |r|r.get(0)).optional()?;
+            let manifest: Option<String> = self.tx.compiled_row("SELECT source_sha256 FROM import_manifest WHERE project_id=?1 AND entity='state' AND entity_id='state.json'", [project], |r|r.get(0)).optional()?;
             if manifest != progress.complete.then(|| plan.source.sha256.clone()) {
                 return Err(backend("state completion provenance differs").into());
             }
@@ -2913,7 +3043,7 @@ impl Unit<'_, '_> {
                 EntityKind::Agent => "agent",
                 _ => return Err(backend("invalid state group entity").into()),
             };
-            let manifest: Option<String> = self.tx.query_row("SELECT source_sha256 FROM import_manifest WHERE project_id=?1 AND entity=?2 AND entity_id=?3", params![project,family,row.entity.id()], |r|r.get(0)).optional()?;
+            let manifest: Option<String> = self.tx.compiled_row("SELECT source_sha256 FROM import_manifest WHERE project_id=?1 AND entity=?2 AND entity_id=?3", params![project,family,row.entity.id()], |r|r.get(0)).optional()?;
             if manifest.as_ref() != Some(&row.source_sha256) {
                 return Err(backend("state group source provenance differs").into());
             }
@@ -2972,7 +3102,7 @@ impl Unit<'_, '_> {
                 return Ok(progress);
             }
             let project = self.caller().project.clone();
-            let marker: String = self.tx.query_row(
+            let marker: String = self.tx.compiled_row(
                 "SELECT value FROM daemon_config WHERE key=?1",
                 [format!("import:{project}")],
                 |r| progress_bounds::row(r, 0, source),
@@ -2990,8 +3120,13 @@ impl Unit<'_, '_> {
                 {
                     return Err(backend("state group is incomplete or reordered").into());
                 }
-                for row in &rows {
-                    self.verify_state_entity(row, &row.entity, false)?;
+                // The locked session already authenticated the original rows
+                // before entering recovery. Direct callers stay cold; final
+                // validation still checks the entire committed target prefix.
+                if cold {
+                    for row in &rows {
+                        self.verify_state_entity(row, &row.entity, false)?;
+                    }
                 }
                 // Native Run/Agent updates preserve allocation/position metadata.
                 // Charge their actual writes before reserving the Task leaf.
@@ -2999,32 +3134,48 @@ impl Unit<'_, '_> {
                     .iter()
                     .filter(|row| row.entity.kind() != EntityKind::Task)
                 {
-                    let target = plan.target(&row.entity);
-                    if target != row.entity {
-                        self.update(target.clone(), Revision::ONE)?;
+                    let mut target = plan.target_or_original(&row.entity);
+                    if target.as_ref() != &row.entity {
+                        #[cfg(test)]
+                        let original = state_tests::target_allocation(&target);
+                        // Native update returns the original owned target. This
+                        // supplies expected values, not strict hydration.
+                        target = std::borrow::Cow::Owned(
+                            self.update(target.into_owned(), Revision::ONE)?.entity,
+                        );
+                        #[cfg(test)]
+                        state_tests::observe_target_update(original, &target);
                     }
-                    self.verify_state_entity(row, &target, true)?;
+                    if cold {
+                        self.verify_state_entity(row, &target, true)?;
+                    }
                 }
-                for row in rows
-                    .iter()
-                    .filter(|row| row.entity.kind() == EntityKind::Task)
-                {
-                    let Entity::Task(target) = plan.target(&row.entity) else {
-                        unreachable!()
+                for (index, row) in rows.iter().enumerate() {
+                    let record = if row.entity.kind() == EntityKind::Task {
+                        let Entity::Task(target) = plan.target(&row.entity) else {
+                            unreachable!()
+                        };
+                        let position = row
+                            .task_source
+                            .as_ref()
+                            .ok_or_else(|| backend("state Task source rank missing"))?
+                            .rank;
+                        // Prior manifests are in total_changes already. Reserve
+                        // only the remaining manifests and final checkpoint.
+                        let reserved =
+                            self.tx.total_changes() - before + (rows.len() - index) as u64 + 1;
+                        let record =
+                            self.recover_import_task(source, row, position, &target, reserved)?;
+                        if cold {
+                            self.verify_state_entity(row, &Entity::Task(target), true)?;
+                        }
+                        // The leaf strictly hydrated this result on this same
+                        // transaction. Digest it before moving to the next row.
+                        record
+                    } else {
+                        self.import_get(row.entity.kind(), row.entity.id())?
+                            .ok_or_else(|| backend("recovery target missing"))?
                     };
-                    let position = row
-                        .task_source
-                        .as_ref()
-                        .ok_or_else(|| backend("state Task source rank missing"))?
-                        .rank;
-                    let reserved = self.tx.total_changes() - before + rows.len() as u64 + 1;
-                    self.recover_import_task(source, row, position, &target, reserved)?;
-                    self.verify_state_entity(row, &Entity::Task(target), true)?;
-                }
-                for row in &rows {
-                    let record = self
-                        .import_get(row.entity.kind(), row.entity.id())?
-                        .ok_or_else(|| backend("recovery target missing"))?;
                     let hash = self.recovery_digest(&row.source_sha256, &record)?;
                     self.tx.execute("INSERT INTO import_manifest(project_id,entity,entity_id,source_sha256,imported_at) VALUES(?1,?2,?3,?4,?5)",params![project,format!("state_{}",state_family(row.entity.kind())?),row.entity.id(),hash,self.now])?;
                 }
@@ -3125,7 +3276,7 @@ impl Unit<'_, '_> {
             } else {
                 " AND id_form=0"
             };
-            let mut statement = self.tx.prepare(&format!(
+            let mut statement = self.tx.compiled_prepare(&format!(
                 "SELECT * FROM {table} WHERE project_id=?1 AND id=?2{form}"
             ))?;
             let columns = statement.column_count();
@@ -3159,16 +3310,16 @@ impl Unit<'_, '_> {
     }
     fn check_state_task_metadata(&self, id: &str) -> store::Result<()> {
         port((|| -> Result<()> {
-            let valid: bool = self.tx.query_row("SELECT created_by_kind='owner' AND created_by_run_id IS NULL AND landing_state IS CASE WHEN status='done' THEN 'skipped' ELSE NULL END AND review IS NULL AND legacy_proof IS NULL AND outputs IS NULL AND accepted_by IS NULL AND accepted_at IS NULL AND accepted_run_id IS NULL AND landed_commit IS NULL AND landed_into IS NULL AND landed_at IS NULL AND landing_attempts=0 AND landing_conflict_paths IS NULL AND attention_reason IS NULL AND attention_since IS NULL FROM tasks WHERE project_id=?1 AND id=?2", params![self.caller().project,id], |r|r.get(0))?;
+            let valid: bool = self.tx.compiled_row("SELECT created_by_kind='owner' AND created_by_run_id IS NULL AND landing_state IS CASE WHEN status='done' THEN 'skipped' ELSE NULL END AND review IS NULL AND legacy_proof IS NULL AND outputs IS NULL AND accepted_by IS NULL AND accepted_at IS NULL AND accepted_run_id IS NULL AND landed_commit IS NULL AND landed_into IS NULL AND landed_at IS NULL AND landing_attempts=0 AND landing_conflict_paths IS NULL AND attention_reason IS NULL AND attention_since IS NULL FROM tasks WHERE project_id=?1 AND id=?2", params![self.caller().project,id], |r|r.get(0))?;
             if !valid {
                 return Err(backend("state Task ownership or landing metadata differs").into());
             }
-            let watermark: i64 = self.tx.query_row(
+            let watermark: i64 = self.tx.compiled_row(
                 "SELECT value FROM counters WHERE project_id=?1 AND name='position:task'",
                 [&self.caller().project],
                 |r| r.get(0),
             )?;
-            let highest: i64 = self.tx.query_row(
+            let highest: i64 = self.tx.compiled_row(
                 "SELECT max(position) FROM tasks WHERE project_id=?1",
                 [&self.caller().project],
                 |r| r.get(0),
@@ -3497,6 +3648,293 @@ mod state_tests {
                 .len()
         );
         assert_eq!(complete.legacy_files, vec!["state.json"]);
+    }
+
+    thread_local! {
+        static RECOVERY_TASK_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    thread_local! {
+        static TARGET_UPDATES: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn target_allocation(entity: &Entity) -> (usize, usize) {
+        match entity {
+            Entity::Agent(agent) => (
+                agent.as_ref() as *const _ as usize,
+                agent.name.as_ptr() as usize,
+            ),
+            Entity::Run(run) => (
+                run.as_ref() as *const _ as usize,
+                run.prompt.as_ptr() as usize,
+            ),
+            _ => unreachable!(),
+        }
+    }
+
+    pub(super) fn observe_target_update(original: (usize, usize), returned: &Entity) {
+        if let Some(count) = TARGET_UPDATES.get() {
+            assert_eq!(
+                target_allocation(returned),
+                original,
+                "state update must return original target allocations"
+            );
+            TARGET_UPDATES.set(Some(count + 1));
+        }
+    }
+
+    #[tokio::test]
+    async fn fixed_point_projects_each_recovered_target_once_and_reads_native_rows() {
+        let source = tempfile::tempdir().unwrap();
+        let _fixture = prepared(source.path(), snapshot(), true).await;
+        let budget = crate::import::memory::Budget::new(Default::default());
+        let prepared = Arc::new(
+            preflight::prepare(
+                source.path().into(),
+                preflight::Options::new(budget.clone()),
+                Arc::new(preflight::SystemProbe),
+            )
+            .await
+            .unwrap(),
+        );
+        assert!(!prepared.report.refused());
+        let source_path = source.path().to_str().unwrap().to_owned();
+        let (_root, data) = crate::sqlite::test_data();
+        let data = Arc::new(data);
+        let storage = SqliteStorage::open_with_memory(
+            data.clone(),
+            StorageOptions::default(),
+            super::super::SqliteMemory::new(budget).unwrap(),
+        )
+        .unwrap();
+        originals(&storage, &source_path, prepared.clone()).await;
+        step(&storage, &source_path, prepared.clone())
+            .await
+            .result
+            .unwrap();
+        let (attempt, session) = storage
+            .begin_import_tasks(caller(), source_path)
+            .await
+            .unwrap();
+        attempt.result.unwrap();
+        let mut session = session.unwrap();
+        storage
+            .retained_write(caller(), store::Lane::Entities, None)
+            .attempt_unit(Box::new(|_| {
+                crate::import::StatePlan::target_projection_count(Some(0));
+                Ok(())
+            }))
+            .await
+            .unwrap()
+            .result
+            .unwrap();
+        storage
+            .validate_import_source_in_session(&mut session, prepared.clone())
+            .await
+            .unwrap()
+            .result
+            .unwrap();
+        let count = Arc::new(AtomicU64::new(0));
+        let observed = count.clone();
+        storage
+            .retained_write(caller(), store::Lane::Entities, None)
+            .attempt_unit(Box::new(move |_| {
+                observed.store(
+                    crate::import::StatePlan::target_projection_count(None).unwrap(),
+                    Ordering::SeqCst,
+                );
+                Ok(())
+            }))
+            .await
+            .unwrap()
+            .result
+            .unwrap();
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            3,
+            "one expected projection for each recovered Task, Agent and Run"
+        );
+        let before = dump(&data);
+        let connection = rusqlite::Connection::open(data.database_path()).unwrap();
+        connection
+            .execute("UPDATE runs SET branch='corrupted-native-branch'", [])
+            .unwrap();
+        drop(connection);
+        assert_ne!(before, dump(&data));
+        let failed = storage
+            .validate_import_source_in_session(&mut session, prepared)
+            .await
+            .unwrap();
+        assert!(
+            failed.result.is_err(),
+            "fixed-point validation must strictly hydrate the native row"
+        );
+        assert!(!session.valid);
+        storage.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn preserved_state_targets_borrow_original_allocations() {
+        let source = tempfile::tempdir().unwrap();
+        let prepared = prepared(source.path(), snapshot(), true).await;
+        let mut plan = (*prepared.state_plan()).clone();
+        let rows = tokio::task::spawn_blocking(move || prepared.load_state_group(0))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rows.len(), 3);
+        for row in &rows {
+            let changed = plan.target_or_original(&row.entity);
+            assert!(matches!(changed, std::borrow::Cow::Owned(_)));
+            assert_ne!(changed.as_ref(), &row.entity);
+        }
+        for change in &mut plan.changes {
+            change.preserve = true;
+        }
+        for row in &rows {
+            let target = plan.target_or_original(&row.entity);
+            assert!(
+                std::ptr::eq(target.as_ref(), &row.entity),
+                "preserved target must borrow original"
+            );
+            assert_eq!(target.as_ref(), &row.entity);
+            assert_eq!(plan.target(&row.entity), row.entity);
+        }
+        plan.changes.clear();
+        plan.index = None;
+        for row in &rows {
+            let target = plan.target_or_original(&row.entity);
+            assert!(
+                std::ptr::eq(target.as_ref(), &row.entity),
+                "absent change must borrow original"
+            );
+            assert_eq!(target.as_ref(), &row.entity);
+            assert_eq!(plan.target(&row.entity), row.entity);
+        }
+    }
+
+    #[tokio::test]
+    async fn state_update_keeps_original_agent_and_run_targets() {
+        let source = tempfile::tempdir().unwrap();
+        let prepared = prepared(source.path(), snapshot(), true).await;
+        let source_path = source.path().to_str().unwrap().to_owned();
+        let (_root, data) = crate::sqlite::test_data();
+        let storage = open(Arc::new(data), Arc::new(AtomicU64::new(0)));
+        originals(&storage, &source_path, prepared.clone()).await;
+        let input = prepared.clone();
+        let rows = tokio::task::spawn_blocking(move || input.load_state_group(0))
+            .await
+            .unwrap()
+            .unwrap();
+        let plan = prepared.state_plan();
+        storage
+            .retained_write(caller(), store::Lane::Entities, None)
+            .attempt_unit(Box::new(move |unit| {
+                TARGET_UPDATES.set(Some(0));
+                let result = unit.apply_state_step(&source_path, &plan, rows);
+                assert_eq!(
+                    TARGET_UPDATES.take(),
+                    Some(2),
+                    "both Agent and Run updates must be observed"
+                );
+                result
+            }))
+            .await
+            .unwrap()
+            .result
+            .unwrap();
+        storage.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn warm_state_digest_uses_the_verified_task_recovery_record() {
+        let source = tempfile::tempdir().unwrap();
+        let prepared = prepared(source.path(), snapshot(), true).await;
+        let source_path = source.path().to_str().unwrap();
+        let (_root, data) = crate::sqlite::test_data();
+        let data = Arc::new(data);
+        let reads = Arc::new(AtomicU64::new(0));
+        let observed = reads.clone();
+        let changes = Arc::new(AtomicU64::new(0));
+        let measured_changes = changes.clone();
+        let mut previous = 0;
+        let options = StorageOptions {
+            writer_setup: Some(Box::new(|connection| {
+                connection.trace_v2(
+                rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(|event: rusqlite::trace::TraceEvent<'_>| {
+                    if let rusqlite::trace::TraceEvent::Stmt(_, sql) = event
+                        && sql.starts_with("SELECT id,goal_id,title,description,status,priority,assignee_agent_id,")
+                    {
+                        RECOVERY_TASK_READS.with(|reads| reads.set(reads.get() + 1));
+                    }
+                }),
+            ).unwrap();
+            })),
+            writer_commit_probe: Some(Box::new(move |tx| {
+                observed.store(
+                    RECOVERY_TASK_READS.with(|reads| reads.replace(0)),
+                    Ordering::SeqCst,
+                );
+                measured_changes.store(tx.total_changes() - previous, Ordering::SeqCst);
+                previous = tx.total_changes();
+                None
+            })),
+            ..StorageOptions::default()
+        };
+        let storage = SqliteStorage::open(data.clone(), options).unwrap();
+        originals(&storage, source_path, prepared.clone()).await;
+        let (attempt, session) = storage
+            .begin_import_state(caller(), source_path.into(), prepared.state_plan())
+            .await
+            .unwrap();
+        attempt.result.unwrap();
+        let mut session = session.unwrap();
+        let input = prepared.clone();
+        let rows = tokio::task::spawn_blocking(move || input.load_state_group_in_session(0))
+            .await
+            .unwrap()
+            .unwrap();
+        storage
+            .import_state_session_step(&mut session, rows)
+            .await
+            .unwrap()
+            .result
+            .unwrap();
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            2,
+            "digest must consume the strictly verified recovery result without a third Task hydration"
+        );
+        assert!(changes.load(Ordering::SeqCst) <= 1000);
+        assert_eq!(session.status().0, 1);
+        storage.close().await.unwrap();
+        // Cold validation still authenticates the durable recovered checkpoint.
+        let storage = open(data.clone(), changes);
+        let (attempt, status) = storage
+            .check_import_state(caller(), source_path.into(), prepared.state_plan())
+            .await
+            .unwrap();
+        attempt.result.unwrap();
+        assert_eq!(status.0, 1);
+        let conn = rusqlite::Connection::open(data.database_path()).unwrap();
+        assert_eq!(
+            conn.query_row("SELECT status FROM tasks", [], |row| row
+                .get::<_, String>(0))
+                .unwrap(),
+            "cancelled"
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM import_manifest WHERE entity='state_task'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1
+        );
+        drop(conn);
+        storage.close().await.unwrap();
     }
 
     #[tokio::test]
@@ -4476,7 +4914,7 @@ impl Unit<'_, '_> {
             if !matches!(self.caller().principal, Principal::Owner { .. }) {
                 return Err(backend("event import requires owner").into());
             }
-            let mut statement = self.tx.prepare(
+            let mut statement = self.tx.compiled_prepare(
                 "SELECT key,value FROM daemon_config WHERE substr(key,1,14)='import-events:'",
             )?;
             let rows = statement.query_map([], |r| {
@@ -4499,19 +4937,19 @@ impl Unit<'_, '_> {
                 {
                     return Err(backend("event source/progress changed").into());
                 }
-                let counts:(i64,i64)=self.tx.query_row("SELECT (SELECT count(*) FROM run_events WHERE project_id=?1 AND run_id=?2),(SELECT count(*) FROM run_event_gaps WHERE project_id=?1 AND run_id=?2)",params![self.caller().project,p.run],|r|Ok((r.get(0)?,r.get(1)?)))?;
+                let counts:(i64,i64)=self.tx.compiled_row("SELECT (SELECT count(*) FROM run_events WHERE project_id=?1 AND run_id=?2),(SELECT count(*) FROM run_event_gaps WHERE project_id=?1 AND run_id=?2)",params![self.caller().project,p.run],|r|Ok((r.get(0)?,r.get(1)?)))?;
                 if counts != (p.events as i64, p.gaps as i64) {
                     return Err(backend("event prefix rows missing or unaccounted").into());
                 }
-                let last: i64 = self.tx.query_row("SELECT max(coalesce((SELECT max(seq) FROM run_events WHERE project_id=?1 AND run_id=?2),0),coalesce((SELECT max(after_seq+dropped) FROM run_event_gaps WHERE project_id=?1 AND run_id=?2),0))",params![self.caller().project,p.run],|r|r.get(0))?;
+                let last: i64 = self.tx.compiled_row("SELECT max(coalesce((SELECT max(seq) FROM run_events WHERE project_id=?1 AND run_id=?2),0),coalesce((SELECT max(after_seq+dropped) FROM run_event_gaps WHERE project_id=?1 AND run_id=?2),0))",params![self.caller().project,p.run],|r|r.get(0))?;
                 if last != p.last as i64 {
                     return Err(backend("event last physical line differs").into());
                 }
             }
-            let mut statement=self.tx.prepare("SELECT run_id FROM run_events WHERE project_id=?1 UNION SELECT run_id FROM run_event_gaps WHERE project_id=?1")?;
+            let mut statement=self.tx.compiled_prepare("SELECT run_id FROM run_events WHERE project_id=?1 UNION SELECT run_id FROM run_event_gaps WHERE project_id=?1")?;
             for row in statement.query_map([&self.caller().project], |r| r.get::<_, String>(0))? {
                 let run = row?;
-                let known: bool = self.tx.query_row(
+                let known: bool = self.tx.compiled_row(
                     "SELECT EXISTS(SELECT 1 FROM daemon_config WHERE key=?1)",
                     [event_key(&self.caller().project, &run)?],
                     |r| r.get(0),
@@ -4548,7 +4986,7 @@ impl Unit<'_, '_> {
             let project = self.caller().project.clone();
             let marker: Option<String> = self
                 .tx
-                .query_row(
+                .compiled_row(
                     "SELECT value FROM daemon_config WHERE key=?1",
                     [format!("import:{project}")],
                     |r| progress_bounds::row(r, 0, &batch.source),
@@ -4561,7 +4999,7 @@ impl Unit<'_, '_> {
             let key = event_key(&project, &batch.run)?;
             let raw: Option<String> = self
                 .tx
-                .query_row(
+                .compiled_row(
                     "SELECT value FROM daemon_config WHERE key=?1",
                     [&key],
                     |r| progress_bounds::checkpoint_row(r, 0, &batch.source, "event"),
@@ -4639,7 +5077,7 @@ impl Unit<'_, '_> {
                         }
                     }
                     ImportEvent::Gap { first, last } => {
-                        let found:Option<i64>=self.tx.query_row("SELECT dropped FROM run_event_gaps WHERE project_id=?1 AND run_id=?2 AND after_seq=?3",params![project,batch.run,(first-1) as i64],|r|r.get(0)).optional()?;
+                        let found:Option<i64>=self.tx.compiled_row("SELECT dropped FROM run_event_gaps WHERE project_id=?1 AND run_id=?2 AND after_seq=?3",params![project,batch.run,(first-1) as i64],|r|r.get(0)).optional()?;
                         if retained && found != Some((last - first + 1) as i64)
                             || !retained && found.is_some()
                         {
@@ -5155,7 +5593,7 @@ impl Unit<'_, '_> {
         let project = &self.caller().project;
         let revision: i64 = self
             .tx
-            .query_row(
+            .compiled_row(
                 "SELECT revision FROM tasks WHERE project_id=?1 AND id=?2",
                 params![project, task],
                 |r| r.get(0),
@@ -5238,7 +5676,7 @@ impl Unit<'_, '_> {
         let project = &self.caller().project;
         let sizes: Option<(i64, i64)> = self
             .tx
-            .query_row(
+            .compiled_row(
                 "SELECT d.detail_bytes,
                         COALESCE((SELECT SUM(r.size) FROM task_blob_refs r
                                   WHERE r.project_id=d.project_id AND r.task_id=d.task_id), 0)
@@ -5269,7 +5707,7 @@ impl Unit<'_, '_> {
                 return Err(backend("attachment import requires owner").into());
             }
             let project = &self.caller().project;
-            let mut statement = self.tx.prepare(
+            let mut statement = self.tx.compiled_prepare(
                 "SELECT key,value FROM daemon_config WHERE substr(key,1,19)='import-attachments:'",
             )?;
             for row in statement.query_map([], |r| {
@@ -5289,19 +5727,19 @@ impl Unit<'_, '_> {
                 {
                     return Err(backend("attachment source/progress changed").into());
                 }
-                let found: Option<(String,i64,String)> = self.tx.query_row("SELECT a.sha256,b.size,b.storage_location FROM task_attachments a JOIN blobs b ON b.project_id=a.project_id AND b.sha256=a.sha256 WHERE a.project_id=?1 AND a.task_id=?2 AND a.name=?3", params![project,p.task,p.name], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+                let found: Option<(String,i64,String)> = self.tx.compiled_row("SELECT a.sha256,b.size,b.storage_location FROM task_attachments a JOIN blobs b ON b.project_id=a.project_id AND b.sha256=a.sha256 WHERE a.project_id=?1 AND a.task_id=?2 AND a.name=?3", params![project,p.task,p.name], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
                 if found != Some((p.hash, p.bytes as i64, "disk".into())) {
                     return Err(backend("attachment reference or registration changed").into());
                 }
             }
-            let mut statement = self
-                .tx
-                .prepare("SELECT task_id,name FROM task_attachments WHERE project_id=?1")?;
+            let mut statement = self.tx.compiled_prepare(
+                "SELECT task_id,name FROM task_attachments WHERE project_id=?1",
+            )?;
             for row in statement.query_map([project], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
             })? {
                 let (task, name) = row?;
-                let exists: bool = self.tx.query_row(
+                let exists: bool = self.tx.compiled_row(
                     "SELECT EXISTS(SELECT 1 FROM daemon_config WHERE key=?1)",
                     [attachment_key(project, &task, &name)?],
                     |r| r.get(0),
@@ -5335,7 +5773,7 @@ impl Unit<'_, '_> {
             let project = &self.caller().project;
             let marker: Option<String> = self
                 .tx
-                .query_row(
+                .compiled_row(
                     "SELECT value FROM daemon_config WHERE key=?1",
                     [format!("import:{project}")],
                     |r| progress_bounds::row(r, 0, &input.source),
@@ -5348,13 +5786,13 @@ impl Unit<'_, '_> {
             let key = attachment_key(project, &input.task, &input.name)?;
             let raw: Option<String> = self
                 .tx
-                .query_row(
+                .compiled_row(
                     "SELECT value FROM daemon_config WHERE key=?1",
                     [&key],
                     |r| progress_bounds::checkpoint_row(r, 0, &input.source, "attachment"),
                 )
                 .optional()?;
-            let reference: Option<String> = self.tx.query_row("SELECT sha256 FROM task_attachments WHERE project_id=?1 AND task_id=?2 AND name=?3", params![project,input.task,input.name], |r|r.get(0)).optional()?;
+            let reference: Option<String> = self.tx.compiled_row("SELECT sha256 FROM task_attachments WHERE project_id=?1 AND task_id=?2 AND name=?3", params![project,input.task,input.name], |r|r.get(0)).optional()?;
             let expected = AttachmentProgress {
                 source: input.source,
                 task: input.task.clone(),
@@ -5484,12 +5922,12 @@ impl SqliteStorage {
                         None => backend("cannot inspect locked import snapshot").into(),
                     })?;
             let connection = snapshot.connection.transaction()?;
-            let table: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='daemon_config')",[],|r|r.get(0))?;
+            let table: bool = connection.compiled_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='daemon_config')",[],|r|r.get(0))?;
             if !table {
                 return Ok(());
             }
             let value: Option<String> = connection
-                .query_row(
+                .compiled_row(
                     "SELECT value FROM daemon_config WHERE key=?1",
                     [format!("import:{project}")],
                     |r| progress_bounds::row(r, 0, source),
@@ -5553,7 +5991,7 @@ impl SqliteStorage {
                             return Err(backend("invalid absent legacy file").into());
                         }
                     }
-                    let completed: bool = unit.tx.query_row(
+                    let completed: bool = unit.tx.compiled_row(
                         "SELECT EXISTS(SELECT 1 FROM daemon_config WHERE key=?1)",
                         [crate::import::completion::ImportComplete::key(project)],
                         |r| r.get(0),
@@ -5564,7 +6002,7 @@ impl SqliteStorage {
                     let key = format!("import:{project}");
                     let prior: Option<String> = unit
                         .tx
-                        .query_row(
+                        .compiled_row(
                             "SELECT value FROM daemon_config WHERE key=?1",
                             [&key],
                             |r| progress_bounds::row(r, 0, &source),
@@ -5675,21 +6113,21 @@ impl SqliteStorage {
                 }
                 let project = unit.caller().project.clone();
                 let key = format!("import:{project}");
-                let marker: String = unit.tx.query_row("SELECT value FROM daemon_config WHERE key=?1",[&key],|r|progress_bounds::row(r,0,&source))?;
+                let marker: String = unit.tx.compiled_row("SELECT value FROM daemon_config WHERE key=?1",[&key],|r|progress_bounds::row(r,0,&source))?;
                 let unfinished = ImportProgress::parse(Some(&marker),&source)?;
                 if unfinished.task.is_some() { return Err(backend("Task still staging").into()); }
-                let accounted: bool = unit.tx.query_row("SELECT (SELECT count(*) FROM tasks WHERE project_id=?1)=(SELECT count(*) FROM import_manifest WHERE project_id=?1 AND entity='task')",[&project],|r|r.get(0))?;
+                let accounted: bool = unit.tx.compiled_row("SELECT (SELECT count(*) FROM tasks WHERE project_id=?1)=(SELECT count(*) FROM import_manifest WHERE project_id=?1 AND entity='task')",[&project],|r|r.get(0))?;
                 if !accounted { return Err(backend("unaccounted Task parents; completion refused").into()); }
                 let pins = unfinished.legacy_files.ok_or_else(||backend("missing legacy baseline"))?;
-                let count: i64 = unit.tx.query_row("SELECT count(*) FROM import_manifest WHERE project_id=?1 AND entity IN ('task','agent','goal','team','run','message','context','config','template')",[&project],|r|r.get(0))?;
+                let count: i64 = unit.tx.compiled_row("SELECT count(*) FROM import_manifest WHERE project_id=?1 AND entity IN ('task','agent','goal','team','run','message','context','config','template')",[&project],|r|r.get(0))?;
                 if count != inventory.len() as i64 { return Err(backend("source inventory incomplete").into()); }
                 for run in events.keys() {
-                    let value: String = unit.tx.query_row("SELECT value FROM daemon_config WHERE key=?1",[event_key(&project,run)?],|r|progress_bounds::checkpoint_row(r,0,&source,"event"))?;
+                    let value: String = unit.tx.compiled_row("SELECT value FROM daemon_config WHERE key=?1",[event_key(&project,run)?],|r|progress_bounds::checkpoint_row(r,0,&source,"event"))?;
                     let event: EventProgress = serde_json::from_str(&value).map_err(|_|backend("invalid event completion"))?;
                     if !event.complete { return Err(backend("event stream incomplete").into()); }
                 }
                 for (task,name) in attachments.keys() {
-                    let present: bool = unit.tx.query_row("SELECT EXISTS(SELECT 1 FROM daemon_config WHERE key=?1)",[attachment_key(&project,task,name)?],|r|r.get(0))?;
+                    let present: bool = unit.tx.compiled_row("SELECT EXISTS(SELECT 1 FROM daemon_config WHERE key=?1)",[attachment_key(&project,task,name)?],|r|r.get(0))?;
                     if !present { return Err(backend("attachment incomplete").into()); }
                 }
                 let files: Vec<_> = pins.iter().filter_map(|pin| pin.manifest()).collect();

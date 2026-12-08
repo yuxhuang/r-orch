@@ -53,6 +53,10 @@ pub struct ImportBatch {
 
 /// Checked source hashes and, for indexed families, their dense source-order rank.
 /// A resume may append after retained rows, but may not silently reorder them.
+/// In an indexed family, unlisted IDs follow listed rows in ID order: inserting
+/// an unlisted ID before a retained one changes its rank and refuses resume.
+/// Preserving ranks is necessary, not sufficient; baseline and payload checks
+/// must also accept the source. Completed replay does not append source rows.
 pub type ImportInventory =
     memory::Catalogue<(orch_core::store::EntityKind, String), (String, Option<u64>)>;
 

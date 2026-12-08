@@ -374,6 +374,10 @@ impl PreparedImport {
             self.task_inventory.capacity(),
         )
     }
+    pub(crate) fn belongs_to(&self, source: &str, budget: &super::memory::Budget) -> bool {
+        self.project == std::path::Path::new(source) && self.budget.shares_ledger(budget)
+    }
+
     pub fn legacy_pins(&self) -> Vec<super::completion::LegacyPin> {
         self.legacy_pins.clone()
     }
@@ -993,25 +997,34 @@ impl PreparedImport {
                 "entity changed since preflight".into(),
             ));
         }
-        // YAML uses its guarded decoder on a separate runtime, as preflight does.
-        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
-        let entity = match input.store {
-            "tasks" => runtime
-                .block_on(decode_yaml(&bytes, limits))
-                .map(|v| Entity::Task(Box::new(v))),
-            "agents" => runtime
-                .block_on(decode_yaml(&bytes, limits))
-                .map(|v| Entity::Agent(Box::new(v))),
-            "goals" => runtime
-                .block_on(decode_yaml(&bytes, limits))
-                .map(|v| Entity::Goal(Box::new(v))),
-            "teams" => runtime
-                .block_on(decode_yaml(&bytes, limits))
-                .map(|v| Entity::Team(Box::new(v))),
-            "runs" => super::legacy_run::decode(&bytes).map(|(v, _)| Entity::Run(Box::new(v))),
-            "messages" => decode_json(&bytes, limits).map(|v| Entity::Message(Box::new(v))),
-            "context" => decode_json(&bytes, limits).map(Entity::Context),
-            _ => unreachable!("native source family"),
+        let entity = if yaml {
+            // Only YAML needs an executor for its guarded decoder. Keep that
+            // runtime local to this row; the JSON decoders are synchronous.
+            #[cfg(test)]
+            allocation_tests::row_runtime_created();
+            let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+            match input.store {
+                "tasks" => runtime
+                    .block_on(decode_yaml(&bytes, limits))
+                    .map(|v| Entity::Task(Box::new(v))),
+                "agents" => runtime
+                    .block_on(decode_yaml(&bytes, limits))
+                    .map(|v| Entity::Agent(Box::new(v))),
+                "goals" => runtime
+                    .block_on(decode_yaml(&bytes, limits))
+                    .map(|v| Entity::Goal(Box::new(v))),
+                "teams" => runtime
+                    .block_on(decode_yaml(&bytes, limits))
+                    .map(|v| Entity::Team(Box::new(v))),
+                _ => unreachable!("YAML source family"),
+            }
+        } else {
+            match input.store {
+                "runs" => super::legacy_run::decode(&bytes).map(|(v, _)| Entity::Run(Box::new(v))),
+                "messages" => decode_json(&bytes, limits).map(|v| Entity::Message(Box::new(v))),
+                "context" => decode_json(&bytes, limits).map(Entity::Context),
+                _ => unreachable!("JSON source family"),
+            }
         }
         .map_err(|_| PreflightError::Source("entity no longer decodes".into()))?;
         if entity.id() != input.id {
@@ -1538,6 +1551,10 @@ mod allocation_tests {
         static TEMPLATE_MAPS: Cell<usize> = const { Cell::new(0) };
         static GROW_AT_READ: std::cell::RefCell<Option<(std::path::PathBuf, usize)>> =
             const { std::cell::RefCell::new(None) };
+        static ROW_RUNTIMES: Cell<usize> = const { Cell::new(0) };
+    }
+    pub(super) fn row_runtime_created() {
+        ROW_RUNTIMES.set(ROW_RUNTIMES.get() + 1);
     }
     pub(super) fn read_request(bytes: usize) {
         MAX_READ.set(MAX_READ.get().max(bytes));
@@ -1672,6 +1689,86 @@ mod allocation_tests {
         let refused = std::thread::scope(|scope| scope.spawn(|| value.load_row(0)).join().unwrap());
         assert!(matches!(refused, Err(PreflightError::Source(_))));
         assert_eq!(budget.remaining().unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn source_rows_construct_runtimes_only_for_yaml() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join(".orchestry");
+        for name in ["tasks", "runs", "agents"] {
+            fs::create_dir_all(dir.join(name)).unwrap();
+        }
+        for (path, value) in [
+            (
+                "agents/synthetic_agent.yml",
+                serde_json::json!({
+                    "id":"synthetic_agent", "name":"synthetic", "adapter":"shell",
+                    "status":"idle", "config":{"approval_policy":"manual"},
+                    "stats":{"tasks_completed":0,"tasks_failed":0,"total_runs":0,"total_runtime_ms":0}
+                }),
+            ),
+            (
+                "tasks/task_run_local_0000.yml",
+                serde_json::json!({
+                    "id":"task_run_local_0000","title":"synthetic","description":"synthetic",
+                    "status":"done","priority":2,"attempts":1,"max_attempts":3,
+                    "created_at":"2025-01-01T00:00:00.000Z","updated_at":"2025-01-01T00:00:00.000Z"
+                }),
+            ),
+            (
+                "runs/run_local_0000.json",
+                serde_json::json!({
+                    "id":"run_local_0000","task_id":"task_run_local_0000","agent_id":"synthetic_agent",
+                    "attempt":1,"status":"succeeded","started_at":"2025-01-01T00:00:00.000Z",
+                    "workspace_path":"/never/open","prompt":"synthetic"
+                }),
+            ),
+        ] {
+            fs::write(dir.join(path), value.to_string()).unwrap();
+        }
+        let prepared = Arc::new(prepared(root.path()).await);
+        assert_eq!(prepared.native.len(), 3);
+        for index in 0..prepared.native.len() {
+            let input = prepared.clone();
+            let worker = tokio::task::spawn_blocking(move || {
+                assert!(tokio::runtime::Handle::try_current().is_ok());
+                ROW_RUNTIMES.set(0);
+                let row = input.load_row(index).unwrap();
+                let yaml = matches!(
+                    row.entity,
+                    orch_core::store::Entity::Task(_) | orch_core::store::Entity::Agent(_)
+                );
+                assert_eq!(
+                    ROW_RUNTIMES.get(),
+                    usize::from(yaml),
+                    "JSON has no async decoder"
+                );
+                row
+            })
+            .await
+            .unwrap();
+            let input = prepared.clone();
+            let cold = std::thread::spawn(move || {
+                assert!(tokio::runtime::Handle::try_current().is_err());
+                ROW_RUNTIMES.set(0);
+                let row = input.load_row(index).unwrap();
+                let yaml = matches!(
+                    row.entity,
+                    orch_core::store::Entity::Task(_) | orch_core::store::Entity::Agent(_)
+                );
+                assert_eq!(
+                    ROW_RUNTIMES.get(),
+                    usize::from(yaml),
+                    "JSON has no async decoder"
+                );
+                row
+            })
+            .join()
+            .unwrap();
+            assert_eq!(worker.entity, cold.entity);
+            assert_eq!(worker.source_sha256, cold.source_sha256);
+            assert_eq!(worker.task_source, cold.task_source);
+        }
     }
 
     #[tokio::test]

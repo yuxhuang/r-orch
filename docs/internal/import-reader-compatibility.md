@@ -19,13 +19,11 @@ bounded bytes it measured:
 | `config.yml` | Missing, a stream of no document, one null or non-mapping document, two documents or more, unknown keys, the effective `run_cap`, and whether the owner must confirm preapproval |
 | `tasks/_index.json`, `agents/_index.json`, `goals/_index.json`, `messages/_index.json`, `context/_index.json` | Missing or unreadable, a bad entry, a repeated identity, an entry with no file, a file the index does not list, an entry that differs from its file, and a preview of the order |
 
-`teams/` and `runs/` have no index. The first offline `orch import` caller runs this
-preflight before its native template writer. It writes templates only, supports resume
-of those templates, and reports every writing run as unfinished. The spec's
-[offline caller contract](../specs/2026-11-20-sqlite-storage.md#offline-importer-first-caller-as-built)
-lists the unsupported families and remaining obligations. The preflight itself creates,
-changes and removes nothing, and opens no path built from a value inside a document or
-an index.
+`teams/` and `runs/` have no index. The offline `orch import` caller runs this preflight before
+writing native config and entities; later phases retain state, events and attachments and can complete
+and publish discovery. The spec's [offline caller contract](../specs/2026-11-20-sqlite-storage.md#offline-importer-first-caller-as-built)
+records completion, resume and remaining acceptance boundaries. The preflight does not modify the source or destination. Private Run planning scratch is permitted
+under Escalation 15; no path built from a document or index value is opened.
 
 ## Config
 
@@ -80,7 +78,10 @@ JSON of the unknown keys. Above 65,536 bytes the check refuses under `legacy_con
 value and the report has no such field. R93 and R133 still decide the trust: only an owner
 session turns the policy on, and a command that would do it must name the policy in what
 the owner confirms, because a source's agent files are input and input alone never grants
-trust. The bounded template caller reports this preview but does not import settings or enable the policy. Owner confirmation before enabling it remains final T21 work (R93/R133).
+trust. The dry run reports this preview without enabling policy. A writing run requiring preapproval refuses
+before destination creation without `--yes`; successful completion commits the derived policy and names
+implicit trust in its result. A completed replay does not change it again (R93/R133). Unknown config
+cannot supply that authority.
 
 ## Indexes
 
@@ -228,30 +229,25 @@ against the import source. The original one-field fixture still has only the sco
 under N2. X-V13 interrupted and mid-stream terminal reads remain injected unit tests;
 the command-level open-error test does not replace that proof.
 
-Successful checks compare the same preflight preview before writing a template; they
-prove neither persistence of the previewed index order nor import of config settings or
-other entities. R111 checks report two events and one adjacent physical gap; storing their
-line numbers remains the full event importer's obligation. The existing
-`import_offline` command suite separately checks native template rollback, retained
-manifest/hash validation and resume. None of this is live-copy evidence.
+The preview/refusal tests alone do not prove native persistence. The separate
+`import_reader_full_caller` target checks native settings, dense positions, payloads and resume;
+`import_full_family` covers state, events, attachments and completion. Their existence is not a claim
+of a new run or complete T21 acceptance. None supplies live-copy evidence.
 
 ## Still open
 
-Issue 146 remains open for final T21 acceptance. Its bounded template caller tests
-supply config/index preflight parity and refusal evidence, not a complete import.
+Issue 146 remains open for final T21 acceptance. Config/index preflight parity is only part of it.
 
-- Full-family import, config and index-order persistence, R93/R133 owner confirmation
-  before enabling preapproval, state/events/attachments, large-body registration,
-  R121/R125 and completion stay with T21. A successful preview imports no policy.
-- The full importer still needs its integrated production-budget child-process time
-  and peak-RSS evidence, terminal-read rollback, checkpoint/resume equivalence and
-  source immutability. `source_budget` measures the preflight, not the full importer.
-- First-caller blocked-read cancellation and lock-lifetime acceptance stay with issue
-  192. The bounded caller's native-writer cancellation tests cover their stated surface.
-- The reader-level `import::index::reconcile` remains an older, unwired classifier. It
-  disagrees with the contract on a repeated identity and gathers every entity document
-  of a directory; the actual preflight does neither. Until removed, two classifiers exist.
+- Native config, index-order persistence, R93/R133 confirmation, state/events/attachments and completion
+  are implemented. The full integrated evidence, selected-memory allocation proof (E26 / issue 680)
+  and acceptance disposition remain outstanding. A successful preview imports no policy.
+- `source_budget` measures preflight, not the full importer; preserve the distinction when evaluating
+  process time, peak memory, rollback, checkpoint/resume and source preservation.
+- Issue 192's integrated acceptance remains with T21. Individual cancellation tests cover their stated
+  surfaces, not all blocking-read and source-lock behavior.
+- The reader-level `import::index::reconcile` remains an older, unwired classifier. It disagrees with the
+  contract on a repeated identity and gathers every entity document of a directory; preflight does neither.
 - A copy of the owner's live project requires separate permission. No test here reads it.
 
-This test change adds no format cutover or runtime behavior. The template caller's
-unfinished destination is not a usable imported project, and it writes no project pointer.
+A writing import can now complete and publish a project pointer; an unfinished prefix remains unusable.
+No evidence in this reference authorizes activation, cutover or release.
