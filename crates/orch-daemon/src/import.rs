@@ -1275,7 +1275,7 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
     // is created or acquired, so a limit that cannot hold it refuses with nothing
     // changed (a fresh path stays absent, a retained prefix stays as it was). The
     // guard moves into the storage below and lives until its last worker stops.
-    let storage_options = StorageOptions::default();
+    let mut storage_options = StorageOptions::default();
     let workers = {
         let _held = stage(&dest, "workers", &budget);
         match SqliteStorage::reserve_workers(&storage_options, &memory) {
@@ -1290,9 +1290,23 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
     // may retain it. The immutable maxima came from authenticated typed values,
     // so this acquisition introduces no source read or destination write.
     let _storage_working = match prepared.reserve_storage_working() {
-        Ok(working) => working,
-        Err(failure) => return refuse_memory(result, failure, Phase::PreWrite),
+        Ok(working) => Arc::new(working),
+        Err(failure) => {
+            result.unfinished = existing.is_some();
+            return refuse_memory(result, failure, Phase::PreWrite);
+        }
     };
+    #[cfg(test)]
+    native_tests::observe_codec(&dest, &_storage_working);
+    storage_options.import_custody = Some(_storage_working.clone());
+    let storage_window = match prepared.reserve_storage_window(existing.is_none()) {
+        Ok(window) => Arc::new(window),
+        Err(failure) => {
+            result.unfinished = existing.is_some();
+            return refuse_memory(result, failure, Phase::PreWrite);
+        }
+    };
+    storage_options.import_read_window = Some(storage_window.clone());
     // The first row remains live through resume validation. Probe the same later
     // load charges beside it and the worker envelope, without extra source reads.
     // The migration owner keeps this construction charge through startup. Probe
@@ -2034,11 +2048,17 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
             let path = dest.clone();
             let id = caller.project.clone();
             let selected = budget.clone();
+            let window = storage_window.clone();
+            let codec = _storage_working.clone();
             tokio::task::spawn_blocking(move || {
+                // This worker may outlive its async caller and all storage
+                // clients. Retain the original codec ledger until hydration ends.
+                let _codec = codec;
                 #[cfg(test)]
                 native_tests::pause_fresh_completion(&path);
-                let checked =
-                    orch_infra::import::completion::verify_completion(&path, &id, &selected);
+                let checked = orch_infra::import::completion::verify_completion_with_window(
+                    &path, &id, &selected, &window,
+                );
                 drop(held);
                 checked.map(|_| ())
             })
@@ -2277,6 +2297,84 @@ fn read_pointer(root: &ConfinedDir) -> Result<Option<String>, ()> {
 #[cfg(test)]
 mod native_tests {
     use super::*;
+    type CodecWeak = std::sync::Weak<orch_infra::import::memory::Reservation>;
+    type CodecObserver = (std::path::PathBuf, tokio::sync::oneshot::Sender<CodecWeak>);
+    static CODEC_OBSERVER: std::sync::Mutex<Option<CodecObserver>> = std::sync::Mutex::new(None);
+    pub(super) fn observe_codec(
+        destination: &Path,
+        codec: &Arc<orch_infra::import::memory::Reservation>,
+    ) {
+        let mut observer = CODEC_OBSERVER.lock().unwrap();
+        if observer
+            .as_ref()
+            .is_some_and(|(path, _)| path == destination)
+        {
+            let (_, sender) = observer.take().unwrap();
+            let _ = sender.send(Arc::downgrade(codec));
+        }
+    }
+
+    #[tokio::test]
+    async fn abandoned_terminal_worker_keeps_the_original_codec_custody() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        std::fs::create_dir_all(source.join(".orchestry/templates")).unwrap();
+        std::fs::write(source.join(".orchestry/templates/probe.md"), "small").unwrap();
+        let tmp = root.path().join("tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        let destination = root.path().join("destination");
+        let (entered, observed) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        *FRESH_COMPLETION_PAUSE.lock().unwrap() = Some(CompletionPause {
+            destination: destination.clone(),
+            entered,
+            release: wait,
+        });
+        let (send_codec, codec) = tokio::sync::oneshot::channel();
+        *CODEC_OBSERVER.lock().unwrap() = Some((destination.clone(), send_codec));
+        let importing = tokio::spawn(execute(
+            ImportRequest {
+                source: source.clone(),
+                data_home: root.path().join("home"),
+                data_dir: Some(destination.clone()),
+                tmp_dir: tmp,
+                socket: None,
+                dry_run: false,
+                resume: false,
+                confirm_preapproval: false,
+                assume_stopped: vec![],
+                memory_limit: None,
+            },
+            Arc::new(AtomicBool::new(false)),
+        ));
+        let codec = tokio::time::timeout(std::time::Duration::from_secs(10), codec)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), observed)
+            .await
+            .unwrap()
+            .unwrap();
+        importing.abort();
+        assert!(matches!(importing.await, Err(error) if error.is_cancelled()));
+        // Allow the ordinary storage workers to drain, leaving the actual
+        // detached terminal worker as the only legitimate codec custodian.
+        let alive = codec.upgrade().is_some();
+        release.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while codec.upgrade().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            alive,
+            "codec released while abandoned terminal worker can still hydrate"
+        );
+        assert!(!source.join(".orch-project").exists());
+    }
+
     struct CompletionPause {
         destination: std::path::PathBuf,
         entered: tokio::sync::oneshot::Sender<()>,

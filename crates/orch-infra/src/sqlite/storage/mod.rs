@@ -51,9 +51,119 @@ use std::{
 use tokio::sync::{Semaphore, oneshot};
 use view::{ReadView, Unit};
 
+/// Import-only physical whole-get capacity. An Arc retains the charge; only a
+/// live exclusive lease permits crediting this capacity against a reader.
+/// Ordinary storage never creates this owner.
+pub struct ImportReadWindow {
+    busy: Mutex<()>,
+    charge: crate::import::memory::Reservation,
+}
+impl ImportReadWindow {
+    pub fn bytes() -> Option<u64> {
+        crate::blob::MAX_BLOB_BYTES.checked_add(1)?.checked_mul(4)
+    }
+    pub fn reserve(
+        budget: &crate::import::memory::Budget,
+    ) -> std::result::Result<Self, crate::import::memory::MemoryFailure> {
+        use crate::import::memory::Mechanism;
+        let bytes = Self::bytes().ok_or_else(|| budget.overflow(Mechanism::Orch))?;
+        Ok(Self {
+            busy: Mutex::new(()),
+            charge: budget.reserve(Mechanism::Orch, bytes)?,
+        })
+    }
+    /// A same-ledger, exclusive no-read witness. Only preflight may construct
+    /// it after proving a fresh invocation has only small inline flat rows.
+    pub(crate) fn inline_only(
+        budget: &crate::import::memory::Budget,
+    ) -> std::result::Result<Self, crate::import::memory::MemoryFailure> {
+        Ok(Self {
+            busy: Mutex::new(()),
+            charge: budget.reserve(crate::import::memory::Mechanism::Orch, 0)?,
+        })
+    }
+    fn physical(&self) -> bool {
+        self.charge.bytes() != 0
+    }
+    pub fn belongs_to(&self, budget: &crate::import::memory::Budget) -> bool {
+        self.charge.belongs_to(budget)
+    }
+    /// Never wait behind a reader that might itself need the writer queue.
+    /// A nested or competing operation refuses before its first physical read.
+    pub(crate) fn borrow(
+        &self,
+        budget: &crate::import::memory::Budget,
+    ) -> store::Result<ImportReadLease<'_>> {
+        if !self.belongs_to(budget) {
+            return Err(backend("foreign import reader ledger"));
+        }
+        let held = match self.busy.try_lock() {
+            Ok(held) => held,
+            // The mutex contains no data. Unwinding destroys physical buffers
+            // before this lease; poisoning does not invalidate the capacity.
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                return Err(backend("import reader window busy"));
+            }
+        };
+        Ok(ImportReadLease {
+            window: self,
+            _held: held,
+        })
+    }
+}
+pub(crate) struct ImportReadLease<'a> {
+    window: &'a ImportReadWindow,
+    _held: std::sync::MutexGuard<'a, ()>,
+}
+impl ImportReadLease<'_> {
+    /// Check in the reader's selecting transaction, before content or native
+    /// readers can touch an object. Zero-byte and dangling references also
+    /// invalidate a no-read witness; absence never grants whole-get credit.
+    pub(crate) fn check_objects(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        project: &str,
+    ) -> store::Result<()> {
+        if self.window.physical() {
+            return Ok(());
+        }
+        for table in [
+            "blobs",
+            "task_blob_refs",
+            "entity_blob_refs",
+            "retry_blob_refs",
+            "task_attachments",
+            "run_events",
+        ] {
+            let exists: bool = tx
+                .query_row(
+                    &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE project_id=?1)"),
+                    [project],
+                    |r| r.get(0),
+                )
+                .map_err(|_| backend("inline import object census failed"))?;
+            if exists {
+                return Err(backend("inline import cannot read physical objects"));
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn credit(&self, budget: &crate::import::memory::Budget) -> store::Result<u64> {
+        if !self.window.belongs_to(budget) {
+            return Err(backend("foreign import reader ledger"));
+        }
+        Ok(self.window.charge.bytes())
+    }
+}
+
 /// Construction inputs, supplied by the daemon after acquiring its data lock.
 /// Generation must change after restore and on each daemon start.
 pub struct StorageOptions {
+    /// Existing invocation codec charge; absent for ordinary storage.
+    pub import_custody: Option<Arc<crate::import::memory::Reservation>>,
+    /// Same-ledger exclusive physical reader capacity for offline imports.
+    pub import_read_window: Option<Arc<ImportReadWindow>>,
     #[cfg(test)]
     pub(crate) construction_probe: Option<Arc<ConstructionProbe>>,
     pub generation: String,
@@ -93,6 +203,8 @@ impl Default for StorageOptions {
         Self {
             #[cfg(test)]
             construction_probe: None,
+            import_custody: None,
+            import_read_window: None,
             generation: nanoid::nanoid!(),
             synchronous: Synchronous::Normal,
             read_connections: 4,
@@ -147,9 +259,41 @@ struct Shared {
     write_admission: Option<WriteAdmission>,
     #[cfg(test)]
     write_observation_probe: Option<Arc<dyn Fn() -> Option<SqliteError> + Send + Sync>>,
+    // Every worker and queued retained operation owns Shared.
+    // Release the invocation charge only after their allocations are destroyed.
+    _import_custody: Option<Arc<crate::import::memory::Reservation>>,
+    import_read_window: Option<Arc<ImportReadWindow>>,
     _working: crate::import::memory::Reservation,
 }
 impl Shared {
+    fn require_import_physical(&self) -> store::Result<()> {
+        if self
+            .import_read_window
+            .as_ref()
+            .is_some_and(|w| !w.physical())
+        {
+            return Err(backend("inline import cannot admit physical work"));
+        }
+        Ok(())
+    }
+    fn check_import_entity(&self, entity: &Entity) -> store::Result<()> {
+        if self
+            .import_read_window
+            .as_ref()
+            .is_some_and(|w| !w.physical())
+        {
+            // These flat families have no mandatory object. The root's member
+            // names are included by serializing the actual Entity. At <=32KiB
+            // every scalar and the complete detail remain inline (<64KiB).
+            if !matches!(entity, Entity::Template(_) | Entity::Config(_))
+                || !super::import_integrity::EncodingSize::of(entity)
+                    .is_some_and(|s| s.inline_flat())
+            {
+                return Err(backend("inline import row requires physical capacity"));
+            }
+        }
+        Ok(())
+    }
     fn stop(&self) {
         self.stopping.store(true, Ordering::SeqCst);
         for handle in self
@@ -286,7 +430,15 @@ impl SqliteStorage {
         working: crate::import::memory::Reservation,
     ) -> Result<Self> {
         Self::check_capacity(&options)?;
-        if !working.belongs_to(memory.budget())
+        if options
+            .import_custody
+            .as_ref()
+            .is_some_and(|guard| !guard.belongs_to(memory.budget()))
+            || options
+                .import_read_window
+                .as_ref()
+                .is_some_and(|window| !window.belongs_to(memory.budget()))
+            || !working.belongs_to(memory.budget())
             || Self::worker_bytes(&options) != Some(working.bytes())
         {
             return Err(SqliteError::InvalidCapacity);
@@ -320,6 +472,8 @@ impl SqliteStorage {
                 let shared = Arc::new(Shared {
                     memory: memory.clone(),
                     _working: working,
+                    _import_custody: options.import_custody,
+                    import_read_window: options.import_read_window,
                     disk: DiskBlobStore::open(data.root())
                         .map_err(SqliteError::EntityPublication)?,
                     retry_admission: Default::default(),

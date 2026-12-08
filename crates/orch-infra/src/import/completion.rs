@@ -249,6 +249,20 @@ pub(crate) fn verify_transaction(
     project: &str,
     budget: &super::memory::Budget,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    verify_transaction_with_window(tx, root, project, budget, None)
+}
+
+pub(crate) fn verify_transaction_with_window(
+    tx: &rusqlite::Transaction<'_>,
+    root: &crate::data_dir::confined::ConfinedDir,
+    project: &str,
+    budget: &super::memory::Budget,
+    window: Option<&crate::sqlite::ImportReadLease<'_>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(window) = window {
+        window.credit(budget)?;
+        window.check_objects(tx, project)?;
+    }
     super::work::add(super::work::Counter::CompletionChecks, 1);
     quick_check(tx)?;
     if tx
@@ -260,7 +274,7 @@ pub(crate) fn verify_transaction(
         return Err(Refusal::Integrity.into());
     }
     super::content::verify(tx, root, project)?;
-    crate::sqlite::import_integrity::verify(tx, root, project, budget)
+    crate::sqlite::import_integrity::verify_with_window(tx, root, project, budget, window)
 }
 
 /// Compatibility reader for non-selected callers. Production import always
@@ -289,7 +303,7 @@ pub fn read_completion_with_budget(
     project: &str,
     budget: &super::memory::Budget,
 ) -> Result<BudgetedCompletion, String> {
-    read_snapshot(destination, project, false, budget, None)
+    read_snapshot(destination, project, false, budget, None, None)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -311,12 +325,18 @@ pub fn read_completion_with_memory(
     project: &str,
     memory: &crate::sqlite::SqliteMemory,
 ) -> Result<BudgetedCompletion, CompletionError> {
-    read_snapshot(destination, project, false, memory.budget(), Some(memory)).map_err(|reason| {
-        match memory.budget().failure() {
-            Some(error) => error.into(),
-            None if reason == INCOMPATIBLE_SCHEMA => CompletionError::Schema,
-            None => CompletionError::InvalidSnapshot,
-        }
+    read_snapshot(
+        destination,
+        project,
+        false,
+        memory.budget(),
+        Some(memory),
+        None,
+    )
+    .map_err(|reason| match memory.budget().failure() {
+        Some(error) => error.into(),
+        None if reason == INCOMPATIBLE_SCHEMA => CompletionError::Schema,
+        None => CompletionError::InvalidSnapshot,
     })
 }
 
@@ -326,7 +346,23 @@ pub fn verify_completion(
     project: &str,
     budget: &super::memory::Budget,
 ) -> Result<BudgetedCompletion, String> {
-    let found = read_snapshot(destination, project, true, budget, None)?;
+    let found = read_snapshot(destination, project, true, budget, None, None)?;
+    if found.completion.is_none() {
+        return Err("invalid import completion snapshot".into());
+    }
+    Ok(found)
+}
+
+/// Same terminal walk with exclusive physical capacity retained by this actual
+/// blocking worker. A competing/nested reader refuses before opening objects.
+pub fn verify_completion_with_window(
+    destination: &std::path::Path,
+    project: &str,
+    budget: &super::memory::Budget,
+    window: &crate::sqlite::ImportReadWindow,
+) -> Result<BudgetedCompletion, String> {
+    let lease = window.borrow(budget).map_err(|e| e.to_string())?;
+    let found = read_snapshot(destination, project, true, budget, None, Some(&lease))?;
     if found.completion.is_none() {
         return Err("invalid import completion snapshot".into());
     }
@@ -473,6 +509,7 @@ fn read_snapshot(
     integrity: bool,
     budget: &super::memory::Budget,
     memory: Option<&crate::sqlite::SqliteMemory>,
+    window: Option<&crate::sqlite::ImportReadLease<'_>>,
 ) -> Result<BudgetedCompletion, String> {
     // Bounds metadata SQL strings, schema inventory, marker decode, manifests,
     // file descriptors and traversal state, including returned values. SQL's
@@ -542,7 +579,16 @@ fn read_snapshot(
         if integrity && found.is_some() {
             let mut snapshot = ImportSnapshot::open_with(destination, true, None)?;
             let tx = snapshot.connection.transaction()?;
-            verify_transaction(&tx, &snapshot._root, project, budget)?;
+            match window {
+                Some(window) => verify_transaction_with_window(
+                    &tx,
+                    &snapshot._root,
+                    project,
+                    budget,
+                    Some(window),
+                )?,
+                None => verify_transaction(&tx, &snapshot._root, project, budget)?,
+            }
         }
         Ok(found)
     };

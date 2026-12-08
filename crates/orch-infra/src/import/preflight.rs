@@ -695,6 +695,26 @@ impl PreparedImport {
         self.budget.reserve(super::memory::Mechanism::Orch, bytes)
     }
 
+    pub fn reserve_storage_window(
+        &self,
+        fresh: bool,
+    ) -> Result<crate::sqlite::ImportReadWindow, super::memory::MemoryFailure> {
+        // A retained destination may contain corrupt physical references, even
+        // when today's source is small. Never infer its read mode from source.
+        let inline = fresh
+            && !self.storage_admission.objects
+            && self.native.is_empty()
+            && self.events.is_empty()
+            && self.attachments.is_empty()
+            && self.state_plan().groups() == 0
+            && self.state_plan().retries() == 0;
+        if inline {
+            crate::sqlite::ImportReadWindow::inline_only(&self.budget)
+        } else {
+            crate::sqlite::ImportReadWindow::reserve(&self.budget)
+        }
+    }
+
     fn max_branch_charge(&self) -> Result<u64, super::memory::MemoryFailure> {
         self.native
             .iter()
@@ -711,9 +731,13 @@ impl PreparedImport {
     /// the destination. Positions reserves two arrays over at most all rows.
     pub fn check_storage_admission(&self) -> Result<(), super::memory::MemoryFailure> {
         use super::memory::Mechanism;
-        let _stage = self
-            .budget
-            .reserve(Mechanism::Orch, self.storage_admission.codec)?;
+        // A staged Task and its compiled plan die when the Task seals. Final
+        // completion hydration starts only after that session has ended; probe
+        // each peak beside caller + invocation custody, not beside each other.
+        drop(
+            self.budget
+                .reserve(Mechanism::Orch, self.storage_admission.staging)?,
+        );
         let positions = (self.row_count() as u64)
             .checked_mul(32)
             .and_then(|n| n.checked_add(4096))
@@ -731,7 +755,7 @@ impl PreparedImport {
             // One maximum encoded event, including a possible external payload,
             // is hydrated at a time during the final snapshot walk.
             let event =
-                crate::sqlite::import_integrity::hydration_working_bytes(1_048_576 + 256, true)
+                crate::sqlite::import_integrity::hydration_working_bytes(1_048_576 + 256, false)
                     .and_then(|n| n.checked_add(positions))
                     .ok_or_else(|| self.budget.overflow(Mechanism::Orch))?;
             drop(self.budget.reserve(Mechanism::Orch, event)?);

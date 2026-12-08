@@ -1221,10 +1221,7 @@ impl Check<'_> {
                         _ => None,
                     };
                     if let Ok(d) = &task {
-                        self.storage_admission.observe(d,
-                            (d.labels.len() + d.depends_on.len() + d.scope.as_ref().map_or(0, Vec::len)) as u64,
-                            d.id.len() as u64, false, &self.options.budget,
-                        ).map_err(PreflightError::Memory)?;
+                        self.storage_admission.observe_task(d, &self.options.budget).map_err(PreflightError::Memory)?;
                     }
                     if let Ok(d) = &task
                         && d.id.as_bytes() == stem
@@ -1335,7 +1332,7 @@ impl Check<'_> {
                 }
                 Store::Runs => match crate::import::legacy_run::decode(&bytes) {
                     Ok((run, discarded)) => {
-                        self.storage_admission.observe(&run, 0, run.id.len() as u64, true, &self.options.budget)
+                        self.storage_admission.observe_run(&run, &self.options.budget)
                             .map_err(PreflightError::Memory)?;
                         if discarded {
                             self.note(path, "legacy_run_process_start", None,

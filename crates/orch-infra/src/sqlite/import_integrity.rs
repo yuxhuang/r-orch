@@ -21,13 +21,127 @@ pub fn hydration_working_bytes(extent: u64, has_object: bool) -> Option<u64> {
         })
 }
 
+// Prediction uses this only for the readers whose actual entry requires a
+// live same-ledger lease. Other simultaneous allocations retain their bounds.
+fn without_physical_window(bytes: u64, object: bool) -> Option<u64> {
+    bytes.checked_sub(if object {
+        crate::sqlite::ImportReadWindow::bytes()?
+    } else {
+        0
+    })
+}
+
+/// Constant-space census of a serialized value's scalar bytes and structure.
+/// A quote or byte outside a string is a structural unit; escape state carries
+/// across sink writes and blob chunks. This is deliberately not a JSON parser:
+/// strict native decoding remains authoritative. Invalid tokens overcount rather
+/// than eliminating the delimiter that precedes each allocated node.
+/// No maintained crate supplies this allocation-free serialization sink.
+#[derive(Default)]
+pub(crate) struct EncodingSize {
+    bytes: u64,
+    structure: u64,
+    texts: u64,
+    string: bool,
+    escape: bool,
+}
+impl std::io::Write for EncodingSize {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let overflow = || std::io::Error::other("import size overflow");
+        self.bytes = self
+            .bytes
+            .checked_add(u64::try_from(bytes.len()).map_err(|_| overflow())?)
+            .ok_or_else(overflow)?;
+        for &byte in bytes {
+            if !self.string && byte == b'"' {
+                self.texts = self.texts.checked_add(1).ok_or_else(overflow)?;
+            }
+            if !self.string || (byte == b'"' && !self.escape) {
+                self.structure = self.structure.checked_add(1).ok_or_else(overflow)?;
+            }
+            if self.escape {
+                self.escape = false;
+            } else if self.string && byte == b'\\' {
+                self.escape = true;
+            } else if byte == b'"' {
+                self.string = !self.string;
+            }
+        }
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+impl EncodingSize {
+    pub(crate) fn inline_flat(&self) -> bool {
+        self.bytes
+            .checked_mul(2)
+            .and_then(|n| n.checked_add(256))
+            .is_some_and(|n| n <= crate::blob::INLINE_TEXT_MAX_BYTES as u64)
+    }
+
+    pub(crate) fn of(value: &impl serde::Serialize) -> Option<Self> {
+        let mut size = Self::default();
+        serde_json::to_writer(&mut size, value).ok()?;
+        Some(size)
+    }
+    fn references(&self, n: u64) -> Option<u64> {
+        // At most one initial chunk per long text, plus bytes/MAX additional
+        // chunks; the root stream adds another bytes/MAX and one final chunk.
+        // Counting keys as potential text slots only overcounts. Prompt adds
+        // one even when empty. Checked scalar lengths need no per-byte nodes.
+        n.checked_div(crate::blob::INLINE_TEXT_MAX_BYTES as u64)?
+            .min(self.texts)
+            .checked_add(n.checked_mul(2)?.checked_div(crate::blob::MAX_BLOB_BYTES)?)?
+            .checked_add(3)
+    }
+    fn codec(&self, physical: u64, own_window: bool) -> Option<u64> {
+        // agent_team_run::{encode,decode} and task_format::codec retain typed
+        // input, JSON value, strict/preflight clone, projected/decoded values,
+        // serialization/reconstruction buffers and their moving old buffers.
+        // Sixteen scalar copies dominate these (<12) overlapping copies.
+        // Eight structural representations at 256 bytes/unit dominate Value
+        // slots, index tables, BTree slots, locator strings and moving vectors.
+        // Physical SQL plan cells repeat keys independently of JSON scalar size.
+        let scalar = self.bytes.checked_add(128)?;
+        // Whole-get corruption can grow a blob to MAX+1 independently of its
+        // registered scalar size. That read overlaps the retained input and
+        // at most eight scalar copies, not the later successful decode trees.
+        let copies = scalar.checked_mul(16)?.max(
+            scalar
+                .checked_mul(8)?
+                .checked_add(hydration_working_bytes(0, own_window)?)?,
+        );
+        copies
+            .checked_add(self.structure.checked_mul(2048)?)?
+            .checked_add(physical)?
+            .checked_add(65_536)
+    }
+}
+
+// NativeSql::rows + detail reconstruction/strict Value + validation clone +
+// decoded typed value/projection own at most eight copies of physical extent.
+// The extent already includes native cells, declared detail and registered
+// scalar objects. Eight 256-byte structural slots cover map/Vec/BTree growth;
+// 1024 per SQL row covers its scalar headers and ref/plan row vectors.
+fn measured_hydration_bytes(extent: u64, structure: u64, rows: u64, object: bool) -> Option<u64> {
+    extent
+        .checked_mul(8)?
+        .checked_add(structure.checked_mul(2048)?)?
+        .checked_add(rows.checked_mul(1024)?)?
+        .checked_add(hydration_working_bytes(0, object)?)
+}
+
 /// Frozen maxima over authenticated typed values, not source JSON (whose
 /// ignored members never become physical rows). No values or source bytes are
 /// retained here. The caller retains the codec reservation through worker drain.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ImportAdmission {
+    pub(crate) objects: bool,
     pub(crate) codec: u64,
     pub(crate) hydration: u64,
+    pub(crate) staging: u64,
 }
 impl ImportAdmission {
     pub(crate) fn observe<T: serde::Serialize>(
@@ -38,29 +152,20 @@ impl ImportAdmission {
         prompt: bool,
         budget: &Budget,
     ) -> std::result::Result<(), crate::import::memory::MemoryFailure> {
-        struct Count(u64);
-        impl std::io::Write for Count {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0 = self
-                    .0
-                    .checked_add(bytes.len() as u64)
-                    .ok_or_else(|| std::io::Error::other("import size overflow"))?;
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let mut count = Count(0);
-        serde_json::to_writer(&mut count, value).map_err(|_| budget.overflow(Mechanism::Orch))?;
+        let size = EncodingSize::of(value).ok_or_else(|| budget.overflow(Mechanism::Orch))?;
+        self.objects |= prompt || !size.inline_flat();
         // Entity's fixed wrapper, and recovery's cancelled status/error, add
         // fewer than 128 bytes. This also covers tuple-vs-Template member names.
-        let n = count
-            .0
+        let n = size
+            .bytes
             .checked_add(128)
             .ok_or_else(|| budget.overflow(Mechanism::Orch))?;
-        let codec =
-            super::import_working_bytes(n).ok_or_else(|| budget.overflow(Mechanism::Orch))?;
+        let codec = if prompt {
+            size.codec(0, false)
+        } else {
+            super::import_working_bytes(n)
+        }
+        .ok_or_else(|| budget.overflow(Mechanism::Orch))?;
         // Canonical typed JSON bounds original text bytes. Agent environment's
         // map-to-pairs representation and the mandatory Run prompt tag make the
         // stored detail <= 2*n+256. Long-text tags otherwise replace >=65537
@@ -83,24 +188,197 @@ impl ImportAdmission {
                 .checked_add(refs.checked_mul(key.checked_add(551)?)?)
         })()
         .ok_or_else(|| budget.overflow(Mechanism::Orch))?;
-        let hydration = hydration_working_bytes(
-            extent,
-            prompt
-                || n.checked_mul(2)
+        let hydration = if prompt {
+            self.observe_measured(&size, n, memberships, key, true, budget)?
+        } else {
+            hydration_working_bytes(
+                extent,
+                n.checked_mul(2)
                     .and_then(|n| n.checked_add(256))
                     .is_none_or(|n| n > crate::blob::INLINE_TEXT_MAX_BYTES as u64),
-        )
-        .ok_or_else(|| budget.overflow(Mechanism::Orch))?;
+            )
+            .ok_or_else(|| budget.overflow(Mechanism::Orch))?
+        };
         // The compiled Task plan repeats keys/projects in physical rows. Its
         // byte copies are bounded by extent in addition to the owner's existing
         // per-serialized-byte slots/tree allowance.
+        let projection = if prompt {
+            n.checked_mul(3).and_then(|n| n.checked_add(65_536))
+        } else {
+            Some(extent)
+        }
+        .ok_or_else(|| budget.overflow(Mechanism::Orch))?;
         let codec = codec
-            .checked_add(extent)
+            .checked_add(projection)
             .ok_or_else(|| budget.overflow(Mechanism::Orch))?;
         self.codec = self.codec.max(codec);
+        let object = prompt
+            || n.checked_mul(2)
+                .and_then(|n| n.checked_add(256))
+                .is_none_or(|n| n > crate::blob::INLINE_TEXT_MAX_BYTES as u64);
+        self.hydration = self.hydration.max(
+            without_physical_window(hydration, object)
+                .ok_or_else(|| budget.overflow(Mechanism::Orch))?,
+        );
+        Ok(())
+    }
+    // For Run/Task only: typed JSON bounds scalar text; replacing long strings
+    // by tags cannot increase detail by more than 256 per reference. Native
+    // projections + root detail + declared root length + scalar objects need
+    // at most 4*n (Run's scalar root/projections are smaller). Member SQL rows
+    // and locators repeat project/key separately. A tag uses <128 census units.
+    fn observe_measured(
+        &self,
+        size: &EncodingSize,
+        n: u64,
+        members: u64,
+        key: u64,
+        prompt: bool,
+        budget: &Budget,
+    ) -> std::result::Result<u64, crate::import::memory::MemoryFailure> {
+        (|| {
+            let refs = size.references(n)?;
+            let extent = n
+                .checked_mul(if prompt { 3 } else { 4 })?
+                .checked_add(65_536)?
+                .checked_add(members.checked_mul(key.checked_add(191)?)?)?
+                .checked_add(refs.checked_mul(key.checked_add(551)?)?)?;
+            measured_hydration_bytes(
+                extent,
+                size.structure.checked_add(refs.checked_mul(128)?)?,
+                members.checked_add(refs)?.checked_add(2)?,
+                prompt || n > crate::blob::INLINE_TEXT_MAX_BYTES as u64,
+            )
+        })()
+        .ok_or_else(|| budget.overflow(Mechanism::Orch))
+    }
+
+    /// The Run encoder replaces every long schema text and every prompt with
+    /// a tag before serializing the root. Count those two distinct owners:
+    /// reconstructed scalar objects, and the smaller encoded root. In the
+    /// physical census the root is counted twice (detail cell/declared bytes,
+    /// or declared bytes/root chunks); a scalar object is counted once.
+    /// Keep the reader's eight-copy envelope, including read_stored's first
+    /// decoded Run while get performs its independent decode and projections.
+    pub(crate) fn observe_run(
+        &mut self,
+        run: &orch_domain::Run,
+        budget: &Budget,
+    ) -> std::result::Result<(), crate::import::memory::MemoryFailure> {
+        let overflow = || budget.overflow(Mechanism::Orch);
+        let size = EncodingSize::of(run).ok_or_else(overflow)?;
+        let mut root = size.bytes.checked_add(128).ok_or_else(overflow)?;
+        let mut objects = 0u64;
+        for (text, prompt) in [
+            (Some(run.id.as_str()), false),
+            (Some(run.task_id.as_str()), false),
+            (Some(run.agent_id.as_str()), false),
+            (Some(run.started_at.as_str()), false),
+            (Some(run.workspace_path.as_str()), false),
+            (run.finished_at.as_deref(), false),
+            (run.error.as_deref(), false),
+            (Some(run.prompt.as_str()), true),
+        ] {
+            let Some(text) = text else { continue };
+            if prompt || text.len() > crate::blob::INLINE_TEXT_MAX_BYTES {
+                let encoded = EncodingSize::of(&text).ok_or_else(overflow)?;
+                root = root
+                    .checked_sub(encoded.bytes)
+                    .and_then(|n| n.checked_add(256))
+                    .ok_or_else(overflow)?;
+                objects = objects
+                    .checked_add(text.len() as u64)
+                    .ok_or_else(overflow)?;
+            }
+        }
+        let refs = size.references(size.bytes).ok_or_else(overflow)?;
+        let key = (run.id.len() as u64).min(crate::blob::INLINE_TEXT_MAX_BYTES as u64);
+        // Native Run has five quartets, bounded status/error-kind/hash words,
+        // and <=64KiB local JSON. Sixteen inline slots plus 64KiB metadata
+        // dominate these cells even when every projected text is inline.
+        // Reference cells repeat the stored key, project, locator and hash.
+        let extent = objects
+            .checked_add(root.checked_mul(2).ok_or_else(overflow)?)
+            .and_then(|n| n.checked_add(17 * 65_536))
+            .and_then(|n| n.checked_add(refs.checked_mul(key.checked_add(551)?)?))
+            .ok_or_else(overflow)?;
+        let hydration = measured_hydration_bytes(
+            extent,
+            size.structure
+                .checked_add(refs.checked_mul(128).ok_or_else(overflow)?)
+                .ok_or_else(overflow)?,
+            refs.checked_add(2).ok_or_else(overflow)?,
+            false,
+        )
+        .ok_or_else(overflow)?;
+        // Preserve the existing independent codec bound. Only replace the
+        // prediction's duplicated scalar extent; enforcement uses the same
+        // measured_hydration_bytes over the selecting transaction's census.
+        let mut measured = Self::default();
+        measured.observe(run, 0, run.id.len() as u64, true, budget)?;
+        self.objects = true;
+        self.codec = self.codec.max(measured.codec);
         self.hydration = self.hydration.max(hydration);
         Ok(())
     }
+
+    pub(crate) fn observe_task(
+        &mut self,
+        task: &orch_domain::Task,
+        budget: &Budget,
+    ) -> std::result::Result<(), crate::import::memory::MemoryFailure> {
+        self.objects = true;
+        let codec = task_codec_bytes_with_window(task, false)
+            .ok_or_else(|| budget.overflow(Mechanism::Orch))?;
+        let size = EncodingSize::of(task).ok_or_else(|| budget.overflow(Mechanism::Orch))?;
+        let members = task_members(task).ok_or_else(|| budget.overflow(Mechanism::Orch))?;
+        let hydration = self.observe_measured(
+            &size,
+            size.bytes
+                .checked_add(128)
+                .ok_or_else(|| budget.overflow(Mechanism::Orch))?,
+            members,
+            task.id.len() as u64,
+            false,
+            budget,
+        )?;
+        self.codec = self.codec.max(codec);
+        self.staging = self.staging.max(codec);
+        let object = size
+            .bytes
+            .checked_add(128)
+            .is_none_or(|n| n > crate::blob::INLINE_TEXT_MAX_BYTES as u64);
+        self.hydration = self.hydration.max(
+            without_physical_window(hydration, object)
+                .ok_or_else(|| budget.overflow(Mechanism::Orch))?,
+        );
+        Ok(())
+    }
+}
+
+fn task_members(task: &orch_domain::Task) -> Option<u64> {
+    u64::try_from(task.labels.len())
+        .ok()?
+        .checked_add(u64::try_from(task.depends_on.len()).ok()?)?
+        .checked_add(u64::try_from(task.scope.as_ref().map_or(0, Vec::len)).ok()?)
+}
+/// Shared by preflight prediction and actual staged Task retention.
+pub(crate) fn task_codec_bytes(task: &orch_domain::Task) -> Option<u64> {
+    task_codec_bytes_with_window(task, true)
+}
+pub(crate) fn task_codec_bytes_with_window(
+    task: &orch_domain::Task,
+    own_window: bool,
+) -> Option<u64> {
+    let size = EncodingSize::of(task)?;
+    let refs = size.references(size.bytes)?;
+    let physical = size
+        .bytes
+        .checked_mul(4)?
+        .checked_add(65_536)?
+        .checked_add(task_members(task)?.checked_mul((task.id.len() as u64).checked_add(191)?)?)?
+        .checked_add(refs.checked_mul((task.id.len() as u64).checked_add(551)?)?)?;
+    size.codec(physical, own_window)
 }
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -240,7 +518,7 @@ impl Measure {
         form: i64,
         family: &str,
         budget: &Budget,
-    ) -> Result<u64> {
+    ) -> Result<(u64, u64)> {
         let mut statement = tx.prepare(&self.sql)?;
         // Numbered placeholders allow the same bound identity in every query.
         statement.raw_bind_parameter(1, project)?;
@@ -256,12 +534,16 @@ impl Measure {
         let count = statement.column_count();
         let mut rows = statement.raw_query();
         let mut bytes = 0u64;
+        let mut count_rows = 0u64;
         while let Some(row) = rows.next()? {
             #[cfg(test)]
             COUNTS.with(|c| {
                 let (a, b, d) = c.get();
                 c.set((a, b + 1, d));
             });
+            count_rows = count_rows
+                .checked_add(1)
+                .ok_or_else(|| budget.overflow(Mechanism::Orch))?;
             bytes = bytes
                 .checked_add(8)
                 .ok_or_else(|| budget.overflow(Mechanism::Orch))?;
@@ -272,8 +554,121 @@ impl Measure {
                     .ok_or_else(|| budget.overflow(Mechanism::Orch))?;
             }
         }
-        Ok(bytes)
+        Ok((bytes, count_rows))
     }
+}
+
+// This is the actual reader reservation, not an alternate decoder. Reserve its
+// whole-get window *before* inspecting root objects, including zero-size prompt
+// references. Census root JSON only: punctuation inside an indirect scalar is
+// text and must not masquerade as structural multiplicity. Keep escape state
+// across root chunks. A shape or extent we cannot prove uses the old envelope.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one physical row's selecting transaction and measured envelope"
+)]
+fn reserve_hydration(
+    tx: &Transaction<'_>,
+    disk: &DiskBlobStore,
+    project: &str,
+    key: &str,
+    form: i64,
+    family: &str,
+    extent: u64,
+    rows: u64,
+    object: bool,
+    budget: &Budget,
+    window: Option<&super::storage::ImportReadLease<'_>>,
+) -> Result<Reservation> {
+    use std::io::Write;
+    let credit = if object {
+        window.map(|w| w.credit(budget)).transpose()?.unwrap_or(0)
+    } else {
+        0
+    };
+    let base = hydration_working_bytes(0, object)
+        .and_then(|n| n.checked_sub(credit))
+        .ok_or_else(|| budget.overflow(Mechanism::Orch))?;
+    let mut charge = budget.reserve(Mechanism::Orch, base)?;
+    let census = (|| -> Result<Option<EncodingSize>> {
+        if !matches!(family, "task" | "run") {
+            return Ok(None);
+        }
+        let query = if family == "task" {
+            "SELECT format,detail,detail_bytes FROM task_details WHERE project_id=?1 AND task_id=?2"
+        } else {
+            "SELECT format,detail,detail_bytes FROM entity_details WHERE project_id=?1 AND entity_key=?2 AND key_form=?3 AND family=?4"
+        };
+        let mut stmt = tx.prepare(query)?;
+        stmt.raw_bind_parameter(1, project)?;
+        stmt.raw_bind_parameter(2, key)?;
+        if family != "task" {
+            stmt.raw_bind_parameter(3, form)?;
+            stmt.raw_bind_parameter(4, family)?;
+        }
+        let mut found = stmt.raw_query();
+        let Some(row) = found.next()? else {
+            return Ok(None);
+        };
+        if row.get::<_, i64>(0)? != 1 {
+            return Ok(None);
+        }
+        let declared = u64::try_from(row.get::<_, i64>(2)?)?;
+        let mut size = EncodingSize::default();
+        match row.get_ref(1)? {
+            rusqlite::types::ValueRef::Text(bytes)
+                if bytes.len() <= crate::blob::INLINE_TEXT_MAX_BYTES =>
+            {
+                size.write_all(bytes)?
+            }
+            rusqlite::types::ValueRef::Null => {
+                let query = if family == "task" {
+                    "SELECT sha256,size FROM task_blob_refs WHERE project_id=?1 AND task_id=?2 AND locator='' ORDER BY ordinal"
+                } else {
+                    "SELECT sha256,size FROM entity_blob_refs WHERE project_id=?1 AND entity_key=?2 AND key_form=?3 AND family=?4 AND locator='' ORDER BY ordinal"
+                };
+                let mut stmt = tx.prepare(query)?;
+                stmt.raw_bind_parameter(1, project)?;
+                stmt.raw_bind_parameter(2, key)?;
+                if family != "task" {
+                    stmt.raw_bind_parameter(3, form)?;
+                    stmt.raw_bind_parameter(4, family)?;
+                }
+                let mut refs = stmt.raw_query();
+                while let Some(row) = refs.next()? {
+                    // BlobStore's bounded, hash-checked whole get may allocate
+                    // MAX+1 even for a corrupt registered size of zero.
+                    let hash = row.get_ref(0)?.as_str()?.parse::<crate::blob::BlobHash>()?;
+                    let bytes = disk.get(&hash)?;
+                    if bytes.len() as u64 != u64::try_from(row.get::<_, i64>(1)?)? {
+                        return Ok(None);
+                    }
+                    size.write_all(&bytes)?;
+                }
+            }
+            _ => return Ok(None),
+        }
+        if size.bytes != declared || size.bytes > extent {
+            return Ok(None);
+        }
+        Ok(Some(size))
+    })()?;
+    let bytes = match census {
+        Some(size) => measured_hydration_bytes(extent, size.structure, rows, object),
+        None => hydration_working_bytes(extent, object),
+    }
+    .and_then(|n| n.checked_sub(credit))
+    .ok_or_else(|| budget.overflow(Mechanism::Orch))?;
+    let extra = budget.reserve(
+        Mechanism::Orch,
+        bytes
+            .checked_sub(base)
+            .ok_or_else(|| budget.overflow(Mechanism::Orch))?,
+    )?;
+    charge
+        .absorb(extra)
+        .map_err(|_| "hydration ledger mismatch")?;
+    Ok(charge)
 }
 
 pub fn verify(
@@ -282,6 +677,21 @@ pub fn verify(
     project: &str,
     budget: &Budget,
 ) -> Result<()> {
+    verify_with_window(tx, root, project, budget, None)
+}
+
+pub(crate) fn verify_with_window(
+    tx: &Transaction<'_>,
+    root: &ConfinedDir,
+    project: &str,
+    budget: &Budget,
+    window: Option<&super::storage::ImportReadLease<'_>>,
+) -> Result<()> {
+    if let Some(window) = window {
+        window.credit(budget)?;
+        window.check_objects(tx, project)?;
+    }
+
     #[cfg(test)]
     COUNTS.with(|c| {
         let (a, b, d) = c.get();
@@ -370,10 +780,15 @@ pub fn verify(
                     .push(position)?;
                 max_position = Some(max_position.map_or(position, |last| last.max(position)));
             }
-            let mut extent = native.bytes(tx, project, stored, form, family, budget)?;
+            let (mut extent, mut physical_rows) =
+                native.bytes(tx, project, stored, form, family, budget)?;
             for measure in detail.iter().chain(refs.iter()).chain(extra.iter()) {
+                let (bytes, rows) = measure.bytes(tx, project, stored, form, family, budget)?;
                 extent = extent
-                    .checked_add(measure.bytes(tx, project, stored, form, family, budget)?)
+                    .checked_add(bytes)
+                    .ok_or_else(|| budget.overflow(Mechanism::Orch))?;
+                physical_rows = physical_rows
+                    .checked_add(rows)
                     .ok_or_else(|| budget.overflow(Mechanism::Orch))?;
             }
             // Include declared reconstructed bytes before production codecs can
@@ -426,15 +841,19 @@ pub fn verify(
             extent = extent
                 .checked_add(u64::try_from(objects)?)
                 .ok_or_else(|| budget.overflow(Mechanism::Orch))?;
-            // The same 128-byte envelope per encoded byte used by the staged
-            // importer covers overlapping JSON trees, SQL values, memberships,
-            // traversal nodes, projections and the final typed value. A corrupt
-            // physical object can exceed its registration: whole-get reads at
-            // most MAX_BLOB_BYTES+1, including a moving Vec reallocation.
-            // A zero-byte Run prompt is still a referenced object, not absence.
-            let bytes = hydration_working_bytes(extent, object_count > 0)
-                .ok_or_else(|| budget.overflow(Mechanism::Orch))?;
-            let _charge = budget.reserve(Mechanism::Orch, bytes)?;
+            let _charge = reserve_hydration(
+                tx,
+                &disk,
+                project,
+                stored,
+                form,
+                family,
+                extent,
+                physical_rows,
+                object_count > 0,
+                budget,
+                window,
+            )?;
             // Drop the returned value before its charge, even on cancellation.
             let result =
                 (|| -> Result<()> {
@@ -512,7 +931,7 @@ pub fn verify(
             }
         }
     }
-    events(tx, project, &disk, budget)?;
+    events(tx, project, &disk, budget, window)?;
     reverse(tx, project)?;
     manifest_formats(tx, project)
 }
@@ -586,6 +1005,7 @@ fn events(
     project: &str,
     disk: &DiskBlobStore,
     budget: &Budget,
+    window: Option<&super::storage::ImportReadLease<'_>>,
 ) -> Result<()> {
     let mut stmt=tx.prepare("SELECT e.run_id,e.seq,e.at,e.type,e.payload,length(CAST(e.payload AS BLOB)),coalesce(b.size,0),b.sha256 IS NOT NULL FROM run_events e LEFT JOIN blobs b ON b.project_id=e.project_id AND b.sha256=CASE WHEN json_valid(e.payload) THEN json_extract(e.payload,'$[1]') END WHERE e.project_id=?1 ORDER BY e.run_id,e.seq")?;
     let mut rows = stmt.query([project])?;
@@ -598,6 +1018,14 @@ fn events(
         let bytes = size
             .checked_add(object)
             .and_then(|extent| hydration_working_bytes(extent, has_object))
+            .ok_or_else(|| budget.overflow(Mechanism::Orch))?;
+        let credit = if has_object {
+            window.map(|w| w.credit(budget)).transpose()?.unwrap_or(0)
+        } else {
+            0
+        };
+        let bytes = bytes
+            .checked_sub(credit)
             .ok_or_else(|| budget.overflow(Mechanism::Orch))?;
         let _charge = budget.reserve(Mechanism::Orch, bytes)?;
         let decoded = super::events::decode_one(
@@ -769,16 +1197,239 @@ mod tests {
                 .unwrap();
             pin(&tx, "config", record.entity.id());
             // The real walk retains positions beside each physical hydration.
-            let limit = (admission.hydration + 4096 + 2 * 32)
+            let limit = (admission.hydration
+                + crate::sqlite::ImportReadWindow::bytes().unwrap()
+                + 4096
+                + 2 * 32)
                 .to_string()
                 .parse()
                 .unwrap();
             let selected = Budget::new(limit);
             let before = selected.remaining().unwrap();
-            verify(&tx, data.root(), "p", &selected).unwrap();
+            {
+                let window = crate::sqlite::ImportReadWindow::reserve(&selected).unwrap();
+                let lease = window.borrow(&selected).unwrap();
+                verify_with_window(&tx, data.root(), "p", &selected, Some(&lease)).unwrap();
+            }
             assert_eq!(selected.remaining().unwrap(), before);
             assert_eq!(selected.failure(), None);
         }
+    }
+
+    #[test]
+    fn authenticated_long_run_scalars_fit_beside_the_reader_window() {
+        let run: orch_domain::Run = serde_json::from_value(serde_json::json!({
+            "id": "run_long", "task_id": "task", "agent_id": "agent",
+            "attempt": 0, "status": "succeeded", "started_at": "x".repeat(12 * 1024 * 1024),
+            "workspace_path": "/never/open", "prompt": ""
+        }))
+        .unwrap();
+        let budget = Budget::new(Default::default());
+        let mut admission = ImportAdmission::default();
+        admission.observe_run(&run, &budget).unwrap();
+        // Caller custody is additional. This is the original default ledger,
+        // neither a reduced scalar nor a raised memory limit.
+        let _caller = budget.reserve(Mechanism::Orch, 418 * 1024 * 1024).unwrap();
+        let window = crate::sqlite::ImportReadWindow::reserve(&budget).unwrap();
+        let _codec = budget.reserve(Mechanism::Orch, admission.codec).unwrap();
+        let reader = budget
+            .reserve(Mechanism::Orch, admission.hydration)
+            .unwrap();
+        drop(reader);
+        let (_temp, data) = crate::sqlite::test_data();
+        let disk = DiskBlobStore::open(data.root()).unwrap();
+        let mut conn = connection();
+        let tx = conn.transaction().unwrap();
+        let record = agent_team_run::NativeSql::new(&tx, &disk, "p", 0)
+            .create(Entity::Run(Box::new(run)))
+            .unwrap();
+        pin(&tx, "run", record.entity.id());
+        drop(record);
+        let lease = window.borrow(&budget).unwrap();
+        verify_with_window(&tx, data.root(), "p", &budget, Some(&lease)).unwrap();
+        assert!(budget.failure().is_none());
+    }
+
+    #[test]
+    fn zero_object_native_reader_refuses_overlaps_and_unwinds_on_its_ledger() {
+        let (_temp, data) = crate::sqlite::test_data();
+        let disk = DiskBlobStore::open(data.root()).unwrap();
+        let mut conn = connection();
+        let tx = conn.transaction().unwrap();
+        let run: orch_domain::Run = serde_json::from_value(serde_json::json!({
+            "id":"run_empty", "task_id":"task_missing", "agent_id":"agent_missing",
+            "attempt":0, "status":"succeeded", "started_at":"opaque",
+            "workspace_path":"/never/open", "prompt":""
+        }))
+        .unwrap();
+        agent_team_run::NativeSql::new(&tx, &disk, "p", 0)
+            .create(Entity::Run(Box::new(run)))
+            .unwrap();
+        assert_eq!(tx.query_row("SELECT count(*) FROM entity_blob_refs WHERE family='run' AND locator='/prompt' AND size=0", [], |r| r.get::<_, i64>(0)).unwrap(),1);
+        // A real native read with one physical charge fits here; a second
+        // independent window would refuse. The lease never replaces scalar,
+        // structural, per-row or position reservations.
+        for unwind in [false, true] {
+            let budget = Budget::new("419430400".parse().unwrap());
+            let baseline = budget.remaining().unwrap();
+            let window = crate::sqlite::ImportReadWindow::reserve(&budget).unwrap();
+            let charged = budget.remaining().unwrap();
+            assert_eq!(
+                baseline - charged,
+                crate::sqlite::ImportReadWindow::bytes().unwrap()
+            );
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let lease = window.borrow(&budget).unwrap();
+                assert!(
+                    window.borrow(&budget).is_err(),
+                    "nested borrow must refuse, never deadlock"
+                );
+                assert!(window.borrow(&Budget::new(Default::default())).is_err());
+                verify_with_window(&tx, data.root(), "p", &budget, Some(&lease)).unwrap();
+                assert_eq!(budget.remaining().unwrap(), charged);
+                if unwind {
+                    panic!("synthetic exclusive reader unwind");
+                }
+            }));
+            assert_eq!(result.is_err(), unwind);
+            assert_eq!(budget.remaining().unwrap(), charged);
+            // Panic poisoning must not prevent a later reader making progress.
+            {
+                let lease = window.borrow(&budget).unwrap();
+                verify_with_window(&tx, data.root(), "p", &budget, Some(&lease)).unwrap();
+                tx.execute("UPDATE runs SET status='failed' WHERE id='run_empty'", [])
+                    .unwrap();
+                assert!(verify_with_window(&tx, data.root(), "p", &budget, Some(&lease)).is_err());
+                tx.execute(
+                    "UPDATE runs SET status='succeeded' WHERE id='run_empty'",
+                    [],
+                )
+                .unwrap();
+            }
+            assert_eq!(budget.remaining().unwrap(), charged);
+            assert!(budget.failure().is_none());
+            drop(window);
+            assert_eq!(budget.remaining().unwrap(), baseline);
+        }
+        // Corruption and an oversized physical object must fail under the same
+        // live capacity, return the exclusive permission, and allow later progress.
+        let hash = crate::blob::BlobHash::of(b"").to_string();
+        let path = data
+            .database_path()
+            .parent()
+            .unwrap()
+            .join("blobs/sha256")
+            .join(&hash[..2])
+            .join(&hash[2..4])
+            .join(&hash);
+        for oversized in [false, true] {
+            let budget = Budget::new(Default::default());
+            let window = crate::sqlite::ImportReadWindow::reserve(&budget).unwrap();
+            let baseline = budget.remaining().unwrap();
+            {
+                let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+                if oversized {
+                    file.set_len(crate::blob::MAX_BLOB_BYTES + 1).unwrap();
+                } else {
+                    std::fs::write(&path, b"corrupt").unwrap();
+                }
+            }
+            {
+                let lease = window.borrow(&budget).unwrap();
+                assert!(verify_with_window(&tx, data.root(), "p", &budget, Some(&lease)).is_err());
+            }
+            assert_eq!(budget.remaining().unwrap(), baseline);
+            std::fs::write(&path, b"").unwrap();
+            let lease = window.borrow(&budget).unwrap();
+            verify_with_window(&tx, data.root(), "p", &budget, Some(&lease)).unwrap();
+            assert_eq!(budget.remaining().unwrap(), baseline);
+        }
+        let selected = Budget::new("419430400".parse().unwrap());
+        let baseline = selected.remaining().unwrap();
+        {
+            let _competing = selected
+                .reserve(Mechanism::Orch, 256 * 1024 * 1024)
+                .unwrap();
+            assert!(verify(&tx, data.root(), "p", &selected).is_err());
+            assert!(selected.failure().is_some());
+        }
+        assert_eq!(selected.remaining().unwrap(), baseline);
+        for unwind in [false, true] {
+            let budget = Budget::new(Default::default());
+            let baseline = budget.remaining().unwrap();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _competing = budget.reserve(Mechanism::Orch, 17).unwrap();
+                // Actual production owner, same selecting transaction and actual
+                // referenced zero-byte object, followed by the native reader.
+                let held = reserve_hydration(
+                    &tx,
+                    &disk,
+                    "p",
+                    "run_empty",
+                    0,
+                    "run",
+                    65536,
+                    3,
+                    true,
+                    &budget,
+                    None,
+                )
+                .unwrap();
+                let record = agent_team_run::NativeSql::new(&tx, &disk, "p", 0)
+                    .read_stored(agent_team_run::Family::Run, 0, "run_empty")
+                    .unwrap();
+                assert!(held.bytes() >= hydration_working_bytes(0, true).unwrap());
+                assert!(held.belongs_to(&budget));
+                assert_eq!(budget.remaining().unwrap(), baseline - 17 - held.bytes());
+                assert!(matches!(record.entity, Entity::Run(ref run) if run.prompt.is_empty()));
+                if unwind {
+                    panic!("synthetic native reader unwind");
+                }
+                drop(record);
+                drop(held);
+                assert_eq!(budget.remaining().unwrap(), baseline - 17);
+            }));
+            assert_eq!(result.is_err(), unwind);
+            assert_eq!(budget.remaining().unwrap(), baseline);
+        }
+    }
+
+    #[test]
+    fn census_tracks_escaped_scalars_across_every_chunk_boundary() {
+        use std::io::Write;
+        let text =
+            serde_json::to_vec(&serde_json::json!({"x": "\\\"[]{}:,", "y": [0, true, null]}))
+                .unwrap();
+        let mut whole = EncodingSize::default();
+        whole.write_all(&text).unwrap();
+        for split in 0..=text.len() {
+            let mut parts = EncodingSize::default();
+            parts.write_all(&text[..split]).unwrap();
+            parts.write_all(&text[split..]).unwrap();
+            assert_eq!(
+                (
+                    parts.bytes,
+                    parts.structure,
+                    parts.texts,
+                    parts.string,
+                    parts.escape
+                ),
+                (
+                    whole.bytes,
+                    whole.structure,
+                    whole.texts,
+                    whole.string,
+                    whole.escape
+                )
+            );
+        }
+        let scalar = EncodingSize::of(&"x".repeat(1024 * 1024)).unwrap();
+        assert_eq!(scalar.structure, 2);
+        let dense = EncodingSize::of(&vec![""; 1024]).unwrap();
+        assert!(dense.structure > 3000);
+        assert!(measured_hydration_bytes(u64::MAX, 0, 0, false).is_none());
+        assert!(measured_hydration_bytes(0, u64::MAX, 0, false).is_none());
+        assert!(measured_hydration_bytes(0, 0, u64::MAX, false).is_none());
     }
 
     #[test]
