@@ -1115,7 +1115,7 @@ fn events(
     Ok(())
 }
 
-fn observe_memory(budget: &Budget, error: &(dyn std::error::Error + 'static)) {
+pub(crate) fn observe_memory(budget: &Budget, error: &(dyn std::error::Error + 'static)) {
     let mut cause = Some(error);
     while let Some(error) = cause {
         // Transparent wrappers forward the inner error's source, which may
@@ -1691,6 +1691,8 @@ mod tests {
             assert_eq!(failure.mechanism, Mechanism::SqliteHeap);
             assert_eq!(failure.observed, None);
         }
+        // Last: this lowers the cap to its floor for the rest of the child.
+        crate::import::completion::classification_tests::sqlite_nomem_is_a_memory_failure_at_both_sites();
         std::fs::write(marker, b"passed").unwrap();
     }
     #[test]
