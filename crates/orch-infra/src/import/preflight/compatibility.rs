@@ -386,6 +386,7 @@ mod tests {
                 attachment_names: BTreeMap::new(),
                 event_auth: crate::import::preflight::event_auth::Index::new(
                     options.cancel.clone(),
+                    options.budget.clone(),
                 ),
                 templates: Vec::new(),
                 native: Vec::new(),

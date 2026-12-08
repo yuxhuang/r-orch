@@ -4537,6 +4537,7 @@ impl SqliteStorage {
                     check_only,
                     &shared.disk,
                     &shared.import_declaration,
+                    shared.memory.budget(),
                 );
                 if result.is_err() {
                     // A refusal or fault: the next attachment starts cold.
@@ -4554,9 +4555,9 @@ impl SqliteStorage {
 /// It is valid only for the stored Task revision it was read at, and is dropped
 /// on any attachment refusal or fault.
 ///
-/// The memory ledger (#633) does not exist at this head. The retained names are
-/// one Task document's declaration, bounded by the Task document limit, and one
-/// witness at a time; #633's charge for retained inventories must cover it.
+/// The retained names are one Task document's declaration, one witness at a
+/// time, and are reserved on the invocation's ledger before they are kept; the
+/// reservation ends with the witness.
 #[derive(Default)]
 pub(super) struct DeclarationSlot {
     witness: Option<DeclarationWitness>,
@@ -4571,6 +4572,7 @@ struct DeclarationWitness {
     task: String,
     revision: i64,
     names: Vec<String>,
+    _charge: crate::import::memory::Reservation,
 }
 impl DeclarationSlot {
     fn lock(slot: &Mutex<Self>) -> std::sync::MutexGuard<'_, Self> {
@@ -4589,6 +4591,7 @@ impl Unit<'_, '_> {
     fn require_declared(
         &self,
         slot: &Mutex<DeclarationSlot>,
+        budget: &crate::import::memory::Budget,
         task: &str,
         name: &str,
         index: usize,
@@ -4617,6 +4620,24 @@ impl Unit<'_, '_> {
                 return Err(backend("attachment owner is not a Task").into());
             };
             let names = stored.attachments.unwrap_or_default();
+            // The previous witness and its reservation are already gone.
+            use crate::import::memory::Mechanism;
+            let held = names
+                .iter()
+                .try_fold(0u64, |total, n| total.checked_add(n.len() as u64))
+                .and_then(|text| {
+                    let slots = (names.capacity() as u64)
+                        .checked_mul(std::mem::size_of::<String>() as u64)?;
+                    let own =
+                        (project.len() + task.len() + std::mem::size_of::<DeclarationWitness>())
+                            as u64;
+                    text.checked_add(slots)?.checked_add(own)
+                })
+                .ok_or_else(|| budget.overflow(Mechanism::Orch))
+                .and_then(|bytes| budget.reserve(Mechanism::Orch, bytes))
+                // The typed failure is latched in the budget, as for every other
+                // storage reservation; the port keeps its bounded message.
+                .map_err(|_| backend("SQLite storage operation failed"))?;
             #[cfg(test)]
             {
                 slot.hydrations += 1;
@@ -4627,6 +4648,7 @@ impl Unit<'_, '_> {
                 task: task.to_owned(),
                 revision,
                 names,
+                _charge: held,
             });
         }
         #[cfg(test)]
@@ -4705,6 +4727,7 @@ impl Unit<'_, '_> {
         check_only: bool,
         disk: &crate::blob::DiskBlobStore,
         declaration: &Mutex<DeclarationSlot>,
+        budget: &crate::import::memory::Budget,
     ) -> store::Result<()> {
         port(self.ensure_committable())?;
         let result: Result<()> = (|| {
@@ -4766,7 +4789,13 @@ impl Unit<'_, '_> {
             if check_only {
                 return Ok(());
             }
-            self.require_declared(declaration, &input.task, &input.name, input.declaration)?;
+            self.require_declared(
+                declaration,
+                budget,
+                &input.task,
+                &input.name,
+                input.declaration,
+            )?;
             let before = self.tx.total_changes();
             let hash = disk
                 .put(&input.bytes)
@@ -5264,7 +5293,20 @@ mod attachment_declaration_tests {
     #[tokio::test]
     async fn a_wrong_position_is_refused_cold_and_changes_nothing() {
         let fixture = fixture(&[("one", names(4))]).await;
+        let remaining = || {
+            fixture
+                .storage
+                .owner
+                .shared
+                .memory
+                .budget()
+                .remaining()
+                .unwrap()
+        };
+        let free = remaining();
         fixture.import(0).await.unwrap();
+        // The retained declaration is reserved on the ledger while it is held.
+        assert!(remaining() < free);
         let attachment = fixture.load(1).await;
         // A position naming another declared entry, and one past the list.
         for wrong in [attachment.declaration ^ 1, 4, usize::MAX] {
@@ -5286,6 +5328,8 @@ mod attachment_declaration_tests {
                 .unwrap();
             assert!(attempt.result.is_err(), "position {wrong}");
             assert_eq!(fixture.rows(), 1);
+            // A refusal drops the witness and releases its reservation.
+            assert_eq!(remaining(), free);
         }
         // The refusal dropped the witness; the genuine attachment starts cold
         // and still succeeds.

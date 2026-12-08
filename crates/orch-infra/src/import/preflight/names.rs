@@ -4,7 +4,7 @@ use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 
 /// Longest path text a report keeps; the rest of a name is cut and marked.
-const MAX_TEXT: usize = 1024;
+pub(super) const MAX_TEXT: usize = 1024;
 
 fn needs_escape(c: char) -> bool {
     c == '\\'

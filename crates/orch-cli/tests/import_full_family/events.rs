@@ -233,3 +233,144 @@ fn unusable_physical_lines_are_one_gap_without_truncating_the_tail() {
     assert_eq!(observe(root.path()), rows);
     assert_eq!(fs::read(path).unwrap(), bytes);
 }
+
+const RESERVED: &str = "$serde_json::private::RawValue";
+
+/// `total` physical lines in one Run's file. Every tenth line is a control that
+/// is ordinary data (the reserved key as a later member, as a string value, and
+/// nested later in an array); `offending` is a line whose object starts with the
+/// reserved key, which the stored-event readers would re-parse.
+fn many_events(root: &Path, total: usize, offending: Option<usize>) -> Vec<String> {
+    let lines: Vec<String> = (1..=total)
+        .map(|n| {
+            let data = if Some(n) == offending {
+                format!(r#"{{"{RESERVED}":"[\"zzprivate\"]"}}"#)
+            } else {
+                match n % 10 {
+                    5 => format!(r#"{{"k":{n},"{RESERVED}":"[1]"}}"#),
+                    7 => format!(r#""{RESERVED}""#),
+                    9 => format!(r#"[{{"a":1,"{RESERVED}":"[2]"}}]"#),
+                    _ => format!(r#""line {n}""#),
+                }
+            };
+            format!(r#"{{"timestamp":"t{n}","type":"agent_output","data":{data}}}"#)
+        })
+        .collect();
+    fs::write(
+        root.join("source/.orchestry/runs/run_events.jsonl"),
+        lines.join("\n") + "\n",
+    )
+    .unwrap();
+    lines
+}
+
+#[test]
+fn an_event_the_readers_would_reparse_after_a_batch_boundary_is_refused_in_every_mode() {
+    for offending in [65, 130] {
+        // Fresh destination: dry run and import refuse alike and create nothing.
+        let root = tempfile::tempdir().unwrap();
+        source(root.path());
+        many_events(root.path(), 150, Some(offending));
+        let dry = run(root.path(), &["--dry-run"], 2);
+        let write = run(root.path(), &[], 2);
+        assert_eq!(dry["preflight"], write["preflight"]);
+        assert_eq!(write["imported"], 0);
+        assert_eq!(write["unfinished"], false);
+        let listed = write["preflight"]["refusals"]["listed"].as_array().unwrap();
+        assert_eq!(listed.len(), 1, "{write}");
+        assert_eq!(listed[0]["rule"], "event_readback");
+        assert_eq!(listed[0]["observed"], offending.to_string());
+        let text = serde_json::to_string(&write).unwrap();
+        assert!(
+            !text.contains("RawValue") && !text.contains("zzprivate"),
+            "{text}"
+        );
+        assert!(!root.path().join("data").exists());
+
+        // Retained prefix: the source gains the offending line after the first
+        // import stopped; resume refuses the same way and writes nothing.
+        let root = tempfile::tempdir().unwrap();
+        source(root.path());
+        many_events(root.path(), 150, None);
+        super::legacy_runs::unfinished(root.path(), &[]);
+        let database = database(root.path());
+        let rows = super::completion::all_rows(&database);
+        let events = observe(root.path());
+        assert_eq!(events["run_events"].as_array().unwrap().len(), 150);
+        many_events(root.path(), 150, Some(offending));
+        let dry = run(root.path(), &["--dry-run", "--resume"], 2);
+        let resumed = run(root.path(), &["--resume"], 2);
+        assert_eq!(dry["preflight"], resumed["preflight"]);
+        assert_eq!(resumed["imported"], 0);
+        assert_eq!(
+            resumed["preflight"]["refusals"]["listed"][0]["rule"],
+            "event_readback"
+        );
+        assert_eq!(
+            resumed["preflight"]["refusals"]["listed"][0]["observed"],
+            offending.to_string()
+        );
+        let text = serde_json::to_string(&resumed).unwrap();
+        assert!(
+            !text.contains("RawValue") && !text.contains("zzprivate"),
+            "{text}"
+        );
+        assert_eq!(super::completion::all_rows(&database), rows);
+        assert_eq!(observe(root.path()), events);
+    }
+}
+
+#[tokio::test]
+async fn ordinary_reserved_key_data_imports_and_reads_back_equal_through_both_readers() {
+    use orch_core::store::{Caller, Principal, Storage};
+    use orch_infra::{
+        data_dir::{DataDir, Holder, LockKind},
+        sqlite::{SqliteStorage, StorageOptions},
+    };
+    let root = tempfile::tempdir().unwrap();
+    source(root.path());
+    let lines = many_events(root.path(), 150, None);
+    let dry = run(root.path(), &["--dry-run"], 0);
+    assert_eq!(dry["preflight"]["counts"]["run_events"], 150);
+    run(root.path(), &[], 0);
+    let project = observe(root.path())["run_events"][0][0]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let data = std::sync::Arc::new(
+        DataDir::acquire(
+            database(root.path()).parent().unwrap(),
+            &Holder {
+                kind: LockKind::Import,
+                pid: std::process::id(),
+                started_at: "synthetic".into(),
+                binary_version: "test".into(),
+                executable: "event observer".into(),
+            },
+        )
+        .unwrap(),
+    );
+    let storage = SqliteStorage::open(data, StorageOptions::default()).unwrap();
+    let view = storage
+        .read(Caller {
+            project,
+            principal: Principal::Owner {
+                identity: "local_owner".into(),
+            },
+        })
+        .await
+        .unwrap();
+    let forward = view.read_events("run_events", 0, 1000).await.unwrap();
+    let tail = view.read_events_tail("run_events", 150).await.unwrap();
+    for read in [&forward, &tail] {
+        assert_eq!(read.len(), 150);
+        for (index, stored) in read.iter().enumerate() {
+            let source: Value = serde_json::from_str(&lines[index]).unwrap();
+            assert_eq!(stored.seq, index as u64 + 1);
+            assert_eq!(stored.event.timestamp, source["timestamp"]);
+            assert_eq!(stored.event.data, source["data"], "line {}", index + 1);
+        }
+    }
+    drop(view);
+    storage.close().await.unwrap();
+}
