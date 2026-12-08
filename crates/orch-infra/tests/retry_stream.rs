@@ -77,9 +77,12 @@ impl Fixture {
         }
     }
     async fn put(&self, task: &str, due: i64, error: String) {
+        self.put_row(task, 1, due, error).await;
+    }
+    async fn put_row(&self, task: &str, attempt: u32, due: i64, error: String) {
         let row = Retry {
             task: task.into(),
-            attempt: 1,
+            attempt,
             due_at: due,
             error,
         };
@@ -196,6 +199,111 @@ async fn all_adapters_stream_inline_single_objects_order_and_committed_snapshot(
                 .await,
             Err(RetryStreamError::Store(_))
         ));
+        drop(snapshot);
+        rig.close().await;
+    }
+}
+// One begin callback as the adapter reported it, plus the bytes actually
+// delivered to `write` before the next `begin`.
+#[derive(Debug, PartialEq, Eq)]
+struct Begun {
+    task: String,
+    attempt: u32,
+    due_at: i64,
+    declared: u64,
+    written: u64,
+}
+struct RecordSink(Arc<Mutex<Vec<Begun>>>);
+impl RetryTextSink for RecordSink {
+    fn begin(&mut self, row: RetryTextRow<'_>, _: &RetryStreamAdmission) -> Result<()> {
+        self.0.lock().unwrap().push(Begun {
+            task: row.task.into(),
+            attempt: row.attempt,
+            due_at: row.due_at,
+            declared: row.bytes,
+            written: 0,
+        });
+        Ok(())
+    }
+    fn write(&mut self, bytes: &[u8], _: &RetryStreamAdmission) -> Result<()> {
+        let mut log = self.0.lock().unwrap();
+        log.last_mut().expect("write before begin").written += bytes.len() as u64;
+        Ok(())
+    }
+}
+fn begun(task: &str, attempt: u32, due_at: i64, bytes: u64) -> Begun {
+    Begun {
+        task: task.into(),
+        attempt,
+        due_at,
+        declared: bytes,
+        written: bytes,
+    }
+}
+// Every value differs per row, none is zero, and insertion order matches
+// neither task order nor due order, so a callback that reports another row's
+// metadata, a default, or zero cannot pass. Sizes cover small inline text, the
+// largest inline text (64 KiB), and two stored-object sizes just over it.
+#[tokio::test]
+async fn all_adapters_begin_each_row_with_its_task_attempt_due_at_and_declared_bytes_in_order() {
+    const INLINE_MAX: usize = 65_536;
+    for kind in ["memory", "backed", "file", "sqlite"] {
+        let rig = Fixture::new(kind);
+        rig.put_row("task-d", 4, 30, "d".repeat(2 * INLINE_MAX + 1))
+            .await;
+        rig.put_row("task-b", 9, 10, "b".repeat(INLINE_MAX)).await;
+        rig.put_row("task-c", 5, 20, "c".repeat(INLINE_MAX + 1))
+            .await;
+        rig.put_row("task-a", 2, 10, "é🙂a".into()).await;
+        let snapshot = rig.snapshot().await;
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let page = snapshot
+            .read_retry_text(
+                None,
+                4,
+                Box::new(RecordSink(log.clone())),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            *log.lock().unwrap(),
+            [
+                begun("task-a", 2, 10, 7),
+                begun("task-b", 9, 10, 65_536),
+                begun("task-c", 5, 20, 65_537),
+                begun("task-d", 4, 30, 131_073),
+            ],
+            "{kind}"
+        );
+        assert_eq!(
+            (page.rows, page.bytes, page.next),
+            (4, 262_153, None),
+            "{kind}"
+        );
+        // A continuation reports the metadata of the rows after the cursor only.
+        let after = RetryCursor {
+            task: "task-b".into(),
+            due_at: 10,
+        };
+        let log = Arc::new(Mutex::new(Vec::new()));
+        snapshot
+            .read_retry_text(
+                Some(&after),
+                2,
+                Box::new(RecordSink(log.clone())),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            *log.lock().unwrap(),
+            [
+                begun("task-c", 5, 20, 65_537),
+                begun("task-d", 4, 30, 131_073),
+            ],
+            "{kind} continuation"
+        );
         drop(snapshot);
         rig.close().await;
     }
