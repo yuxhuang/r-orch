@@ -5846,6 +5846,241 @@ mod native_tests {
         assert!(!dest.exists());
     }
 
+    /// Hash every source file, including names, without normalizing its contents.
+    fn tv7_source_files(source: &Path) -> Vec<(PathBuf, String)> {
+        use sha2::{Digest, Sha256};
+        fn walk(base: &Path, dir: &Path, files: &mut Vec<(PathBuf, String)>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(base, &path, files);
+                } else {
+                    files.push((
+                        path.strip_prefix(base).unwrap().to_owned(),
+                        format!("{:x}", Sha256::digest(std::fs::read(&path).unwrap())),
+                    ));
+                }
+            }
+        }
+        let mut files = Vec::new();
+        walk(source, source, &mut files);
+        files.sort();
+        files
+    }
+
+    async fn tv7_oversized_control(root: &Path, source: &Path, retained: bool) {
+        let before = tv7_source_files(source);
+        let destination = root.join("destination");
+        let d0 = retained.then(|| fingerprint(&destination));
+        for dry_run in [true, false] {
+            let result = run(ledger_request(root, source, None, dry_run, retained)).await;
+            assert_eq!(result.exit_code, 2, "{}", result.detail);
+            assert!(is_fixed_heap_refusal(&result), "{}", result.detail);
+            assert_eq!(refusal_of(&result)["observed"], "138019129");
+            assert_eq!(refusal_of(&result)["path"], ".orchestry/runs/run_long.json");
+            assert_eq!(tv7_source_files(source), before);
+            if let Some(d0) = &d0 {
+                assert_eq!(&fingerprint(&destination), d0);
+            } else {
+                assert!(!destination.exists());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn tv7_changed_retained_baseline_outranks_an_oversized_run_in_both_modes() {
+        let probe = tempfile::tempdir().unwrap();
+        let need = completion_need(&ledger_source(probe.path(), 3)).await;
+        let root = tempfile::tempdir().unwrap();
+        let source = ledger_source(root.path(), 3);
+        let first = unfinished_event_prefix(root.path(), &source, false).await;
+        assert_eq!(first.exit_code, 1, "{}", first.detail);
+        // The event prefix holds the genuine baseline but no native rows yet.
+        // The existing completion shortage helper then retains committed native rows.
+        let first = {
+            let _hook = staged(
+                root.path().join("destination"),
+                leave_at("completion", need - 1),
+            );
+            run(ledger_request(root.path(), &source, None, false, true)).await
+        };
+        assert_eq!(first.exit_code, 1, "{}", first.detail);
+        assert!(first.unfinished && first.imported > 0, "{}", first.detail);
+        write_run(&source, "run_long", "run_long", LONG_TASK_BYTES);
+        tv7_oversized_control(root.path(), &source, true).await;
+        // Deliberate fixture edit after the real retained baseline was established.
+        std::fs::write(
+            source.join(".orchestry/tasks/_index.json"),
+            r#"[ {"id":"alpha"} ]"#,
+        )
+        .unwrap();
+        let before = tv7_source_files(&source);
+        let d0 = fingerprint(&root.path().join("destination"));
+        for dry_run in [true, false] {
+            let result = run(ledger_request(root.path(), &source, None, dry_run, true)).await;
+            assert_eq!(result.exit_code, 2, "{}", result.detail);
+            assert_eq!(
+                result.detail,
+                "legacy source baseline changed; resume refused before writing"
+            );
+            assert!(!has_refusal(&result));
+            assert_eq!(tv7_source_files(&source), before);
+            assert_eq!(fingerprint(&root.path().join("destination")), d0);
+            eprintln!(
+                "TV7 G11 dry={dry_run} resume=true winner={} source={before:?} D1=D0",
+                result.detail
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn tv7_row_zero_hash_change_outranks_an_oversized_run_in_both_modes() {
+        let root = tempfile::tempdir().unwrap();
+        let source = ledger_source(root.path(), 1);
+        write_run(&source, "run_000", "run_000", 10);
+        write_run(&source, "run_long", "run_long", LONG_TASK_BYTES);
+        tv7_oversized_control(root.path(), &source, false).await;
+        let task = source.join(".orchestry/runs/run_000.json");
+        let original = std::fs::read(&task).unwrap();
+        let changed = String::from_utf8(original.clone())
+            .unwrap()
+            .replace("\"prompt\":\"p\"", "\"prompt\":\"q\"")
+            .into_bytes();
+        assert_ne!(original, changed);
+        assert_eq!(
+            original.len(),
+            changed.len(),
+            "isolate hash verification from size checks"
+        );
+        for dry_run in [true, false] {
+            std::fs::write(&task, &original).unwrap();
+            let before = tv7_source_files(&source);
+            let task = task.clone();
+            let staged_bytes = changed.clone();
+            let reached = Arc::new(AtomicBool::new(false));
+            let seen = reached.clone();
+            let _hook = staged(
+                root.path().join("destination"),
+                Box::new(move |at, _| {
+                    if at == "first_row" {
+                        // Row zero is run_000: change only its hash after preflight pinned it,
+                        // immediately before load_row(0)'s verified second read.
+                        std::fs::write(&task, &staged_bytes).unwrap();
+                        seen.store(true, Ordering::Relaxed);
+                    }
+                    Vec::new()
+                }),
+            );
+            let result = run(ledger_request(root.path(), &source, None, dry_run, false)).await;
+            assert!(reached.load(Ordering::Relaxed));
+            assert_eq!(result.exit_code, 2, "{}", result.detail);
+            assert_eq!(
+                result.detail,
+                "source changed or load was cancelled before writing"
+            );
+            assert!(!has_refusal(&result));
+            let after = tv7_source_files(&source);
+            assert_ne!(after, before);
+            assert_eq!(
+                std::fs::read(source.join(".orchestry/runs/run_000.json")).unwrap(),
+                changed
+            );
+            // Undo only the intentional stage edit; all original source bytes must match.
+            std::fs::write(source.join(".orchestry/runs/run_000.json"), &original).unwrap();
+            assert_eq!(tv7_source_files(&source), before);
+            assert!(!root.path().join("destination").exists());
+            eprintln!(
+                "TV7 G14 dry={dry_run} row=0 first_row=true same_length_hash_change=true winner={} source_before={before:?} source_after_staged_edit={after:?} destination=absent",
+                result.detail
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn tv7_duplicate_member_outranks_an_oversized_run_in_both_modes() {
+        let root = tempfile::tempdir().unwrap();
+        let source = ledger_source(root.path(), 1);
+        write_run(&source, "run_long", "run_long", LONG_TASK_BYTES);
+        tv7_oversized_control(root.path(), &source, false).await;
+        write_run(&source, "run_duplicate", "run_duplicate", 10);
+        let path = source.join(".orchestry/runs/run_duplicate.json");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let duplicate = text.replacen(
+            "\"status\":\"failed\"",
+            "\"status\":\"failed\",\"status\":\"failed\"",
+            1,
+        );
+        assert_ne!(duplicate, text);
+        // It remains syntactically valid JSON: only the typed decoder rejects it.
+        assert!(serde_json::from_str::<serde_json::Value>(&duplicate).is_ok());
+        std::fs::write(&path, duplicate).unwrap();
+        let before = tv7_source_files(&source);
+        for dry_run in [true, false] {
+            let result = run(ledger_request(root.path(), &source, None, dry_run, false)).await;
+            assert_eq!(result.exit_code, 2, "{}", result.detail);
+            assert_eq!(result.detail, "source refused; no import batches admitted");
+            assert!(!has_refusal(&result));
+            let report: serde_json::Value = serde_json::from_str(&result.report_json).unwrap();
+            assert!(
+                report["refusals"]["listed"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|finding| {
+                        finding["path"] == ".orchestry/runs/run_duplicate.json"
+                            && finding["detail"]
+                                .as_str()
+                                .is_some_and(|detail| detail.contains("duplicate field `status`"))
+                    }),
+                "{}",
+                result.report_json
+            );
+            assert_eq!(tv7_source_files(&source), before);
+            assert!(!root.path().join("destination").exists());
+            eprintln!(
+                "TV7 duplicate dry={dry_run} winner=duplicate field `status` report={} source={before:?} destination=absent",
+                result.report_json
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn tv7_live_listener_outranks_an_oversized_run_in_both_modes() {
+        let root = tempfile::tempdir().unwrap();
+        let source = ledger_source(root.path(), 1);
+        write_run(&source, "run_long", "run_long", LONG_TASK_BYTES);
+        tv7_oversized_control(root.path(), &source, false).await;
+        let socket = root.path().join("live.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let before = tv7_source_files(&source);
+        for dry_run in [true, false] {
+            assert_eq!(
+                crate::discovery::classify_socket(&socket).await.unwrap(),
+                crate::discovery::SocketState::Live
+            );
+            let mut request = ledger_request(root.path(), &source, None, dry_run, false);
+            request.socket = Some(socket.clone());
+            let result = run(request).await;
+            assert_eq!(result.exit_code, 2, "{}", result.detail);
+            assert_eq!(
+                result.detail,
+                "a daemon may still be listening; stop both daemons before import"
+            );
+            assert!(!has_refusal(&result));
+            assert_eq!(tv7_source_files(&source), before);
+            assert!(!root.path().join("destination").exists());
+            assert_eq!(
+                crate::discovery::classify_socket(&socket).await.unwrap(),
+                crate::discovery::SocketState::Live
+            );
+            eprintln!(
+                "TV7 G6 dry={dry_run} listener=live winner={} source={before:?} destination=absent",
+                result.detail
+            );
+        }
+        drop(listener);
+    }
+
     #[tokio::test]
     async fn a_completed_import_replays_unchanged_whatever_the_source_gained() {
         // E104 F-7: the completed-destination branch precedes all source preflight.
