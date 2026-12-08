@@ -444,6 +444,21 @@ pub fn reserve_snapshot_working(
     budget.reserve(super::memory::Mechanism::Orch, 4 * 1024 * 1024)
 }
 
+/// Reserve the mapping admitted by the snapshot owner at either measured file
+/// lengths or the storage owner's enforced limits. It overlaps the fixed
+/// snapshot guard and every hydrated row. Integer divisions retain their order.
+pub fn reserve_snapshot_index(
+    budget: &super::memory::Budget,
+    wal: u64,
+    shm: u64,
+) -> Result<super::memory::Reservation, super::memory::MemoryFailure> {
+    let index = (wal / 512 / 4096)
+        .checked_add(2)
+        .and_then(|n| n.checked_mul(32768))
+        .ok_or_else(|| budget.overflow(super::memory::Mechanism::Log))?;
+    budget.reserve(super::memory::Mechanism::Log, shm.max(index))
+}
+
 fn read_snapshot(
     destination: &std::path::Path,
     project: &str,
@@ -469,18 +484,8 @@ fn read_snapshot(
         }
     };
     let wal = length("orch.db-wal")?;
-    // Minimum page size is 512. Each 4096 frames uses 32768 index bytes;
-    // include an extra region for the smaller first region and headers.
-    let index = (wal / 512 / 4096)
-        .checked_add(2)
-        .and_then(|n| n.checked_mul(32768))
-        .ok_or_else(|| budget.overflow(super::memory::Mechanism::Log).to_string())?;
-    let shm = budget
-        .reserve(
-            super::memory::Mechanism::Log,
-            length("orch.db-shm")?.max(index),
-        )
-        .map_err(|e| e.to_string())?;
+    let shm =
+        reserve_snapshot_index(budget, wal, length("orch.db-shm")?).map_err(|e| e.to_string())?;
     let heap = budget
         .sqlite_heap(128 * 1024 * 1024)
         .map_err(|e| e.to_string())?;

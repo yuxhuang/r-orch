@@ -114,6 +114,12 @@ struct ActiveTask {
 /// serialised byte cover the retained value, the compiled rows and their slots,
 /// the cold check's clones and the codec detail while they coexist. Fixed headers
 /// and metadata have a separate 64 KiB allowance.
+/// The storage owner's serialization/plan/codec envelope. Callers predicting
+/// staged import overlap use this same checked calculation, never a private copy.
+pub fn import_working_bytes(serialized: u64) -> Option<u64> {
+    serialized.checked_mul(128)?.checked_add(65_536)
+}
+
 fn task_envelope(entity: &Entity) -> store::Result<u64> {
     struct Count(u64);
     impl std::io::Write for Count {
@@ -131,11 +137,7 @@ fn task_envelope(entity: &Entity) -> store::Result<u64> {
     let mut count = Count(0);
     serde_json::to_writer(&mut count, entity)
         .map_err(|_| backend("Task input cannot be encoded"))?;
-    count
-        .0
-        .checked_mul(128)
-        .and_then(|bytes| bytes.checked_add(65_536))
-        .ok_or_else(|| backend("Task memory size overflow"))
+    import_working_bytes(count.0).ok_or_else(|| backend("Task memory size overflow"))
 }
 
 /// Task import authority confined to one storage owner, source and locked

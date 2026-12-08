@@ -300,7 +300,9 @@ mod non_task_cursor;
     reason = "Storage composition is being qualified before activation"
 )]
 mod storage;
-pub use storage::{RetainedWrite, SqliteStorage, StorageOptions, WriteAttempt};
+pub use storage::{
+    RetainedWrite, SqliteStorage, StorageOptions, WriteAttempt, import_working_bytes,
+};
 
 #[cfg(test)]
 mod r142_harness;

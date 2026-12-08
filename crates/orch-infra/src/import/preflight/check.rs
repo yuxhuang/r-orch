@@ -280,6 +280,7 @@ pub(super) fn run(
 }
 
 pub(super) struct CheckedSources {
+    pub(super) storage_admission: crate::sqlite::import_integrity::ImportAdmission,
     pub(super) legacy_pins: Vec<crate::import::completion::LegacyPin>,
     pub(super) report: Report,
     pub(super) events: Vec<super::events::EventSource>,
@@ -350,6 +351,7 @@ pub(super) fn run_on(
 }
 
 pub(super) struct Check<'a> {
+    storage_admission: crate::sqlite::import_integrity::ImportAdmission,
     pub(super) legacy_pins: Vec<crate::import::completion::LegacyPin>,
     pub(super) options: &'a Options,
     pub(super) probe: &'a dyn ProcessProbe,
@@ -389,6 +391,7 @@ impl<'a> Check<'a> {
         runtime: &'a tokio::runtime::Runtime,
     ) -> Self {
         Check {
+            storage_admission: Default::default(),
             options,
             probe,
             runtime,
@@ -470,6 +473,7 @@ impl Check<'_> {
 
     fn into_sources(self) -> CheckedSources {
         CheckedSources {
+            storage_admission: self.storage_admission,
             legacy_pins: self.legacy_pins,
             events: self.events,
             attachments: self.attachments,
@@ -1006,6 +1010,18 @@ impl Check<'_> {
                             );
                             continue;
                         }
+                        self.storage_admission
+                            .observe(
+                                &(
+                                    name.to_str().expect("checked UTF-8"),
+                                    std::str::from_utf8(&bytes).expect("checked UTF-8"),
+                                ),
+                                0,
+                                name.len() as u64,
+                                false,
+                                &self.options.budget,
+                            )
+                            .map_err(PreflightError::Memory)?;
                         self.templates.push(super::TemplateSource {
                             bytes: bytes.len() as u64,
                             name: name.to_owned(),
@@ -1204,6 +1220,12 @@ impl Check<'_> {
                         }
                         _ => None,
                     };
+                    if let Ok(d) = &task {
+                        self.storage_admission.observe(d,
+                            (d.labels.len() + d.depends_on.len() + d.scope.as_ref().map_or(0, Vec::len)) as u64,
+                            d.id.len() as u64, false, &self.options.budget,
+                        ).map_err(PreflightError::Memory)?;
+                    }
                     if let Ok(d) = &task
                         && d.id.as_bytes() == stem
                     {
@@ -1238,6 +1260,10 @@ impl Check<'_> {
                         }
                         _ => None,
                     };
+                    if let Ok(d) = &agent {
+                        self.storage_admission.observe(d, 0, d.id.len() as u64, false, &self.options.budget)
+                            .map_err(PreflightError::Memory)?;
+                    }
                     agent.map(|d| {
                     agent_policy = Some(d.config.approval_policy);
                     if d.id.as_bytes() == stem {
@@ -1254,8 +1280,22 @@ impl Check<'_> {
                     d.id
                     })
                 }
-                Store::Goals => serde_yaml_ng::from_value::<orch_domain::Goal>(value).map(|d| d.id),
-                Store::Teams => serde_yaml_ng::from_value::<orch_domain::Team>(value).map(|d| d.id),
+                Store::Goals => {
+                    let decoded = serde_yaml_ng::from_value::<orch_domain::Goal>(value);
+                    if let Ok(d) = &decoded {
+                        self.storage_admission.observe(d, 0, d.id.len() as u64, false, &self.options.budget)
+                            .map_err(PreflightError::Memory)?;
+                    }
+                    decoded.map(|d| d.id)
+                }
+                Store::Teams => {
+                    let decoded = serde_yaml_ng::from_value::<orch_domain::Team>(value);
+                    if let Ok(d) = &decoded {
+                        self.storage_admission.observe(d, (d.members.len() + d.task_pool.len()) as u64,
+                            d.id.len() as u64, false, &self.options.budget).map_err(PreflightError::Memory)?;
+                    }
+                    decoded.map(|d| d.id)
+                }
                 _ => unreachable!("YAML store"),
             }
             .map_err(|e| e.to_string());
@@ -1278,14 +1318,25 @@ impl Check<'_> {
             let view = hold.split_off(sizes.map_or(0, |(_, kept)| kept));
             let own = match store {
                 Store::Messages => {
-                    serde_json::from_slice::<orch_domain::Message>(&bytes).map(|d| d.id)
+                    let decoded = serde_json::from_slice::<orch_domain::Message>(&bytes);
+                    if let Ok(d) = &decoded {
+                        self.storage_admission.observe(d, 0, d.id.len() as u64, false, &self.options.budget)
+                            .map_err(PreflightError::Memory)?;
+                    }
+                    decoded.map(|d| d.id)
                 }
                 Store::Context => {
-                    serde_json::from_slice::<orch_core::storage::ContextEntry>(&bytes)
-                        .map(|d| d.key)
+                    let decoded = serde_json::from_slice::<orch_core::storage::ContextEntry>(&bytes);
+                    if let Ok(d) = &decoded {
+                        self.storage_admission.observe(d, 0, d.key.len() as u64, false, &self.options.budget)
+                            .map_err(PreflightError::Memory)?;
+                    }
+                    decoded.map(|d| d.key)
                 }
                 Store::Runs => match crate::import::legacy_run::decode(&bytes) {
                     Ok((run, discarded)) => {
+                        self.storage_admission.observe(&run, 0, run.id.len() as u64, true, &self.options.budget)
+                            .map_err(PreflightError::Memory)?;
                         if discarded {
                             self.note(path, "legacy_run_process_start", None,
                                 "ignored legacy-unknown process_start; source identity grants no process authority");

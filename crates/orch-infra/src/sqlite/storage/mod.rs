@@ -3,6 +3,7 @@
 mod containment_tests;
 mod finish;
 mod import_batch;
+pub use import_batch::import_working_bytes;
 #[cfg(test)]
 mod memory_tests;
 mod page;

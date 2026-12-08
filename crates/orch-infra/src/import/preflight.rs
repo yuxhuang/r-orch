@@ -289,6 +289,7 @@ impl RepairGuard {
 /// A check and its confined source, retained until all admitted work drains.
 /// Templates, config, teams and the five indexed families are loadable one row at a time.
 pub struct PreparedImport {
+    storage_admission: crate::sqlite::import_integrity::ImportAdmission,
     legacy_pins: Vec<super::completion::LegacyPin>,
     pub report: Report,
     orch: crate::data_dir::confined::ConfinedDir,
@@ -669,6 +670,53 @@ impl PreparedImport {
 
     pub fn row_count(&self) -> usize {
         self.templates.len() + self.native.len() + self.config_count
+    }
+
+    /// Actual codec/recovery overlap, held by the caller until storage worker
+    /// drain. This is a retained guard, not merely a predictive probe.
+    pub fn reserve_storage_working(
+        &self,
+    ) -> Result<super::memory::Reservation, super::memory::MemoryFailure> {
+        self.budget
+            .reserve(super::memory::Mechanism::Orch, self.storage_admission.codec)
+    }
+
+    /// The staging and final hydration owners reserve these same envelopes in
+    /// their real paths. Probe beside all caller custody before either mode opens
+    /// the destination. Positions reserves two arrays over at most all rows.
+    pub fn check_storage_admission(&self) -> Result<(), super::memory::MemoryFailure> {
+        use super::memory::Mechanism;
+        let _stage = self
+            .budget
+            .reserve(Mechanism::Orch, self.storage_admission.codec)?;
+        let positions = (self.row_count() as u64)
+            .checked_mul(32)
+            .and_then(|n| n.checked_add(4096))
+            .ok_or_else(|| self.budget.overflow(Mechanism::Orch))?;
+        let hydration = self
+            .storage_admission
+            .hydration
+            .checked_add(positions)
+            .ok_or_else(|| self.budget.overflow(Mechanism::Orch))?;
+        drop(self.budget.reserve(Mechanism::Orch, hydration)?);
+        if self.report.counts.run_events > 0 {
+            // One maximum encoded event, including a possible external payload,
+            // is hydrated at a time during the final snapshot walk.
+            let event =
+                crate::sqlite::import_integrity::hydration_working_bytes(1_048_576 + 256, true)
+                    .and_then(|n| n.checked_add(positions))
+                    .ok_or_else(|| self.budget.overflow(Mechanism::Orch))?;
+            drop(self.budget.reserve(Mechanism::Orch, event)?);
+            let slots = (std::mem::size_of::<super::ImportEvent<orch_domain::RunEvent>>() as u64)
+                .checked_mul(64)
+                .ok_or_else(|| self.budget.overflow(Mechanism::Orch))?;
+            let batch = events::event_worst()
+                .and_then(|n| n.checked_add(events::WRITER_STEP_BYTES))
+                .and_then(|n| n.checked_add(slots))
+                .ok_or_else(|| self.budget.overflow(Mechanism::Orch))?;
+            drop(self.budget.reserve(Mechanism::Orch, batch)?);
+        }
+        self.check_row_admission()
     }
 
     /// Probe each later load's frozen charge beside the caller's live first row and
@@ -1111,6 +1159,7 @@ async fn prepare_inner(
         let mut options = options;
         options.scratch_exclusions.push(project.canonicalize()?);
         let check::CheckedSources {
+            mut storage_admission,
             mut legacy_pins,
             report,
             templates,
@@ -1256,7 +1305,24 @@ async fn prepare_inner(
             pin.root = identity(&root)?;
         }
         legacy_pins.sort_by(|a, b| a.path.cmp(&b.path));
+        for row in &config.rows {
+            storage_admission
+                .observe(row, 0, row.key.len() as u64, false, &options.budget)
+                .map_err(PreflightError::Memory)?;
+        }
+        for retry in &state.retries {
+            storage_admission
+                .observe(
+                    &(&retry.task, retry.attempt, retry.due_at, &retry.error),
+                    0,
+                    retry.task.len() as u64,
+                    false,
+                    &options.budget,
+                )
+                .map_err(PreflightError::Memory)?;
+        }
         Ok(PreparedImport {
+            storage_admission,
             legacy_pins,
             state: std::sync::Mutex::new(Some(HeldState {
                 plan: Arc::new(state),

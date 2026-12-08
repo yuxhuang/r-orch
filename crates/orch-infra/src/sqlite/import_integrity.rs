@@ -8,6 +8,101 @@ use crate::{
 };
 use rusqlite::{OptionalExtension, Transaction, params};
 
+/// The actual hydration owner's checked envelope, shared by prediction and
+/// the physical walk. An empty referenced object still needs whole-get overlap.
+pub fn hydration_working_bytes(extent: u64, has_object: bool) -> Option<u64> {
+    extent
+        .checked_mul(128)?
+        .checked_add(1024 * 1024)?
+        .checked_add(if has_object {
+            4 * (crate::blob::MAX_BLOB_BYTES + 1)
+        } else {
+            0
+        })
+}
+
+/// Frozen maxima over authenticated typed values, not source JSON (whose
+/// ignored members never become physical rows). No values or source bytes are
+/// retained here. The caller retains the codec reservation through worker drain.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ImportAdmission {
+    pub(crate) codec: u64,
+    pub(crate) hydration: u64,
+}
+impl ImportAdmission {
+    pub(crate) fn observe<T: serde::Serialize>(
+        &mut self,
+        value: &T,
+        memberships: u64,
+        identity_bytes: u64,
+        prompt: bool,
+        budget: &Budget,
+    ) -> std::result::Result<(), crate::import::memory::MemoryFailure> {
+        struct Count(u64);
+        impl std::io::Write for Count {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0 = self
+                    .0
+                    .checked_add(bytes.len() as u64)
+                    .ok_or_else(|| std::io::Error::other("import size overflow"))?;
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut count = Count(0);
+        serde_json::to_writer(&mut count, value).map_err(|_| budget.overflow(Mechanism::Orch))?;
+        // Entity's fixed wrapper, and recovery's cancelled status/error, add
+        // fewer than 128 bytes. This also covers tuple-vs-Template member names.
+        let n = count
+            .0
+            .checked_add(128)
+            .ok_or_else(|| budget.overflow(Mechanism::Orch))?;
+        let codec =
+            super::import_working_bytes(n).ok_or_else(|| budget.overflow(Mechanism::Orch))?;
+        // Canonical typed JSON bounds original text bytes. Agent environment's
+        // map-to-pairs representation and the mandatory Run prompt tag make the
+        // stored detail <= 2*n+256. Long-text tags otherwise replace >=65537
+        // bytes with <256 bytes. Counting native projections, inline detail,
+        // declared detail length, membership text and registered object bytes
+        // together needs <= 9*n+768. Every physical reference adds a locator
+        // (<256 bytes), key, project (<=63), hash and decimal integer cells.
+        // Chunking at 64MiB yields <= 3*n/65536+4 reference rows, including the
+        // detail stream and a zero-byte prompt. Membership counts are measured
+        // from the typed Task/Team, rather than bounded by source byte length.
+        let key = identity_bytes.min(crate::blob::INLINE_TEXT_MAX_BYTES as u64);
+        let extent = (|| {
+            let refs = n
+                .checked_div(crate::blob::INLINE_TEXT_MAX_BYTES as u64)?
+                .checked_mul(3)?
+                .checked_add(4)?;
+            n.checked_mul(9)?
+                .checked_add(65_536)?
+                .checked_add(memberships.checked_mul(key.checked_add(191)?)?)?
+                .checked_add(refs.checked_mul(key.checked_add(551)?)?)
+        })()
+        .ok_or_else(|| budget.overflow(Mechanism::Orch))?;
+        let hydration = hydration_working_bytes(
+            extent,
+            prompt
+                || n.checked_mul(2)
+                    .and_then(|n| n.checked_add(256))
+                    .is_none_or(|n| n > crate::blob::INLINE_TEXT_MAX_BYTES as u64),
+        )
+        .ok_or_else(|| budget.overflow(Mechanism::Orch))?;
+        // The compiled Task plan repeats keys/projects in physical rows. Its
+        // byte copies are bounded by extent in addition to the owner's existing
+        // per-serialized-byte slots/tree allowance.
+        let codec = codec
+            .checked_add(extent)
+            .ok_or_else(|| budget.overflow(Mechanism::Orch))?;
+        self.codec = self.codec.max(codec);
+        self.hydration = self.hydration.max(hydration);
+        Ok(())
+    }
+}
+
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 fn damaged<T>() -> Result<T> {
     Err("invalid native import destination".into())
@@ -337,16 +432,7 @@ pub fn verify(
             // physical object can exceed its registration: whole-get reads at
             // most MAX_BLOB_BYTES+1, including a moving Vec reallocation.
             // A zero-byte Run prompt is still a referenced object, not absence.
-            let bytes = extent
-                .checked_mul(128)
-                .and_then(|n| n.checked_add(1024 * 1024))
-                .and_then(|n| {
-                    n.checked_add(if object_count > 0 {
-                        4 * (crate::blob::MAX_BLOB_BYTES + 1)
-                    } else {
-                        0
-                    })
-                })
+            let bytes = hydration_working_bytes(extent, object_count > 0)
                 .ok_or_else(|| budget.overflow(Mechanism::Orch))?;
             let _charge = budget.reserve(Mechanism::Orch, bytes)?;
             // Drop the returned value before its charge, even on cancellation.
@@ -511,15 +597,7 @@ fn events(
         let has_object = row.get::<_, bool>(7)?;
         let bytes = size
             .checked_add(object)
-            .and_then(|n| n.checked_mul(128))
-            .and_then(|n| n.checked_add(1024 * 1024))
-            .and_then(|n| {
-                n.checked_add(if has_object {
-                    4 * (crate::blob::MAX_BLOB_BYTES + 1)
-                } else {
-                    0
-                })
-            })
+            .and_then(|extent| hydration_working_bytes(extent, has_object))
             .ok_or_else(|| budget.overflow(Mechanism::Orch))?;
         let _charge = budget.reserve(Mechanism::Orch, bytes)?;
         let decoded = super::events::decode_one(
@@ -649,6 +727,76 @@ mod tests {
     use super::*;
     use crate::sqlite::{migrations, task_sql::writes::TaskWrite};
     use orch_core::store::{ConfigEntry, Entity, Principal};
+    #[test]
+    fn typed_admission_covers_the_real_task_and_config_hydration() {
+        for bytes in [0, 65_536, 65_537, 1_048_576] {
+            let (_temp, data) = crate::sqlite::test_data();
+            let disk = DiskBlobStore::open(data.root()).unwrap();
+            let mut conn = connection();
+            let tx = conn.transaction().unwrap();
+            let principal = Principal::Owner {
+                identity: "test".into(),
+            };
+            let mut task = orch_core::test_support::make_task();
+            task.id = "i".repeat(240);
+            task.description = "x".repeat(bytes);
+            task.labels = (0..256).map(|i| format!("label-{i}")).collect();
+            task.scope = Some(vec!["s".repeat(65_537)]);
+            let mut admission = ImportAdmission::default();
+            let budget = Budget::new(Default::default());
+            admission
+                .observe(
+                    &task,
+                    (task.labels.len() + task.scope.as_ref().unwrap().len()) as u64,
+                    task.id.len() as u64,
+                    false,
+                    &budget,
+                )
+                .unwrap();
+            let record = TaskWrite::new(task_sql(&tx, &disk), &principal)
+                .create(task)
+                .unwrap();
+            pin(&tx, "task", record.entity.id());
+            let config = ConfigEntry {
+                key: "k".repeat(65_537),
+                value: "\"\\\0".repeat(bytes / 4),
+            };
+            admission
+                .observe(&config, 0, config.key.len() as u64, false, &budget)
+                .unwrap();
+            let record = cctg::NativeSql::new(&tx, &disk, "p", Some(&principal), 0)
+                .create(Entity::Config(config))
+                .unwrap();
+            pin(&tx, "config", record.entity.id());
+            // The real walk retains positions beside each physical hydration.
+            let limit = (admission.hydration + 4096 + 2 * 32)
+                .to_string()
+                .parse()
+                .unwrap();
+            let selected = Budget::new(limit);
+            let before = selected.remaining().unwrap();
+            verify(&tx, data.root(), "p", &selected).unwrap();
+            assert_eq!(selected.remaining().unwrap(), before);
+            assert_eq!(selected.failure(), None);
+        }
+    }
+
+    #[test]
+    fn hydration_prediction_keeps_the_object_overlap_and_checked_overflow() {
+        assert_eq!(hydration_working_bytes(0, false), Some(1024 * 1024));
+        assert_eq!(
+            hydration_working_bytes(0, true),
+            Some(1024 * 1024 + 4 * (crate::blob::MAX_BLOB_BYTES + 1))
+        );
+        assert_eq!(hydration_working_bytes(u64::MAX, false), None);
+        let before_fixed_overflow = u64::MAX / 128;
+        assert_eq!(hydration_working_bytes(before_fixed_overflow, false), None);
+        assert_eq!(
+            hydration_working_bytes((u64::MAX - 1024 * 1024) / 128, true),
+            None
+        );
+    }
+
     #[test]
     fn borrowed_event_kinds_accept_finite_names_and_refuse_unknown() {
         for kind in [

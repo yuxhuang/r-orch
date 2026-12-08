@@ -1286,14 +1286,15 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
             Err(_) => return outcome(2, "cannot admit the storage workers"),
         }
     };
+    // Every codec and recovery copy is covered while any blocking/queued owner
+    // may retain it. The immutable maxima came from authenticated typed values,
+    // so this acquisition introduces no source read or destination write.
+    let _storage_working = match prepared.reserve_storage_working() {
+        Ok(working) => working,
+        Err(failure) => return refuse_memory(result, failure, Phase::PreWrite),
+    };
     // The first row remains live through resume validation. Probe the same later
     // load charges beside it and the worker envelope, without extra source reads.
-    if let Err(failure) = prepared.check_row_admission() {
-        // This new pre-open check replaces a load after destination acquisition;
-        // keep the retained prefix's unfinished status on this refusal.
-        result.unfinished = existing.is_some();
-        return refuse_memory(result, failure, Phase::PreWrite);
-    }
     // The migration owner keeps this construction charge through startup. Probe
     // that same envelope while the first row and workers are live, before either
     // mode can succeed or create a destination. Startup takes its actual guard
@@ -1308,14 +1309,18 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
             return refuse_memory(result, failure, Phase::PreWrite);
         }
     }
-    // Share the completion owner's fixed working set too. The final snapshot
-    // takes its own guard for the real allocation lifetime after workers drain.
-    match orch_infra::import::completion::reserve_snapshot_working(&budget) {
-        Ok(working) => drop(working),
-        Err(failure) => {
-            result.unfinished = existing.is_some();
-            return refuse_memory(result, failure, Phase::PreWrite);
-        }
+    let prediction = (|| -> Result<(), MemoryFailure> {
+        let _snapshot = orch_infra::import::completion::reserve_snapshot_working(&budget)?;
+        let _index = orch_infra::import::completion::reserve_snapshot_index(&budget, 0, 0)?;
+        let _catalogues = admit_completion(&prepared, &budget).map_err(|error| match error {
+            CatalogueError::Memory(failure) => failure,
+            _ => budget.overflow(Mechanism::Orch),
+        })?;
+        prepared.check_storage_admission()
+    })();
+    if let Err(failure) = prediction {
+        result.unfinished = existing.is_some();
+        return refuse_memory(result, failure, Phase::PreWrite);
     }
     if request.dry_run {
         result.unfinished = false;
@@ -1529,6 +1534,7 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
         .await;
     }
     for index in 0..prepared.event_file_count() {
+        let _held = stage(&dest, "event_validation", &budget);
         if let Err(failure) =
             import_event_file(&prepared, &storage, &caller, &data, &cancel, index, true).await
         {
@@ -1897,6 +1903,7 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
 
     if result.detail.is_empty() {
         for index in 0..prepared.event_file_count() {
+            let _held = stage(&dest, "event_write", &budget);
             if let Err(failure) =
                 import_event_file(&prepared, &storage, &caller, &data, &cancel, index, false).await
             {
@@ -2775,6 +2782,39 @@ mod native_tests {
     }
 
     #[tokio::test]
+    async fn dry_run_admits_physical_hydration_before_creating_a_destination() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("tmp")).unwrap();
+        let source = root.path().join("source");
+        let state = source.join(".orchestry");
+        std::fs::create_dir_all(state.join("templates")).unwrap();
+        std::fs::create_dir_all(state.join("context")).unwrap();
+        std::fs::write(state.join("templates/probe.md"), "synthetic template").unwrap();
+        std::fs::write(
+            state.join("context/a.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "key": "a", "value": "x".repeat(8 * 1024 * 1024),
+                "created_at": "2025-01-01T00:00:00.000Z",
+                "updated_at": "2025-01-01T00:00:00.000Z"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut refusals = Vec::new();
+        for dry in [true, false] {
+            let result = run(ledger_request(root.path(), &source, None, dry, false)).await;
+            assert_eq!(result.exit_code, 2, "dry={dry}: {}", result.detail);
+            assert!(!result.unfinished);
+            assert_eq!(result.imported, 0);
+            assert!(!root.path().join("unused").exists());
+            let refusal = refusal_of(&result);
+            assert_eq!(refusal["phase"], "pre_write");
+            refusals.push(refusal);
+        }
+        assert_eq!(refusals[0], refusals[1]);
+    }
+
+    #[tokio::test]
     async fn a_limit_below_the_fixed_reserve_is_refused_first_in_every_mode() {
         let root = tempfile::tempdir().unwrap();
         let source = ledger_source(root.path(), 1);
@@ -3029,6 +3069,24 @@ mod native_tests {
     /// passed and before the destination is touched. The outcome keeps the signed fields
     /// and guidance, for a fresh import and for a resume; a source that really changed
     /// stays an ordinary refusal.
+    // Earlier fixed small limits now deliberately refuse in the pre-write
+    // prediction. To exercise a shortage after schema writes, let that admission
+    // finish and inject competing custody at the event validation boundary.
+    async fn unfinished_event_prefix(root: &Path, source: &Path, resume: bool) -> ImportOutcome {
+        let _hook = staged(
+            root.join("destination"),
+            leave_at("event_validation", 1_000_000),
+        );
+        run(ledger_request(
+            root,
+            source,
+            Some("900000000"),
+            false,
+            resume,
+        ))
+        .await
+    }
+
     #[tokio::test]
     async fn a_refused_first_native_load_is_a_pre_write_resource_refusal_fresh_and_resumed() {
         let root = tempfile::tempdir().unwrap();
@@ -3077,19 +3135,7 @@ mod native_tests {
         assert!(!dest.exists(), "a fresh destination stays absent");
 
         // Resume: leave a prefix, refuse the first load again, and every byte stays.
-        let limit = (preflight::TERMINAL_RESERVE_BYTES
-            + sqlite_charge()
-            + storage_workers_charge()
-            + 12_000_000)
-            .to_string();
-        let first = run(ledger_request(
-            root.path(),
-            &source,
-            Some(&limit),
-            false,
-            false,
-        ))
-        .await;
+        let first = unfinished_event_prefix(root.path(), &source, false).await;
         assert_eq!(first.exit_code, 1, "{}", first.detail);
         let before = fingerprint(&dest);
         let seen = SeenLedger::default();
@@ -3158,21 +3204,9 @@ mod native_tests {
     {
         let root = tempfile::tempdir().unwrap();
         let source = ledger_source(root.path(), 3);
-        // Preflight, SQLite's allowances, the storage workers and the first rows fit;
-        // the writer's step for the events does not.
-        let limit = (preflight::TERMINAL_RESERVE_BYTES
-            + sqlite_charge()
-            + storage_workers_charge()
-            + 12_000_000)
-            .to_string();
-        let first = run(ledger_request(
-            root.path(),
-            &source,
-            Some(&limit),
-            false,
-            false,
-        ))
-        .await;
+        // Admission fits, then competing custody leaves too little room for
+        // event validation after the schema has been written.
+        let first = unfinished_event_prefix(root.path(), &source, false).await;
         assert_eq!(first.exit_code, 1, "{}", first.detail);
         assert!(first.unfinished);
         let refusal = refusal_of(&first);
@@ -3188,18 +3222,11 @@ mod native_tests {
                 .contains("resume with a larger --memory-limit-bytes")
         );
         assert!(root.path().join("destination").exists());
-        // The same low limit on a resume refuses again at the same step. This invocation
+        // The same selected limit and competing custody refuse a resume again. This invocation
         // has changed no destination table or row by then, so the phase is pre_write
         // (exit 2) although the retained prefix was written by the first one.
         let before = fingerprint(&root.path().join("destination"));
-        let again = run(ledger_request(
-            root.path(),
-            &source,
-            Some(&limit),
-            false,
-            true,
-        ))
-        .await;
+        let again = unfinished_event_prefix(root.path(), &source, true).await;
         assert_eq!(again.exit_code, 2, "{}", again.detail);
         assert_eq!(refusal_of(&again)["phase"], "pre_write");
         assert_eq!(refusal_of(&again)["path"], ".orchestry/runs/run_a.jsonl");
@@ -3735,19 +3762,7 @@ mod native_tests {
         let root = tempfile::tempdir().unwrap();
         let source = ledger_source(root.path(), 3);
         let dest = root.path().join("destination");
-        let limit = (preflight::TERMINAL_RESERVE_BYTES
-            + sqlite_charge()
-            + storage_workers_charge()
-            + 12_000_000)
-            .to_string();
-        let first = run(ledger_request(
-            root.path(),
-            &source,
-            Some(&limit),
-            false,
-            false,
-        ))
-        .await;
+        let first = unfinished_event_prefix(root.path(), &source, false).await;
         assert_eq!(first.exit_code, 1, "{}", first.detail);
         assert_eq!(first.imported, 0, "the prefix holds no row yet");
         let resumed = {
@@ -3857,20 +3872,8 @@ mod native_tests {
         let root = tempfile::tempdir().unwrap();
         let source = ledger_source(root.path(), 3);
         let dest = root.path().join("destination");
-        // Leave an unfinished prefix to resume: the low limit of the exhaustion test.
-        let limit = (preflight::TERMINAL_RESERVE_BYTES
-            + sqlite_charge()
-            + storage_workers_charge()
-            + 12_000_000)
-            .to_string();
-        let first = run(ledger_request(
-            root.path(),
-            &source,
-            Some(&limit),
-            false,
-            false,
-        ))
-        .await;
+        // Leave an unfinished prefix with a post-admission event shortage.
+        let first = unfinished_event_prefix(root.path(), &source, false).await;
         assert_eq!(first.exit_code, 1, "{}", first.detail);
         // Control: an ordinary baseline change keeps its own diagnostic and exit.
         std::fs::write(
@@ -4013,17 +4016,7 @@ mod native_tests {
         assert!(refused.detail.contains("raise --memory-limit-bytes"));
         assert!(!dest.exists(), "a fresh destination stays absent");
         // Retained resume: leave a prefix, then refuse the workers; every byte stays.
-        let first_limit =
-            (preflight::TERMINAL_RESERVE_BYTES + sqlite_charge() + workers + 12_000_000)
-                .to_string();
-        let first = run(ledger_request(
-            root.path(),
-            &source,
-            Some(&first_limit),
-            false,
-            false,
-        ))
-        .await;
+        let first = unfinished_event_prefix(root.path(), &source, false).await;
         assert_eq!(first.exit_code, 1, "{}", first.detail);
         let before = fingerprint(&dest);
         let held = {
@@ -4207,19 +4200,7 @@ mod native_tests {
         let source = ledger_source(root.path(), 3);
         let dest = root.path().join("destination");
         // A stopped import: the schema is current and no row is stored.
-        let limit = (preflight::TERMINAL_RESERVE_BYTES
-            + sqlite_charge()
-            + storage_workers_charge()
-            + 12_000_000)
-            .to_string();
-        let first = run(ledger_request(
-            root.path(),
-            &source,
-            Some(&limit),
-            false,
-            false,
-        ))
-        .await;
+        let first = unfinished_event_prefix(root.path(), &source, false).await;
         assert_eq!(first.exit_code, 1, "{}", first.detail);
         let before = fingerprint(&dest);
         let held = Arc::new(std::sync::Mutex::new(Vec::new()));
