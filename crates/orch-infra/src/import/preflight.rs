@@ -157,7 +157,6 @@ struct ConfigSource {
 /// lives, so it is only ever dropped with the last one.
 struct HeldState {
     plan: Arc<super::StatePlan>,
-    _hold: Option<super::memory::Reservation>,
 }
 
 /// The compatibility rows of `config.yml` and the admission for them. The two live and
@@ -1371,7 +1370,7 @@ async fn prepare_inner(
             _ => PreflightError::Source("invalid state/native index".into()),
         };
         state
-            .index_selected(&options.budget)
+            .index_selected(&options.budget, state_hold)
             .map_err(catalogue_error)?;
         let native_index = if native.is_empty() || report.refused() {
             None
@@ -1450,7 +1449,6 @@ async fn prepare_inner(
             legacy_pins,
             state: std::sync::Mutex::new(Some(HeldState {
                 plan: Arc::new(state),
-                _hold: state_hold,
             })),
             task_inventory,
             native_index,

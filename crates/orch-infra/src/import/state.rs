@@ -31,10 +31,15 @@ pub struct StateChange {
     pub(crate) preserve: bool,
 }
 
+/// Recovery decisions shared by a prepared import's state-plan handles.
+///
+/// Handles returned by `PreparedImport::state_plan` retain the complete plan's
+/// selected-ledger admission even after the prepared import is dropped. Ordinary
+/// release succeeds only once every external handle has been dropped; dropping a
+/// handle alone does not request release from a still-live prepared import.
 #[derive(Clone, Debug)]
 pub struct StatePlan {
     pub(crate) fingerprint: Option<String>,
-    pub(crate) index: Option<std::sync::Arc<StateIndex>>,
     pub(crate) source: StateSource,
     pub(crate) changes: Vec<StateChange>,
     pub(crate) groups: usize,
@@ -42,6 +47,8 @@ pub struct StatePlan {
     pub(crate) totals: [(String, u64); 9],
     pub(crate) onboarding: bool,
     pub(crate) onboarding_position: u64,
+    // Drop the plan allocations before the shared admission for them.
+    pub(crate) index: Option<std::sync::Arc<StateIndex>>,
 }
 #[derive(Debug)]
 pub(crate) struct StateIndex {
@@ -118,6 +125,7 @@ impl StatePlan {
     pub(crate) fn index_selected(
         &mut self,
         budget: &super::memory::Budget,
+        plan_hold: Option<super::memory::Reservation>,
     ) -> Result<(), super::memory::CatalogueError> {
         use super::memory::{AdmittedCatalogue, Mechanism};
         // Orphan preparing Runs create recovery groups even without state.json.
@@ -132,7 +140,13 @@ impl StatePlan {
                 )
             })
             .ok_or_else(|| budget.overflow(Mechanism::Orch))?;
-        let held = budget.reserve(Mechanism::Orch, bytes as u64)?;
+        let mut held = budget.reserve(Mechanism::Orch, bytes as u64)?;
+        // The existing shared index owns the plan charge too, so teardown cannot
+        // release it while a state-plan handle still retains the allocation.
+        if let Some(plan_hold) = plan_hold {
+            held.absorb(plan_hold)
+                .map_err(|_| super::memory::CatalogueError::InvalidKey)?;
+        }
         self.fingerprint = Some(
             self.digest()
                 .map_err(|_| super::memory::CatalogueError::InvalidKey)?,
