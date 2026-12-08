@@ -22,3 +22,5 @@ mod source_safety;
 mod resources;
 
 mod completion;
+
+mod order_rotation;
