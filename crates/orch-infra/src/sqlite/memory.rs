@@ -100,6 +100,13 @@ impl SqliteMemory {
             _ => {}
         }
     }
+    /// Maximum WAL bytes, then maximum existing SHM bytes, that [`Self::admit`]
+    /// accepts. Both are the same typed byte counts `admit` compares against,
+    /// so a caller predicting a snapshot charge cannot drift from enforcement.
+    /// Reads no budget, directory, connection or reservation and does no I/O.
+    pub(crate) fn snapshot_log_limits() -> (u64, u64) {
+        (super::growth::ALLOWANCE, SHM_ALLOWANCE)
+    }
     /// No descriptor opens/closes on SQLite's database/WAL/SHM inodes. The
     /// caller's private locked destination root excludes cooperating writers.
     pub(crate) fn admit(&self, root: &ConfinedDir) -> Result<()> {
@@ -203,6 +210,29 @@ mod tests {
         assert!(matches!(memory.admit(&root), Err(SqliteError::Overloaded)));
         wal.set_len(0).unwrap();
         shm.set_len(SHM_ALLOWANCE + 1).unwrap();
+        assert!(matches!(memory.admit(&root), Err(SqliteError::Overloaded)));
+    }
+    #[test]
+    fn snapshot_log_limits_are_the_admit_limits_and_need_no_context() {
+        // Callable without a budget, destination or connection.
+        let (wal, shm) = SqliteMemory::snapshot_log_limits();
+        assert_eq!(wal, 192 * 1024 * 1024);
+        assert_eq!(shm, (192 * 1024 * 1024 / 512 / 4096 + 1) * 32768);
+        assert_eq!(shm, 3_178_496);
+        assert_eq!((wal, shm), (super::super::growth::ALLOWANCE, SHM_ALLOWANCE));
+        // The returned values are the exact accept/refuse boundary of admit.
+        let tmp = tempfile::tempdir().unwrap();
+        let root = ConfinedDir::open(tmp.path()).unwrap();
+        let wal_file = root.create_file("orch.db-wal").unwrap();
+        let shm_file = root.create_file("orch.db-shm").unwrap();
+        let memory = SqliteMemory::new(Budget::new(MemoryLimit::default())).unwrap();
+        wal_file.set_len(wal).unwrap();
+        shm_file.set_len(shm).unwrap();
+        memory.admit(&root).unwrap();
+        wal_file.set_len(wal + 1).unwrap();
+        assert!(matches!(memory.admit(&root), Err(SqliteError::Overloaded)));
+        wal_file.set_len(wal).unwrap();
+        shm_file.set_len(shm + 1).unwrap();
         assert!(matches!(memory.admit(&root), Err(SqliteError::Overloaded)));
     }
     #[test]
