@@ -495,8 +495,11 @@ impl Check<'_> {
                 refused: Some(Admission::Memory(failure)),
                 ..
             }) => {
-                // The scan ends here: the report keeps what it has and says why.
-                self.memory_refusal(path, failure);
+                // The scan ends here: the report keeps what it has and says why. The
+                // listing metadata is one aggregate ledger, so no single source item is
+                // implicated and the finding carries the empty path (E26), not the
+                // directory the scan happened to be listing.
+                self.memory_refusal("", failure);
                 Err(PreflightError::Memory(failure))
             }
             Ok(Listing {

@@ -170,7 +170,8 @@ async fn a_selected_limit_one_short_of_the_listing_is_a_pre_write_metadata_refus
     let finding = &listed[0];
     assert_eq!(
         (finding.path.as_str(), finding.rule),
-        ("tasks", "memory_budget")
+        ("", "memory_budget"),
+        "aggregate metadata exhaustion implicates no single item, not the directory being listed"
     );
     assert_eq!(
         (finding.limit, finding.observed.as_deref()),
@@ -216,7 +217,8 @@ async fn the_smallest_listing_is_one_entry_and_one_byte_short_refuses_at_the_roo
     let finding = &report.refusals.listed[0];
     assert_eq!(
         (finding.path.as_str(), finding.rule),
-        (".", "memory_budget")
+        ("", "memory_budget"),
+        "the root listing is aggregate work too"
     );
     assert_eq!(finding.mechanism, Some(Mechanism::Metadata));
     assert_eq!(
