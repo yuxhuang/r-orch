@@ -1,6 +1,7 @@
 //! Owned SQLite storage composition. The daemon continues using files until T24.
 #[cfg(test)]
 mod containment_tests;
+mod daemon;
 mod finish;
 mod import_batch;
 pub use import_batch::{ImportTaskSession, import_working_bytes};
@@ -181,6 +182,8 @@ pub struct StorageOptions {
     #[cfg(test)]
     pub(crate) writer_commit_probe: Option<super::writer::CommitProbe>,
     #[cfg(test)]
+    pub(crate) writer_clock_wait: Option<WriterClockWait>,
+    #[cfg(test)]
     pub(crate) completion_probe: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
     pub(crate) pin_now: Option<Arc<dyn Fn() -> Instant + Send + Sync>>,
@@ -191,7 +194,22 @@ pub struct StorageOptions {
     pub(crate) write_admission: Option<WriteAdmission>,
     #[cfg(test)]
     pub(crate) write_observation_probe: Option<Arc<dyn Fn() -> Option<SqliteError> + Send + Sync>>,
+    #[cfg(test)]
+    pub(crate) write_submitted_probe: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    pub(crate) write_completion_probe: Option<WriteCompletionProbe>,
+    #[cfg(test)]
+    pub(crate) daemon_operation_probe: Option<Arc<dyn Fn(tokio::task::AbortHandle) + Send + Sync>>,
+    #[cfg(test)]
+    pub(crate) daemon_ask_probe: Option<Arc<dyn Fn() + Send + Sync>>,
 }
+#[cfg(test)]
+type WriterClockWait = (
+    Arc<dyn Fn() -> Instant + Send + Sync>,
+    Arc<dyn Fn(Duration) + Send + Sync>,
+);
+#[cfg(test)]
+type WriteCompletionProbe = Arc<dyn Fn(&rusqlite::Transaction<'_>) + Send + Sync>;
 #[cfg(test)]
 type WriteAdmission = Arc<dyn Fn(Instant, Option<Instant>) -> Option<Instant> + Send + Sync>;
 #[cfg(test)]
@@ -220,6 +238,8 @@ impl Default for StorageOptions {
             #[cfg(test)]
             writer_commit_probe: None,
             #[cfg(test)]
+            writer_clock_wait: None,
+            #[cfg(test)]
             completion_probe: None,
             #[cfg(test)]
             pin_now: None,
@@ -229,6 +249,14 @@ impl Default for StorageOptions {
             write_admission: None,
             #[cfg(test)]
             write_observation_probe: None,
+            #[cfg(test)]
+            write_submitted_probe: None,
+            #[cfg(test)]
+            write_completion_probe: None,
+            #[cfg(test)]
+            daemon_operation_probe: None,
+            #[cfg(test)]
+            daemon_ask_probe: None,
         }
     }
 }
@@ -264,6 +292,14 @@ struct Shared {
     _import_custody: Option<Arc<crate::import::memory::Reservation>>,
     import_read_window: Option<Arc<ImportReadWindow>>,
     _working: crate::import::memory::Reservation,
+    #[cfg(test)]
+    write_submitted_probe: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    write_completion_probe: Option<WriteCompletionProbe>,
+    #[cfg(test)]
+    daemon_operation_probe: Option<Arc<dyn Fn(tokio::task::AbortHandle) + Send + Sync>>,
+    #[cfg(test)]
+    daemon_ask_probe: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 impl Shared {
     fn require_import_physical(&self) -> store::Result<()> {
@@ -499,6 +535,14 @@ impl SqliteStorage {
                     write_admission: options.write_admission,
                     #[cfg(test)]
                     write_observation_probe: options.write_observation_probe,
+                    #[cfg(test)]
+                    write_submitted_probe: options.write_submitted_probe,
+                    #[cfg(test)]
+                    write_completion_probe: options.write_completion_probe,
+                    #[cfg(test)]
+                    daemon_operation_probe: options.daemon_operation_probe,
+                    #[cfg(test)]
+                    daemon_ask_probe: options.daemon_ask_probe,
                 });
                 let mut pool = ReadPool::open_with_state_and_memory(
                     &data,
@@ -526,6 +570,9 @@ impl SqliteStorage {
                 #[cfg(test)]
                 let writer = {
                     let mut writer = writer;
+                    if let Some((now, wait)) = options.writer_clock_wait {
+                        writer.set_clock_and_wait(move || now(), move |d| wait(d));
+                    }
                     if let Some(probe) = options.writer_commit_probe {
                         writer.set_commit_probe(probe);
                     }
@@ -955,6 +1002,15 @@ impl SqliteStorage {
 impl Storage for SqliteStorage {
     async fn read(&self, caller: Caller) -> store::Result<Box<dyn ReadSnapshot>> {
         Ok(Box::new(self.snapshot(caller).await?))
+    }
+    async fn write_daemon_owned(
+        &self,
+        caller: Caller,
+        lane: store::Lane,
+        work: WriteWork,
+        evidence: Arc<dyn store::CommitEvidence>,
+    ) -> store::Result<()> {
+        self.daemon_write(caller, lane, work, evidence).await
     }
     async fn write(&self, caller: Caller, lane: store::Lane, work: WriteWork) -> store::Result<()> {
         let now = Instant::now();

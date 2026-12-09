@@ -69,3 +69,9 @@ intents_v2::intent_suite!(sqlite_intents_v2, crate::v2_sqlite::operations_backen
 request_keys_v2::request_key_suite!(sqlite_request_keys_v2, crate::v2_sqlite::operations_backend);
 retries_v2::retry_suite!(sqlite_retries_v2, crate::v2_sqlite::operations_backend);
 attention_v2::attention_suite!(sqlite_attention_v2, crate::v2_sqlite::operations_backend);
+
+#[path = "storage_contract/daemon_write.rs"]
+mod daemon_write;
+daemon_write::daemon_write_suite!(memory_daemon_write_v2, crate::v2::memory_backend);
+daemon_write::daemon_write_suite!(file_daemon_write_v2, crate::v2_file::backend);
+daemon_write::daemon_write_suite!(sqlite_daemon_write_v2, crate::v2_sqlite::backend);

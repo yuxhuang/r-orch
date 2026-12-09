@@ -66,6 +66,8 @@ pub enum FatalCause {
     SqliteNotADatabase,
     ConsecutiveIoErrors,
     RetryWithoutCommit,
+    /// Settlement evidence or an admitted operation was lost before its outcome was known.
+    SettlementFailed,
     /// Proven logical corruption of live data (R141), though SQLite reports no error.
     LogicalCorruption,
     /// An explicit rollback of the writer's top-level transaction failed and the
@@ -80,6 +82,7 @@ impl fmt::Display for FatalCause {
             Self::SqliteCorrupt => "SQLITE_CORRUPT",
             Self::SqliteNotADatabase => "SQLITE_NOTADB",
             Self::ConsecutiveIoErrors => "second consecutive SQLITE_IOERR",
+            Self::SettlementFailed => "write settlement failed",
             Self::RetryWithoutCommit => "sixty seconds of retry without a commit",
             Self::LogicalCorruption => "proven logical corruption of live data",
             Self::RollbackLeftTransactionOpen => {
@@ -409,17 +412,26 @@ impl FailureState {
         active: Arc<AtomicBool>,
         phase: Arc<AtomicU8>,
     ) {
-        active.store(true, Ordering::SeqCst);
-        self.inner
+        let mut starts = self
+            .inner
             .retry_starts
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(RetryRegistration {
+            .unwrap_or_else(PoisonError::into_inner);
+        // Settlement failure may restore an expired pending receipt. Serialize
+        // identity lookup and activation with deadline retirement, and never
+        // register the same episode twice.
+        active.store(true, Ordering::SeqCst);
+        if !starts
+            .iter()
+            .any(|entry| Arc::ptr_eq(&entry.active, &active))
+        {
+            starts.push(RetryRegistration {
                 since,
                 deadline,
                 active,
                 phase,
             });
+        }
     }
     /// Remove the registration of this episode, and only this one. An episode
     /// is identified by its `active` flag, never by the instant of its first

@@ -53,6 +53,17 @@ impl Storage for Held {
     async fn read(&self, caller: Caller) -> Result<Box<dyn ReadSnapshot>> {
         self.storage.read(caller).await
     }
+    async fn write_daemon_owned(
+        &self,
+        caller: Caller,
+        lane: Lane,
+        work: WriteWork,
+        evidence: Arc<dyn orch_core::store::CommitEvidence>,
+    ) -> orch_core::store::Result<()> {
+        self.storage
+            .write_daemon_owned(caller, lane, work, evidence)
+            .await
+    }
     async fn write(&self, caller: Caller, lane: Lane, work: WriteWork) -> Result<()> {
         self.storage.write(caller, lane, work).await
     }

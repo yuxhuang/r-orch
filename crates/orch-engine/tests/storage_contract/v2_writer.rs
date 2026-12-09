@@ -12,6 +12,7 @@ struct WriteJob {
     caller: Caller,
     lane: Lane,
     work: WriteWork,
+    evidence: Option<Arc<dyn CommitEvidence>>,
     reply: oneshot::Sender<Result<()>>,
 }
 
@@ -34,7 +35,14 @@ pub fn backend() -> Backend {
     let writer = memory.clone();
     let worker = tokio::spawn(async move {
         while let Some(job) = inbox.recv().await {
-            let result = writer.write(job.caller, job.lane, job.work).await;
+            let result = match job.evidence {
+                Some(evidence) => {
+                    writer
+                        .write_daemon_owned(job.caller, job.lane, job.work, evidence)
+                        .await
+                }
+                None => writer.write(job.caller, job.lane, job.work).await,
+            };
             let _ = job.reply.send(result);
         }
     });
@@ -54,6 +62,27 @@ impl Storage for QueuedStorage {
         self.memory.read(caller).await
     }
 
+    async fn write_daemon_owned(
+        &self,
+        caller: Caller,
+        lane: Lane,
+        work: WriteWork,
+        evidence: Arc<dyn CommitEvidence>,
+    ) -> Result<()> {
+        let (reply, result) = oneshot::channel();
+        self.jobs
+            .send(WriteJob {
+                caller,
+                lane,
+                work,
+                evidence: Some(evidence),
+                reply,
+            })
+            .await
+            .map_err(|_| stopped())?;
+        result.await.map_err(|_| stopped())?
+    }
+
     async fn write(&self, caller: Caller, lane: Lane, work: WriteWork) -> Result<()> {
         let (reply, result) = oneshot::channel();
         self.jobs
@@ -61,6 +90,7 @@ impl Storage for QueuedStorage {
                 caller,
                 lane,
                 work,
+                evidence: None,
                 reply,
             })
             .await
@@ -75,6 +105,26 @@ struct RejectCommit(FakeStorage);
 impl Storage for RejectCommit {
     async fn read(&self, caller: Caller) -> Result<Box<dyn ReadSnapshot>> {
         self.0.read(caller).await
+    }
+
+    async fn write_daemon_owned(
+        &self,
+        caller: Caller,
+        lane: Lane,
+        work: WriteWork,
+        evidence: Arc<dyn CommitEvidence>,
+    ) -> Result<()> {
+        self.0
+            .write_daemon_owned(
+                caller,
+                lane,
+                Box::new(move |unit| {
+                    work(unit)?;
+                    Err(stopped())
+                }),
+                evidence,
+            )
+            .await
     }
 
     async fn write(&self, caller: Caller, lane: Lane, work: WriteWork) -> Result<()> {
