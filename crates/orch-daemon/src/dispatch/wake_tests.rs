@@ -26,6 +26,16 @@ fn capture_wake_test(name: &str) -> bool {
 /// this message rather than as a killed child.
 const TICK_OBSERVER_BUDGET: Duration = Duration::from_secs(45);
 
+/// Real `context.set` commits made while the first tick is held open. Each is a
+/// serial filesystem write plus blocking-pool hand-offs, so on a CPU-saturated
+/// host it costs wall time per write (about 0.6 s at 8 runnable threads per
+/// core, against 1.4 ms idle): 100 of them alone exhausted the 60 s limit that
+/// `capture_test_output` gives the whole test, before any observer wait ran.
+/// What the test asserts is one follow-up after *any* commit during the tick,
+/// not the count; cheap 100-commit coalescing is covered by
+/// `hundred_commits_coalesce_and_noop_tick_does_not_self_wake`.
+const IN_FLIGHT_WRITES: usize = 20;
+
 struct Rig {
     _temp: tempfile::TempDir,
     handler: ServiceHandler,
@@ -537,7 +547,7 @@ async fn commits_during_a_tick_schedule_exactly_one_followup() {
         rig.processes.probe.lock().unwrap().is_some()
     })
     .await;
-    for n in 0..100 {
+    for n in 0..IN_FLIGHT_WRITES {
         Handler::context_set(
             &rig.handler,
             &internal_context(),
