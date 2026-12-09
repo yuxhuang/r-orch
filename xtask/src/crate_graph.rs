@@ -179,6 +179,10 @@ const ENGINE_INFRA_SITES: &[(&str, &str)] = &[
         "file-reference scenario assembly for reservation commit, rollback and approval refusal",
     ),
     (
+        "orchestrator/lifecycle_v2/start/tests.rs",
+        "cfg(test) start fixtures assemble concrete file and SQLite backends for damaged allocation and receipt persistence",
+    ),
+    (
         "orchestrator/tests/harness.rs",
         "test assembly wires the explicit RemoteAgentDirectory to TaskService",
     ),
