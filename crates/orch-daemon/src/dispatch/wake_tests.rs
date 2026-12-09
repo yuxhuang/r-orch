@@ -566,6 +566,14 @@ async fn commits_during_a_tick_schedule_exactly_one_followup() {
     assert_eq!(rig.ticks(), 0);
     advance(1).await;
     rig.wait_ticks(1).await;
+    // The follow-up tick saw no commit of its own, so it must not arm a third.
+    // Checked on the wake state: a third tick would need real work to finish
+    // inside `advance`, which a bare event count cannot rely on.
+    settle().await;
+    assert!(
+        rig.handler.wake.deadline().is_none(),
+        "the follow-up tick must not arm another wake"
+    );
     advance(500).await;
     assert_eq!(rig.ticks(), 0, "no third tick");
     rig.processes.complete();
