@@ -1,0 +1,714 @@
+//! Owned lifecycle operations, inactive until the executable acceptance gate.
+use super::*;
+use crate::container::finish_spool::port::{
+    FinishSpool, FinishTraversal, SpoolError, StoredFinish,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::sync::{Mutex, Semaphore, oneshot};
+use tokio::task::JoinSet;
+use tokio::time::Instant;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Disposition {
+    Committed,
+    Closed,
+    RestoreClosed,
+    CounterExhausted,
+    RecoveryRequired,
+    NotSupervisor,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Failure {
+    Storage,
+    Invalid,
+    Spool(SpoolError),
+    Stopped,
+    Full,
+}
+type OwnedResult<T> = std::result::Result<T, Failure>;
+
+/// Diagnostics contain counts/classes only, never error text, identities or paths.
+#[derive(Clone, Default, Debug)]
+pub(super) struct Report {
+    pub recovered: bool,
+    pub active: usize,
+    pub unspooled: usize,
+    pub pending: usize,
+    pub unexamined: usize,
+    pub recovery_required: bool,
+    pub counter_exhausted: bool,
+    pub last_error: Option<Failure>,
+    pub failed: bool,
+    pub removed: usize,
+    pub terminal_removed: usize,
+    pub unknown_names: usize,
+}
+impl Report {
+    pub(super) fn claims_allowed(&self) -> bool {
+        self.recovered
+            && self.active == 0
+            && self.unspooled == 0
+            && !self.recovery_required
+            && !self.failed
+    }
+}
+struct Volatile {
+    record: FinishRecord,
+    disposition: Option<Disposition>,
+    published: bool,
+}
+struct Parked {
+    kind: Disposition,
+    next: Instant,
+}
+#[derive(Default)]
+struct State {
+    report: Report,
+    volatile: BTreeMap<String, Volatile>,
+    parked: BTreeMap<(String, String, u64), Parked>,
+    cursor: FinishTraversal,
+    pass_blocked: bool,
+    exhausted: BTreeSet<(String, String, u64)>,
+}
+struct Workers {
+    closed: bool,
+    tasks: JoinSet<()>,
+}
+
+/// One owner per supervisor generation. The caller keeps it through shutdown.
+/// Dropping a request wait never drops publication or an admitted writer future.
+pub(super) struct Owner {
+    storage: Arc<dyn Storage>,
+    spool: Arc<dyn FinishSpool>,
+    caller: Caller,
+    current_lineage: String,
+    state: Mutex<State>,
+    serial: Mutex<()>,
+    capacity: Arc<Semaphore>,
+    workers: Mutex<Workers>,
+}
+impl Owner {
+    pub(super) fn new(
+        storage: Arc<dyn Storage>,
+        spool: Arc<dyn FinishSpool>,
+        caller: Caller,
+        current_lineage: String,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            storage,
+            spool,
+            caller,
+            current_lineage,
+            state: Mutex::new(State::default()),
+            serial: Mutex::new(()),
+            capacity: Arc::new(Semaphore::new(32)),
+            workers: Mutex::new(Workers {
+                closed: false,
+                tasks: JoinSet::new(),
+            }),
+        })
+    }
+    pub(super) async fn report(&self) -> Report {
+        let mut state = self.state.lock().await;
+        state.report.unspooled = state.volatile.values().filter(|v| !v.published).count();
+        state.report.clone()
+    }
+
+    /// Only an ended/reaped supervisor may submit a finish. The trusted daemon
+    /// generation supplies current_lineage; it is not inferred from caller data.
+    pub(super) async fn submit(self: &Arc<Self>, record: FinishRecord) -> OwnedResult<Disposition> {
+        self.submit_collected(record, super::collector::Collector::default())
+            .await
+    }
+    pub(super) async fn submit_collected(
+        self: &Arc<Self>,
+        mut record: FinishRecord,
+        collector: super::collector::Collector,
+    ) -> OwnedResult<Disposition> {
+        replay::bound_summary(&mut record.result);
+        if record.project != self.caller.project
+            || !matches!(self.caller.principal, Principal::Owner { .. })
+        {
+            return Err(Failure::Invalid);
+        }
+        // R36: never spool a new finish carrying an earlier generation token.
+        if record.lineage != self.current_lineage {
+            self.state.lock().await.report.recovery_required = true;
+            return Ok(Disposition::RecoveryRequired);
+        }
+        let permit = match self.capacity.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => return self.retain_rejected(record, collector, Failure::Full).await,
+        };
+        let mut workers = self.workers.lock().await;
+        if workers.closed {
+            return self
+                .retain_rejected(record, collector, Failure::Stopped)
+                .await;
+        }
+        while let Some(result) = workers.tasks.try_join_next() {
+            if result.is_err() {
+                self.state.lock().await.report.failed = true;
+            }
+        }
+        {
+            let mut state = self.state.lock().await;
+            if let Some(old) = state.volatile.get(&record.run)
+                && old.record != record
+            {
+                return Err(Failure::Spool(SpoolError::Conflict));
+            }
+            state
+                .volatile
+                .entry(record.run.clone())
+                .or_insert_with(|| Volatile {
+                    record: record.clone(),
+                    disposition: None,
+                    published: false,
+                });
+            state.report.active += 1;
+        }
+        let owner = self.clone();
+        let (send, receive) = oneshot::channel();
+        workers.tasks.spawn(async move {
+            let _permit = permit;
+            let _serial = owner.serial.lock().await;
+            collector
+                .drain(owner.storage.as_ref(), owner.caller.clone(), &mut record)
+                .await;
+            owner
+                .state
+                .lock()
+                .await
+                .volatile
+                .get_mut(&record.run)
+                .expect("admitted record")
+                .record = record.clone();
+            let result = owner.live(record).await;
+            let mut state = owner.state.lock().await;
+            state.report.active -= 1;
+            if let Err(error) = result {
+                state.report.last_error = Some(error);
+                state.report.recovery_required = true;
+            }
+            let _ = send.send(result);
+        });
+        drop(workers);
+        receive.await.map_err(|_| Failure::Stopped)?
+    }
+
+    async fn retain_rejected(
+        &self,
+        mut record: FinishRecord,
+        collector: super::collector::Collector,
+        failure: Failure,
+    ) -> OwnedResult<Disposition> {
+        collector.capture_loss(&mut record);
+        let mut state = self.state.lock().await;
+        if let Some(old) = state.volatile.get(&record.run)
+            && old.record != record
+        {
+            return Err(Failure::Spool(SpoolError::Conflict));
+        }
+        state
+            .volatile
+            .entry(record.run.clone())
+            .or_insert(Volatile {
+                record,
+                disposition: None,
+                published: false,
+            });
+        state.report.recovery_required = true;
+        state.report.last_error = Some(failure);
+        Err(failure)
+    }
+
+    async fn live(&self, record: FinishRecord) -> OwnedResult<Disposition> {
+        let previous = self
+            .state
+            .lock()
+            .await
+            .volatile
+            .get(&record.run)
+            .and_then(|v| v.disposition);
+        self.state
+            .lock()
+            .await
+            .volatile
+            .entry(record.run.clone())
+            .or_insert_with(|| Volatile {
+                record: record.clone(),
+                disposition: previous,
+                published: false,
+            });
+        // This future belongs to the worker. Always drain its response before
+        // authoritative exact lookup, including a failed/ambiguous publication.
+        let published = self.spool.persist(record.clone()).await;
+        {
+            let mut state = self.state.lock().await;
+            if let Err(error) = published {
+                state.report.last_error = Some(Failure::Spool(error));
+            }
+            state
+                .volatile
+                .get_mut(&record.run)
+                .expect("owned record")
+                .published = published.is_ok();
+            state.report.unspooled = state.volatile.values().filter(|v| !v.published).count();
+        }
+        let disposition = match previous {
+            Some(d) => d, // never resubmit a known committed finish to get a token
+            None => self.apply(&record).await?,
+        };
+        if matches!(
+            disposition,
+            Disposition::Committed | Disposition::Closed | Disposition::RestoreClosed
+        ) {
+            self.state
+                .lock()
+                .await
+                .volatile
+                .get_mut(&record.run)
+                .expect("owned record")
+                .disposition = Some(disposition);
+            match self.spool.select_exact(record.clone()).await {
+                Ok(Some(selected)) => {
+                    selected.acknowledge().await.map_err(Failure::Spool)?;
+                    let mut state = self.state.lock().await;
+                    state.report.removed = state.report.removed.saturating_add(1);
+                }
+                Ok(None) => {} // all owned publication has settled
+                Err(error) => return Err(Failure::Spool(error)),
+            }
+            let mut state = self.state.lock().await;
+            state.volatile.remove(&record.run);
+            state.report.unspooled = state.volatile.values().filter(|v| !v.published).count();
+        } else {
+            let mut state = self.state.lock().await;
+            state.report.counter_exhausted |= disposition == Disposition::CounterExhausted;
+            state.report.recovery_required |= disposition == Disposition::RecoveryRequired;
+            // A synced parked file owns the recovery facts after this point.
+            if published.is_ok() {
+                state.volatile.remove(&record.run);
+            }
+        }
+        let step = self
+            .spool
+            .traverse(&FinishTraversal::default())
+            .await
+            .map_err(Failure::Spool)?;
+        let mut state = self.state.lock().await;
+        state.report.pending = step.pending;
+        state.report.unknown_names = step.unrecognized.len();
+        Ok(disposition)
+    }
+
+    async fn apply(&self, record: &FinishRecord) -> OwnedResult<Disposition> {
+        let key = (record.run.clone(), record.lineage.clone(), record.epoch);
+        if self.state.lock().await.exhausted.contains(&key) {
+            return Err(Failure::Storage);
+        }
+        let parked = self
+            .state
+            .lock()
+            .await
+            .parked
+            .get(&key)
+            .map(|p| (p.kind, p.next));
+        if let Some((Disposition::RecoveryRequired, _)) = parked {
+            return if self.restore_footprint(&record.run).await? {
+                Ok(Disposition::RestoreClosed)
+            } else {
+                Ok(Disposition::RecoveryRequired)
+            };
+        }
+        if let Some((Disposition::CounterExhausted, next)) = parked
+            && Instant::now() < next
+        {
+            return Ok(Disposition::CounterExhausted);
+        }
+        let start = Instant::now();
+        let mut interval = Duration::from_millis(50);
+        let mut closing = false;
+        loop {
+            if Instant::now() >= start + Duration::from_secs(60) {
+                self.state.lock().await.exhausted.insert(key);
+                return Err(Failure::Storage);
+            }
+            // No timeout/select wraps the admitted call. An operation admitted
+            // before the budget boundary is retained until settlement.
+            let result = if closing {
+                close_ended(self.storage.as_ref(), self.caller.clone(), record.clone())
+                    .await
+                    .map(|()| Disposition::Closed)
+            } else {
+                finish_attempt(self.storage.as_ref(), self.caller.clone(), record.clone())
+                    .await
+                    .map(|attempt| match attempt.outcome {
+                        FinishOutcome::Refused(FinishRefusal::EarlierLineage) => {
+                            if attempt.restore_closed {
+                                Disposition::RestoreClosed
+                            } else {
+                                Disposition::RecoveryRequired
+                            }
+                        }
+                        FinishOutcome::Refused(FinishRefusal::NotSupervisor) => {
+                            Disposition::NotSupervisor
+                        }
+                        FinishOutcome::Refused(_) => Disposition::Closed,
+                        _ => Disposition::Committed,
+                    })
+            };
+            match result {
+                Ok(Disposition::Closed) if !closing => {
+                    closing = true;
+                    continue;
+                }
+                Ok(Disposition::NotSupervisor) => return Err(Failure::Invalid),
+                Ok(Disposition::RecoveryRequired) => {
+                    self.state.lock().await.parked.insert(
+                        key,
+                        Parked {
+                            kind: Disposition::RecoveryRequired,
+                            next: Instant::now(),
+                        },
+                    );
+                    return Ok(Disposition::RecoveryRequired);
+                }
+                Ok(answer) => {
+                    self.state.lock().await.parked.remove(&key);
+                    return Ok(answer);
+                }
+                Err(StoreError::CounterExhausted) => {
+                    self.state.lock().await.parked.insert(
+                        key,
+                        Parked {
+                            kind: Disposition::CounterExhausted,
+                            next: Instant::now() + Duration::from_secs(2),
+                        },
+                    );
+                    return Ok(Disposition::CounterExhausted);
+                }
+                Err(StoreError::Backend(_) | StoreError::StaleRevision { .. }) => {
+                    self.state.lock().await.report.last_error = Some(Failure::Storage);
+                }
+                Err(
+                    StoreError::InvalidFinish(_)
+                    | StoreError::InvalidIntent(_)
+                    | StoreError::Unrepresentable,
+                ) if !closing => {
+                    closing = true;
+                    continue;
+                }
+                Err(_) => return Err(Failure::Invalid),
+            }
+            let next = Instant::now() + interval;
+            if next >= start + Duration::from_secs(60) {
+                self.state.lock().await.exhausted.insert(key);
+                return Err(Failure::Storage);
+            }
+            tokio::time::sleep_until(next).await;
+            if Instant::now() >= start + Duration::from_secs(60) {
+                self.state.lock().await.exhausted.insert(key);
+                return Err(Failure::Storage);
+            }
+            // Retry a failed publication while the logical finish is still
+            // pending. This owned I/O is settled before the next writer call.
+            let retry_publication = self
+                .state
+                .lock()
+                .await
+                .volatile
+                .get(&record.run)
+                .is_some_and(|v| !v.published);
+            if retry_publication {
+                let result = self.spool.persist(record.clone()).await;
+                let mut state = self.state.lock().await;
+                if let Some(v) = state.volatile.get_mut(&record.run) {
+                    v.published = result.is_ok();
+                }
+                if let Err(error) = result {
+                    state.report.last_error = Some(Failure::Spool(error));
+                }
+                state.report.unspooled = state.volatile.values().filter(|v| !v.published).count();
+            }
+            interval = (interval * 2).min(Duration::from_secs(2));
+        }
+    }
+
+    /// Recovery runs to a stable examined inventory before any claim can be
+    /// enabled. Each call performs a bounded pass; changes require a fresh pass.
+    /// Caller cancellation cannot abandon a selected writer: recovery itself is
+    /// registered and drained just like a live finish.
+    pub(super) async fn recover(self: &Arc<Self>) -> OwnedResult<Report> {
+        let permit = self
+            .capacity
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Failure::Full)?;
+        let mut workers = self.workers.lock().await;
+        if workers.closed {
+            return Err(Failure::Stopped);
+        }
+        while let Some(result) = workers.tasks.try_join_next() {
+            if result.is_err() {
+                self.state.lock().await.report.failed = true;
+            }
+        }
+        while let Some(result) = workers.tasks.try_join_next() {
+            if result.is_err() {
+                self.state.lock().await.report.failed = true;
+            }
+        }
+        self.state.lock().await.report.active += 1;
+        let owner = self.clone();
+        let (send, receive) = oneshot::channel();
+        workers.tasks.spawn(async move {
+            let _permit = permit;
+            let _serial = owner.serial.lock().await;
+            let result = owner.recover_pass().await;
+            let mut state = owner.state.lock().await;
+            state.report.active -= 1;
+            if let Err(error) = &result {
+                state.report.last_error = Some(*error);
+                state.report.recovery_required = true;
+            }
+            let answer = result.map(|()| state.report.clone());
+            let _ = send.send(answer);
+        });
+        drop(workers);
+        receive.await.map_err(|_| Failure::Stopped)?
+    }
+    async fn restore_footprint(&self, run: &str) -> OwnedResult<bool> {
+        let snapshot = self
+            .storage
+            .read(self.caller.clone())
+            .await
+            .map_err(|_| Failure::Storage)?;
+        let ended = snapshot
+            .get(EntityKind::Run, run)
+            .await
+            .map_err(|_| Failure::Storage)?
+            .is_some_and(|row| matches!(row.entity,Entity::Run(r) if !unfinished(r.status)));
+        Ok(ended
+            && !snapshot
+                .read_leases()
+                .await
+                .map_err(|_| Failure::Storage)?
+                .iter()
+                .any(|lease| lease.run == run))
+    }
+    async fn legacy(&self, project: &str, run: &str, lineage: &str) -> OwnedResult<Disposition> {
+        if project != self.caller.project {
+            return Ok(Disposition::RecoveryRequired);
+        }
+        // Never build an outcome from absent legacy facts. A known old lineage
+        // may be disposed of only on the independently proven restore footprint.
+        if lineage != self.current_lineage && self.restore_footprint(run).await? {
+            Ok(Disposition::RestoreClosed)
+        } else {
+            Ok(Disposition::RecoveryRequired)
+        }
+    }
+    async fn recover_pass(&self) -> OwnedResult<()> {
+        self.state.lock().await.report.recovered = false;
+        let retry: Vec<_> = self
+            .state
+            .lock()
+            .await
+            .volatile
+            .values()
+            .map(|v| v.record.clone())
+            .collect();
+        for record in retry {
+            self.live(record).await?;
+        }
+        let (mut cursor, mut blocked) = {
+            let state = self.state.lock().await;
+            (state.cursor.clone(), state.pass_blocked)
+        };
+        // Bound work per call without restarting at the first parked file.
+        for _ in 0..256 {
+            let step = self.spool.traverse(&cursor).await.map_err(Failure::Spool)?;
+            let exhausted = step.exhausted();
+            let terminal = step.entry.is_none();
+            {
+                let mut state = self.state.lock().await;
+                state.report.pending = step.pending;
+                state.report.unexamined = step.unexamined;
+                state.report.unknown_names = step.unrecognized.len();
+            }
+            cursor = step.cursor;
+            if let Some(entry) = step.entry {
+                match entry {
+                    Err(error) => {
+                        blocked = true;
+                        self.state.lock().await.report.last_error = Some(Failure::Spool(error));
+                    }
+                    Ok(selected) => {
+                        let answer = match selected.record() {
+                            StoredFinish::V2(record) if record.project == self.caller.project => {
+                                self.apply(record).await?
+                            }
+                            StoredFinish::Damaged => Disposition::Closed,
+                            StoredFinish::Legacy {
+                                project,
+                                run,
+                                lineage,
+                                ..
+                            } => self.legacy(project, run, lineage).await?,
+                            StoredFinish::V2(_) => Disposition::RecoveryRequired,
+                        };
+                        match answer {
+                            Disposition::Committed
+                            | Disposition::Closed
+                            | Disposition::RestoreClosed => {
+                                selected.acknowledge().await.map_err(Failure::Spool)?;
+                                let mut state = self.state.lock().await;
+                                state.report.removed = state.report.removed.saturating_add(1);
+                                if matches!(selected.record(), StoredFinish::Damaged) {
+                                    state.report.terminal_removed =
+                                        state.report.terminal_removed.saturating_add(1);
+                                }
+                            }
+                            Disposition::CounterExhausted => {
+                                self.state.lock().await.report.counter_exhausted = true;
+                            }
+                            Disposition::RecoveryRequired | Disposition::NotSupervisor => {
+                                blocked = true
+                            }
+                        }
+                    }
+                }
+            }
+            let mut state = self.state.lock().await;
+            state.cursor = cursor.clone();
+            state.pass_blocked = blocked;
+            state.report.recovery_required = blocked;
+            if terminal {
+                state.report.recovered = exhausted;
+                state.cursor = FinishTraversal::default();
+                state.pass_blocked = false;
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+    /// The authorized stop renderer uses identities only for the explicitly
+    /// requested loss inventory; routine diagnostics remain counts/classes.
+    pub(super) async fn unsafe_finishes(&self) -> Vec<String> {
+        self.state
+            .lock()
+            .await
+            .volatile
+            .iter()
+            .filter(|(_, v)| !v.published && v.disposition.is_none())
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+    pub(super) async fn shutdown(&self) -> OwnedResult<Report> {
+        let mut workers = self.workers.lock().await;
+        workers.closed = true;
+        while let Some(result) = workers.tasks.join_next().await {
+            if result.is_err() {
+                self.state.lock().await.report.failed = true;
+            }
+        }
+        let report = self.report().await;
+        if report.failed {
+            Err(Failure::Stopped)
+        } else {
+            Ok(report)
+        }
+    }
+}
+
+#[cfg(test)]
+mod rejection_tests {
+    use super::super::{collector::Collector, owner_tests::spool, tests::seed};
+    use super::*;
+    use crate::container::diagnostic_fixture::Fixture;
+    #[tokio::test]
+    async fn full_or_stopped_queue_keeps_finish_and_captures_the_dropped_final_collector_gap() {
+        for kind in ["memory", "file", "sqlite"] {
+            for stopped in [false, true] {
+                let f = Fixture::new(kind).await;
+                let r = seed(f.storage.as_ref()).await;
+                let caller = Caller {
+                    project: "p".into(),
+                    principal: Principal::Owner {
+                        identity: "daemon".into(),
+                    },
+                };
+                let owner = Owner::new(
+                    f.storage.clone(),
+                    spool(&f).await,
+                    caller.clone(),
+                    r.lineage.clone(),
+                );
+                let mut permit = Some(owner.capacity.clone().acquire_many_owned(32).await.unwrap());
+                if stopped {
+                    drop(permit.take());
+                    owner.shutdown().await.unwrap();
+                }
+                let mut collector = Collector::default();
+                for n in 0..3 {
+                    collector
+                        .push(orch_domain::RunEvent {
+                            timestamp: "2026-01-01T00:00:00.000Z".into(),
+                            event_type: orch_domain::RunEventType::AgentOutput,
+                            data: serde_json::json!(n),
+                        })
+                        .unwrap();
+                }
+                assert_eq!(
+                    owner.submit_collected(r, collector).await,
+                    Err(if stopped {
+                        Failure::Stopped
+                    } else {
+                        Failure::Full
+                    })
+                );
+                assert_eq!(owner.unsafe_finishes().await, vec!["run"]);
+                assert_eq!(owner.report().await.unspooled, 1);
+                assert!(!owner.report().await.claims_allowed());
+                let snap = f.storage.read(caller.clone()).await.unwrap();
+                assert!(
+                    matches!(snap.get(EntityKind::Run,"run").await.unwrap().unwrap().entity,Entity::Run(r) if r.status==RunStatus::Running)
+                );
+                assert!(snap.read_event_gaps("run").await.unwrap().is_empty());
+                drop(snap);
+                if !stopped {
+                    // Release held capacity without ever queuing a rejected write.
+                    drop(permit.take());
+                    owner.recover().await.unwrap();
+                    owner.recover().await.unwrap();
+                    let gaps = f
+                        .storage
+                        .read(caller)
+                        .await
+                        .unwrap()
+                        .read_event_gaps("run")
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        gaps,
+                        vec![orch_core::store::events::EventGap {
+                            after_seq: 0,
+                            dropped: 3
+                        }]
+                    );
+                    assert!(owner.unsafe_finishes().await.is_empty());
+                    owner.shutdown().await.unwrap();
+                }
+                if let Some(s) = &f.sqlite {
+                    s.close().await.unwrap();
+                }
+            }
+        }
+    }
+}

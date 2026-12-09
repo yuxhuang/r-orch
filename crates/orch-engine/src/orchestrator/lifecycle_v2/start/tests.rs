@@ -351,6 +351,8 @@ async fn retry_start_preserves_missing_row_and_explicit_override_without_spendin
             (TaskStatus::Retrying, 1, true, true),
             (TaskStatus::Failed, 3, true, true),
             (TaskStatus::Retrying, 3, true, true),
+            (TaskStatus::Todo, 3, false, false),
+            (TaskStatus::Todo, 3, true, true),
         ] {
             let fixture = Fixture::new(kind).await;
             seed(fixture.storage.as_ref(), status, attempts, row).await;
@@ -359,7 +361,9 @@ async fn retry_start_preserves_missing_row_and_explicit_override_without_spendin
             req.explicit = explicit;
             match prepare(fixture.storage.as_ref(), req).await {
                 PrepareOutcome::Prepared(prepared) => {
-                    assert!(attempts < 3 || status == TaskStatus::Failed);
+                    assert!(
+                        attempts < 3 || matches!(status, TaskStatus::Failed | TaskStatus::Todo)
+                    );
                     let Entity::Run(run) = prepared.run.entity else {
                         panic!("run")
                     };
@@ -374,6 +378,11 @@ async fn retry_start_preserves_missing_row_and_explicit_override_without_spendin
                     assert!(state(fixture.storage.as_ref()).await.3.is_none());
                 }
                 PrepareOutcome::Exhausted(task) => {
+                    assert_eq!(
+                        status,
+                        TaskStatus::Retrying,
+                        "todo retains its legacy attempt count"
+                    );
                     assert_eq!(task, before.0[0]);
                     assert_eq!(state(fixture.storage.as_ref()).await, before);
                 }
@@ -467,17 +476,20 @@ async fn duplicate_key_replays_without_another_lease_and_mismatch_keeps_every_ro
         );
         let mut req = request();
         req.request_sha256 = "b".repeat(64);
-        assert!(matches!(
-            prepare_start(
-                fixture.storage.as_ref(),
-                caller(),
-                req,
-                NoopSpawnAdmission.reserve().await,
-                CancellationToken::new()
-            )
-            .await,
-            Err(StartError::Store(StoreError::InvalidRequestKey(_)))
-        ));
+        let error = prepare_start(
+            fixture.storage.as_ref(),
+            caller(),
+            req,
+            NoopSpawnAdmission.reserve().await,
+            CancellationToken::new(),
+        )
+        .await
+        .err()
+        .expect("mismatch must be refused");
+        assert_eq!(
+            error.to_string(),
+            "start request key conflicts with an earlier body"
+        );
         assert_eq!(state(fixture.storage.as_ref()).await, before);
         if let Some(sql) = fixture.sqlite {
             sql.close().await.unwrap();
@@ -532,7 +544,27 @@ impl Storage for FaultStorage {
         } else {
             work
         };
-        self.inner.write(caller, lane, work).await?;
+        self.inner.write(caller.clone(), lane, work).await?;
+        if matches!(self.mode, 4 | 5) {
+            let mode = self.mode;
+            self.inner
+                .transaction(caller, Lane::Entities, move |u| {
+                    if mode == 4 {
+                        assert_eq!(
+                            u.delete_finished_intents(
+                                1000 + orch_core::store::intents::DONE_RETENTION_MS,
+                                1000
+                            )?,
+                            1
+                        );
+                    } else {
+                        let lease = u.get_lease("task")?.unwrap();
+                        u.release_lease(&lease.task, &lease.lineage, lease.epoch)?;
+                    }
+                    Ok(())
+                })
+                .await?;
+        }
         Err(StoreError::Backend(orch_core::Error::other(
             "exact lost commit receipt",
         )))
@@ -542,7 +574,7 @@ impl Storage for FaultStorage {
 #[tokio::test]
 async fn lost_receipt_releases_only_after_exact_fresh_snapshot_and_never_retries() {
     for kind in ["memory", "file", "sqlite"] {
-        for mode in [1, 2, 3] {
+        for mode in [1, 2, 3, 4, 5] {
             let fixture = Fixture::new(kind).await;
             seed(fixture.storage.as_ref(), TaskStatus::Todo, 0, false).await;
             let PrepareOutcome::Prepared(mut prepared) =
@@ -566,9 +598,15 @@ async fn lost_receipt_releases_only_after_exact_fresh_snapshot_and_never_retries
                 result.unwrap();
                 assert_eq!(manager.counts(), (1, 1, 0, 1));
             } else {
+                let StartError::AfterClaim(failure) = result.err().unwrap() else {
+                    panic!("claim handoff")
+                };
                 assert!(
-                    matches!(result,Err(StartError::Store(StoreError::Backend(ref e))) if e.to_string()==if mode==2 {"exact rolled back commit"} else {"exact lost commit receipt"})
+                    matches!(*failure.cause, StartError::Store(StoreError::Backend(ref e)) if e.to_string()==if mode==2 {"exact rolled back commit"} else {"exact lost commit receipt"})
                 );
+                assert_eq!(failure.phase, StartPhase::CommitUnknown);
+                assert_eq!(failure.claim.lease, before.1[0]);
+                assert_eq!(failure.claim.intent, before.2[0]);
                 assert_eq!(manager.counts(), (1, 0, 1, 1));
                 assert!(manager.markers().is_empty());
                 if mode == 2 {
@@ -595,6 +633,8 @@ async fn stale_revision_epoch_and_cancel_abort_the_held_owner_without_events() {
             };
             let manager = Arc::new(FakeHeldProcessManager::new());
             let child = held(&mut prepared, &manager).await;
+            let identity = child.identity().clone();
+            let expected = prepared.identity(caller());
             let lease = prepared.lease.clone();
             if fault < 2 {
                 fixture
@@ -630,7 +670,18 @@ async fn stale_revision_epoch_and_cancel_abort_the_held_owner_without_events() {
                 token,
             )
             .await;
-            assert!(result.is_err());
+            let StartError::AfterClaim(failure) = result.err().unwrap() else {
+                panic!("claim handoff")
+            };
+            assert_eq!(failure.phase, StartPhase::Preparing);
+            assert_eq!(failure.claim.task, expected.task);
+            assert_eq!(failure.claim.run, expected.run);
+            assert_eq!(failure.claim.lease, expected.lease);
+            assert_eq!(failure.claim.intent, expected.intent);
+            assert_eq!(failure.claim.process, Some(identity));
+            if fault == 2 {
+                assert!(matches!(*failure.cause, StartError::Cancelled));
+            }
             assert_eq!(manager.counts(), (1, 0, 1, 1));
             assert!(manager.markers().is_empty());
             assert_eq!(state(fixture.storage.as_ref()).await, before);
@@ -811,4 +862,840 @@ async fn damaged_file_allocation_precedes_held_and_preserves_exact_backend_detai
         matches!(result,Err(StartError::Store(StoreError::Backend(ref e))) if e.to_string()==original.to_string())
     );
     assert_eq!(tokio::fs::read(path).await.unwrap(), damaged);
+}
+
+#[tokio::test]
+async fn task_only_revision_change_aborts_before_running_write() {
+    for kind in ["memory", "file", "sqlite"] {
+        let fixture = Fixture::new(kind).await;
+        seed(fixture.storage.as_ref(), TaskStatus::Todo, 0, false).await;
+        let PrepareOutcome::Prepared(mut prepared) =
+            prepare(fixture.storage.as_ref(), request()).await
+        else {
+            panic!("prepare")
+        };
+        let manager = Arc::new(FakeHeldProcessManager::new());
+        let child = held(&mut prepared, &manager).await;
+        fixture
+            .storage
+            .transaction(caller(), Lane::Entities, |u| {
+                let row = u.get(EntityKind::Task, "task")?.unwrap();
+                u.update(row.entity, row.revision)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let before = state(fixture.storage.as_ref()).await;
+        let error = complete(fixture.storage.as_ref(), *prepared, child, manager.clone())
+            .await
+            .err()
+            .unwrap();
+        let StartError::AfterClaim(failure) = error else {
+            panic!("claim handoff")
+        };
+        assert_eq!(failure.phase, StartPhase::Preparing);
+        assert!(matches!(
+            *failure.cause,
+            StartError::Store(StoreError::StaleRevision { .. })
+        ));
+        assert_eq!(state(fixture.storage.as_ref()).await, before);
+        assert_eq!(manager.counts(), (1, 0, 1, 1));
+        if let Some(sql) = fixture.sqlite {
+            sql.close().await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn automatic_and_explicit_start_contention_has_one_distinct_agent_winner() {
+    for kind in ["memory", "file", "sqlite"] {
+        for explicit in [false, true] {
+            let fixture = Fixture::new(kind).await;
+            seed(fixture.storage.as_ref(), TaskStatus::Todo, 0, false).await;
+            fixture
+                .storage
+                .transaction(caller(), Lane::Entities, |u| {
+                    let row = u.get(EntityKind::Agent, "agent")?.unwrap();
+                    let Entity::Agent(mut agent) = row.entity else {
+                        panic!("agent")
+                    };
+                    agent.id = "agent-other".into();
+                    u.create(Entity::Agent(agent))?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let mut left = request();
+            left.explicit = explicit;
+            let mut right = request();
+            right.explicit = explicit;
+            right.selection.agent_id = "agent-other".into();
+            right.selection.run_id = "run-other".into();
+            right.key = "synthetic-start-2".into();
+            let (a, b) = tokio::join!(
+                prepare_start(
+                    fixture.storage.as_ref(),
+                    caller(),
+                    left,
+                    NoopSpawnAdmission.reserve().await,
+                    CancellationToken::new()
+                ),
+                prepare_start(
+                    fixture.storage.as_ref(),
+                    caller(),
+                    right,
+                    NoopSpawnAdmission.reserve().await,
+                    CancellationToken::new()
+                )
+            );
+            let results = [a, b];
+            assert_eq!(
+                results
+                    .iter()
+                    .filter(|r| matches!(r, Ok(PrepareOutcome::Prepared(_))))
+                    .count(),
+                1
+            );
+            assert_eq!(
+                results
+                    .iter()
+                    .filter(|r| matches!(
+                        r,
+                        Err(StartError::Store(StoreError::StaleRevision { .. }))
+                    ))
+                    .count(),
+                1,
+                "{kind} {:?}",
+                results
+                    .iter()
+                    .map(|r| r.as_ref().map(|_| "outcome").map_err(|e| format!("{e:?}")))
+                    .collect::<Vec<_>>()
+            );
+            let view = fixture.storage.read(caller()).await.unwrap();
+            let leases = view.read_leases().await.unwrap();
+            assert_eq!(leases.len(), 1);
+            let intents = view.read_pending_intents(0, 1000).await.unwrap();
+            assert_eq!(intents.len(), 1);
+            assert_eq!(
+                intents[0].payload,
+                IntentPayload::ProcessStart {
+                    run: leases[0].run.clone()
+                }
+            );
+            let mut runs = 0;
+            for id in ["run", "run-other"] {
+                runs += usize::from(view.get(EntityKind::Run, id).await.unwrap().is_some());
+            }
+            assert_eq!(runs, 1);
+            drop(view);
+            if let Some(sql) = fixture.sqlite {
+                sql.close().await.unwrap();
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn automatic_and_explicit_start_rollback_restores_retry_key_and_epoch() {
+    for kind in ["memory", "file", "sqlite"] {
+        for explicit in [false, true] {
+            let fixture = Fixture::new(kind).await;
+            seed(
+                fixture.storage.as_ref(),
+                if explicit {
+                    TaskStatus::Failed
+                } else {
+                    TaskStatus::Retrying
+                },
+                if explicit { 3 } else { 1 },
+                true,
+            )
+            .await;
+            let before = state(fixture.storage.as_ref()).await;
+            let fault = FaultStorage {
+                inner: fixture.storage.clone(),
+                mode: 2,
+                writes: AtomicUsize::new(0),
+                reads: AtomicUsize::new(0),
+            };
+            let mut req = request();
+            req.explicit = explicit;
+            req.selection.now_ms = 20_000;
+            let result = prepare_start(
+                &fault,
+                caller(),
+                req,
+                NoopSpawnAdmission.reserve().await,
+                CancellationToken::new(),
+            )
+            .await;
+            assert!(matches!(
+                result,
+                Err(StartError::Store(StoreError::Backend(_)))
+            ));
+            assert_eq!(state(fixture.storage.as_ref()).await, before);
+            let mut req = request();
+            req.explicit = explicit;
+            req.selection.now_ms = 20_000;
+            let PrepareOutcome::Prepared(prepared) = prepare(fixture.storage.as_ref(), req).await
+            else {
+                panic!("key must remain New")
+            };
+            assert_eq!(prepared.lease.epoch, 1);
+            let Entity::Run(run) = prepared.run.entity else {
+                panic!("run")
+            };
+            assert_eq!(run.attempt, if explicit { 1 } else { 2 });
+            assert!(state(fixture.storage.as_ref()).await.3.is_none());
+            if let Some(sql) = fixture.sqlite {
+                sql.close().await.unwrap();
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn failed_release_preserves_exact_postclaim_identity() {
+    use orch_core::process::ExitOutcome;
+    for kind in ["memory", "file", "sqlite"] {
+        let fixture = Fixture::new(kind).await;
+        seed(fixture.storage.as_ref(), TaskStatus::Todo, 0, false).await;
+        let PrepareOutcome::Prepared(mut prepared) =
+            prepare(fixture.storage.as_ref(), request()).await
+        else {
+            panic!("prepare")
+        };
+        let manager = Arc::new(FakeHeldProcessManager::new());
+        let child = held(&mut prepared, &manager).await;
+        manager.exit_held(
+            child.identity(),
+            ExitOutcome {
+                code: Some(1),
+                signal: None,
+            },
+        );
+        let error = complete(fixture.storage.as_ref(), *prepared, child, manager.clone())
+            .await
+            .err()
+            .unwrap();
+        let StartError::AfterClaim(failure) = error else {
+            panic!("claim handoff")
+        };
+        assert_eq!(failure.phase, StartPhase::RunningConfirmed);
+        assert_eq!(failure.claim.caller, caller());
+        assert_eq!(failure.claim.lease.task, "task");
+        assert_eq!(failure.claim.lease.run, "run");
+        assert!(failure.claim.process.is_some());
+        assert!(matches!(*failure.cause, StartError::Process(_)));
+        assert!(manager.markers().is_empty());
+        let durable = state(fixture.storage.as_ref()).await;
+        assert_eq!(durable.1.len(), 1);
+        assert!(durable.2.is_empty());
+        assert_eq!(durable.4.len(), 1);
+        if let Some(sql) = fixture.sqlite {
+            sql.close().await.unwrap();
+        }
+    }
+}
+
+struct FailingAbort(orch_core::process::ProcessIdentity);
+#[async_trait]
+impl orch_core::process::HeldOwner for FailingAbort {
+    fn identity(&self) -> &orch_core::process::ProcessIdentity {
+        &self.0
+    }
+    fn try_exit(&self) -> Option<orch_core::process::ExitOutcome> {
+        None
+    }
+    fn release(self: Box<Self>) -> orch_core::Result<SpawnedChild> {
+        panic!("must abort")
+    }
+    async fn abort(self: Box<Self>) -> orch_core::Result<()> {
+        Err(orch_core::Error::other("reap timeout"))
+    }
+}
+
+#[tokio::test]
+async fn failed_abort_keeps_stale_revision_and_secondary_reap_failure() {
+    let fixture = Fixture::new("memory").await;
+    seed(fixture.storage.as_ref(), TaskStatus::Todo, 0, false).await;
+    let PrepareOutcome::Prepared(mut prepared) = prepare(fixture.storage.as_ref(), request()).await
+    else {
+        panic!("prepare")
+    };
+    fixture
+        .storage
+        .transaction(caller(), Lane::Entities, |u| {
+            let row = u.get(EntityKind::Run, "run")?.unwrap();
+            u.update(row.entity, row.revision)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    drop(prepared.admission.take());
+    let child = HeldChild::new(Box::new(FailingAbort(
+        orch_core::process::ProcessIdentity {
+            pid: 4242,
+            start: orch_core::process::ProcessStart::from_recorded("synthetic:1").unwrap(),
+        },
+    )));
+    let error = complete(
+        fixture.storage.as_ref(),
+        *prepared,
+        child,
+        Arc::new(FakeHeldProcessManager::new()),
+    )
+    .await
+    .err()
+    .unwrap();
+    let StartError::AfterClaim(failure) = error else {
+        panic!("claim handoff")
+    };
+    assert_eq!(failure.phase, StartPhase::Preparing);
+    assert!(matches!(
+        *failure.cause,
+        StartError::Store(StoreError::StaleRevision { .. })
+    ));
+    assert_eq!(failure.cleanup.unwrap().to_string(), "reap timeout");
+}
+
+struct CancelReceipt {
+    inner: Arc<dyn Storage>,
+    token: CancellationToken,
+    receipt: bool,
+}
+#[async_trait]
+impl Storage for CancelReceipt {
+    async fn read(&self, caller: Caller) -> orch_core::store::Result<Box<dyn ReadSnapshot>> {
+        self.inner.read(caller).await
+    }
+    async fn write_daemon_owned(
+        &self,
+        caller: Caller,
+        lane: Lane,
+        work: WriteWork,
+        evidence: Arc<dyn orch_core::store::CommitEvidence>,
+    ) -> orch_core::store::Result<()> {
+        self.inner
+            .write_daemon_owned(caller, lane, work, evidence)
+            .await
+    }
+    async fn write(
+        &self,
+        caller: Caller,
+        lane: Lane,
+        work: WriteWork,
+    ) -> orch_core::store::Result<()> {
+        self.inner.write(caller, lane, work).await?;
+        self.token.cancel();
+        if !self.receipt {
+            std::future::pending::<()>().await;
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn cancellation_after_commit_distinguishes_confirmed_from_unknown_receipt() {
+    for kind in ["memory", "file", "sqlite"] {
+        for receipt in [false, true] {
+            let fixture = Fixture::new(kind).await;
+            seed(fixture.storage.as_ref(), TaskStatus::Todo, 0, false).await;
+            let PrepareOutcome::Prepared(mut prepared) =
+                prepare(fixture.storage.as_ref(), request()).await
+            else {
+                panic!("prepare")
+            };
+            let manager = Arc::new(FakeHeldProcessManager::new());
+            let child = held(&mut prepared, &manager).await;
+            let expected = prepared.identity(caller());
+            let identity = child.identity().clone();
+            let token = CancellationToken::new();
+            let storage = CancelReceipt {
+                inner: fixture.storage.clone(),
+                token: token.clone(),
+                receipt,
+            };
+            let error = commit_held_start(
+                &storage,
+                caller(),
+                *prepared,
+                child,
+                manager.clone(),
+                HeldPublication {
+                    prompt: "p".into(),
+                    workspace_display: "d".into(),
+                    events: events(),
+                },
+                token,
+            )
+            .await
+            .err()
+            .unwrap();
+            let StartError::AfterClaim(failure) = error else {
+                panic!("claim handoff")
+            };
+            assert_eq!(
+                failure.phase,
+                if receipt {
+                    StartPhase::RunningConfirmed
+                } else {
+                    StartPhase::CommitUnknown
+                }
+            );
+            assert_eq!(failure.claim.task, expected.task);
+            assert_eq!(failure.claim.run, expected.run);
+            assert_eq!(failure.claim.lease, expected.lease);
+            assert_eq!(failure.claim.intent, expected.intent);
+            assert_eq!(failure.claim.process, Some(identity));
+            assert!(matches!(*failure.cause, StartError::Cancelled));
+            assert_eq!(manager.counts(), (1, 0, 1, 1));
+            let durable = state(fixture.storage.as_ref()).await;
+            assert!(durable.2.is_empty());
+            assert_eq!(durable.4.len(), 1);
+            if let Some(sql) = fixture.sqlite {
+                sql.close().await.unwrap();
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_unconsumed_admission_aborts_without_a_running_write() {
+    let fixture = Fixture::new("memory").await;
+    seed(fixture.storage.as_ref(), TaskStatus::Todo, 0, false).await;
+    let PrepareOutcome::Prepared(mut prepared) = prepare(fixture.storage.as_ref(), request()).await
+    else {
+        panic!("prepare")
+    };
+    let manager = Arc::new(FakeHeldProcessManager::new());
+    let child = held(&mut prepared, &manager).await;
+    prepared.admission = Some(NoopSpawnAdmission.reserve().await);
+    let before = state(fixture.storage.as_ref()).await;
+    let error = complete(fixture.storage.as_ref(), *prepared, child, manager.clone())
+        .await
+        .err()
+        .unwrap();
+    let StartError::AfterClaim(failure) = error else {
+        panic!("claim handoff")
+    };
+    assert_eq!(failure.phase, StartPhase::Preparing);
+    assert!(matches!(*failure.cause, StartError::Admission));
+    assert_eq!(manager.counts(), (1, 0, 1, 1));
+    assert_eq!(state(fixture.storage.as_ref()).await, before);
+}
+
+#[tokio::test]
+async fn duplicate_run_leases_are_refused_before_even_a_stale_run_update() {
+    use orch_infra::sqlite::{ConnectionRole, Synchronous, open_connection};
+    for stale_run in [false, true] {
+        let (_root, data, storage) = sqlite_fixture();
+        seed(&storage, TaskStatus::Todo, 0, false).await;
+        let PrepareOutcome::Prepared(mut prepared) = prepare(&storage, request()).await else {
+            panic!("prepare")
+        };
+        let manager = Arc::new(FakeHeldProcessManager::new());
+        let child = held(&mut prepared, &manager).await;
+        if stale_run {
+            storage
+                .transaction(caller(), Lane::Entities, |u| {
+                    let row = u.get(EntityKind::Run, "run")?.unwrap();
+                    u.update(row.entity, row.revision)?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        }
+        let conn = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal).unwrap();
+        assert_eq!(conn.execute("INSERT INTO leases(project_id,task_id,run_id,agent_id,worker_id,epoch,lineage,state,granted_at,renewed_at,expires_at) SELECT project_id,'other-task',run_id,'other-agent',worker_id,epoch,lineage,state,granted_at,renewed_at,expires_at FROM leases WHERE project_id='synthetic' AND task_id='task'", []).unwrap(),1);
+        let before = state(&storage).await;
+        assert_eq!(before.1.len(), 2);
+        let error = complete(&storage, *prepared, child, manager.clone())
+            .await
+            .err()
+            .unwrap();
+        let StartError::AfterClaim(failure) = error else {
+            panic!("claim handoff")
+        };
+        // The second fault is an ordering oracle: without the engine fence the
+        // stale Run revision wins, even though storage fences event appends too.
+        assert!(matches!(
+            *failure.cause,
+            StartError::Store(StoreError::StaleEpoch)
+        ));
+        assert_eq!(state(&storage).await, before);
+        assert_eq!(manager.counts(), (1, 0, 1, 1));
+        drop(conn);
+        storage.close().await.unwrap();
+    }
+}
+
+struct PausedWriter {
+    inner: Arc<dyn Storage>,
+    admitted: Arc<tokio::sync::Notify>,
+    resume: Arc<tokio::sync::Notify>,
+    settled: Arc<tokio::sync::Notify>,
+    rollback: bool,
+}
+#[async_trait]
+impl Storage for PausedWriter {
+    async fn read(&self, caller: Caller) -> orch_core::store::Result<Box<dyn ReadSnapshot>> {
+        self.inner.read(caller).await
+    }
+    async fn write_daemon_owned(
+        &self,
+        caller: Caller,
+        lane: Lane,
+        work: WriteWork,
+        evidence: Arc<dyn orch_core::store::CommitEvidence>,
+    ) -> orch_core::store::Result<()> {
+        self.inner
+            .write_daemon_owned(caller, lane, work, evidence)
+            .await
+    }
+    async fn write(
+        &self,
+        caller: Caller,
+        lane: Lane,
+        work: WriteWork,
+    ) -> orch_core::store::Result<()> {
+        let inner = self.inner.clone();
+        let admitted = self.admitted.clone();
+        let resume = self.resume.clone();
+        let settled = self.settled.clone();
+        let rollback = self.rollback;
+        tokio::spawn(async move {
+            admitted.notify_one();
+            resume.notified().await;
+            let work: WriteWork = if rollback {
+                Box::new(move |u| {
+                    work(u)?;
+                    Err(StoreError::Backend(orch_core::Error::other(
+                        "paused rollback",
+                    )))
+                })
+            } else {
+                work
+            };
+            let result = inner.write(caller, lane, work).await;
+            settled.notify_one();
+            result
+        })
+        .await
+        .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn an_admitted_cancelled_write_remains_unknown_until_it_settles() {
+    for kind in ["memory", "file", "sqlite"] {
+        for rollback in [false, true] {
+            let fixture = Fixture::new(kind).await;
+            seed(fixture.storage.as_ref(), TaskStatus::Todo, 0, false).await;
+            let PrepareOutcome::Prepared(mut prepared) =
+                prepare(fixture.storage.as_ref(), request()).await
+            else {
+                panic!("prepare")
+            };
+            let manager = Arc::new(FakeHeldProcessManager::new());
+            let child = held(&mut prepared, &manager).await;
+            let before = state(fixture.storage.as_ref()).await;
+            let storage = PausedWriter {
+                inner: fixture.storage.clone(),
+                admitted: Default::default(),
+                resume: Default::default(),
+                settled: Default::default(),
+                rollback,
+            };
+            let token = CancellationToken::new();
+            let cancel = async {
+                storage.admitted.notified().await;
+                token.cancel();
+            };
+            let (result, ()) = tokio::join!(
+                commit_held_start(
+                    &storage,
+                    caller(),
+                    *prepared,
+                    child,
+                    manager.clone(),
+                    HeldPublication {
+                        prompt: "p".into(),
+                        workspace_display: "d".into(),
+                        events: events()
+                    },
+                    token.clone()
+                ),
+                cancel
+            );
+            let StartError::AfterClaim(failure) = result.err().unwrap() else {
+                panic!("claim handoff")
+            };
+            assert_eq!(failure.phase, StartPhase::CommitUnknown);
+            assert_eq!(
+                state(fixture.storage.as_ref()).await,
+                before,
+                "early Preparing is not rollback evidence"
+            );
+            assert_eq!(failure.claim.lease, before.1[0]);
+            assert_eq!(failure.claim.intent, before.2[0]);
+            assert!(matches!(*failure.cause, StartError::Cancelled));
+            assert_eq!(manager.counts(), (1, 0, 1, 1));
+            storage.resume.notify_one();
+            storage.settled.notified().await;
+            let after = state(fixture.storage.as_ref()).await;
+            if rollback {
+                assert_eq!(after, before);
+            } else {
+                assert_eq!(after.1, before.1);
+                assert!(after.2.is_empty());
+                assert_eq!(after.4, events());
+                let run = after
+                    .0
+                    .iter()
+                    .find(|r| matches!(r.entity, Entity::Run(_)))
+                    .unwrap();
+                assert!(
+                    matches!(&run.entity,Entity::Run(r) if r.status == RunStatus::Running && r.prompt == "p" && r.process_start.is_some())
+                );
+            }
+            if let Some(sql) = fixture.sqlite {
+                sql.close().await.unwrap();
+            }
+        }
+    }
+}
+
+struct FailingStop(std::sync::Mutex<Vec<orch_core::process::ProcessIdentity>>);
+#[async_trait]
+impl HeldProcessManager for FailingStop {
+    async fn spawn_held(
+        &self,
+        _: Box<dyn SpawnReservation>,
+        _: HeldSpawn<'_>,
+    ) -> orch_core::Result<HeldChild> {
+        panic!("never relaunch")
+    }
+    fn observe(&self, _: u32) -> orch_core::Result<Option<orch_core::process::ProcessStart>> {
+        panic!("no PID-only lookup")
+    }
+    async fn stop_identified(
+        &self,
+        identity: &orch_core::process::ProcessIdentity,
+        _: Duration,
+    ) -> orch_core::Result<orch_core::process::IdentifiedStop> {
+        self.0.lock().unwrap().push(identity.clone());
+        Err(orch_core::Error::other("identified cleanup failed"))
+    }
+}
+
+#[tokio::test]
+async fn failed_release_keeps_original_error_and_exact_identified_cleanup_failure() {
+    let fixture = Fixture::new("memory").await;
+    seed(fixture.storage.as_ref(), TaskStatus::Todo, 0, false).await;
+    let PrepareOutcome::Prepared(mut prepared) = prepare(fixture.storage.as_ref(), request()).await
+    else {
+        panic!("prepare")
+    };
+    let manager = FakeHeldProcessManager::new();
+    let child = held(&mut prepared, &manager).await;
+    let identity = child.identity().clone();
+    manager.exit_held(
+        &identity,
+        orch_core::process::ExitOutcome {
+            code: Some(1),
+            signal: None,
+        },
+    );
+    let process = Arc::new(FailingStop(Default::default()));
+    let error = commit_held_start(
+        fixture.storage.as_ref(),
+        caller(),
+        *prepared,
+        child,
+        process.clone(),
+        HeldPublication {
+            prompt: "p".into(),
+            workspace_display: "d".into(),
+            events: events(),
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .err()
+    .unwrap();
+    let StartError::AfterClaim(failure) = error else {
+        panic!("claim handoff")
+    };
+    assert_eq!(failure.phase, StartPhase::RunningConfirmed);
+    assert!(
+        matches!(*failure.cause,StartError::Process(ref e) if e.to_string()=="synthetic held child is no longer live")
+    );
+    assert_eq!(
+        failure.cleanup.unwrap().to_string(),
+        "identified cleanup failed"
+    );
+    assert_eq!(failure.claim.process, Some(identity.clone()));
+    assert_eq!(*process.0.lock().unwrap(), [identity]);
+}
+
+#[tokio::test]
+async fn preparation_error_hands_the_exact_preparing_claim_to_recovery() {
+    for kind in ["memory", "file", "sqlite"] {
+        let fixture = Fixture::new(kind).await;
+        seed(fixture.storage.as_ref(), TaskStatus::Todo, 0, false).await;
+        let error = start_lifecycle(
+            StartContext {
+                storage: fixture.storage.as_ref(),
+                caller: caller(),
+                scratch: fixture.scratch.clone(),
+                diagnostic_limit: 2,
+                cancellation: CancellationToken::new(),
+            },
+            request(),
+            NoopSpawnAdmission.reserve().await,
+            |_| Ok(()),
+            |_| async {
+                Err(StartError::Process(orch_core::Error::other(
+                    "preparation failed",
+                )))
+            },
+            Arc::new(FakeHeldProcessManager::new()),
+        )
+        .await
+        .err()
+        .unwrap();
+        let StartError::AfterClaim(failure) = error else {
+            panic!("claim handoff")
+        };
+        assert_eq!(failure.phase, StartPhase::Preparing);
+        let durable = state(fixture.storage.as_ref()).await;
+        assert!(durable.0.contains(&failure.claim.task));
+        assert!(durable.0.contains(&failure.claim.run));
+        assert_eq!(
+            durable.1.as_slice(),
+            std::slice::from_ref(&failure.claim.lease)
+        );
+        assert_eq!(
+            durable.2.as_slice(),
+            std::slice::from_ref(&failure.claim.intent)
+        );
+        assert!(
+            matches!(*failure.cause,StartError::Process(ref e) if e.to_string()=="preparation failed")
+        );
+        if let Some(sql) = fixture.sqlite {
+            sql.close().await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn cancellation_during_preparation_hands_the_exact_preparing_claim_to_recovery() {
+    for kind in ["memory", "file", "sqlite"] {
+        let fixture = Fixture::new(kind).await;
+        seed(fixture.storage.as_ref(), TaskStatus::Todo, 0, false).await;
+        let cancellation = CancellationToken::new();
+        let cancel = cancellation.clone();
+        let entered = Arc::new(AtomicUsize::new(0));
+        let prepared_count = entered.clone();
+        let process = Arc::new(FakeHeldProcessManager::new());
+        let error = start_lifecycle(
+            StartContext {
+                storage: fixture.storage.as_ref(),
+                caller: caller(),
+                scratch: fixture.scratch.clone(),
+                diagnostic_limit: 2,
+                cancellation,
+            },
+            request(),
+            NoopSpawnAdmission.reserve().await,
+            |_| Ok(()),
+            move |_prepared| async move {
+                prepared_count.fetch_add(1, Ordering::SeqCst);
+                // Cancel only once the committed claim has reached preparation.
+                // Keep preparation pending so the lifecycle's cancellation arm wins.
+                cancel.cancel();
+                std::future::pending::<Result<PreparedLaunch>>().await
+            },
+            process.clone(),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(entered.load(Ordering::SeqCst), 1);
+        let StartError::AfterClaim(failure) = error else {
+            panic!("claim handoff")
+        };
+        assert_eq!(failure.phase, StartPhase::Preparing);
+        assert!(matches!(*failure.cause, StartError::Cancelled));
+        assert!(failure.cleanup.is_none());
+        assert!(failure.claim.process.is_none());
+        assert_eq!(failure.claim.caller, caller());
+        let durable = state(fixture.storage.as_ref()).await;
+        assert!(durable.0.contains(&failure.claim.task));
+        assert!(durable.0.contains(&failure.claim.run));
+        assert_eq!(
+            durable.1.as_slice(),
+            std::slice::from_ref(&failure.claim.lease)
+        );
+        assert_eq!(
+            durable.2.as_slice(),
+            std::slice::from_ref(&failure.claim.intent)
+        );
+        assert!(durable.4.is_empty());
+        assert_eq!(process.counts(), (0, 0, 0, 0));
+        assert!(process.markers().is_empty());
+        if let Some(sql) = fixture.sqlite {
+            sql.close().await.unwrap();
+        }
+    }
+}
+
+// Producer-interface witness for the finish consumer. A parked selection must
+// remain intact, while later records still need independent application/retirement.
+#[tokio::test]
+async fn finish_spool_selection_cannot_advance_past_a_retained_head() {
+    use orch_infra::data_dir::{
+        DataDir, Holder, LockKind,
+        spool::{FinishRecord, FinishSpool},
+    };
+    let root = tempfile::tempdir().unwrap();
+    let data = DataDir::acquire(
+        &root.path().join("data"),
+        &Holder {
+            kind: LockKind::Daemon,
+            pid: std::process::id(),
+            started_at: "synthetic".into(),
+            binary_version: "test".into(),
+            executable: "/synthetic/orch".into(),
+        },
+    )
+    .unwrap();
+    let spool = FinishSpool::open(data.root()).unwrap();
+    for run in ["parked-or-committed-a", "parked-or-committed-b"] {
+        spool
+            .write(&FinishRecord {
+                project: "p".into(),
+                run: run.into(),
+                lineage: "l".into(),
+                epoch: 1,
+                status: RunStatus::Failed,
+                finished_at: "synthetic".into(),
+                result: None,
+                usage: None,
+                last_event_number: None,
+            })
+            .unwrap();
+    }
+    let first = spool.select().unwrap().selected.unwrap();
+    for _ in 0..3 {
+        let next = spool.select().unwrap().selected.unwrap();
+        assert_eq!(next.finish(), first.finish());
+    }
+    assert_eq!(
+        std::fs::read_dir(root.path().join("data/spool/finish"))
+            .unwrap()
+            .count(),
+        2
+    );
 }

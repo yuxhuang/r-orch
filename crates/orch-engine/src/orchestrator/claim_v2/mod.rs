@@ -1,6 +1,8 @@
 //! Inactive reservation slice of R35, using the durable claimed-Run allocator.
 //! The allocator binds task/agent identity and allocates per-task run/attempt
 //! counters with the lease. These are not ordinary Run CRUD operations.
+//! Native SQLite may return Held before inspecting damaged allocation state;
+//! the file reference may report Backend first. Held does not validate counters.
 //!
 //! This is not a process-start operation. The integrator must supply start
 //! intents, retry-row removal for the other two reservations (only
