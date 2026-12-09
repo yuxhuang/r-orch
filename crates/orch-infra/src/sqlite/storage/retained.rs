@@ -32,7 +32,7 @@ pub struct RetainedWrite {
     storage: SqliteStorage,
     caller: Caller,
     lane: store::Lane,
-    episode: Episode,
+    pub(super) episode: Episode,
     pending: Option<tokio::task::JoinHandle<Result<()>>>,
     may_submit: bool,
     unknown: bool,
@@ -58,6 +58,10 @@ impl SqliteStorage {
     }
 }
 impl RetainedWrite {
+    pub(super) fn receipt_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
     /// Submit a fresh FnOnce. The producer may rebuild only after a confirmed
     /// noncommit; the writer never replays a callback it has already consumed.
     pub async fn attempt(&mut self, work: WriteWork) -> store::Result<WriteAttempt> {
@@ -105,6 +109,10 @@ impl RetainedWrite {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) =
                     unit.restart_issued.borrow_mut().take();
+                #[cfg(test)]
+                if let Some(probe) = &shared.write_completion_probe {
+                    probe(tx);
+                }
                 result?;
                 unit.ensure_committable()
             },
@@ -139,6 +147,10 @@ impl RetainedWrite {
             }
             result
         }));
+        #[cfg(test)]
+        if let Some(probe) = &self.storage.owner.shared.write_submitted_probe {
+            probe();
+        }
         self.receive().await
     }
     pub(in crate::sqlite) async fn reconcile_encoded(
@@ -260,7 +272,7 @@ impl RetainedWrite {
         Ok(committed)
     }
 
-    fn record_reconciled(&mut self, committed: bool) -> store::Result<()> {
+    pub(super) fn record_reconciled(&mut self, committed: bool) -> store::Result<()> {
         if self.pending.is_some() || !self.unknown {
             return Err(backend("write has no settled unknown outcome"));
         }

@@ -7,6 +7,8 @@
 //! Events, leases, intents, retries, request keys and attention share the entity
 //! transaction and its explicit scope boundary.
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
@@ -201,11 +203,35 @@ pub trait UnitOfWork:
 /// when admitted; a backend may refuse admission before invoking it.
 pub type WriteWork = Box<dyn FnOnce(&mut dyn UnitOfWork) -> Result<()> + Send + 'static>;
 
+/// Read-back evidence for one unit of daemon-owned work.
+///
+/// Asked only after an unknown COMMIT, with a fresh committed snapshot of the
+/// original caller while all write lanes are held. Point-read the unit's own
+/// rows: `true` means all its writes are durable, `false` means none are, and an
+/// error leaves the outcome undecided. Calls must be cancel-safe and repeatable.
+#[async_trait]
+pub trait CommitEvidence: Send + Sync + 'static {
+    async fn committed(&self, snapshot: &dyn ReadSnapshot) -> Result<bool>;
+}
+
 /// The only entry points into v2 storage. Backends serialize writers.
 #[async_trait]
 pub trait Storage: Send + Sync {
     async fn read(&self, caller: Caller) -> Result<Box<dyn ReadSnapshot>>;
     async fn write(&self, caller: Caller, lane: Lane, work: WriteWork) -> Result<()>;
+    /// Daemon work without a request deadline, consumed at most once.
+    ///
+    /// Success means a known commit. Errors mean known noncommit or a failed or
+    /// closed writer, which admits no further work until restart. An unknown
+    /// commit is settled with `evidence` before returning while the writer lives.
+    /// Dropping the caller's future does not withdraw an admitted operation.
+    async fn write_daemon_owned(
+        &self,
+        caller: Caller,
+        lane: Lane,
+        work: WriteWork,
+        evidence: Arc<dyn CommitEvidence>,
+    ) -> Result<()>;
 }
 
 /// Typed callback results are returned only after the backend confirms commit.

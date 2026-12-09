@@ -152,12 +152,59 @@ struct Gate {
     rolled_back: AtomicBool,
     #[cfg(test)]
     commit_probe: Mutex<Option<CommitProbe>>,
+    #[cfg(test)]
+    clock: Mutex<WorkerClock>,
 }
 #[cfg(test)]
 pub(in crate::sqlite) type CommitProbe =
     Box<dyn FnMut(&Transaction<'_>) -> Option<rusqlite::Result<()>> + Send>;
 
+#[cfg(test)]
+#[derive(Clone)]
+struct WorkerClock {
+    now: Arc<dyn Fn() -> Instant + Send + Sync>,
+    wait: Arc<dyn Fn(Duration) + Send + Sync>,
+}
+#[cfg(test)]
+impl Default for WorkerClock {
+    fn default() -> Self {
+        Self {
+            now: Arc::new(Instant::now),
+            wait: Arc::new(std::thread::sleep),
+        }
+    }
+}
+
 impl Gate {
+    fn now(&self) -> Instant {
+        #[cfg(test)]
+        {
+            let now = self
+                .clock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .now
+                .clone();
+            now()
+        }
+        #[cfg(not(test))]
+        Instant::now()
+    }
+    fn wait(&self, duration: Duration) {
+        #[cfg(test)]
+        {
+            let wait = self
+                .clock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .wait
+                .clone();
+            wait(duration);
+        }
+        #[cfg(not(test))]
+        std::thread::sleep(duration);
+    }
+
     fn commit(&self, tx: &Transaction<'_>) -> rusqlite::Result<()> {
         #[cfg(test)]
         if let Some(result) = self
@@ -177,6 +224,8 @@ impl Gate {
             rolled_back: AtomicBool::new(false),
             #[cfg(test)]
             commit_probe: Mutex::new(None),
+            #[cfg(test)]
+            clock: Mutex::new(WorkerClock::default()),
         });
         let connection = connection.for_migration();
         let commit = Arc::clone(&gate);
@@ -264,6 +313,7 @@ fn execute_episode<T>(
             episode,
             transaction,
             error,
+            now,
         ));
     }
     // The guard accounts actual SQL changes even if adapter code unwinds. It
@@ -297,7 +347,7 @@ fn execute_episode<T>(
         Ok(value) => value,
         Err(error) => {
             state.observe(FailureSource::Writer, &error);
-            let error = finish_abandoned(connection, gate, state, episode, transaction, error);
+            let error = finish_abandoned(connection, gate, state, episode, transaction, error, now);
             // A failed callback is never replayed. Only a producer retaining its
             // input may reconstruct after this confirmed rollback.
             if let Some(code) = state.writer_retry() {
@@ -321,7 +371,7 @@ fn execute_episode<T>(
             .then_some(SqliteError::TransactionAborted)
     });
     if let Some(error) = must_abort {
-        let error = finish_abandoned(connection, gate, state, episode, transaction, error);
+        let error = finish_abandoned(connection, gate, state, episode, transaction, error, now);
         if let Some(code) = state.writer_retry() {
             let delay = episode.failed(code, now())?;
             if episode.snapshot().0 == WriteOutcome::RolledBack {
@@ -343,6 +393,7 @@ fn execute_episode<T>(
                 episode,
                 transaction,
                 error,
+                now,
             ));
         }
         episode.mark_commit_attempted();
@@ -377,11 +428,12 @@ fn execute_episode<T>(
                             episode,
                             transaction,
                             error,
+                            now,
                         ));
                     }
                 } else {
                     let error =
-                        finish_abandoned(connection, gate, state, episode, transaction, error);
+                        finish_abandoned(connection, gate, state, episode, transaction, error, now);
                     if let Some(code) = code {
                         // Count once after cleanup, even when the outcome needs
                         // reconciliation; never resubmit an unknown commit.
@@ -401,6 +453,7 @@ fn finish_abandoned(
     episode: &Episode,
     transaction: Transaction<'_>,
     error: SqliteError,
+    now: &dyn Fn() -> Instant,
 ) -> SqliteError {
     let active = !transaction.is_autocommit();
     let abandoned = abandon(state, transaction, error);
@@ -413,6 +466,11 @@ fn finish_abandoned(
         },
         state.writer_retry(),
     );
+    // Register on the writer thread before its receipt can expose uncertainty.
+    // This grants no retry code or rebuild right, even for a codeless COMMIT.
+    if !known {
+        episode.register(now());
+    }
     abandoned.settle(connection, state)
 }
 
@@ -667,7 +725,7 @@ impl<'a> Writer<'a> {
                     .lock()
                     .expect("writer queue lock poisoned");
                 loop {
-                    self.state.check_retry_timeout(Instant::now());
+                    self.state.check_retry_timeout(self.gate.now());
                     if let Some(job) = state.continuation.take() {
                         break Some(job);
                     }
@@ -704,6 +762,22 @@ impl<'a> Writer<'a> {
                 None => break,
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(in crate::sqlite) fn set_clock_and_wait(
+        &mut self,
+        now: impl Fn() -> Instant + Send + Sync + 'static,
+        wait: impl Fn(Duration) + Send + Sync + 'static,
+    ) {
+        *self
+            .gate
+            .clock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = WorkerClock {
+            now: Arc::new(now),
+            wait: Arc::new(wait),
+        };
     }
 
     #[cfg(test)]
@@ -854,8 +928,8 @@ impl WriterHandle {
                 gate,
                 &state,
                 &episode,
-                &Instant::now,
-                &std::thread::sleep,
+                &|| gate.now(),
+                &|duration| gate.wait(duration),
                 work,
             ));
         });

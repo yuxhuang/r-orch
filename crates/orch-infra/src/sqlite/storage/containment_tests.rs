@@ -1065,3 +1065,276 @@ async fn atr_successful_cleanup_returns_error_and_keeps_writer_usable() {
 
 #[path = "task_cleanup_tests.rs"]
 mod task_cleanup_tests;
+
+// R36: use the same owned writer, authorizer and typed-cleanup seam as the
+// other containment cases. No fault is installed outside this synthetic DB.
+async fn finish_seed(storage: &SqliteStorage) -> orch_core::store::finish::RunFinish {
+    use orch_core::store::{finish::*, leases::ClaimedRunOutcome};
+    storage
+        .transaction(owner(), store::Lane::Claims, |u| {
+            let ClaimedRunOutcome::Granted { lease, .. } =
+                u.allocate_claimed_run(orch_core::test_support::make_run(), 0)?
+            else {
+                panic!("fresh claim held")
+            };
+            Ok(RunFinish {
+                run: lease.run,
+                lineage: lease.lineage,
+                epoch: lease.epoch,
+                outcome: RunOutcome {
+                    status: orch_domain::RunStatus::Succeeded,
+                    finished_at: "2026-01-01T00:00:00.000Z".into(),
+                    error: None,
+                    error_kind: None,
+                    tokens: None,
+                },
+                usage: orch_core::RunUsage {
+                    tokens_input: Some(7),
+                    ..Default::default()
+                },
+                result: Some(RunResult {
+                    summary: "first".into(),
+                }),
+                task: None,
+                agent: None,
+                retry: None,
+                totals: TotalsDelta {
+                    runs: 1,
+                    ..Default::default()
+                },
+                remove_workspace: false,
+            })
+        })
+        .await
+        .unwrap()
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn finish_failed_cleanup_retires_writer_and_rolls_back_all_rows() {
+    finish_cleanup_case(false).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn finish_fatal_cleanup_latches_typed_cause_before_retiring_writer() {
+    finish_cleanup_case(true).await;
+}
+
+async fn finish_cleanup_case(fatal: bool) {
+    use crate::sqlite::{FatalCause, Role};
+    let (_temp, data) = crate::sqlite::test_data();
+    let data = Arc::new(data);
+    let storage = SqliteStorage::open(
+        data.clone(),
+        StorageOptions {
+            writer_capacity: 1,
+            completion_probe: fatal.then(|| {
+                Arc::new(|| {
+                    crate::sqlite::writer::contain::set_cleanup_error(rusqlite::ffi::SQLITE_NOTADB);
+                }) as Arc<dyn Fn() + Send + Sync>
+            }),
+            writer_setup: Some(Box::new(|conn| {
+                conn.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+                    AuthAction::Savepoint {
+                        savepoint_name: "orch_finish",
+                        operation: TransactionOperation::Rollback,
+                    } => Authorization::Deny,
+                    _ => Authorization::Allow,
+                }))
+                .unwrap();
+            })),
+            ..super::tests::without_admission_expiry()
+        },
+    )
+    .unwrap();
+    let mut request = finish_seed(&storage).await;
+    // Overflow happens after outcome, usage, result and lease writes.
+    request.totals.tokens_cache_write = Some(i64::MAX as u64 + 1);
+    let (entered, running) = oneshot::channel();
+    let (release, blocked) = mpsc::sync_channel(1);
+    let first = storage.clone();
+    let escaped = Arc::new(AtomicBool::new(false));
+    let seen = escaped.clone();
+    let writing = tokio::spawn(async move {
+        first
+            .transaction(owner(), store::Lane::Entities, move |u| {
+                u.create(team("partial"))?;
+                entered.send(()).unwrap();
+                blocked.recv_timeout(Duration::from_secs(10)).unwrap();
+                let _ = u.finish_run(&request, 42);
+                seen.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+            .await
+    });
+    running.await.unwrap();
+    let next = storage.clone();
+    let invoked = Arc::new(AtomicBool::new(false));
+    let seen = invoked.clone();
+    let mut queued = Box::pin(async move {
+        next.transaction(owner(), store::Lane::Entities, move |u| {
+            seen.store(true, Ordering::SeqCst);
+            u.create(team("queued"))
+        })
+        .await
+    });
+    assert!(futures::poll!(&mut queued).is_pending());
+    release.send(()).unwrap();
+    let expected = if fatal {
+        "storage_unavailable"
+    } else {
+        "writer is closed"
+    };
+    for result in [
+        writing
+            .await
+            .expect("cleanup must not become a caller panic"),
+        queued.await.map(drop),
+    ] {
+        assert!(
+            matches!(result, Err(ref e) if e.to_string().contains(expected)),
+            "{result:?}"
+        );
+    }
+    assert!(
+        !escaped.load(Ordering::SeqCst),
+        "failed cleanup cannot return to a swallowing callback"
+    );
+    assert!(!invoked.load(Ordering::SeqCst));
+    assert_eq!(
+        storage.failure_state().failure().map(|f| f.causes.clone()),
+        fatal.then(|| vec![(Role::Rollback, FatalCause::SqliteNotADatabase)])
+    );
+    assert!(!storage.failure_state().claims_suppressed());
+    assert!(storage.close().await.is_err());
+    let reopened = SqliteStorage::open(data, super::tests::without_admission_expiry()).unwrap();
+    let snapshot = reopened.read(owner()).await.unwrap();
+    let id = orch_core::test_support::make_run().id;
+    assert_eq!(
+        snapshot.read_run_usage(&id).await.unwrap(),
+        Some(Default::default())
+    );
+    assert_eq!(snapshot.read_run_result(&id).await.unwrap(), None);
+    assert_eq!(snapshot.read_totals().await.unwrap(), Default::default());
+    assert_eq!(snapshot.read_leases().await.unwrap().len(), 1);
+    assert!(
+        snapshot
+            .list(&Filter::Teams, &PageRequest::default())
+            .await
+            .unwrap()
+            .items
+            .is_empty()
+    );
+    let Entity::Run(run) = snapshot
+        .get(EntityKind::Run, &id)
+        .await
+        .unwrap()
+        .unwrap()
+        .entity
+    else {
+        panic!("not run")
+    };
+    assert_eq!(run.status, orch_core::test_support::make_run().status);
+    drop(snapshot);
+    reopened.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn finish_typed_corruption_latches_writer_even_when_callback_catches_it() {
+    use crate::sqlite::{FatalCause, Role};
+    for operation in ["finish", "usage", "result"] {
+        let (_temp, data) = crate::sqlite::test_data();
+        let data = Arc::new(data);
+        let storage =
+            SqliteStorage::open(data.clone(), super::tests::without_admission_expiry()).unwrap();
+        let request = finish_seed(&storage).await;
+        let conn = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal).unwrap();
+        if operation == "result" {
+            conn.execute("INSERT INTO results(project_id,run_id,task_id,summary,created_at) VALUES('p',?1,'t',?2,0)", rusqlite::params![request.run, "x".repeat(65_537)]).unwrap();
+        } else {
+            conn.execute("UPDATE runs SET model=?1", ["x".repeat(65_537)])
+                .unwrap();
+        }
+        drop(conn);
+        let result = storage
+            .transaction(owner(), store::Lane::Entities, move |u| {
+                let caught = match operation {
+                    "finish" => u.finish_run(&request, 42).map(drop),
+                    "usage" => u.get_run_usage(&request.run).map(drop),
+                    _ => u.get_run_result(&request.run).map(drop),
+                };
+                assert!(
+                    caught
+                        .unwrap_err()
+                        .to_string()
+                        .contains("storage_unavailable")
+                );
+                Ok(())
+            })
+            .await;
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("storage_unavailable")
+        );
+        let failure = storage.failure_state().failure().unwrap();
+        assert_eq!(failure.source, FailureSource::Writer);
+        assert_eq!(
+            failure.causes,
+            vec![(Role::Operation, FatalCause::LogicalCorruption)]
+        );
+        assert!(
+            storage
+                .transaction(owner(), store::Lane::Entities, |_| Ok(()))
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("storage_unavailable")
+        );
+        storage.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn finish_typed_corruption_latches_reader_before_snapshot_is_dropped() {
+    use crate::sqlite::{FatalCause, Role};
+    for result in [false, true] {
+        let (_temp, data) = crate::sqlite::test_data();
+        let data = Arc::new(data);
+        let storage =
+            SqliteStorage::open(data.clone(), super::tests::without_admission_expiry()).unwrap();
+        let request = finish_seed(&storage).await;
+        let conn = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal).unwrap();
+        if result {
+            conn.execute("INSERT INTO results(project_id,run_id,task_id,summary,created_at) VALUES('p',?1,'t',?2,0)", rusqlite::params![request.run, "x".repeat(65_537)]).unwrap();
+        } else {
+            conn.execute("UPDATE runs SET model=?1", ["x".repeat(65_537)])
+                .unwrap();
+        }
+        drop(conn);
+        let snapshot = storage.read(owner()).await.unwrap();
+        let error = if result {
+            snapshot.read_run_result(&request.run).await.map(drop)
+        } else {
+            snapshot.read_run_usage(&request.run).await.map(drop)
+        }
+        .unwrap_err();
+        assert!(error.to_string().contains("storage_unavailable"));
+        let failure = storage.failure_state().failure().unwrap();
+        assert_eq!(failure.source, FailureSource::Reader);
+        assert_eq!(
+            failure.causes,
+            vec![(Role::Operation, FatalCause::LogicalCorruption)]
+        );
+        drop(snapshot);
+        assert!(
+            storage
+                .transaction(owner(), store::Lane::Entities, |_| Ok(()))
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("storage_unavailable")
+        );
+        storage.close().await.unwrap();
+    }
+}

@@ -504,6 +504,17 @@ impl Storage for FaultStorage {
         }
         self.inner.read(caller).await
     }
+    async fn write_daemon_owned(
+        &self,
+        caller: Caller,
+        lane: Lane,
+        work: WriteWork,
+        evidence: Arc<dyn orch_core::store::CommitEvidence>,
+    ) -> orch_core::store::Result<()> {
+        self.inner
+            .write_daemon_owned(caller, lane, work, evidence)
+            .await
+    }
     async fn write(
         &self,
         caller: Caller,

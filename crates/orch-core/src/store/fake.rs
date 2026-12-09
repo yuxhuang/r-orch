@@ -123,6 +123,16 @@ impl Storage for FakeStorage {
         }))
     }
 
+    async fn write_daemon_owned(
+        &self,
+        caller: Caller,
+        lane: Lane,
+        work: WriteWork,
+        _evidence: Arc<dyn CommitEvidence>,
+    ) -> Result<()> {
+        self.write(caller, lane, work).await
+    }
+
     async fn write(&self, caller: Caller, _lane: Lane, work: WriteWork) -> Result<()> {
         let mut projects = self.projects.lock().await;
         let project = projects
@@ -1354,3 +1364,75 @@ mod claimed_run_tests {
 #[cfg(test)]
 #[path = "fake/finish_tests.rs"]
 mod finish_tests;
+
+#[cfg(test)]
+mod daemon_tests {
+    use super::*;
+
+    struct Unasked;
+    #[async_trait]
+    impl CommitEvidence for Unasked {
+        async fn committed(&self, _: &dyn ReadSnapshot) -> Result<bool> {
+            panic!("known outcomes never ask evidence")
+        }
+    }
+
+    #[tokio::test]
+    async fn daemon_owned_known_outcomes_commit_or_discard_one_callback() {
+        let storage = FakeStorage::default();
+        let caller = Caller {
+            project: "p".into(),
+            principal: Principal::Owner {
+                identity: "test".into(),
+            },
+        };
+        let entity = || {
+            Entity::Config(ConfigEntry {
+                key: "daemon".into(),
+                value: "value".into(),
+            })
+        };
+        storage
+            .write_daemon_owned(
+                caller.clone(),
+                Lane::Entities,
+                Box::new(move |unit| unit.create(entity()).map(|_| ())),
+                Arc::new(Unasked),
+            )
+            .await
+            .unwrap();
+        assert!(
+            storage
+                .read(caller.clone())
+                .await
+                .unwrap()
+                .get(EntityKind::Config, "daemon")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let error = storage
+            .write_daemon_owned(
+                caller.clone(),
+                Lane::Entities,
+                Box::new(|unit| {
+                    unit.delete(EntityKind::Config, "daemon", Revision::ONE)?;
+                    Err(StoreError::InvalidFinish("refuse".into()))
+                }),
+                Arc::new(Unasked),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, StoreError::InvalidFinish(s) if s == "refuse"));
+        assert!(
+            storage
+                .read(caller)
+                .await
+                .unwrap()
+                .get(EntityKind::Config, "daemon")
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+}

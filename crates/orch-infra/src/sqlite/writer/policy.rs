@@ -73,6 +73,7 @@ struct Progress {
     accounting: WriteAccounting,
     commit_attempted: bool,
     pending_delay: Option<Duration>,
+    settlement_failed: bool,
 }
 struct Inner {
     state: FailureState,
@@ -82,6 +83,14 @@ struct Inner {
 }
 impl Drop for Inner {
     fn drop(&mut self) {
+        if self
+            .progress
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .settlement_failed
+        {
+            return;
+        }
         if self
             .progress
             .get_mut()
@@ -113,11 +122,47 @@ impl Episode {
                     accounting: WriteAccounting::default(),
                     commit_attempted: false,
                     pending_delay: None,
+                    settlement_failed: false,
                 }),
             }),
             deadline,
         }
     }
+    /// Fail closed when settlement evidence is lost, or an admitted operation
+    /// is lost while its SQL receipt is still pending. The caller must not use
+    /// this for a known callback panic or a known noncommit receipt.
+    ///
+    /// Latch before retaining the hold. Even a later worker receipt cannot
+    /// retire this registration: only a restart can settle the lost operation.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "entry consumes this private writer handoff")
+    )]
+    pub(in crate::sqlite) fn settlement_failed(&self) {
+        let mut p = self
+            .inner
+            .progress
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.inner
+            .state
+            .latch(FailureSource::Writer, FatalCause::SettlementFailed);
+        p.settlement_failed = true;
+        p.outcome = WriteOutcome::Unknown;
+        self.inner
+            .phase
+            .store(WriteOutcome::Unknown as u8, Ordering::SeqCst);
+        // A deadline scan may already have retired a NotStarted receipt.
+        // Re-register under the registry lock even when its old clock remains.
+        let since = *p.since.get_or_insert_with(Instant::now);
+        self.inner.state.retry_started(
+            since,
+            self.deadline,
+            self.inner.active.clone(),
+            self.inner.phase.clone(),
+        );
+    }
+
     pub(super) fn retrying(&self) -> bool {
         self.inner.active.load(Ordering::SeqCst)
     }
@@ -127,6 +172,9 @@ impl Episode {
             .progress
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        if p.settlement_failed {
+            return;
+        }
         p.outcome = WriteOutcome::NotStarted;
         self.inner
             .phase
@@ -163,6 +211,9 @@ impl Episode {
             .progress
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        if p.settlement_failed {
+            return;
+        }
         p.outcome = outcome;
         self.inner.phase.store(outcome as u8, Ordering::SeqCst);
         p.code = code;
@@ -188,6 +239,9 @@ impl Episode {
             .progress
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        if p.settlement_failed {
+            return;
+        }
         if p.since.take().is_some() {
             self.inner.state.retry_finished(&self.inner.active);
         }
@@ -218,14 +272,14 @@ impl Episode {
         }
         Ok(())
     }
-    /// Count one SQL failure, not every conversion/observation of that failure.
-    pub(super) fn failed(&self, code: RetryCode, now: Instant) -> Result<Duration> {
+    /// Hold the lanes and start the episode clock, without recording a SQL
+    /// failure, taking a backoff step or granting permission to rebuild.
+    pub(super) fn register(&self, now: Instant) {
         let mut p = self
             .inner
             .progress
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        p.code = Some(code);
         if p.since.is_none() {
             p.since = Some(now);
             self.inner.state.retry_started(
@@ -235,6 +289,16 @@ impl Episode {
                 self.inner.phase.clone(),
             );
         }
+    }
+    /// Count one SQL failure, not every conversion/observation of that failure.
+    pub(super) fn failed(&self, code: RetryCode, now: Instant) -> Result<Duration> {
+        self.register(now);
+        let mut p = self
+            .inner
+            .progress
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        p.code = Some(code);
         if self.inner.state.retry_failure(code) {
             self.inner
                 .state
@@ -292,6 +356,143 @@ impl Episode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn settlement_failure_restores_a_registration_retired_before_receipt() {
+        let state = FailureState::new();
+        let start = Instant::now();
+        let episode = Episode::new(state.clone(), Some(start + Duration::from_millis(200)));
+        episode.failed(RetryCode::Full, start).unwrap();
+        episode.outcome(WriteOutcome::NotStarted, None);
+        state.check_retry_timeout(start + Duration::from_millis(200));
+        assert!(!state.claims_suppressed());
+        episode.settlement_failed();
+        episode.finish();
+        drop(episode);
+        state.check_retry_timeout(start + Duration::from_secs(61));
+        assert!(
+            state.claims_suppressed(),
+            "lost admitted receipt must restore its hold"
+        );
+        assert_eq!(
+            state.failure().unwrap().causes[0].1,
+            FatalCause::SettlementFailed
+        );
+    }
+
+    #[test]
+    fn settlement_failure_retains_retry_budget_without_granting_credit() {
+        for prior_retry in [false, true] {
+            let state = FailureState::new();
+            let start = Instant::now();
+            let episode = Episode::new(state.clone(), Some(start));
+            if prior_retry {
+                episode.failed(RetryCode::Full, start).unwrap();
+            }
+            assert!(!state.retry_failure(RetryCode::Io));
+            episode.settlement_failed();
+            episode.settlement_failed();
+            {
+                let p = episode.inner.progress.lock().unwrap();
+                assert_eq!(p.code, prior_retry.then_some(RetryCode::Full));
+                assert_eq!(
+                    p.delay,
+                    Duration::from_millis(if prior_retry { 100 } else { 50 })
+                );
+                assert_eq!(
+                    p.pending_delay,
+                    prior_retry.then_some(Duration::from_millis(50))
+                );
+                if prior_retry {
+                    assert_eq!(p.since, Some(start));
+                }
+            }
+            // The helper neither counts another IOERR nor erases the previous one.
+            assert!(state.retry_failure(RetryCode::Io));
+            assert_eq!(
+                state.failure().unwrap().causes[0].1,
+                FatalCause::SettlementFailed
+            );
+            episode.finish();
+            drop(episode);
+            state.check_retry_timeout(start + Duration::from_secs(61));
+            assert!(state.claims_suppressed());
+        }
+    }
+
+    #[test]
+    fn unknown_registration_grants_no_retry_credit_or_ioerr_change() {
+        for prior_ioerr in [false, true] {
+            let state = FailureState::new();
+            let now = Instant::now();
+            if prior_ioerr {
+                assert!(!state.retry_failure(RetryCode::Io));
+            }
+            let episode = Episode::new(state.clone(), None);
+            episode.outcome(WriteOutcome::Unknown, None);
+            episode.register(now);
+            episode.register(now + Duration::from_secs(10));
+            assert!(state.claims_suppressed());
+            assert_eq!(episode.snapshot().1, None);
+            {
+                let p = episode.inner.progress.lock().unwrap();
+                assert_eq!(p.since, Some(now));
+                assert_eq!(p.delay, Duration::from_millis(50));
+                assert_eq!(p.pending_delay, None);
+            }
+            // Registration neither adds an IOERR nor erases the preceding one.
+            assert_eq!(state.retry_failure(RetryCode::Io), prior_ioerr);
+            episode.finish();
+            episode.finish();
+            assert!(!state.claims_suppressed());
+        }
+    }
+
+    #[test]
+    fn codeless_unknown_registration_keeps_its_clock_past_the_deadline() {
+        let state = FailureState::new();
+        let now = Instant::now();
+        let episode = Episode::new(state.clone(), Some(now + Duration::from_millis(200)));
+        episode.outcome(WriteOutcome::Unknown, None);
+        episode.register(now);
+        state.check_retry_timeout(now + Duration::from_secs(59));
+        assert!(state.claims_suppressed());
+        assert!(state.failure().is_none());
+        // A repeated registration may not renew the existing episode budget.
+        episode.register(now + Duration::from_secs(59));
+        state.check_retry_timeout(now + Duration::from_secs(60));
+        assert_eq!(
+            state.failure().unwrap().causes[0].1,
+            FatalCause::RetryWithoutCommit
+        );
+        drop(episode);
+        assert!(!state.claims_suppressed());
+    }
+
+    #[test]
+    fn registration_preserves_a_prior_retry_budget_and_backoff() {
+        let state = FailureState::new();
+        let now = Instant::now();
+        let episode = Episode::new(state.clone(), None);
+        assert_eq!(
+            episode.failed(RetryCode::Full, now).unwrap(),
+            Duration::from_millis(50)
+        );
+        episode.outcome(WriteOutcome::Unknown, Some(RetryCode::Full));
+        episode.register(now + Duration::from_secs(59));
+        {
+            let p = episode.inner.progress.lock().unwrap();
+            assert_eq!(p.since, Some(now));
+            assert_eq!(p.code, Some(RetryCode::Full));
+            assert_eq!(p.delay, Duration::from_millis(100));
+            assert_eq!(p.pending_delay, Some(Duration::from_millis(50)));
+        }
+        state.check_retry_timeout(now + Duration::from_secs(60));
+        assert_eq!(
+            state.failure().unwrap().causes[0].1,
+            FatalCause::RetryWithoutCommit
+        );
+    }
+
     #[test]
     fn backoff_caps_and_sixty_second_episode_excludes_idle_time() {
         let now = Instant::now();

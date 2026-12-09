@@ -376,6 +376,16 @@ impl Storage for FileStorage {
         Ok(Box::new(session))
     }
 
+    async fn write_daemon_owned(
+        &self,
+        caller: Caller,
+        lane: Lane,
+        work: WriteWork,
+        _evidence: Arc<dyn orch_core::store::CommitEvidence>,
+    ) -> Result<()> {
+        self.write(caller, lane, work).await
+    }
+
     async fn write(&self, caller: Caller, _lane: Lane, work: WriteWork) -> Result<()> {
         let dir = self.project_dir(&caller.project);
         let root = self.root.clone();
