@@ -166,7 +166,10 @@ fn production_write_reopen_replay_and_removal_use_only_the_hash_names() {
         );
         assert_eq!(
             data.open_dir("spool").unwrap().list().unwrap(),
-            [std::ffi::OsString::from("finish")]
+            [
+                std::ffi::OsString::from("error-blobs"),
+                std::ffi::OsString::from("finish")
+            ]
         );
         assert_eq!(
             data.open_dir("blobs").unwrap().list().unwrap(),
@@ -352,7 +355,7 @@ fn oversized_records_and_nonterminal_statuses_are_refused_before_any_file_is_cre
 }
 
 #[test]
-fn an_oversized_file_is_discarded_without_applying_a_prefix() {
+fn a_supported_oversized_file_is_discarded_without_applying_a_prefix() {
     let (_temp, data) = fixture();
     use std::io::Write;
     data.open_dir("spool")
@@ -361,13 +364,40 @@ fn an_oversized_file_is_discarded_without_applying_a_prefix() {
         .unwrap()
         .create_file("a".repeat(64))
         .unwrap()
-        .write_all(&vec![b'x'; 128 * 1024 + 1])
+        .write_all(format!("{{\"version\":1,\"damage\":\"{}", "x".repeat(128 * 1024)).as_bytes())
         .unwrap();
     let report = FinishSpool::open(&data)
         .unwrap()
         .replay(|_| -> Result<_, std::io::Error> { panic!("oversized file applied") })
         .unwrap();
     assert_eq!(report.discarded, 1);
+}
+
+#[test]
+fn an_oversized_file_without_a_determined_version_is_retained() {
+    use std::io::Write;
+    let (temp, data) = fixture();
+    let bytes = vec![b'x'; 128 * 1024 + 1];
+    let name = "a".repeat(64);
+    data.open_dir("spool")
+        .unwrap()
+        .open_dir("finish")
+        .unwrap()
+        .create_file(&name)
+        .unwrap()
+        .write_all(&bytes)
+        .unwrap();
+    let spool = FinishSpool::open(&data).unwrap();
+    assert!(spool.select().is_err());
+    assert!(
+        spool
+            .replay(|_| -> Result<_, std::io::Error> { panic!("indeterminate file applied") })
+            .is_err()
+    );
+    assert_eq!(
+        std::fs::read(temp.path().join("data/spool/finish").join(name)).unwrap(),
+        bytes
+    );
 }
 
 #[test]
@@ -562,4 +592,168 @@ fn replay_preserves_null_and_zero_usage_model_and_cli_version() {
             Ok::<_, std::io::Error>(ReplayDisposition::Committed)
         })
         .unwrap();
+}
+
+fn checked_record(project: &str, run: &str) -> orch_infra::data_dir::spool::FinishRecordV2 {
+    use orch_infra::data_dir::spool::{
+        FinishPolicy, FinishRecordV2, FinishUsage, RetryObservation,
+    };
+    FinishRecordV2 {
+        project: project.into(),
+        run: run.into(),
+        task: "synthetic-task".into(),
+        agent: "synthetic-agent".into(),
+        lineage: "synthetic-lineage".into(),
+        epoch: 9,
+        status: orch_domain::RunStatus::Failed,
+        finished_at: "2026-11-29T00:00:00.000Z".into(),
+        result: Some("independent summary".into()),
+        error: None,
+        error_kind: Some(orch_domain::AdapterErrorKind::ProcessCrash),
+        tokens: Some(orch_domain::TokenUsage::default()),
+        usage: FinishUsage {
+            tokens_output: Some(0),
+            tokens_cache_read: Some(17),
+            model: Some(String::new()),
+            adapter_version: Some("synthetic-cli".into()),
+            ..Default::default()
+        },
+        last_event_number: Some(7),
+        event_gaps: vec![(2, 3)],
+        policy: FinishPolicy {
+            attempt: 1,
+            max_attempts: 3,
+            task_autonomous: false,
+            remote_controlled: false,
+            approval_policy: None,
+            completion_override: None,
+            local_accounting: true,
+            runtime_ms: 97,
+            remove_workspace: true,
+            now_ms: 1_796_000_000_000,
+            retry: Some(RetryObservation {
+                next_attempt: 2,
+                base_delay_ms: 100,
+                max_delay_ms: 500,
+                sampled_delay_ms: 123,
+                due_at_ms: 1_796_000_000_123,
+            }),
+        },
+    }
+}
+
+#[test]
+fn checked_v2_seven_ids_reopen_and_preserve_independent_outcomes_and_canary() {
+    use orch_infra::data_dir::spool::StoredFinish;
+    for (project, run) in A4_VECTORS {
+        let (temp, data) = fixture();
+        let canary = temp.path().join("outside-canary");
+        let before = canary_metadata(&std::fs::metadata(&canary).unwrap());
+        let mut previous = None;
+        for error in ["first full error\0é", "second full error\0é"] {
+            let spool = FinishSpool::open(&data).unwrap();
+            let mut f = checked_record(project, run);
+            f.error = Some(spool.write_error(error).unwrap());
+            assert_ne!(previous.as_ref(), Some(&f));
+            spool.write_checked(&f).unwrap();
+            spool.write_checked(&f).unwrap();
+            drop(spool);
+            let spool = FinishSpool::open(&data).unwrap();
+            let pass = spool.traverse(&Default::default()).unwrap();
+            assert!(pass.exhausted());
+            assert_eq!(pass.pending, 1);
+            let selected = pass.entry.unwrap().unwrap();
+            assert_eq!(
+                spool.select_exact(&f).unwrap().unwrap().finish(),
+                selected.finish()
+            );
+            let StoredFinish::V2(found) = selected.finish() else {
+                panic!("v2 not recovered")
+            };
+            assert_eq!(found.as_ref(), &f);
+            assert_eq!(
+                spool.read_error(found.error.as_ref().unwrap()).unwrap(),
+                error
+            );
+            assert_eq!(found.result.as_deref(), Some("independent summary"));
+            assert_eq!(found.usage.tokens_input, None);
+            assert_eq!(found.usage.tokens_output, Some(0));
+            assert_eq!(found.usage.model.as_deref(), Some(""));
+            assert_eq!(found.policy.retry.as_ref().unwrap().sampled_delay_ms, 123);
+            spool.acknowledge(&selected).unwrap();
+            spool.acknowledge(&selected).unwrap();
+            assert!(spool.select_exact(&f).unwrap().is_none());
+            // Retirement never drops the blob pin in this version.
+            assert_eq!(spool.read_error(f.error.as_ref().unwrap()).unwrap(), error);
+            previous = Some(f);
+        }
+        assert_eq!(
+            before,
+            canary_metadata(&std::fs::metadata(&canary).unwrap())
+        );
+        assert_eq!(std::fs::read(canary).unwrap(), b"unchanged");
+    }
+}
+
+#[test]
+fn full_error_can_exceed_the_blob_adapters_object_ceiling() {
+    use orch_infra::blob::MAX_BLOB_BYTES;
+    let (_temp, data) = fixture();
+    let spool = FinishSpool::open(&data).unwrap();
+    let text = "é".repeat(MAX_BLOB_BYTES as usize / 2 + 1);
+    let mut f = checked_record("project", "large-error");
+    f.error = Some(spool.write_error(&text).unwrap());
+    spool.write_checked(&f).unwrap();
+    let selected = spool.select().unwrap().selected.unwrap();
+    assert_eq!(spool.read_error(f.error.as_ref().unwrap()).unwrap(), text);
+    spool.acknowledge(&selected).unwrap();
+}
+
+#[test]
+fn checked_selection_preserves_unknown_names_and_refuses_replaced_links() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let (temp, data) = fixture();
+    let spool = FinishSpool::open(&data).unwrap();
+    let f = checked_record("project", "run");
+    spool.write_checked(&f).unwrap();
+    let dir = temp.path().join("data/spool/finish");
+    std::fs::write(dir.join("unrecognized"), b"untouched").unwrap();
+    let checked = spool.select().unwrap();
+    assert_eq!(
+        checked.unrecognized,
+        [std::ffi::OsString::from("unrecognized")]
+    );
+    let selected = checked.selected.unwrap();
+    let path = dir.join(finish_file_name(&f.project, &f.run));
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        std::fs::metadata(temp.path().join("data/spool/error-blobs"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    let canary = temp.path().join("outside-canary");
+    std::fs::remove_file(&path).unwrap();
+    symlink(&canary, &path).unwrap();
+    let before = canary_metadata(&std::fs::metadata(&canary).unwrap());
+    assert!(spool.select().is_err());
+    let pass = spool.traverse(&Default::default()).unwrap();
+    assert_eq!(pass.pending, 1);
+    assert!(pass.entry.unwrap().is_err());
+    assert!(spool.select_exact(&f).is_err());
+    assert!(spool.acknowledge(&selected).is_err());
+    assert!(spool.write_checked(&f).is_err());
+    assert_eq!(
+        before,
+        canary_metadata(&std::fs::metadata(&canary).unwrap())
+    );
+    assert_eq!(
+        std::fs::read(dir.join("unrecognized")).unwrap(),
+        b"untouched"
+    );
 }

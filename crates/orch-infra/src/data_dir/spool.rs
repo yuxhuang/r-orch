@@ -20,7 +20,13 @@ use sha2::{Digest, Sha256};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+mod checked;
+pub use checked::{
+    CheckedFinish, ErrorBlob, FinishPolicy, FinishRecordV2, FinishTraversal, RetryObservation,
+    SelectedFinish, StoredFinish, TraversalStep,
+};
 
 pub const MAX_FINISH_BYTES: usize = 128 * 1024;
 
@@ -130,6 +136,12 @@ pub enum SpoolError {
     TooLarge,
     #[error("a different or damaged finish already occupies this name")]
     Conflict,
+    #[error("unsupported finish spool version; use a compatible recovery reader before admission")]
+    UnsupportedVersion,
+    #[error("finish requires checked recovery; retain it and suppress admission")]
+    RecoveryRequired,
+    #[error("finish referenced text is missing or invalid; restore it before admission")]
+    InvalidBlob,
     #[error("finish spool unavailable")]
     Unavailable,
 }
@@ -178,8 +190,9 @@ impl Hooks for Direct {
 #[derive(Debug)]
 pub struct FinishSpool {
     finish: ConfinedDir,
+    errors: ConfinedDir,
     temporary: ConfinedDir,
-    serial: Mutex<()>,
+    serial: Mutex<Arc<()>>,
     hooks: Box<dyn Hooks>,
 }
 
@@ -196,7 +209,9 @@ pub struct ReplayReport {
 pub enum ReplayDisposition {
     /// R36 applied, or reconciliation proved that the finish already committed.
     Committed,
-    /// No unfinished run exists, or its lineage differs. No row was changed.
+    /// Authoritative reconciliation permits retirement without a row change.
+    /// Earlier-lineage retirement requires the accepted restore-closure proof;
+    /// mere absence, cancellation or lineage inequality is not that proof.
     Discard,
 }
 
@@ -290,6 +305,9 @@ impl FinishSpool {
     pub fn open(root: &ConfinedDir) -> Result<Self, SpoolError> {
         let spool = root.open_dir("spool")?;
         let finish = spool.open_dir("finish")?;
+        let errors = spool.ensure_dir("error-blobs")?;
+        errors.ensure_dir("objects")?.sync()?;
+        errors.sync()?;
         let blobs = root.open_dir("blobs")?;
         let temporary = blobs.open_dir("tmp")?;
         // DataDir may have just created these ancestors. Sync their child
@@ -299,17 +317,26 @@ impl FinishSpool {
         root.sync()?;
         Ok(Self {
             finish,
+            errors,
             temporary,
-            serial: Mutex::new(()),
+            serial: Mutex::new(Arc::new(())),
             hooks: Box::new(Direct),
         })
+    }
+
+    // A cursor keeps its Arc alive, so a later generation cannot reuse its
+    // identity. Invalidate before any attempted mutation, including partial I/O.
+    fn lock_mutation(&self) -> Result<MutexGuard<'_, Arc<()>>, SpoolError> {
+        let mut guard = self.serial.lock().map_err(|_| SpoolError::Unavailable)?;
+        *guard = Arc::new(());
+        Ok(guard)
     }
 
     /// Atomic publication: exclusive 0600 scratch, write, fsync, rename, fsync
     /// both directories. Failure is never acknowledged as a safe finish, even
     /// when the rename happened. An equal retry resyncs the published record.
     pub fn write(&self, finish: &FinishRecord) -> Result<(), SpoolError> {
-        let _guard = self.serial.lock().map_err(|_| SpoolError::Unavailable)?;
+        let _guard = self.lock_mutation()?;
         let bytes = encode(finish)?;
         let name = finish_file_name(&finish.project, &finish.run);
         match self.read(&name) {
@@ -360,7 +387,7 @@ impl FinishSpool {
     /// Compare the full record so a stale receipt cannot remove another finish.
     /// Idempotent, including syncing a previous removal whose sync failed.
     pub fn remove_committed(&self, finish: &FinishRecord) -> Result<(), SpoolError> {
-        let _guard = self.serial.lock().map_err(|_| SpoolError::Unavailable)?;
+        let _guard = self.lock_mutation()?;
         let name = finish_file_name(&finish.project, &finish.run);
         match self.read(&name) {
             Ok((_, Some(existing))) if existing == *finish => self.remove(&name),
@@ -380,7 +407,7 @@ impl FinishSpool {
         &self,
         mut apply: impl FnMut(&FinishRecord) -> Result<ReplayDisposition, E>,
     ) -> Result<ReplayReport, ReplayError<E>> {
-        let _guard = self.serial.lock().map_err(|_| SpoolError::Unavailable)?;
+        let _guard = self.lock_mutation()?;
         let mut report = ReplayReport::default();
         for name in self.finish.list().map_err(SpoolError::from)? {
             let Some(hash) = name.to_str().filter(|s| s.parse::<BlobHash>().is_ok()) else {
@@ -403,9 +430,6 @@ impl FinishSpool {
 
     fn read(&self, name: &str) -> Result<(File, Option<FinishRecord>), SpoolError> {
         let mut file = self.finish.open_file(name, FileAccess::Untrusted)?;
-        if file.metadata()?.len() > MAX_FINISH_BYTES as u64 {
-            return Ok((file, None));
-        }
         let mut bytes = Vec::new();
         bytes
             .try_reserve_exact(MAX_FINISH_BYTES + 1)
@@ -414,7 +438,17 @@ impl FinishSpool {
             .take(MAX_FINISH_BYTES as u64 + 1)
             .read_to_end(&mut bytes)?;
         if bytes.len() > MAX_FINISH_BYTES {
-            return Ok((file, None));
+            return match checked::oversized_version(&bytes)? {
+                1 => Ok((file, None)),
+                _ => Err(SpoolError::RecoveryRequired),
+            };
+        }
+        // Dispatch before the legacy decoder. Older entry points must never
+        // classify a newer record as damage and delete it.
+        match checked::version(&bytes)? {
+            Some(1) | None => {}
+            Some(2) => return Err(SpoolError::RecoveryRequired),
+            Some(_) => return Err(SpoolError::UnsupportedVersion),
         }
         let Ok(envelope) = serde_json::from_slice::<Envelope>(&bytes) else {
             return Ok((file, None));
@@ -477,6 +511,22 @@ mod tests {
             .unwrap();
         root.create_dir("blobs").unwrap().create_dir("tmp").unwrap();
         (temp, root)
+    }
+
+    // Both v1 and v2 kill/reopen fixtures use this one reviewed test-only
+    // constructor. No production spawn capability or exception is added.
+    pub(super) fn crash_command(root: &std::path::Path) -> std::process::Command {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .env_clear()
+            .env("HOME", root)
+            .env("TMPDIR", root)
+            .env(
+                "ORCHESTRY_GLOBAL_CONFIG_PATH",
+                root.join("global/global.yml"),
+            )
+            .env("ORCH_DATA_HOME", root.join("daemons"));
+        command
     }
 
     #[derive(Debug)]
@@ -631,7 +681,7 @@ mod tests {
         for (index, step) in PUBLICATION.iter().enumerate() {
             for after in [false, true] {
                 let (temp, root) = fixture();
-                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                let output = crash_command(temp.path())
                     .args([
                         "--exact",
                         "data_dir::spool::tests::spool_crash_child",
