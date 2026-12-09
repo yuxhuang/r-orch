@@ -17,6 +17,15 @@ fn capture_wake_test(name: &str) -> bool {
     crate::test_output::capture_test_output(name)
 }
 
+/// Wall-clock allowance for the observer to see a tick that the paused clock
+/// has already released. The wake itself is exact (the tests advance the paused
+/// clock by the debounce), but the tick that follows does real filesystem and
+/// blocking-pool work. On a saturated host that takes seconds, so this budget
+/// is only a hang guard. Keep it below the 60 s limit that
+/// `capture_test_output` gives the whole test, so a true miss fails here with
+/// this message rather than as a killed child.
+const TICK_OBSERVER_BUDGET: Duration = Duration::from_secs(45);
+
 struct Rig {
     _temp: tempfile::TempDir,
     handler: ServiceHandler,
@@ -121,13 +130,21 @@ impl Rig {
         count
     }
     async fn wait_ticks(&mut self, n: usize) {
-        let end = std::time::Instant::now() + Duration::from_secs(5);
+        let end = std::time::Instant::now() + TICK_OBSERVER_BUDGET;
         let mut count = 0;
         while count < n && std::time::Instant::now() < end {
             count += self.ticks();
             tokio::task::yield_now().await;
         }
-        assert_eq!(count, n, "wake ticks before the periodic deadline");
+        // A wake that was never serviced leaves its deadline armed. A cleared
+        // deadline means the loop took the wake and the tick is still running.
+        assert_eq!(
+            count,
+            n,
+            "wake ticks before the periodic deadline (observer budget {TICK_OBSERVER_BUDGET:?} \
+             elapsed; wake still armed: {})",
+            self.handler.wake.deadline().is_some()
+        );
     }
 }
 async fn settle() {
