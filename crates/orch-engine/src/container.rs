@@ -11,6 +11,7 @@
 //! constructs what it needs (ARCHITECTURE §7).
 
 pub mod commit;
+pub(crate) mod finish_spool;
 pub mod operation;
 mod tracked;
 pub use operation::{OperationBoundary, OperationOutcome};
@@ -40,6 +41,8 @@ use orch_core::template::TemplateEngine;
 use orch_core::workspace::WorkspaceManager;
 use orch_domain::{GlobalConfig, OrchestratorConfig, OrchestratorEvent};
 use orch_infra::adapters::registry::build_registry_with_clock_spawn_domain_and_prompt_directory;
+use orch_infra::blob::BlobHash as finish_spool_blob_hash;
+use orch_infra::data_dir as finish_spool_infra;
 use orch_infra::process::gate::SpawnDomain;
 use orch_infra::storage::{
     FileAgentStore, FileConfigStore, FileContextStore, FileGlobalConfigStore, FileGoalStore,

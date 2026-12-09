@@ -1,0 +1,464 @@
+use super::*;
+use crate::container::diagnostic_fixture::Fixture;
+use crate::container::finish_spool::port::{FinishPolicy, RetryObservation};
+use orch_core::{
+    RunUsage,
+    store::{leases::ClaimedRunOutcome, *},
+};
+use orch_domain::{RunStatus, TaskStatus};
+fn caller() -> Caller {
+    Caller {
+        project: "p".into(),
+        principal: Principal::Owner {
+            identity: "daemon".into(),
+        },
+    }
+}
+pub(super) async fn seed(storage: &dyn Storage) -> FinishRecord {
+    seed_named(storage, "p", "run").await
+}
+pub(super) async fn seed_named(storage: &dyn Storage, project: &str, run_id: &str) -> FinishRecord {
+    let mut c = caller();
+    c.project = project.into();
+    let project = project.to_owned();
+    let run_id = run_id.to_owned();
+    storage
+        .transaction(c, Lane::Entities, move |u| {
+            let mut task = orch_core::test_support::make_task();
+            task.id = "task".into();
+            task.status = TaskStatus::InProgress;
+            task.assignee = Some("agent".into());
+            task.attempts = 1;
+            task.max_attempts = 3;
+            u.create(Entity::Task(Box::new(task)))?;
+            let mut agent = orch_core::test_support::make_agent();
+            agent.id = "agent".into();
+            agent.status = orch_domain::AgentStatus::Running;
+            agent.current_task = Some("task".into());
+            u.create(Entity::Agent(Box::new(agent)))?;
+            let mut run = orch_core::test_support::make_run();
+            run.id = run_id.clone();
+            run.task_id = "task".into();
+            run.agent_id = "agent".into();
+            run.attempt = 1;
+            run.status = RunStatus::Running;
+            let ClaimedRunOutcome::Granted { lease, .. } = u.allocate_claimed_run(run, 0)? else {
+                panic!()
+            };
+            Ok(FinishRecord {
+                project: project.clone(),
+                run: run_id.clone(),
+                task: "task".into(),
+                agent: "agent".into(),
+                lineage: lease.lineage,
+                epoch: lease.epoch,
+                outcome: RunOutcome {
+                    status: RunStatus::Failed,
+                    finished_at: "2026-01-01T00:00:01.000Z".into(),
+                    error: Some("é".repeat(70000)),
+                    error_kind: Some(orch_domain::AdapterErrorKind::Unknown),
+                    tokens: Some(orch_domain::create_token_usage(3, 2, None)),
+                },
+                result: Some("independent summary".into()),
+                usage: RunUsage {
+                    tokens_input: Some(0),
+                    tokens_output: None,
+                    tokens_reasoning: Some(7),
+                    tokens_cache_read: None,
+                    tokens_cache_write: Some(2),
+                    model: Some(String::new()),
+                    adapter_version: Some("synthetic1".into()),
+                },
+                last_event_number: None,
+                event_gaps: vec![],
+                policy: FinishPolicy {
+                    attempt: 1,
+                    max_attempts: 3,
+                    task_autonomous: false,
+                    remote_controlled: false,
+                    approval_policy: None,
+                    completion_override: None,
+                    local_accounting: true,
+                    runtime_ms: 13,
+                    remove_workspace: false,
+                    now_ms: 1000,
+                    retry: Some(RetryObservation {
+                        next_attempt: 2,
+                        base_delay_ms: 20,
+                        max_delay_ms: 100,
+                        sampled_delay_ms: 20,
+                        due_at_ms: 1020,
+                    }),
+                },
+            })
+        })
+        .await
+        .unwrap()
+}
+#[tokio::test]
+async fn real_finish_preserves_whole_error_nullable_usage_and_first_retry_on_three_adapters() {
+    for kind in ["memory", "file", "sqlite"] {
+        let f = Fixture::new(kind).await;
+        let s = f.storage.as_ref();
+        let r = seed(s).await;
+        let out = finish_once(s, caller(), r.clone()).await.unwrap();
+        assert!(matches!(out, FinishOutcome::Finished(_)));
+        let view = s.read(caller()).await.unwrap();
+        let Entity::Run(run) = view
+            .get(EntityKind::Run, "run")
+            .await
+            .unwrap()
+            .unwrap()
+            .entity
+        else {
+            panic!()
+        };
+        assert_eq!(run.error, r.outcome.error);
+        assert_eq!(run.tokens, r.outcome.tokens);
+        assert_eq!(
+            view.read_run_usage("run").await.unwrap(),
+            Some(r.usage.clone())
+        );
+        assert!(view.read_lease("task").await.unwrap().is_none());
+        let retry = view.read_retry("task").await.unwrap().unwrap();
+        assert_eq!(retry.error, r.outcome.error.clone().unwrap());
+        assert_eq!(retry.due_at, 1020);
+        assert_eq!(retry.attempt, 2);
+        let totals = view.read_totals().await.unwrap();
+        assert_eq!(totals.runs, 1);
+        assert_eq!(totals.tokens_input, Some(0));
+        assert_eq!(totals.tokens_output, None);
+        drop(view);
+        assert!(matches!(
+            finish_once(s, caller(), r).await.unwrap(),
+            FinishOutcome::RunOnly {
+                wrote: RunOnlyWrite::Nothing,
+                ..
+            }
+        ));
+        let view = s.read(caller()).await.unwrap();
+        assert_eq!(view.read_totals().await.unwrap(), totals);
+        assert_eq!(view.read_retry("task").await.unwrap(), Some(retry));
+        if let Some(sql) = &f.sqlite {
+            sql.close().await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn shared_closure_cancels_owned_rows_without_inventing_usage_or_totals() {
+    for kind in ["memory", "file", "sqlite"] {
+        let f = Fixture::new(kind).await;
+        let s = f.storage.as_ref();
+        let r = seed(s).await;
+        close_ended(s, caller(), r.clone()).await.unwrap();
+        let v = s.read(caller()).await.unwrap();
+        let Entity::Run(run) = v.get(EntityKind::Run, "run").await.unwrap().unwrap().entity else {
+            panic!()
+        };
+        assert_eq!(run.status, RunStatus::Cancelled);
+        let Entity::Task(task) = v
+            .get(EntityKind::Task, "task")
+            .await
+            .unwrap()
+            .unwrap()
+            .entity
+        else {
+            panic!()
+        };
+        assert_eq!(task.status, TaskStatus::Cancelled);
+        let Entity::Agent(agent) = v
+            .get(EntityKind::Agent, "agent")
+            .await
+            .unwrap()
+            .unwrap()
+            .entity
+        else {
+            panic!()
+        };
+        assert_eq!(agent.status, orch_domain::AgentStatus::Idle);
+        assert_eq!(agent.current_task, None);
+        assert!(v.read_lease("task").await.unwrap().is_none());
+        assert!(v.read_retry("task").await.unwrap().is_none());
+        assert_eq!(v.read_totals().await.unwrap(), ProjectTotals::default());
+        assert_eq!(
+            v.read_run_usage("run").await.unwrap(),
+            Some(RunUsage::default())
+        );
+        drop(v);
+        close_ended(s, caller(), r).await.unwrap();
+        if let Some(sql) = &f.sqlite {
+            sql.close().await.unwrap();
+        }
+    }
+}
+#[tokio::test]
+async fn closure_preserves_reassigned_task_agent_and_newer_lease() {
+    for current_task in [None, Some("other")] {
+        let f = Fixture::new("memory").await;
+        let s = f.storage.as_ref();
+        let r = seed(s).await;
+        let owned = current_task.map(str::to_owned);
+        s.transaction(caller(), Lane::Entities, move |u| {
+            let row = u.get(EntityKind::Agent, "agent")?.unwrap();
+            let Entity::Agent(mut agent) = row.entity else {
+                panic!()
+            };
+            agent.current_task = owned;
+            u.update(Entity::Agent(agent), row.revision)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        close_ended(s, caller(), r).await.unwrap();
+        let v = s.read(caller()).await.unwrap();
+        let Entity::Task(task) = v
+            .get(EntityKind::Task, "task")
+            .await
+            .unwrap()
+            .unwrap()
+            .entity
+        else {
+            panic!()
+        };
+        assert_eq!(task.status, TaskStatus::InProgress);
+        let Entity::Agent(agent) = v
+            .get(EntityKind::Agent, "agent")
+            .await
+            .unwrap()
+            .unwrap()
+            .entity
+        else {
+            panic!()
+        };
+        assert_eq!(agent.current_task.as_deref(), current_task);
+        assert_eq!(agent.status, orch_domain::AgentStatus::Running);
+    }
+}
+
+#[tokio::test]
+async fn stale_epoch_changes_only_original_run_and_nullable_usage_on_three_adapters() {
+    for kind in ["memory", "file", "sqlite"] {
+        let f = Fixture::new(kind).await;
+        let s = f.storage.as_ref();
+        let r = seed(s).await;
+        let old = r.clone();
+        s.transaction(caller(), Lane::Claims, move |u| {
+            u.release_lease(&old.task, &old.lineage, old.epoch)?;
+            u.claim_lease(
+                &leases::NewLease {
+                    task: old.task,
+                    agent: old.agent,
+                    run: "newer".into(),
+                },
+                0,
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let v = s.read(caller()).await.unwrap();
+        let task = v.get(EntityKind::Task, "task").await.unwrap();
+        let agent = v.get(EntityKind::Agent, "agent").await.unwrap();
+        let lease = v.read_lease("task").await.unwrap();
+        drop(v);
+        assert!(matches!(
+            finish_once(s, caller(), r.clone()).await.unwrap(),
+            FinishOutcome::RunOnly {
+                wrote: RunOnlyWrite::Outcome,
+                ..
+            }
+        ));
+        let v = s.read(caller()).await.unwrap();
+        assert_eq!(v.get(EntityKind::Task, "task").await.unwrap(), task);
+        assert_eq!(v.get(EntityKind::Agent, "agent").await.unwrap(), agent);
+        assert_eq!(v.read_lease("task").await.unwrap(), lease);
+        assert_eq!(v.read_totals().await.unwrap(), ProjectTotals::default());
+        assert_eq!(v.read_retry("task").await.unwrap(), None);
+        assert_eq!(v.read_run_result("run").await.unwrap(), None);
+        assert_eq!(v.read_run_usage("run").await.unwrap(), Some(r.usage));
+        if let Some(sql) = &f.sqlite {
+            sql.close().await.unwrap();
+        }
+    }
+}
+#[tokio::test]
+async fn earlier_lineage_refusal_changes_nothing_after_restore() {
+    let s = orch_core::store::fake::FakeStorage::default();
+    let r = seed(&s).await;
+    s.restore_to_lineage("restored").await;
+    let v = s.read(caller()).await.unwrap();
+    let run = v.get(EntityKind::Run, "run").await.unwrap();
+    let task = v.get(EntityKind::Task, "task").await.unwrap();
+    let agent = v.get(EntityKind::Agent, "agent").await.unwrap();
+    drop(v);
+    assert!(matches!(
+        finish_once(&s, caller(), r).await.unwrap(),
+        FinishOutcome::Refused(FinishRefusal::EarlierLineage)
+    ));
+    let v = s.read(caller()).await.unwrap();
+    assert_eq!(v.get(EntityKind::Run, "run").await.unwrap(), run);
+    assert_eq!(v.get(EntityKind::Task, "task").await.unwrap(), task);
+    assert_eq!(v.get(EntityKind::Agent, "agent").await.unwrap(), agent);
+    assert_eq!(v.read_totals().await.unwrap(), ProjectTotals::default());
+    assert_eq!(
+        v.read_run_usage("run").await.unwrap(),
+        Some(RunUsage::default())
+    );
+}
+#[tokio::test]
+async fn counter_exhaustion_preserves_the_entire_unfinished_claim() {
+    for kind in ["memory", "file", "sqlite"] {
+        let f = Fixture::new(kind).await;
+        let s = f.storage.as_ref();
+        let mut r = seed(s).await;
+        let v = s.read(caller()).await.unwrap();
+        let run = v.get(EntityKind::Run, "run").await.unwrap();
+        let task = v.get(EntityKind::Task, "task").await.unwrap();
+        let agent = v.get(EntityKind::Agent, "agent").await.unwrap();
+        let lease = v.read_lease("task").await.unwrap();
+        drop(v);
+        r.policy.runtime_ms = u64::MAX;
+        assert!(matches!(
+            finish_once(s, caller(), r).await,
+            Err(StoreError::CounterExhausted)
+        ));
+        let v = s.read(caller()).await.unwrap();
+        assert_eq!(v.get(EntityKind::Run, "run").await.unwrap(), run);
+        assert_eq!(v.get(EntityKind::Task, "task").await.unwrap(), task);
+        assert_eq!(v.get(EntityKind::Agent, "agent").await.unwrap(), agent);
+        assert_eq!(v.read_lease("task").await.unwrap(), lease);
+        assert_eq!(
+            v.read_run_usage("run").await.unwrap(),
+            Some(RunUsage::default())
+        );
+        assert_eq!(v.read_run_result("run").await.unwrap(), None);
+        assert_eq!(v.read_totals().await.unwrap(), ProjectTotals::default());
+        if let Some(sql) = &f.sqlite {
+            sql.close().await.unwrap();
+        }
+    }
+}
+#[tokio::test]
+async fn already_finished_claim_releases_only_its_lease() {
+    for kind in ["memory", "file", "sqlite"] {
+        let f = Fixture::new(kind).await;
+        let s = f.storage.as_ref();
+        let mut r = seed(s).await;
+        r.usage = RunUsage::default();
+        s.transaction(caller(), Lane::Entities, |u| {
+            let row = u.get(EntityKind::Run, "run")?.unwrap();
+            let Entity::Run(mut run) = row.entity else {
+                panic!()
+            };
+            run.status = RunStatus::Cancelled;
+            run.finished_at = Some("earlier".into());
+            u.update(Entity::Run(run), row.revision)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let v = s.read(caller()).await.unwrap();
+        let run = v.get(EntityKind::Run, "run").await.unwrap();
+        let task = v.get(EntityKind::Task, "task").await.unwrap();
+        let agent = v.get(EntityKind::Agent, "agent").await.unwrap();
+        drop(v);
+        assert!(matches!(
+            finish_once(s, caller(), r).await.unwrap(),
+            FinishOutcome::ReleasedOnly {
+                wrote: RunOnlyWrite::Nothing,
+                ..
+            }
+        ));
+        let v = s.read(caller()).await.unwrap();
+        assert_eq!(v.get(EntityKind::Run, "run").await.unwrap(), run);
+        assert_eq!(v.get(EntityKind::Task, "task").await.unwrap(), task);
+        assert_eq!(v.get(EntityKind::Agent, "agent").await.unwrap(), agent);
+        assert_eq!(v.read_lease("task").await.unwrap(), None);
+        assert_eq!(v.read_totals().await.unwrap(), ProjectTotals::default());
+        if let Some(sql) = &f.sqlite {
+            sql.close().await.unwrap();
+        }
+    }
+}
+
+struct EntryOnly {
+    inner: std::sync::Arc<dyn Storage>,
+    submissions: std::sync::atomic::AtomicUsize,
+}
+#[async_trait::async_trait]
+impl Storage for EntryOnly {
+    async fn read(&self, c: Caller) -> orch_core::store::Result<Box<dyn ReadSnapshot>> {
+        self.inner.read(c).await
+    }
+    async fn write(&self, _: Caller, _: Lane, _: WriteWork) -> orch_core::store::Result<()> {
+        panic!("ordinary write is not a finish/closure entry")
+    }
+    async fn write_daemon_owned(
+        &self,
+        c: Caller,
+        l: Lane,
+        w: WriteWork,
+        e: std::sync::Arc<dyn CommitEvidence>,
+    ) -> orch_core::store::Result<()> {
+        assert_eq!(c, caller());
+        assert_eq!(l, Lane::Entities);
+        self.submissions
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner
+            .write_daemon_owned(c.clone(), l, w, e.clone())
+            .await?;
+        assert!(e.committed(self.inner.read(c).await?.as_ref()).await?);
+        Ok(())
+    }
+}
+#[tokio::test]
+async fn finish_and_shared_closure_use_entities_daemon_entry_with_same_caller_final_evidence() {
+    for kind in ["memory", "file", "sqlite"] {
+        for close in [false, true] {
+            let f = Fixture::new(kind).await;
+            let r = seed(f.storage.as_ref()).await;
+            let wrapped = EntryOnly {
+                inner: f.storage.clone(),
+                submissions: Default::default(),
+            };
+            if close {
+                close_ended(&wrapped, caller(), r).await.unwrap();
+            } else {
+                finish_once(&wrapped, caller(), r).await.unwrap();
+            }
+            assert_eq!(
+                wrapped
+                    .submissions
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                1
+            );
+            if let Some(sql) = &f.sqlite {
+                sql.close().await.unwrap();
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn earlier_lineage_precedes_mismatched_captured_observations() {
+    let storage = orch_core::store::fake::FakeStorage::default();
+    let mut record = seed(&storage).await;
+    storage.restore_to_lineage("restored").await;
+    record.task = "wrong captured task".into();
+    record.policy.attempt += 1;
+    let result = finish_once(&storage, caller(), record).await.unwrap();
+    assert_eq!(
+        result,
+        FinishOutcome::Refused(FinishRefusal::EarlierLineage)
+    );
+    let row = storage
+        .read(caller())
+        .await
+        .unwrap()
+        .get(EntityKind::Run, "run")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(row.entity, Entity::Run(r) if r.status == RunStatus::Running));
+}

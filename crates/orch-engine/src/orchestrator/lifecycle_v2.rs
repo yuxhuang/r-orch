@@ -1,5 +1,6 @@
 //! Inactive SQLite lifecycle consumer. No file-daemon dispatch calls this module.
 
+mod finish;
 mod session;
 #[allow(
     dead_code,
@@ -18,6 +19,7 @@ use session::DiagnosticSession;
 /// The lifecycle owns output until its synchronous consumer returns and the
 /// blocking job drops the file. Only then may the next page await admission.
 /// The consumer borrows a reader and cannot keep the charged file owner.
+/// It must read to EOF; leaving bytes unread is a Corrupt contract violation.
 #[allow(dead_code, reason = "inactive lifecycle awaits first-use acceptance")]
 async fn consume_retry_diagnostics<F>(
     scratch: Arc<RetryDiagnosticScratch>,

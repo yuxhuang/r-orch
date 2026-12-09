@@ -1,0 +1,428 @@
+//! Inactive supervisor finish; T12 acceptance and T24 activation remain held.
+#![allow(dead_code, reason = "inactive finish awaits consumer acceptance")]
+mod collector;
+mod evidence;
+mod owner;
+mod replay;
+use crate::container::finish_spool::port::FinishRecord;
+use evidence::{Evidence, Staged};
+use orch_core::store::{
+    Caller, Entity, EntityKind, Lane, Principal, Storage, StoreError, UnitOfWork, finish::*,
+    retries::Retry,
+};
+use orch_domain::{AgentLastError, AgentStatus, RunStatus, TaskProof, TaskStatus};
+type Result<T> = orch_core::store::Result<T>;
+
+/// No timeout or cancellation race surrounds the admitted write. Its owned
+/// caller must retain this future until the adapter settles its one submission.
+async fn finish_once(
+    storage: &dyn Storage,
+    caller: Caller,
+    record: FinishRecord,
+) -> Result<FinishOutcome> {
+    Ok(finish_attempt(storage, caller, record).await?.outcome)
+}
+
+struct Attempt {
+    outcome: FinishOutcome,
+    restore_closed: bool,
+}
+
+async fn finish_attempt(
+    storage: &dyn Storage,
+    caller: Caller,
+    record: FinishRecord,
+) -> Result<Attempt> {
+    if caller.project != record.project {
+        return Err(StoreError::Unrepresentable);
+    }
+    let evidence = Evidence::new(caller.clone());
+    let staged = evidence.clone();
+    let (send, receive) = tokio::sync::oneshot::channel();
+    storage
+        .write_daemon_owned(
+            caller,
+            Lane::Entities,
+            Box::new(move |unit| {
+                let outcome = match evaluate(unit, &record) {
+                    Ok(finish) => unit.finish_run(&finish, record.policy.now_ms)?,
+                    Err(error) => {
+                        // A policy failure cannot outrank the adapter's lineage
+                        // classification. This probe has no related writes; if it
+                        // could change anything, returning the original error
+                        // rolls the entire callback back.
+                        let answer = unit.finish_run(&base_finish(&record), record.policy.now_ms);
+                        if let Ok(answer @ FinishOutcome::Refused(FinishRefusal::EarlierLineage)) =
+                            answer
+                        {
+                            answer
+                        } else {
+                            return Err(error);
+                        }
+                    }
+                };
+                let restore_closed = if matches!(
+                    outcome,
+                    FinishOutcome::Refused(FinishRefusal::EarlierLineage)
+                ) {
+                    let ended = unit.get(EntityKind::Run, &record.run)?.is_some_and(
+                        |row| matches!(row.entity, Entity::Run(run) if !unfinished(run.status)),
+                    );
+                    ended
+                        && !unit
+                            .list_leases()?
+                            .iter()
+                            .any(|lease| lease.run == record.run)
+                } else {
+                    false
+                };
+                if matches!(
+                    outcome,
+                    FinishOutcome::Finished(_) | FinishOutcome::ReleasedOnly { .. }
+                ) {
+                    for &(after, dropped) in &record.event_gaps {
+                        unit.record_event_gap(&record.run, after, dropped)?;
+                    }
+                }
+                // Stage evidence LAST, including any writes composed after finish_run.
+                let proof = match &outcome {
+                    FinishOutcome::Finished(_) => run_evidence(unit, &record.run)?,
+                    FinishOutcome::RunOnly {
+                        wrote: RunOnlyWrite::Nothing,
+                        ..
+                    }
+                    | FinishOutcome::Refused(_) => Staged::NoEffect,
+                    FinishOutcome::ReleasedOnly {
+                        wrote: RunOnlyWrite::Nothing,
+                        released,
+                        ..
+                    } => Staged::Released(released.clone()),
+                    _ => run_evidence(unit, &record.run)?,
+                };
+                *staged
+                    .staged
+                    .lock()
+                    .map_err(|_| StoreError::Unrepresentable)? = Some(proof);
+                let _ = send.send(Attempt {
+                    outcome,
+                    restore_closed,
+                });
+                Ok(())
+            }),
+            evidence,
+        )
+        .await?;
+    receive.await.map_err(|_| {
+        StoreError::Backend(orch_core::Error::other(
+            "finish writer returned without its callback",
+        ))
+    })
+}
+fn run_evidence(unit: &dyn UnitOfWork, id: &str) -> Result<Staged> {
+    let row = unit
+        .get(EntityKind::Run, id)?
+        .ok_or(StoreError::Unrepresentable)?;
+    Ok(Staged::Run {
+        id: id.into(),
+        revision: row.revision,
+    })
+}
+fn invalid() -> StoreError {
+    StoreError::InvalidFinish("finish observations disagree with the supervised claim".into())
+}
+fn add(a: u64, b: u64) -> Result<u64> {
+    a.checked_add(b)
+        .filter(|n| *n <= i64::MAX as u64)
+        .ok_or(StoreError::CounterExhausted)
+}
+fn unfinished(s: RunStatus) -> bool {
+    matches!(s, RunStatus::Preparing | RunStatus::Running)
+}
+
+/// Mutable rows and revisions are read only here, on the writer. No staged
+/// Task/Agent or expected revision is retained in the durable spool payload.
+fn base_finish(r: &FinishRecord) -> RunFinish {
+    RunFinish {
+        run: r.run.clone(),
+        lineage: r.lineage.clone(),
+        epoch: r.epoch,
+        outcome: r.outcome.clone(),
+        usage: r.usage.clone(),
+        result: r.result.as_ref().map(|summary| RunResult {
+            summary: summary.clone(),
+        }),
+        task: None,
+        agent: None,
+        retry: None,
+        totals: TotalsDelta::default(),
+        remove_workspace: false,
+    }
+}
+fn evaluate(unit: &dyn UnitOfWork, r: &FinishRecord) -> Result<RunFinish> {
+    let mut finish = base_finish(r);
+    // Preserve the port's NotSupervisor answer, without deriving related writes.
+    if !matches!(unit.caller().principal, Principal::Owner { .. }) {
+        return Ok(finish);
+    }
+    let Some(row) = unit.get(EntityKind::Run, &r.run)? else {
+        return Ok(finish);
+    };
+    let Entity::Run(run) = row.entity else {
+        return Err(invalid());
+    };
+    if run.task_id != r.task || run.agent_id != r.agent || run.attempt != r.policy.attempt {
+        return Err(invalid());
+    }
+    let lease = unit.get_lease(&run.task_id)?;
+    if !unfinished(run.status)
+        || lease.as_ref().is_none_or(|l| {
+            l.run != r.run || l.agent != r.agent || l.epoch != r.epoch || l.lineage != r.lineage
+        })
+    {
+        return Ok(finish);
+    }
+    if let Some(row) = unit.get(EntityKind::Task, &r.task)? {
+        let Entity::Task(mut task) = row.entity else {
+            return Err(invalid());
+        };
+        if task.status == TaskStatus::InProgress
+            && (task.assignee.as_deref() != Some(r.agent.as_str())
+                || task.attempts != r.policy.attempt)
+        {
+            return Err(invalid());
+        }
+        if task.status == TaskStatus::InProgress {
+            task.status = if r.outcome.status == RunStatus::Succeeded {
+                TaskStatus::Review
+            } else if r.outcome.status == RunStatus::Cancelled {
+                TaskStatus::Cancelled
+            } else if r.policy.attempt < r.policy.max_attempts {
+                TaskStatus::Retrying
+            } else {
+                TaskStatus::Failed
+            };
+            if let Some(status) = r.policy.completion_override {
+                if !matches!(
+                    status,
+                    TaskStatus::Review
+                        | TaskStatus::Done
+                        | TaskStatus::Failed
+                        | TaskStatus::Cancelled
+                ) {
+                    return Err(invalid());
+                }
+                task.status = status;
+            }
+            task.updated_at = r.outcome.finished_at.clone();
+            if r.outcome.status == RunStatus::Succeeded {
+                let old = task.proof.take().unwrap_or_default();
+                task.proof = Some(TaskProof {
+                    agent_summary: r.result.clone().or(old.agent_summary.clone()),
+                    ..old
+                });
+                task.feedback = None;
+            }
+        }
+        if task.status == TaskStatus::Retrying {
+            let retry = r.policy.retry.as_ref().ok_or_else(invalid)?;
+            if retry.next_attempt
+                != r.policy
+                    .attempt
+                    .checked_add(1)
+                    .ok_or(StoreError::CounterExhausted)?
+            {
+                return Err(invalid());
+            }
+            finish.retry = Some(Retry {
+                task: r.task.clone(),
+                attempt: retry.next_attempt,
+                due_at: retry.due_at_ms,
+                // Approved absent-observation mapping: this is scheduling text,
+                // never an observed Run/error-blob value.
+                error: r
+                    .outcome
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "Retry scheduled without an observed error.".into()),
+            });
+        }
+        finish.task = Some(TaskFinish {
+            next: *task,
+            expected: row.revision,
+        });
+    }
+    if let Some(row) = unit.get(EntityKind::Agent, &r.agent)? {
+        let Entity::Agent(mut agent) = row.entity else {
+            return Err(invalid());
+        };
+        if agent.current_task.as_deref() != Some(r.task.as_str()) {
+            return Err(invalid());
+        }
+        agent.status = AgentStatus::Idle;
+        agent.current_task = None;
+        if r.policy.local_accounting {
+            agent.stats.total_runs = add(agent.stats.total_runs, 1)?;
+            agent.stats.total_runtime_ms = add(agent.stats.total_runtime_ms, r.policy.runtime_ms)?;
+            if r.outcome.status == RunStatus::Succeeded {
+                agent.stats.tasks_completed = add(agent.stats.tasks_completed, 1)?;
+                if let Some(tokens) = r.outcome.tokens {
+                    agent.stats.tokens_used =
+                        Some(add(agent.stats.tokens_used.unwrap_or(0), tokens.total)?);
+                }
+            } else {
+                agent.stats.tasks_failed = add(agent.stats.tasks_failed, 1)?;
+            }
+        }
+        if r.outcome.status != RunStatus::Succeeded {
+            agent.last_error = r.outcome.error.as_ref().map(|message| AgentLastError {
+                message: message.chars().take(500).collect(),
+                kind: r
+                    .outcome
+                    .error_kind
+                    .unwrap_or(orch_domain::AdapterErrorKind::Unknown)
+                    .as_str()
+                    .into(),
+                timestamp: r.outcome.finished_at.clone(),
+            });
+        }
+        finish.agent = Some(AgentFinish {
+            next: *agent,
+            expected: row.revision,
+        });
+    }
+    let count = |n: Option<i64>| {
+        n.map(|v| u64::try_from(v).map_err(|_| invalid()))
+            .transpose()
+    };
+    finish.totals = TotalsDelta {
+        runs: 1,
+        tasks_completed: u64::from(r.outcome.status == RunStatus::Succeeded),
+        tasks_failed: u64::from(
+            finish
+                .task
+                .as_ref()
+                .is_some_and(|t| t.next.status == TaskStatus::Failed),
+        ),
+        runtime_ms: r.policy.runtime_ms,
+        tokens_input: count(r.usage.tokens_input)?,
+        tokens_output: count(r.usage.tokens_output)?,
+        tokens_reasoning: count(r.usage.tokens_reasoning)?,
+        tokens_cache_read: count(r.usage.tokens_cache_read)?,
+        tokens_cache_write: count(r.usage.tokens_cache_write)?,
+    };
+    finish.remove_workspace = r.policy.remove_workspace;
+    Ok(finish)
+}
+#[cfg(test)]
+mod tests;
+
+/// Shared R41 judgement for a process confirmed ended by its supervisor or
+/// startup recovery. Never call for EarlierLineage or an unreaped process.
+async fn close_ended(storage: &dyn Storage, caller: Caller, record: FinishRecord) -> Result<()> {
+    if caller.project != record.project || !matches!(caller.principal, Principal::Owner { .. }) {
+        return Err(StoreError::Unrepresentable);
+    }
+    let evidence = Evidence::new(caller.clone());
+    let staged = evidence.clone();
+    storage
+        .write_daemon_owned(
+            caller,
+            Lane::Entities,
+            Box::new(move |u| {
+                let proof = close_unit(u, &record)?;
+                *staged
+                    .staged
+                    .lock()
+                    .map_err(|_| StoreError::Unrepresentable)? = Some(proof);
+                Ok(())
+            }),
+            evidence,
+        )
+        .await
+}
+fn close_unit(u: &mut dyn UnitOfWork, r: &FinishRecord) -> Result<Staged> {
+    let row = u.get(EntityKind::Run, &r.run)?;
+    let task_id = match row.as_ref().map(|r| &r.entity) {
+        Some(Entity::Run(run)) => run.task_id.as_str(),
+        None => r.task.as_str(),
+        _ => return Err(invalid()),
+    };
+    let lease = u.get_lease(task_id)?;
+    let mine = lease.as_ref().is_some_and(|l| {
+        l.task == r.task
+            && l.run == r.run
+            && l.agent == r.agent
+            && l.lineage == r.lineage
+            && l.epoch == r.epoch
+    });
+    let Some(row) = row else {
+        return if mine {
+            let l = lease.expect("mine has lease");
+            u.release_lease(&l.task, &l.lineage, l.epoch)?;
+            Ok(Staged::Released(l))
+        } else {
+            Ok(Staged::NoEffect)
+        };
+    };
+    let Entity::Run(mut run) = row.entity else {
+        return Err(invalid());
+    };
+    // Collector loss facts are observed independently of the refused outcome.
+    // Bind them to this exact stored run and lease before releasing its fence.
+    if mine && run.task_id == r.task && run.agent_id == r.agent {
+        for &(after, dropped) in &r.event_gaps {
+            u.record_event_gap(&r.run, after, dropped)?;
+        }
+    }
+    if !unfinished(run.status) {
+        return if mine {
+            let l = lease.expect("mine has lease");
+            u.release_lease(&l.task, &l.lineage, l.epoch)?;
+            Ok(Staged::Released(l))
+        } else {
+            Ok(Staged::NoEffect)
+        };
+    }
+    // Related writes need the stored local ownership pair, not a guessed task
+    // from a missing/mismatched Run or the supervisor's historical snapshot.
+    if (mine || lease.is_none()) && run.task_id == r.task && run.agent_id == r.agent {
+        let task = u.get(EntityKind::Task, &run.task_id)?;
+        let agent = u.get(EntityKind::Agent, &run.agent_id)?;
+        if let (Some(tr), Some(ar)) = (task, agent) {
+            let (Entity::Task(mut task), Entity::Agent(mut agent)) = (tr.entity, ar.entity) else {
+                return Err(invalid());
+            };
+            let agent_lease = u.get_agent_lease(&r.agent)?;
+            let newer_agent = agent_lease
+                .as_ref()
+                .is_some_and(|l| l.run != r.run || l.epoch != r.epoch || l.lineage != r.lineage);
+            if task.status == TaskStatus::InProgress
+                && task.assignee.as_deref() == Some(r.agent.as_str())
+                && agent.current_task.as_deref() == Some(r.task.as_str())
+                && !newer_agent
+            {
+                task.status = TaskStatus::Cancelled;
+                task.updated_at = r.outcome.finished_at.clone();
+                agent.status = AgentStatus::Idle;
+                agent.current_task = None;
+                u.update(Entity::Task(task), tr.revision)?;
+                u.delete_retry(&r.task)?;
+                u.update(Entity::Agent(agent), ar.revision)?;
+            }
+        }
+    }
+    if mine {
+        let l = lease.expect("mine has lease");
+        u.release_lease(&l.task, &l.lineage, l.epoch)?;
+    }
+    run.status = RunStatus::Cancelled;
+    run.finished_at = Some(r.outcome.finished_at.clone());
+    run.error = Some("supervised process ended; finish requires recovery".into());
+    run.error_kind = None;
+    // The witness is the final revision after every related write.
+    u.update(Entity::Run(run), row.revision)?;
+    run_evidence(u, &r.run)
+}
+
+#[cfg(test)]
+mod owner_tests;

@@ -1,0 +1,142 @@
+//! Final collector drain. Raw output is bounded; the terminal observation is not.
+use super::*;
+use orch_core::store::{CommitEvidence, ReadSnapshot, events::SequencedEvent};
+use std::{
+    collections::VecDeque,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+const CAPACITY: usize = 256;
+#[derive(Default)]
+pub(super) struct Collector {
+    rows: VecDeque<SequencedEvent>,
+    after: u64,
+    last: u64,
+}
+impl Collector {
+    pub(super) fn after(sequence: u64) -> Self {
+        Self {
+            after: sequence,
+            last: sequence,
+            ..Self::default()
+        }
+    }
+    pub(super) fn push(&mut self, event: orch_domain::RunEvent) -> Result<()> {
+        self.last = self
+            .last
+            .checked_add(1)
+            .ok_or(StoreError::CounterExhausted)?;
+        self.rows.push_back(SequencedEvent {
+            seq: self.last,
+            event,
+        });
+        if self.rows.len() > CAPACITY {
+            self.rows.pop_front();
+        }
+        Ok(())
+    }
+    /// A refused queue cannot retain unbounded raw output, but it must retain
+    /// the exact loss facts with the finish before dropping that output.
+    pub(super) fn capture_loss(&self, record: &mut FinishRecord) {
+        if self.last > self.after {
+            record.last_event_number = Some(self.last);
+            record.event_gaps.push((self.after, self.last - self.after));
+        }
+    }
+
+    /// Called by the lifecycle's owned worker, never the disposable request wait.
+    /// A failed settled flush becomes a captured gap before finish publication.
+    pub(super) async fn drain(
+        self,
+        storage: &dyn Storage,
+        caller: Caller,
+        record: &mut FinishRecord,
+    ) {
+        if self.last > self.after {
+            record.last_event_number = Some(self.last);
+        }
+        if self.last == self.after {
+            return;
+        }
+        record.last_event_number = Some(self.last);
+        let rows: Vec<_> = self.rows.into_iter().collect();
+        let first = rows.first().expect("nonempty final collector").seq;
+        let gap = (first > self.after + 1).then_some((self.after, first - self.after - 1));
+        let evidence = Arc::new(CollectorEvidence {
+            caller: caller.clone(),
+            run: record.run.clone(),
+            sequences: rows.iter().map(|r| r.seq).collect(),
+            gap,
+            staged: AtomicBool::new(false),
+        });
+        let proof = evidence.clone();
+        let run = record.run.clone();
+        let lineage = record.lineage.clone();
+        let epoch = record.epoch;
+        let result = storage
+            .write_daemon_owned(
+                caller,
+                Lane::Events,
+                Box::new(move |unit| {
+                    unit.append_events(&run, &lineage, epoch, &rows)?;
+                    if let Some((after, dropped)) = gap {
+                        unit.record_event_gap(&run, after, dropped)?;
+                    }
+                    proof.staged.store(true, Ordering::Release);
+                    Ok(())
+                }),
+                evidence,
+            )
+            .await;
+        if result.is_err() {
+            // The owned entry returned only after settlement. A known failed
+            // flush cannot release the lease without its durable loss interval.
+            record.event_gaps.push((self.after, self.last - self.after));
+        } else if let Some(gap) = gap {
+            record.event_gaps.push(gap);
+        }
+    }
+}
+struct CollectorEvidence {
+    caller: Caller,
+    run: String,
+    sequences: Vec<u64>,
+    gap: Option<(u64, u64)>,
+    staged: AtomicBool,
+}
+#[async_trait::async_trait]
+impl CommitEvidence for CollectorEvidence {
+    async fn committed(&self, snapshot: &dyn ReadSnapshot) -> Result<bool> {
+        if snapshot.caller() != &self.caller {
+            return Err(StoreError::Unrepresentable);
+        }
+        if !self.staged.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let after = self.sequences.first().copied().unwrap_or(1) - 1;
+        let rows = snapshot.read_events(&self.run, after, CAPACITY).await?;
+        // Events are first-writer-wins. Presence proves every append's effect,
+        // including duplicates whose earlier bytes must not be overwritten.
+        if !self
+            .sequences
+            .iter()
+            .all(|seq| rows.iter().any(|row| row.seq == *seq))
+        {
+            return Ok(false);
+        }
+        if let Some((after, dropped)) = self.gap {
+            let gaps = snapshot.read_event_gaps(&self.run).await?;
+            if let Some(actual) = gaps.iter().find(|g| g.after_seq == after) {
+                if actual.dropped != dropped {
+                    return Err(StoreError::Unrepresentable);
+                }
+            } else {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}

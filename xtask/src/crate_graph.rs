@@ -183,6 +183,10 @@ const ENGINE_INFRA_SITES: &[(&str, &str)] = &[
         "cfg(test) start fixtures assemble concrete file and SQLite backends for damaged allocation and receipt persistence",
     ),
     (
+        "orchestrator/lifecycle_v2/finish/owner_tests.rs",
+        "cfg(test) finish owner fixtures use concrete storage and a locked, confined spool",
+    ),
+    (
         "orchestrator/tests/harness.rs",
         "test assembly wires the explicit RemoteAgentDirectory to TaskService",
     ),

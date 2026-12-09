@@ -26,6 +26,10 @@ use super::super::claim_v2::{self, ClaimRequest, ClaimResult, Mode, Refusal};
 pub(super) enum StartError {
     #[error(transparent)]
     Store(#[from] StoreError),
+    #[error(transparent)]
+    AfterClaim(Box<ClaimFailure>),
+    #[error("start request key conflicts with an earlier body")]
+    RequestKeyConflict,
     #[error("launch admission refused")]
     Admission,
     #[error("launch cancelled")]
@@ -36,6 +40,75 @@ pub(super) enum StartError {
     Diagnostics(#[from] orch_core::store::retries::stream::RetryStreamError),
 }
 type Result<T> = std::result::Result<T, StartError>;
+
+/// Durable identity only: this is never admission or release authority.
+#[derive(Debug, Clone)]
+pub(super) struct ClaimedStart {
+    pub(super) caller: Caller,
+    pub(super) task: Record,
+    pub(super) run: Record,
+    pub(super) lease: Lease,
+    pub(super) intent: Intent,
+    pub(super) process: Option<orch_core::process::ProcessIdentity>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StartPhase {
+    Preparing,
+    /// Recovery must settle or serialize behind the admitted write. An early
+    /// Preparing snapshot cannot establish rollback and must not end recovery.
+    CommitUnknown,
+    RunningConfirmed,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{phase:?}: {cause}; cleanup failure: {cleanup:?}")]
+pub(super) struct ClaimFailure {
+    pub(super) claim: ClaimedStart,
+    pub(super) phase: StartPhase,
+    #[source]
+    pub(super) cause: Box<StartError>,
+    pub(super) cleanup: Option<orch_core::Error>,
+}
+
+impl PreparedStart {
+    fn identity(&self, caller: Caller) -> ClaimedStart {
+        ClaimedStart {
+            caller,
+            task: self.task.clone(),
+            run: self.run.clone(),
+            lease: self.lease.clone(),
+            intent: self.intent.clone(),
+            process: None,
+        }
+    }
+}
+
+impl StartError {
+    fn after_claim(
+        self,
+        claim: &ClaimedStart,
+        phase: StartPhase,
+        cleanup: Option<orch_core::Error>,
+    ) -> Self {
+        Self::AfterClaim(Box::new(ClaimFailure {
+            claim: claim.clone(),
+            phase,
+            cause: Box::new(self),
+            cleanup,
+        }))
+    }
+}
+
+async fn abort_held(
+    child: HeldChild,
+    claim: &ClaimedStart,
+    phase: StartPhase,
+    cause: StartError,
+) -> StartError {
+    let cleanup = child.abort().await.err();
+    cause.after_claim(claim, phase, cleanup)
+}
 
 /// Trusted dispatcher inputs. The hash is of its canonical request body, as
 /// required by the request-key port; it is never taken from a task principal.
@@ -71,6 +144,7 @@ enum Reserved {
     AtCapacity,
     Exhausted(Record),
     Replay(Option<String>),
+    KeyConflict,
 }
 
 /// The separately owned workspace/process producer supplies this after the
@@ -135,10 +209,15 @@ where
         PrepareOutcome::Prepared(prepared) => *prepared,
         outcome => return Ok(LifecycleOutcome::NotStarted(outcome)),
     };
+    let claim = prepared.identity(context.caller.clone());
     let launch = tokio::select! {
         biased;
-        _ = context.cancellation.cancelled() => return Err(StartError::Cancelled),
-        result = prepare(prepared) => result?,
+        _ = context.cancellation.cancelled() => {
+            return Err(StartError::Cancelled.after_claim(&claim, StartPhase::Preparing, None));
+        }
+        result = prepare(prepared) => result.map_err(|cause| {
+            cause.after_claim(&claim, StartPhase::Preparing, None)
+        })?,
     };
     let started = commit_held_start(
         context.storage,
@@ -185,10 +264,9 @@ pub(super) async fn prepare_start(
             match check {
                 KeyCheck::Replay(result) => return Ok(Reserved::Replay(Some(result))),
                 KeyCheck::ReplayWithoutResult => return Ok(Reserved::Replay(None)),
-                // Use the port's typed refusal; the engine maps only this case.
-                KeyCheck::Mismatch => {
-                    return Err(StoreError::InvalidRequestKey("start body mismatch".into()));
-                }
+                // A well-formed key reused with another body is a conflict,
+                // distinct from the port's malformed-key refusals (R46).
+                KeyCheck::Mismatch => return Ok(Reserved::KeyConflict),
                 KeyCheck::New => {}
             }
             let selected = &request.selection;
@@ -209,9 +287,9 @@ pub(super) async fn prepare_start(
             if !mode.accepts(task.status) || task.awaits_approval() {
                 return Ok(Reserved::Refused(Refusal::TaskUnavailable));
             }
-            let reset = request.explicit
-                && matches!(task.status, TaskStatus::Failed | TaskStatus::Cancelled);
-            if !reset && task.attempts >= task.max_attempts {
+            // Preserve 1.0: only a retrying task exhausts its retry budget.
+            // Todo retains its attempt count; explicit terminal reruns reset it.
+            if task.status == TaskStatus::Retrying && task.attempts >= task.max_attempts {
                 return Ok(Reserved::Exhausted(row));
             }
             if let Some(cap) = request.run_cap
@@ -254,6 +332,7 @@ pub(super) async fn prepare_start(
         Reserved::AtCapacity => PrepareOutcome::AtCapacity,
         Reserved::Exhausted(row) => PrepareOutcome::Exhausted(row),
         Reserved::Replay(result) => PrepareOutcome::Replay(result),
+        Reserved::KeyConflict => return Err(StartError::RequestKeyConflict),
     })
 }
 
@@ -302,19 +381,27 @@ pub(super) async fn commit_held_start(
     publication: HeldPublication,
     cancellation: CancellationToken,
 ) -> Result<ReleasedStart> {
+    let identity = child.identity().clone();
+    let mut claim = prepared.identity(caller.clone());
+    claim.process = Some(identity.clone());
     if let Err(error) = dispatcher(&caller) {
-        child.abort().await?;
-        return Err(error.into());
+        return Err(abort_held(child, &claim, StartPhase::Preparing, error.into()).await);
     }
     if prepared.admission.is_some() {
-        child.abort().await?;
-        return Err(StartError::Admission);
+        return Err(abort_held(child, &claim, StartPhase::Preparing, StartError::Admission).await);
     }
-    let identity = child.identity().clone();
+    if cancellation.is_cancelled() {
+        return Err(abort_held(child, &claim, StartPhase::Preparing, StartError::Cancelled).await);
+    }
     let mut expected = prepared.run.clone();
     let Entity::Run(run) = &mut expected.entity else {
-        child.abort().await?;
-        return Err(StoreError::Unrepresentable.into());
+        return Err(abort_held(
+            child,
+            &claim,
+            StartPhase::Preparing,
+            StoreError::Unrepresentable.into(),
+        )
+        .await);
     };
     if run.status != RunStatus::Preparing
         || run.pid.is_some()
@@ -323,8 +410,13 @@ pub(super) async fn commit_held_start(
         || run.task_id != prepared.lease.task
         || run.agent_id != prepared.lease.agent
     {
-        child.abort().await?;
-        return Err(StoreError::StaleEpoch.into());
+        return Err(abort_held(
+            child,
+            &claim,
+            StartPhase::Preparing,
+            StoreError::StaleEpoch.into(),
+        )
+        .await);
     }
     run.status = RunStatus::Running;
     run.pid = Some(identity.pid);
@@ -334,8 +426,7 @@ pub(super) async fn commit_held_start(
     expected.revision = match expected.revision.next() {
         Ok(revision) => revision,
         Err(error) => {
-            child.abort().await?;
-            return Err(error.into());
+            return Err(abort_held(child, &claim, StartPhase::Preparing, error.into()).await);
         }
     };
     let written = expected.clone();
@@ -359,14 +450,16 @@ pub(super) async fn commit_held_start(
         }
         let record = unit.update(written.entity, old_revision)?;
         unit.append_events(&lease.run, &lease.lineage, lease.epoch, &publication.events)?;
+        // The inactive API has only the claim's logical clock. Completion and
+        // reconciliation use that same timestamp until the caller supplies one.
         unit.finish_intent(intent.id, intent.created_at)?;
         Ok(record)
     });
     let receipt = tokio::select! {
         biased;
         _ = cancellation.cancelled() => {
-            child.abort().await?;
-            return Err(StartError::Cancelled);
+            // Dropping the waiter cannot cancel an admitted writer job.
+            return Err(abort_held(child, &claim, StartPhase::CommitUnknown, StartError::Cancelled).await);
         }
         result = write => result,
     };
@@ -398,22 +491,38 @@ pub(super) async fn commit_held_start(
         Err(_) => false,
     };
     if !confirmed || cancellation.is_cancelled() {
-        child.abort().await?;
-        return match receipt {
-            Err(error) => Err(error.into()),
-            Ok(_) if cancellation.is_cancelled() => Err(StartError::Cancelled),
-            Ok(_) => Err(StoreError::StaleEpoch.into()),
+        let phase = if confirmed {
+            StartPhase::RunningConfirmed
+        } else if matches!(&receipt, Err(error) if !matches!(error, StoreError::Backend(_))) {
+            StartPhase::Preparing
+        } else {
+            StartPhase::CommitUnknown
         };
+        let cause = if confirmed && cancellation.is_cancelled() {
+            StartError::Cancelled
+        } else {
+            match receipt {
+                Err(error) => error.into(),
+                Ok(_) => StoreError::StaleEpoch.into(),
+            }
+        };
+        return Err(abort_held(child, &claim, phase, cause).await);
     }
     let child = match child.release() {
         Ok(child) => child,
         Err(error) => {
             // Never retry release or launch a replacement. R36/R41 must close
             // the committed row; the process owner retains reap responsibility.
-            process
-                .stop_identified(&identity, Duration::from_secs(3))
-                .await?;
-            return Err(error.into());
+            const FAILED_RELEASE_GRACE: Duration = Duration::from_secs(3);
+            let cleanup = process
+                .stop_identified(&identity, FAILED_RELEASE_GRACE)
+                .await
+                .err();
+            return Err(StartError::Process(error).after_claim(
+                &claim,
+                StartPhase::RunningConfirmed,
+                cleanup,
+            ));
         }
     };
     Ok(ReleasedStart {
