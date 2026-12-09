@@ -68,7 +68,7 @@ pub(super) fn same_lease(a: &Lease, b: &Lease) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use orch_core::store::{Entity, Lane, Storage, StorageExt};
+    use orch_core::store::{Entity, Lane, StorageExt};
     fn caller() -> Caller {
         Caller {
             project: "p".into(),
@@ -79,137 +79,156 @@ mod tests {
     }
     #[tokio::test]
     async fn final_revision_decides_applied_unapplied_and_rejects_impossible_states() {
-        let s = orch_core::store::fake::FakeStorage::default();
-        let record = s
-            .transaction(caller(), Lane::Entities, |u| {
-                u.create(Entity::Run(Box::new(orch_core::test_support::make_run())))
+        for kind in ["memory", "file", "sqlite"] {
+            let f = crate::container::diagnostic_fixture::Fixture::new(kind).await;
+            let s = f.storage.as_ref();
+            let record = s
+                .transaction(caller(), Lane::Entities, |u| {
+                    u.create(Entity::Run(Box::new(orch_core::test_support::make_run())))
+                })
+                .await
+                .unwrap();
+            let evidence = Evidence::new(caller());
+            let id = record.entity.id().to_owned();
+            *evidence.staged.lock().unwrap() = Some(Staged::Run {
+                id: id.clone(),
+                revision: record.revision,
+            });
+            assert!(
+                evidence
+                    .committed(s.read(caller()).await.unwrap().as_ref())
+                    .await
+                    .unwrap()
+            );
+            *evidence.staged.lock().unwrap() = Some(Staged::Run {
+                id: id.clone(),
+                revision: record.revision.next().unwrap(),
+            });
+            assert!(
+                !evidence
+                    .committed(s.read(caller()).await.unwrap().as_ref())
+                    .await
+                    .unwrap()
+            );
+            *evidence.staged.lock().unwrap() = Some(Staged::Run {
+                id: id.clone(),
+                revision: record.revision,
+            });
+            s.transaction(caller(), Lane::Entities, move |u| {
+                u.update(record.entity, record.revision)?;
+                Ok(())
             })
             .await
             .unwrap();
-        let evidence = Evidence::new(caller());
-        let id = record.entity.id().to_owned();
-        *evidence.staged.lock().unwrap() = Some(Staged::Run {
-            id: id.clone(),
-            revision: record.revision,
-        });
-        assert!(
-            evidence
-                .committed(s.read(caller()).await.unwrap().as_ref())
-                .await
-                .unwrap()
-        );
-        *evidence.staged.lock().unwrap() = Some(Staged::Run {
-            id: id.clone(),
-            revision: record.revision.next().unwrap(),
-        });
-        assert!(
-            !evidence
-                .committed(s.read(caller()).await.unwrap().as_ref())
-                .await
-                .unwrap()
-        );
-        *evidence.staged.lock().unwrap() = Some(Staged::Run {
-            id: id.clone(),
-            revision: record.revision,
-        });
-        s.transaction(caller(), Lane::Entities, move |u| {
-            u.update(record.entity, record.revision)?;
-            Ok(())
-        })
-        .await
-        .unwrap();
-        assert!(
-            evidence
-                .committed(s.read(caller()).await.unwrap().as_ref())
-                .await
-                .is_err()
-        );
-        *evidence.staged.lock().unwrap() = Some(Staged::Run {
-            id: "absent".into(),
-            revision: Revision::ONE,
-        });
-        assert!(
-            evidence
-                .committed(s.read(caller()).await.unwrap().as_ref())
-                .await
-                .is_err()
-        );
+            assert!(
+                evidence
+                    .committed(s.read(caller()).await.unwrap().as_ref())
+                    .await
+                    .is_err()
+            );
+            *evidence.staged.lock().unwrap() = Some(Staged::Run {
+                id: "absent".into(),
+                revision: Revision::ONE,
+            });
+            assert!(
+                evidence
+                    .committed(s.read(caller()).await.unwrap().as_ref())
+                    .await
+                    .is_err()
+            );
+            if let Some(sql) = &f.sqlite {
+                sql.close().await.unwrap();
+            }
+        }
     }
     #[tokio::test]
     async fn empty_noeffect_undecidable_and_other_caller_are_distinct() {
-        let s = orch_core::store::fake::FakeStorage::default();
-        let e = Evidence::new(caller());
-        let snapshot = s.read(caller()).await.unwrap();
-        assert!(!e.committed(snapshot.as_ref()).await.unwrap());
-        *e.staged.lock().unwrap() = Some(Staged::NoEffect);
-        assert!(e.committed(snapshot.as_ref()).await.unwrap());
-        *e.staged.lock().unwrap() = Some(Staged::Undecidable);
-        assert!(e.committed(snapshot.as_ref()).await.is_err());
-        let mut other = caller();
-        other.project = "other".into();
-        assert!(
-            e.committed(s.read(other).await.unwrap().as_ref())
-                .await
-                .is_err()
-        );
+        for kind in ["memory", "file", "sqlite"] {
+            let f = crate::container::diagnostic_fixture::Fixture::new(kind).await;
+            let s = f.storage.as_ref();
+            let e = Evidence::new(caller());
+            let snapshot = s.read(caller()).await.unwrap();
+            assert!(!e.committed(snapshot.as_ref()).await.unwrap());
+            *e.staged.lock().unwrap() = Some(Staged::NoEffect);
+            assert!(e.committed(snapshot.as_ref()).await.unwrap());
+            *e.staged.lock().unwrap() = Some(Staged::Undecidable);
+            assert!(e.committed(snapshot.as_ref()).await.is_err());
+            let mut other = caller();
+            other.project = "other".into();
+            assert!(
+                e.committed(s.read(other).await.unwrap().as_ref())
+                    .await
+                    .is_err()
+            );
+            drop(snapshot);
+            if let Some(sql) = &f.sqlite {
+                sql.close().await.unwrap();
+            }
+        }
     }
     #[tokio::test]
     async fn release_evidence_compares_exact_identity_and_ignores_renewed_expiry() {
-        let s = orch_core::store::fake::FakeStorage::default();
-        let lease = s
-            .transaction(caller(), Lane::Claims, |u| {
-                let orch_core::store::leases::ClaimOutcome::Granted(l) = u.claim_lease(
-                    &orch_core::store::leases::NewLease {
-                        task: "t".into(),
-                        agent: "a".into(),
-                        run: "r".into(),
-                    },
-                    0,
-                )?
-                else {
-                    panic!()
-                };
-                Ok(l)
+        for kind in ["memory", "file", "sqlite"] {
+            let f = crate::container::diagnostic_fixture::Fixture::new(kind).await;
+            let s = f.storage.as_ref();
+            let lease = s
+                .transaction(caller(), Lane::Claims, |u| {
+                    let orch_core::store::leases::ClaimOutcome::Granted(l) = u.claim_lease(
+                        &orch_core::store::leases::NewLease {
+                            task: "t".into(),
+                            agent: "a".into(),
+                            run: "r".into(),
+                        },
+                        0,
+                    )?
+                    else {
+                        panic!()
+                    };
+                    Ok(l)
+                })
+                .await
+                .unwrap();
+            let e = Evidence::new(caller());
+            let mut renewed = lease.clone();
+            renewed.expires_at += 1;
+            *e.staged.lock().unwrap() = Some(Staged::Released(renewed));
+            assert!(
+                !e.committed(s.read(caller()).await.unwrap().as_ref())
+                    .await
+                    .unwrap()
+            );
+            let copy = lease.clone();
+            s.transaction(caller(), Lane::Claims, move |u| {
+                u.release_lease(&copy.task, &copy.lineage, copy.epoch)
             })
             .await
             .unwrap();
-        let e = Evidence::new(caller());
-        let mut renewed = lease.clone();
-        renewed.expires_at += 1;
-        *e.staged.lock().unwrap() = Some(Staged::Released(renewed));
-        assert!(
-            !e.committed(s.read(caller()).await.unwrap().as_ref())
-                .await
-                .unwrap()
-        );
-        let copy = lease.clone();
-        s.transaction(caller(), Lane::Claims, move |u| {
-            u.release_lease(&copy.task, &copy.lineage, copy.epoch)
-        })
-        .await
-        .unwrap();
-        assert!(
-            e.committed(s.read(caller()).await.unwrap().as_ref())
-                .await
-                .unwrap()
-        );
-        s.transaction(caller(), Lane::Claims, |u| {
-            u.claim_lease(
-                &orch_core::store::leases::NewLease {
-                    task: "t".into(),
-                    agent: "a".into(),
-                    run: "new".into(),
-                },
-                0,
-            )?;
-            Ok(())
-        })
-        .await
-        .unwrap();
-        assert!(
-            e.committed(s.read(caller()).await.unwrap().as_ref())
-                .await
-                .unwrap()
-        );
+            assert!(
+                e.committed(s.read(caller()).await.unwrap().as_ref())
+                    .await
+                    .unwrap()
+            );
+            s.transaction(caller(), Lane::Claims, |u| {
+                u.claim_lease(
+                    &orch_core::store::leases::NewLease {
+                        task: "t".into(),
+                        agent: "a".into(),
+                        run: "new".into(),
+                    },
+                    0,
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+            assert!(
+                e.committed(s.read(caller()).await.unwrap().as_ref())
+                    .await
+                    .unwrap()
+            );
+            if let Some(sql) = &f.sqlite {
+                sql.close().await.unwrap();
+            }
+        }
     }
 }

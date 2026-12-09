@@ -435,6 +435,7 @@ async fn all_seven_r129_ids_publish_and_recover_under_only_the_derived_names() {
                     ..caller()
                 };
                 let sp = spool(&f).await;
+                let initial_files = relative_files(&f.root.path().join("finish-data"));
                 let canary = f.root.path().join("outside-canary");
                 std::fs::write(&canary, b"untouched").unwrap();
                 let meta = std::fs::metadata(&canary).unwrap();
@@ -468,7 +469,10 @@ async fn all_seven_r129_ids_publish_and_recover_under_only_the_derived_names() {
                     owner.recover().await.unwrap();
                     owner.recover().await.unwrap();
                 } else {
-                    assert_eq!(owner.submit(r).await, Ok(owner::Disposition::Committed));
+                    assert_eq!(
+                        owner.submit(r.clone()).await,
+                        Ok(owner::Disposition::Committed)
+                    );
                 }
                 assert_eq!(
                     sp.traverse(&FinishTraversal::default())
@@ -479,14 +483,14 @@ async fn all_seven_r129_ids_publish_and_recover_under_only_the_derived_names() {
                 );
                 let row = f
                     .storage
-                    .read(c)
+                    .read(c.clone())
                     .await
                     .unwrap()
                     .get(EntityKind::Run, run)
                     .await
                     .unwrap()
                     .unwrap();
-                assert!(matches!(row.entity,Entity::Run(run) if run.status==RunStatus::Failed));
+                assert!(matches!(&row.entity,Entity::Run(run) if run.status==RunStatus::Failed));
                 let meta = std::fs::metadata(&canary).unwrap();
                 assert_eq!(
                     (
@@ -502,8 +506,71 @@ async fn all_seven_r129_ids_publish_and_recover_under_only_the_derived_names() {
                 );
                 assert_eq!(std::fs::read(&canary).unwrap(), b"untouched");
                 owner.shutdown().await.unwrap();
-                if let Some(s) = &f.sqlite {
-                    s.close().await.unwrap();
+                let mut expected_files = initial_files;
+                let hash =
+                    orch_infra::blob::BlobHash::of(r.outcome.error.as_ref().unwrap().as_bytes());
+                expected_files.insert(std::path::PathBuf::from(format!(
+                    "spool/error-blobs/objects/{hash}"
+                )));
+                assert_eq!(
+                    relative_files(&f.root.path().join("finish-data")),
+                    expected_files
+                );
+                drop(owner);
+                drop(sp);
+                let sp = spool(&f).await; // Release and reacquire the actual directory lock.
+                let (storage, reopened_sql, before_rows): (Arc<dyn Storage>, _, _) = match kind {
+                    "sqlite" => {
+                        let offline = orch_infra::sqlite::test_support::OfflineDatabase::close(
+                            f.sqlite.as_ref().unwrap().clone(),
+                        )
+                        .await
+                        .unwrap();
+                        let before = offline.rows().unwrap();
+                        let (sql, _) = offline
+                            .reopen(orch_infra::sqlite::StorageOptions::default())
+                            .unwrap();
+                        (Arc::new(sql.clone()), Some(sql), Some(before))
+                    }
+                    "file" => (
+                        Arc::new(orch_infra::storage::v2::FileStorage::new(
+                            f.root.path().join("file"),
+                        )),
+                        None,
+                        None,
+                    ),
+                    _ => (f.storage.clone(), None, None),
+                };
+                let owner = Owner::new(storage.clone(), sp.clone(), c.clone(), r.lineage.clone());
+                assert!(owner.recover().await.unwrap().claims_allowed());
+                let view = storage.read(c).await.unwrap();
+                assert_eq!(view.get(EntityKind::Run, run).await.unwrap(), Some(row));
+                assert_eq!(view.read_run_usage(run).await.unwrap(), Some(r.usage));
+                assert_eq!(
+                    view.read_retry("task").await.unwrap().unwrap().error,
+                    r.outcome.error.unwrap()
+                );
+                assert_eq!(view.read_totals().await.unwrap().runs, 1);
+                drop(view);
+                assert_eq!(
+                    sp.traverse(&FinishTraversal::default())
+                        .await
+                        .unwrap()
+                        .pending,
+                    0
+                );
+                assert_eq!(
+                    relative_files(&f.root.path().join("finish-data")),
+                    expected_files
+                );
+                owner.shutdown().await.unwrap();
+                if let Some(sql) = reopened_sql {
+                    let after = orch_infra::sqlite::test_support::OfflineDatabase::close(sql)
+                        .await
+                        .unwrap()
+                        .rows()
+                        .unwrap();
+                    assert_eq!(Some(after), before_rows);
                 }
             }
         }
@@ -1189,6 +1256,2281 @@ async fn release_only_preserves_outcome_but_commits_the_final_collector_gap_with
         owner.shutdown().await.unwrap();
         if let Some(s) = &f.sqlite {
             s.close().await.unwrap();
+        }
+    }
+}
+
+// These observers forward the consumer's actual callback and evidence unchanged.
+// The fault belongs to the real SQLite writer, never to a scripted receipt.
+struct SettlementStorage {
+    inner: orch_infra::sqlite::SqliteStorage,
+    control: orch_infra::sqlite::test_support::CommitControl,
+    fault: orch_infra::sqlite::test_support::CommitFault,
+    closure: bool,
+    submissions: AtomicUsize,
+    callbacks: Arc<AtomicUsize>,
+    evidence: Arc<std::sync::Mutex<Vec<bool>>>,
+    gate: Option<Arc<EvidenceGate>>,
+}
+struct EvidenceGate {
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+struct ObservedEvidence {
+    inner: Arc<dyn CommitEvidence>,
+    answers: Arc<std::sync::Mutex<Vec<bool>>>,
+    gate: Option<Arc<EvidenceGate>>,
+}
+#[async_trait::async_trait]
+impl CommitEvidence for ObservedEvidence {
+    async fn committed(&self, snapshot: &dyn ReadSnapshot) -> Result<bool> {
+        assert_eq!(snapshot.caller(), &caller());
+        if let Some(gate) = &self.gate {
+            gate.entered.notify_one();
+            gate.release.notified().await;
+        }
+        let answer = self.inner.committed(snapshot).await?;
+        self.answers.lock().unwrap().push(answer);
+        Ok(answer)
+    }
+}
+#[async_trait::async_trait]
+impl Storage for SettlementStorage {
+    async fn read(&self, c: Caller) -> Result<Box<dyn ReadSnapshot>> {
+        self.inner.read(c).await
+    }
+    async fn write(&self, _: Caller, _: Lane, _: WriteWork) -> Result<()> {
+        panic!("ordinary write cannot establish consumer settlement")
+    }
+    async fn write_daemon_owned(
+        &self,
+        c: Caller,
+        lane: Lane,
+        work: WriteWork,
+        evidence: Arc<dyn CommitEvidence>,
+    ) -> Result<()> {
+        assert_eq!(c, caller());
+        assert_eq!(lane, Lane::Entities);
+        let n = self.submissions.fetch_add(1, Ordering::SeqCst);
+        if self.closure && n == 0 {
+            return Err(StoreError::InvalidFinish("closure control".into()));
+        }
+        if n == usize::from(self.closure) {
+            self.control.arm(self.fault).unwrap();
+        }
+        let callbacks = self.callbacks.clone();
+        self.inner
+            .write_daemon_owned(
+                c,
+                lane,
+                Box::new(move |u| {
+                    callbacks.fetch_add(1, Ordering::SeqCst);
+                    work(u)
+                }),
+                Arc::new(ObservedEvidence {
+                    inner: evidence,
+                    answers: self.evidence.clone(),
+                    gate: self.gate.clone(),
+                }),
+            )
+            .await
+    }
+}
+fn synthetic_sqlite() -> (
+    tempfile::TempDir,
+    Arc<orch_infra::data_dir::DataDir>,
+    orch_infra::sqlite::SqliteStorage,
+    orch_infra::sqlite::test_support::CommitControl,
+) {
+    use orch_infra::data_dir::{DataDir, Holder, LockKind};
+    let root = tempfile::tempdir().unwrap();
+    let data = Arc::new(
+        DataDir::acquire(
+            &root.path().join("data"),
+            &Holder {
+                kind: LockKind::Daemon,
+                pid: std::process::id(),
+                started_at: "synthetic".into(),
+                binary_version: "test".into(),
+                executable: "/synthetic".into(),
+            },
+        )
+        .unwrap(),
+    );
+    let (sql, control) = orch_infra::sqlite::test_support::open(
+        data.clone(),
+        orch_infra::sqlite::StorageOptions::default(),
+    )
+    .unwrap();
+    (root, data, sql, control)
+}
+
+#[tokio::test]
+async fn real_sqlite_unknown_finish_and_closure_use_consumer_same_caller_evidence() {
+    use orch_infra::sqlite::{StorageOptions, test_support::*};
+    for closure in [false, true] {
+        for rollback in [false, true] {
+            let (_root, data, sql, _) = synthetic_sqlite();
+            let mut record = seed(&sql).await;
+            if closure {
+                // Closure invents no usage. Keep this replay an idempotency
+                // control; independent tests cover later unknown-usage filling.
+                record.usage = Default::default();
+                record.outcome.tokens = None;
+            }
+            let offline = OfflineDatabase::close(sql).await.unwrap();
+            let before = offline.rows().unwrap();
+            let (sql, control) = offline.reopen(StorageOptions::default()).unwrap();
+            let storage = Arc::new(SettlementStorage {
+                inner: sql.clone(),
+                control,
+                fault: if rollback {
+                    CommitFault::RolledBackUnknown
+                } else {
+                    CommitFault::CommittedUnknown
+                },
+                closure,
+                submissions: AtomicUsize::new(0),
+                callbacks: Arc::new(AtomicUsize::new(0)),
+                evidence: Default::default(),
+                gate: None,
+            });
+            let spool = finish_spool::open(data).await.unwrap();
+            let owner = Owner::new(
+                storage.clone(),
+                spool.clone(),
+                caller(),
+                record.lineage.clone(),
+            );
+            assert_eq!(
+                owner.submit(record.clone()).await,
+                Ok(if closure {
+                    Disposition::Closed
+                } else {
+                    Disposition::Committed
+                })
+            );
+            let expected_callbacks = 1 + usize::from(rollback);
+            assert_eq!(storage.callbacks.load(Ordering::SeqCst), expected_callbacks);
+            assert_eq!(
+                storage.submissions.load(Ordering::SeqCst),
+                expected_callbacks + usize::from(closure)
+            );
+            assert_eq!(*storage.evidence.lock().unwrap(), vec![!rollback]);
+            assert_eq!(owner.report().await.removed, 1);
+            assert_eq!(
+                spool
+                    .traverse(&FinishTraversal::default())
+                    .await
+                    .unwrap()
+                    .pending,
+                0
+            );
+            let view = sql.read(caller()).await.unwrap();
+            assert_eq!(view.read_lease("task").await.unwrap(), None);
+            assert_eq!(view.read_totals().await.unwrap().runs, u64::from(!closure));
+            assert_eq!(view.read_retry("task").await.unwrap().is_some(), !closure);
+            let row = view.get(EntityKind::Run, "run").await.unwrap().unwrap();
+            assert!(
+                matches!(row.entity,Entity::Run(r) if r.status==if closure {RunStatus::Cancelled} else {RunStatus::Failed})
+            );
+            drop(view);
+            owner.shutdown().await.unwrap();
+            let offline = OfflineDatabase::close(sql).await.unwrap();
+            let after = offline.rows().unwrap();
+            assert_ne!(before, after);
+            let changed: Vec<_> = before
+                .tables()
+                .iter()
+                .filter_map(|(table, rows)| {
+                    (after.tables().get(table) != Some(rows)).then_some(table.as_str())
+                })
+                .collect();
+            eprintln!(
+                "SETTLEMENT closure={closure} rollback={rollback} changed={changed:?} before={before:#?} after={after:#?}"
+            );
+            // Replay across actual restart must change no row in any table.
+            let (sql, _) = offline.reopen(StorageOptions::default()).unwrap();
+            spool.persist(record.clone()).await.unwrap();
+            let owner = Owner::new(
+                Arc::new(sql.clone()),
+                spool.clone(),
+                caller(),
+                record.lineage,
+            );
+            owner.recover().await.unwrap();
+            assert!(owner.recover().await.unwrap().claims_allowed());
+            assert_eq!(
+                spool
+                    .traverse(&FinishTraversal::default())
+                    .await
+                    .unwrap()
+                    .pending,
+                0
+            );
+            owner.shutdown().await.unwrap();
+            let offline = OfflineDatabase::close(sql).await.unwrap();
+            assert_eq!(offline.rows().unwrap(), after);
+        }
+    }
+}
+
+#[tokio::test]
+async fn real_row4_and_row6_both_readable_versions_retain_then_restore_close_across_restart() {
+    use orch_infra::data_dir::{confined::ConfinedDir, spool as disk};
+    use orch_infra::sqlite::{StorageOptions, test_support::OfflineDatabase};
+    for row6 in [false, true] {
+        for v2 in [false, true] {
+            let (root, data, sql, _) = synthetic_sqlite();
+            let mut record = seed(&sql).await;
+            let lease = sql
+                .read(caller())
+                .await
+                .unwrap()
+                .read_lease("task")
+                .await
+                .unwrap()
+                .unwrap();
+            let mut offline = OfflineDatabase::close(sql).await.unwrap();
+            let current = offline.lineage().unwrap();
+            if row6 {
+                assert_eq!(record.lineage, current);
+                offline.foreign_lease(&caller(), &lease).unwrap();
+            } else {
+                record.lineage = "synthetic-earlier-token".into();
+            }
+            let before = offline.rows().unwrap();
+            let spool = finish_spool::open(data.clone()).await.unwrap();
+            if v2 {
+                spool.persist(record.clone()).await.unwrap();
+            } else {
+                disk::FinishSpool::open(&ConfinedDir::open(&root.path().join("data")).unwrap())
+                    .unwrap()
+                    .write(&disk::FinishRecord {
+                        project: record.project.clone(),
+                        run: record.run.clone(),
+                        lineage: record.lineage.clone(),
+                        epoch: record.epoch,
+                        status: record.outcome.status,
+                        finished_at: record.outcome.finished_at.clone(),
+                        result: None,
+                        usage: None,
+                        last_event_number: None,
+                    })
+                    .unwrap();
+            }
+            let path = root
+                .path()
+                .join("data/spool/finish")
+                .join(disk::finish_file_name("p", "run"));
+            let retained = std::fs::read(&path).unwrap();
+            // Two independent owners after actual storage reopen. No ordinary
+            // finish retry or startup closure may bypass the lineage disposition.
+            for _ in 0..2 {
+                let (sql, _) = offline.reopen(StorageOptions::default()).unwrap();
+                let owner = Owner::new(
+                    Arc::new(sql.clone()),
+                    spool.clone(),
+                    caller(),
+                    current.clone(),
+                );
+                owner.recover().await.unwrap();
+                let report = owner.recover().await.unwrap();
+                assert!(report.recovery_required);
+                assert!(!report.claims_allowed());
+                assert_eq!(std::fs::read(&path).unwrap(), retained);
+                assert_eq!(report.removed, 0);
+                owner.shutdown().await.unwrap();
+                offline = OfflineDatabase::close(sql).await.unwrap();
+                assert_eq!(offline.rows().unwrap(), before);
+            }
+            // Restore real pages, change lineage, clear leases; the unfinished
+            // row is still not the permitted finished/no-lease disposition.
+            let image = offline.backup().unwrap();
+            offline.restore(image).unwrap();
+            let restored_lineage = offline.lineage().unwrap();
+            assert_ne!(restored_lineage, current);
+            let restored = offline.rows().unwrap();
+            assert!(restored.tables()["leases"].is_empty());
+            let prior_config: Vec<_> = before.tables()["daemon_config"]
+                .iter()
+                .filter(|row| !row.starts_with("[Text(\"lineage\")"))
+                .collect();
+            let restored_config: Vec<_> = restored.tables()["daemon_config"]
+                .iter()
+                .filter(|row| !row.starts_with("[Text(\"lineage\")"))
+                .collect();
+            assert_eq!(restored_config, prior_config);
+            for (table, rows) in before.tables() {
+                if table != "leases" && table != "daemon_config" {
+                    assert_eq!(&restored.tables()[table], rows, "restore {table}");
+                }
+            }
+            let (sql, _) = offline.reopen(StorageOptions::default()).unwrap();
+            let owner = Owner::new(
+                Arc::new(sql.clone()),
+                spool.clone(),
+                caller(),
+                restored_lineage.clone(),
+            );
+            assert!(!owner.recover().await.unwrap().claims_allowed());
+            owner.shutdown().await.unwrap();
+            offline = OfflineDatabase::close(sql).await.unwrap();
+            assert_eq!(offline.rows().unwrap(), restored);
+            assert_eq!(std::fs::read(&path).unwrap(), retained);
+            let (sql, _) = offline.reopen(StorageOptions::default()).unwrap();
+            let mut recovery = record.clone();
+            recovery.lineage = restored_lineage.clone();
+            close_ended(&sql, caller(), recovery).await.unwrap();
+            offline = OfflineDatabase::close(sql).await.unwrap();
+            let closed = offline.rows().unwrap();
+            eprintln!(
+                "LINEAGE row6={row6} v2={v2} before={before:#?} restored={restored:#?} closed={closed:#?}"
+            );
+            // The earlier file, with its original bytes and token, is retired by
+            // the real engine's independent authoritative footprint judgement.
+            let (sql, _) = offline.reopen(StorageOptions::default()).unwrap();
+            let owner = Owner::new(
+                Arc::new(sql.clone()),
+                spool.clone(),
+                caller(),
+                restored_lineage.clone(),
+            );
+            owner.recover().await.unwrap();
+            assert!(owner.recover().await.unwrap().claims_allowed());
+            assert_eq!(owner.report().await.removed, 1);
+            assert!(!path.exists());
+            owner.shutdown().await.unwrap();
+            offline = OfflineDatabase::close(sql).await.unwrap();
+            assert_eq!(offline.rows().unwrap(), closed);
+            let (sql, _) = offline.reopen(StorageOptions::default()).unwrap();
+            let owner = Owner::new(
+                Arc::new(sql.clone()),
+                spool.clone(),
+                caller(),
+                restored_lineage,
+            );
+            assert!(owner.recover().await.unwrap().claims_allowed());
+            assert_eq!(owner.report().await.removed, 0);
+            owner.shutdown().await.unwrap();
+            let offline = OfflineDatabase::close(sql).await.unwrap();
+            assert_eq!(offline.rows().unwrap(), closed);
+        }
+    }
+}
+
+#[tokio::test]
+async fn consumer_evidence_table_distinguishes_applied_and_unapplied_real_sqlite_units() {
+    use orch_core::store::StorageExt;
+    use orch_infra::sqlite::{StorageOptions, test_support::*};
+    for case in [
+        "whole",
+        "run-outcome",
+        "run-usage",
+        "run-nothing",
+        "release-usage",
+        "release-nothing",
+        "unknown",
+        "wrong-epoch",
+        "earlier",
+        "unallocated",
+    ] {
+        for rollback in [false, true] {
+            let (_root, _data, sql, _) = synthetic_sqlite();
+            let mut record = seed(&sql).await;
+            match case {
+                "run-outcome" => {
+                    let r = record.clone();
+                    sql.transaction(caller(), Lane::Claims, move |u| {
+                        u.release_lease(&r.task, &r.lineage, r.epoch)
+                    })
+                    .await
+                    .unwrap();
+                }
+                "run-usage" | "run-nothing" => {
+                    let mut first = record.clone();
+                    if case == "run-usage" {
+                        first.usage = Default::default();
+                    }
+                    finish_once(&sql, caller(), first).await.unwrap();
+                }
+                "release-usage" | "release-nothing" => {
+                    sql.transaction(caller(), Lane::Entities, |u| {
+                        let row = u.get(EntityKind::Run, "run")?.unwrap();
+                        let Entity::Run(mut run) = row.entity else {
+                            panic!()
+                        };
+                        run.status = RunStatus::Succeeded;
+                        u.update(Entity::Run(run), row.revision)?;
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+                    if case == "release-nothing" {
+                        record.usage = Default::default();
+                    }
+                }
+                "unknown" => record.run = "missing-run".into(),
+                "wrong-epoch" => record.epoch += 1,
+                "earlier" => record.lineage = "earlier-synthetic".into(),
+                "unallocated" => {
+                    record.run = "unallocated".into();
+                    sql.transaction(caller(), Lane::Entities, |u| {
+                        let mut run = orch_core::test_support::make_run();
+                        run.id = "unallocated".into();
+                        run.task_id = "task".into();
+                        run.agent_id = "agent".into();
+                        run.attempt = 1;
+                        u.create(Entity::Run(Box::new(run)))?;
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+                }
+                _ => {}
+            }
+            let offline = OfflineDatabase::close(sql).await.unwrap();
+            let before = offline.rows().unwrap();
+            let (sql, control) = offline.reopen(StorageOptions::default()).unwrap();
+            let storage = SettlementStorage {
+                inner: sql.clone(),
+                control,
+                fault: if rollback {
+                    CommitFault::RolledBackUnknown
+                } else {
+                    CommitFault::CommittedUnknown
+                },
+                closure: false,
+                submissions: AtomicUsize::new(0),
+                callbacks: Arc::new(AtomicUsize::new(0)),
+                evidence: Default::default(),
+                gate: None,
+            };
+            let result = finish_attempt(&storage, caller(), record).await;
+            let no_effect = matches!(
+                case,
+                "run-nothing" | "unknown" | "wrong-epoch" | "earlier" | "unallocated"
+            );
+            let committed = !rollback || no_effect;
+            assert_eq!(result.is_ok(), committed, "{case} rollback={rollback}");
+            assert_eq!(*storage.evidence.lock().unwrap(), vec![committed], "{case}");
+            assert_eq!(storage.callbacks.load(Ordering::SeqCst), 1);
+            assert_eq!(storage.submissions.load(Ordering::SeqCst), 1);
+            if let Ok(attempt) = result {
+                assert!(
+                    matches!(
+                        (case, attempt.outcome),
+                        ("whole", FinishOutcome::Finished(_))
+                            | (
+                                "run-outcome",
+                                FinishOutcome::RunOnly {
+                                    wrote: RunOnlyWrite::Outcome,
+                                    ..
+                                }
+                            )
+                            | (
+                                "run-usage",
+                                FinishOutcome::RunOnly {
+                                    wrote: RunOnlyWrite::Usage,
+                                    ..
+                                }
+                            )
+                            | (
+                                "run-nothing",
+                                FinishOutcome::RunOnly {
+                                    wrote: RunOnlyWrite::Nothing,
+                                    ..
+                                }
+                            )
+                            | (
+                                "release-usage",
+                                FinishOutcome::ReleasedOnly {
+                                    wrote: RunOnlyWrite::Usage,
+                                    ..
+                                }
+                            )
+                            | (
+                                "release-nothing",
+                                FinishOutcome::ReleasedOnly {
+                                    wrote: RunOnlyWrite::Nothing,
+                                    ..
+                                }
+                            )
+                            | ("unknown", FinishOutcome::Refused(FinishRefusal::UnknownRun))
+                            | (
+                                "wrong-epoch" | "unallocated",
+                                FinishOutcome::Refused(FinishRefusal::NotTheClaim)
+                            )
+                            | (
+                                "earlier",
+                                FinishOutcome::Refused(FinishRefusal::EarlierLineage)
+                            )
+                    ),
+                    "classification {case}"
+                );
+            }
+            let offline = OfflineDatabase::close(sql).await.unwrap();
+            let after = offline.rows().unwrap();
+            assert_eq!(
+                before == after,
+                rollback || no_effect,
+                "{case} rollback={rollback}"
+            );
+            eprintln!(
+                "EVIDENCE case={case} rollback={rollback} answer={committed} before={before:#?} after={after:#?}"
+            );
+            let (sql, _) = offline.reopen(StorageOptions::default()).unwrap();
+            assert_eq!(
+                OfflineDatabase::close(sql).await.unwrap().rows().unwrap(),
+                after
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn permanent_closure_protects_missing_reassigned_and_newer_rows_on_three_adapters() {
+    use orch_core::store::{
+        StorageExt,
+        leases::{ClaimOutcome, NewLease},
+    };
+    for kind in ["memory", "file", "sqlite"] {
+        for case in [
+            "owned",
+            "task-deleted",
+            "agent-deleted",
+            "task-reassigned",
+            "agent-reassigned",
+            "newer-claim",
+            "preparing",
+            "ended",
+            "missing-lease",
+            "wrong-epoch",
+            "unbound",
+        ] {
+            let f = Fixture::new(kind).await;
+            let mut record = seed(f.storage.as_ref()).await;
+            let old = record.clone();
+            f.storage
+                .transaction(caller(), Lane::Entities, move |u| {
+                    match case {
+                        "task-deleted" | "agent-deleted" => {
+                            let (kind, id) = if case == "task-deleted" {
+                                (EntityKind::Task, "task")
+                            } else {
+                                (EntityKind::Agent, "agent")
+                            };
+                            let row = u.get(kind, id)?.unwrap();
+                            u.delete(kind, id, row.revision)?;
+                        }
+                        "task-reassigned" => {
+                            let row = u.get(EntityKind::Task, "task")?.unwrap();
+                            let Entity::Task(mut task) = row.entity else {
+                                panic!()
+                            };
+                            task.assignee = Some("other".into());
+                            u.update(Entity::Task(task), row.revision)?;
+                        }
+                        "agent-reassigned" => {
+                            let row = u.get(EntityKind::Agent, "agent")?.unwrap();
+                            let Entity::Agent(mut agent) = row.entity else {
+                                panic!()
+                            };
+                            agent.current_task = Some("other".into());
+                            u.update(Entity::Agent(agent), row.revision)?;
+                        }
+                        "newer-claim" | "missing-lease" => {
+                            u.release_lease("task", &old.lineage, old.epoch)?;
+                            if case == "newer-claim" {
+                                assert!(matches!(
+                                    u.claim_lease(
+                                        &NewLease {
+                                            task: "task".into(),
+                                            agent: "agent".into(),
+                                            run: "new-run".into()
+                                        },
+                                        0
+                                    )?,
+                                    ClaimOutcome::Granted(_)
+                                ));
+                            }
+                        }
+                        "preparing" | "ended" => {
+                            let row = u.get(EntityKind::Run, "run")?.unwrap();
+                            let Entity::Run(mut run) = row.entity else {
+                                panic!()
+                            };
+                            run.status = if case == "ended" {
+                                RunStatus::Succeeded
+                            } else {
+                                RunStatus::Preparing
+                            };
+                            u.update(Entity::Run(run), row.revision)?;
+                        }
+                        "unbound" => {
+                            let mut run = orch_core::test_support::make_run();
+                            run.id = "unbound".into();
+                            run.task_id = "task".into();
+                            run.agent_id = "agent".into();
+                            run.attempt = 1;
+                            u.create(Entity::Run(Box::new(run)))?;
+                        }
+                        _ => {}
+                    }
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            if case == "wrong-epoch" {
+                record.epoch += 1;
+            }
+            if case == "unbound" {
+                record.run = "unbound".into();
+            }
+            let before = f.storage.read(caller()).await.unwrap();
+            let task = before.get(EntityKind::Task, "task").await.unwrap();
+            let agent = before.get(EntityKind::Agent, "agent").await.unwrap();
+            let lease = before.read_lease("task").await.unwrap();
+            let run = before.get(EntityKind::Run, &record.run).await.unwrap();
+            drop(before);
+            let sp = spool(&f).await;
+            let storage: Arc<dyn Storage> = if matches!(case, "wrong-epoch" | "unbound") {
+                f.storage.clone()
+            } else {
+                Scripted::new(f.storage.clone(), 2)
+            };
+            let owner = Owner::new(storage, sp.clone(), caller(), record.lineage.clone());
+            assert_eq!(
+                owner.submit(record.clone()).await,
+                Ok(Disposition::Closed),
+                "{kind} {case}"
+            );
+            assert_eq!(
+                sp.traverse(&FinishTraversal::default())
+                    .await
+                    .unwrap()
+                    .pending,
+                0
+            );
+            let after = f.storage.read(caller()).await.unwrap();
+            let related = matches!(case, "owned" | "preparing" | "missing-lease");
+            if related {
+                assert!(
+                    matches!(after.get(EntityKind::Task,"task").await.unwrap().unwrap().entity,Entity::Task(t) if t.status==TaskStatus::Cancelled)
+                );
+                assert!(
+                    matches!(after.get(EntityKind::Agent,"agent").await.unwrap().unwrap().entity,Entity::Agent(a) if a.status==orch_domain::AgentStatus::Idle && a.current_task.is_none())
+                );
+            } else {
+                assert_eq!(
+                    after.get(EntityKind::Task, "task").await.unwrap(),
+                    task,
+                    "{kind} {case}"
+                );
+                assert_eq!(
+                    after.get(EntityKind::Agent, "agent").await.unwrap(),
+                    agent,
+                    "{kind} {case}"
+                );
+            }
+            if matches!(case, "newer-claim" | "wrong-epoch" | "unbound") {
+                assert_eq!(
+                    after.read_lease("task").await.unwrap(),
+                    lease,
+                    "{kind} {case}"
+                );
+            } else {
+                assert_eq!(after.read_lease("task").await.unwrap(), None);
+            }
+            if case == "ended" {
+                assert_eq!(after.get(EntityKind::Run, &record.run).await.unwrap(), run);
+            } else {
+                assert!(
+                    matches!(after.get(EntityKind::Run,&record.run).await.unwrap().unwrap().entity,Entity::Run(r) if r.status==RunStatus::Cancelled)
+                );
+            }
+            assert_eq!(after.read_totals().await.unwrap(), ProjectTotals::default());
+            assert_eq!(after.read_retry("task").await.unwrap(), None);
+            assert_eq!(after.read_run_result(&record.run).await.unwrap(), None);
+            drop(after);
+            owner.shutdown().await.unwrap();
+            if let Some(sql) = &f.sqlite {
+                sql.close().await.unwrap();
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn oversized_result_identity_uses_permanent_closure_but_no_result_finish_is_exempt() {
+    for kind in ["memory", "file", "sqlite"] {
+        for result in [false, true] {
+            let f = Fixture::new(kind).await;
+            let mut r = super::tests::seed_named(f.storage.as_ref(), "p", &"r".repeat(65537)).await;
+            r.outcome.error = None;
+            if !result {
+                r.result = None;
+            }
+            let sp = spool(&f).await;
+            let owner = Owner::new(f.storage.clone(), sp.clone(), caller(), r.lineage.clone());
+            assert_eq!(
+                owner.submit(r.clone()).await,
+                Ok(if result {
+                    Disposition::Closed
+                } else {
+                    Disposition::Committed
+                }),
+                "{kind} result={result}"
+            );
+            let view = f.storage.read(caller()).await.unwrap();
+            assert_eq!(view.read_totals().await.unwrap().runs, u64::from(!result));
+            assert_eq!(view.read_lease("task").await.unwrap(), None);
+            assert_eq!(view.read_run_result(&r.run).await.unwrap(), None);
+            assert!(
+                matches!(view.get(EntityKind::Run,&r.run).await.unwrap().unwrap().entity,Entity::Run(run) if run.status==if result {RunStatus::Cancelled} else {RunStatus::Failed})
+            );
+            assert_eq!(
+                sp.traverse(&FinishTraversal::default())
+                    .await
+                    .unwrap()
+                    .pending,
+                0
+            );
+            drop(view);
+            owner.shutdown().await.unwrap();
+            if let Some(sql) = &f.sqlite {
+                sql.close().await.unwrap();
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn concurrent_duplicate_finish_cannot_spawn_a_second_worker_for_the_owned_record() {
+    let f = Fixture::new("memory").await;
+    let r = seed(f.storage.as_ref()).await;
+    let storage = Scripted::new(f.storage.clone(), 3);
+    let owner = Owner::new(
+        storage.clone(),
+        spool(&f).await,
+        caller(),
+        r.lineage.clone(),
+    );
+    let worker = owner.clone();
+    let first_record = r.clone();
+    let first = tokio::spawn(async move { worker.submit(first_record).await });
+    storage.entered.notified().await;
+    let worker = owner.clone();
+    let second = tokio::spawn(async move { worker.submit(r).await });
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        second.is_finished(),
+        "duplicate must be refused without waiting behind its own writer"
+    );
+    assert_eq!(second.await.unwrap(), Err(owner::Failure::Full));
+    storage.release.notify_one();
+    assert_eq!(first.await.unwrap(), Ok(Disposition::Committed));
+    assert_eq!(storage.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(owner.report().await.active, 0);
+    owner.recover().await.unwrap();
+    assert!(owner.recover().await.unwrap().claims_allowed());
+    owner.shutdown().await.unwrap();
+}
+
+struct FailedClosure {
+    inner: Arc<dyn Storage>,
+    calls: AtomicUsize,
+    entered: tokio::sync::Notify,
+}
+#[async_trait::async_trait]
+impl Storage for FailedClosure {
+    async fn read(&self, c: Caller) -> Result<Box<dyn ReadSnapshot>> {
+        self.inner.read(c).await
+    }
+    async fn write(&self, _: Caller, _: Lane, _: WriteWork) -> Result<()> {
+        panic!("ordinary write")
+    }
+    async fn write_daemon_owned(
+        &self,
+        c: Caller,
+        l: Lane,
+        w: WriteWork,
+        e: Arc<dyn CommitEvidence>,
+    ) -> Result<()> {
+        let n = self.calls.fetch_add(1, Ordering::SeqCst);
+        if n == 0 {
+            self.inner.write_daemon_owned(c, l, w, e).await
+        } else {
+            self.entered.notify_one();
+            Err(StoreError::Backend(orch_core::Error::other(
+                "opaque closure failure",
+            )))
+        }
+    }
+}
+#[tokio::test]
+async fn failed_closure_keeps_record_through_stop_then_reopens_to_shared_closure() {
+    for kind in ["memory", "file", "sqlite"] {
+        let f = Fixture::new(kind).await;
+        let mut r = seed(f.storage.as_ref()).await;
+        r.policy.retry = None; // InvalidFinish in the real callback; closure required.
+        let sp = spool(&f).await;
+        let wrapped = Arc::new(FailedClosure {
+            inner: f.storage.clone(),
+            calls: Default::default(),
+            entered: Default::default(),
+        });
+        let owner = Owner::new(wrapped.clone(), sp.clone(), caller(), r.lineage.clone());
+        let worker = owner.clone();
+        let original = r.clone();
+        let finish = tokio::spawn(async move { worker.submit(original).await });
+        wrapped.entered.notified().await;
+        assert_eq!(
+            sp.traverse(&FinishTraversal::default())
+                .await
+                .unwrap()
+                .pending,
+            1
+        );
+        assert!(!owner.report().await.claims_allowed());
+        owner.shutdown().await.unwrap();
+        assert_eq!(finish.await.unwrap(), Err(owner::Failure::Stopped));
+        assert_eq!(wrapped.calls.load(Ordering::SeqCst), 2);
+        let (storage, sql): (Arc<dyn Storage>, _) = match kind {
+            "sqlite" => {
+                let offline = orch_infra::sqlite::test_support::OfflineDatabase::close(
+                    f.sqlite.as_ref().unwrap().clone(),
+                )
+                .await
+                .unwrap();
+                let (sql, _) = offline
+                    .reopen(orch_infra::sqlite::StorageOptions::default())
+                    .unwrap();
+                (Arc::new(sql.clone()), Some(sql))
+            }
+            "file" => (
+                Arc::new(orch_infra::storage::v2::FileStorage::new(
+                    f.root.path().join("file"),
+                )),
+                None,
+            ),
+            _ => (f.storage.clone(), None),
+        };
+        let owner = Owner::new(storage.clone(), sp.clone(), caller(), r.lineage);
+        owner.recover().await.unwrap();
+        assert!(owner.recover().await.unwrap().claims_allowed());
+        assert_eq!(
+            sp.traverse(&FinishTraversal::default())
+                .await
+                .unwrap()
+                .pending,
+            0
+        );
+        let view = storage.read(caller()).await.unwrap();
+        assert!(
+            matches!(view.get(EntityKind::Run,"run").await.unwrap().unwrap().entity,Entity::Run(r) if r.status==RunStatus::Cancelled)
+        );
+        assert_eq!(view.read_lease("task").await.unwrap(), None);
+        assert_eq!(view.read_totals().await.unwrap(), ProjectTotals::default());
+        assert_eq!(
+            view.read_run_usage("run").await.unwrap(),
+            Some(Default::default())
+        );
+        assert_eq!(view.read_retry("task").await.unwrap(), None);
+        drop(view);
+        owner.shutdown().await.unwrap();
+        if let Some(sql) = sql {
+            sql.close().await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn accepted_queue_cancellation_drains_publication_and_reports_only_unspooled_stop_loss() {
+    use orch_core::store::{StorageExt, leases::ClaimedRunOutcome};
+    for kind in ["memory", "file", "sqlite"] {
+        let f = Fixture::new(kind).await;
+        let template = seed(f.storage.as_ref()).await;
+        let mut records = vec![template.clone()];
+        for n in 1..=32 {
+            let mut r = template.clone();
+            r.run = format!("run-{n}");
+            r.task = format!("task-{n}");
+            r.agent = format!("agent-{n}");
+            let next = r.clone();
+            let lease = f
+                .storage
+                .transaction(caller(), Lane::Entities, move |u| {
+                    let mut t = orch_core::test_support::make_task();
+                    t.id = next.task.clone();
+                    t.status = TaskStatus::InProgress;
+                    t.assignee = Some(next.agent.clone());
+                    t.attempts = 1;
+                    t.max_attempts = 3;
+                    u.create(Entity::Task(Box::new(t)))?;
+                    let mut a = orch_core::test_support::make_agent();
+                    a.id = next.agent.clone();
+                    a.status = orch_domain::AgentStatus::Running;
+                    a.current_task = Some(next.task.clone());
+                    u.create(Entity::Agent(Box::new(a)))?;
+                    let mut run = orch_core::test_support::make_run();
+                    run.id = next.run;
+                    run.task_id = next.task;
+                    run.agent_id = next.agent;
+                    run.attempt = 1;
+                    run.status = RunStatus::Running;
+                    let ClaimedRunOutcome::Granted { lease, .. } =
+                        u.allocate_claimed_run(run, 0)?
+                    else {
+                        panic!()
+                    };
+                    Ok(lease)
+                })
+                .await
+                .unwrap();
+            r.lineage = lease.lineage;
+            r.epoch = lease.epoch;
+            records.push(r);
+        }
+        let sp = spool(&f).await;
+        let storage = Scripted::new(f.storage.clone(), 3);
+        let owner = Owner::new(storage.clone(), sp.clone(), caller(), template.lineage);
+        let worker = owner.clone();
+        let r = records[0].clone();
+        let mut waiters = vec![tokio::spawn(async move { worker.submit(r).await })];
+        storage.entered.notified().await;
+        for r in records.iter().take(32).skip(1).cloned() {
+            let worker = owner.clone();
+            waiters.push(tokio::spawn(async move { worker.submit(r).await }));
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while owner.report().await.active != 32 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            owner.submit(records[32].clone()).await,
+            Err(owner::Failure::Full)
+        );
+        // The first file is synced. The serialized workers still own the
+        // other queued observations in memory, plus the refused observation.
+        assert_eq!(owner.unsafe_finishes().await.len(), 32);
+        assert!(owner.unsafe_finishes().await.contains(&records[32].run));
+        for w in waiters {
+            w.abort();
+            assert!(w.await.unwrap_err().is_cancelled());
+        }
+        let worker = owner.clone();
+        let stop = tokio::spawn(async move { worker.shutdown().await });
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !stop.is_finished(),
+            "stop cannot cancel the admitted writer"
+        );
+        storage.release.notify_one();
+        let report = stop.await.unwrap().unwrap();
+        assert_eq!(report.active, 0);
+        assert_eq!(storage.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            sp.traverse(&FinishTraversal::default())
+                .await
+                .unwrap()
+                .pending,
+            31
+        );
+        assert_eq!(owner.unsafe_finishes().await, vec![records[32].run.clone()]);
+        let next = Owner::new(
+            f.storage.clone(),
+            sp.clone(),
+            caller(),
+            records[0].lineage.clone(),
+        );
+        next.recover().await.unwrap();
+        assert!(next.recover().await.unwrap().claims_allowed());
+        assert_eq!(
+            sp.traverse(&FinishTraversal::default())
+                .await
+                .unwrap()
+                .pending,
+            0
+        );
+        let view = f.storage.read(caller()).await.unwrap();
+        assert_eq!(view.read_totals().await.unwrap().runs, 32);
+        assert!(view.read_lease(&records[32].task).await.unwrap().is_some());
+        drop(view);
+        // The one refused, unspooled observation is explicitly listed as stop
+        // loss; R41 closes that unfinished run instead of inventing its result.
+        close_ended(f.storage.as_ref(), caller(), records[32].clone())
+            .await
+            .unwrap();
+        next.shutdown().await.unwrap();
+        if let Some(sql) = &f.sqlite {
+            sql.close().await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn corrupted_full_error_is_checked_before_any_consumer_callback_or_partial_outcome() {
+    for kind in ["memory", "file", "sqlite"] {
+        for damage in ["missing", "size", "hash", "utf8"] {
+            let f = Fixture::new(kind).await;
+            let r = seed(f.storage.as_ref()).await;
+            let sp = spool(&f).await;
+            sp.persist(r.clone()).await.unwrap();
+            let objects = f.root.path().join("finish-data/spool/error-blobs/objects");
+            let files: Vec<_> = std::fs::read_dir(objects)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .collect();
+            assert_eq!(files.len(), 1);
+            let path = &files[0];
+            match damage {
+                "missing" => std::fs::remove_file(path).unwrap(),
+                "size" => std::fs::write(path, b"short").unwrap(),
+                _ => {
+                    let mut bytes = std::fs::read(path).unwrap();
+                    bytes[0] = if damage == "utf8" { 0xff } else { b'a' };
+                    std::fs::write(path, bytes).unwrap();
+                }
+            }
+            let before = f.storage.read(caller()).await.unwrap();
+            let run = before.get(EntityKind::Run, "run").await.unwrap();
+            let task = before.get(EntityKind::Task, "task").await.unwrap();
+            let agent = before.get(EntityKind::Agent, "agent").await.unwrap();
+            let leases = before.read_leases().await.unwrap();
+            drop(before);
+            // Do not republish: the live observation could repair a missing
+            // object. Startup has only the retained record and damaged bytes.
+            let storage = Scripted::new(f.storage.clone(), 0);
+            let owner = Owner::new(storage.clone(), sp.clone(), caller(), r.lineage);
+            owner.recover().await.unwrap();
+            let report = owner.recover().await.unwrap();
+            assert!(!report.claims_allowed());
+            assert!(report.recovery_required);
+            assert_eq!(report.terminal_removed, 0);
+            assert_eq!(
+                sp.traverse(&FinishTraversal::default())
+                    .await
+                    .unwrap()
+                    .pending,
+                1
+            );
+            assert_eq!(storage.calls.load(Ordering::SeqCst), 0);
+            let view = f.storage.read(caller()).await.unwrap();
+            assert_eq!(view.get(EntityKind::Run, "run").await.unwrap(), run);
+            assert_eq!(view.get(EntityKind::Task, "task").await.unwrap(), task);
+            assert_eq!(view.get(EntityKind::Agent, "agent").await.unwrap(), agent);
+            assert_eq!(view.read_leases().await.unwrap(), leases);
+            assert_eq!(view.read_totals().await.unwrap(), ProjectTotals::default());
+            assert_eq!(view.read_run_result("run").await.unwrap(), None);
+            drop(view);
+            owner.shutdown().await.unwrap();
+            if let Some(sql) = &f.sqlite {
+                sql.close().await.unwrap();
+            }
+        }
+    }
+}
+
+fn relative_files(root: &std::path::Path) -> std::collections::BTreeSet<std::path::PathBuf> {
+    fn visit(
+        root: &std::path::Path,
+        here: &std::path::Path,
+        files: &mut std::collections::BTreeSet<std::path::PathBuf>,
+    ) {
+        for entry in std::fs::read_dir(here).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                visit(root, &entry.path(), files);
+            } else {
+                files.insert(entry.path().strip_prefix(root).unwrap().to_owned());
+            }
+        }
+    }
+    let mut files = Default::default();
+    visit(root, root, &mut files);
+    files
+}
+
+struct PublicationGate {
+    inner: Arc<dyn FinishSpool>,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+#[async_trait::async_trait]
+impl FinishSpool for PublicationGate {
+    async fn persist(&self, r: FinishRecord) -> port_result::Result<()> {
+        self.inner.persist(r).await?;
+        self.entered.notify_one();
+        self.release.notified().await;
+        Ok(())
+    }
+    async fn select(&self) -> port_result::Result<Selection> {
+        self.inner.select().await
+    }
+    async fn traverse(&self, c: &FinishTraversal) -> port_result::Result<TraversalStep> {
+        self.inner.traverse(c).await
+    }
+    async fn select_exact(
+        &self,
+        r: FinishRecord,
+    ) -> port_result::Result<Option<Arc<dyn SelectedFinish>>> {
+        self.inner.select_exact(r).await
+    }
+}
+#[tokio::test]
+async fn cancelled_publication_keeps_drain_watermark_and_gaps_for_restart_before_lease_release() {
+    for kind in ["memory", "file", "sqlite"] {
+        let f = Fixture::new(kind).await;
+        let r = seed(f.storage.as_ref()).await;
+        let sp = spool(&f).await;
+        let gated = Arc::new(PublicationGate {
+            inner: sp.clone(),
+            entered: Default::default(),
+            release: Default::default(),
+        });
+        let owner = Owner::new(
+            f.storage.clone(),
+            gated.clone(),
+            caller(),
+            r.lineage.clone(),
+        );
+        let mut collector = super::collector::Collector::default();
+        for n in 0..300 {
+            collector
+                .push(orch_domain::RunEvent {
+                    timestamp: "2026-01-01T00:00:00.000Z".into(),
+                    event_type: orch_domain::RunEventType::AgentOutput,
+                    data: serde_json::json!(n),
+                })
+                .unwrap();
+        }
+        let worker = owner.clone();
+        let record = r.clone();
+        let waiter = tokio::spawn(async move { worker.submit_collected(record, collector).await });
+        gated.entered.notified().await;
+        waiter.abort();
+        assert!(waiter.await.unwrap_err().is_cancelled());
+        let selected = sp
+            .traverse(&FinishTraversal::default())
+            .await
+            .unwrap()
+            .entry
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(selected.record(),crate::container::finish_spool::port::StoredFinish::V2(r) if r.last_event_number==Some(300) && r.event_gaps==vec![(0,44)])
+        );
+        drop(selected);
+        let view = f.storage.read(caller()).await.unwrap();
+        assert!(view.read_lease("task").await.unwrap().is_some());
+        let events = view.read_events("run", 0, 1000).await.unwrap();
+        assert_eq!(events.len(), 256);
+        assert_eq!(
+            (events.first().unwrap().seq, events.last().unwrap().seq),
+            (45, 300)
+        );
+        let gaps = view.read_event_gaps("run").await.unwrap();
+        assert_eq!(
+            gaps,
+            vec![orch_core::store::events::EventGap {
+                after_seq: 0,
+                dropped: 44
+            }]
+        );
+        drop(view);
+        let worker = owner.clone();
+        let stop = tokio::spawn(async move { worker.shutdown().await });
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!stop.is_finished());
+        gated.release.notify_one();
+        stop.await.unwrap().unwrap();
+        assert_eq!(
+            sp.traverse(&FinishTraversal::default())
+                .await
+                .unwrap()
+                .pending,
+            1
+        );
+        let (storage, sql): (Arc<dyn Storage>, _) = match kind {
+            "sqlite" => {
+                let offline = orch_infra::sqlite::test_support::OfflineDatabase::close(
+                    f.sqlite.as_ref().unwrap().clone(),
+                )
+                .await
+                .unwrap();
+                let (sql, _) = offline
+                    .reopen(orch_infra::sqlite::StorageOptions::default())
+                    .unwrap();
+                (Arc::new(sql.clone()), Some(sql))
+            }
+            "file" => (
+                Arc::new(orch_infra::storage::v2::FileStorage::new(
+                    f.root.path().join("file"),
+                )),
+                None,
+            ),
+            _ => (f.storage.clone(), None),
+        };
+        let next = Owner::new(storage.clone(), sp.clone(), caller(), r.lineage);
+        next.recover().await.unwrap();
+        assert!(next.recover().await.unwrap().claims_allowed());
+        let view = storage.read(caller()).await.unwrap();
+        assert_eq!(view.read_events("run", 0, 1000).await.unwrap(), events);
+        assert_eq!(view.read_event_gaps("run").await.unwrap(), gaps);
+        assert_eq!(view.read_lease("task").await.unwrap(), None);
+        assert_eq!(view.read_totals().await.unwrap().runs, 1);
+        drop(view);
+        next.shutdown().await.unwrap();
+        if let Some(sql) = sql {
+            sql.close().await.unwrap();
+        }
+    }
+}
+
+struct RetirementSpool {
+    inner: Arc<dyn FinishSpool>,
+    path: std::path::PathBuf,
+    replacement: bool,
+    fail: Arc<std::sync::atomic::AtomicBool>,
+}
+struct RetirementSelection {
+    inner: Arc<dyn SelectedFinish>,
+    path: std::path::PathBuf,
+    replacement: bool,
+    fail: Arc<std::sync::atomic::AtomicBool>,
+}
+#[async_trait::async_trait]
+impl SelectedFinish for RetirementSelection {
+    fn record(&self) -> &crate::container::finish_spool::port::StoredFinish {
+        self.inner.record()
+    }
+    async fn acknowledge(&self) -> port_result::Result<()> {
+        if self.fail.swap(false, Ordering::SeqCst) {
+            if self.replacement {
+                std::fs::write(&self.path, b"damaged replacement").unwrap();
+            } else {
+                return Err(SpoolError::Unavailable);
+            }
+        }
+        self.inner.acknowledge().await
+    }
+}
+#[async_trait::async_trait]
+impl FinishSpool for RetirementSpool {
+    async fn persist(&self, r: FinishRecord) -> port_result::Result<()> {
+        self.inner.persist(r).await
+    }
+    async fn select(&self) -> port_result::Result<Selection> {
+        self.inner.select().await
+    }
+    async fn traverse(&self, c: &FinishTraversal) -> port_result::Result<TraversalStep> {
+        self.inner.traverse(c).await
+    }
+    async fn select_exact(
+        &self,
+        r: FinishRecord,
+    ) -> port_result::Result<Option<Arc<dyn SelectedFinish>>> {
+        Ok(self.inner.select_exact(r).await?.map(|inner| {
+            Arc::new(RetirementSelection {
+                inner,
+                path: self.path.clone(),
+                replacement: self.replacement,
+                fail: self.fail.clone(),
+            }) as Arc<dyn SelectedFinish>
+        }))
+    }
+}
+#[tokio::test]
+async fn failed_or_replaced_conditional_retirement_never_resubmits_known_committed_finish() {
+    for kind in ["memory", "file", "sqlite"] {
+        for replacement in [false, true] {
+            let f = Fixture::new(kind).await;
+            let r = seed(f.storage.as_ref()).await;
+            let sp = spool(&f).await;
+            sp.persist(r.clone()).await.unwrap();
+            let path = f
+                .root
+                .path()
+                .join("finish-data/spool/finish")
+                .join(orch_infra::data_dir::spool::finish_file_name("p", "run"));
+            let bytes = std::fs::read(&path).unwrap();
+            let faults = Arc::new(RetirementSpool {
+                inner: sp.clone(),
+                path: path.clone(),
+                replacement,
+                fail: Arc::new(true.into()),
+            });
+            let storage = Scripted::new(f.storage.clone(), 0);
+            let owner = Owner::new(storage.clone(), faults, caller(), r.lineage.clone());
+            assert_eq!(
+                owner.submit(r).await,
+                Err(owner::Failure::Spool(if replacement {
+                    SpoolError::Conflict
+                } else {
+                    SpoolError::Unavailable
+                }))
+            );
+            assert!(path.exists());
+            assert!(!owner.report().await.claims_allowed());
+            assert_eq!(storage.calls.load(Ordering::SeqCst), 1);
+            if replacement {
+                assert_eq!(std::fs::read(&path).unwrap(), b"damaged replacement");
+                assert_eq!(
+                    owner.recover().await.unwrap_err(),
+                    owner::Failure::Spool(SpoolError::Conflict)
+                );
+                assert_eq!(storage.calls.load(Ordering::SeqCst), 1);
+                // Explicit operator restoration of the original recovery facts.
+                std::fs::write(&path, &bytes).unwrap();
+            }
+            owner.recover().await.unwrap();
+            assert!(owner.recover().await.unwrap().claims_allowed());
+            assert!(!path.exists());
+            assert_eq!(storage.calls.load(Ordering::SeqCst), 1);
+            assert_eq!(owner.report().await.removed, 1);
+            assert_eq!(
+                f.storage
+                    .read(caller())
+                    .await
+                    .unwrap()
+                    .read_totals()
+                    .await
+                    .unwrap()
+                    .runs,
+                1
+            );
+            owner.shutdown().await.unwrap();
+            if let Some(sql) = &f.sqlite {
+                sql.close().await.unwrap();
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn terminal_outcomes_explicit_overrides_accounting_and_cleanup_replay_once_on_three_adapters()
+{
+    for kind in ["memory", "file", "sqlite"] {
+        for outcome in [
+            RunStatus::Succeeded,
+            RunStatus::Failed,
+            RunStatus::TimedOut,
+            RunStatus::Cancelled,
+        ] {
+            for exhausted in [false, true] {
+                for local in [false, true] {
+                    for override_status in [
+                        None,
+                        Some(TaskStatus::Review),
+                        Some(TaskStatus::Done),
+                        Some(TaskStatus::Failed),
+                        Some(TaskStatus::Cancelled),
+                    ] {
+                        let f = Fixture::new(kind).await;
+                        let mut r = seed(f.storage.as_ref()).await;
+                        r.outcome.status = outcome;
+                        r.outcome.error = None;
+                        r.policy.max_attempts = if exhausted { 1 } else { 3 };
+                        if exhausted {
+                            r.policy.retry = None;
+                        }
+                        r.policy.local_accounting = local;
+                        r.policy.remove_workspace = true;
+                        r.policy.completion_override = override_status;
+                        let expected =
+                            override_status.unwrap_or(if outcome == RunStatus::Succeeded {
+                                TaskStatus::Review
+                            } else if outcome == RunStatus::Cancelled {
+                                TaskStatus::Cancelled
+                            } else if exhausted {
+                                TaskStatus::Failed
+                            } else {
+                                TaskStatus::Retrying
+                            });
+                        let sp = spool(&f).await;
+                        let owner =
+                            Owner::new(f.storage.clone(), sp.clone(), caller(), r.lineage.clone());
+                        // Retained recovery and ordinary delivery share evaluation.
+                        sp.persist(r.clone()).await.unwrap();
+                        owner.recover().await.unwrap();
+                        assert!(owner.recover().await.unwrap().claims_allowed());
+                        let view = f.storage.read(caller()).await.unwrap();
+                        let Entity::Task(task) = view
+                            .get(EntityKind::Task, "task")
+                            .await
+                            .unwrap()
+                            .unwrap()
+                            .entity
+                        else {
+                            panic!()
+                        };
+                        assert_eq!(
+                            task.status, expected,
+                            "{kind} {outcome:?} {override_status:?}"
+                        );
+                        let Entity::Agent(agent) = view
+                            .get(EntityKind::Agent, "agent")
+                            .await
+                            .unwrap()
+                            .unwrap()
+                            .entity
+                        else {
+                            panic!()
+                        };
+                        assert_eq!(agent.status, orch_domain::AgentStatus::Idle);
+                        assert_eq!(agent.current_task, None);
+                        assert_eq!(agent.stats.total_runs, u64::from(local));
+                        assert_eq!(agent.stats.total_runtime_ms, if local { 13 } else { 0 });
+                        assert_eq!(
+                            agent.stats.tasks_completed,
+                            u64::from(local && outcome == RunStatus::Succeeded)
+                        );
+                        assert_eq!(
+                            agent.stats.tasks_failed,
+                            u64::from(local && outcome != RunStatus::Succeeded)
+                        );
+                        assert_eq!(
+                            view.read_retry("task").await.unwrap().is_some(),
+                            expected == TaskStatus::Retrying
+                        );
+                        let intents = view.read_pending_intents(0, 100).await.unwrap();
+                        assert_eq!(intents.len(), 1);
+                        assert!(
+                            matches!(&intents[0].payload,orch_core::store::intents::IntentPayload::WorkspaceRemove {task} if task=="task")
+                        );
+                        let totals = view.read_totals().await.unwrap();
+                        assert_eq!(totals.runs, 1);
+                        assert_eq!(
+                            totals.tasks_completed,
+                            u64::from(outcome == RunStatus::Succeeded)
+                        );
+                        assert_eq!(
+                            totals.tasks_failed,
+                            u64::from(expected == TaskStatus::Failed)
+                        );
+                        assert_eq!(totals.tokens_input, Some(0));
+                        assert_eq!(totals.tokens_output, None);
+                        drop(view);
+                        assert_eq!(owner.submit(r).await, Ok(Disposition::Committed));
+                        let view = f.storage.read(caller()).await.unwrap();
+                        assert_eq!(view.read_totals().await.unwrap(), totals);
+                        assert_eq!(view.read_pending_intents(0, 100).await.unwrap(), intents);
+                        drop(view);
+                        owner.shutdown().await.unwrap();
+                        if let Some(sql) = &f.sqlite {
+                            sql.close().await.unwrap();
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn closed_real_writer_keeps_finish_reports_error_and_reopens_before_recovery_admission() {
+    use orch_infra::sqlite::{StorageOptions, test_support::OfflineDatabase};
+    let (_root, data, sql, _) = synthetic_sqlite();
+    let r = seed(&sql).await;
+    let offline = OfflineDatabase::close(sql).await.unwrap();
+    let before = offline.rows().unwrap();
+    let (closed, _) = offline.reopen(StorageOptions::default()).unwrap();
+    let offline = OfflineDatabase::close(closed.clone()).await.unwrap();
+    let sp = finish_spool::open(data).await.unwrap();
+    let storage = Scripted::new(Arc::new(closed.clone()), 0);
+    let owner = Owner::new(storage.clone(), sp.clone(), caller(), r.lineage.clone());
+    let worker = owner.clone();
+    let record = r.clone();
+    let waiter = tokio::spawn(async move { worker.submit(record).await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while storage.calls.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let report = owner.shutdown().await.unwrap();
+    assert_eq!(report.last_error, Some(owner::Failure::Stopped));
+    assert!(!report.claims_allowed());
+    assert_eq!(waiter.await.unwrap(), Err(owner::Failure::Stopped));
+    assert_eq!(
+        sp.traverse(&FinishTraversal::default())
+            .await
+            .unwrap()
+            .pending,
+        1
+    );
+    assert!(owner.unsafe_finishes().await.is_empty());
+    assert_eq!(offline.rows().unwrap(), before);
+    let (sql, _) = offline.reopen(StorageOptions::default()).unwrap();
+    let next = Owner::new(Arc::new(sql.clone()), sp.clone(), caller(), r.lineage);
+    assert!(!next.report().await.claims_allowed());
+    next.recover().await.unwrap();
+    assert!(next.recover().await.unwrap().claims_allowed());
+    assert_eq!(
+        sql.read(caller())
+            .await
+            .unwrap()
+            .read_totals()
+            .await
+            .unwrap()
+            .runs,
+        1
+    );
+    next.shutdown().await.unwrap();
+    sql.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn success_policy_flags_survive_capture_and_replay_but_never_authorize_done() {
+    for kind in ["memory", "file", "sqlite"] {
+        for autonomous in [false, true] {
+            for remote in [false, true] {
+                for approval in [
+                    None,
+                    Some(orch_domain::ApprovalPolicy::Auto),
+                    Some(orch_domain::ApprovalPolicy::Suggest),
+                    Some(orch_domain::ApprovalPolicy::Manual),
+                ] {
+                    for replay in [false, true] {
+                        let f = Fixture::new(kind).await;
+                        let mut r = seed(f.storage.as_ref()).await;
+                        r.outcome.status = RunStatus::Succeeded;
+                        r.outcome.error = None;
+                        r.outcome.error_kind = None;
+                        r.policy.task_autonomous = autonomous;
+                        r.policy.remote_controlled = remote;
+                        r.policy.approval_policy = approval;
+                        r.policy.local_accounting = !remote;
+                        assert_eq!(r.policy.completion_override, None);
+                        let sp = spool(&f).await;
+                        sp.persist(r.clone()).await.unwrap();
+                        let selected = sp.select_exact(r.clone()).await.unwrap().unwrap();
+                        assert!(
+                            matches!(selected.record(),crate::container::finish_spool::port::StoredFinish::V2(saved) if saved.as_ref()==&r)
+                        );
+                        if !replay {
+                            selected.acknowledge().await.unwrap();
+                        }
+                        drop(selected);
+                        let owner =
+                            Owner::new(f.storage.clone(), sp.clone(), caller(), r.lineage.clone());
+                        if replay {
+                            owner.recover().await.unwrap();
+                            owner.recover().await.unwrap();
+                        } else {
+                            assert_eq!(owner.submit(r.clone()).await, Ok(Disposition::Committed));
+                        }
+                        let view = f.storage.read(caller()).await.unwrap();
+                        assert!(
+                            matches!(view.get(EntityKind::Task,"task").await.unwrap().unwrap().entity,Entity::Task(t) if t.status==TaskStatus::Review)
+                        );
+                        assert!(
+                            matches!(view.get(EntityKind::Run,"run").await.unwrap().unwrap().entity,Entity::Run(run) if run.status==RunStatus::Succeeded)
+                        );
+                        assert_eq!(
+                            view.read_run_usage("run").await.unwrap(),
+                            Some(r.usage.clone())
+                        );
+                        let totals = view.read_totals().await.unwrap();
+                        assert_eq!(totals.runs, 1);
+                        assert_eq!(view.read_lease("task").await.unwrap(), None);
+                        drop(view);
+                        assert_eq!(owner.submit(r).await, Ok(Disposition::Committed));
+                        assert_eq!(
+                            f.storage
+                                .read(caller())
+                                .await
+                                .unwrap()
+                                .read_totals()
+                                .await
+                                .unwrap(),
+                            totals
+                        );
+                        owner.shutdown().await.unwrap();
+                        if let Some(sql) = &f.sqlite {
+                            sql.close().await.unwrap();
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn invalid_completion_override_is_refused_before_accepting_or_mutating_the_observation() {
+    for kind in ["memory", "file", "sqlite"] {
+        for invalid in [
+            TaskStatus::Todo,
+            TaskStatus::InProgress,
+            TaskStatus::Retrying,
+        ] {
+            let f = Fixture::new(kind).await;
+            let mut r = seed(f.storage.as_ref()).await;
+            r.outcome.status = RunStatus::Succeeded;
+            r.policy.completion_override = Some(invalid);
+            let before = f.storage.read(caller()).await.unwrap();
+            let run = before.get(EntityKind::Run, "run").await.unwrap();
+            let task = before.get(EntityKind::Task, "task").await.unwrap();
+            let agent = before.get(EntityKind::Agent, "agent").await.unwrap();
+            let leases = before.read_leases().await.unwrap();
+            drop(before);
+            let sp = spool(&f).await;
+            let owner = Owner::new(f.storage.clone(), sp.clone(), caller(), r.lineage.clone());
+            assert_eq!(owner.submit(r).await, Err(owner::Failure::Invalid));
+            assert_eq!(owner.report().await.active, 0);
+            assert!(owner.unsafe_finishes().await.is_empty());
+            assert_eq!(
+                sp.traverse(&FinishTraversal::default())
+                    .await
+                    .unwrap()
+                    .pending,
+                0
+            );
+            let after = f.storage.read(caller()).await.unwrap();
+            assert_eq!(after.get(EntityKind::Run, "run").await.unwrap(), run);
+            assert_eq!(after.get(EntityKind::Task, "task").await.unwrap(), task);
+            assert_eq!(after.get(EntityKind::Agent, "agent").await.unwrap(), agent);
+            assert_eq!(after.read_leases().await.unwrap(), leases);
+            assert_eq!(after.read_totals().await.unwrap(), ProjectTotals::default());
+            drop(after);
+            owner.shutdown().await.unwrap();
+            if let Some(sql) = &f.sqlite {
+                sql.close().await.unwrap();
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn cancellation_during_real_unknown_evidence_keeps_record_until_finish_or_closure_settles() {
+    use orch_infra::sqlite::{StorageOptions, test_support::*};
+    for closure in [false, true] {
+        for rollback in [false, true] {
+            let (_root, data, sql, _) = synthetic_sqlite();
+            let mut r = seed(&sql).await;
+            if closure {
+                r.policy.retry = None;
+                r.usage = Default::default();
+                r.outcome.tokens = None;
+            }
+            let offline = OfflineDatabase::close(sql).await.unwrap();
+            let before = offline.rows().unwrap();
+            let (sql, control) = offline.reopen(StorageOptions::default()).unwrap();
+            let gate = Arc::new(EvidenceGate {
+                entered: Default::default(),
+                release: Default::default(),
+            });
+            let storage = Arc::new(SettlementStorage {
+                inner: sql.clone(),
+                control,
+                fault: if rollback {
+                    CommitFault::RolledBackUnknown
+                } else {
+                    CommitFault::CommittedUnknown
+                },
+                closure,
+                submissions: Default::default(),
+                callbacks: Arc::new(Default::default()),
+                evidence: Default::default(),
+                gate: Some(gate.clone()),
+            });
+            let sp = finish_spool::open(data).await.unwrap();
+            let owner = Owner::new(storage.clone(), sp.clone(), caller(), r.lineage.clone());
+            let worker = owner.clone();
+            let record = r.clone();
+            let waiter = tokio::spawn(async move { worker.submit(record).await });
+            gate.entered.notified().await;
+            assert_eq!(storage.callbacks.load(Ordering::SeqCst), 1);
+            assert_eq!(owner.report().await.removed, 0);
+            assert!(!owner.report().await.claims_allowed());
+            assert_eq!(
+                sp.traverse(&FinishTraversal::default())
+                    .await
+                    .unwrap()
+                    .pending,
+                1
+            );
+            waiter.abort();
+            assert!(waiter.await.unwrap_err().is_cancelled());
+            assert_eq!(
+                storage.submissions.load(Ordering::SeqCst),
+                1 + usize::from(closure)
+            );
+            assert!(storage.evidence.lock().unwrap().is_empty());
+            gate.release.notify_one();
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while owner.report().await.active != 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                storage.callbacks.load(Ordering::SeqCst),
+                1 + usize::from(rollback)
+            );
+            assert_eq!(*storage.evidence.lock().unwrap(), vec![!rollback]);
+            assert_eq!(owner.report().await.removed, 1);
+            assert_eq!(
+                sp.traverse(&FinishTraversal::default())
+                    .await
+                    .unwrap()
+                    .pending,
+                0
+            );
+            owner.shutdown().await.unwrap();
+            let offline = OfflineDatabase::close(sql).await.unwrap();
+            let after = offline.rows().unwrap();
+            assert_ne!(after, before);
+            eprintln!(
+                "CANCEL_UNKNOWN closure={closure} rollback={rollback} before={before:#?} after={after:#?}"
+            );
+            let (sql, _) = offline.reopen(StorageOptions::default()).unwrap();
+            let next = Owner::new(Arc::new(sql.clone()), sp.clone(), caller(), r.lineage);
+            assert!(next.recover().await.unwrap().claims_allowed());
+            next.shutdown().await.unwrap();
+            assert_eq!(
+                OfflineDatabase::close(sql).await.unwrap().rows().unwrap(),
+                after
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn authorized_override_cannot_escape_stale_or_reassigned_claim_guards() {
+    use orch_core::store::{StorageExt, leases::ClaimedRunOutcome};
+    for kind in ["memory", "file", "sqlite"] {
+        for case in [
+            "current",
+            "released",
+            "newer",
+            "reassigned",
+            "earlier",
+            "wrong-epoch",
+        ] {
+            for replay in [false, true] {
+                let f = Fixture::new(kind).await;
+                let mut r = seed(f.storage.as_ref()).await;
+                r.outcome.status = RunStatus::Succeeded;
+                r.outcome.error = None;
+                // A synthetic prior decision authorizes Done only for this exact
+                // project/task/run/attempt. It grants no claim ownership.
+                r.policy.completion_override = Some(TaskStatus::Done);
+                let original_lineage = r.lineage.clone();
+                let old = r.clone();
+                f.storage
+                    .transaction(caller(), Lane::Entities, move |u| {
+                        if matches!(case, "released" | "newer") {
+                            u.release_lease("task", &old.lineage, old.epoch)?;
+                            if case == "newer" {
+                                let mut next = orch_core::test_support::make_run();
+                                next.id = "newer".into();
+                                next.task_id = "task".into();
+                                next.agent_id = "agent".into();
+                                next.attempt = 2;
+                                next.status = RunStatus::Running;
+                                assert!(matches!(
+                                    u.allocate_claimed_run(next, 0)?,
+                                    ClaimedRunOutcome::Granted { .. }
+                                ));
+                            }
+                        }
+                        if case == "reassigned" {
+                            let row = u.get(EntityKind::Task, "task")?.unwrap();
+                            let Entity::Task(mut task) = row.entity else {
+                                panic!()
+                            };
+                            task.assignee = Some("other".into());
+                            u.update(Entity::Task(task), row.revision)?;
+                        }
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+                if case == "earlier" {
+                    r.lineage = "earlier-synthetic".into();
+                }
+                if case == "wrong-epoch" {
+                    r.epoch += 1;
+                }
+                let current = if case == "earlier" {
+                    original_lineage
+                } else {
+                    r.lineage.clone()
+                };
+                let before = f.storage.read(caller()).await.unwrap();
+                let task = before.get(EntityKind::Task, "task").await.unwrap();
+                let agent = before.get(EntityKind::Agent, "agent").await.unwrap();
+                let lease = before.read_lease("task").await.unwrap();
+                let run = before.get(EntityKind::Run, "run").await.unwrap();
+                let newer = before.get(EntityKind::Run, "newer").await.unwrap();
+                drop(before);
+                let sp = spool(&f).await;
+                let owner = Owner::new(f.storage.clone(), sp.clone(), caller(), current);
+                if replay {
+                    sp.persist(r.clone()).await.unwrap();
+                    owner.recover().await.unwrap();
+                    owner.recover().await.unwrap();
+                } else {
+                    owner.submit(r.clone()).await.unwrap();
+                }
+                let view = f.storage.read(caller()).await.unwrap();
+                assert_eq!(view.get(EntityKind::Run, "newer").await.unwrap(), newer);
+                if case == "current" {
+                    assert!(
+                        matches!(view.get(EntityKind::Task,"task").await.unwrap().unwrap().entity,Entity::Task(t) if t.status==TaskStatus::Done)
+                    );
+                    assert_eq!(view.read_totals().await.unwrap().runs, 1);
+                } else {
+                    assert_eq!(view.get(EntityKind::Task, "task").await.unwrap(), task);
+                    assert_eq!(view.get(EntityKind::Agent, "agent").await.unwrap(), agent);
+                    assert_eq!(view.read_totals().await.unwrap(), ProjectTotals::default());
+                }
+                if matches!(case, "newer" | "earlier" | "wrong-epoch") {
+                    assert_eq!(view.read_lease("task").await.unwrap(), lease);
+                }
+                if case == "earlier" {
+                    assert_eq!(view.get(EntityKind::Run, "run").await.unwrap(), run);
+                    assert!(!owner.report().await.claims_allowed());
+                } else if matches!(case, "reassigned" | "wrong-epoch") {
+                    assert!(
+                        matches!(view.get(EntityKind::Run,"run").await.unwrap().unwrap().entity,Entity::Run(run) if run.status==RunStatus::Cancelled)
+                    );
+                } else {
+                    assert!(
+                        matches!(view.get(EntityKind::Run,"run").await.unwrap().unwrap().entity,Entity::Run(run) if run.status==RunStatus::Succeeded)
+                    );
+                }
+                drop(view);
+                owner.shutdown().await.unwrap();
+                if let Some(sql) = &f.sqlite {
+                    sql.close().await.unwrap();
+                }
+            }
+        }
+    }
+}
+
+async fn unified_storage(
+    kind: &str,
+) -> (
+    tempfile::TempDir,
+    Arc<orch_infra::data_dir::DataDir>,
+    Arc<dyn Storage>,
+    Option<orch_infra::sqlite::SqliteStorage>,
+) {
+    let (root, data, sql, _) = synthetic_sqlite();
+    if kind == "sqlite" {
+        return (root, data, Arc::new(sql.clone()), Some(sql));
+    }
+    sql.close().await.unwrap();
+    let storage: Arc<dyn Storage> = if kind == "file" {
+        Arc::new(orch_infra::storage::v2::FileStorage::new(
+            root.path().join("data/file"),
+        ))
+    } else {
+        Arc::new(orch_core::store::fake::FakeStorage::default())
+    };
+    (root, data, storage, None)
+}
+#[tokio::test]
+async fn seven_id_unified_data_inventory_matches_finish_control_and_preserves_every_outside_entry()
+{
+    use std::os::unix::fs::MetadataExt;
+    let pairs = [
+        ("prj_test1", "run_test1"),
+        ("prj_test1", "../../../../outside-canary"),
+        ("prj_test1", "/outside-canary"),
+        ("prj_test1", "a\0b"),
+        ("prj_test1", "a/b"),
+        ("prj_test1", ".."),
+        ("prj_test", "1run_test1"),
+    ];
+    for kind in ["memory", "file", "sqlite"] {
+        for (project, run) in pairs {
+            for replay in [false, true] {
+                let (root, data, storage, sql) = unified_storage(kind).await;
+                let r = super::tests::seed_named(storage.as_ref(), project, run).await;
+                let c = Caller {
+                    project: project.into(),
+                    ..caller()
+                };
+                let sp = finish_spool::open(data).await.unwrap();
+                let outside = root.path().join("outside-canary");
+                std::fs::write(&outside, b"outside stays exact").unwrap();
+                let meta = std::fs::metadata(&outside).unwrap();
+                let before = (
+                    meta.ino(),
+                    meta.mode(),
+                    meta.len(),
+                    meta.mtime(),
+                    meta.mtime_nsec(),
+                    meta.ctime(),
+                    meta.ctime_nsec(),
+                );
+                let root_entries: std::collections::BTreeSet<_> = std::fs::read_dir(root.path())
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name())
+                    .collect();
+                if replay {
+                    sp.persist(r.clone()).await.unwrap();
+                }
+                let owner = Owner::new(storage.clone(), sp.clone(), c.clone(), r.lineage.clone());
+                if replay {
+                    owner.recover().await.unwrap();
+                    owner.recover().await.unwrap();
+                } else {
+                    assert_eq!(owner.submit(r.clone()).await, Ok(Disposition::Committed));
+                }
+                owner.shutdown().await.unwrap();
+                // A real no-spool finish supplies only the adapter's permitted
+                // durable files; the production lifecycle may add exactly the
+                // content-addressed error object, never an identifier path.
+                let (control_root, control_data, control, control_sql) =
+                    unified_storage(kind).await;
+                let control_record = super::tests::seed_named(control.as_ref(), project, run).await;
+                let _control_spool = finish_spool::open(control_data).await.unwrap();
+                finish_once(control.as_ref(), c.clone(), control_record)
+                    .await
+                    .unwrap();
+                if let Some(sql) = &control_sql {
+                    sql.close().await.unwrap();
+                }
+                if let Some(sql) = &sql {
+                    sql.close().await.unwrap();
+                }
+                let mut expected = relative_files(&control_root.path().join("data"));
+                let hash =
+                    orch_infra::blob::BlobHash::of(r.outcome.error.as_ref().unwrap().as_bytes());
+                expected.insert(std::path::PathBuf::from(format!(
+                    "spool/error-blobs/objects/{hash}"
+                )));
+                assert_eq!(
+                    relative_files(&root.path().join("data")),
+                    expected,
+                    "{kind} replay={replay} project={project:?} run={run:?}"
+                );
+                assert_eq!(std::fs::read(&outside).unwrap(), b"outside stays exact");
+                let meta = std::fs::metadata(&outside).unwrap();
+                assert_eq!(
+                    (
+                        meta.ino(),
+                        meta.mode(),
+                        meta.len(),
+                        meta.mtime(),
+                        meta.mtime_nsec(),
+                        meta.ctime(),
+                        meta.ctime_nsec()
+                    ),
+                    before
+                );
+                let after: std::collections::BTreeSet<_> = std::fs::read_dir(root.path())
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name())
+                    .collect();
+                assert_eq!(after, root_entries);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn legacy_success_without_policy_facts_never_manufactures_approval_or_ordinary_finish() {
+    use orch_infra::data_dir::{confined::ConfinedDir, spool as disk};
+    for kind in ["memory", "file", "sqlite"] {
+        let (root, data, storage, sql) = unified_storage(kind).await;
+        let r = seed(storage.as_ref()).await;
+        let sp = finish_spool::open(data).await.unwrap();
+        let disk = disk::FinishSpool::open(&ConfinedDir::open(&root.path().join("data")).unwrap())
+            .unwrap();
+        disk.write(&disk::FinishRecord {
+            project: r.project.clone(),
+            run: r.run.clone(),
+            lineage: r.lineage.clone(),
+            epoch: r.epoch,
+            status: RunStatus::Succeeded,
+            finished_at: r.outcome.finished_at.clone(),
+            result: r.result.clone().map(disk::FinishResult::Inline),
+            usage: None,
+            last_event_number: None,
+        })
+        .unwrap();
+        let path = root
+            .path()
+            .join("data/spool/finish")
+            .join(disk::finish_file_name("p", "run"));
+        let bytes = std::fs::read(&path).unwrap();
+        let before = storage.read(caller()).await.unwrap();
+        let task = before.get(EntityKind::Task, "task").await.unwrap();
+        let run = before.get(EntityKind::Run, "run").await.unwrap();
+        let agent = before.get(EntityKind::Agent, "agent").await.unwrap();
+        let leases = before.read_leases().await.unwrap();
+        drop(before);
+        for _ in 0..2 {
+            let owner = Owner::new(storage.clone(), sp.clone(), caller(), r.lineage.clone());
+            owner.recover().await.unwrap();
+            let report = owner.recover().await.unwrap();
+            assert!(report.recovery_required);
+            assert!(!report.claims_allowed());
+            assert_eq!(report.removed, 0);
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            let selected = sp
+                .traverse(&FinishTraversal::default())
+                .await
+                .unwrap()
+                .entry
+                .unwrap()
+                .unwrap();
+            assert!(matches!(
+                selected.record(),
+                crate::container::finish_spool::port::StoredFinish::Legacy { .. }
+            ));
+            drop(selected);
+            owner.shutdown().await.unwrap();
+        }
+        let after = storage.read(caller()).await.unwrap();
+        assert_eq!(after.get(EntityKind::Task, "task").await.unwrap(), task);
+        assert_eq!(after.get(EntityKind::Run, "run").await.unwrap(), run);
+        assert_eq!(after.get(EntityKind::Agent, "agent").await.unwrap(), agent);
+        assert_eq!(after.read_leases().await.unwrap(), leases);
+        assert_eq!(after.read_totals().await.unwrap(), ProjectTotals::default());
+        assert_eq!(after.read_run_result("run").await.unwrap(), None);
+        drop(after);
+        if let Some(sql) = sql {
+            sql.close().await.unwrap();
+        }
+    }
+}
+
+struct PanickedWriter {
+    inner: Arc<dyn Storage>,
+}
+#[async_trait::async_trait]
+impl Storage for PanickedWriter {
+    async fn read(&self, c: Caller) -> Result<Box<dyn ReadSnapshot>> {
+        self.inner.read(c).await
+    }
+    async fn write(&self, _: Caller, _: Lane, _: WriteWork) -> Result<()> {
+        panic!("ordinary write")
+    }
+    async fn write_daemon_owned(
+        &self,
+        _: Caller,
+        _: Lane,
+        _: WriteWork,
+        _: Arc<dyn CommitEvidence>,
+    ) -> Result<()> {
+        panic!("synthetic writer join failure before callback")
+    }
+}
+#[tokio::test]
+async fn panicked_owned_writer_reports_a_drained_failure_and_retains_finish_for_recovery() {
+    for kind in ["memory", "file", "sqlite"] {
+        let f = Fixture::new(kind).await;
+        let r = seed(f.storage.as_ref()).await;
+        let sp = spool(&f).await;
+        let storage = Arc::new(PanickedWriter {
+            inner: f.storage.clone(),
+        });
+        let owner = Owner::new(storage, sp.clone(), caller(), r.lineage.clone());
+        assert_eq!(owner.submit(r.clone()).await, Err(owner::Failure::Stopped));
+        assert_eq!(owner.shutdown().await.unwrap_err(), owner::Failure::Stopped);
+        let report = owner.report().await;
+        assert!(report.failed);
+        assert_eq!(report.active, 0);
+        assert!(!report.claims_allowed());
+        assert_eq!(
+            sp.traverse(&FinishTraversal::default())
+                .await
+                .unwrap()
+                .pending,
+            1
+        );
+        let view = f.storage.read(caller()).await.unwrap();
+        assert_eq!(view.read_totals().await.unwrap(), ProjectTotals::default());
+        assert!(view.read_lease("task").await.unwrap().is_some());
+        assert!(
+            matches!(view.get(EntityKind::Run,"run").await.unwrap().unwrap().entity,Entity::Run(run) if run.status==RunStatus::Running)
+        );
+        drop(view);
+        let next = Owner::new(f.storage.clone(), sp.clone(), caller(), r.lineage);
+        assert!(!next.report().await.claims_allowed());
+        next.recover().await.unwrap();
+        assert!(next.recover().await.unwrap().claims_allowed());
+        assert_eq!(
+            f.storage
+                .read(caller())
+                .await
+                .unwrap()
+                .read_totals()
+                .await
+                .unwrap()
+                .runs,
+            1
+        );
+        next.shutdown().await.unwrap();
+        if let Some(sql) = &f.sqlite {
+            sql.close().await.unwrap();
+        }
+    }
+}
+
+async fn consumer_rows(storage: &dyn Storage) -> String {
+    let v = storage.read(caller()).await.unwrap();
+    format!(
+        "{:?}",
+        (
+            v.get(EntityKind::Run, "run").await.unwrap(),
+            v.get(EntityKind::Task, "task").await.unwrap(),
+            v.get(EntityKind::Agent, "agent").await.unwrap(),
+            v.read_leases().await.unwrap(),
+            v.read_run_usage("run").await.unwrap(),
+            v.read_run_result("run").await.unwrap(),
+            v.read_totals().await.unwrap(),
+            v.read_retry("task").await.unwrap(),
+            v.read_pending_intents(0, 100).await.unwrap(),
+            v.read_events("run", 0, 1000).await.unwrap(),
+            v.read_event_gaps("run").await.unwrap()
+        )
+    )
+}
+fn reference_bytes(
+    root: &std::path::Path,
+) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+    relative_files(root)
+        .into_iter()
+        .map(|p| {
+            let bytes = std::fs::read(root.join(&p)).unwrap();
+            (p, bytes)
+        })
+        .collect()
+}
+#[tokio::test]
+async fn native_reference_restore_and_reopen_preserve_both_readable_earlier_dispositions() {
+    use orch_infra::data_dir::{confined::ConfinedDir, spool as disk};
+    for kind in ["memory", "file"] {
+        for v2 in [false, true] {
+            let (root, data, unused, _) = synthetic_sqlite();
+            unused.close().await.unwrap();
+            let memory = Arc::new(orch_core::store::fake::FakeStorage::default());
+            let file = Arc::new(orch_infra::storage::v2::FileStorage::new(
+                root.path().join("reference"),
+            ));
+            let mut storage: Arc<dyn Storage> = if kind == "file" {
+                file.clone()
+            } else {
+                memory.clone()
+            };
+            let r = seed(storage.as_ref()).await;
+            let sp = finish_spool::open(data).await.unwrap();
+            if v2 {
+                sp.persist(r.clone()).await.unwrap();
+            } else {
+                disk::FinishSpool::open(&ConfinedDir::open(&root.path().join("data")).unwrap())
+                    .unwrap()
+                    .write(&disk::FinishRecord {
+                        project: r.project.clone(),
+                        run: r.run.clone(),
+                        lineage: r.lineage.clone(),
+                        epoch: r.epoch,
+                        status: r.outcome.status,
+                        finished_at: r.outcome.finished_at.clone(),
+                        result: None,
+                        usage: None,
+                        last_event_number: None,
+                    })
+                    .unwrap();
+            }
+            if kind == "file" {
+                file.restore_to_lineage("restored-reference").await.unwrap();
+            } else {
+                memory.restore_to_lineage("restored-reference").await;
+            }
+            let before = consumer_rows(storage.as_ref()).await;
+            let file_before = if kind == "file" {
+                Some(reference_bytes(&root.path().join("reference")))
+            } else {
+                None
+            };
+            for _ in 0..2 {
+                if kind == "file" {
+                    storage = Arc::new(orch_infra::storage::v2::FileStorage::new(
+                        root.path().join("reference"),
+                    ));
+                }
+                let owner = Owner::new(
+                    storage.clone(),
+                    sp.clone(),
+                    caller(),
+                    "restored-reference".into(),
+                );
+                owner.recover().await.unwrap();
+                let report = owner.recover().await.unwrap();
+                assert!(!report.claims_allowed());
+                assert_eq!(report.removed, 0);
+                assert_eq!(
+                    sp.traverse(&FinishTraversal::default())
+                        .await
+                        .unwrap()
+                        .pending,
+                    1
+                );
+                owner.shutdown().await.unwrap();
+                assert_eq!(consumer_rows(storage.as_ref()).await, before);
+                if let Some(bytes) = &file_before {
+                    assert_eq!(&reference_bytes(&root.path().join("reference")), bytes);
+                }
+            }
+            let mut recovery = r.clone();
+            recovery.lineage = "restored-reference".into();
+            close_ended(storage.as_ref(), caller(), recovery)
+                .await
+                .unwrap();
+            let closed = consumer_rows(storage.as_ref()).await;
+            let closed_bytes = if kind == "file" {
+                Some(reference_bytes(&root.path().join("reference")))
+            } else {
+                None
+            };
+            if kind == "file" {
+                storage = Arc::new(orch_infra::storage::v2::FileStorage::new(
+                    root.path().join("reference"),
+                ));
+            }
+            let owner = Owner::new(
+                storage.clone(),
+                sp.clone(),
+                caller(),
+                "restored-reference".into(),
+            );
+            owner.recover().await.unwrap();
+            assert!(owner.recover().await.unwrap().claims_allowed());
+            assert_eq!(owner.report().await.removed, 1);
+            assert_eq!(
+                sp.traverse(&FinishTraversal::default())
+                    .await
+                    .unwrap()
+                    .pending,
+                0
+            );
+            owner.shutdown().await.unwrap();
+            assert_eq!(consumer_rows(storage.as_ref()).await, closed);
+            if let Some(bytes) = closed_bytes {
+                assert_eq!(reference_bytes(&root.path().join("reference")), bytes);
+            }
         }
     }
 }

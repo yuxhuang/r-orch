@@ -491,7 +491,10 @@ impl FinishSpool {
         if blob.hash.parse::<BlobHash>().is_err() {
             return Err(SpoolError::InvalidBlob);
         }
-        self.error_dir()?
+        // A missing referenced directory is an invalid blob, not an absent
+        // finish. Keep downstream lookup errors out of target-absence handling.
+        self.error_dir()
+            .map_err(|_| SpoolError::InvalidBlob)?
             .open_file(&blob.hash, FileAccess::Untrusted)
             .map_err(|_| SpoolError::InvalidBlob)
     }
@@ -661,22 +664,25 @@ impl FinishSpool {
         expected: &FinishRecordV2,
     ) -> Result<Option<SelectedFinish>, SpoolError> {
         let _guard = self.serial.lock().map_err(|_| SpoolError::Unavailable)?;
-        let bytes = encode_v2(expected)?;
         let name = finish_file_name(&expected.project, &expected.run);
-        match self.load_selected(&name) {
-            Ok(selected)
-                if selected.byte_len == bytes.len() as u64
-                    && selected.content_hash == BlobHash::of(&bytes).to_string() =>
-            {
-                Ok(Some(selected))
-            }
-            Ok(_) => Err(SpoolError::Conflict),
+        let selected = match self.load_selected(&name) {
+            Ok(selected) => selected,
             Err(SpoolError::Confined(e)) if absent(&e) => {
+                // A committed finish need not fit the spool envelope. Only the
+                // confined lookup and durability barrier can prove its absence.
                 self.hooks
                     .run(Step::SyncRemoval, &mut || Ok(self.finish.sync()?))?;
-                Ok(None)
+                return Ok(None);
             }
-            Err(e) => Err(e),
+            Err(e) => return Err(e),
+        };
+        let bytes = encode_v2(expected)?;
+        if selected.byte_len == bytes.len() as u64
+            && selected.content_hash == BlobHash::of(&bytes).to_string()
+        {
+            Ok(Some(selected))
+        } else {
+            Err(SpoolError::Conflict)
         }
     }
 
@@ -1038,6 +1044,123 @@ mod tests {
             spool.acknowledge(&exact).unwrap();
             assert!(spool.select_exact(&f).unwrap().is_none());
             assert!(spool.select_exact(&parked).unwrap().is_some());
+        }
+    }
+
+    #[test]
+    fn exact_missing_error_directory_preserves_normal_expected_finish() {
+        missing_error_directory_preserves_finish(false);
+    }
+
+    #[test]
+    fn exact_missing_error_directory_preserves_oversized_expected_finish() {
+        missing_error_directory_preserves_finish(true);
+    }
+
+    fn missing_error_directory_preserves_finish(oversized: bool) {
+        let (temp, _root, spool) = fixture();
+        let mut f = record();
+        let blob = spool.write_error("complete error").unwrap();
+        f.error = Some(blob.clone());
+        spool.write_checked(&f).unwrap();
+        let selected = spool.select_exact(&f).unwrap().unwrap();
+        let original = std::fs::read(path(&temp, &f)).unwrap();
+        let objects = temp.path().join("spool/error-blobs/objects");
+        let retained = temp.path().join("retained-objects");
+        std::fs::rename(&objects, &retained).unwrap();
+        let mut expected = f.clone();
+        if oversized {
+            expected.result = Some("\n".repeat(INLINE_TEXT_MAX_BYTES));
+            assert!(matches!(encode_v2(&expected), Err(SpoolError::TooLarge)));
+        }
+        assert!(matches!(
+            spool.select_exact(&expected),
+            Err(SpoolError::InvalidBlob)
+        ));
+        assert!(matches!(
+            spool.read_error(&blob),
+            Err(SpoolError::InvalidBlob)
+        ));
+        assert!(matches!(spool.select(), Err(SpoolError::InvalidBlob)));
+        assert!(matches!(
+            spool.traverse(&FinishTraversal::default()).unwrap().entry,
+            Some(Err(SpoolError::InvalidBlob))
+        ));
+        assert!(matches!(
+            spool.acknowledge(&selected),
+            Err(SpoolError::InvalidBlob)
+        ));
+        assert!(matches!(
+            spool.write_checked(&f),
+            Err(SpoolError::InvalidBlob)
+        ));
+        assert_eq!(std::fs::read(path(&temp, &f)).unwrap(), original);
+        std::fs::rename(&retained, &objects).unwrap();
+        assert_eq!(spool.read_error(&blob).unwrap(), "complete error");
+        assert!(spool.select_exact(&f).unwrap().is_some());
+        spool.acknowledge(&selected).unwrap();
+        assert!(spool.select_exact(&f).unwrap().is_none());
+    }
+
+    #[test]
+    fn exact_absence_does_not_require_an_encodable_expected_envelope() {
+        let (_temp, _root, spool) = fixture();
+        let mut f = record();
+        f.result = Some("\n".repeat(INLINE_TEXT_MAX_BYTES));
+        assert!(matches!(encode_v2(&f), Err(SpoolError::TooLarge)));
+        assert!(spool.select_exact(&f).unwrap().is_none());
+    }
+
+    #[test]
+    fn exact_absence_accepts_oversized_expected_only_after_durable_lookup() {
+        for oversized in [false, true] {
+            let (_temp, _root, mut spool) = fixture();
+            let mut f = record();
+            if oversized {
+                f.result = Some("\n".repeat(INLINE_TEXT_MAX_BYTES));
+                assert!(matches!(encode_v2(&f), Err(SpoolError::TooLarge)));
+            }
+            for after in [false, true] {
+                spool.hooks = Box::new(Fault {
+                    step: Step::SyncRemoval,
+                    after,
+                    kill: false,
+                });
+                assert!(matches!(spool.select_exact(&f), Err(SpoolError::Io(_))));
+            }
+            spool.hooks = Box::new(Direct);
+            assert!(spool.select_exact(&f).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn exact_present_entries_never_grant_oversized_expected_removal() {
+        let (temp, _root, spool) = fixture();
+        let f = record();
+        spool.write_checked(&f).unwrap();
+        let old = spool.select_exact(&f).unwrap().unwrap();
+        let mut oversized = f.clone();
+        oversized.result = Some("\n".repeat(INLINE_TEXT_MAX_BYTES));
+        assert!(matches!(
+            spool.select_exact(&oversized),
+            Err(SpoolError::TooLarge)
+        ));
+        let original = std::fs::read(path(&temp, &f)).unwrap();
+        assert_eq!(original, encode_v2(&f).unwrap());
+        let mut changed = f.clone();
+        changed.result = Some("replacement".into());
+        let replacement = encode_v2(&changed).unwrap();
+        std::fs::write(path(&temp, &f), &replacement).unwrap();
+        assert!(matches!(spool.select_exact(&f), Err(SpoolError::Conflict)));
+        assert!(matches!(spool.acknowledge(&old), Err(SpoolError::Conflict)));
+        assert!(spool.select_exact(&oversized).is_err());
+        assert_eq!(std::fs::read(path(&temp, &f)).unwrap(), replacement);
+        for damage in [b"damaged".as_slice(), br#"{"version":99}"#] {
+            std::fs::write(path(&temp, &f), damage).unwrap();
+            assert!(spool.select_exact(&f).is_err());
+            assert!(spool.select_exact(&oversized).is_err());
+            assert!(spool.acknowledge(&old).is_err());
+            assert_eq!(std::fs::read(path(&temp, &f)).unwrap(), damage);
         }
     }
 
