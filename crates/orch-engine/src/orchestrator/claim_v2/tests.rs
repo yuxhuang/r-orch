@@ -1703,7 +1703,7 @@ async fn leased_idle_candidate(storage: &dyn Storage) {
 
 async fn distinct_agent_contention(storage: &dyn Storage, mode: Mode, loser: RaceLoser) {
     let revision = match mode {
-        Mode::Dispatch => {
+        Mode::Dispatch | Mode::Automatic | Mode::Explicit => {
             seed(storage).await;
             Revision::ONE
         }

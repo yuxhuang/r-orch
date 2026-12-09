@@ -1,10 +1,16 @@
-//! Isolated reservation slice of R35, on the landed entity and lease port.
+//! Inactive reservation slice of R35, using the durable claimed-Run allocator.
+//! The allocator binds task/agent identity and allocates per-task run/attempt
+//! counters with the lease. These are not ordinary Run CRUD operations.
 //!
 //! This is not a process-start operation. The integrator must supply start
 //! intents, retry-row removal for the other two reservations (only
 //! [`claim_due_retry`] deletes a row), admission (disk floor/run cap/unspooled
 //! finishes), dependency/goal/scope checks and dispatcher authorization before
 //! wiring it.
+//! The private lifecycle modes additionally implement missing-row recovery and
+//! explicit retry-wait override, and always delete a stray retry row. Their
+//! caller checks the budget before reservation and composes the start intent
+//! and request key. The public legacy helper contracts below remain narrower.
 //! A `retrying` task is reserved only by [`claim_due_retry`], and only once the
 //! `due_at` of its retry row has passed; [`claim`] and [`claim_explicit_rerun`]
 //! refuse it. An automatic retry keeps its attempt count, so it never resets the
@@ -66,7 +72,7 @@ pub enum ClaimResult {
 
 /// Which task states a reservation accepts, and what it does to the budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Mode {
+pub(super) enum Mode {
     /// A `todo` task keeps the attempts it has, as before.
     Dispatch,
     /// A `failed` or `cancelled` task starts again with a fresh budget, which
@@ -75,14 +81,26 @@ enum Mode {
     /// A `retrying` task whose retry row is due keeps the attempts it has and
     /// loses its row.
     DueRetry,
+    /// Lifecycle dispatch preserves the legacy missing-row recovery behavior.
+    Automatic,
+    /// Explicit run overrides retry wait; only terminal reruns reset attempts.
+    Explicit,
 }
 
 impl Mode {
-    fn accepts(self, status: TaskStatus) -> bool {
+    pub(super) fn accepts(self, status: TaskStatus) -> bool {
         match self {
             Self::Dispatch => status == TaskStatus::Todo,
             Self::ExplicitRerun => matches!(status, TaskStatus::Failed | TaskStatus::Cancelled),
             Self::DueRetry => status == TaskStatus::Retrying,
+            Self::Automatic => matches!(status, TaskStatus::Todo | TaskStatus::Retrying),
+            Self::Explicit => matches!(
+                status,
+                TaskStatus::Todo
+                    | TaskStatus::Retrying
+                    | TaskStatus::Failed
+                    | TaskStatus::Cancelled
+            ),
         }
     }
 }
@@ -150,7 +168,7 @@ pub async fn claim_due_retry(
         .await
 }
 
-fn selected(
+pub(super) fn selected(
     unit: &dyn UnitOfWork,
     kind: EntityKind,
     id: &str,
@@ -167,7 +185,11 @@ fn selected(
     }
 }
 
-fn reserve(unit: &mut dyn UnitOfWork, request: ClaimRequest, mode: Mode) -> Result<ClaimResult> {
+pub(super) fn reserve(
+    unit: &mut dyn UnitOfWork,
+    request: ClaimRequest,
+    mode: Mode,
+) -> Result<ClaimResult> {
     let task = selected(
         unit,
         EntityKind::Task,
@@ -199,14 +221,30 @@ fn reserve(unit: &mut dyn UnitOfWork, request: ClaimRequest, mode: Mode) -> Resu
             }));
         }
     }
+    if mode == Mode::Automatic
+        && task_data.status == TaskStatus::Retrying
+        && let Some(retry) = unit.get_retry(&request.task_id)?
+        && retry.due_at > request.now_ms
+    {
+        return Ok(ClaimResult::Refused(Refusal::RetryNotDue {
+            due_at: retry.due_at,
+        }));
+    }
     if crate::agent_service::AgentService::find_best_in(&task_data, vec![*agent_data]).is_none() {
         return Ok(ClaimResult::Refused(Refusal::AgentUnavailable));
     }
     // The reset is only a local value until the task update below, so every
     // refusal and error before it leaves the stored budget as it was.
     let spent = match mode {
-        Mode::Dispatch | Mode::DueRetry => task_data.attempts,
+        Mode::Dispatch | Mode::DueRetry | Mode::Automatic => task_data.attempts,
         Mode::ExplicitRerun => 0,
+        Mode::Explicit => {
+            if matches!(task_data.status, TaskStatus::Failed | TaskStatus::Cancelled) {
+                0
+            } else {
+                task_data.attempts
+            }
+        }
     };
     let attempt = spent.checked_add(1).ok_or(StoreError::CounterExhausted)?;
     let now = iso_from_epoch_ms(request.now_ms);
@@ -233,7 +271,7 @@ fn reserve(unit: &mut dyn UnitOfWork, request: ClaimRequest, mode: Mode) -> Resu
         ClaimedRunOutcome::Granted { lease, record } => (lease, record),
         ClaimedRunOutcome::Held(lease) => return Ok(ClaimResult::Refused(Refusal::Held(lease))),
     };
-    if mode == Mode::DueRetry {
+    if matches!(mode, Mode::DueRetry | Mode::Automatic | Mode::Explicit) {
         unit.delete_retry(&request.task_id)?;
     }
     task_data.status = TaskStatus::InProgress;
