@@ -1,7 +1,7 @@
 //! Workspace manager port.
 
 use std::fs::File;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use orch_domain::{Agent, OrchestratorConfig, Task};
@@ -65,6 +65,26 @@ pub trait WorkspaceManager: Send + Sync {
     async fn get_changed_files(&self, branch: &str) -> Result<Vec<String>>;
 }
 
+/// A local preparation for the inactive task-aware lifecycle.
+/// Only the display path and branch may be persisted; prepare again after restart.
+///
+/// ```compile_fail
+/// fn persist(workspace: orch_core::workspace::LocalWorkspace) {
+///     serde_json::to_string(&workspace).unwrap();
+/// }
+/// ```
+#[derive(Debug)]
+pub enum LocalWorkspace {
+    TaskDirectory {
+        display_path: String,
+        branch: Option<String>,
+        directory: WorkspaceDirectory,
+    },
+    SharedRoot {
+        project_root: PathBuf,
+    },
+}
+
 /// An owned, process-local directory descriptor with infrastructure-owned checks.
 ///
 /// The constructor's check must compare the held directory to the exact listed,
@@ -119,9 +139,66 @@ impl WorkspaceDirectory {
     }
 }
 
+/// Ownership-checked companion to the unchanged v1 [`WorkspaceManager`].
+///
+/// Every method is required: no unchecked v1 forwarding is inherited. Completion
+/// callers supply the task ID from independently bound task/run context, never
+/// from the recorded branch or a cached preparation. Implementations refuse an
+/// invalid relationship with a workspace error before diff, merge or deletion.
+///
+/// ```compile_fail
+/// async fn merge(port: &dyn orch_core::workspace::TaskWorkspaceManager) {
+///     port.merge_back_for_task("orchestry/tsk_test1/title").await.unwrap();
+/// }
+/// ```
+/// ```compile_fail
+/// async fn files(port: &dyn orch_core::workspace::TaskWorkspaceManager) {
+///     port.changed_files_for_task("orchestry/tsk_test1/title").await.unwrap();
+/// }
+/// ```
+#[async_trait]
+pub trait TaskWorkspaceManager: Send + Sync {
+    /// Prepare from trusted entities. Reuse returns the checkout's actual branch,
+    /// even after a title change. Shared mode returns the trusted project root.
+    async fn prepare_for_task(
+        &self,
+        task: &Task,
+        agent: &Agent,
+        config: &OrchestratorConfig,
+    ) -> Result<LocalWorkspace>;
+
+    async fn changed_files_for_task(
+        &self,
+        task_id: &str,
+        recorded_branch: &str,
+    ) -> Result<Vec<String>>;
+
+    async fn merge_back_for_task(
+        &self,
+        task_id: &str,
+        recorded_branch: &str,
+    ) -> Result<MergeResult>;
+
+    /// Check directory ownership even without a recorded branch. Delete a branch
+    /// only when supplied and independently checked against the task ID.
+    async fn cleanup_for_task(&self, task_id: &str, recorded_branch: Option<&str>) -> Result<()>;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prepare_result_omits_an_absent_branch() {
+        let result = PrepareResult {
+            path: "/tmp/ws".into(),
+            branch: None,
+        };
+        assert_eq!(
+            serde_json::to_string(&result).unwrap(),
+            r#"{"path":"/tmp/ws"}"#
+        );
+    }
 
     #[test]
     fn directory_rechecks_before_lending_the_owned_file() {
@@ -179,14 +256,13 @@ mod tests {
     }
 
     #[test]
-    fn prepare_result_omits_an_absent_branch() {
-        let result = PrepareResult {
-            path: "/tmp/ws".into(),
-            branch: None,
-        };
+    fn prepare_result_reads_legacy_and_preserves_branch_bytes() {
+        let result: PrepareResult = serde_json::from_str(r#"{"path":"ws"}"#).unwrap();
+        assert_eq!(result.branch, None);
+        let bytes = r#"{"path":"ws","branch":"orchestry/tsk_test1/title"}"#;
         assert_eq!(
-            serde_json::to_string(&result).unwrap(),
-            r#"{"path":"/tmp/ws"}"#
+            serde_json::to_string(&serde_json::from_str::<PrepareResult>(bytes).unwrap()).unwrap(),
+            bytes
         );
     }
 

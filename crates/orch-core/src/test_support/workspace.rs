@@ -266,3 +266,352 @@ mod tests {
         assert!(ws.merge_back("b").await.unwrap().success());
     }
 }
+
+/// Calls accepted by the task-aware fake after ownership validation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FakeTaskWorkspaceManagerCall {
+    Prepare {
+        task_id: String,
+        agent_id: String,
+    },
+    ChangedFiles {
+        task_id: String,
+        recorded_branch: String,
+    },
+    MergeBack {
+        task_id: String,
+        recorded_branch: String,
+    },
+    Cleanup {
+        task_id: String,
+        recorded_branch: Option<String>,
+    },
+}
+
+/// Task-aware test double. This checks branch ownership in memory, not filesystem
+/// or git identity. A configured preparation is consumed once, because directory
+/// handles cannot be cloned; subsequent prepares return the fake shared root.
+#[derive(Debug, Clone)]
+pub struct FakeTaskWorkspaceManager {
+    workspace: Arc<Mutex<Option<crate::workspace::LocalWorkspace>>>,
+    merge_result: Arc<Mutex<MergeResult>>,
+    changed_files: Arc<Mutex<Vec<String>>>,
+    pub calls: Recorder<FakeTaskWorkspaceManagerCall>,
+    pub faults: Faults,
+}
+
+impl Default for FakeTaskWorkspaceManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FakeTaskWorkspaceManager {
+    pub fn new() -> Self {
+        Self {
+            workspace: Arc::new(Mutex::new(None)),
+            merge_result: Arc::new(Mutex::new(MergeResult::Success)),
+            changed_files: Arc::new(Mutex::new(Vec::new())),
+            calls: Recorder::new(),
+            faults: Faults::new(),
+        }
+    }
+
+    pub fn set_workspace(&self, workspace: crate::workspace::LocalWorkspace) {
+        *self.workspace.lock().unwrap_or_else(|e| e.into_inner()) = Some(workspace);
+    }
+
+    pub fn set_merge_result(&self, result: MergeResult) {
+        *self.merge_result.lock().unwrap_or_else(|e| e.into_inner()) = result;
+    }
+
+    pub fn set_changed_files(&self, files: impl IntoIterator<Item = String>) {
+        *self.changed_files.lock().unwrap_or_else(|e| e.into_inner()) = files.into_iter().collect();
+    }
+}
+
+// The fake models the signed branch grammar, including the task-ID fallback
+// slug. Real implementations must additionally check exact local refs and aliases.
+fn check_task_branch(task_id: &str, branch: Option<&str>) -> Result<()> {
+    let valid_id = !task_id.is_empty()
+        && task_id != "."
+        && task_id != ".."
+        && task_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-');
+    let valid_branch = branch.is_none_or(|branch| {
+        branch
+            .strip_prefix("orchestry/")
+            .and_then(|rest| rest.strip_prefix(task_id))
+            .and_then(|rest| rest.strip_prefix('/'))
+            .is_some_and(|slug| {
+                slug == task_id
+                    || (!slug.is_empty()
+                        && slug.len() <= 40
+                        && slug
+                            .bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'))
+            })
+    });
+    if valid_id && valid_branch {
+        Ok(())
+    } else {
+        Err(orch_domain::DomainError::Workspace {
+            message: "workspace branch does not belong to the independently supplied task".into(),
+            hint: None,
+        }
+        .into())
+    }
+}
+
+#[async_trait]
+impl crate::workspace::TaskWorkspaceManager for FakeTaskWorkspaceManager {
+    async fn prepare_for_task(
+        &self,
+        task: &Task,
+        agent: &Agent,
+        _config: &OrchestratorConfig,
+    ) -> Result<crate::workspace::LocalWorkspace> {
+        check_task_branch(&task.id, None)?;
+        self.faults.check()?;
+        let mut workspace = self.workspace.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(crate::workspace::LocalWorkspace::TaskDirectory { branch, .. }) =
+            workspace.as_ref()
+        {
+            check_task_branch(&task.id, branch.as_deref())?;
+        }
+        self.calls.record(FakeTaskWorkspaceManagerCall::Prepare {
+            task_id: task.id.clone(),
+            agent_id: agent.id.clone(),
+        });
+        Ok(workspace
+            .take()
+            .unwrap_or_else(|| crate::workspace::LocalWorkspace::SharedRoot {
+                project_root: FAKE_WORKSPACE.into(),
+            }))
+    }
+
+    async fn changed_files_for_task(
+        &self,
+        task_id: &str,
+        recorded_branch: &str,
+    ) -> Result<Vec<String>> {
+        check_task_branch(task_id, Some(recorded_branch))?;
+        self.calls
+            .record(FakeTaskWorkspaceManagerCall::ChangedFiles {
+                task_id: task_id.into(),
+                recorded_branch: recorded_branch.into(),
+            });
+        self.faults.check()?;
+        Ok(self
+            .changed_files
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone())
+    }
+
+    async fn merge_back_for_task(
+        &self,
+        task_id: &str,
+        recorded_branch: &str,
+    ) -> Result<MergeResult> {
+        check_task_branch(task_id, Some(recorded_branch))?;
+        self.calls.record(FakeTaskWorkspaceManagerCall::MergeBack {
+            task_id: task_id.into(),
+            recorded_branch: recorded_branch.into(),
+        });
+        self.faults.check()?;
+        Ok(self
+            .merge_result
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone())
+    }
+
+    async fn cleanup_for_task(&self, task_id: &str, recorded_branch: Option<&str>) -> Result<()> {
+        check_task_branch(task_id, recorded_branch)?;
+        self.calls.record(FakeTaskWorkspaceManagerCall::Cleanup {
+            task_id: task_id.into(),
+            recorded_branch: recorded_branch.map(str::to_owned),
+        });
+        self.faults.check()
+    }
+}
+
+#[cfg(test)]
+mod task_tests {
+    use super::*;
+    use crate::test_support::factories::{make_agent, make_task};
+    use crate::workspace::{LocalWorkspace, TaskWorkspaceManager};
+    use orch_domain::default_config;
+
+    #[tokio::test]
+    async fn refuses_foreign_or_malformed_branches_before_recording() {
+        let ws = FakeTaskWorkspaceManager::new();
+        for branch in [
+            "orchestry/tsk_other/title",
+            "orchestry/tsk_test1/../bad",
+            "orchestry/tsk_test1/",
+            "orchestry/tsk_test1/UPPER",
+            "orchestry/tsk_test1/title/extra",
+        ] {
+            assert_eq!(
+                ws.merge_back_for_task("tsk_test1", branch)
+                    .await
+                    .unwrap_err()
+                    .exit_code(),
+                6
+            );
+            assert!(
+                ws.changed_files_for_task("tsk_test1", branch)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                ws.cleanup_for_task("tsk_test1", Some(branch))
+                    .await
+                    .is_err()
+            );
+        }
+        assert!(ws.cleanup_for_task("../bad", None).await.is_err());
+        assert!(ws.calls.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn dotted_task_ids_keep_the_r106_fallback_branch() {
+        let ws = FakeTaskWorkspaceManager::new();
+        let task_id = "tsk.legacy";
+        assert!(
+            ws.merge_back_for_task(task_id, "orchestry/tsk.legacy/tsk.legacy")
+                .await
+                .unwrap()
+                .success()
+        );
+        assert!(ws.cleanup_for_task(".", None).await.is_err());
+        assert!(ws.cleanup_for_task("..", None).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn checked_operations_record_the_independent_task_id() {
+        let ws = FakeTaskWorkspaceManager::new();
+        let port: &dyn TaskWorkspaceManager = &ws;
+        let branch = "orchestry/tsk_test1/tsk_test1";
+        assert!(
+            port.merge_back_for_task("tsk_test1", branch)
+                .await
+                .unwrap()
+                .success()
+        );
+        assert!(
+            port.changed_files_for_task("tsk_test1", branch)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        port.cleanup_for_task("tsk_test1", Some(branch))
+            .await
+            .unwrap();
+        assert_eq!(
+            ws.calls.calls(),
+            vec![
+                FakeTaskWorkspaceManagerCall::MergeBack {
+                    task_id: "tsk_test1".into(),
+                    recorded_branch: branch.into()
+                },
+                FakeTaskWorkspaceManagerCall::ChangedFiles {
+                    task_id: "tsk_test1".into(),
+                    recorded_branch: branch.into()
+                },
+                FakeTaskWorkspaceManagerCall::Cleanup {
+                    task_id: "tsk_test1".into(),
+                    recorded_branch: Some(branch.into())
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn configured_results_and_prepare_ownership_are_checked() {
+        let ws = FakeTaskWorkspaceManager::new();
+        let branch = "orchestry/tsk_test1/changed-title";
+        ws.set_changed_files(["src/file.rs".into()]);
+        ws.set_merge_result(MergeResult::Conflict {
+            conflict_info: "conflict".into(),
+        });
+        assert_eq!(
+            ws.changed_files_for_task("tsk_test1", branch)
+                .await
+                .unwrap(),
+            vec!["src/file.rs"]
+        );
+        assert_eq!(
+            ws.merge_back_for_task("tsk_test1", branch)
+                .await
+                .unwrap()
+                .conflict_info(),
+            Some("conflict")
+        );
+        ws.calls.clear();
+        let root = tempfile::tempdir().unwrap();
+        ws.set_workspace(LocalWorkspace::TaskDirectory {
+            display_path: "display".into(),
+            branch: Some("orchestry/tsk_other/title".into()),
+            directory: crate::workspace::WorkspaceDirectory::new(
+                std::fs::File::open(root.path()).unwrap(),
+                |_| Ok(()),
+            ),
+        });
+        assert!(
+            ws.prepare_for_task(&make_task(), &make_agent(), &default_config())
+                .await
+                .is_err()
+        );
+        assert!(ws.calls.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn prepare_moves_the_directory_handle_and_faults_are_fallible() {
+        let ws = FakeTaskWorkspaceManager::new();
+        let root = tempfile::tempdir().unwrap();
+        ws.set_workspace(LocalWorkspace::TaskDirectory {
+            display_path: "display only".into(),
+            branch: None,
+            directory: crate::workspace::WorkspaceDirectory::new(
+                std::fs::File::open(root.path()).unwrap(),
+                |_| Ok(()),
+            ),
+        });
+        let result = ws
+            .prepare_for_task(&make_task(), &make_agent(), &default_config())
+            .await
+            .unwrap();
+        let LocalWorkspace::TaskDirectory { directory, .. } = result else {
+            panic!("task directory expected")
+        };
+        assert!(
+            directory
+                .checked_file()
+                .unwrap()
+                .metadata()
+                .unwrap()
+                .is_dir()
+        );
+        ws.faults.fail_always("failure");
+        assert!(
+            ws.prepare_for_task(&make_task(), &make_agent(), &default_config())
+                .await
+                .is_err()
+        );
+        assert!(
+            ws.merge_back_for_task("tsk_test1", "orchestry/tsk_test1/title")
+                .await
+                .is_err()
+        );
+        assert!(
+            ws.changed_files_for_task("tsk_test1", "orchestry/tsk_test1/title")
+                .await
+                .is_err()
+        );
+        assert!(ws.cleanup_for_task("tsk_test1", None).await.is_err());
+    }
+}
