@@ -90,6 +90,7 @@ pub(super) struct Owner {
     serial: Mutex<()>,
     capacity: Arc<Semaphore>,
     workers: Mutex<Workers>,
+    stopping: tokio::sync::watch::Sender<bool>,
 }
 impl Owner {
     pub(super) fn new(
@@ -110,6 +111,7 @@ impl Owner {
                 closed: false,
                 tasks: JoinSet::new(),
             }),
+            stopping: tokio::sync::watch::channel(false).0,
         })
     }
     pub(super) async fn report(&self) -> Report {
@@ -132,6 +134,15 @@ impl Owner {
         replay::bound_summary(&mut record.result);
         if record.project != self.caller.project
             || !matches!(self.caller.principal, Principal::Owner { .. })
+            || record.policy.completion_override.is_some_and(|status| {
+                !matches!(
+                    status,
+                    TaskStatus::Review
+                        | TaskStatus::Done
+                        | TaskStatus::Failed
+                        | TaskStatus::Cancelled
+                )
+            })
         {
             return Err(Failure::Invalid);
         }
@@ -152,15 +163,21 @@ impl Owner {
         }
         while let Some(result) = workers.tasks.try_join_next() {
             if result.is_err() {
-                self.state.lock().await.report.failed = true;
+                let mut state = self.state.lock().await;
+                state.report.failed = true;
+                state.report.active = state.report.active.saturating_sub(1);
             }
         }
         {
             let mut state = self.state.lock().await;
-            if let Some(old) = state.volatile.get(&record.run)
-                && old.record != record
-            {
-                return Err(Failure::Spool(SpoolError::Conflict));
+            if let Some(old) = state.volatile.get(&record.run) {
+                if old.record != record {
+                    return Err(Failure::Spool(SpoolError::Conflict));
+                }
+                // One logical finish owns this slot. A duplicate waiter must
+                // not queue a worker that can outlive its record's retirement.
+                drop(state);
+                return self.retain_rejected(record, collector, Failure::Full).await;
             }
             state
                 .volatile
@@ -335,6 +352,11 @@ impl Owner {
         let mut interval = Duration::from_millis(50);
         let mut closing = false;
         loop {
+            // A stop may end a retry episode only between settled submissions.
+            // Publication has settled and its record remains recoverable.
+            if *self.stopping.borrow() {
+                return Err(Failure::Stopped);
+            }
             if Instant::now() >= start + Duration::from_secs(60) {
                 self.state.lock().await.exhausted.insert(key);
                 return Err(Failure::Storage);
@@ -411,7 +433,15 @@ impl Owner {
                 self.state.lock().await.exhausted.insert(key);
                 return Err(Failure::Storage);
             }
-            tokio::time::sleep_until(next).await;
+            let mut stopping = self.stopping.subscribe();
+            if *stopping.borrow() {
+                return Err(Failure::Stopped);
+            }
+            tokio::select! {
+                biased;
+                _ = stopping.changed() => return Err(Failure::Stopped),
+                _ = tokio::time::sleep_until(next) => {}
+            }
             if Instant::now() >= start + Duration::from_secs(60) {
                 self.state.lock().await.exhausted.insert(key);
                 return Err(Failure::Storage);
@@ -456,12 +486,16 @@ impl Owner {
         }
         while let Some(result) = workers.tasks.try_join_next() {
             if result.is_err() {
-                self.state.lock().await.report.failed = true;
+                let mut state = self.state.lock().await;
+                state.report.failed = true;
+                state.report.active = state.report.active.saturating_sub(1);
             }
         }
         while let Some(result) = workers.tasks.try_join_next() {
             if result.is_err() {
-                self.state.lock().await.report.failed = true;
+                let mut state = self.state.lock().await;
+                state.report.failed = true;
+                state.report.active = state.report.active.saturating_sub(1);
             }
         }
         self.state.lock().await.report.active += 1;
@@ -611,11 +645,14 @@ impl Owner {
             .collect()
     }
     pub(super) async fn shutdown(&self) -> OwnedResult<Report> {
+        self.stopping.send_replace(true);
         let mut workers = self.workers.lock().await;
         workers.closed = true;
         while let Some(result) = workers.tasks.join_next().await {
             if result.is_err() {
-                self.state.lock().await.report.failed = true;
+                let mut state = self.state.lock().await;
+                state.report.failed = true;
+                state.report.active = state.report.active.saturating_sub(1);
             }
         }
         let report = self.report().await;
@@ -710,5 +747,128 @@ mod rejection_tests {
                 }
             }
         }
+    }
+
+    struct Noncommit {
+        inner: Arc<dyn Storage>,
+        calls: std::sync::atomic::AtomicUsize,
+        times: std::sync::Mutex<Vec<Instant>>,
+        stale: bool,
+        entered: tokio::sync::Notify,
+    }
+    #[async_trait::async_trait]
+    impl Storage for Noncommit {
+        async fn read(&self, c: Caller) -> Result<Box<dyn orch_core::store::ReadSnapshot>> {
+            self.inner.read(c).await
+        }
+        async fn write(&self, _: Caller, _: Lane, _: orch_core::store::WriteWork) -> Result<()> {
+            panic!("ordinary write")
+        }
+        async fn write_daemon_owned(
+            &self,
+            _: Caller,
+            _: Lane,
+            _: orch_core::store::WriteWork,
+            _: Arc<dyn orch_core::store::CommitEvidence>,
+        ) -> Result<()> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.times.lock().unwrap().push(Instant::now());
+            self.entered.notify_one();
+            Err(if self.stale {
+                StoreError::StaleRevision {
+                    kind: EntityKind::Run,
+                    id: "run".into(),
+                    expected: orch_core::store::Revision::ONE,
+                    actual: None,
+                }
+            } else {
+                StoreError::Backend(orch_core::Error::other("opaque failure"))
+            })
+        }
+    }
+    fn caller() -> Caller {
+        Caller {
+            project: "p".into(),
+            principal: Principal::Owner {
+                identity: "daemon".into(),
+            },
+        }
+    }
+    #[tokio::test]
+    async fn retry_budget_never_resubmits_at_boundary_and_exhaustion_parks_same_owner() {
+        for stale in [false, true] {
+            let f = Fixture::new("memory").await;
+            let r = seed(f.storage.as_ref()).await;
+            let storage = Arc::new(Noncommit {
+                inner: f.storage.clone(),
+                calls: Default::default(),
+                times: Default::default(),
+                stale,
+                entered: Default::default(),
+            });
+            let owner = Owner::new(
+                storage.clone(),
+                spool(&f).await,
+                caller(),
+                r.lineage.clone(),
+            );
+            tokio::time::pause();
+            let start = Instant::now();
+            assert_eq!(owner.apply(&r).await, Err(Failure::Storage));
+            let times = storage.times.lock().unwrap().clone();
+            assert!(times.len() > 2);
+            assert!(times.iter().all(|t| *t < start + Duration::from_secs(60)));
+            assert!(
+                times
+                    .windows(2)
+                    .all(|t| t[1] - t[0] >= Duration::from_millis(50))
+            );
+            assert!(Instant::now() < start + Duration::from_secs(60));
+            assert_eq!(owner.apply(&r).await, Err(Failure::Storage));
+            assert_eq!(
+                storage.calls.load(std::sync::atomic::Ordering::SeqCst),
+                times.len()
+            );
+            tokio::time::resume();
+        }
+    }
+    #[tokio::test]
+    async fn stop_interrupts_retry_wait_without_another_submission_and_keeps_spooled_finish() {
+        let f = Fixture::new("memory").await;
+        let r = seed(f.storage.as_ref()).await;
+        let sp = spool(&f).await;
+        let storage = Arc::new(Noncommit {
+            inner: f.storage.clone(),
+            calls: Default::default(),
+            times: Default::default(),
+            stale: false,
+            entered: Default::default(),
+        });
+        let owner = Owner::new(storage.clone(), sp.clone(), caller(), r.lineage.clone());
+        let worker = owner.clone();
+        let finish = tokio::spawn(async move { worker.submit(r).await });
+        storage.entered.notified().await;
+        tokio::time::pause();
+        let n = storage.calls.load(std::sync::atomic::Ordering::SeqCst);
+        let worker = owner.clone();
+        let stop = tokio::spawn(async move { worker.shutdown().await });
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            stop.is_finished(),
+            "a known noncommit retry wait must not delay stop"
+        );
+        assert!(stop.await.unwrap().is_ok());
+        assert_eq!(finish.await.unwrap(), Err(Failure::Stopped));
+        assert_eq!(storage.calls.load(std::sync::atomic::Ordering::SeqCst), n);
+        tokio::time::resume();
+        assert_eq!(
+            sp.traverse(&FinishTraversal::default())
+                .await
+                .unwrap()
+                .pending,
+            1
+        );
     }
 }
