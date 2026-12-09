@@ -906,6 +906,73 @@ async fn task_only_revision_change_aborts_before_running_write() {
     }
 }
 
+/// The contender that does not win a start race. Every backend refuses it with
+/// the stale task revision. SQLite's claims lane also queues the second request
+/// behind the winner's commit under a 50 ms wait budget (R128); a winner whose
+/// commit is slow (a stalled disk, a loaded host) makes the writer refuse the
+/// still-queued loser with exactly this error before it runs. That refusal ran
+/// no body, so the persisted-state assertions below still hold. The claim
+/// tests accept it the same way (`claim_v2::tests::RaceLoser`).
+#[derive(Clone, Copy)]
+enum StartLoser {
+    RevisionOnly,
+    SqliteClaims,
+}
+
+impl StartLoser {
+    fn for_backend(kind: &str) -> Self {
+        if kind == "sqlite" {
+            Self::SqliteClaims
+        } else {
+            Self::RevisionOnly
+        }
+    }
+
+    fn accepts(self, outcome: &Result<PrepareOutcome>) -> bool {
+        matches!(
+            outcome,
+            Err(StartError::Store(StoreError::StaleRevision { .. }))
+        ) || (matches!(self, Self::SqliteClaims)
+            && matches!(outcome,
+                Err(StartError::Store(StoreError::Backend(orch_core::Error::Domain(
+                    orch_domain::DomainError::Other(message))))) if message == "overloaded"))
+    }
+}
+
+#[test]
+fn start_loser_accepts_only_a_stale_revision_or_the_exact_sqlite_overload() {
+    let overloaded = || {
+        Err(StartError::Store(StoreError::Backend(
+            orch_core::Error::other("overloaded"),
+        )))
+    };
+    assert!(StartLoser::SqliteClaims.accepts(&overloaded()));
+    assert!(!StartLoser::RevisionOnly.accepts(&overloaded()));
+    for outcome in [
+        Err(StartError::Store(StoreError::Backend(
+            orch_core::Error::other("storage_unavailable"),
+        ))),
+        Err(StartError::Store(StoreError::Backend(
+            orch_core::Error::other("SQLite storage operation failed"),
+        ))),
+        Err(StartError::Store(StoreError::Backend(
+            orch_core::Error::other("not overloaded"),
+        ))),
+        Err(StartError::Store(StoreError::Backend(
+            orch_core::Error::invalid_arguments("overloaded"),
+        ))),
+        Err(StartError::Store(StoreError::CounterExhausted)),
+        Err(StartError::Admission),
+        Err(StartError::Cancelled),
+    ] {
+        assert!(
+            !StartLoser::SqliteClaims.accepts(&outcome),
+            "{:?}",
+            outcome.map(|_| "outcome")
+        );
+    }
+}
+
 #[tokio::test]
 async fn automatic_and_explicit_start_contention_has_one_distinct_agent_winner() {
     for kind in ["memory", "file", "sqlite"] {
@@ -925,51 +992,54 @@ async fn automatic_and_explicit_start_contention_has_one_distinct_agent_winner()
                 })
                 .await
                 .unwrap();
-            let mut left = request();
-            left.explicit = explicit;
-            let mut right = request();
-            right.explicit = explicit;
-            right.selection.agent_id = "agent-other".into();
-            right.selection.run_id = "run-other".into();
-            right.key = "synthetic-start-2".into();
+            let contender = |other: bool| {
+                let mut req = request();
+                req.explicit = explicit;
+                if other {
+                    req.selection.agent_id = "agent-other".into();
+                    req.selection.run_id = "run-other".into();
+                    req.key = "synthetic-start-2".into();
+                }
+                req
+            };
             let (a, b) = tokio::join!(
                 prepare_start(
                     fixture.storage.as_ref(),
                     caller(),
-                    left,
+                    contender(false),
                     NoopSpawnAdmission.reserve().await,
                     CancellationToken::new()
                 ),
                 prepare_start(
                     fixture.storage.as_ref(),
                     caller(),
-                    right,
+                    contender(true),
                     NoopSpawnAdmission.reserve().await,
                     CancellationToken::new()
                 )
             );
             let results = [a, b];
+            let loser = StartLoser::for_backend(kind);
+            let describe = || {
+                results
+                    .iter()
+                    .map(|r| r.as_ref().map(|_| "outcome").map_err(|e| format!("{e:?}")))
+                    .collect::<Vec<_>>()
+            };
             assert_eq!(
                 results
                     .iter()
                     .filter(|r| matches!(r, Ok(PrepareOutcome::Prepared(_))))
                     .count(),
-                1
-            );
-            assert_eq!(
-                results
-                    .iter()
-                    .filter(|r| matches!(
-                        r,
-                        Err(StartError::Store(StoreError::StaleRevision { .. }))
-                    ))
-                    .count(),
                 1,
                 "{kind} {:?}",
-                results
-                    .iter()
-                    .map(|r| r.as_ref().map(|_| "outcome").map_err(|e| format!("{e:?}")))
-                    .collect::<Vec<_>>()
+                describe()
+            );
+            assert_eq!(
+                results.iter().filter(|r| loser.accepts(r)).count(),
+                1,
+                "{kind} {:?}",
+                describe()
             );
             let view = fixture.storage.read(caller()).await.unwrap();
             let leases = view.read_leases().await.unwrap();
@@ -987,6 +1057,30 @@ async fn automatic_and_explicit_start_contention_has_one_distinct_agent_winner()
                 runs += usize::from(view.get(EntityKind::Run, id).await.unwrap().is_some());
             }
             assert_eq!(runs, 1);
+            drop(view);
+            // However the loser was refused, its own request must now fail
+            // deterministically on the stale task revision and change nothing.
+            let winner = leases[0].run.clone();
+            let loser_request = contender(winner == "run");
+            let retried = prepare_start(
+                fixture.storage.as_ref(),
+                caller(),
+                loser_request,
+                NoopSpawnAdmission.reserve().await,
+                CancellationToken::new(),
+            )
+            .await;
+            assert!(
+                matches!(
+                    retried,
+                    Err(StartError::Store(StoreError::StaleRevision { .. }))
+                ),
+                "{kind} {:?}",
+                retried.map(|_| "outcome")
+            );
+            let view = fixture.storage.read(caller()).await.unwrap();
+            assert_eq!(view.read_leases().await.unwrap(), leases);
+            assert_eq!(view.read_pending_intents(0, 1000).await.unwrap(), intents);
             drop(view);
             if let Some(sql) = fixture.sqlite {
                 sql.close().await.unwrap();
