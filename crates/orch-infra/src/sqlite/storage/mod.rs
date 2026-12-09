@@ -412,6 +412,16 @@ impl Drop for ClientLife {
     }
 }
 impl SqliteStorage {
+    #[cfg(any(test, feature = "test-support"))]
+    pub(in crate::sqlite) fn synthetic_data(&self) -> Result<Arc<DataDir>> {
+        self.owner
+            .data
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .ok_or(SqliteError::WriterClosed)
+    }
+
     pub fn open(data: Arc<DataDir>, options: StorageOptions) -> Result<Self> {
         let memory = SqliteMemory::compatibility()?;
         Self::open_with_memory(data, options, memory)
@@ -425,6 +435,18 @@ impl SqliteStorage {
         Self::check_capacity(&options)?;
         let workers = Self::reserve_workers(&options, &memory)?;
         Self::open_with_workers(data, options, memory, workers)
+    }
+    /// Open with a synthetic COMMIT fault control delivered through `synthetic_control`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(in crate::sqlite) fn open_inner(
+        data: Arc<DataDir>,
+        options: StorageOptions,
+        synthetic_control: Option<mpsc::SyncSender<super::test_support::CommitControl>>,
+    ) -> Result<Self> {
+        let memory = SqliteMemory::compatibility()?;
+        Self::check_capacity(&options)?;
+        let workers = Self::reserve_workers(&options, &memory)?;
+        Self::open_with_workers_inner(data, options, memory, workers, synthetic_control)
     }
     fn check_capacity(options: &StorageOptions) -> Result<()> {
         if options.read_connections == 0
@@ -464,6 +486,24 @@ impl SqliteStorage {
         options: StorageOptions,
         memory: SqliteMemory,
         working: crate::import::memory::Reservation,
+    ) -> Result<Self> {
+        Self::open_with_workers_inner(
+            data,
+            options,
+            memory,
+            working,
+            #[cfg(any(test, feature = "test-support"))]
+            None,
+        )
+    }
+    fn open_with_workers_inner(
+        data: Arc<DataDir>,
+        options: StorageOptions,
+        memory: SqliteMemory,
+        working: crate::import::memory::Reservation,
+        #[cfg(any(test, feature = "test-support"))] synthetic_control: Option<
+            mpsc::SyncSender<super::test_support::CommitControl>,
+        >,
     ) -> Result<Self> {
         Self::check_capacity(&options)?;
         if options
@@ -567,6 +607,10 @@ impl SqliteStorage {
                     state,
                     &memory,
                 )?;
+                #[cfg(any(test, feature = "test-support"))]
+                if let Some(sender) = synthetic_control {
+                    let _ = sender.send(writer.synthetic_control());
+                }
                 #[cfg(test)]
                 let writer = {
                     let mut writer = writer;

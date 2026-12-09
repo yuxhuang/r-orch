@@ -99,7 +99,8 @@ const ALLOWED: &[(&str, &[&str])] = &[
 /// Dev edges never authorize production imports or enabled test APIs.
 const DEV_ALLOWED: &[(&str, &[&str])] = &[
     ("orch-infra", &["orch-core"]),
-    ("orch-engine", &["orch-core"]),
+    // Concrete SQLite fixtures are test-only; no production feature permission.
+    ("orch-engine", &["orch-core", "orch-infra"]),
     ("orch-peer", &["orch-core"]),
     (
         "orch-cli",
@@ -544,9 +545,10 @@ fn graph_problems(actual: &Edges) -> Vec<String> {
                 problems.push(format!("`{name}` -> `{}` violates declared-edge policy: kind={}, rename={:?}, target={:?}, optional={}",
                     edge.name, edge.kind, edge.rename, edge.target, edge.optional));
             }
-            let expected_features: &[&str] = match (edge.kind.as_str(), edge.name.as_str()) {
-                ("dev", "orch-core") => &["test-support"],
-                ("dev", "orch-daemon") => &["testing"],
+            let expected_features: &[&str] = match (*name, edge.kind.as_str(), edge.name.as_str()) {
+                ("orch-engine", "dev", "orch-infra") => &["test-support"],
+                (_, "dev", "orch-core") => &["test-support"],
+                (_, "dev", "orch-daemon") => &["testing"],
                 _ => &[],
             };
             let features: BTreeSet<_> = edge.features.iter().map(String::as_str).collect();
@@ -616,8 +618,11 @@ fn graph_problems(actual: &Edges) -> Vec<String> {
 }
 
 /// Test APIs are permitted through dev edges only.
-const TEST_API_FEATURES: &[(&str, &str)] =
-    &[("orch-daemon", "testing"), ("orch-core", "test-support")];
+const TEST_API_FEATURES: &[(&str, &str)] = &[
+    ("orch-daemon", "testing"),
+    ("orch-core", "test-support"),
+    ("orch-infra", "test-support"),
+];
 
 /// Cargo's local aliases and dependency forwarding form a finite fixed point.
 /// Resolve declared edges rather than resolved nodes (which unify dev features).
@@ -2343,9 +2348,10 @@ mod tests {
                     target: None,
                     optional: false,
                     uses_default_features: true,
-                    features: match *dep {
-                        "orch-core" => vec!["test-support".into()],
-                        "orch-daemon" => vec!["testing".into()],
+                    features: match (*name, *dep) {
+                        ("orch-engine", "orch-infra") => vec!["test-support".into()],
+                        (_, "orch-core") => vec!["test-support".into()],
+                        (_, "orch-daemon") => vec!["testing".into()],
                         _ => vec![],
                     },
                 });
@@ -2353,6 +2359,104 @@ mod tests {
         }
         assert!(graph_problems(&actual).is_empty());
         actual
+    }
+
+    // The concrete SQLite fixture is reachable only through this reviewed dev
+    // declaration. Keep the controls independent of the allowance table.
+    #[test]
+    fn engine_sqlite_fixture_allows_only_the_exact_dev_feature_edge() {
+        let mut actual = edge_fixture();
+        actual
+            .get_mut("orch-engine")
+            .unwrap()
+            .retain(|edge| !(edge.name == "orch-infra" && edge.kind == "dev"));
+        let fixture = Edge {
+            name: "orch-infra".into(),
+            kind: "dev".into(),
+            rename: None,
+            target: None,
+            optional: false,
+            features: vec!["test-support".into()],
+            uses_default_features: true,
+        };
+        actual.get_mut("orch-engine").unwrap().push(fixture.clone());
+        assert!(
+            graph_problems(&actual).is_empty(),
+            "{:?}",
+            graph_problems(&actual)
+        );
+
+        for variant in 0..7 {
+            let mut rejected = actual.clone();
+            let edge = rejected.get_mut("orch-engine").unwrap().last_mut().unwrap();
+            match variant {
+                0 => edge.kind = "normal".into(),
+                1 => edge.kind = "build".into(),
+                2 => edge.rename = Some("fixture".into()),
+                3 => edge.target = Some("cfg(unix)".into()),
+                4 => edge.optional = true,
+                5 => edge.features.clear(),
+                _ => edge.features.push("unreviewed".into()),
+            }
+            let problems = graph_problems(&rejected).join("\n");
+            let diagnostic = match variant {
+                0 => "promotes a test API",
+                5 | 6 => "unreviewed dev features",
+                _ => "declared-edge policy",
+            };
+            assert!(
+                problems.contains(diagnostic),
+                "variant {variant}: {problems}"
+            );
+        }
+        let mut other_owner = actual;
+        other_owner.get_mut("orch-cli").unwrap().push(fixture);
+        assert!(
+            graph_problems(&other_owner)
+                .join("\n")
+                .contains("unreviewed dev features")
+        );
+    }
+
+    #[test]
+    fn infra_test_api_cannot_be_promoted_by_normal_or_default_features() {
+        let fixture = |kind, defaults, features: Value| {
+            serde_json::json!({
+                "workspace_members":["engine", "infra"], "packages":[
+                    {"id":"engine", "name":"orch-engine", "features":{}, "dependencies":[
+                        {"name":"orch-infra", "kind":kind, "uses_default_features":defaults, "features":features}]},
+                    {"id":"infra", "name":"orch-infra", "dependencies":[],
+                     "features":{"default":[], "bridge":["test-support"], "test-support":[]}}
+                ]
+            })
+        };
+        // Cargo unifies the dev feature only for tests; no production edge
+        // selects it when defaults and normal feature lists remain empty.
+        assert!(
+            promoted_test_features(&fixture("dev", true, serde_json::json!(["test-support"])))
+                .is_empty()
+        );
+        assert!(promoted_test_features(&fixture("normal", true, serde_json::json!([]))).is_empty());
+        for kind in ["normal", "build"] {
+            for feature in ["test-support", "bridge"] {
+                let metadata = fixture(kind, false, serde_json::json!([feature]));
+                let problems = promoted_test_features(&metadata).join("\n");
+                assert!(
+                    problems.contains("orch-infra/test-support"),
+                    "{kind}/{feature}: {problems}"
+                );
+            }
+            let mut metadata = fixture(kind, true, serde_json::json!([]));
+            metadata["packages"][1]["features"]["default"] = serde_json::json!(["bridge"]);
+            let problems = promoted_test_features(&metadata).join("\n");
+            assert!(
+                problems.contains("orch-infra/test-support"),
+                "{kind} defaults: {problems}"
+            );
+            metadata["packages"][0]["dependencies"][0]["uses_default_features"] =
+                serde_json::json!(false);
+            assert!(promoted_test_features(&metadata).is_empty());
+        }
     }
 
     #[test]

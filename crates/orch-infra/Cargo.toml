@@ -8,6 +8,10 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# Synthetic cross-crate fixtures; never enabled by product dependencies.
+test-support = []
+
 [dependencies]
 orch-domain.workspace = true
 orch-core.workspace = true

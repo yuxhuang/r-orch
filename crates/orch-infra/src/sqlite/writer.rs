@@ -144,6 +144,8 @@ impl<T> Schedule<T> {
 /// outside a transaction and commit one by one, whatever the request answers.
 /// Hooks run on the worker's thread inside SQLite's own calls.
 struct Gate {
+    #[cfg(any(test, feature = "test-support"))]
+    synthetic_commit: Arc<Mutex<Option<super::test_support::CommitFault>>>,
     /// Armed only around the executor's COMMIT. The commit hook turns every
     /// other commit into a rollback and the statement into an error.
     committing: AtomicBool,
@@ -206,6 +208,23 @@ impl Gate {
     }
 
     fn commit(&self, tx: &Transaction<'_>) -> rusqlite::Result<()> {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(fault) = self
+            .synthetic_commit
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            tx.execute_batch(match fault {
+                super::test_support::CommitFault::CommittedUnknown => "COMMIT",
+                super::test_support::CommitFault::RolledBackUnknown => "ROLLBACK",
+            })?;
+            self.rolled_back.store(false, Ordering::SeqCst);
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+                None,
+            ));
+        }
         #[cfg(test)]
         if let Some(result) = self
             .commit_probe
@@ -220,6 +239,8 @@ impl Gate {
     }
     fn install(connection: &mut ConnectionHandle<'_>) -> Result<Arc<Self>> {
         let gate = Arc::new(Self {
+            #[cfg(any(test, feature = "test-support"))]
+            synthetic_commit: Arc::new(Mutex::new(None)),
             committing: AtomicBool::new(false),
             rolled_back: AtomicBool::new(false),
             #[cfg(test)]
@@ -778,6 +799,11 @@ impl<'a> Writer<'a> {
             now: Arc::new(now),
             wait: Arc::new(wait),
         };
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(in crate::sqlite) fn synthetic_control(&self) -> super::test_support::CommitControl {
+        super::test_support::CommitControl::new(self.gate.synthetic_commit.clone())
     }
 
     #[cfg(test)]
