@@ -1,3 +1,6 @@
+#[path = "checked.rs"]
+mod checked;
+
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,6 +19,10 @@ const WORKTREE_ADD_HINT: &str =
     "Run: git worktree prune && git branch | grep orchestry | xargs -r git branch -D";
 const MAX_SLUG_LEN: usize = 40;
 
+/// Test-only: a filesystem change run once when cleanup reaches the named phase.
+#[cfg(test)]
+type CheckedMutation = (&'static str, Box<dyn FnOnce() + Send>);
+
 pub struct GitWorkspaceManager {
     project_root: PathBuf,
     orchestry_dir: PathBuf,
@@ -24,16 +31,68 @@ pub struct GitWorkspaceManager {
     spawn_domain: SpawnDomain,
     /// Only a positive probe is cached: the user may `git init` later.
     git_repo_confirmed: AtomicBool,
+    checked: std::result::Result<Arc<checked::Project>, String>,
+    #[cfg(test)]
+    checked_failure: std::sync::Mutex<Option<&'static str>>,
+    #[cfg(test)]
+    checked_listing: std::sync::Mutex<Option<Vec<std::ffi::OsString>>>,
+    #[cfg(test)]
+    checked_mutation: std::sync::Mutex<Option<CheckedMutation>>,
 }
 
+/// What every checked operation refuses with on a manager built by [`GitWorkspaceManager::new`].
+const CHECKED_UNBOUND: &str =
+    "checked workspace not bound: the manager was built by the legacy constructor";
+
 impl GitWorkspaceManager {
+    /// The legacy constructor, the only one the product calls. It does no checked
+    /// initialization: it opens no descriptor, reads no identity and touches no
+    /// shared custody, so it is free of I/O. Every checked operation of the
+    /// manager refuses with [`CHECKED_UNBOUND`].
     pub fn new(
         project_root: PathBuf,
         orchestry_dir: PathBuf,
         process_manager: Arc<dyn ProcessManager>,
     ) -> Self {
+        Self::build(
+            project_root,
+            orchestry_dir,
+            process_manager,
+            Err(CHECKED_UNBOUND.to_owned()),
+        )
+    }
+
+    /// Explicit checked construction: opens the trusted project root and its
+    /// `.git`, binds their identity and joins the root's shared custody. A failed
+    /// open stays failed and is the refusal of every checked operation. Only the
+    /// fixtures that exercise the checked workspace build a manager this way: it
+    /// is compiled out of the product until a separately admitted consumer
+    /// replaces this gate.
+    #[cfg(test)]
+    pub(super) fn new_checked(
+        project_root: PathBuf,
+        orchestry_dir: PathBuf,
+        process_manager: Arc<dyn ProcessManager>,
+    ) -> Self {
+        let checked = checked::Project::open(&project_root, &orchestry_dir).map(Arc::new);
+        Self::build(project_root, orchestry_dir, process_manager, checked)
+    }
+
+    fn build(
+        project_root: PathBuf,
+        orchestry_dir: PathBuf,
+        process_manager: Arc<dyn ProcessManager>,
+        checked: std::result::Result<Arc<checked::Project>, String>,
+    ) -> Self {
         let merge_strategy = MergeStrategy::new(project_root.clone(), Arc::clone(&process_manager));
         Self {
+            checked,
+            #[cfg(test)]
+            checked_failure: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            checked_listing: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            checked_mutation: std::sync::Mutex::new(None),
             project_root,
             orchestry_dir,
             process_manager,
@@ -97,6 +156,68 @@ impl GitWorkspaceManager {
             format!("workspace_mode \"{mode}\" requires a git repository"),
             NOT_A_GIT_REPO_HINT,
         ))
+    }
+
+    /// The checked path's outstanding duties, one line each: a tool whose
+    /// reaping and empty group are not yet shown, and each claimed directory
+    /// held because of one, whether its fill is still pending or has ended or
+    /// been cancelled. Empty when nothing is owed. Duties are in-memory, so a
+    /// restarted daemon starts with none.
+    pub fn outstanding_duties(&self) -> Vec<String> {
+        self.checked
+            .as_ref()
+            .map(|project| project.outstanding())
+            .unwrap_or_default()
+    }
+
+    /// Shut the checked path down: spawn no further tool (through this manager
+    /// or any other for the same root that shares this project's custody,
+    /// including operations already admitted: their next spawn is refused), kill
+    /// each tool still running through the owner of its process, and observe
+    /// every exit and empty group. Returns what could not be shown reaped, one
+    /// line each, with the claim held for each unsettled tool, including that of
+    /// a fill still pending; an empty result means every child spawned for the
+    /// project was reaped, and none can be spawned now. The closure lasts as
+    /// long as the custody: once no manager, settlement or duty refers to it, a
+    /// manager built later for the root starts open, so the caller must stop
+    /// building managers and admitting operations during teardown. An admitted
+    /// operation is not awaited, so its steps that spawn nothing may still run.
+    /// The caller must report a non-empty result rather than treat shutdown as
+    /// complete.
+    pub async fn shutdown_custody(&self) -> Vec<String> {
+        match self.checked.as_ref() {
+            Ok(project) => project.shutdown().await,
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// Read an independently bound task's exact local branch. This companion
+    /// entry point is inactive until the T12 runtime consumes the checked port.
+    pub async fn changed_files_for_task(
+        &self,
+        task_id: &str,
+        recorded_branch: &str,
+    ) -> Result<Vec<String>> {
+        orch_core::workspace::TaskWorkspaceManager::changed_files_for_task(
+            self,
+            task_id,
+            recorded_branch,
+        )
+        .await
+    }
+
+    /// Merge from an independently bound task's verified checkout.
+    pub async fn merge_back_for_task(
+        &self,
+        task_id: &str,
+        recorded_branch: &str,
+    ) -> Result<MergeResult> {
+        orch_core::workspace::TaskWorkspaceManager::merge_back_for_task(
+            self,
+            task_id,
+            recorded_branch,
+        )
+        .await
     }
 
     async fn prepare_worktree(&self, task: &Task) -> Result<PrepareResult> {

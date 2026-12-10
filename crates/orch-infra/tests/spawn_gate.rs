@@ -114,6 +114,11 @@ const EXCEPTIONS: &[(&str, usize, &str)] = &[
         1,
         "cfg(test) environment isolation subprocess",
     ),
+    (
+        "orch-infra/src/workspace/owned_refs.rs",
+        1,
+        "cfg(test) Git fixture factory; env_clear with private HOME/TMPDIR and synchronous output wait",
+    ),
 ];
 
 fn sources(dir: &Path, paths: &mut Vec<PathBuf>) {
