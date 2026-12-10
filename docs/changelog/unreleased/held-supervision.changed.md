@@ -1,0 +1,1 @@
+Add inactive Linux held-launch supervision to hand off a held child to its adapter on release and retain responsibility for reaping it. Related adapter registries share the Cursor executable selected by probing while using separate process managers. Normal daemon launches follow the existing path.
