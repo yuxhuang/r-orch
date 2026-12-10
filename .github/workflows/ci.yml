@@ -259,7 +259,7 @@ jobs:
           cache-bin: false
       # The TUI end-to-end tests drive the real binary in tmux and fail when
       # it is missing (AGENTS.md, "TUI end-to-end tests").
-      - run: apt-get update && apt-get install -y tmux
+      - run: apt-get update && apt-get install -y tmux rsync
       # The suite runner is pinned: the gate refuses any other version and
       # prints this command. Built from crates.io with the tool's own lockfile
       # rather than fetched as a prebuilt binary or through a third-party
@@ -371,7 +371,7 @@ jobs:
           cache-bin: false
       # The TUI end-to-end tests drive the real binary in tmux and fail when
       # it is missing (AGENTS.md, "TUI end-to-end tests").
-      - run: apt-get update && apt-get install -y tmux
+      - run: apt-get update && apt-get install -y tmux rsync
       # The suite runner is pinned: the gate refuses any other version and
       # prints this command. Built from crates.io with the tool's own lockfile
       # rather than fetched as a prebuilt binary or through a third-party
