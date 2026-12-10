@@ -4,7 +4,7 @@
 - Date: 2026-11-30
 - Spec: [native reservation addendum](../specs/2026-11-30-native-peer-reservation.md)
 - Plan: [native reservation plan](../plans/2026-11-30-native-peer-reservation.md)
-- Companion: [complete binding decision](2026-11-30-native-peer-binding.md) and [ADR 0026](0026-peer-execution-authority.md), unchanged
+- Companion: [complete binding decision](2026-11-30-native-peer-binding.md) and [ADR 0031](0031-peer-execution-authority.md), unchanged
 
 ## Context
 

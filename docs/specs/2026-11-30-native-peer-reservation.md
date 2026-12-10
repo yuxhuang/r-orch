@@ -12,7 +12,7 @@ Make the original native peer attempt discoverable before its first Submit, incl
 acknowledgement ever arrives. This separately frozen companion changes only the earlier prohibition on
 an additive native reservation relation and the typed lease ports necessary to use it. Preserve the
 [complete binding spec](2026-11-30-native-peer-binding.md), its [plan](../plans/2026-11-30-native-peer-binding.md)
-and [ADR](../decisions/2026-11-30-native-peer-binding.md), [ADR 0026](../decisions/0026-peer-execution-authority.md)
+and [ADR](../decisions/2026-11-30-native-peer-binding.md), [ADR 0031](../decisions/0031-peer-execution-authority.md)
 and the earlier restart/authority companions byte-for-byte. Their remaining requirements continue.
 
 Decision `tsk_TM-hvsD`, verbatim (paragraph numbers added for traceability):
