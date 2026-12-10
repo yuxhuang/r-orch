@@ -1,0 +1,1 @@
+Add an inactive Linux held-process bootstrap and adapter. The child waits for release, then replaces itself with the requested program without changing its PID. A process-start lookup treats a missing process as absent and reports other I/O errors.
