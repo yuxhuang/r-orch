@@ -14,41 +14,56 @@ pub(crate) fn rows(
         "SELECT {FIELDS} FROM peer_reservations WHERE project_id=?1 ORDER BY task_id,lineage,epoch"
     ))?;
     let rows = query
-        .query_map([&caller.project], |r| {
-            Ok((
-                PeerReservation {
-                    lease: row(r)?,
-                    session: r.get(6)?,
-                    controller_id: r.get(7)?,
-                    alias: r.get(8)?,
-                    execution_key: r.get(9)?,
-                },
-                r.get::<_, String>(10)?,
-            ))
-        })?
+        .query_map([&caller.project], reservation_row)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (r, state) in &rows {
-        if !r.valid()
-            || r.lease.epoch == 0
-            || r.session <= 0
-            || !matches!(state.as_str(), "uncertain" | "bound" | "closed")
-        {
-            return Err(LeaseError::Corrupt("invalid peer reservation".into()));
-        }
-        let lineage: Option<String> = tx
-            .query_row(
-                "SELECT lineage FROM restart_sessions WHERE sequence=?1",
-                [r.session],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if lineage.as_deref() != Some(&r.lease.lineage) {
-            return Err(LeaseError::Corrupt(
-                "reservation session lineage differs".into(),
-            ));
-        }
+    for (reservation, state) in &rows {
+        validate_record(tx, reservation, state)?;
     }
     Ok(rows)
+}
+
+fn reservation_row(row_data: &rusqlite::Row<'_>) -> rusqlite::Result<(PeerReservation, String)> {
+    Ok((
+        PeerReservation {
+            lease: row(row_data)?,
+            session: row_data.get(6)?,
+            controller_id: row_data.get(7)?,
+            alias: row_data.get(8)?,
+            execution_key: row_data.get(9)?,
+        },
+        row_data.get(10)?,
+    ))
+}
+
+fn validate_record(
+    tx: &Transaction<'_>,
+    reservation: &PeerReservation,
+    state: &str,
+) -> Result<orch_core::store::leases::restart::PeerReservationState> {
+    use orch_core::store::leases::restart::PeerReservationState;
+
+    if !reservation.valid() || reservation.lease.epoch == 0 || reservation.session <= 0 {
+        return Err(LeaseError::Corrupt("invalid peer reservation".into()));
+    }
+    let state = match state {
+        "uncertain" => PeerReservationState::Uncertain,
+        "bound" => PeerReservationState::Bound,
+        "closed" => PeerReservationState::Closed,
+        _ => return Err(LeaseError::Corrupt("invalid peer reservation state".into())),
+    };
+    let lineage: Option<String> = tx
+        .query_row(
+            "SELECT lineage FROM restart_sessions WHERE sequence=?1",
+            [reservation.session],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if lineage.as_deref() != Some(&reservation.lease.lineage) {
+        return Err(LeaseError::Corrupt(
+            "reservation session lineage differs".into(),
+        ));
+    }
+    Ok(state)
 }
 
 pub(crate) fn stored(
@@ -258,7 +273,7 @@ pub(crate) fn lookup(
     alias: &str,
     execution_key: &str,
 ) -> Result<Option<orch_core::store::leases::restart::PeerReservationRecord>> {
-    use orch_core::store::leases::restart::{PeerReservationRecord, PeerReservationState};
+    use orch_core::store::leases::restart::PeerReservationRecord;
     if !matches!(caller.principal, Principal::Owner { .. })
         || alias.len() > 1024
         || !alias
@@ -274,16 +289,19 @@ pub(crate) fn lookup(
     {
         return Err(StoreError::StaleEpoch.into());
     }
-    rows(tx, caller)?
-        .into_iter()
-        .find(|(r, _)| r.alias == alias && r.execution_key == execution_key)
+    let record = tx
+        .query_row(
+            &format!(
+                "SELECT {FIELDS} FROM peer_reservations \
+                 WHERE project_id=?1 AND alias=?2 AND execution_key=?3"
+            ),
+            params![caller.project, alias, execution_key],
+            reservation_row,
+        )
+        .optional()?;
+    record
         .map(|(reservation, state)| {
-            let state = match state.as_str() {
-                "uncertain" => PeerReservationState::Uncertain,
-                "bound" => PeerReservationState::Bound,
-                "closed" => PeerReservationState::Closed,
-                _ => return Err(LeaseError::Corrupt("invalid peer reservation state".into())),
-            };
+            let state = validate_record(tx, &reservation, &state)?;
             Ok(PeerReservationRecord { reservation, state })
         })
         .transpose()
@@ -332,6 +350,41 @@ mod tests {
             ReservationOutcome::Created
         );
         r
+    }
+
+    #[test]
+    fn closed_lookup_validates_only_the_selected_project_key() {
+        use orch_core::store::leases::restart::PeerReservationState;
+
+        let mut db = database();
+        let tx = db.transaction().unwrap();
+        let who = owner("p");
+        let session = restart::begin_session(&tx, None).unwrap();
+        let closed = reservation(&tx, &who, &session, "closed");
+        retire(&tx, &who, &closed, "closed").unwrap();
+        reservation(&tx, &who, &session, "unrelated");
+        tx.execute(
+            "UPDATE peer_reservations SET lineage='wrong' WHERE task_id='unrelated'",
+            [],
+        )
+        .unwrap();
+
+        let before = tx.total_changes();
+        assert!(matches!(discovery(&tx, &who), Err(LeaseError::Corrupt(_))));
+        let record = lookup(&tx, &who, "peer", "closed").unwrap().unwrap();
+        assert_eq!(record.reservation, closed);
+        assert_eq!(record.state, PeerReservationState::Closed);
+        assert!(
+            lookup(&tx, &owner("other"), "peer", "closed")
+                .unwrap()
+                .is_none()
+        );
+        assert!(lookup(&tx, &who, "peer", "missing").unwrap().is_none());
+        assert!(matches!(
+            lookup(&tx, &who, "peer", "unrelated"),
+            Err(LeaseError::Corrupt(_))
+        ));
+        assert_eq!(tx.total_changes(), before);
     }
 
     #[test]
