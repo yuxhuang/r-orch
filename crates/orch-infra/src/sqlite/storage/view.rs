@@ -172,6 +172,15 @@ impl<'a, 'conn> Unit<'a, 'conn> {
     }
 }
 impl store::UnitOfWork for Unit<'_, '_> {
+    fn enqueue_outbound(&mut self, message: orch_domain::Message) -> store::Result<Record> {
+        self.create_outbound(message)
+    }
+    fn outbound_identity(
+        &self,
+        message: &orch_domain::Message,
+    ) -> store::Result<store::outbound::OutboundIdentityMatch> {
+        self.read_outbound_identity(message)
+    }
     fn caller(&self) -> &Caller {
         self.caller
     }
@@ -256,6 +265,14 @@ impl store::UnitOfWork for Unit<'_, '_> {
 }
 #[async_trait]
 impl ReadSnapshot for Snapshot {
+    async fn outbound_identity(
+        &self,
+        message: &orch_domain::Message,
+    ) -> store::Result<store::outbound::OutboundIdentityMatch> {
+        let message = message.clone();
+        self.call(move |view| view.outbound_identity(&message))
+            .await
+    }
     fn caller(&self) -> &Caller {
         &self.caller
     }

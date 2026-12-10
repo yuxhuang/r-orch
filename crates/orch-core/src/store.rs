@@ -21,6 +21,7 @@ pub mod fake;
 pub mod finish;
 pub mod intents;
 pub mod leases;
+pub mod outbound;
 pub mod page;
 pub mod request_keys;
 pub mod retries;
@@ -141,6 +142,14 @@ pub trait ReadSnapshot:
     + Send
     + Sync
 {
+    /// Check durable original identity, never diagnostic display text.
+    /// Unsupported backends fail closed rather than inventing absence.
+    async fn outbound_identity(
+        &self,
+        _message: &orch_domain::Message,
+    ) -> Result<outbound::OutboundIdentityMatch> {
+        Err(StoreError::Unrepresentable)
+    }
     fn caller(&self) -> &Caller;
     async fn get(&self, kind: EntityKind, id: &str) -> Result<Option<Record>>;
     async fn list(&self, filter: &Filter, page: &PageRequest) -> Result<Page<Record>>;
@@ -189,6 +198,18 @@ pub trait UnitOfWork:
     + request_keys::RequestKeyWrite
     + retries::RetryWrite
 {
+    /// Atomically create an outbound message and immutable identity, or return
+    /// the exact retry's existing row without renewing any state. Owner only.
+    fn enqueue_outbound(&mut self, _message: orch_domain::Message) -> Result<Record> {
+        Err(StoreError::Unrepresentable)
+    }
+    /// Read identity in this transaction; legacy absence is ambiguous.
+    fn outbound_identity(
+        &self,
+        _message: &orch_domain::Message,
+    ) -> Result<outbound::OutboundIdentityMatch> {
+        Err(StoreError::Unrepresentable)
+    }
     fn caller(&self) -> &Caller;
     fn get(&self, kind: EntityKind, id: &str) -> Result<Option<Record>>;
     fn list(&self, filter: &Filter, page: &PageRequest) -> Result<Page<Record>>;

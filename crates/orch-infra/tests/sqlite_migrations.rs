@@ -1376,11 +1376,12 @@ fn registry_reaches_ten_and_repeats_without_changes() {
     let dir = data(&tmp);
     let mut conn = open_connection(&dir, ConnectionRole::Writer, Synchronous::Normal).unwrap();
     migrate(&dir, &mut conn).unwrap();
-    assert_eq!(orch_infra::sqlite::migrations::SCHEMA_VERSION, 10);
+    // Keep the historical selector stable for the isolation ledger.
+    assert_eq!(orch_infra::sqlite::migrations::SCHEMA_VERSION, 11);
     assert_eq!(
         conn.query_row::<i64, _, _>("PRAGMA user_version", [], |r| r.get(0))
             .unwrap(),
-        10
+        11
     );
     let history = |conn: &rusqlite::Connection| -> Vec<(i64, i64)> {
         conn.prepare("SELECT version,applied_at FROM schema_migrations ORDER BY version")
@@ -1393,7 +1394,7 @@ fn registry_reaches_ten_and_repeats_without_changes() {
     let before = history(&conn);
     assert_eq!(
         before.iter().map(|r| r.0).collect::<Vec<_>>(),
-        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
     );
     migrate(&dir, &mut conn).unwrap();
     assert_eq!(history(&conn), before);
@@ -1811,4 +1812,60 @@ fn a_migration_that_fails_after_it_started_stays_a_destination_write() {
         memory.destination_written(),
         "a failed migration may have changed the destination: never pre-write"
     );
+}
+
+#[test]
+fn outbound_identity_upgrade_leaves_existing_messages_without_invented_commitments() {
+    use orch_infra::sqlite::migrations::{
+        AGENT_TEAM_RUN, ATTENTION_FACTS, CONTEXT_CONFIG_TEMPLATE_GOAL, IMPORT_POSITION_INDEXES,
+        MESSAGE_FORMAT, OUTBOUND_IDENTITY, PEER_RESERVATIONS, RESTART_SESSIONS, RETRY_OCCURRENCES,
+        TASK_FORMAT,
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = data(&tmp);
+    let mut conn = open_connection(&dir, ConnectionRole::Writer, Synchronous::Normal).unwrap();
+    let steps = [
+        INITIAL_SCHEMA,
+        ATTENTION_FACTS,
+        TASK_FORMAT,
+        AGENT_TEAM_RUN,
+        CONTEXT_CONFIG_TEMPLATE_GOAL,
+        MESSAGE_FORMAT,
+        RETRY_OCCURRENCES,
+        RESTART_SESSIONS,
+        PEER_RESERVATIONS,
+        IMPORT_POSITION_INDEXES,
+        OUTBOUND_IDENTITY,
+    ];
+    apply_migrations(&dir, &mut conn, &steps[..10], plenty()).unwrap();
+    project(&conn);
+    // Neither apparently original text nor rejection display proves provenance.
+    conn.execute_batch("INSERT INTO messages(project_id,id,channel,from_agent_id,subject,body,status,position,revision,created_at_text) VALUES
+        ('p','original','direct','sender','subject','body','pending',1,1,'opaque'),
+        ('p','rejected','direct','sender','[rejected] subject','diagnostic','delivered',2,7,'opaque');").unwrap();
+    let messages = |conn: &rusqlite::Connection| -> Vec<Vec<rusqlite::types::Value>> {
+        let mut stmt = conn
+            .prepare("SELECT * FROM messages ORDER BY project_id,id_form,id")
+            .unwrap();
+        let n = stmt.column_count();
+        stmt.query_map([], |r| (0..n).map(|i| r.get(i)).collect())
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    let before = messages(&conn);
+    for _ in 0..2 {
+        apply_migrations(&dir, &mut conn, &steps, plenty()).unwrap();
+        assert_eq!(messages(&conn), before);
+        assert_eq!(
+            conn.query_row::<i64, _, _>(
+                "SELECT count(*) FROM outbound_message_identity",
+                [],
+                |r| r.get(0)
+            )
+            .unwrap(),
+            0,
+            "migration must not infer identity from legacy display"
+        );
+    }
 }

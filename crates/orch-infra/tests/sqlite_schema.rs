@@ -18,6 +18,7 @@ const TABLES: &[&str] = &[
     "intents",
     "leases",
     "messages",
+    "outbound_message_identity",
     "peer_reservations",
     "project_config",
     "project_sources",
@@ -1270,4 +1271,183 @@ fn migration_refuses_extra_missing_and_gapped_ledger_rows_without_repairing_them
             SCHEMA_VERSION as i64
         );
     }
+}
+
+fn outbound_identity_fixture() -> rusqlite::Connection {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.pragma_update(None, "foreign_keys", true).unwrap();
+    for sql in [
+        include_str!("../src/sqlite/schema.sql"),
+        include_str!("../src/sqlite/migrations/002_attention_facts.sql"),
+        include_str!("../src/sqlite/migrations/003_task_format.sql"),
+        include_str!("../src/sqlite/migrations/004_agent_team_run.sql"),
+        include_str!("../src/sqlite/migrations/005_context_config_template_goal.sql"),
+        include_str!("../src/sqlite/migrations/006_message_format.sql"),
+        include_str!("../src/sqlite/migrations/007_retry_occurrences.sql"),
+        include_str!("../src/sqlite/migrations/008_restart_sessions.sql"),
+        include_str!("../src/sqlite/migrations/009_peer_reservations.sql"),
+        include_str!("../src/sqlite/migrations/011_outbound_identity.sql"),
+    ] {
+        conn.execute_batch(sql).unwrap();
+    }
+    conn.execute_batch("INSERT INTO messages(project_id,id,channel,from_agent_id,subject,body,status,position,revision,created_at_text) VALUES
+        ('p','m','direct','sender','subject','body','pending',1,1,'opaque'),
+        ('other','m','direct','sender','subject','body','pending',1,1,'opaque');").unwrap();
+    conn
+}
+
+#[test]
+fn outbound_identity_schema_pins_columns_primary_key_strict_and_without_rowid() {
+    let conn = outbound_identity_fixture();
+    let columns: Vec<(String, String, i64, i64)> = conn.prepare(
+        "SELECT name,type,\"notnull\",pk FROM pragma_table_info('outbound_message_identity') ORDER BY cid"
+    ).unwrap().query_map([], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))
+        .unwrap().collect::<Result<_,_>>().unwrap();
+    assert_eq!(
+        columns,
+        [
+            ("project_id".into(), "TEXT".into(), 1, 1),
+            ("id_form".into(), "INTEGER".into(), 1, 2),
+            ("id".into(), "TEXT".into(), 1, 3),
+            ("version".into(), "INTEGER".into(), 1, 0),
+            ("commitment".into(), "BLOB".into(), 1, 0),
+        ]
+    );
+    assert_eq!(
+        conn.query_row::<(i64, i64), _, _>(
+            "SELECT strict,wr FROM pragma_table_list WHERE name='outbound_message_identity'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?))
+        )
+        .unwrap(),
+        (1, 1)
+    );
+}
+
+#[test]
+fn outbound_identity_rejects_invalid_versions_and_non_32_byte_blob_commitments() {
+    use rusqlite::types::Value;
+    let conn = outbound_identity_fixture();
+    for (version, commitment, valid) in [
+        (Value::Integer(1), Value::Blob(vec![0; 32]), true),
+        (Value::Integer(0), Value::Blob(vec![0; 32]), false),
+        (Value::Integer(2), Value::Blob(vec![0; 32]), false),
+        (Value::Null, Value::Blob(vec![0; 32]), false),
+        (Value::Integer(1), Value::Blob(vec![]), false),
+        (Value::Integer(1), Value::Blob(vec![0; 31]), false),
+        (Value::Integer(1), Value::Blob(vec![0; 33]), false),
+        (Value::Integer(1), Value::Text("a".repeat(32)), false),
+        (Value::Integer(1), Value::Null, false),
+    ] {
+        conn.execute_batch("SAVEPOINT probe").unwrap();
+        let result = conn.execute(
+            "INSERT INTO outbound_message_identity VALUES('p',0,'m',?1,?2)",
+            rusqlite::params![version, commitment],
+        );
+        assert_eq!(
+            result.is_ok(),
+            valid,
+            "{version:?} {commitment:?}: {result:?}"
+        );
+        conn.execute_batch("ROLLBACK TO probe; RELEASE probe")
+            .unwrap();
+    }
+}
+
+#[test]
+fn outbound_identity_foreign_key_requires_the_exact_project_form_and_message() {
+    let conn = outbound_identity_fixture();
+    // A matching ID in another project or form does not establish parentage.
+    for (project, form, id, valid) in [
+        ("p", 0, "m", true),
+        ("missing", 0, "m", false),
+        ("p", 1, "m", false),
+        ("p", 0, "missing", false),
+    ] {
+        conn.execute_batch("SAVEPOINT probe").unwrap();
+        let result = conn.execute(
+            "INSERT INTO outbound_message_identity VALUES(?1,?2,?3,1,zeroblob(32))",
+            rusqlite::params![project, form, id],
+        );
+        if valid {
+            result.unwrap();
+        } else {
+            assert_eq!(
+                result.unwrap_err().sqlite_error_code(),
+                Some(rusqlite::ErrorCode::ConstraintViolation)
+            );
+        }
+        conn.execute_batch("ROLLBACK TO probe; RELEASE probe")
+            .unwrap();
+    }
+}
+
+#[test]
+fn outbound_identity_updates_refuse_while_message_diagnostics_can_change() {
+    let conn = outbound_identity_fixture();
+    conn.execute_batch("INSERT INTO outbound_message_identity VALUES('p',0,'m',1,zeroblob(32));
+        UPDATE messages SET subject='[rejected] subject',body='diagnostic',status='delivered',revision=2 WHERE project_id='p';").unwrap();
+    // Include a no-op update: identity is immutable, not merely value-validated.
+    for change in [
+        "commitment=zeroblob(32)",
+        "commitment=randomblob(32)",
+        "version=1",
+        "project_id='other'",
+        "id_form=0",
+        "id='m'",
+    ] {
+        let error = conn
+            .execute(
+                &format!("UPDATE outbound_message_identity SET {change} WHERE project_id='p'"),
+                [],
+            )
+            .unwrap_err();
+        assert_eq!(
+            error.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::ConstraintViolation)
+        );
+    }
+    let row: (String,i64,i64,Vec<u8>) = conn.query_row(
+        "SELECT m.subject,m.revision,i.version,i.commitment FROM messages m JOIN outbound_message_identity i USING(project_id,id_form,id) WHERE m.project_id='p'",
+        [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))
+    ).unwrap();
+    assert_eq!(row, ("[rejected] subject".into(), 2, 1, vec![0; 32]));
+}
+
+#[test]
+fn outbound_identity_parent_delete_cascades_only_within_the_exact_project_and_form() {
+    let conn = outbound_identity_fixture();
+    let hash = "a".repeat(64);
+    // Literal digest text and a hashed long ID share spelling, not identity.
+    conn.execute("INSERT INTO messages(project_id,id_form,id,id_sha256,id_bytes,channel,from_agent_id,subject,body,status,position,revision,created_at_text) VALUES('p',1,?1,?1,65537,'direct','sender','subject','body','pending',2,1,'opaque')", [&hash]).unwrap();
+    conn.execute("INSERT INTO messages(project_id,id,channel,from_agent_id,subject,body,status,position,revision,created_at_text) VALUES('p',?1,'direct','sender','subject','body','pending',3,1,'opaque')", [&hash]).unwrap();
+    conn.execute_batch("INSERT INTO outbound_message_identity SELECT project_id,id_form,id,1,zeroblob(32) FROM messages").unwrap();
+    assert_eq!(
+        conn.execute(
+            "DELETE FROM messages WHERE project_id='p' AND id_form=1 AND id=?1",
+            [&hash]
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        conn.execute(
+            "DELETE FROM messages WHERE project_id='p' AND id_form=0 AND id='m'",
+            []
+        )
+        .unwrap(),
+        1
+    );
+    let remaining: Vec<(String,i64,String)> = conn.prepare("SELECT project_id,id_form,id FROM outbound_message_identity ORDER BY project_id,id_form,id").unwrap()
+        .query_map([], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap().collect::<Result<_,_>>().unwrap();
+    assert_eq!(
+        remaining,
+        [("other".into(), 0, "m".into()), ("p".into(), 0, hash)]
+    );
+    assert_eq!(
+        conn.query_row::<i64, _, _>("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r
+            .get(0))
+            .unwrap(),
+        0
+    );
 }
