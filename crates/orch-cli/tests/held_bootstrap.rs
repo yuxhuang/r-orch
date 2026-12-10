@@ -576,15 +576,21 @@ fn prove_image(image: &str) {
 }
 #[test]
 fn aliases_links_and_exec_wrapper_preserve_identity() {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     for (i, bin) in BINS.into_iter().enumerate() {
         prove_image(bin);
         let dir = tempfile::tempdir().unwrap();
         let link = dir.path().join(format!("alias-{i}"));
         std::os::unix::fs::symlink(bin, &link).unwrap();
         prove_image(link.to_str().unwrap());
-        let hard = dir.path().join("hard");
-        std::fs::hard_link(bin, &hard).unwrap();
+        // The test temp directory can be on a different mount from Cargo's binaries.
+        let binary = std::fs::canonicalize(bin).unwrap();
+        let hard_dir = tempfile::tempdir_in(binary.parent().unwrap()).unwrap();
+        let hard = hard_dir.path().join("hard");
+        std::fs::hard_link(&binary, &hard).unwrap();
+        let original = std::fs::metadata(&binary).unwrap();
+        let alias = std::fs::symlink_metadata(&hard).unwrap();
+        assert_eq!((alias.dev(), alias.ino()), (original.dev(), original.ino()));
         prove_image(hard.to_str().unwrap());
         let wrapper = dir.path().join("wrapper");
         std::fs::write(
