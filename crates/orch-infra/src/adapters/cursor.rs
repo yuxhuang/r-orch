@@ -21,20 +21,37 @@ use crate::process::spawn::{StderrPolicy, spawn_child};
 /// Tried in order by `test()`; the first that answers `--version` wins.
 const COMMANDS: [&str; 2] = ["cursor-agent", "agent"];
 
+/// A family-local selection writable only by a successful Cursor probe.
+/// The command remains internal: callers can share selection, never choose it.
+pub(super) struct CursorResolution(Mutex<&'static str>);
+
+impl Default for CursorResolution {
+    fn default() -> Self {
+        Self(Mutex::new(COMMANDS[0]))
+    }
+}
+
 pub struct CursorAdapter {
     process_manager: Arc<dyn ProcessManager>,
     clock: Arc<dyn Clock>,
-    /// Per-instance state assigned **only** by `test()`. An `execute()` before
-    /// a successful `test()` always spawns `cursor-agent`.
-    resolved_command: Mutex<&'static str>,
+    /// Standalone instances start fresh; factory siblings share only selection.
+    /// An `execute()` before a successful `test()` spawns `cursor-agent`.
+    resolved_command: Arc<CursorResolution>,
 }
 
 impl CursorAdapter {
     pub fn new(process_manager: Arc<dyn ProcessManager>) -> Self {
-        CursorAdapter {
+        Self::with_resolution(process_manager, Arc::new(CursorResolution::default()))
+    }
+
+    pub(super) fn with_resolution(
+        process_manager: Arc<dyn ProcessManager>,
+        resolved_command: Arc<CursorResolution>,
+    ) -> Self {
+        Self {
             process_manager,
             clock: system_clock(),
-            resolved_command: Mutex::new(COMMANDS[0]),
+            resolved_command,
         }
     }
 
@@ -46,6 +63,7 @@ impl CursorAdapter {
     fn command(&self) -> &'static str {
         *self
             .resolved_command
+            .0
             .lock()
             .unwrap_or_else(|err| err.into_inner())
     }
@@ -99,6 +117,7 @@ impl Adapter for CursorAdapter {
             if let Ok(version) = probe_version(self.process_manager.as_ref(), command).await {
                 *self
                     .resolved_command
+                    .0
                     .lock()
                     .unwrap_or_else(|err| err.into_inner()) = command;
                 return AdapterTestResult::ok(version);

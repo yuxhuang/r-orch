@@ -2002,3 +2002,1361 @@ pub(crate) mod diagnostic_fixture {
         }
     }
 }
+
+/// Inactive local T12 assembly. The normal registry and daemon stay unchanged.
+///
+/// Before production wiring, the held stop path must bound grace and compute
+/// its deadline with checked arithmetic before signaling. Supervision must own
+/// the child through reap. Production must bind the manager to the trusted
+/// installed image and the entry to the configured shared root, validating
+/// opened object types and retaining their descriptor identities.
+#[cfg(target_os = "linux")]
+#[allow(
+    dead_code,
+    reason = "Private T12 producer; lifecycle integration has separate input gates"
+)]
+pub(crate) mod held_launch {
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use orch_core::adapter::{ExecuteHandle, ExecuteParams};
+    use orch_core::error::{Error, Result};
+    use orch_core::process::{
+        HeldChild, HeldEntry, HeldProcessManager, HeldSpawn, ProcessManager, Signal, SpawnOptions,
+        SpawnReservation, SpawnedChild,
+    };
+    use orch_infra::adapters::registry::AdapterRegistryFactory;
+    use orch_infra::process::held::{LinuxHeldProcessManager, ReleasedChildGuard};
+    use tokio::sync::{Semaphore, oneshot};
+    use tokio::task::JoinHandle;
+    use tokio_util::sync::CancellationToken;
+
+    struct CommandRequest {
+        command: String,
+        args: Vec<String>,
+        options: SpawnOptions,
+        reply: oneshot::Sender<Result<SpawnedChild>>,
+    }
+
+    struct Rendezvous {
+        ordinary: Mutex<Arc<dyn ProcessManager>>,
+        expected: PathBuf,
+        request: Mutex<Option<oneshot::Sender<CommandRequest>>>,
+    }
+    #[async_trait]
+    impl ProcessManager for Rendezvous {
+        fn is_alive(&self, pid: u32) -> bool {
+            self.ordinary
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .is_alive(pid)
+        }
+        fn kill(&self, pid: u32, signal: Signal) {
+            let manager = self
+                .ordinary
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            manager.kill(pid, signal);
+        }
+        async fn kill_with_grace(&self, pid: u32, grace: Duration) {
+            let manager = self
+                .ordinary
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            manager.kill_with_grace(pid, grace).await;
+        }
+        fn spawn(
+            &self,
+            command: &str,
+            args: &[String],
+            options: SpawnOptions,
+        ) -> Result<SpawnedChild> {
+            let sender = self
+                .request
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .ok_or_else(|| Error::other("held adapter requested a second spawn"))?;
+            if options.cwd != self.expected {
+                return Err(Error::other("held adapter changed workspace"));
+            }
+            let (reply, response) = oneshot::channel();
+            sender
+                .send(CommandRequest {
+                    command: command.into(),
+                    args: args.to_vec(),
+                    options,
+                    reply,
+                })
+                .map_err(|_| Error::other("held coordinator gone"))?;
+            response
+                .blocking_recv()
+                .map_err(|_| Error::other("held coordinator gone"))?
+        }
+    }
+
+    /// One bounded execute worker per launch. No storage callback or coordinator
+    /// needs a worker permit, and every adapter still constructs its own command.
+    /// Supply the same registry factory used for ordinary preparation and probes;
+    /// only execute receives the private rendezvous manager.
+    pub(crate) fn request_hash(body: &[u8]) -> String {
+        orch_infra::blob::BlobHash::of(body).to_string()
+    }
+
+    pub(crate) struct Factory {
+        ordinary: Arc<dyn ProcessManager>,
+        registries: AdapterRegistryFactory,
+        workers: Arc<Semaphore>,
+        manager: Arc<LinuxHeldProcessManager>,
+    }
+    impl Factory {
+        pub(crate) fn new(
+            ordinary: Arc<dyn ProcessManager>,
+            registries: AdapterRegistryFactory,
+            manager: Arc<LinuxHeldProcessManager>,
+            capacity: usize,
+        ) -> Result<Self> {
+            if capacity == 0 || capacity > manager.capacity() {
+                return Err(Error::invalid_arguments("invalid held execute capacity"));
+            }
+            Ok(Self {
+                ordinary,
+                registries,
+                manager,
+                workers: Arc::new(Semaphore::new(capacity)),
+            })
+        }
+        pub(crate) fn start(
+            &self,
+            kind: &str,
+            params: ExecuteParams,
+            mut admission: Box<dyn SpawnReservation>,
+        ) -> Result<Pending> {
+            if self.manager.is_closed() || !admission.try_admit() {
+                return Err(Error::other("held execute admission closed"));
+            }
+            let permit = self
+                .workers
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| Error::other("held execute capacity exhausted"))?;
+            let (sender, request) = oneshot::channel();
+            let manager = Arc::new(Rendezvous {
+                ordinary: Mutex::new(self.ordinary.clone()),
+                expected: params.workspace.clone(),
+                request: Mutex::new(Some(sender)),
+            });
+            let registry = self.registries.build(manager.clone());
+            let adapter = registry.require(kind)?.clone();
+            let cancel = params.cancel.clone();
+            let context = tokio::runtime::Handle::current();
+            let worker = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let _context = context.enter();
+                // Keep the complete registry alive through execute, including
+                // adapter-owned prompt files and the one-shot request sender.
+                let _registry = registry;
+                adapter.execute(params).map_err(Error::from)
+            });
+            Ok(Pending {
+                request,
+                worker: Some(worker),
+                admission: Some(admission),
+                cancel,
+                manager: self.manager.clone(),
+                rendezvous: manager,
+            })
+        }
+    }
+
+    pub(crate) struct Pending {
+        request: oneshot::Receiver<CommandRequest>,
+        worker: Option<JoinHandle<Result<ExecuteHandle>>>,
+        admission: Option<Box<dyn SpawnReservation>>,
+        cancel: CancellationToken,
+        manager: Arc<LinuxHeldProcessManager>,
+        rendezvous: Arc<Rendezvous>,
+    }
+    impl Pending {
+        async fn request(&mut self) -> Result<CommandRequest> {
+            let worker = self
+                .worker
+                .as_mut()
+                .ok_or_else(|| Error::other("execute worker unavailable"))?;
+            tokio::select! {
+                biased;
+                _=self.cancel.cancelled()=>Err(Error::other("held execute cancelled")),
+                request=&mut self.request=>match request {
+                    Ok(request)=>Ok(request),
+                    Err(_)=>match self.worker.take().ok_or_else(||Error::other("execute worker unavailable"))?.await.map_err(|_|Error::other("execute worker panicked"))? {
+                        Err(error)=>Err(error),
+                        Ok(_)=>Err(Error::other("adapter finished without a launch request")),
+                    }
+                },
+                result=worker=>{
+                    self.worker.take();
+                    match result.map_err(|_|Error::other("execute worker panicked"))? {
+                        Err(error)=>Err(error),
+                        Ok(_)=>Err(Error::other("adapter finished without a launch request")),
+                    }
+                }
+            }
+        }
+        pub(crate) async fn hold(mut self, entry: HeldEntry<'_>) -> Result<Prepared> {
+            let manager = self.manager.clone();
+            let request = self.request().await?;
+            let options = request.options;
+            let admission = self
+                .admission
+                .take()
+                .ok_or_else(|| Error::other("held admission unavailable"))?;
+            let held = tokio::select! {
+                biased;
+                _=self.cancel.cancelled()=>return Err(Error::other("held execute cancelled")),
+                held=manager.spawn_held(admission,HeldSpawn { command:&request.command,args:&request.args,entry,env:options.env,stdin:options.stdin,inherit_env:options.inherit_env })=>held?,
+            };
+            let supervisor = manager.supervisor_for(held.identity())?;
+            *self
+                .rendezvous
+                .ordinary
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = supervisor;
+            Ok(Prepared {
+                held: Some(held),
+                reply: Some(request.reply),
+                worker: self.worker.take(),
+                cancel: self.cancel.clone(),
+                manager,
+            })
+        }
+    }
+
+    pub(crate) struct Prepared {
+        held: Option<HeldChild>,
+        reply: Option<oneshot::Sender<Result<SpawnedChild>>>,
+        worker: Option<JoinHandle<Result<ExecuteHandle>>>,
+        cancel: CancellationToken,
+        manager: Arc<LinuxHeldProcessManager>,
+    }
+    impl Prepared {
+        /// Keep delivery and native cleanup owned while the lifecycle consumes
+        /// the sole child in its fenced start transaction.
+        pub(crate) fn into_parts(mut self) -> Result<(HeldChild, Continuation)> {
+            let held = self
+                .held
+                .take()
+                .ok_or_else(|| Error::other("held child unavailable"))?;
+            let identity = held.identity().clone();
+            let cleanup = self.manager.retain_child(&identity)?;
+            Ok((
+                held,
+                Continuation {
+                    prepared: Some(self),
+                    cleanup: Some(cleanup),
+                    identity,
+                },
+            ))
+        }
+
+        pub(crate) fn child(&self) -> &HeldChild {
+            self.held
+                .as_ref()
+                .expect("prepared child is owned until consuming release/abort")
+        }
+        pub(crate) async fn abort(mut self) -> Result<()> {
+            let result = self
+                .held
+                .take()
+                .ok_or_else(|| Error::other("held child unavailable"))?
+                .abort()
+                .await;
+            self.reply.take();
+            if let Some(worker) = self.worker.take() {
+                let _ = worker.await;
+            }
+            result
+        }
+        /// Caller supplies the exact durable receipt before invoking this method.
+        /// Return a cleanup-owning delivery, so loss of the caller still reaps.
+        pub(crate) async fn release(mut self) -> Result<Delivery> {
+            if self.cancel.is_cancelled() {
+                self.abort().await?;
+                return Err(Error::other("held execute cancelled"));
+            }
+            let held = self
+                .held
+                .take()
+                .ok_or_else(|| Error::other("held child unavailable"))?;
+            let identity = held.identity().clone();
+            let cleanup = self.manager.retain_child(&identity)?;
+            let child = match held.release() {
+                Ok(child) => child,
+                Err(error) => {
+                    cleanup.abort().await?;
+                    return Err(error);
+                }
+            };
+            self.finish_delivery(child, cleanup, identity.pid)
+                .await
+                .map_err(|failure| failure.cleanup.unwrap_or(failure.cause))
+        }
+
+        async fn finish_delivery(
+            mut self,
+            child: SpawnedChild,
+            cleanup: ReleasedChildGuard,
+            expected_pid: u32,
+        ) -> std::result::Result<Delivery, Box<DeliveryFailure>> {
+            if child.pid != expected_pid {
+                return Err(DeliveryFailure::after_reap(
+                    Error::other("released child differs from held launch"),
+                    cleanup,
+                )
+                .await);
+            }
+            let Some(reply) = self.reply.take() else {
+                return Err(DeliveryFailure::after_reap(
+                    Error::other("held response unavailable"),
+                    cleanup,
+                )
+                .await);
+            };
+            if let Err(result) = reply.send(Ok(child)) {
+                let cleanup_error = if let Ok(mut child) = result {
+                    // Drain both real read ends through definitive reap even
+                    // when the waiter disappeared, including exec diagnostics.
+                    let stopped = cleanup.abort();
+                    let stdout = async {
+                        if let Some(mut reader) = child.stdout.take() {
+                            let _ = tokio::io::copy(&mut reader, &mut tokio::io::sink()).await;
+                        }
+                    };
+                    let stderr = async {
+                        if let Some(mut reader) = child.stderr.take() {
+                            let _ = tokio::io::copy(&mut reader, &mut tokio::io::sink()).await;
+                        }
+                    };
+                    let (result, _, _) = tokio::join!(stopped, stdout, stderr);
+                    result.err()
+                } else {
+                    cleanup.abort().await.err()
+                };
+                return Err(Box::new(DeliveryFailure {
+                    cause: Error::other("held execute waiter gone"),
+                    cleanup: cleanup_error,
+                }));
+            }
+            let Some(worker) = self.worker.take() else {
+                return Err(DeliveryFailure::after_reap(
+                    Error::other("execute worker unavailable"),
+                    cleanup,
+                )
+                .await);
+            };
+            let result = tokio::select! {
+                biased;
+                _=self.cancel.cancelled()=>Err(Error::other("held execute cancelled")),
+                result=worker=>result.unwrap_or_else(|_|Err(Error::other("execute worker panicked"))),
+            };
+            match result {
+                Ok(handle) if handle.pid == expected_pid => Ok(Delivery {
+                    handle: Some(handle),
+                    cleanup: Some(cleanup),
+                }),
+                Ok(_) => Err(DeliveryFailure::after_reap(
+                    Error::other("adapter returned another child"),
+                    cleanup,
+                )
+                .await),
+                Err(error) => Err(DeliveryFailure::after_reap(error, cleanup).await),
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    pub(crate) struct DeliveryFailure {
+        pub(crate) cause: Error,
+        pub(crate) cleanup: Option<Error>,
+    }
+    impl DeliveryFailure {
+        async fn after_reap(cause: Error, cleanup: ReleasedChildGuard) -> Box<Self> {
+            Box::new(Self {
+                cause,
+                cleanup: cleanup.abort().await.err(),
+            })
+        }
+    }
+
+    /// The reply and parked execute worker never separate from their native
+    /// cleanup owner, including while a start write outlives its request wait.
+    pub(crate) struct Continuation {
+        prepared: Option<Prepared>,
+        cleanup: Option<ReleasedChildGuard>,
+        identity: orch_core::process::ProcessIdentity,
+    }
+    impl Drop for Continuation {
+        fn drop(&mut self) {
+            if let Some(prepared) = &self.prepared {
+                prepared.cancel.cancel();
+            }
+            // Prepared closes the reply, and the native guard wakes its reaper.
+            // Their independent workers retain admission until they exit.
+        }
+    }
+    impl Continuation {
+        pub(crate) async fn abort(mut self) -> Result<()> {
+            let mut prepared = self.prepared.take().expect("continuation owns delivery");
+            prepared.cancel.cancel();
+            prepared.reply.take();
+            let result = self
+                .cleanup
+                .take()
+                .expect("continuation owns cleanup")
+                .abort()
+                .await;
+            if let Some(worker) = prepared.worker.take() {
+                let _ = worker.await;
+            }
+            result
+        }
+
+        pub(crate) async fn deliver(
+            mut self,
+            child: SpawnedChild,
+        ) -> std::result::Result<Delivery, Box<DeliveryFailure>> {
+            if child.pid != self.identity.pid {
+                return Err(Box::new(DeliveryFailure {
+                    cause: Error::other("released child differs from held launch"),
+                    cleanup: self.abort().await.err(),
+                }));
+            }
+            let prepared = self.prepared.take().expect("continuation owns delivery");
+            let cleanup = self.cleanup.take().expect("continuation owns cleanup");
+            prepared
+                .finish_delivery(child, cleanup, self.identity.pid)
+                .await
+        }
+    }
+
+    pub(crate) struct Delivery {
+        handle: Option<ExecuteHandle>,
+        cleanup: Option<ReleasedChildGuard>,
+    }
+    impl Delivery {
+        /// Transfer the real handle and native cleanup together. Unlike the
+        /// legacy acceptance seam, this does not disarm cleanup on handoff.
+        pub(crate) fn supervise(mut self) -> Supervised {
+            Supervised {
+                handle: self.handle.take().expect("delivery owns adapter handle"),
+                cleanup: self.cleanup.take().expect("delivery owns cleanup"),
+            }
+        }
+
+        /// Synchronous transfer only after ordinary supervision has accepted the
+        /// same identity. Dropping a pending delivery retains cleanup ownership.
+        pub(crate) fn accept(mut self) -> ExecuteHandle {
+            self.cleanup.take().expect("delivery owns cleanup").disarm();
+            self.handle.take().expect("delivery owns adapter handle")
+        }
+    }
+    pub(crate) struct Supervised {
+        pub(crate) handle: ExecuteHandle,
+        cleanup: ReleasedChildGuard,
+    }
+    impl Supervised {
+        /// EOF of an adapter stream alone is not proof of process exit. Keep
+        /// native ownership until its definitive reap, even for a failed stream.
+        pub(crate) async fn reap(self) -> Result<()> {
+            self.cleanup.abort().await
+        }
+    }
+    #[cfg(test)]
+    pub(crate) mod tests {
+        use super::*;
+        use futures::StreamExt;
+        use orch_core::process::{NoopSpawnAdmission, SpawnAdmission};
+        use orch_core::test_support::{FakeProcessManager, FixedClock};
+        use orch_infra::adapters::registry::build_registry_with_clock_spawn_domain_and_prompt_directory;
+        use orch_infra::process::gate::SpawnDomain;
+
+        struct Capture {
+            fake: FakeProcessManager,
+            calls: Mutex<Vec<(String, Vec<String>, SpawnOptions)>>,
+        }
+        #[async_trait]
+        impl ProcessManager for Capture {
+            fn is_alive(&self, pid: u32) -> bool {
+                self.fake.is_alive(pid)
+            }
+            fn kill(&self, pid: u32, signal: Signal) {
+                self.fake.kill(pid, signal);
+            }
+            async fn kill_with_grace(&self, pid: u32, grace: Duration) {
+                self.fake.kill_with_grace(pid, grace).await;
+            }
+            fn spawn(
+                &self,
+                command: &str,
+                args: &[String],
+                options: SpawnOptions,
+            ) -> Result<SpawnedChild> {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push((command.into(), args.to_vec(), options.clone()));
+                self.fake.spawn(command, args, options)
+            }
+        }
+        fn capture() -> Arc<Capture> {
+            Arc::new(Capture {
+                fake: FakeProcessManager::new(),
+                calls: Mutex::new(Vec::new()),
+            })
+        }
+        pub(crate) fn params(path: &std::path::Path) -> ExecuteParams {
+            ExecuteParams {
+                prompt: "synthetic request".into(),
+                system_prompt: None,
+                workspace: path.into(),
+                env: std::collections::BTreeMap::from([("PARITY".into(), "one".into())]),
+                inherit_env: Default::default(),
+                config: orch_domain::AgentConfig {
+                    command: Some("printf synthetic".into()),
+                    ..Default::default()
+                },
+                cancel: CancellationToken::new(),
+            }
+        }
+        fn factory(ordinary: Arc<dyn ProcessManager>, capacity: usize) -> Factory {
+            let manager = Arc::new(
+                LinuxHeldProcessManager::new(
+                    &image(),
+                    None,
+                    Arc::new(orch_infra::process::gate::SpawnWork::default()),
+                    capacity,
+                )
+                .unwrap(),
+            );
+            factory_for(ordinary, manager, capacity)
+        }
+
+        pub(crate) fn factory_for(
+            ordinary: Arc<dyn ProcessManager>,
+            manager: Arc<LinuxHeldProcessManager>,
+            capacity: usize,
+        ) -> Factory {
+            Factory::new(
+                ordinary,
+                AdapterRegistryFactory::new(
+                    Arc::new(FixedClock::new()),
+                    SpawnDomain::default(),
+                    None,
+                ),
+                manager,
+                capacity,
+            )
+            .unwrap()
+        }
+
+        #[tokio::test]
+        async fn split_handoff_preserves_the_sole_held_child_without_running_the_agent() {
+            let root = tempfile::tempdir().unwrap();
+            let (manager, work, _seal) = real(root.path());
+            let factory = factory_for(
+                Arc::new(orch_infra::process::SystemProcessManager),
+                manager.clone(),
+                1,
+            );
+            let mut input = params(root.path());
+            input.config.command = Some("printf unauthorized > marker".into());
+            let prepared = factory
+                .start("shell", input, NoopSpawnAdmission.reserve().await)
+                .unwrap()
+                .hold(HeldEntry::SharedRoot(root.path()))
+                .await
+                .unwrap();
+            let identity = prepared.child().identity().clone();
+            let (child, continuation) = prepared.into_parts().unwrap();
+            assert_eq!(child.identity(), &identity);
+            assert!(!root.path().join("marker").exists());
+            child.abort().await.unwrap();
+            drop(continuation);
+            assert!(manager.observe(identity.pid).unwrap().is_none());
+            assert!(work.is_idle());
+        }
+
+        #[tokio::test]
+        async fn dropping_real_adapter_supervision_stops_and_reaps_the_same_released_child() {
+            let root = tempfile::tempdir().unwrap();
+            let (manager, work, _seal) = real(root.path());
+            let factory = factory_for(
+                Arc::new(orch_infra::process::SystemProcessManager),
+                manager.clone(),
+                1,
+            );
+            let mut input = params(root.path());
+            input.config.command = Some("exec /bin/sleep 30".into());
+            let prepared = factory
+                .start("shell", input, NoopSpawnAdmission.reserve().await)
+                .unwrap()
+                .hold(HeldEntry::SharedRoot(root.path()))
+                .await
+                .unwrap();
+            let identity = prepared.child().identity().clone();
+            let (child, continuation) = prepared.into_parts().unwrap();
+            let delivery = continuation
+                .deliver(child.release().unwrap())
+                .await
+                .unwrap();
+            drop(delivery.supervise());
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while manager.observe(identity.pid).unwrap().is_some() || !work.is_idle() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(work.is_idle());
+        }
+
+        #[tokio::test]
+        async fn split_handoff_keeps_cleanup_until_real_adapter_supervision_reaps() {
+            let root = tempfile::tempdir().unwrap();
+            let (manager, work, _seal) = real(root.path());
+            let ordinary: Arc<dyn ProcessManager> =
+                Arc::new(orch_infra::process::SystemProcessManager);
+            let factory = factory_for(ordinary, manager.clone(), 1);
+            let mut input = params(root.path());
+            input.config.command = Some("printf x >> marker; printf actual-output".into());
+            let prepared = factory
+                .start("shell", input, NoopSpawnAdmission.reserve().await)
+                .unwrap()
+                .hold(HeldEntry::SharedRoot(root.path()))
+                .await
+                .unwrap();
+            let identity = prepared.child().identity().clone();
+            let (child, continuation) = prepared.into_parts().unwrap();
+            assert_eq!(child.identity(), &identity);
+            assert!(!root.path().join("marker").exists());
+            let delivery = continuation
+                .deliver(child.release().unwrap())
+                .await
+                .unwrap();
+            let mut supervised = delivery.supervise();
+            assert_eq!(supervised.handle.pid, identity.pid);
+            let events = supervised.handle.events.by_ref().collect::<Vec<_>>().await;
+            assert!(events.iter().all(|event| event.is_ok()));
+            supervised.reap().await.unwrap();
+            assert_eq!(std::fs::read(root.path().join("marker")).unwrap(), b"x");
+            assert!(manager.observe(identity.pid).unwrap().is_none());
+            assert!(work.is_idle());
+        }
+
+        #[tokio::test]
+        async fn losing_the_split_continuation_aborts_the_unreleased_child_and_worker() {
+            let root = tempfile::tempdir().unwrap();
+            let (manager, work, _seal) = real(root.path());
+            let factory = factory_for(
+                Arc::new(orch_infra::process::SystemProcessManager),
+                manager.clone(),
+                1,
+            );
+            let mut input = params(root.path());
+            input.config.command = Some("printf unauthorized > marker".into());
+            let prepared = factory
+                .start("shell", input, NoopSpawnAdmission.reserve().await)
+                .unwrap()
+                .hold(HeldEntry::SharedRoot(root.path()))
+                .await
+                .unwrap();
+            let (child, continuation) = prepared.into_parts().unwrap();
+            let identity = child.identity().clone();
+            drop(continuation);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while factory.workers.available_permits() != 1 || !work.is_idle() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(manager.observe(identity.pid).unwrap().is_none());
+            assert!(child.release().is_err());
+            assert!(!root.path().join("marker").exists());
+            assert!(work.is_idle());
+        }
+
+        #[tokio::test]
+        async fn all_eight_real_adapters_preserve_commands_options_and_stdin_with_synthetic_children()
+         {
+            let root = tempfile::tempdir().unwrap();
+            for kind in orch_infra::adapters::REGISTRATION_ORDER {
+                let baseline = capture();
+                let registry = build_registry_with_clock_spawn_domain_and_prompt_directory(
+                    baseline.clone(),
+                    Arc::new(FixedClock::new()),
+                    SpawnDomain::default(),
+                    None,
+                );
+                let adapter = registry.require(kind).unwrap().clone();
+                let input = params(root.path());
+                let handle = tokio::task::spawn_blocking(move || adapter.execute(input))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let _: Vec<_> = handle.events.collect().await;
+                let bridged = capture();
+                let factory = factory(bridged.clone(), 1);
+                let mut pending = factory
+                    .start(
+                        kind,
+                        params(root.path()),
+                        NoopSpawnAdmission.reserve().await,
+                    )
+                    .unwrap();
+                let request = tokio::time::timeout(Duration::from_secs(3), pending.request())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let child = bridged
+                    .spawn(&request.command, &request.args, request.options)
+                    .unwrap();
+                request.reply.send(Ok(child)).unwrap();
+                let handle = pending.worker.take().unwrap().await.unwrap().unwrap();
+                let _: Vec<_> = handle.events.collect().await;
+                // Every path used the actual registered adapter. The fake only
+                // supplies pipes; no agent CLI, shell command or probe executes.
+                let pipe = {
+                    let expected = baseline.calls.lock().unwrap();
+                    let actual = bridged.calls.lock().unwrap();
+                    assert_eq!(expected.len(), 1, "{kind}");
+                    assert_eq!(actual.len(), 1, "{kind}");
+                    assert_eq!(expected[0].0, actual[0].0, "{kind}");
+                    assert_eq!(expected[0].1, actual[0].1, "{kind}");
+                    assert_eq!(expected[0].2.cwd, actual[0].2.cwd, "{kind}");
+                    assert_eq!(expected[0].2.env, actual[0].2.env, "{kind}");
+                    assert_eq!(expected[0].2.stdin, actual[0].2.stdin, "{kind}");
+                    assert_eq!(expected[0].2.inherit_env, actual[0].2.inherit_env, "{kind}");
+                    expected[0].2.stdin == orch_core::process::StdioMode::Pipe
+                };
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    loop {
+                        if (!pipe || !baseline.fake.stdin_bytes().is_empty())
+                            && baseline.fake.stdin_bytes() == bridged.fake.stdin_bytes()
+                        {
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+            }
+        }
+
+        #[tokio::test]
+        async fn parked_worker_budget_refuses_saturation_and_coordinator_loss_settles_waiters() {
+            let root = tempfile::tempdir().unwrap();
+            let fake = capture();
+            let factory = factory(fake.clone(), 1);
+            let mut pending = factory
+                .start(
+                    "shell",
+                    params(root.path()),
+                    NoopSpawnAdmission.reserve().await,
+                )
+                .unwrap();
+            let request = pending.request().await.unwrap();
+            assert!(
+                factory
+                    .start(
+                        "shell",
+                        params(root.path()),
+                        NoopSpawnAdmission.reserve().await
+                    )
+                    .is_err()
+            );
+            assert!(fake.calls.lock().unwrap().is_empty());
+            let worker = pending.worker.take().unwrap();
+            drop(request);
+            drop(pending);
+            assert!(
+                tokio::time::timeout(Duration::from_secs(3), worker)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .is_err()
+            );
+            assert_eq!(factory.workers.available_permits(), 1);
+        }
+
+        #[tokio::test]
+        async fn early_validation_cancel_and_wrong_workspace_never_send_a_spawn() {
+            let root = tempfile::tempdir().unwrap();
+            let fake = capture();
+            let factory = factory(fake.clone(), 1);
+            let mut input = params(root.path());
+            input.config.command = None;
+            let mut pending = factory
+                .start("shell", input, NoopSpawnAdmission.reserve().await)
+                .unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_secs(3), pending.request())
+                    .await
+                    .unwrap()
+                    .is_err()
+            );
+            drop(pending);
+            let input = params(root.path());
+            input.cancel.cancel();
+            let mut pending = factory
+                .start("shell", input, NoopSpawnAdmission.reserve().await)
+                .unwrap();
+            assert!(pending.request().await.is_err());
+            drop(pending);
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while factory.workers.available_permits() != 1 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            let (sender, receiver) = oneshot::channel();
+            let manager = Rendezvous {
+                ordinary: Mutex::new(fake.clone()),
+                expected: root.path().into(),
+                request: Mutex::new(Some(sender)),
+            };
+            assert!(
+                manager
+                    .spawn("no-command", &[], SpawnOptions::default())
+                    .is_err()
+            );
+            assert!(receiver.await.is_err());
+            assert!(fake.calls.lock().unwrap().is_empty());
+        }
+        fn image() -> tempfile::TempPath {
+            use std::os::unix::fs::PermissionsExt;
+            let binary = std::env::current_exe()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .join("orch");
+            assert!(
+                binary.is_file(),
+                "build actual bootstrap with cargo build -p orch-cli --bin orch"
+            );
+            let copy = tempfile::NamedTempFile::new().unwrap();
+            std::fs::copy(binary, copy.path()).unwrap();
+            std::fs::set_permissions(copy.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+            copy.into_temp_path()
+        }
+        pub(crate) struct Seal(Arc<orch_infra::process::gate::SpawnWork>);
+        impl Drop for Seal {
+            fn drop(&mut self) {
+                self.0.seal();
+                let end = std::time::Instant::now() + Duration::from_secs(2);
+                while !self.0.is_idle() && std::time::Instant::now() < end {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+        pub(crate) fn real(
+            root: &std::path::Path,
+        ) -> (
+            Arc<LinuxHeldProcessManager>,
+            Arc<orch_infra::process::gate::SpawnWork>,
+            Seal,
+        ) {
+            use std::os::unix::fs::PermissionsExt;
+            // Synthetic bash alias receives the actual shell adapter's argv;
+            // no login profile or real AI executable is consulted.
+            let alias = root.join("bash");
+            std::fs::write(&alias, b"#!/bin/sh\nexec /bin/sh -c \"$2\"\n").unwrap();
+            std::fs::set_permissions(&alias, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let work = Arc::new(orch_infra::process::gate::SpawnWork::default());
+            let environment = orch_infra::process::EnvSnapshot {
+                base: vec![
+                    ("PATH".into(), root.as_os_str().into()),
+                    ("HOME".into(), root.as_os_str().into()),
+                ],
+                forced: Vec::new(),
+            };
+            let manager = Arc::new(
+                LinuxHeldProcessManager::new(&image(), Some(environment), work.clone(), 2).unwrap(),
+            );
+            (manager, work.clone(), Seal(work))
+        }
+
+        #[tokio::test]
+        async fn real_parent_rendezvous_holds_then_delivers_the_same_child_output_and_exit() {
+            let root = tempfile::tempdir().unwrap();
+            let (manager, work, _seal) = real(root.path());
+            let ordinary: Arc<dyn ProcessManager> =
+                Arc::new(orch_infra::process::SystemProcessManager);
+            let factory = factory_for(ordinary, manager.clone(), 1);
+            let mut input = params(root.path());
+            input.config.command = Some("printf committed > marker; printf actual-output".into());
+            let prepared = factory
+                .start("shell", input, NoopSpawnAdmission.reserve().await)
+                .unwrap()
+                .hold(HeldEntry::SharedRoot(root.path()))
+                .await
+                .unwrap();
+            let identity = prepared.child().identity().clone();
+            assert!(!root.path().join("marker").exists());
+            let delivery = tokio::time::timeout(Duration::from_secs(5), prepared.release())
+                .await
+                .unwrap()
+                .unwrap();
+            let handle = delivery.accept();
+            assert_eq!(handle.pid, identity.pid);
+            let events: Vec<_> =
+                tokio::time::timeout(Duration::from_secs(5), handle.events.collect())
+                    .await
+                    .unwrap();
+            assert!(
+                events
+                    .iter()
+                    .any(|event| format!("{event:?}").contains("actual-output"))
+            );
+            tokio::time::timeout(Duration::from_secs(3), work.wait_idle())
+                .await
+                .unwrap();
+            assert!(manager.observe(identity.pid).unwrap().is_none());
+            assert_eq!(
+                std::fs::read(root.path().join("marker")).unwrap(),
+                b"committed"
+            );
+        }
+
+        #[tokio::test]
+        async fn real_parent_abort_cancel_drop_and_parked_budget_keep_independent_reap_capacity() {
+            let root = tempfile::tempdir().unwrap();
+            let (manager, work, _seal) = real(root.path());
+            let factory = factory_for(
+                Arc::new(orch_infra::process::SystemProcessManager),
+                manager.clone(),
+                1,
+            );
+            let mut pending = factory
+                .start(
+                    "shell",
+                    params(root.path()),
+                    NoopSpawnAdmission.reserve().await,
+                )
+                .unwrap();
+            let request = pending.request().await.unwrap();
+            assert_eq!(factory.workers.available_permits(), 0);
+            let other = manager
+                .spawn_held(
+                    NoopSpawnAdmission.reserve().await,
+                    HeldSpawn {
+                        command: "/bin/true",
+                        args: &[],
+                        entry: HeldEntry::SharedRoot(root.path()),
+                        env: Default::default(),
+                        stdin: Default::default(),
+                        inherit_env: Default::default(),
+                    },
+                )
+                .await
+                .unwrap();
+            other.abort().await.unwrap();
+            drop(request);
+            let _ = pending.worker.take().unwrap().await.unwrap();
+            drop(pending);
+            assert_eq!(factory.workers.available_permits(), 1);
+            for mode in [
+                "abort",
+                "drop",
+                "cancel",
+                "delivery",
+                "cancel_after",
+                "shutdown",
+            ] {
+                let mut input = params(root.path());
+                input.config.command = Some("exec /bin/sleep 20".into());
+                let cancel = input.cancel.clone();
+                let prepared = factory
+                    .start("shell", input, NoopSpawnAdmission.reserve().await)
+                    .unwrap()
+                    .hold(HeldEntry::SharedRoot(root.path()))
+                    .await
+                    .unwrap();
+                let identity = prepared.child().identity().clone();
+                match mode {
+                    "abort" => prepared.abort().await.unwrap(),
+                    "drop" => drop(prepared),
+                    "cancel" => {
+                        cancel.cancel();
+                        assert!(prepared.release().await.is_err());
+                    }
+                    "delivery" => {
+                        let delivery = prepared.release().await.unwrap();
+                        drop(delivery);
+                    }
+                    "cancel_after" => {
+                        let delivery = prepared.release().await.unwrap();
+                        cancel.cancel();
+                        let handle = delivery.accept();
+                        drop(handle);
+                    }
+                    "shutdown" => {
+                        work.seal();
+                        assert!(prepared.release().await.is_err());
+                    }
+                    _ => unreachable!(),
+                }
+                tokio::time::timeout(Duration::from_secs(3), work.wait_idle())
+                    .await
+                    .unwrap();
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    while factory.workers.available_permits() != 1 {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+                assert!(manager.observe(identity.pid).unwrap().is_none());
+            }
+            assert!(
+                factory
+                    .start(
+                        "shell",
+                        params(root.path()),
+                        NoopSpawnAdmission.reserve().await
+                    )
+                    .is_err()
+            );
+        }
+        struct StartupStall {
+            observed: Arc<Mutex<Option<(u32, String)>>>,
+        }
+        impl orch_core::process::SpawnReservation for StartupStall {
+            fn enter(self: Box<Self>) -> Box<dyn orch_core::process::SpawnScope> {
+                Box::new(StartupScope {
+                    observed: self.observed,
+                })
+            }
+        }
+        struct StartupScope {
+            observed: Arc<Mutex<Option<(u32, String)>>>,
+        }
+        impl orch_core::process::SpawnScope for StartupScope {}
+        impl Drop for StartupScope {
+            fn drop(&mut self) {
+                // The real producer leaves this thread-affine spawn scope
+                // after spawn and before HELLO. Stall only its native worker.
+                let children = std::fs::read_to_string("/proc/thread-self/children").unwrap();
+                let pid: u32 = children.split_whitespace().next().unwrap().parse().unwrap();
+                let ready = std::time::Instant::now() + Duration::from_secs(5);
+                loop {
+                    let state =
+                        std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+                    let started = std::fs::read_dir(format!("/proc/{pid}/task"))
+                        .map(|tasks| tasks.count() >= 2)
+                        .unwrap_or(false);
+                    if state
+                        .rsplit_once(") ")
+                        .is_some_and(|(_, tail)| tail.starts_with("Z "))
+                        || started
+                        || std::time::Instant::now() >= ready
+                    {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let expired = std::time::Instant::now() + Duration::from_secs(2);
+                let stat = loop {
+                    let state =
+                        std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+                    if state
+                        .rsplit_once(") ")
+                        .is_some_and(|(_, tail)| tail.starts_with("Z "))
+                        || std::time::Instant::now() >= expired
+                    {
+                        break state;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                };
+                *self.observed.lock().unwrap() = Some((pid, stat));
+            }
+        }
+        #[tokio::test]
+        async fn stalled_actual_hello_refuses_bridge_without_launch_and_definitively_reaps_and_returns_both_budgets()
+         {
+            let root = tempfile::tempdir().unwrap();
+            let (manager, work, _seal) = real(root.path());
+            let factory = factory_for(
+                Arc::new(orch_infra::process::SystemProcessManager),
+                manager.clone(),
+                1,
+            );
+            let observed = Arc::new(Mutex::new(None));
+            let mut input = params(root.path());
+            input.config.command = Some("printf unauthorized > marker".into());
+            let pending = factory
+                .start(
+                    "shell",
+                    input,
+                    Box::new(StartupStall {
+                        observed: observed.clone(),
+                    }),
+                )
+                .unwrap();
+            assert!(
+                tokio::time::timeout(
+                    Duration::from_secs(10),
+                    pending.hold(HeldEntry::SharedRoot(root.path()))
+                )
+                .await
+                .unwrap()
+                .is_err()
+            );
+            let (pid, stat) = observed.lock().unwrap().clone().unwrap();
+            let fields = stat
+                .rsplit_once(") ")
+                .unwrap()
+                .1
+                .split_whitespace()
+                .collect::<Vec<_>>();
+            assert_eq!(fields[0], "Z");
+            assert_eq!(fields[49].parse::<u32>().unwrap(), 22 << 8);
+            // Z/22 above distinguishes child exit before HELLO from definitive
+            // reap below. No READY existed, so no LAUNCH could be transmitted.
+            assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
+            assert!(manager.observe(pid).unwrap().is_none());
+            assert!(work.is_idle());
+            assert!(!root.path().join("marker").exists());
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while factory.workers.available_permits() != 1 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            // Returned producer capacity also permits a subsequent timely HELLO.
+            let prepared = factory
+                .start(
+                    "shell",
+                    params(root.path()),
+                    NoopSpawnAdmission.reserve().await,
+                )
+                .unwrap()
+                .hold(HeldEntry::SharedRoot(root.path()))
+                .await
+                .unwrap();
+            prepared.abort().await.unwrap();
+            assert!(work.is_idle());
+        }
+        #[tokio::test]
+        async fn overlapping_launches_deliver_in_reverse_order_without_cross_delivery() {
+            let root = tempfile::tempdir().unwrap();
+            let factory = factory(capture(), 2);
+            let mut one = params(root.path());
+            one.config.command = Some("one".into());
+            let mut two = params(root.path());
+            two.config.command = Some("two".into());
+            let mut one = factory
+                .start("shell", one, NoopSpawnAdmission.reserve().await)
+                .unwrap();
+            let mut two = factory
+                .start("shell", two, NoopSpawnAdmission.reserve().await)
+                .unwrap();
+            let first = one.request().await.unwrap();
+            let second = two.request().await.unwrap();
+            assert_eq!(first.args.last().unwrap(), "one");
+            assert_eq!(second.args.last().unwrap(), "two");
+            let a = FakeProcessManager::new()
+                .with_pid(9101)
+                .with_stdout("first-only\n");
+            let b = FakeProcessManager::new()
+                .with_pid(9102)
+                .with_stdout("second-only\n");
+            second
+                .reply
+                .send(b.spawn(&second.command, &second.args, second.options))
+                .unwrap();
+            first
+                .reply
+                .send(a.spawn(&first.command, &first.args, first.options))
+                .unwrap();
+            let a = one.worker.take().unwrap().await.unwrap().unwrap();
+            let b = two.worker.take().unwrap().await.unwrap().unwrap();
+            assert_eq!(a.pid, 9101);
+            assert_eq!(b.pid, 9102);
+            let a: Vec<_> = a.events.collect().await;
+            let b: Vec<_> = b.events.collect().await;
+            assert!(format!("{a:?}").contains("first-only"));
+            assert!(!format!("{a:?}").contains("second-only"));
+            assert!(format!("{b:?}").contains("second-only"));
+            assert!(!format!("{b:?}").contains("first-only"));
+            assert_eq!(factory.workers.available_permits(), 2);
+        }
+
+        #[tokio::test]
+        async fn second_spawn_on_same_rendezvous_is_refused_without_another_request() {
+            let root = tempfile::tempdir().unwrap();
+            let (sender, receiver) = oneshot::channel();
+            let manager = Arc::new(Rendezvous {
+                ordinary: Mutex::new(capture()),
+                expected: root.path().into(),
+                request: Mutex::new(Some(sender)),
+            });
+            let path = root.path().to_owned();
+            let worker = tokio::task::spawn_blocking(move || {
+                drop(
+                    manager
+                        .spawn(
+                            "first",
+                            &[],
+                            SpawnOptions {
+                                cwd: path.clone(),
+                                ..Default::default()
+                            },
+                        )
+                        .unwrap(),
+                );
+                manager
+                    .spawn(
+                        "second",
+                        &[],
+                        SpawnOptions {
+                            cwd: path,
+                            ..Default::default()
+                        },
+                    )
+                    .is_err()
+            });
+            let request = receiver.await.unwrap();
+            assert_eq!(request.command, "first");
+            request
+                .reply
+                .send(FakeProcessManager::new().spawn(
+                    &request.command,
+                    &request.args,
+                    request.options,
+                ))
+                .unwrap();
+            assert!(worker.await.unwrap());
+        }
+        #[tokio::test]
+        async fn claude_prompt_file_stays_owned_through_parked_execute_and_returned_stream() {
+            let root = tempfile::tempdir().unwrap();
+            let ordinary = capture();
+            let mut factory = factory(ordinary, 1);
+            let prompts = root.path().join("prompts");
+            std::fs::create_dir(&prompts).unwrap();
+            std::fs::set_permissions(
+                &prompts,
+                std::os::unix::fs::PermissionsExt::from_mode(0o700),
+            )
+            .unwrap();
+            factory.registries = AdapterRegistryFactory::new(
+                Arc::new(FixedClock::new()),
+                SpawnDomain::default(),
+                Some(prompts.clone()),
+            );
+            let mut input = params(root.path());
+            input.system_prompt = Some("private system prompt".into());
+            let mut pending = factory
+                .start("claude", input, NoopSpawnAdmission.reserve().await)
+                .unwrap();
+            let request = pending.request().await.unwrap();
+            let index = request
+                .args
+                .iter()
+                .position(|arg| arg == "--system-prompt-file")
+                .unwrap();
+            let file = PathBuf::from(&request.args[index + 1]);
+            assert!(file.starts_with(&prompts));
+            assert_eq!(
+                std::fs::read_to_string(&file).unwrap(),
+                "private system prompt"
+            );
+            request
+                .reply
+                .send(FakeProcessManager::new().spawn(
+                    &request.command,
+                    &request.args,
+                    request.options,
+                ))
+                .unwrap();
+            let handle = pending.worker.take().unwrap().await.unwrap().unwrap();
+            assert!(file.exists());
+            drop(handle.events);
+            assert!(!file.exists());
+        }
+        #[tokio::test]
+        async fn per_launch_registry_preserves_the_cursor_alias_selected_by_the_ordinary_probe() {
+            struct MissingFirst(Arc<Capture>);
+            #[async_trait]
+            impl ProcessManager for MissingFirst {
+                fn is_alive(&self, pid: u32) -> bool {
+                    self.0.is_alive(pid)
+                }
+                fn kill(&self, pid: u32, signal: Signal) {
+                    self.0.kill(pid, signal);
+                }
+                async fn kill_with_grace(&self, pid: u32, grace: Duration) {
+                    self.0.kill_with_grace(pid, grace).await;
+                }
+                fn spawn(
+                    &self,
+                    command: &str,
+                    args: &[String],
+                    options: SpawnOptions,
+                ) -> Result<SpawnedChild> {
+                    if command == "cursor-agent" && args == ["--version"] {
+                        return Err(Error::other("synthetic missing first alias"));
+                    }
+                    self.0.spawn(command, args, options)
+                }
+            }
+            let root = tempfile::tempdir().unwrap();
+            let calls = Arc::new(Capture {
+                fake: FakeProcessManager::new().with_stdout("v1.2.3\n"),
+                calls: Mutex::new(Vec::new()),
+            });
+            let ordinary: Arc<dyn ProcessManager> = Arc::new(MissingFirst(calls.clone()));
+            let factory = factory(ordinary.clone(), 1);
+            let registry = factory.registries.build(ordinary);
+            let adapter = registry.require("cursor").unwrap();
+            assert!(adapter.test().await.ok);
+            let handle = adapter.execute(params(root.path())).unwrap();
+            let _: Vec<_> = handle.events.collect().await;
+            assert_eq!(calls.calls.lock().unwrap().last().unwrap().0, "agent");
+            let mut pending = factory
+                .start(
+                    "cursor",
+                    params(root.path()),
+                    NoopSpawnAdmission.reserve().await,
+                )
+                .unwrap();
+            let request = pending.request().await.unwrap();
+            assert_eq!(
+                request.command, "agent",
+                "per-launch construction must preserve a successful ordinary fallback probe"
+            );
+            assert_ne!(request.args, ["--version"]);
+            assert_eq!(calls.calls.lock().unwrap().len(), 2);
+            request
+                .reply
+                .send(FakeProcessManager::new().spawn(
+                    &request.command,
+                    &request.args,
+                    request.options,
+                ))
+                .unwrap();
+            let handle = pending.worker.take().unwrap().await.unwrap().unwrap();
+            let _: Vec<_> = handle.events.collect().await;
+        }
+    }
+}

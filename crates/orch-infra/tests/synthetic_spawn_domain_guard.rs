@@ -66,6 +66,11 @@ const PRODUCTION: &[(&str, &[&str])] = &[
             "pub async fn build_full_with_children_and_spawn_domain(",
             "let adapters = Arc::new(build_registry_with_clock_spawn_domain_and_prompt_directory(",
             ".with_spawn_domain(spawn_domain.clone()),",
+            // The test-only adapter equivalence check imports the same builder
+            // and constructs one baseline registry with a non-forking fake manager.
+            // Pin both imports and this construction without widening file coverage.
+            "use orch_infra::adapters::registry::build_registry_with_clock_spawn_domain_and_prompt_directory;",
+            "let registry = build_registry_with_clock_spawn_domain_and_prompt_directory(",
         ],
     ),
     (
@@ -80,6 +85,9 @@ const PRODUCTION: &[(&str, &[&str])] = &[
             "build_registry_with_clock_spawn_domain_and_prompt_directory(",
             "pub fn build_registry_with_clock_spawn_domain_and_prompt_directory(",
             ".with_spawn_domain(domain),",
+            // The test related_registries_retain_clock_and_claude_prompt_directory
+            // injects a non-forking fake manager into each related registry.
+            "crate::process::gate::SpawnDomain::for_synthetic_processes(),",
         ],
     ),
     (

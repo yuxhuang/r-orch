@@ -295,6 +295,15 @@ const LEDGER: &[(&str, Verdict)] = &[
         Verdict::Scoped("scans /proc at :44 but keeps only members of a caller-supplied pgid"),
     ),
     (
+        "crates/orch-engine/src/container.rs",
+        Verdict::Scoped(
+            "synthetic held-launch tests read only the native spawning thread's \
+             children and that child's stat and proc entry; each fixture uses \
+             a private temp root and copied bootstrap image, with no host-wide \
+             process absence assertion or shared port",
+        ),
+    ),
+    (
         "crates/orch-engine/src/orchestrator/retry_diagnostics.rs",
         Verdict::Scoped(
             "only spool_descriptors reads /proc/self/fd at :535; it counts targets \
