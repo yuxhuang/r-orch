@@ -1524,6 +1524,11 @@ async fn terminal_proof_instance_and_review_policy_are_fenced() {
         apply(previous, review_finish.clone()).await,
         Err(StoreError::StaleEpoch)
     ));
+    // An equal outcome the authority never issued is not the confirmed proof.
+    assert!(matches!(
+        apply(Arc::new((*current).clone()), review_finish.clone()).await,
+        Err(StoreError::StaleEpoch)
+    ));
     assert!(matches!(
         apply(current.clone(), review_finish.clone()).await,
         Ok(ReservationClose::Settled(_))

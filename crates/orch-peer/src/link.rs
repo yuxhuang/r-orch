@@ -2776,6 +2776,31 @@ mod tests {
         hub.flush("w1");
         assert_eq!(hub.active("w1"), vec!["run1"]);
         assert!(hub.submits("w1").is_empty());
+        // Custody is the live execution, not only the process-wide held set.
+        assert!(
+            hub.queues()
+                .get("w1")
+                .unwrap()
+                .executions
+                .contains_key("run1")
+        );
+    }
+
+    #[tokio::test]
+    async fn closed_acknowledgements_drain_only_for_the_issuing_generation() {
+        let hub = LinkHub::new(Arc::new(FakeMessageStore::new()));
+        drop(hub.rehydrate_uncertain("w1", "run1").unwrap());
+        hub.queues()
+            .get_mut("w1")
+            .unwrap()
+            .closed_acks
+            .insert("run1".into(), 3);
+        assert!(hub.closed_acks("w1", 4).is_empty());
+        assert!(matches!(
+            hub.closed_acks("w1", 3).as_slice(),
+            [Frame::FinishedAck { exec_key }] if exec_key == "run1"
+        ));
+        assert!(hub.closed_acks("w1", 3).is_empty());
     }
 
     #[tokio::test]
