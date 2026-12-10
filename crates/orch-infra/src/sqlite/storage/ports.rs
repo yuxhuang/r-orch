@@ -241,6 +241,18 @@ impl LeaseWrite for Unit<'_, '_> {
         super::reservation::close(self, current, r, finish, now)
     }
 
+    fn close_peer_terminal(
+        &mut self,
+        current: &RestartSession,
+        r: &orch_core::store::leases::restart::PeerReservation,
+        evidence: &ExecutionIdentity,
+        proof: &Arc<orch_core::remote::RemoteOutcome>,
+        finish: &orch_core::store::finish::RunFinish,
+        now: i64,
+    ) -> store::Result<orch_core::store::leases::restart::ReservationClose> {
+        super::reservation::close_terminal(self, current, r, evidence, proof, finish, now)
+    }
+
     fn begin_restart_session(&mut self) -> store::Result<RestartSession> {
         super::restart::begin(self)
     }

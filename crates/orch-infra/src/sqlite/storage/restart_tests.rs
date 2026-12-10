@@ -807,6 +807,7 @@ async fn peer_apply(storage: &SqliteStorage, request: PeerTransition) -> store::
             PeerAction::Renew => {
                 u.renew_restart_binding(&request.current, &request.lease, &request.evidence, 2000)
             }
+            PeerAction::Terminal => Err(StoreError::StaleEpoch),
             PeerAction::Reattach => u.reattach_restart_binding(
                 request.prior.as_ref().unwrap(),
                 &request.current,

@@ -1,15 +1,16 @@
 //! Process-local continuity state. Durable identities remain discovery data.
-// Library-first exemption: ADR 0026's protocol-1 Attach correlation and opaque
+// Library-first exemption: ADR 0031's protocol-1 Attach correlation and opaque
 // native capabilities are project-specific; Tokio owns transport and waiting.
 use crate::protocol::{ExecutionObservation, Frame, SyncItem};
 use orch_core::{
     error::{Error, Result},
+    remote::RemoteOutcome,
     store::leases::restart::{
-        ExecutionIdentity, PeerAuthority, PeerChallenge, PeerLink, PeerTransition,
+        ExecutionIdentity, PeerAction, PeerAuthority, PeerChallenge, PeerLink, PeerTransition,
     },
 };
 use orch_infra::clock::SuspendElapsed;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 use tokio::sync::oneshot;
 
 struct Original {
@@ -18,12 +19,15 @@ struct Original {
     binding: Option<ExecutionIdentity>,
     captured: bool,
 }
+type ObservationReply = Result<Option<Arc<RemoteOutcome>>>;
+
 struct Pending {
     binding: ExecutionIdentity,
     nonce: String,
     started: u64,
     native: Box<dyn PeerChallenge>,
-    reply: oneshot::Sender<Result<()>>,
+    action: PeerAction,
+    reply: oneshot::Sender<ObservationReply>,
 }
 struct Live {
     controller: String,
@@ -116,10 +120,8 @@ impl Authority {
         self.disconnect(alias);
         true
     }
-    pub(crate) fn admit_response(&mut self, alias: &str, generation: u64, item: &SyncItem) {
-        if self.generation(alias) == Some(generation) {
-            self.response(alias, item);
-        }
+    pub(crate) fn admit_response(&mut self, alias: &str, generation: u64, item: &SyncItem) -> bool {
+        self.generation(alias) == Some(generation) && self.response(alias, item)
     }
     pub(crate) fn disconnect(&mut self, alias: &str) {
         self.generations.remove(alias);
@@ -134,6 +136,19 @@ impl Authority {
             link.delivered.remove(key);
         }
     }
+    pub(crate) fn revoke_running(&mut self, alias: &str, key: &str) {
+        if let Some(link) = self.links.get_mut(alias) {
+            link.native.invalidate_running_execution(key);
+            if link
+                .pending
+                .get(key)
+                .is_some_and(|p| p.action != PeerAction::Terminal)
+            {
+                link.pending.remove(key);
+            }
+        }
+    }
+
     pub(crate) fn abandon(&mut self, alias: &str, key: &str, nonce: &str) {
         if self.links.get(alias).is_some_and(|l| {
             l.pending.get(key).is_some_and(|p| p.nonce == nonce)
@@ -159,6 +174,19 @@ impl Authority {
                         o.captured && l.controller == o.controller && l.worker == o.worker
                     })
         })
+    }
+    pub(crate) fn closed_ack_generation(&self, alias: &str, controller: &str) -> Option<u64> {
+        self.links
+            .get(alias)
+            .filter(|link| link.ready && link.controller == controller)?;
+        self.generation(alias)
+    }
+    pub(crate) fn negotiated(&self, alias: &str) -> bool {
+        self.links.contains_key(alias)
+    }
+    pub(crate) fn evict(&mut self, alias: &str, key: &str) {
+        self.revoke(alias, key);
+        self.originals.remove(&(alias.into(), key.into()));
     }
     pub(crate) fn tracked(&self, alias: &str, key: &str) -> bool {
         self.originals.contains_key(&(alias.into(), key.into()))
@@ -264,7 +292,8 @@ impl Authority {
         &mut self,
         transition: PeerTransition,
         nonce: String,
-    ) -> Result<(Frame, oneshot::Receiver<Result<()>>)> {
+        after_seq: u64,
+    ) -> Result<(Frame, oneshot::Receiver<ObservationReply>)> {
         let ExecutionIdentity::PeerV2 {
             alias,
             execution_key,
@@ -319,13 +348,14 @@ impl Authority {
                 nonce: nonce.clone(),
                 started,
                 native,
+                action: transition.action,
                 reply: tx,
             },
         );
         Ok((
             Frame::Attach {
                 exec_key: execution_key.clone(),
-                after_seq: 0,
+                after_seq,
                 authority_challenge: Some(ExecutionObservation {
                     session: session.clone(),
                     nonce,
@@ -335,15 +365,28 @@ impl Authority {
         ))
     }
     /// Called on raw exact item bytes, before display metadata is sanitized.
-    pub(crate) fn response(&mut self, alias: &str, item: &SyncItem) {
+    pub(crate) fn response(&mut self, alias: &str, item: &SyncItem) -> bool {
         let Some(link) = self.links.get_mut(alias) else {
-            return;
+            return false;
         };
-        let Some(pending) = link.pending.remove(&item.exec_key) else {
-            if item.execution_observation.is_none() {
+        let Some(observation) = &item.execution_observation else {
+            // Unsolicited terminal hints cannot consume a pending Attach.
+            if item.state != "finished" {
                 link.native.invalidate_execution(&item.exec_key);
+                link.pending.remove(&item.exec_key);
+                link.delivered.remove(&item.exec_key);
             }
-            return;
+            return false;
+        };
+        if link
+            .pending
+            .get(&item.exec_key)
+            .is_none_or(|p| p.nonce != observation.nonce)
+        {
+            return false;
+        }
+        let Some(pending) = link.pending.remove(&item.exec_key) else {
+            return false;
         };
         let ExecutionIdentity::PeerV2 {
             worker_task_id,
@@ -351,7 +394,7 @@ impl Authority {
             ..
         } = &pending.binding
         else {
-            return;
+            return false;
         };
         let fresh = link
             .elapsed
@@ -359,18 +402,28 @@ impl Authority {
             .ok()
             .and_then(|now| now.checked_sub(pending.started))
             .is_some_and(|age| age <= 5000);
-        let exact = item.state == "running"
-            && item.worker_task_id.as_ref() == Some(worker_task_id)
-            && item
-                .execution_observation
-                .as_ref()
-                .is_some_and(|o| o.session == *session && o.nonce == pending.nonce);
+        let exact =
+            item.worker_task_id.as_ref() == Some(worker_task_id) && observation.session == *session;
         let result = if fresh && exact && !pending.reply.is_closed() {
-            pending.native.confirm().map_err(|_| unavailable())
+            match (pending.action, item.state.as_str(), item.outcome.as_ref()) {
+                (PeerAction::Terminal, "finished", Some(outcome)) => pending
+                    .native
+                    .confirm_terminal(outcome.clone())
+                    .map(Some)
+                    .map_err(|_| unavailable()),
+                (action, "running", None) if action != PeerAction::Terminal => pending
+                    .native
+                    .confirm()
+                    .map(|()| None)
+                    .map_err(|_| unavailable()),
+                _ => Err(unavailable()),
+            }
         } else {
-            link.native.invalidate_execution(&item.exec_key);
             Err(unavailable())
         };
+        if result.is_err() {
+            link.native.invalidate_execution(&item.exec_key);
+        }
         if !fresh {
             link.ready = false;
             link.native.invalidate();
@@ -378,10 +431,13 @@ impl Authority {
         if result.is_ok() {
             link.delivered.insert(item.exec_key.clone(), pending.nonce);
         }
+        let terminal = matches!(result, Ok(Some(_)));
         if pending.reply.send(result).is_err() {
             link.native.invalidate_execution(&item.exec_key);
             link.delivered.remove(&item.exec_key);
+            return false;
         }
+        terminal
     }
 }
 
@@ -389,10 +445,7 @@ impl Authority {
 #[cfg(target_os = "linux")]
 mod tests {
     use super::*;
-    use orch_core::store::leases::{
-        Lease,
-        restart::{PeerAction, RestartSession},
-    };
+    use orch_core::store::leases::{Lease, restart::RestartSession};
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -413,6 +466,13 @@ mod tests {
         }
     }
     impl PeerChallenge for Challenge {
+        fn confirm_terminal(
+            self: Box<Self>,
+            outcome: RemoteOutcome,
+        ) -> orch_core::store::Result<Arc<RemoteOutcome>> {
+            self.confirm()?;
+            Ok(Arc::new(outcome))
+        }
         fn confirm(self: Box<Self>) -> orch_core::store::Result<()> {
             self.0.fetch_add(1, Ordering::SeqCst);
             Ok(())
@@ -472,6 +532,27 @@ mod tests {
         }
     }
     #[tokio::test]
+    async fn terminal_response_is_bound_to_its_challenge_purpose() {
+        let (mut authority, mut request, confirmations) = fixture();
+        let outcome = orch_core::remote::RemoteOutcome::Cancelled {
+            reason: "worker outcome".into(),
+        };
+        request.action = PeerAction::Terminal;
+        let (frame, response) = authority.request(request.clone(), "one".into(), 7).unwrap();
+        assert!(matches!(frame, Frame::Attach { after_seq: 7, .. }));
+        authority.response("w1", &item(frame));
+        assert!(response.await.unwrap().is_err());
+        assert_eq!(confirmations.load(Ordering::SeqCst), 0);
+
+        let (frame, response) = authority.request(request, "two".into(), 7).unwrap();
+        let mut finished = item(frame);
+        finished.state = "finished".into();
+        finished.outcome = Some(outcome.clone());
+        authority.response("w1", &finished);
+        assert_eq!(response.await.unwrap().unwrap().as_deref(), Some(&outcome));
+        assert_eq!(confirmations.load(Ordering::SeqCst), 1);
+    }
+    #[tokio::test]
     async fn authority_limits_and_chunking_fail_closed_without_legacy_drift() {
         for case in [
             "expired",
@@ -484,7 +565,7 @@ mod tests {
             "unsolicited",
         ] {
             let (mut state, request, confirmed) = fixture();
-            let (frame, response) = state.request(request.clone(), "n".repeat(32)).unwrap();
+            let (frame, response) = state.request(request.clone(), "n".repeat(32), 0).unwrap();
             let reply = item(frame);
             let mut response = Some(response);
             match case {
@@ -516,7 +597,7 @@ mod tests {
                     state.ready("w1");
                 }
                 "supersede" => {
-                    let _new = state.request(request.clone(), "x".repeat(32)).unwrap();
+                    let _new = state.request(request.clone(), "x".repeat(32), 0).unwrap();
                 }
                 "caller_drop" => {
                     drop(response.take());
@@ -546,9 +627,9 @@ mod tests {
                 .unwrap();
             let mut next = request.clone();
             next.evidence = state.binding("w1", &key).unwrap();
-            let _retained = state.request(next, "n".repeat(32)).unwrap();
+            let _retained = state.request(next, "n".repeat(32), 0).unwrap();
         }
-        assert!(state.request(request, "n".repeat(32)).is_err());
+        assert!(state.request(request, "n".repeat(32), 0).is_err());
         assert_eq!(state.links["w1"].pending.len(), 1024);
     }
     #[test]
@@ -578,7 +659,7 @@ mod tests {
         restarted.ready("w1");
         assert!(restarted.original_submit("w1", "key").is_err());
         request.action = PeerAction::Reserve;
-        assert!(restarted.request(request, "n".repeat(32)).is_err());
+        assert!(restarted.request(request, "n".repeat(32), 0).is_err());
     }
     #[tokio::test]
     async fn prior_socket_response_and_drop_cannot_confirm_or_revoke_current_link() {
@@ -586,7 +667,7 @@ mod tests {
         let previous = state.generation("w1").unwrap();
         let current = state.connect("w1", "controller", "worker", true).unwrap();
         state.ready("w1");
-        let (frame, response) = state.request(request, "n".repeat(32)).unwrap();
+        let (frame, response) = state.request(request, "n".repeat(32), 0).unwrap();
         let reply = item(frame);
         state.admit_response("w1", previous, &reply);
         assert_eq!(confirmed.load(Ordering::SeqCst), 0);

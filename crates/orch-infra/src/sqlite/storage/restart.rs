@@ -1,8 +1,12 @@
 //! Verified restart authority on the original writer transaction.
 use super::super::leases::restart as sql;
 use super::*;
+use orch_core::remote::RemoteOutcome;
 use orch_core::store::leases::{Lease, restart::*};
-use std::sync::{OnceLock, Weak};
+use std::{
+    borrow::Borrow,
+    sync::{OnceLock, Weak},
+};
 
 // Arc identity names a particular held exclusive lock, not its display path.
 // Weak entries never prolong ownership and are removed after the guard drops.
@@ -99,8 +103,8 @@ pub(super) fn reserve(
         None,
         lease,
         evidence,
-        PeerAction::Reserve,
-        || {
+        Proof::Live(PeerAction::Reserve),
+        |unit, _| {
             unit.observed(
                 sql::reserve_binding(unit.tx, unit.caller, session, lease, evidence)
                     .map_err(Into::into),
@@ -123,8 +127,8 @@ pub(super) fn reattach(
         Some(prior),
         lease,
         evidence,
-        PeerAction::Reattach,
-        || {
+        Proof::Live(PeerAction::Reattach),
+        |unit, _| {
             unit.observed(
                 sql::reattach(
                     unit.tx,
@@ -154,8 +158,8 @@ pub(super) fn renew(
         None,
         lease,
         evidence,
-        PeerAction::Renew,
-        || {
+        Proof::Live(PeerAction::Renew),
+        |unit, _| {
             unit.observed(
                 sql::renew_binding(unit.tx, unit.caller, current, lease, evidence, now_ms)
                     .map_err(Into::into),
@@ -198,6 +202,7 @@ struct Pending {
     request: PeerTransition,
     started: u64,
     confirmed: bool,
+    outcome: Option<Arc<RemoteOutcome>>,
 }
 
 pub(super) struct PeerState {
@@ -313,6 +318,18 @@ impl PeerLink for PeerLinkHandle {
         });
     }
 
+    fn invalidate_running_execution(&self, execution_key: &str) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.pending.retain(|p| {
+            p.link != self.generation
+                || p.request.action == PeerAction::Terminal
+                || peer_key(&p.request.evidence) != Some(execution_key)
+        });
+    }
+
     /// Start before sending the correlated observation Attach. The producer
     /// owns nonce generation/response validation and all network I/O. One key's
     /// next challenge supersedes its previous one, with at most 1024 per link.
@@ -359,6 +376,7 @@ impl PeerLink for PeerLinkHandle {
             request,
             started,
             confirmed: false,
+            outcome: None,
         });
         Ok(Box::new(PeerChallengeHandle {
             state: Arc::downgrade(&self.state),
@@ -399,6 +417,21 @@ impl PeerChallenge for PeerChallengeHandle {
     /// nonce, exact original tuple and actual current owned worker custody on
     /// the issuing link. Stored strings, running labels and PIDs cannot qualify.
     fn confirm(mut self: Box<Self>) -> store::Result<()> {
+        self.confirm_outcome(None)
+    }
+    fn confirm_terminal(
+        mut self: Box<Self>,
+        outcome: RemoteOutcome,
+    ) -> store::Result<Arc<RemoteOutcome>> {
+        // A fresh allocation identifies this confirmation even when two
+        // worker replies have the same outcome and transition.
+        let proof = Arc::new(outcome);
+        self.confirm_outcome(Some(proof.clone()))?;
+        Ok(proof)
+    }
+}
+impl PeerChallengeHandle {
+    fn confirm_outcome(&mut self, outcome: Option<Arc<RemoteOutcome>>) -> store::Result<()> {
         let state = self.state.upgrade().ok_or(StoreError::StaleEpoch)?;
         let mut state = state.lock().map_err(|_| StoreError::StaleEpoch)?;
         let now = state.sample()?;
@@ -408,6 +441,7 @@ impl PeerChallenge for PeerChallengeHandle {
             .find(|p| p.token == self.token)
             .ok_or(StoreError::StaleEpoch)?;
         if pending.confirmed
+            || (pending.request.action == PeerAction::Terminal) != outcome.is_some()
             || now
                 .checked_sub(pending.started)
                 .is_none_or(|age| age >= 5000)
@@ -415,6 +449,7 @@ impl PeerChallenge for PeerChallengeHandle {
             return Err(StoreError::StaleEpoch);
         }
         pending.confirmed = true;
+        pending.outcome = outcome;
         self.confirmed = true;
         Ok(())
     }
@@ -458,22 +493,36 @@ impl SqliteStorage {
     }
 }
 
+pub(super) enum Proof<'a> {
+    Live(PeerAction),
+    Terminal(&'a Arc<RemoteOutcome>),
+}
+
 // No external callback runs on this boundary. The mutex linearizes revocation
 // against proof consumption and the SQL transition; every attempted consumption
 // burns its proof, even if SQL/commit later refuses or has an unknown outcome.
-pub(super) fn verified<T>(
-    unit: &Unit<'_, '_>,
+pub(super) fn verified<'a, 'b: 'a, T, U: Borrow<Unit<'a, 'b>>>(
+    access: U,
     current: &RestartSession,
     prior: Option<&RestartSession>,
     lease: &Lease,
     evidence: &ExecutionIdentity,
-    action: PeerAction,
-    operation: impl FnOnce() -> store::Result<T>,
+    proof: Proof<'_>,
+    operation: impl FnOnce(U, orch_domain::TaskStatus) -> store::Result<T>,
 ) -> store::Result<T> {
+    let unit = access.borrow();
     active(unit, current)?;
+    let action = match proof {
+        Proof::Live(PeerAction::Terminal) => return Err(StoreError::StaleEpoch),
+        Proof::Live(action) => action,
+        Proof::Terminal(_) => PeerAction::Terminal,
+    };
     if !matches!(evidence, ExecutionIdentity::PeerV2 { .. }) {
+        if action == PeerAction::Terminal {
+            return Err(StoreError::StaleEpoch);
+        }
         crate::clock::verify_execution(evidence).map_err(|_| StoreError::StaleEpoch)?;
-        return operation();
+        return operation(access, orch_domain::TaskStatus::InProgress);
     }
     let state = unit
         .shared
@@ -498,7 +547,17 @@ pub(super) fn verified<T>(
     let index = state
         .pending
         .iter()
-        .position(|p| p.confirmed && p.request == request)
+        .position(|p| {
+            p.confirmed
+                && p.request == request
+                && match proof {
+                    Proof::Live(_) => p.outcome.is_none(),
+                    Proof::Terminal(exact) => p
+                        .outcome
+                        .as_ref()
+                        .is_some_and(|confirmed| Arc::ptr_eq(confirmed, exact)),
+                }
+        })
         .ok_or(StoreError::StaleEpoch)?;
     let pending = state.pending.remove(index);
     if !state
@@ -526,8 +585,8 @@ pub(super) fn verified<T>(
     else {
         return Err(StoreError::StaleEpoch);
     };
-    if task.status != orch_domain::TaskStatus::InProgress
-        || task.awaits_approval()
+    if (action != PeerAction::Terminal
+        && (task.status != orch_domain::TaskStatus::InProgress || task.awaits_approval()))
         || !matches!(
             run.status,
             orch_domain::RunStatus::Preparing | orch_domain::RunStatus::Running
@@ -546,7 +605,7 @@ pub(super) fn verified<T>(
     {
         return Err(StoreError::StaleEpoch);
     }
-    let result = operation();
+    let result = operation(access, task.status);
     drop(state);
     result
 }

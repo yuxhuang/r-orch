@@ -1379,3 +1379,165 @@ async fn reservation_discovery_refuses_contradictory_attempt_without_writes() {
     }
     storage.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn terminal_close_requires_its_exact_outcome_and_burns_proof_on_refusal() {
+    use orch_core::remote::RemoteOutcome;
+    let (_temp, storage, session, r, mut finish) = close_fixture().await;
+    let data = storage.synthetic_data().unwrap();
+    let issuer = storage.install_peer_authority(&data).unwrap();
+    let link = issuer.link(&r.alias).unwrap();
+    let outcome = RemoteOutcome::Cancelled {
+        reason: "exact terminal response".into(),
+    };
+    (finish.outcome, finish.result) = outcome.finish_fields(finish.outcome.finished_at.clone());
+    link.challenge(peer_request(&session, &r.lease, PeerAction::Reserve))
+        .unwrap()
+        .confirm()
+        .unwrap();
+    let (current, original) = (session.clone(), r.clone());
+    storage
+        .transaction(owner(), Lane::Entities, move |unit| {
+            unit.bind_peer(&current, &original, &peer_v2())
+        })
+        .await
+        .unwrap();
+    let apply = |proof: Arc<RemoteOutcome>, finish: orch_core::store::finish::RunFinish| {
+        let (session, r) = (session.clone(), r.clone());
+        storage.transaction(owner(), Lane::Entities, move |unit| {
+            unit.close_peer_terminal(&session, &r, &peer_v2(), &proof, &finish, 1)
+        })
+    };
+    link.challenge(peer_request(&session, &r.lease, PeerAction::Renew))
+        .unwrap()
+        .confirm()
+        .unwrap();
+    assert!(matches!(
+        apply(Arc::new(outcome.clone()), finish.clone()).await,
+        Err(StoreError::StaleEpoch)
+    ));
+    assert!(
+        link.challenge(peer_request(&session, &r.lease, PeerAction::Terminal))
+            .unwrap()
+            .confirm()
+            .is_err()
+    );
+
+    let confirm_terminal = || {
+        link.challenge(peer_request(&session, &r.lease, PeerAction::Terminal))
+            .unwrap()
+            .confirm_terminal(outcome.clone())
+            .unwrap()
+    };
+    let proof = confirm_terminal();
+    let (current, lease) = (session.clone(), r.lease.clone());
+    assert!(matches!(
+        storage
+            .transaction(owner(), Lane::Entities, move |unit| {
+                unit.renew_restart_binding(&current, &lease, &peer_v2(), 2)
+            })
+            .await,
+        Err(StoreError::StaleEpoch)
+    ));
+    let mut incorrect = finish.clone();
+    incorrect.outcome.error = Some("different terminal response".into());
+    assert!(matches!(
+        apply(proof.clone(), incorrect).await,
+        Err(StoreError::StaleEpoch)
+    ));
+    assert!(matches!(
+        apply(proof, finish.clone()).await,
+        Err(StoreError::StaleEpoch)
+    ));
+
+    let proof = confirm_terminal();
+    assert!(matches!(
+        apply(proof, finish).await,
+        Ok(ReservationClose::Settled(_))
+    ));
+    let view = storage.read(owner()).await.unwrap();
+    assert!(matches!(
+        view.read_peer_reservation(&r.alias, &r.execution_key).await.unwrap(),
+        Some(row) if row.state == PeerReservationState::Closed && row.reservation == r
+    ));
+}
+
+#[tokio::test]
+async fn terminal_proof_instance_and_review_policy_are_fenced() {
+    use orch_core::remote::RemoteOutcome;
+    use orch_domain::TaskStatus;
+
+    let (_temp, storage, session, r, mut finish) = close_fixture().await;
+    let data = storage.synthetic_data().unwrap();
+    let issuer = storage.install_peer_authority(&data).unwrap();
+    let link = issuer.link(&r.alias).unwrap();
+    let confirmation = |outcome| {
+        link.challenge(peer_request(&session, &r.lease, PeerAction::Terminal))
+            .unwrap()
+            .confirm_terminal(outcome)
+            .unwrap()
+    };
+    let succeeded = RemoteOutcome::Succeeded {
+        summary: "same summary".into(),
+        files_changed: vec![],
+        branch: None,
+        review_results: None,
+        tokens: None,
+    };
+    let review = RemoteOutcome::ReviewFailed {
+        summary: "same summary".into(),
+        review_results: vec![],
+    };
+    let projected =
+        |outcome: &RemoteOutcome| outcome.finish_fields(finish.outcome.finished_at.clone());
+    assert_eq!(projected(&succeeded), projected(&review));
+    (finish.outcome, finish.result) = projected(&succeeded);
+    finish.remove_workspace = false;
+
+    let current = confirmation(review.clone());
+    let apply = |proof: Arc<RemoteOutcome>, finish: orch_core::store::finish::RunFinish| {
+        let (session, r) = (session.clone(), r.clone());
+        storage.transaction(owner(), Lane::Entities, move |unit| {
+            unit.close_peer_terminal(&session, &r, &peer_v2(), &proof, &finish, 1)
+        })
+    };
+    let mut review_finish = finish.clone();
+    review_finish.task.as_mut().unwrap().next.status = TaskStatus::Review;
+    assert!(matches!(
+        apply(current.clone(), finish).await,
+        Err(StoreError::StaleEpoch)
+    ));
+    assert!(matches!(
+        apply(current, review_finish.clone()).await,
+        Err(StoreError::StaleEpoch)
+    ));
+
+    let mut removing = review_finish.clone();
+    removing.remove_workspace = true;
+    assert!(matches!(
+        apply(confirmation(review.clone()), removing).await,
+        Err(StoreError::StaleEpoch)
+    ));
+    let previous = confirmation(succeeded);
+    let current = confirmation(review);
+    assert!(matches!(
+        apply(previous, review_finish.clone()).await,
+        Err(StoreError::StaleEpoch)
+    ));
+    assert!(matches!(
+        apply(current.clone(), review_finish.clone()).await,
+        Ok(ReservationClose::Settled(_))
+    ));
+    assert!(matches!(
+        apply(current, review_finish).await,
+        Err(StoreError::StaleEpoch)
+    ));
+    let view = storage.read(owner()).await.unwrap();
+    let task = view
+        .get(EntityKind::Task, &r.lease.task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(task.entity, Entity::Task(task) if task.status == TaskStatus::Review));
+    assert!(view.read_pending_intents(0, 64).await.unwrap().is_empty());
+}

@@ -40,6 +40,63 @@ pub enum RemoteOutcome {
     },
 }
 
+impl RemoteOutcome {
+    pub fn requires_review(&self) -> bool {
+        matches!(
+            self,
+            Self::ReviewFailed { .. } | Self::IntegrationFailed { .. }
+        )
+    }
+
+    /// Project the proof-bearing reply into the ordinary run finish fields.
+    /// Review and integration failures leave a successful run for review.
+    pub fn finish_fields(
+        &self,
+        finished_at: String,
+    ) -> (
+        crate::store::finish::RunOutcome,
+        Option<crate::store::finish::RunResult>,
+    ) {
+        use crate::store::finish::{RunOutcome, RunResult};
+        use orch_domain::RunStatus;
+        let mut run = RunOutcome {
+            status: RunStatus::Succeeded,
+            finished_at,
+            error: None,
+            error_kind: None,
+            tokens: None,
+        };
+        let summary = match self {
+            Self::Succeeded {
+                summary, tokens, ..
+            } => {
+                run.tokens = *tokens;
+                Some(summary)
+            }
+            Self::ReviewFailed { summary, .. } | Self::IntegrationFailed { summary, .. } => {
+                Some(summary)
+            }
+            Self::Failed { error, error_kind } => {
+                run.status = RunStatus::Failed;
+                run.error = Some(error.clone());
+                run.error_kind = *error_kind;
+                None
+            }
+            Self::Cancelled { reason } => {
+                run.status = RunStatus::Cancelled;
+                run.error = Some(reason.clone());
+                None
+            }
+        };
+        (
+            run,
+            summary.map(|summary| RunResult {
+                summary: summary.clone(),
+            }),
+        )
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RemoteSubmit {
     pub alias: String,
@@ -91,6 +148,22 @@ pub enum RemoteRunEvent {
     /// A successful sync proved the worker has lost the execution record.
     /// Unlike a known failure, this must never be retried automatically.
     Unknown,
+}
+
+impl RemoteRunEvent {
+    /// A native collector may use this controller-generated hint to request an
+    /// observation. The worker's unchallenged outcome is deliberately discarded.
+    pub fn terminal_hint(timestamp: String) -> Self {
+        Self::Hint(AgentEvent::new(
+            crate::adapter::AgentEventKind::Output,
+            timestamp,
+            serde_json::json!({"text": "peer reported completion", "remote_state": "finished"}),
+        ))
+    }
+
+    pub fn is_terminal_hint(&self) -> bool {
+        matches!(self, Self::Hint(event) if event.data.get("remote_state").and_then(serde_json::Value::as_str) == Some("finished"))
+    }
 }
 
 pub struct RemoteExecuteHandle {
@@ -213,11 +286,290 @@ pub trait RemoteExecutionAuthority: Send + Sync {
     ) -> Result<RemoteExecuteHandle> {
         Err(Error::other("Peer execution authority unavailable"))
     }
+    /// Retire transport custody after the Owner's known commit or exact Closed
+    /// readback. Ordinary legacy acknowledgement carries no such authority.
+    fn acknowledge_closed(
+        &self,
+        _closure: &crate::store::leases::restart::KnownPeerClosure,
+    ) -> Result<()> {
+        Err(Error::other("Peer terminal acknowledgement unavailable"))
+    }
+
+    /// Obtain the exact confirmation from a correlated terminal Attach.
+    /// The writer checks allocation identity. A hint carries no outcome.
+    async fn observe_terminal(
+        &self,
+        _transition: crate::store::leases::restart::PeerTransition,
+    ) -> Result<std::sync::Arc<RemoteOutcome>> {
+        Err(Error::other("Peer terminal authority unavailable"))
+    }
+
     /// Observe outside the writer; confirmation is consumed by the exact native transition.
     async fn observe(
         &self,
         _transition: crate::store::leases::restart::PeerTransition,
     ) -> Result<()> {
         Err(Error::other("Peer execution authority unavailable"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::finish::{RunOutcome, RunResult};
+    use orch_domain::RunStatus;
+
+    const STAMP: &str = "2026-12-10T00:00:00.000Z";
+
+    fn tokens() -> TokenUsage {
+        TokenUsage {
+            input: 11,
+            output: 22,
+            reasoning: 33,
+            total: 66,
+            cache_read: 4,
+            cache_write: 5,
+        }
+    }
+
+    fn review(passed: bool) -> ReviewResult {
+        ReviewResult {
+            criterion: ReviewCriterion::TestPass,
+            passed,
+            output: "criterion output".to_string(),
+        }
+    }
+
+    fn ok(tokens: Option<TokenUsage>) -> RemoteOutcome {
+        RemoteOutcome::Succeeded {
+            summary: "done".to_string(),
+            files_changed: vec!["a.rs".to_string()],
+            branch: Some("work".to_string()),
+            review_results: Some(vec![review(true)]),
+            tokens,
+        }
+    }
+
+    fn run(
+        status: RunStatus,
+        error: Option<&str>,
+        error_kind: Option<AdapterErrorKind>,
+        tokens: Option<TokenUsage>,
+    ) -> RunOutcome {
+        RunOutcome {
+            status,
+            finished_at: STAMP.to_string(),
+            error: error.map(str::to_string),
+            error_kind,
+            tokens,
+        }
+    }
+
+    fn result(summary: &str) -> Option<RunResult> {
+        Some(RunResult {
+            summary: summary.to_string(),
+        })
+    }
+
+    #[test]
+    fn only_review_and_integration_failures_require_review() {
+        let cases = [
+            (ok(None), false),
+            (ok(Some(tokens())), false),
+            (
+                RemoteOutcome::ReviewFailed {
+                    summary: "s".to_string(),
+                    review_results: vec![review(false)],
+                },
+                true,
+            ),
+            (
+                RemoteOutcome::IntegrationFailed {
+                    summary: "s".to_string(),
+                    info: "conflict".to_string(),
+                },
+                true,
+            ),
+            (
+                RemoteOutcome::Failed {
+                    error: "e".to_string(),
+                    error_kind: Some(AdapterErrorKind::Timeout),
+                },
+                false,
+            ),
+            (
+                RemoteOutcome::Cancelled {
+                    reason: "stop".to_string(),
+                },
+                false,
+            ),
+        ];
+        for (outcome, expected) in cases {
+            assert_eq!(outcome.requires_review(), expected, "{outcome:?}");
+        }
+    }
+
+    #[test]
+    fn finish_fields_project_every_outcome() {
+        let cases = [
+            (
+                "succeeded with tokens",
+                ok(Some(tokens())),
+                run(RunStatus::Succeeded, None, None, Some(tokens())),
+                result("done"),
+            ),
+            (
+                "succeeded without tokens",
+                ok(None),
+                run(RunStatus::Succeeded, None, None, None),
+                result("done"),
+            ),
+            (
+                "review failed leaves a successful run",
+                RemoteOutcome::ReviewFailed {
+                    summary: "review summary".to_string(),
+                    review_results: vec![review(false)],
+                },
+                run(RunStatus::Succeeded, None, None, None),
+                result("review summary"),
+            ),
+            (
+                "integration failed leaves a successful run",
+                RemoteOutcome::IntegrationFailed {
+                    summary: "integration summary".to_string(),
+                    info: "conflict".to_string(),
+                },
+                run(RunStatus::Succeeded, None, None, None),
+                result("integration summary"),
+            ),
+            (
+                "failed without a kind",
+                RemoteOutcome::Failed {
+                    error: "boom".to_string(),
+                    error_kind: None,
+                },
+                run(RunStatus::Failed, Some("boom"), None, None),
+                None,
+            ),
+            (
+                "cancelled carries the reason as the error",
+                RemoteOutcome::Cancelled {
+                    reason: "operator stop".to_string(),
+                },
+                run(RunStatus::Cancelled, Some("operator stop"), None, None),
+                None,
+            ),
+        ];
+        for (name, outcome, expected_run, expected_result) in cases {
+            let (actual_run, actual_result) = outcome.finish_fields(STAMP.to_string());
+            assert_eq!(actual_run, expected_run, "{name}: run");
+            assert_eq!(actual_result, expected_result, "{name}: result");
+        }
+    }
+
+    #[test]
+    fn failed_projection_keeps_every_adapter_error_kind() {
+        for kind in AdapterErrorKind::ALL {
+            let outcome = RemoteOutcome::Failed {
+                error: "boom".to_string(),
+                error_kind: Some(kind),
+            };
+            let (actual, summary) = outcome.finish_fields(STAMP.to_string());
+            assert_eq!(
+                actual,
+                run(RunStatus::Failed, Some("boom"), Some(kind), None),
+                "{kind:?}"
+            );
+            assert_eq!(summary, None, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn finish_timestamp_is_passed_through_for_every_outcome() {
+        let outcomes = [
+            ok(None),
+            RemoteOutcome::ReviewFailed {
+                summary: "s".to_string(),
+                review_results: vec![],
+            },
+            RemoteOutcome::IntegrationFailed {
+                summary: "s".to_string(),
+                info: "i".to_string(),
+            },
+            RemoteOutcome::Failed {
+                error: "e".to_string(),
+                error_kind: None,
+            },
+            RemoteOutcome::Cancelled {
+                reason: "r".to_string(),
+            },
+        ];
+        for outcome in outcomes {
+            let (actual, _) = outcome.finish_fields("custom-stamp".to_string());
+            assert_eq!(actual.finished_at, "custom-stamp", "{outcome:?}");
+        }
+    }
+
+    #[test]
+    fn tokens_are_only_projected_from_a_succeeded_outcome() {
+        // ReviewFailed and IntegrationFailed carry no tokens field; the other
+        // outcomes never invent any.
+        let outcomes = [
+            RemoteOutcome::ReviewFailed {
+                summary: "s".to_string(),
+                review_results: vec![],
+            },
+            RemoteOutcome::IntegrationFailed {
+                summary: "s".to_string(),
+                info: "i".to_string(),
+            },
+            RemoteOutcome::Failed {
+                error: "e".to_string(),
+                error_kind: None,
+            },
+            RemoteOutcome::Cancelled {
+                reason: "r".to_string(),
+            },
+        ];
+        for outcome in outcomes {
+            assert_eq!(outcome.finish_fields(STAMP.to_string()).0.tokens, None);
+        }
+        assert_eq!(
+            ok(Some(tokens())).finish_fields(STAMP.to_string()).0.tokens,
+            Some(tokens())
+        );
+    }
+
+    #[test]
+    fn only_review_and_integration_failures_leave_a_successful_run_with_review() {
+        // The pair of projections must agree: an outcome that requires review is
+        // exactly a non-succeeded reply whose ordinary run is still Succeeded.
+        let outcomes = [
+            ok(None),
+            RemoteOutcome::ReviewFailed {
+                summary: "s".to_string(),
+                review_results: vec![review(false)],
+            },
+            RemoteOutcome::IntegrationFailed {
+                summary: "s".to_string(),
+                info: "i".to_string(),
+            },
+            RemoteOutcome::Failed {
+                error: "e".to_string(),
+                error_kind: None,
+            },
+            RemoteOutcome::Cancelled {
+                reason: "r".to_string(),
+            },
+        ];
+        for outcome in outcomes {
+            let (actual, _) = outcome.finish_fields(STAMP.to_string());
+            let plain_success = matches!(outcome, RemoteOutcome::Succeeded { .. });
+            assert_eq!(
+                outcome.requires_review(),
+                actual.status == RunStatus::Succeeded && !plain_success,
+                "{outcome:?}"
+            );
+        }
     }
 }

@@ -138,6 +138,19 @@ pub trait LeaseWrite {
         Err(super::StoreError::StaleEpoch)
     }
 
+    /// Close only through the terminal proof for the exact original binding.
+    fn close_peer_terminal(
+        &mut self,
+        _current: &RestartSession,
+        _reservation: &PeerReservation,
+        _evidence: &ExecutionIdentity,
+        _proof: &std::sync::Arc<crate::remote::RemoteOutcome>,
+        _finish: &super::finish::RunFinish,
+        _now_ms: i64,
+    ) -> Result<ReservationClose> {
+        Err(super::StoreError::StaleEpoch)
+    }
+
     /// One fresh incarnation per exclusive startup ownership. A failed startup
     /// may require releasing ownership; never replay to obtain a second session.
     fn begin_restart_session(&mut self) -> Result<RestartSession> {
