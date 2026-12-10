@@ -1017,7 +1017,12 @@ pub trait ProcessManager: Send + Sync {
     fn kill(&self, pid: u32, signal: Signal);
     async fn kill_with_grace(&self, pid: u32, grace: Duration);
     fn spawn(&self, command: &str, args: &[String], opts: SpawnOptions) -> Result<SpawnedChild>;
+    // ADR 0029: workspace code only; the provided default refuses before any child exists
+    fn spawn_workspace_tool(&self, tool: WorkspaceTool, args: &[String], opts: SpawnOptions)
+        -> Result<SpawnedChild>;
 }
+
+pub enum WorkspaceTool { Git, Rsync }
 
 pub struct SpawnOptions {
     pub cwd: PathBuf,
@@ -1044,6 +1049,13 @@ Implementation requirements:
 - `is_alive` = `kill(pid, None)` is `Ok`, **or** `Err(EPERM)`.
 - `exit` must be subscribable before the output streams are read, and resolvable more than once by the
   consumer — use a `tokio::sync::watch` or a shared `OnceCell`, not a plain oneshot.
+- `spawn_workspace_tool` ([ADR 0029](decisions/0029-workspace-tool-launch-on-process-manager.md)) is for the workspace
+  code only. Its default returns `Err` before creating a child and never calls `spawn`. On Linux,
+  `SystemProcessManager` and `SnapshotEnvProcessManager` override it: the manager picks `/usr/bin/git` or
+  `/usr/bin/rsync`, the caller passes only separate arguments, and after every environment layer the child's
+  environment becomes exactly `PATH=/usr/bin:/bin`, `LANG=C`, `LC_ALL=C`, `GIT_CONFIG_NOSYSTEM=1`,
+  `GIT_CONFIG_SYSTEM=/dev/null` and `GIT_CONFIG_GLOBAL=/dev/null`. The launch uses the same gate, work lease (where
+  the manager has one), process group and supervision as that manager's `spawn`. Adapters never call it.
 
 ### 5.6 Injected seams for determinism — a deliberate addition
 

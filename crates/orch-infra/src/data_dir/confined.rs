@@ -57,6 +57,39 @@ fn error(name: &OsStr, e: nix::errno::Errno) -> ConfinedError {
     }
 }
 
+// Includes the duplicated root descriptor. Ancestors stay open until their
+// descendants are removed; reaching this bound fails rather than reopening.
+const REMOVAL_DESCRIPTOR_BOUND: usize = 64;
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RemovalEvent {
+    BeforeOpen,
+    Opened,
+    BeforeUnlink,
+}
+
+fn validate_claim_stat(
+    name: &OsStr,
+    parent: &nix::sys::stat::FileStat,
+    child: &nix::sys::stat::FileStat,
+) -> Result<()> {
+    if SFlag::from_bits_truncate(child.st_mode) != SFlag::S_IFDIR {
+        return Err(ConfinedError::WrongType(name.to_owned()));
+    }
+    if child.st_uid != nix::unistd::geteuid().as_raw()
+        || child.st_mode & 0o7777 != 0o700
+        || child.st_dev != parent.st_dev
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("claim requires the effective owner, mode 0700 and parent's device: {name:?}"),
+        )
+        .into());
+    }
+    Ok(())
+}
+
 impl ConfinedDir {
     /// The root is the owner's chosen path. Descendants never use path strings.
     pub fn open(root: &Path) -> Result<Self> {
@@ -113,6 +146,57 @@ impl ConfinedDir {
         })
     }
 
+    /// Check that this held parent lists the exact name and that its no-follow
+    /// entry is the held child directory. This is an observation, not a lock:
+    /// retain the child handle and repeat the check at the operation boundary.
+    pub fn check_child_dir(&self, name: impl AsRef<OsStr>, child: &Self) -> Result<()> {
+        self.check_child_file(name, &child.file)
+    }
+
+    /// Check an exact child against a borrowed directory descriptor, including
+    /// after `into_file`. Retain this parent and repeat at the handoff boundary.
+    /// A match observes current identity only; it grants no cleanup authority.
+    pub fn check_child_file(&self, name: impl AsRef<OsStr>, child: &File) -> Result<()> {
+        let name = name.as_ref();
+        component(name)?;
+        if !self
+            .list()?
+            .iter()
+            .any(|listed| listed.as_bytes() == name.as_bytes())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("exact entry not listed: {name:?}"),
+            )
+            .into());
+        }
+        let entry =
+            fstatat(&self.file, name, AtFlags::AT_SYMLINK_NOFOLLOW).map_err(|e| error(name, e))?;
+        let kind = SFlag::from_bits_truncate(entry.st_mode);
+        if kind == SFlag::S_IFLNK {
+            return Err(ConfinedError::Symlink(name.to_owned()));
+        }
+        if kind != SFlag::S_IFDIR {
+            return Err(ConfinedError::WrongType(name.to_owned()));
+        }
+        let held = fstat(child).map_err(io::Error::from)?;
+        if entry.st_dev != held.st_dev || entry.st_ino != held.st_ino {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("directory entry identity changed: {name:?}"),
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    /// Transfer the owned directory descriptor without reopening or duplicating
+    /// it. The recipient keeps it alive through process entry; drop closes it.
+    /// This does not check its name: call `check_child_dir` at the handoff first.
+    pub fn into_file(self) -> File {
+        self.file
+    }
+
     /// Exclusive directory creation; never change an existing entry's mode.
     pub fn create_dir(&self, name: impl AsRef<OsStr>) -> Result<Self> {
         let name = name.as_ref();
@@ -123,6 +207,295 @@ impl ConfinedDir {
         dir.sync()?;
         self.sync()?;
         Ok(dir)
+    }
+
+    /// Exclusively create a private directory without repairing permissions or
+    /// removing an uncertain entry. The umask may restrict the requested 0700;
+    /// unsuitable resulting permissions are refused rather than changed.
+    ///
+    /// The returned handle matches the entry at verification, not necessarily
+    /// the inode mkdir created. Success grants no ownership or cleanup authority.
+    pub fn create_dir_private(&self, name: impl AsRef<OsStr>) -> Result<Self> {
+        self.create_dir_private_with(
+            name.as_ref(),
+            #[cfg(test)]
+            || {},
+            #[cfg(test)]
+            || {},
+        )
+    }
+
+    fn create_dir_private_with(
+        &self,
+        name: &OsStr,
+        #[cfg(test)] after_mkdir: impl FnOnce(),
+        #[cfg(test)] after_open: impl FnOnce(),
+    ) -> Result<Self> {
+        component(name)?;
+        mkdirat(&self.file, name, Mode::S_IRWXU).map_err(|e| error(name, e))?;
+        // Test-only boundaries inject replacements deterministically without
+        // changing permissions, following links or deleting entries here.
+        #[cfg(test)]
+        after_mkdir();
+        let dir = self.open_dir(name)?;
+        #[cfg(test)]
+        after_open();
+        self.check_child_file(name, &dir.file)?;
+        let stat = fstat(&dir.file).map_err(io::Error::from)?;
+        if stat.st_mode & 0o7777 != 0o700 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("directory permissions are not private 0700: {name:?}"),
+            )
+            .into());
+        }
+        Ok(dir)
+    }
+
+    /// Open one directory without following links or crossing any mount,
+    /// including a bind mount on the same device. No weaker fallback is used.
+    /// Existing `open_dir` callers retain their behaviour.
+    pub fn open_dir_no_mount(&self, name: impl AsRef<OsStr>) -> Result<Self> {
+        self.open_dir_no_mount_with(
+            name.as_ref(),
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    fn open_dir_no_mount_with(
+        &self,
+        name: &OsStr,
+        #[cfg(test)] failure: Option<nix::errno::Errno>,
+    ) -> Result<Self> {
+        component(name)?;
+        #[cfg(test)]
+        if let Some(e) = failure {
+            return Err(error(name, e));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use nix::fcntl::{OpenHow, ResolveFlag, openat2};
+            let fd = openat2(
+                &self.file,
+                name,
+                OpenHow::new()
+                    .flags(
+                        OFlag::O_RDONLY
+                            | OFlag::O_DIRECTORY
+                            | OFlag::O_NONBLOCK
+                            | OFlag::O_NOFOLLOW
+                            | OFlag::O_CLOEXEC
+                            | OFlag::O_NOCTTY,
+                    )
+                    .resolve(ResolveFlag::RESOLVE_NO_XDEV | ResolveFlag::RESOLVE_NO_SYMLINKS),
+            )
+            .map_err(|e| error(name, e))?;
+            Ok(Self {
+                file: File::from(fd),
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "mount-refusing directory open requires Linux openat2",
+        )
+        .into())
+    }
+
+    /// Exclusively create and claim the empty private directory observed on
+    /// reopen (WO1). Only a successful return grants a claim for cleanup,
+    /// and it requires this call's own successful mkdir. This does not
+    /// establish mkdir provenance: a same-user 0700 substitute can be claimed
+    /// (residual 1). The caller should report a failed claim. This helper
+    /// performs no cleanup on error, so a post-mkdir failure can leave an
+    /// entry in place for disposition and a retry can return `AlreadyExists`.
+    pub fn claim_dir_private(&self, name: impl AsRef<OsStr>) -> Result<Self> {
+        self.claim_dir_private_with(
+            name.as_ref(),
+            #[cfg(test)]
+            || {},
+            #[cfg(test)]
+            || {},
+            #[cfg(test)]
+            || {},
+        )
+    }
+
+    fn claim_dir_private_with(
+        &self,
+        name: &OsStr,
+        #[cfg(test)] after_mkdir: impl FnOnce(),
+        #[cfg(test)] after_observations: impl FnOnce(),
+        #[cfg(test)] after_open: impl FnOnce(),
+    ) -> Result<Self> {
+        component(name)?;
+        mkdirat(&self.file, name, Mode::S_IRWXU).map_err(|e| error(name, e))?;
+        #[cfg(test)]
+        after_mkdir();
+        let child = self.open_dir_no_mount(name)?;
+        #[cfg(test)]
+        after_open();
+        self.check_child_file(name, &child.file)?;
+        let parent_stat = fstat(&self.file).map_err(io::Error::from)?;
+        let child_stat = fstat(&child.file).map_err(io::Error::from)?;
+        validate_claim_stat(name, &parent_stat, &child_stat)?;
+        if !child.list()?.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::DirectoryNotEmpty,
+                format!("claim requires an empty directory: {name:?}"),
+            )
+            .into());
+        }
+        #[cfg(test)]
+        after_observations();
+        self.check_child_file(name, &child.file)?;
+        Ok(child)
+    }
+
+    /// Empty this held directory, never its own name. Each descent refuses
+    /// mounts and links; each unlink is relative to a retained descriptor.
+    /// Stops on the first error, leaving partial work. A held descendant moved
+    /// elsewhere is still emptied there (residual 4), not confined by ancestry.
+    pub fn remove_contents(&self) -> Result<()> {
+        self.remove_contents_with(
+            REMOVAL_DESCRIPTOR_BOUND,
+            #[cfg(test)]
+            |_, _, _| Ok(()),
+        )
+    }
+
+    fn remove_contents_with(
+        &self,
+        bound: usize,
+        #[cfg(test)] mut probe: impl FnMut(RemovalEvent, &Self, &OsStr) -> Result<()>,
+    ) -> Result<()> {
+        struct Frame {
+            dir: ConfinedDir,
+            name: OsString,
+            names: Vec<OsString>,
+        }
+        if bound == 0 {
+            return Err(io::Error::other("directory descriptor bound reached").into());
+        }
+        let mut stack = vec![Frame {
+            dir: Self {
+                file: self.file.try_clone()?,
+            },
+            name: OsString::new(),
+            names: self.list()?,
+        }];
+        while let Some(frame) = stack.last_mut() {
+            if let Some(name) = frame.names.pop() {
+                component(&name)?;
+                let stat = fstatat(
+                    &frame.dir.file,
+                    name.as_os_str(),
+                    AtFlags::AT_SYMLINK_NOFOLLOW,
+                )
+                .map_err(|e| error(&name, e))?;
+                if SFlag::from_bits_truncate(stat.st_mode) == SFlag::S_IFDIR {
+                    // Do not open even one more directory at the bound.
+                    if stack.len() >= bound {
+                        return Err(io::Error::other("directory descriptor bound reached").into());
+                    }
+                    // Reborrow after inspecting the stack length.
+                    let frame = &stack[stack.len() - 1];
+                    #[cfg(test)]
+                    probe(RemovalEvent::BeforeOpen, &frame.dir, &name)?;
+                    let child = frame.dir.open_dir_no_mount(&name)?;
+                    #[cfg(test)]
+                    probe(RemovalEvent::Opened, &child, &name)?;
+                    let names = child.prepare_removal_child(&name, &stat)?;
+                    stack.push(Frame {
+                        dir: child,
+                        name,
+                        names,
+                    });
+                } else {
+                    #[cfg(test)]
+                    probe(RemovalEvent::BeforeUnlink, &frame.dir, &name)?;
+                    // Unlink the link itself, including hard links and fifos;
+                    // never open it for writing or follow a symlink.
+                    unlinkat(
+                        &frame.dir.file,
+                        name.as_os_str(),
+                        UnlinkatFlags::NoRemoveDir,
+                    )
+                    .map_err(|e| error(&name, e))?;
+                }
+            } else {
+                let finished = stack
+                    .pop()
+                    .ok_or_else(|| io::Error::other("missing removal frame"))?;
+                if let Some(parent) = stack.last() {
+                    #[cfg(test)]
+                    probe(RemovalEvent::BeforeUnlink, &parent.dir, &finished.name)?;
+                    // This name removal has the same empty-substitute race as
+                    // remove_empty_child (residual 3). ENOTEMPTY stops it.
+                    unlinkat(
+                        &parent.dir.file,
+                        finished.name.as_os_str(),
+                        UnlinkatFlags::RemoveDir,
+                    )
+                    .map_err(|e| error(&finished.name, e))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn prepare_removal_child(
+        &self,
+        name: &OsStr,
+        classified: &nix::sys::stat::FileStat,
+    ) -> Result<Vec<OsString>> {
+        let held = fstat(&self.file).map_err(io::Error::from)?;
+        if classified.st_dev != held.st_dev || classified.st_ino != held.st_ino {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("directory entry identity changed: {name:?}"),
+            )
+            .into());
+        }
+        if held.st_mode & 0o300 != 0o300 {
+            // Never repair by name. An unreadable child fails at open;
+            // an opened 0555 child can be emptied.
+            fchmod(&self.file, Mode::S_IRWXU).map_err(io::Error::from)?;
+        }
+        self.list()
+    }
+
+    /// Check the exact child, observe its empty listing, then remove an empty
+    /// entry at that name. The unlink is not identity-conditional: a substitute
+    /// that is empty at the syscall can be removed (residual 3).
+    pub fn remove_empty_child(&self, name: impl AsRef<OsStr>, child: &Self) -> Result<()> {
+        self.remove_empty_child_with(
+            name.as_ref(),
+            child,
+            #[cfg(test)]
+            || {},
+        )
+    }
+
+    fn remove_empty_child_with(
+        &self,
+        name: &OsStr,
+        child: &Self,
+        #[cfg(test)] before_unlink: impl FnOnce(),
+    ) -> Result<()> {
+        self.check_child_dir(name, child)?;
+        if !child.list()?.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::DirectoryNotEmpty,
+                format!("directory is not empty: {name:?}"),
+            )
+            .into());
+        }
+        #[cfg(test)]
+        before_unlink();
+        unlinkat(&self.file, name, UnlinkatFlags::RemoveDir).map_err(|e| error(name, e))?;
+        Ok(())
     }
 
     pub fn ensure_dir(&self, name: impl AsRef<OsStr>) -> Result<Self> {
@@ -655,5 +1028,946 @@ mod publication_tests {
         )
         .unwrap();
         panic!("crash injection did not exit");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{MetadataExt, symlink};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn workspace_claim_is_exclusive_private_empty_and_checked() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = ConfinedDir::open(root.path()).unwrap();
+        let child = parent.claim_dir_private("task").unwrap();
+        parent.check_child_dir("task", &child).unwrap();
+        let stat = fstat(&child.file).unwrap();
+        assert_eq!(stat.st_uid, nix::unistd::geteuid().as_raw());
+        assert_eq!(stat.st_mode & 0o7777, 0o700);
+        assert_eq!(stat.st_dev, fstat(&parent.file).unwrap().st_dev);
+        assert!(child.list().unwrap().is_empty());
+        let before = snapshot(&root.path().join("task"));
+        assert!(parent.claim_dir_private("task").is_err());
+        assert_eq!(snapshot(&root.path().join("task")), before);
+        parent.remove_empty_child("task", &child).unwrap();
+        assert!(parent.list().unwrap().is_empty());
+        for name in ["", ".", "..", "a/b", "a\0b"] {
+            assert!(matches!(
+                parent.claim_dir_private(name),
+                Err(ConfinedError::InvalidName(_))
+            ));
+            assert!(matches!(
+                parent.open_dir_no_mount(name),
+                Err(ConfinedError::InvalidName(_))
+            ));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn workspace_claim_checks_identity_before_observations_too() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("sentinel"), b"untouched").unwrap();
+        let before = snapshot(&outside.path().join("sentinel"));
+        let parent = ConfinedDir::open(root.path()).unwrap();
+        let mut observed = false;
+        let result = parent.claim_dir_private_with(
+            OsStr::new("task"),
+            || {},
+            || {
+                observed = true;
+            },
+            || {
+                std::fs::rename(root.path().join("task"), root.path().join("saved")).unwrap();
+            },
+        );
+        assert!(result.is_err());
+        assert!(
+            !observed,
+            "a failed initial identity check must stop before the observations"
+        );
+        assert!(root.path().join("saved").is_dir());
+        assert_eq!(snapshot(&outside.path().join("sentinel")), before);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn workspace_claim_observes_substitute_without_claiming_mkdir_origin() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = ConfinedDir::open(root.path()).unwrap();
+        let child = parent
+            .claim_dir_private_with(
+                OsStr::new("task"),
+                || {
+                    std::fs::rename(root.path().join("task"), root.path().join("saved")).unwrap();
+                    parent.create_dir("task").unwrap();
+                },
+                || {},
+                || {},
+            )
+            .unwrap();
+        parent.check_child_dir("task", &child).unwrap();
+        assert!(parent.check_child_dir("saved", &child).is_err());
+        assert!(root.path().join("saved").is_dir());
+        eprintln!("WV1 residual 1: observed same-mode substitute claimed, origin unproven");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn workspace_claim_refuses_unsuitable_replacements_without_disposal() {
+        use std::os::unix::fs::PermissionsExt;
+        for kind in ["mode", "contents", "file", "link"] {
+            let root = tempfile::tempdir().unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            std::fs::write(outside.path().join("sentinel"), b"untouched").unwrap();
+            let before = (
+                snapshot(outside.path()),
+                snapshot(&outside.path().join("sentinel")),
+            );
+            let parent = ConfinedDir::open(root.path()).unwrap();
+            let mut replacement = None;
+            let result = parent.claim_dir_private_with(
+                OsStr::new("task"),
+                || {
+                    std::fs::rename(root.path().join("task"), root.path().join("saved")).unwrap();
+                    match kind {
+                        "link" => symlink(outside.path(), root.path().join("task")).unwrap(),
+                        "file" => std::fs::write(root.path().join("task"), b"replacement").unwrap(),
+                        _ => {
+                            parent.create_dir("task").unwrap();
+                            if kind == "mode" {
+                                std::fs::set_permissions(
+                                    root.path().join("task"),
+                                    std::fs::Permissions::from_mode(0o755),
+                                )
+                                .unwrap();
+                            } else {
+                                std::fs::write(root.path().join("task/file"), b"replacement")
+                                    .unwrap();
+                            }
+                        }
+                    }
+                    replacement = Some(snapshot(&root.path().join("task")));
+                },
+                || {},
+                || {},
+            );
+            assert!(result.is_err(), "{kind}");
+            assert_eq!(snapshot(&root.path().join("task")), replacement.unwrap());
+            assert_eq!(
+                (
+                    snapshot(outside.path()),
+                    snapshot(&outside.path().join("sentinel"))
+                ),
+                before
+            );
+            assert!(root.path().join("saved").is_dir());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn workspace_claim_rechecks_after_observations_and_rejects_foreign_stat() {
+        for replace in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let parent = ConfinedDir::open(root.path()).unwrap();
+            let result = parent.claim_dir_private_with(
+                OsStr::new("task"),
+                || {},
+                || {
+                    std::fs::rename(root.path().join("task"), root.path().join("saved")).unwrap();
+                    if replace {
+                        parent.create_dir("task").unwrap();
+                    }
+                },
+                || {},
+            );
+            assert!(result.is_err());
+            assert!(root.path().join("saved").is_dir());
+        }
+        let root = tempfile::tempdir().unwrap();
+        let parent = ConfinedDir::open(root.path()).unwrap();
+        let child = parent.create_dir("task").unwrap();
+        let parent_stat = fstat(&parent.file).unwrap();
+        let stat = fstat(&child.file).unwrap();
+        let mut foreign = stat;
+        foreign.st_uid = stat.st_uid.wrapping_add(1);
+        assert!(validate_claim_stat(OsStr::new("task"), &parent_stat, &foreign).is_err());
+        foreign = stat;
+        foreign.st_dev = stat.st_dev.wrapping_add(1);
+        assert!(validate_claim_stat(OsStr::new("task"), &parent_stat, &foreign).is_err());
+        eprintln!("WV3 injected foreign uid and device; native foreign owner not attempted");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn workspace_no_mount_open_fails_closed_for_every_error() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = ConfinedDir::open(root.path()).unwrap();
+        parent.create_dir("task").unwrap();
+        let before = snapshot(&root.path().join("task"));
+        for errno in [
+            nix::errno::Errno::EXDEV,
+            nix::errno::Errno::ENOSYS,
+            nix::errno::Errno::EINVAL,
+            nix::errno::Errno::EACCES,
+        ] {
+            assert!(
+                matches!(parent.open_dir_no_mount_with(OsStr::new("task"), Some(errno)),
+                Err(ConfinedError::Io(e)) if e.raw_os_error() == Some(errno as i32))
+            );
+        }
+        assert_eq!(snapshot(&root.path().join("task")), before);
+        parent.open_dir_no_mount("task").unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn workspace_contents_remove_links_fifo_and_read_only_child() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let sentinel = outside.path().join("sentinel");
+        std::fs::write(&sentinel, b"outside").unwrap();
+        let parent = ConfinedDir::open(root.path()).unwrap();
+        let child = parent.claim_dir_private("task").unwrap();
+        symlink(outside.path(), root.path().join("task/link")).unwrap();
+        std::fs::hard_link(&sentinel, root.path().join("task/hard")).unwrap();
+        nix::unistd::mkfifo(&root.path().join("task/fifo"), Mode::S_IRUSR).unwrap();
+        child
+            .create_dir("readonly")
+            .unwrap()
+            .create_file("file")
+            .unwrap();
+        std::fs::set_permissions(
+            root.path().join("task/readonly"),
+            std::fs::Permissions::from_mode(0o555),
+        )
+        .unwrap();
+        let before = snapshot(&sentinel);
+        let link_count = std::fs::metadata(&sentinel).unwrap().nlink();
+        let outside_before = snapshot(outside.path());
+        child.remove_contents().unwrap();
+        assert!(child.list().unwrap().is_empty());
+        parent.check_child_dir("task", &child).unwrap();
+        let after = snapshot(&sentinel);
+        assert_eq!(after.0, before.0);
+        assert_eq!(after.1[2], before.1[2]);
+        assert_ne!(&after.1[6..], &before.1[6..]);
+        assert_eq!(
+            std::fs::metadata(&sentinel).unwrap().nlink(),
+            link_count - 1
+        );
+        assert_eq!(snapshot(outside.path()), outside_before);
+        eprintln!(
+            "WV12 only hard-linked sentinel nlink and ctime changed; bytes and mode preserved"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn workspace_empty_removal_refuses_nonempty_and_reports_substitution_residual() {
+        for nonempty in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let parent = ConfinedDir::open(root.path()).unwrap();
+            let child = parent.claim_dir_private("task").unwrap();
+            let result = parent.remove_empty_child_with(OsStr::new("task"), &child, || {
+                std::fs::rename(root.path().join("task"), root.path().join("saved")).unwrap();
+                parent.create_dir("task").unwrap();
+                if nonempty {
+                    std::fs::write(root.path().join("task/keep"), b"keep").unwrap();
+                }
+            });
+            if nonempty {
+                assert!(result.is_err());
+                assert_eq!(
+                    std::fs::read(root.path().join("task/keep")).unwrap(),
+                    b"keep"
+                );
+            } else {
+                result.unwrap();
+                assert!(!root.path().join("task").exists());
+                eprintln!("WV14 residual 3: empty substitute removed, held inode remains at saved");
+            }
+            assert!(root.path().join("saved").is_dir());
+        }
+        let root = tempfile::tempdir().unwrap();
+        let parent = ConfinedDir::open(root.path()).unwrap();
+        let child = parent.claim_dir_private("task").unwrap();
+        child.create_file("keep").unwrap();
+        let before = snapshot(&root.path().join("task"));
+        assert!(parent.remove_empty_child("task", &child).is_err());
+        assert_eq!(snapshot(&root.path().join("task")), before);
+        assert!(parent.remove_empty_child("other", &child).is_err());
+    }
+
+    #[test]
+    fn workspace_contents_refuses_mismatched_child_identity_without_changing_it() {
+        let root = tempfile::tempdir().unwrap();
+        let sentinel = root.path().join("sentinel");
+        std::fs::write(&sentinel, b"keep").unwrap();
+        let child = ConfinedDir::open(root.path()).unwrap();
+
+        let mut other_device = fstat(&child.file).unwrap();
+        other_device.st_dev ^= 1;
+        let mut other_inode = fstat(&child.file).unwrap();
+        other_inode.st_ino ^= 1;
+        for classified in [other_device, other_inode] {
+            fchmod(&child.file, Mode::from_bits_truncate(0o555)).unwrap();
+            let result = child.prepare_removal_child(OsStr::new("child"), &classified);
+            let mode = fstat(&child.file).unwrap().st_mode & 0o7777;
+            let bytes = std::fs::read(&sentinel).unwrap();
+            // Restore write access for TempDir cleanup before asserting.
+            fchmod(&child.file, Mode::S_IRWXU).unwrap();
+
+            assert!(matches!(
+                result,
+                Err(ConfinedError::Io(e)) if e.kind() == io::ErrorKind::InvalidData
+            ));
+            assert_eq!(mode, 0o555);
+            assert_eq!(bytes, b"keep");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn workspace_contents_bound_and_injected_failure_stop_without_reopening() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = ConfinedDir::open(root.path()).unwrap();
+        let child = parent.claim_dir_private("task").unwrap();
+        child
+            .create_dir("a")
+            .unwrap()
+            .create_dir("b")
+            .unwrap()
+            .create_file("keep")
+            .unwrap();
+        assert!(child.remove_contents_with(2, |_, _, _| Ok(())).is_err());
+        assert!(root.path().join("task/a/b/keep").exists());
+        let mut calls = 0;
+        assert!(
+            child
+                .remove_contents_with(64, |event, _, _| {
+                    if event == RemovalEvent::BeforeOpen {
+                        calls += 1;
+                        return Err(
+                            io::Error::from_raw_os_error(nix::errno::Errno::EXDEV as i32).into(),
+                        );
+                    }
+                    Ok(())
+                })
+                .is_err()
+        );
+        assert_eq!(calls, 1);
+        assert!(root.path().join("task/a/b/keep").exists());
+        child.remove_contents().unwrap();
+        assert!(child.list().unwrap().is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn workspace_contents_hold_moved_descendant_and_preserve_independent_sentinel() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("sentinel"), b"untouched").unwrap();
+        let before = snapshot(&outside.path().join("sentinel"));
+        let parent = ConfinedDir::open(root.path()).unwrap();
+        let child = parent.claim_dir_private("task").unwrap();
+        child
+            .create_dir("a")
+            .unwrap()
+            .create_file("removed")
+            .unwrap();
+        let mut moved = false;
+        let result = child.remove_contents_with(64, |event, _, name| {
+            if event == RemovalEvent::Opened && name == "a" && !moved {
+                std::fs::rename(root.path().join("task/a"), outside.path().join("moved")).unwrap();
+                moved = true;
+            }
+            Ok(())
+        });
+        assert!(result.is_err()); // name loss stops the later unlink
+        assert!(moved);
+        assert!(
+            std::fs::read_dir(outside.path().join("moved"))
+                .unwrap()
+                .next()
+                .is_none()
+        );
+        assert_eq!(snapshot(&outside.path().join("sentinel")), before);
+        eprintln!(
+            "WV25 residual 4: held descendant emptied after move outside; independent sentinel unchanged"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires a private synthetic bind-mount fixture in a user/mount namespace"]
+    fn workspace_native_bind_mounts_are_refused_before_descent() {
+        let root =
+            std::env::var_os("ORCH_TEST_CONFINED_MOUNT_ROOT").expect("synthetic fixture root");
+        let parent = ConfinedDir::open(Path::new(&root)).unwrap();
+        let outside = Path::new(&root).join("source/sentinel");
+        let before = snapshot(&outside);
+        for name in ["mounted", ".orchestry", "workspaces", ".git", "admin"] {
+            // Native bind mounts retain the same device; a dev-only check
+            // would accept all five and is not WO7's mechanism.
+            let child = parent.open_dir(name).unwrap();
+            assert_eq!(
+                fstat(&child.file).unwrap().st_dev,
+                fstat(&parent.file).unwrap().st_dev
+            );
+            assert!(
+                matches!(parent.open_dir_no_mount(name), Err(ConfinedError::Io(e))
+                if e.raw_os_error() == Some(nix::errno::Errno::EXDEV as i32))
+            );
+        }
+        assert!(parent.remove_contents().is_err());
+        assert_eq!(snapshot(&outside), before);
+        eprintln!(
+            "WV20 native same-device bind mounts refused, including prefix and administrative entries; sentinel unchanged"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn workspace_unreadable_child_is_not_repaired_by_name() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let parent = ConfinedDir::open(root.path()).unwrap();
+        let child = parent.claim_dir_private("task").unwrap();
+        child
+            .create_dir("unreadable")
+            .unwrap()
+            .create_file("keep")
+            .unwrap();
+        let path = root.path().join("task/unreadable");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let before = snapshot(&path);
+        let result = child.remove_contents();
+        let after = snapshot(&path);
+        // Restore the fixture for TempDir, after observing the operation.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            matches!(result, Err(ConfinedError::Io(e)) if e.kind() == io::ErrorKind::PermissionDenied)
+        );
+        assert_eq!(after, before);
+        assert!(path.join("keep").exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn workspace_removal_judges_a_swap_after_listing_without_following_links() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("sentinel"), b"outside").unwrap();
+        let before = (
+            snapshot(outside.path()),
+            snapshot(&outside.path().join("sentinel")),
+        );
+        let parent = ConfinedDir::open(root.path()).unwrap();
+        let child = parent.claim_dir_private("task").unwrap();
+        child
+            .create_dir("swap")
+            .unwrap()
+            .create_file("keep")
+            .unwrap();
+        let result = child.remove_contents_with(64, |event, _, name| {
+            if event == RemovalEvent::BeforeOpen && name == "swap" {
+                std::fs::rename(root.path().join("task/swap"), root.path().join("saved")).unwrap();
+                symlink(outside.path(), root.path().join("task/swap")).unwrap();
+            }
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert!(root.path().join("saved/keep").exists());
+        assert!(
+            std::fs::symlink_metadata(root.path().join("task/swap"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            (
+                snapshot(outside.path()),
+                snapshot(&outside.path().join("sentinel"))
+            ),
+            before
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn workspace_removal_reports_partial_failure_and_stops_at_first_error() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("sentinel"), b"outside").unwrap();
+        let before = snapshot(&outside.path().join("sentinel"));
+        let parent = ConfinedDir::open(root.path()).unwrap();
+        let child = parent.claim_dir_private("task").unwrap();
+        for name in ["a", "b", "c"] {
+            child.create_file(name).unwrap();
+        }
+        let result = child.remove_contents_with(64, |event, _, name| {
+            if event == RemovalEvent::BeforeUnlink && name == "b" {
+                return Err(io::Error::from_raw_os_error(nix::errno::Errno::EIO as i32).into());
+            }
+            Ok(())
+        });
+        assert!(
+            matches!(result, Err(ConfinedError::Io(e)) if e.raw_os_error() == Some(nix::errno::Errno::EIO as i32))
+        );
+        // list is sorted, and this iterative traversal consumes its last name.
+        assert!(!root.path().join("task/c").exists());
+        assert!(root.path().join("task/b").exists());
+        assert!(root.path().join("task/a").exists());
+        assert_eq!(snapshot(&outside.path().join("sentinel")), before);
+        eprintln!(
+            "WV16 helper stops after partial contents removal; no workspace phase is run here"
+        );
+    }
+
+    // These tests catch descriptor reopening, identity-check bypasses, chmod of
+    // a replacement, and deletion on an uncertain creation result.
+    #[test]
+    fn borrowed_file_check_retains_the_handed_off_descriptor() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = ConfinedDir::open(root.path()).unwrap();
+        let child = parent.create_dir("Task").unwrap().into_file();
+        let fd = child.as_raw_fd();
+        parent.check_child_file("Task", &child).unwrap();
+        assert_eq!(child.as_raw_fd(), fd);
+        for name in ["task", "missing"] {
+            assert!(matches!(parent.check_child_file(name, &child),
+                Err(ConfinedError::Io(e)) if e.kind() == io::ErrorKind::NotFound));
+        }
+        for name in ["", ".", "..", "a/b", "a\0b"] {
+            assert!(matches!(
+                parent.check_child_file(name, &child),
+                Err(ConfinedError::InvalidName(_))
+            ));
+        }
+        std::fs::rename(root.path().join("Task"), root.path().join("saved")).unwrap();
+        assert!(matches!(parent.check_child_file("Task", &child),
+            Err(ConfinedError::Io(e)) if e.kind() == io::ErrorKind::NotFound));
+        let replacement = parent.create_dir("Task").unwrap().into_file();
+        assert!(matches!(parent.check_child_file("Task", &child),
+            Err(ConfinedError::Io(e)) if e.kind() == io::ErrorKind::InvalidData));
+        parent.check_child_file("Task", &replacement).unwrap();
+        parent.check_child_file("saved", &child).unwrap();
+        std::fs::remove_dir(root.path().join("Task")).unwrap();
+        std::fs::write(root.path().join("Task"), b"file").unwrap();
+        assert!(matches!(
+            parent.check_child_file("Task", &child),
+            Err(ConfinedError::WrongType(_))
+        ));
+        let regular = File::open(root.path().join("Task")).unwrap();
+        assert!(matches!(parent.check_child_file("saved", &regular),
+            Err(ConfinedError::Io(e)) if e.kind() == io::ErrorKind::InvalidData));
+        std::fs::remove_file(root.path().join("Task")).unwrap();
+        symlink(root.path().join("saved"), root.path().join("Task")).unwrap();
+        assert!(matches!(
+            parent.check_child_file("Task", &child),
+            Err(ConfinedError::Symlink(_))
+        ));
+    }
+
+    // Snapshot after fixture setup and before the operation under test; reading
+    // contents may change atime, so it is deliberately excluded.
+    fn snapshot(path: &Path) -> (Vec<u8>, [u64; 8]) {
+        let m = std::fs::metadata(path).unwrap();
+        let bytes = if m.is_file() {
+            std::fs::read(path).unwrap()
+        } else {
+            Vec::new()
+        };
+        eprintln!(
+            "snapshot {path:?}: bytes={bytes:?}, dev={}, ino={}, mode={:o}, size={}, mtime={}.{}, ctime={}.{}",
+            m.dev(),
+            m.ino(),
+            m.mode(),
+            m.len(),
+            m.mtime(),
+            m.mtime_nsec(),
+            m.ctime(),
+            m.ctime_nsec()
+        );
+        (
+            bytes,
+            [
+                m.dev(),
+                m.ino(),
+                u64::from(m.mode()),
+                m.len(),
+                m.mtime() as u64,
+                m.mtime_nsec() as u64,
+                m.ctime() as u64,
+                m.ctime_nsec() as u64,
+            ],
+        )
+    }
+
+    #[test]
+    fn private_creation_is_exclusive_and_hands_off_a_checked_file() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = ConfinedDir::open(root.path()).unwrap();
+        let child = parent.create_dir_private("task").unwrap().into_file();
+        assert_eq!(child.metadata().unwrap().mode() & 0o7777, 0o700);
+        parent.check_child_file("task", &child).unwrap();
+        let before = snapshot(&root.path().join("task"));
+        assert!(matches!(parent.create_dir_private("task"),
+            Err(ConfinedError::Io(e)) if e.kind() == io::ErrorKind::AlreadyExists));
+        assert_eq!(snapshot(&root.path().join("task")), before);
+        for name in ["", ".", "..", "a/b", "a\0b"] {
+            assert!(matches!(
+                parent.create_dir_private(name),
+                Err(ConfinedError::InvalidName(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn private_creation_preserves_exclusive_errors_for_links_and_files() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let canary = outside.path().join("canary");
+        std::fs::write(&canary, b"untouched").unwrap();
+        std::fs::write(root.path().join("file"), b"existing").unwrap();
+        symlink(outside.path(), root.path().join("link")).unwrap();
+        let parent = ConfinedDir::open(root.path()).unwrap();
+        let before = (
+            snapshot(outside.path()),
+            snapshot(&canary),
+            snapshot(&root.path().join("file")),
+        );
+        for name in ["link", "file"] {
+            assert!(matches!(parent.create_dir_private(name),
+                Err(ConfinedError::Io(e)) if e.kind() == io::ErrorKind::AlreadyExists));
+        }
+        assert_eq!(
+            (
+                snapshot(outside.path()),
+                snapshot(&canary),
+                snapshot(&root.path().join("file"))
+            ),
+            before
+        );
+        assert!(
+            std::fs::symlink_metadata(root.path().join("link"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    #[test]
+    fn private_creation_refuses_restricted_permissions_without_repair() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let parent = ConfinedDir::open(root.path()).unwrap();
+        let mut before = None;
+        let result = parent.create_dir_private_with(
+            OsStr::new("task"),
+            || {
+                // Synthetic resulting mode, without changing the process-wide umask.
+                std::fs::set_permissions(
+                    root.path().join("task"),
+                    std::fs::Permissions::from_mode(0o500),
+                )
+                .unwrap();
+                before = Some(snapshot(&root.path().join("task")));
+            },
+            || {},
+        );
+        assert!(
+            matches!(result, Err(ConfinedError::Io(e)) if e.kind() == io::ErrorKind::PermissionDenied)
+        );
+        assert_eq!(snapshot(&root.path().join("task")), before.unwrap());
+    }
+
+    #[test]
+    fn private_creation_refuses_replacements_without_mutation() {
+        use std::os::unix::fs::PermissionsExt;
+        for replacement in ["link", "file", "directory"] {
+            let root = tempfile::tempdir().unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            let canary = outside.path().join("canary");
+            std::fs::write(&canary, b"outside canary").unwrap();
+            let parent = ConfinedDir::open(root.path()).unwrap();
+            let mut before = None;
+            let result = parent.create_dir_private_with(
+                OsStr::new("task"),
+                || {
+                    std::fs::rename(root.path().join("task"), root.path().join("saved")).unwrap();
+                    match replacement {
+                        "link" => symlink(outside.path(), root.path().join("task")).unwrap(),
+                        "file" => std::fs::write(root.path().join("task"), b"replacement").unwrap(),
+                        _ => {
+                            std::fs::create_dir(root.path().join("task")).unwrap();
+                            std::fs::set_permissions(
+                                root.path().join("task"),
+                                std::fs::Permissions::from_mode(0o755),
+                            )
+                            .unwrap();
+                        }
+                    }
+                    before = Some((
+                        snapshot(outside.path()),
+                        snapshot(&canary),
+                        snapshot(&root.path().join("task")),
+                    ));
+                },
+                || {},
+            );
+            assert!(match replacement {
+                "link" => matches!(result, Err(ConfinedError::Symlink(_))),
+                "file" => matches!(result, Err(ConfinedError::WrongType(_))),
+                _ =>
+                    matches!(result, Err(ConfinedError::Io(e)) if e.kind() == io::ErrorKind::PermissionDenied),
+            });
+            let before = before.unwrap();
+            assert_eq!(
+                (
+                    snapshot(outside.path()),
+                    snapshot(&canary),
+                    snapshot(&root.path().join("task"))
+                ),
+                before
+            );
+            assert!(root.path().join("saved").is_dir());
+        }
+    }
+
+    #[test]
+    fn private_creation_refuses_entry_loss_and_identity_change_after_open() {
+        for replace in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let parent = ConfinedDir::open(root.path()).unwrap();
+            let mut before = None;
+            let result = parent.create_dir_private_with(
+                OsStr::new("task"),
+                || {},
+                || {
+                    std::fs::rename(root.path().join("task"), root.path().join("saved")).unwrap();
+                    if replace {
+                        std::fs::create_dir(root.path().join("task")).unwrap();
+                        before = Some(snapshot(&root.path().join("task")));
+                    }
+                },
+            );
+            assert!(matches!(result, Err(ConfinedError::Io(e)) if e.kind() ==
+                if replace { io::ErrorKind::InvalidData } else { io::ErrorKind::NotFound }));
+            assert!(root.path().join("saved").is_dir());
+            if let Some(before) = before {
+                assert_eq!(snapshot(&root.path().join("task")), before);
+            }
+        }
+    }
+
+    #[test]
+    fn private_creation_does_not_claim_mkdir_provenance() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = ConfinedDir::open(root.path()).unwrap();
+        // A private replacement before open is indistinguishable from the
+        // mkdir result. Success proves current identity only, never ownership.
+        let child = parent
+            .create_dir_private_with(
+                OsStr::new("task"),
+                || {
+                    std::fs::rename(root.path().join("task"), root.path().join("saved")).unwrap();
+                    parent.create_dir("task").unwrap();
+                },
+                || {},
+            )
+            .unwrap();
+        parent.check_child_dir("task", &child).unwrap();
+        assert!(matches!(parent.check_child_dir("saved", &child),
+            Err(ConfinedError::Io(e)) if e.kind() == io::ErrorKind::InvalidData));
+        assert!(root.path().join("saved").is_dir());
+    }
+
+    #[test]
+    fn exact_child_check_accepts_only_the_opened_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = ConfinedDir::open(root.path()).unwrap();
+        let child = parent.create_dir("task").unwrap();
+        parent.check_child_dir("task", &child).unwrap();
+        let other = parent.create_dir("other").unwrap();
+        assert!(matches!(
+            parent.check_child_dir("task", &other),
+            Err(ConfinedError::Io(e)) if e.kind() == io::ErrorKind::InvalidData
+        ));
+        assert!(matches!(
+            parent.check_child_dir("task", &parent),
+            Err(ConfinedError::Io(e)) if e.kind() == io::ErrorKind::InvalidData
+        ));
+    }
+
+    #[test]
+    fn exact_child_check_refuses_absent_and_wrong_spelling() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = ConfinedDir::open(root.path()).unwrap();
+        let child = parent.create_dir("Task").unwrap();
+        for name in ["task", "absent"] {
+            assert!(matches!(
+                parent.check_child_dir(name, &child),
+                Err(ConfinedError::Io(e)) if e.kind() == io::ErrorKind::NotFound
+            ));
+        }
+        assert_eq!(parent.list().unwrap(), [OsString::from("Task")]);
+    }
+
+    #[test]
+    fn exact_child_check_compares_non_utf8_names_without_conversion() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = ConfinedDir::open(root.path()).unwrap();
+        let name = OsStr::from_bytes(b"task_\xff");
+        let child = parent.create_dir(name).unwrap();
+        parent.check_child_dir(name, &child).unwrap();
+        assert!(matches!(
+            parent.check_child_dir("task_�", &child),
+            Err(ConfinedError::Io(e)) if e.kind() == io::ErrorKind::NotFound
+        ));
+    }
+
+    #[test]
+    fn exact_child_check_refuses_replacement_and_name_loss() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = ConfinedDir::open(root.path()).unwrap();
+        let child = parent.create_dir("task").unwrap();
+        std::fs::rename(root.path().join("task"), root.path().join("saved")).unwrap();
+        assert!(matches!(
+            parent.check_child_dir("task", &child),
+            Err(ConfinedError::Io(e)) if e.kind() == io::ErrorKind::NotFound
+        ));
+        let replacement = parent.create_dir("task").unwrap();
+        assert!(matches!(
+            parent.check_child_dir("task", &child),
+            Err(ConfinedError::Io(e)) if e.kind() == io::ErrorKind::InvalidData
+        ));
+        parent.check_child_dir("task", &replacement).unwrap();
+        parent.check_child_dir("saved", &child).unwrap();
+    }
+
+    #[test]
+    fn exact_child_check_refuses_links_and_non_directories_without_changing_canary() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let canary = outside.path().join("canary");
+        std::fs::write(&canary, b"untouched").unwrap();
+        let before = std::fs::metadata(&canary).unwrap();
+        let parent = ConfinedDir::open(root.path()).unwrap();
+        let child = parent.create_dir("task").unwrap();
+        std::fs::rename(root.path().join("task"), root.path().join("saved")).unwrap();
+        symlink(outside.path(), root.path().join("task")).unwrap();
+        assert!(matches!(
+            parent.check_child_dir("task", &child),
+            Err(ConfinedError::Symlink(_))
+        ));
+        assert!(matches!(
+            parent.open_dir("task"),
+            Err(ConfinedError::Symlink(_))
+        ));
+        std::fs::remove_file(root.path().join("task")).unwrap();
+        std::fs::write(root.path().join("task"), b"file").unwrap();
+        assert!(matches!(
+            parent.check_child_dir("task", &child),
+            Err(ConfinedError::WrongType(_))
+        ));
+        let after = std::fs::metadata(&canary).unwrap();
+        assert_eq!(
+            (
+                before.dev(),
+                before.ino(),
+                before.mode(),
+                before.len(),
+                before.mtime(),
+                before.mtime_nsec(),
+                before.ctime(),
+                before.ctime_nsec()
+            ),
+            (
+                after.dev(),
+                after.ino(),
+                after.mode(),
+                after.len(),
+                after.mtime(),
+                after.mtime_nsec(),
+                after.ctime(),
+                after.ctime_nsec()
+            )
+        );
+        assert_eq!(std::fs::read(canary).unwrap(), b"untouched");
+    }
+
+    #[test]
+    fn exact_child_check_rejects_non_components() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = ConfinedDir::open(root.path()).unwrap();
+        for name in ["", ".", "..", "a/b", "a\0b", "/task"] {
+            assert!(matches!(
+                parent.check_child_dir(name, &parent),
+                Err(ConfinedError::InvalidName(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn exact_child_check_uses_the_held_parent_after_rename() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("parent");
+        std::fs::create_dir(&path).unwrap();
+        let parent = ConfinedDir::open(&path).unwrap();
+        let child = parent.create_dir("task").unwrap();
+        std::fs::rename(&path, root.path().join("moved")).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        std::fs::create_dir(path.join("task")).unwrap();
+        parent.check_child_dir("task", &child).unwrap();
+        assert!(matches!(
+            ConfinedDir::open(&path)
+                .unwrap()
+                .check_child_dir("task", &child),
+            Err(ConfinedError::Io(e)) if e.kind() == io::ErrorKind::InvalidData
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn owned_directory_handoff_retains_identity_and_closes_on_drop() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = ConfinedDir::open(root.path()).unwrap();
+        let child = parent.create_dir("task").unwrap();
+        parent.check_child_dir("task", &child).unwrap();
+        let fd = child.as_fd().as_raw_fd();
+        let held = child.into_file();
+        assert_eq!(held.as_raw_fd(), fd);
+        let stat = held.metadata().unwrap();
+        std::fs::rename(root.path().join("task"), root.path().join("saved")).unwrap();
+        std::fs::create_dir(root.path().join("task")).unwrap();
+        drop(parent);
+        let still_held = held.metadata().unwrap();
+        assert_eq!(
+            (stat.dev(), stat.ino()),
+            (still_held.dev(), still_held.ino())
+        );
+        let flags = nix::fcntl::fcntl(&held, nix::fcntl::FcntlArg::F_GETFD).unwrap();
+        assert!(
+            nix::fcntl::FdFlag::from_bits_truncate(flags).contains(nix::fcntl::FdFlag::FD_CLOEXEC)
+        );
+        // A separate open description cannot take this fixture-local lock
+        // until the transferred descriptor closes. No process-table probe or
+        // raw descriptor operation is needed to observe its lifetime.
+        held.try_lock().unwrap();
+        let probe = File::open(root.path().join("saved")).unwrap();
+        assert!(matches!(
+            probe.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(held);
+        probe.try_lock().unwrap();
     }
 }
