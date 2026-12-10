@@ -179,6 +179,13 @@ impl ExitOutcome {
     pub fn success(&self) -> bool {
         self.code == Some(0)
     }
+
+    /// Whether this says how the child ended: an exit code or a terminating
+    /// signal. An outcome with neither (a failed reap, an abandoned notifier)
+    /// is not evidence that the child exited.
+    pub fn is_affirmed(&self) -> bool {
+        self.code.is_some() || self.signal.is_some()
+    }
 }
 
 /// Resolves once the child exits.
@@ -189,6 +196,133 @@ impl ExitOutcome {
 #[derive(Debug, Clone)]
 pub struct ExitSignal {
     rx: tokio::sync::watch::Receiver<Option<ExitOutcome>>,
+    /// Present only when the child's owner serves signal requests; see
+    /// [`ExitSignal::owned_channel`].
+    owner: Option<tokio::sync::mpsc::UnboundedSender<SignalRequest>>,
+}
+
+/// What is known of a child's exit, read without waiting. It is a snapshot: a
+/// `Pending` child may exit the instant after it is read, so it is never
+/// authority to signal. Only [`ExitSignal::signal_group`] may do that.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitState {
+    /// No outcome yet, and the reaper is still there to publish one.
+    Pending,
+    /// The reaper published an outcome. It may still be unaffirmed
+    /// ([`ExitOutcome::is_affirmed`]).
+    Published(ExitOutcome),
+    /// The notifier is gone and published nothing: the exit evidence is unknown.
+    Lost,
+}
+
+/// How the owner of a child answered a request to signal its process group.
+///
+/// One rule covers every request that nothing answers: there is no owner, the
+/// owner is gone, or the owner dropped the request unserved. Nothing was
+/// signalled, and the published exit evidence alone decides the answer. An
+/// affirmed outcome ([`ExitOutcome::is_affirmed`]) gives [`GroupSignal::Reaped`].
+/// Anything else (nothing published yet, a notifier dropped without publishing,
+/// or an unaffirmed outcome such as a failed reap) gives [`GroupSignal::Unowned`].
+/// Whether the request was never sent or was sent and dropped makes no
+/// difference to that answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupSignal {
+    /// A signal was sent while the child was unreaped. Either the system
+    /// accepted it for the child's process group (Linux reports success once at
+    /// least one member was signalled), or the group signal failed and, for
+    /// [`Signal::Kill`] only, the owner's own handle killed the child alone.
+    /// Neither case proves that every member of the group was signalled or has
+    /// exited: this answer never settles a stop. See [`ExitSignal::signal_group`].
+    Delivered,
+    /// The owner held the unreaped child but no signal could be sent: the group
+    /// signal was refused and the handle's own kill was refused or not
+    /// applicable (the signal was not a kill).
+    Failed,
+    /// Nothing was signalled because the child was already reaped: the owner
+    /// found its handle already finished, or nothing answered the request (no
+    /// owner, an owner that is gone, or a request dropped unserved) and an
+    /// affirmed exit was published. Nothing is learned about members of the
+    /// group other than the leader, and the leader only through the published
+    /// outcome, not through this answer.
+    Reaped,
+    /// Nothing was signalled and nothing answered: there is no owner, the owner
+    /// is gone or dropped the request unserved, and no affirmed exit has been
+    /// published (none yet, a notifier dropped without publishing, or an
+    /// unaffirmed outcome). Not evidence that the child is gone.
+    Unowned,
+}
+
+/// A request to signal one child's process group, answered by its owner.
+#[derive(Debug)]
+pub struct SignalRequest {
+    signal: Signal,
+    reply: tokio::sync::oneshot::Sender<GroupSignal>,
+}
+
+impl SignalRequest {
+    pub fn signal(&self) -> Signal {
+        self.signal
+    }
+
+    /// Report what the owner did. Dropping the request unanswered sends no
+    /// answer, so the requester reads the published exit evidence instead:
+    /// [`GroupSignal::Reaped`] for an affirmed exit, [`GroupSignal::Unowned`]
+    /// otherwise. Nothing was signalled either way.
+    pub fn answer(self, outcome: GroupSignal) {
+        let _ = self.reply.send(outcome);
+    }
+}
+
+/// The owner's end of an [`ExitSignal::owned_channel`]: the exit notifier and
+/// the signal requests, held together by the one task that owns the unreaped
+/// child, so that publishing the exit and signalling are never separate
+/// observations.
+#[derive(Debug)]
+pub struct ChildOwner {
+    notifier: ExitNotifier,
+    requests: tokio::sync::mpsc::UnboundedReceiver<SignalRequest>,
+}
+
+impl ChildOwner {
+    /// The next request, or `None` once no [`ExitSignal`] can send one.
+    pub async fn next_request(&mut self) -> Option<SignalRequest> {
+        self.requests.recv().await
+    }
+
+    /// Publish the outcome. Later calls are ignored: the first exit wins.
+    pub fn notify(&self, outcome: ExitOutcome) {
+        self.notifier.notify(outcome);
+    }
+}
+
+/// A requested group signal that may not have been answered yet.
+#[derive(Debug)]
+pub struct PendingSignal {
+    answer: PendingAnswer,
+    exit: ExitSignal,
+}
+
+#[derive(Debug)]
+enum PendingAnswer {
+    Sent(tokio::sync::oneshot::Receiver<GroupSignal>),
+    Refused,
+}
+
+impl PendingSignal {
+    /// What the owner did. When nothing answers (no owner, an owner that is
+    /// gone, or a request dropped unserved), nothing was signalled and the
+    /// published exit evidence decides: an affirmed outcome is
+    /// [`GroupSignal::Reaped`], and anything else (none yet, lost, or
+    /// unaffirmed) is [`GroupSignal::Unowned`]. A published outcome that is not
+    /// affirmed is never read as a reap.
+    pub async fn outcome(self) -> GroupSignal {
+        if let PendingAnswer::Sent(answer) = self.answer
+            && let Ok(outcome) = answer.await
+        {
+            return outcome;
+        }
+        self.exit.unserved()
+    }
 }
 
 /// The write half of an [`ExitSignal`], held by whoever reaps the child.
@@ -214,7 +348,24 @@ impl ExitNotifier {
 impl ExitSignal {
     pub fn channel() -> (ExitNotifier, ExitSignal) {
         let (tx, rx) = tokio::sync::watch::channel(None);
-        (ExitNotifier { tx }, ExitSignal { rx })
+        (ExitNotifier { tx }, ExitSignal { rx, owner: None })
+    }
+
+    /// A channel whose owner can also be asked to signal the child's process
+    /// group. The owner is the one task that holds the child and reaps it, so a
+    /// request it serves is addressed to a group whose leader is still unreaped
+    /// and whose id therefore still belongs to it. Whether any member receives
+    /// the signal is the system's answer, not this channel's. Nothing else may
+    /// signal a workspace tool.
+    ///
+    /// The system process managers create one of these for every child they
+    /// spawn, ordinary children included. The channel only makes a request
+    /// possible; nothing in production calls [`ExitSignal::signal_group`] yet.
+    pub fn owned_channel() -> (ChildOwner, ExitSignal) {
+        let (notifier, mut exit) = Self::channel();
+        let (owner, requests) = tokio::sync::mpsc::unbounded_channel();
+        exit.owner = Some(owner);
+        (ChildOwner { notifier, requests }, exit)
     }
 
     /// An already-resolved signal, for fakes and for a child that failed to
@@ -223,7 +374,7 @@ impl ExitSignal {
         // The value is already set, so `wait` returns on the first borrow and
         // never observes the dropped sender.
         let (_tx, rx) = tokio::sync::watch::channel(Some(outcome));
-        ExitSignal { rx }
+        ExitSignal { rx, owner: None }
     }
 
     /// Wait for the exit. Returns immediately once it has happened, however
@@ -248,6 +399,61 @@ impl ExitSignal {
     /// The outcome if the child has already exited.
     pub fn try_get(&self) -> Option<ExitOutcome> {
         *self.rx.borrow()
+    }
+
+    /// The exit evidence as it stands, read synchronously: it never waits, so
+    /// no task budget or scheduling decides it. A closed channel with no outcome
+    /// is [`ExitState::Lost`], never `Pending`.
+    pub fn state(&self) -> ExitState {
+        // Closed first: a notifier that publishes and then drops between the
+        // two reads is seen as published, never as lost.
+        let closed = self.rx.has_changed().is_err();
+        match *self.rx.borrow() {
+            Some(outcome) => ExitState::Published(outcome),
+            None if closed => ExitState::Lost,
+            None => ExitState::Pending,
+        }
+    }
+
+    /// Ask the child's owner to signal its process group. Whether the signal
+    /// is sent is decided by the owner, which alone can know that the child is
+    /// still unreaped; this never signals by pid. Without an owner, when it is
+    /// gone, or when it drops the request unserved, nothing is sent and the
+    /// published exit evidence decides: [`GroupSignal::Reaped`] when an affirmed
+    /// exit was published (an exit signal from [`ExitSignal::resolved`] or
+    /// [`ExitSignal::channel`] with an affirmed outcome included) and
+    /// [`GroupSignal::Unowned`] otherwise (no outcome, a notifier dropped
+    /// without publishing, or an outcome that is not affirmed).
+    ///
+    /// An answer is not a settlement. [`GroupSignal::Delivered`] means a signal
+    /// was sent, not that every member of the group received it or has exited.
+    /// A caller that must know a tool is gone needs two separate facts: an
+    /// affirmed exit of the leader ([`ExitSignal::wait`], or
+    /// [`ExitState::Published`] with [`ExitOutcome::is_affirmed`]) and
+    /// independent proof that the group has no members left. `Delivered`
+    /// establishes neither. `Reaped` does not establish the second, and the
+    /// first only through the published outcome, never through the answer.
+    pub fn signal_group(&self, signal: Signal) -> PendingSignal {
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        let sent = self
+            .owner
+            .as_ref()
+            .is_some_and(|owner| owner.send(SignalRequest { signal, reply }).is_ok());
+        PendingSignal {
+            answer: if sent {
+                PendingAnswer::Sent(answer)
+            } else {
+                PendingAnswer::Refused
+            },
+            exit: self.clone(),
+        }
+    }
+
+    fn unserved(&self) -> GroupSignal {
+        match self.state() {
+            ExitState::Published(outcome) if outcome.is_affirmed() => GroupSignal::Reaped,
+            _ => GroupSignal::Unowned,
+        }
     }
 }
 
@@ -338,6 +544,13 @@ pub trait ProcessManager: Send + Sync {
     ///
     /// Unsupported implementations refuse before creating a child. They must
     /// never obtain support by forwarding to [`ProcessManager::spawn`].
+    ///
+    /// A workspace tool is cancelled and shut down only through
+    /// [`ExitSignal::signal_group`] on the returned child's exit, which the
+    /// task that owns the unreaped child serves. It is never signalled by a
+    /// bare pid or group id, so [`ProcessManager::kill`] is not part of its
+    /// lifecycle. The answer to a request starts a stop and does not settle
+    /// it; see [`ExitSignal::signal_group`].
     fn spawn_workspace_tool(
         &self,
         tool: WorkspaceTool,
@@ -556,6 +769,88 @@ mod tests {
     #[test]
     fn stdin_defaults_to_ignore() {
         assert_eq!(SpawnOptions::default().stdin, StdioMode::Ignore);
+    }
+
+    const EXITED: ExitOutcome = ExitOutcome {
+        code: Some(0),
+        signal: None,
+    };
+
+    #[test]
+    fn exit_state_reads_without_waiting_and_a_lost_notifier_is_never_pending() {
+        let (notifier, exit) = ExitSignal::channel();
+        assert_eq!(exit.state(), ExitState::Pending);
+        // An abandoned notifier, with no outcome ever published, is lost: the
+        // read is synchronous, so no budget or schedule can turn it into
+        // `Pending`.
+        let abandoned = ExitSignal::channel().1;
+        assert_eq!(abandoned.state(), ExitState::Lost);
+        notifier.notify(EXITED);
+        assert_eq!(exit.state(), ExitState::Published(EXITED));
+        // Published and then dropped is published, not lost.
+        let (notifier, exit) = ExitSignal::channel();
+        notifier.notify(EXITED);
+        drop(notifier);
+        assert_eq!(exit.state(), ExitState::Published(EXITED));
+        // An unaffirmed outcome (failed reap) is published but not an exit.
+        let unknown = ExitSignal::resolved(ExitOutcome::default());
+        assert!(matches!(unknown.state(), ExitState::Published(o) if !o.is_affirmed()));
+    }
+
+    #[tokio::test]
+    async fn a_group_signal_without_an_owner_sends_nothing() {
+        // No owner at all, or an owner that is gone without an exit: unowned.
+        let (_notifier, exit) = ExitSignal::channel();
+        assert_eq!(
+            exit.signal_group(Signal::Kill).outcome().await,
+            GroupSignal::Unowned
+        );
+        let (owner, exit) = ExitSignal::owned_channel();
+        drop(owner);
+        assert_eq!(
+            exit.signal_group(Signal::Kill).outcome().await,
+            GroupSignal::Unowned
+        );
+        // A failed reap is published but proves nothing: still not "reaped".
+        let unknown = ExitSignal::resolved(ExitOutcome::default());
+        assert_eq!(
+            unknown.signal_group(Signal::Kill).outcome().await,
+            GroupSignal::Unowned
+        );
+        // An affirmed exit says the child is gone: nothing to signal.
+        assert_eq!(
+            ExitSignal::resolved(EXITED)
+                .signal_group(Signal::Kill)
+                .outcome()
+                .await,
+            GroupSignal::Reaped
+        );
+    }
+
+    #[tokio::test]
+    async fn the_owner_decides_a_request_after_it_was_made() {
+        // The observe/act interval: the request is made while the child looks
+        // unreaped; what happens next is decided by the owner, not by the
+        // requester's earlier read.
+        let (mut owner, exit) = ExitSignal::owned_channel();
+        assert_eq!(exit.state(), ExitState::Pending);
+        let pending = exit.signal_group(Signal::Kill);
+        let request = owner.next_request().await.unwrap();
+        assert_eq!(request.signal(), Signal::Kill);
+        // The child is reaped before the owner serves the request.
+        owner.notify(EXITED);
+        drop(request);
+        drop(owner);
+        assert_eq!(pending.outcome().await, GroupSignal::Reaped);
+        // A served request reports what the owner did.
+        let (mut owner, exit) = ExitSignal::owned_channel();
+        let pending = exit.signal_group(Signal::Kill);
+        owner
+            .next_request()
+            .await
+            .unwrap()
+            .answer(GroupSignal::Delivered);
+        assert_eq!(pending.outcome().await, GroupSignal::Delivered);
     }
 
     // This manager implements only the four legacy methods. In particular,
