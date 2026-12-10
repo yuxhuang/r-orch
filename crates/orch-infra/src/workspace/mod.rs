@@ -6,6 +6,7 @@
 
 mod manager;
 mod merge;
+mod owned_refs;
 
 #[cfg(test)]
 mod test_support;

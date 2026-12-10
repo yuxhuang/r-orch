@@ -67,6 +67,20 @@ pub(crate) fn signal_target(pid: u32) -> Option<i32> {
     }
 }
 
+/// Whether the process group led by `pid` has no member left. Only meaningful
+/// for a group the caller started with `process_group(0)` and whose leader it
+/// has observed to exit: an empty group's id can be reused, so a later call may
+/// name an unrelated group. An id that is not a single process is not "empty".
+pub(crate) fn group_empty(pid: u32) -> bool {
+    let Some(pid) = signal_target(pid) else {
+        return false;
+    };
+    matches!(
+        nix::sys::signal::kill(Pid::from_raw(-pid), None),
+        Err(Errno::ESRCH)
+    )
+}
+
 fn to_nix(signal: Signal) -> nix::sys::signal::Signal {
     use nix::sys::signal::Signal as S;
     match signal {
@@ -1260,6 +1274,46 @@ mod tests {
             .await
             .unwrap();
         assert!(!manager.is_alive(pid));
+    }
+
+    #[tokio::test]
+    async fn group_is_empty_only_after_its_last_member_is_gone() {
+        assert!(!group_empty(0));
+        assert!(!group_empty(u32::MAX));
+        let manager = SystemProcessManager::new();
+        // A leader that outlives into a descendant of its own group.
+        let mut child = manager
+            .spawn(
+                "sh",
+                &sh("sleep 30 & echo ready; wait"),
+                spawn_options_in(std::env::temp_dir()),
+            )
+            .unwrap();
+        let pid = child.pid;
+        // The descendant exists once the leader says so.
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .read_exact(&mut [0u8; 6])
+            .await
+            .unwrap();
+        assert!(!group_empty(pid));
+        nix::sys::signal::kill(Pid::from_raw(pid as i32), nix::sys::signal::Signal::SIGKILL)
+            .unwrap();
+        child.exit.wait().await;
+        // The leader is reaped but the descendant keeps the group named.
+        assert!(!group_empty(pid));
+        manager.kill(pid, Signal::Kill);
+        let mut empty = false;
+        for _ in 0..500 {
+            if group_empty(pid) {
+                empty = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(empty);
     }
 
     #[cfg(target_os = "linux")]

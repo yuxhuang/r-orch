@@ -552,6 +552,72 @@ impl ConfinedDir {
         Ok(File::from(fd))
     }
 
+    /// Open one regular file without following links or crossing any mount,
+    /// including a bind mount of a file on the same device. Same type and
+    /// hard-link rules as `open_file`; failures of `openat2` itself, including
+    /// an unsupported kernel, are returned and no weaker open is tried.
+    /// Existing `open_file` callers retain their behaviour.
+    pub fn open_file_no_mount(&self, name: impl AsRef<OsStr>, access: FileAccess) -> Result<File> {
+        self.open_file_no_mount_with(
+            name.as_ref(),
+            access,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    fn open_file_no_mount_with(
+        &self,
+        name: &OsStr,
+        access: FileAccess,
+        #[cfg(test)] failure: Option<nix::errno::Errno>,
+    ) -> Result<File> {
+        component(name)?;
+        #[cfg(test)]
+        if let Some(e) = failure {
+            return Err(error(name, e));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use nix::fcntl::{OpenHow, ResolveFlag, openat2};
+            let mode = if access == FileAccess::Modify {
+                OFlag::O_RDWR
+            } else {
+                OFlag::O_RDONLY
+            };
+            let fd = openat2(
+                &self.file,
+                name,
+                OpenHow::new()
+                    .flags(
+                        mode | OFlag::O_NOFOLLOW
+                            | OFlag::O_CLOEXEC
+                            | OFlag::O_NONBLOCK
+                            | OFlag::O_NOCTTY,
+                    )
+                    .resolve(ResolveFlag::RESOLVE_NO_XDEV | ResolveFlag::RESOLVE_NO_SYMLINKS),
+            )
+            .map_err(|e| error(name, e))?;
+            let stat = fstat(&fd).map_err(io::Error::from)?;
+            if SFlag::from_bits_truncate(stat.st_mode) != SFlag::S_IFREG {
+                return Err(ConfinedError::WrongType(name.to_owned()));
+            }
+            if access != FileAccess::Read && stat.st_nlink != 1 {
+                return Err(ConfinedError::HardLink(name.to_owned()));
+            }
+            Ok(File::from(fd))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = access;
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "mount-refusing file open requires Linux openat2",
+            )
+            .into())
+        }
+    }
+
     pub fn create_file(&self, name: impl AsRef<OsStr>) -> Result<File> {
         self.create_file_mode(name.as_ref(), Mode::S_IRUSR | Mode::S_IWUSR)
     }
@@ -1402,6 +1468,93 @@ mod tests {
         eprintln!(
             "WV25 residual 4: held descendant emptied after move outside; independent sentinel unchanged"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn workspace_no_mount_file_open_returns_only_exact_regular_files() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let parent = ConfinedDir::open(root.path()).unwrap();
+        std::fs::write(root.path().join("leaf"), b"leaf bytes").unwrap();
+        std::fs::write(root.path().join("original"), b"leaf bytes").unwrap();
+        std::fs::write(outside.path().join("target"), b"outside").unwrap();
+        symlink(outside.path().join("target"), root.path().join("link")).unwrap();
+        std::fs::hard_link(root.path().join("original"), root.path().join("twin")).unwrap();
+        std::fs::create_dir(root.path().join("dir")).unwrap();
+        nix::unistd::mkfifo(&root.path().join("fifo"), Mode::S_IRUSR | Mode::S_IWUSR).unwrap();
+        let before = snapshot(&root.path().join("leaf"));
+        let mut bytes = Vec::new();
+        parent
+            .open_file_no_mount("leaf", FileAccess::Untrusted)
+            .unwrap()
+            .read_to_end(&mut bytes)
+            .unwrap();
+        assert_eq!(bytes, b"leaf bytes");
+        assert!(matches!(
+            parent.open_file_no_mount("link", FileAccess::Untrusted),
+            Err(ConfinedError::Symlink(_))
+        ));
+        for name in ["dir", "fifo"] {
+            assert!(
+                matches!(
+                    parent.open_file_no_mount(name, FileAccess::Untrusted),
+                    Err(ConfinedError::WrongType(_))
+                ),
+                "{name}"
+            );
+        }
+        assert!(matches!(
+            parent.open_file_no_mount("absent", FileAccess::Untrusted),
+            Err(ConfinedError::Io(e)) if e.kind() == io::ErrorKind::NotFound
+        ));
+        assert!(matches!(
+            parent.open_file_no_mount("a/b", FileAccess::Untrusted),
+            Err(ConfinedError::InvalidName(_))
+        ));
+        // The hard-link rule is the inherited one: refused unless Read.
+        assert!(matches!(
+            parent.open_file_no_mount("twin", FileAccess::Untrusted),
+            Err(ConfinedError::HardLink(_))
+        ));
+        parent.open_file_no_mount("twin", FileAccess::Read).unwrap();
+        assert_eq!(snapshot(&root.path().join("leaf")).0, before.0);
+        assert_eq!(
+            std::fs::read(outside.path().join("target")).unwrap(),
+            b"outside"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn workspace_no_mount_file_open_fails_closed_for_every_error() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = ConfinedDir::open(root.path()).unwrap();
+        std::fs::write(root.path().join("leaf"), b"leaf bytes").unwrap();
+        let before = snapshot(&root.path().join("leaf"));
+        for errno in [
+            nix::errno::Errno::EXDEV,
+            nix::errno::Errno::ENOSYS,
+            nix::errno::Errno::EINVAL,
+            nix::errno::Errno::EACCES,
+            nix::errno::Errno::EOPNOTSUPP,
+        ] {
+            assert!(
+                matches!(
+                    parent.open_file_no_mount_with(
+                        OsStr::new("leaf"),
+                        FileAccess::Untrusted,
+                        Some(errno)
+                    ),
+                    Err(ConfinedError::Io(e)) if e.raw_os_error() == Some(errno as i32)
+                ),
+                "{errno}"
+            );
+        }
+        assert_eq!(snapshot(&root.path().join("leaf")), before);
+        parent
+            .open_file_no_mount("leaf", FileAccess::Untrusted)
+            .unwrap();
     }
 
     #[cfg(target_os = "linux")]

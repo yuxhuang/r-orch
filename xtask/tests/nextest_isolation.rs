@@ -353,6 +353,14 @@ const LEDGER: &[(&str, Verdict)] = &[
         Verdict::PerProcess("a process-global advisory-lock table and the unit lock over it"),
     ),
     (
+        "crates/orch-infra/src/workspace/checked.rs",
+        Verdict::Production(
+            "the runtime project-lock registry is keyed by the held project root's \
+             device and inode; it serialises this daemon's workspace operations, \
+             not host-wide test observations or independent nextest processes",
+        ),
+    ),
+    (
         "crates/orch-infra/tests/scripted_process_cleanup.rs",
         Verdict::Scoped(
             "the process-table rows at :38,:375 are filtered by this fixture's own pgid",

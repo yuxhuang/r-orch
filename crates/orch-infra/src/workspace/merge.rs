@@ -15,7 +15,7 @@ pub struct MergeStrategy {
 /// `conflictInfo` is `output.slice(0, 1000)` (UTF-16 units).
 const CONFLICT_INFO_LEN: usize = 1000;
 
-fn truncate_utf16(s: &str, max_units: usize) -> String {
+pub(super) fn truncate_utf16(s: &str, max_units: usize) -> String {
     let mut units = 0;
     s.chars()
         .take_while(|c| {
@@ -36,10 +36,16 @@ impl MergeStrategy {
     /// Never fails: every problem is a [`MergeResult::Conflict`] carrying the
     /// (truncated) git output or the spawn error message.
     pub async fn merge_back(&self, branch: &str) -> MergeResult {
+        self.merge_back_at(branch, branch).await
+    }
+
+    // Checked callers resolve the exact local ref once and pass its immutable
+    // object id. Keep the branch label in the existing merge message.
+    pub(super) async fn merge_back_at(&self, revision: &str, branch: &str) -> MergeResult {
         let args = [
             "merge".to_owned(),
             "--no-ff".to_owned(),
-            branch.to_owned(),
+            revision.to_owned(),
             "-m".to_owned(),
             format!("Merge {branch}"),
         ];

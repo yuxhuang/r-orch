@@ -45,6 +45,7 @@ const SUITE_TEMP: &str = "          chown ci:ci \"$RUNNER_TEMP\"";
 const HOST_LABEL: &str = "          HOST_LABEL: ${{ runner.environment }}-linux";
 /// The suite runner, pinned. A job that runs tests installs exactly this.
 const INSTALL: &str = "      - run: cargo install cargo-nextest --locked --version 0.9.152 --target-dir \"$RUNNER_TEMP/nextest-install\" --root \"$HOME/.nextest-bin\"";
+const INSTALL_SUITE_TOOLS: &str = "      - run: apt-get update && apt-get install -y tmux rsync";
 /// One step per pass, in `nextest::PROFILES` order. The pass split itself is
 /// defined only in `.config/nextest.toml`; this pins that the ambient job runs
 /// both halves of it, and `xtask/tests/nextest_isolation.rs` pins that the
@@ -342,7 +343,10 @@ fn contract(ci: &str) {
                 "{name}: {s} must run unprivileged"
             );
         }
-        assert!(lane.contains("      - run: apt-get update && apt-get install -y tmux\n"));
+        assert!(
+            lane.lines().any(|line| line == INSTALL_SUITE_TOOLS),
+            "{name}: must install tmux and rsync"
+        );
     }
     assert_eq!(test.matches(UNPRIVILEGED).count(), 2);
     for pass in [AMBIENT_PASSES[0], AMBIENT_PASSES[1], AMBIENT_DOC] {
@@ -678,6 +682,21 @@ fn nextest_cache_boundary_regressions_are_rejected_in_both_lanes() {
                 "{name}: {old}"
             );
         }
+    }
+}
+
+#[test]
+fn workflow_rejects_missing_rsync_in_each_test_lane() {
+    for name in ["test", "ambient"] {
+        let original = job(CI, name);
+        let without_rsync = INSTALL_SUITE_TOOLS.strip_suffix(" rsync").unwrap();
+        let changed = original.replacen(INSTALL_SUITE_TOOLS, without_rsync, 1);
+        assert_ne!(original, changed, "{name}: remove rsync from install step");
+        let mutant = CI.replacen(original, &changed, 1);
+        assert!(
+            std::panic::catch_unwind(|| contract(&mutant)).is_err(),
+            "{name}: missing rsync must be rejected"
+        );
     }
 }
 
