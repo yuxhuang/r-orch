@@ -1271,6 +1271,22 @@ fn native_reply(reply: orch_engine::peer_facade::PeerWorkerReply) -> Frame {
         },
         Reply::Gap { exec_key } => Frame::Gap { exec_key },
         Reply::Finished { exec_key, outcome } => Frame::Finished { exec_key, outcome },
+        Reply::ObservedFinished {
+            exec_key,
+            worker_task_id,
+            observation,
+            outcome,
+        } => Frame::SyncState {
+            items: vec![SyncItem {
+                worker_task_id: Some(worker_task_id),
+                execution_observation: Some(crate::protocol::ExecutionObservation {
+                    session: observation.session,
+                    nonce: observation.nonce,
+                }),
+                outcome: Some(outcome),
+                ..SyncItem::new(&exec_key, "finished")
+            }],
+        },
         Reply::CancelAck { exec_key } => Frame::CancelAck { exec_key },
     }
 }
@@ -1348,11 +1364,7 @@ impl Worker {
         let state = self.ctx.engine.state.read().await?;
         // A quarantined mirror is terminal even while its unverified saved
         // PID reserves the workspace. Report its non-retryable outcome now.
-        let quarantined = task.status == TaskStatus::Cancelled
-            && task.feedback.as_deref().is_some_and(|error| {
-                error.starts_with("Worker execution collector lost; outcome unknown")
-            });
-        if !quarantined
+        if !quarantined(task)
             && (state.running.contains_key(&task.id) || state.claimed.contains(&task.id))
         {
             return Ok(SyncItem {
@@ -1764,10 +1776,20 @@ impl Worker {
                     if let Some(task) = task {
                         // The project boundary excludes terminal writes; the tap mutex excludes guard loss.
                         let tap = self.tap.lock().unwrap_or_else(|e| e.into_inner());
-                        if !task.awaits_approval()
+                        let valid = crate::protocol::valid_session(&challenge.session)
+                            && crate::protocol::valid_nonce(&challenge.nonce);
+                        if valid
+                            && item.outcome.is_some()
+                            && !quarantined(task)
+                            && label(task, "remote-session:") == Some(challenge.session.as_str())
+                        {
+                            // The retained ring was replayed in full above. A
+                            // settled mirror may outlive its original process.
+                            item.execution_observation = Some(challenge);
+                        } else if valid
+                            && item.outcome.is_none()
+                            && !task.awaits_approval()
                             && !terminal(task.status)
-                            && crate::protocol::valid_session(&challenge.session)
-                            && crate::protocol::valid_nonce(&challenge.nonce)
                             && tap.reservations.get(&task.id).is_some_and(|r| {
                                 r.live && !r.revoked && r.session == challenge.session
                             })
@@ -2147,6 +2169,13 @@ fn label<'a>(task: &'a Task, prefix: &str) -> Option<&'a str> {
     task.labels
         .iter()
         .find_map(|label| label.strip_prefix(prefix))
+}
+
+fn quarantined(task: &Task) -> bool {
+    task.status == TaskStatus::Cancelled
+        && task.feedback.as_deref().is_some_and(|error| {
+            error.starts_with("Worker execution collector lost; outcome unknown")
+        })
 }
 
 fn derive_outcome(task: &Task, run: Option<&Run>) -> Option<RemoteOutcome> {
@@ -3310,6 +3339,109 @@ mod tests {
             worker.mirrors("controller").await.unwrap()[0].id,
             *worker_task_id
         );
+    }
+
+    #[test]
+    fn native_finished_attach_maps_to_one_existing_sync_item() {
+        use orch_engine::peer_facade::{PeerObservation, PeerWorkerReply};
+        let session = format!("worker-instance:{}", "s".repeat(32));
+        let nonce = "n".repeat(32);
+        let outcome = RemoteOutcome::Cancelled {
+            reason: "settled".into(),
+        };
+        let frame = native_reply(PeerWorkerReply::ObservedFinished {
+            exec_key: "key".into(),
+            worker_task_id: "tsk_mirror".into(),
+            observation: PeerObservation {
+                session: session.clone(),
+                nonce: nonce.clone(),
+            },
+            outcome: outcome.clone(),
+        });
+        let Frame::SyncState { items } = frame else {
+            panic!("{frame:?}")
+        };
+        let [item] = items.as_slice() else {
+            panic!("{items:?}")
+        };
+        assert_eq!(item.exec_key, "key");
+        assert_eq!(item.state, "finished");
+        assert_eq!(item.worker_task_id.as_deref(), Some("tsk_mirror"));
+        assert_eq!(item.outcome.as_ref(), Some(&outcome));
+        assert_eq!(
+            item.execution_observation.as_ref(),
+            Some(&crate::protocol::ExecutionObservation { session, nonce }),
+        );
+    }
+
+    #[tokio::test]
+    async fn settled_mirror_echoes_only_its_original_session() {
+        use crate::protocol::ExecutionObservation;
+        let (_temp, worker, agent) = fixture().await;
+        let mut request = submit("terminal-proof", &agent);
+        if let Frame::Submit {
+            execution_authority,
+            ..
+        } = &mut request
+        {
+            *execution_authority = Some(1);
+        }
+        let replies = worker.handle("controller", "C", request).await.unwrap();
+        let Some(Frame::Submitted {
+            execution_session: Some(session),
+            worker_task_id,
+            ..
+        }) = replies.first()
+        else {
+            panic!("expected the original session: {replies:?}");
+        };
+        terminal(&worker, "terminal-proof", TaskStatus::Review).await;
+        let matching = ExecutionObservation {
+            session: session.clone(),
+            nonce: "n".repeat(32),
+        };
+        for (challenge, exact) in [
+            (matching, true),
+            (
+                ExecutionObservation {
+                    session: format!("worker-instance:{}", "x".repeat(32)),
+                    nonce: "n".repeat(32),
+                },
+                false,
+            ),
+        ] {
+            let frames = worker
+                .handle(
+                    "controller",
+                    "C",
+                    Frame::Attach {
+                        exec_key: "terminal-proof".into(),
+                        after_seq: 0,
+                        authority_challenge: Some(challenge.clone()),
+                    },
+                )
+                .await
+                .unwrap();
+            let Some(Frame::SyncState { items }) = frames.last() else {
+                panic!("expected a sync item: {frames:?}");
+            };
+            let [item] = items.as_slice() else {
+                panic!("{items:?}")
+            };
+            assert_eq!(item.state, "finished");
+            assert_eq!(
+                item.worker_task_id.as_deref(),
+                Some(worker_task_id.as_str())
+            );
+            assert!(matches!(
+                item.outcome,
+                Some(RemoteOutcome::Succeeded { .. })
+            ));
+            assert_eq!(
+                item.execution_observation.as_ref(),
+                exact.then_some(&challenge)
+            );
+        }
     }
 
     #[tokio::test]

@@ -162,16 +162,17 @@ async fn fresh_observation_of_original_execution_allows_one_transition() {
         "session",
         "mirror",
         "queued",
+        "terminal",
         "control_bytes",
         "wrong_key",
         "replay",
     ] {
         let nonce = crate::protocol::nonce(&orch_infra::ids::NanoIdGenerator::new());
-        let (frame, response) = hub
+        let (frame, mut response) = hub
             .authority
             .lock()
             .unwrap()
-            .request(transition.clone(), nonce)
+            .request(transition.clone(), nonce, 0)
             .unwrap();
         let Frame::Attach {
             authority_challenge: Some(observation),
@@ -199,6 +200,10 @@ async fn fresh_observation_of_original_execution_allows_one_transition() {
                 .push('x'),
             "mirror" => item.worker_task_id = Some("tsk_other".into()),
             "queued" => item.state = "queued".into(),
+            "terminal" => {
+                item.state = "finished".into();
+                item.outcome = Some(RemoteOutcome::Cancelled { reason: "terminal".into() });
+            }
             "control_bytes" => item.worker_task_id.as_mut().unwrap().push('\n'),
             "wrong_key" => item.exec_key = "different".into(),
             "replay" => {
@@ -208,8 +213,9 @@ async fn fresh_observation_of_original_execution_allows_one_transition() {
             _ => unreachable!(),
         }
         hub.authority.lock().unwrap().response("w1", &item);
-        // An unrelated item cannot satisfy or consume the original challenge.
-        if case == "wrong_key" {
+        // A stale nonce or unrelated item cannot satisfy or consume the current challenge.
+        if matches!(case, "wrong_key" | "nonce" | "replay") {
+            assert!(matches!(response.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
             hub.authority.lock().unwrap().revoke("w1", "run1");
         }
         assert!(
@@ -232,7 +238,7 @@ async fn fresh_observation_of_original_execution_allows_one_transition() {
         .authority
         .lock()
         .unwrap()
-        .request(transition.clone(), nonce.clone())
+        .request(transition.clone(), nonce.clone(), 0)
         .unwrap();
     let Frame::Attach {
         authority_challenge,
@@ -410,7 +416,7 @@ async fn fresh_observation_of_original_execution_allows_one_transition() {
                 .authority
                 .lock()
                 .unwrap()
-                .request(transition.clone(), nonce.clone())
+                .request(transition.clone(), nonce.clone(), 0)
                 .is_ok();
             if ready {
                 hub.authority.lock().unwrap().abandon("w1", "run1", &nonce);
@@ -430,22 +436,10 @@ async fn fresh_observation_of_original_execution_allows_one_transition() {
         std::fs::read_to_string(&launches).unwrap().lines().count(),
         1
     );
-    // Terminal stream/guard loss revokes proof; no extra native transition occurs.
+    // A settled native mirror cannot supply running authority. This fixture
+    // has no Owner snapshot exposed to the link, so settlement stays held.
     std::fs::write(&gate, "finish").unwrap();
     worker_ctx.engine.orchestrator.wait_for_collectors().await;
-    tokio::time::timeout(Duration::from_secs(20), async {
-        loop {
-            if hub.queues().get("w1").unwrap().executions["run1"]
-                .terminal
-                .is_some()
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
     assert!(hub.observe(transition.clone()).await.is_err());
     assert!(authority_apply(&storage, transition.clone()).await.is_err());
     assert_eq!(
@@ -455,7 +449,7 @@ async fn fresh_observation_of_original_execution_allows_one_transition() {
             .unwrap(),
         Some(transition.lease)
     );
-    hub.ack_finished("w1", "run1").await.unwrap();
+    assert!(hub.ack_finished("w1", "run1").await.is_err());
     hub.cancel("w1", "run2").await.unwrap();
     assert!(
         hub.drain_cancellations(Duration::from_secs(5))
@@ -490,6 +484,7 @@ async fn authority_apply(
                     &request.evidence,
                     2000,
                 ),
+                PeerAction::Terminal => Err(orch_core::store::StoreError::StaleEpoch),
                 PeerAction::Reattach => u.reattach_restart_binding(
                     request.prior.as_ref().unwrap(),
                     &request.current,

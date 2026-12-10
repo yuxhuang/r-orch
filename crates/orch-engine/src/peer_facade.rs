@@ -37,6 +37,18 @@ pub trait PeerFacade: Send + Sync {
     /// Verify held ownership, reset stale publication and discover all durable
     /// Bound/Uncertain executions before the first dial/Sync. No network I/O.
     async fn prepare(&self) -> Result<PeerStartup>;
+    /// Owner snapshot of the exact execution association. Absence and
+    /// refusal are distinct, and a Held row by itself grants no custody.
+    async fn lookup_reservation(
+        &self,
+        _controller_id: &str,
+        _alias: &str,
+        _key: &str,
+    ) -> Result<Option<orch_core::store::leases::restart::PeerReservationRecord>> {
+        Err(orch_core::Error::other(
+            "Peer reservation lookup unavailable",
+        ))
+    }
     async fn remotes(&self) -> Result<Vec<RemoteConfig>>;
     async fn local_agents(&self) -> Result<Vec<Agent>>;
     async fn read_status(&self, alias: &str) -> Result<Option<RemoteStatus>>;

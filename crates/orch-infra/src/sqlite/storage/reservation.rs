@@ -119,13 +119,13 @@ pub(super) fn bind(
     unit.observed(sql::exact(unit.tx, unit.caller, current, r).map_err(Into::into))?;
     unit.reservation_atomic(|u| {
         super::restart::verified(
-            u,
+            &*u,
             current,
             None,
             &r.lease,
             evidence,
-            PeerAction::Reserve,
-            || {
+            super::restart::Proof::Live(PeerAction::Reserve),
+            |u, _| {
                 u.observed(
                     bindings::reserve_binding(u.tx, u.caller, current, &r.lease, evidence)
                         .map_err(Into::into),
@@ -206,4 +206,63 @@ pub(super) fn close(
         sql::retire(u.tx, u.caller, r, "closed").map_err(SqliteError::from)?;
         Ok(ReservationClose::Settled(Box::new(outcome)))
     })
+}
+
+pub(super) fn close_terminal(
+    unit: &mut Unit<'_, '_>,
+    current: &RestartSession,
+    r: &PeerReservation,
+    evidence: &ExecutionIdentity,
+    proof: &Arc<orch_core::remote::RemoteOutcome>,
+    finish: &RunFinish,
+    now: i64,
+) -> store::Result<ReservationClose> {
+    super::restart::verified(
+        unit,
+        current,
+        None,
+        &r.lease,
+        evidence,
+        super::restart::Proof::Terminal(proof),
+        |unit, task_status| {
+            if !sql::correlated(r, evidence) {
+                return Err(StoreError::StaleEpoch);
+            }
+            let row = unit.observed(sql::stored(unit.tx, unit.caller, r).map_err(Into::into))?;
+            if row == "bound" {
+                let binding = unit.observed(
+                    bindings::read_binding(unit.tx, unit.caller, &r.lease.task).map_err(Into::into),
+                )?;
+                if !binding.is_some_and(|b| {
+                    (b.session == current.sequence || Some(b.session) == current.previous)
+                        && sql::same_attempt(&b.lease, &r.lease)
+                        && b.evidence == *evidence
+                }) {
+                    return Err(StoreError::StaleEpoch);
+                }
+            }
+            if proof.finish_fields(finish.outcome.finished_at.clone())
+                != (finish.outcome.clone(), finish.result.clone())
+            {
+                return Err(StoreError::StaleEpoch);
+            }
+            if proof.requires_review() {
+                use orch_domain::TaskStatus;
+                let expected = if task_status == TaskStatus::InProgress {
+                    TaskStatus::Review
+                } else {
+                    task_status
+                };
+                if finish.remove_workspace
+                    || !finish
+                        .task
+                        .as_ref()
+                        .is_some_and(|task| task.next.status == expected)
+                {
+                    return Err(StoreError::StaleEpoch);
+                }
+            }
+            close(unit, current, r, finish, now)
+        },
+    )
 }

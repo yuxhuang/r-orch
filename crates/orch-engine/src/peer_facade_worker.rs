@@ -142,7 +142,8 @@ pub enum PeerWorkerRequest {
 
 /// Unknown is a retained uncertainty, never a terminal result or a retry grant.
 /// Refused is a known refusal with a safe public reason (no paths/error chain).
-/// An observation requires current original supervision, not saved strings.
+/// A running observation requires current original supervision. A terminal
+/// observation requires a settled, drained mirror of the challenged session.
 #[derive(Clone, Debug)]
 pub enum PeerWorkerReply {
     Submitted {
@@ -171,6 +172,12 @@ pub enum PeerWorkerReply {
     },
     Finished {
         exec_key: String,
+        outcome: RemoteOutcome,
+    },
+    ObservedFinished {
+        exec_key: String,
+        worker_task_id: String,
+        observation: PeerObservation,
         outcome: RemoteOutcome,
     },
     CancelAck {

@@ -95,6 +95,7 @@ pub enum PeerAction {
     Reserve,
     Reattach,
     Renew,
+    Terminal,
 }
 
 /// Data alone cannot authorize this request. Only the installed trusted
@@ -119,6 +120,11 @@ pub trait PeerAuthority: Send + Sync {
 pub trait PeerLink: Send + Sync {
     fn invalidate(&self);
     fn invalidate_execution(&self, execution_key: &str);
+    /// A terminal hint can revoke running evidence without confirming or
+    /// revoking a separately issued terminal challenge.
+    fn invalidate_running_execution(&self, execution_key: &str) {
+        self.invalidate_execution(execution_key);
+    }
     /// Capture before sending Attach. Supersedes the same key's old challenge.
     fn challenge(&self, request: PeerTransition) -> super::super::Result<Box<dyn PeerChallenge>>;
 }
@@ -129,6 +135,13 @@ pub trait PeerLink: Send + Sync {
 /// consumes it once and rechecks native state and the original deadline.
 pub trait PeerChallenge: Send {
     fn confirm(self: Box<Self>) -> super::super::Result<()>;
+    /// Confirm an exact terminal Attach and bind its outcome to this challenge.
+    fn confirm_terminal(
+        self: Box<Self>,
+        _outcome: crate::remote::RemoteOutcome,
+    ) -> super::super::Result<std::sync::Arc<crate::remote::RemoteOutcome>> {
+        Err(super::super::StoreError::StaleEpoch)
+    }
 }
 
 /// Original durable pre-ack association. Project scope comes from the caller.
@@ -200,4 +213,65 @@ pub enum PeerReservationState {
 pub struct PeerReservationRecord {
     pub reservation: PeerReservation,
     pub state: PeerReservationState,
+}
+
+/// Exact closure evidence for transport retirement. Only an Owner snapshot or
+/// a known-committed transaction can produce it. It carries no worker outcome.
+#[derive(Debug)]
+pub struct KnownPeerClosure(PeerReservation);
+
+impl KnownPeerClosure {
+    pub fn reservation(&self) -> &PeerReservation {
+        &self.0
+    }
+
+    pub async fn read(
+        storage: &dyn crate::store::Storage,
+        caller: crate::store::Caller,
+        reservation: &PeerReservation,
+    ) -> crate::store::Result<Option<Self>> {
+        use crate::store::{Principal, StoreError};
+        if !matches!(caller.principal, Principal::Owner { .. }) {
+            return Err(StoreError::StaleEpoch);
+        }
+        let view = storage.read(caller).await?;
+        let row = view
+            .read_peer_reservation(&reservation.alias, &reservation.execution_key)
+            .await?
+            .filter(|row| row.reservation == *reservation)
+            .ok_or(StoreError::StaleEpoch)?;
+        Ok((row.state == PeerReservationState::Closed).then_some(Self(row.reservation)))
+    }
+
+    /// Carry a newly closed association out of the writer only after commit.
+    /// Validate the postcondition in the same transaction as the close.
+    pub async fn commit(
+        storage: &dyn crate::store::Storage,
+        caller: crate::store::Caller,
+        reservation: PeerReservation,
+        close: impl FnOnce(
+            &mut dyn crate::store::UnitOfWork,
+            &PeerReservation,
+        ) -> crate::store::Result<ReservationClose>
+        + Send
+        + 'static,
+    ) -> crate::store::Result<(Self, ReservationClose)> {
+        use crate::store::{Lane, Principal, StorageExt, StoreError};
+        if !matches!(caller.principal, Principal::Owner { .. }) {
+            return Err(StoreError::StaleEpoch);
+        }
+        storage
+            .transaction(caller, Lane::Entities, move |unit| {
+                let result = close(unit, &reservation)?;
+                let row =
+                    unit.get_peer_reservation(&reservation.alias, &reservation.execution_key)?;
+                if !row.is_some_and(|row| {
+                    row.reservation == reservation && row.state == PeerReservationState::Closed
+                }) {
+                    return Err(StoreError::StaleEpoch);
+                }
+                Ok((Self(reservation), result))
+            })
+            .await
+    }
 }
