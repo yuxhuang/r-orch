@@ -104,7 +104,8 @@ fn wait(child: &mut Child, code: i32) {
             return;
         }
         if Instant::now() > until {
-            child.kill().unwrap();
+            let _ = child.kill();
+            child.wait().unwrap();
             panic!("bootstrap did not exit");
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -695,7 +696,7 @@ fn poisoned_config_is_never_read_or_written_by_exact_dispatch() {
 #[test]
 #[allow(
     clippy::zombie_processes,
-    reason = "This fixture parent is killed externally to test orphan exit; the outer test kills the duplicate holder"
+    reason = "The subreaper test supervisor adopts and reaps both children when this fixture parent exits"
 )]
 fn parent_fixture() {
     use std::os::fd::AsFd;
@@ -713,7 +714,9 @@ fn parent_fixture() {
         .try_clone_to_owned()
         .unwrap();
     let holder = Command::new("/bin/sleep")
-        .arg("30")
+        .arg("15")
+        .env_clear()
+        .current_dir(&dir)
         .stdin(Stdio::from(duplicate))
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -739,51 +742,85 @@ fn parent_fixture() {
         std::fs::read_dir(format!("/proc/{}/task", child.id()))
             .is_ok_and(|entries| entries.count() >= 2)
     });
-    std::fs::write(dir.join("pids"), format!("{} {}", child.id(), holder.id())).unwrap();
-    loop {
-        std::thread::sleep(Duration::from_secs(1));
-    }
-}
-fn running(pid: u32) -> bool {
-    std::fs::read_to_string(format!("/proc/{pid}/stat"))
-        .is_ok_and(|s| !s.rsplit_once(") ").unwrap().1.starts_with('Z'))
+    std::fs::write(
+        dir.join("pids.tmp"),
+        format!("{} {}", child.id(), holder.id()),
+    )
+    .unwrap();
+    std::fs::rename(dir.join("pids.tmp"), dir.join("pids")).unwrap();
+    std::thread::sleep(Duration::from_secs(10));
+    panic!("supervisor did not stop the fixture parent");
 }
 #[test]
 fn parent_loss_with_duplicate_writer_exits_during_setup_ready_and_held() {
-    use nix::sys::signal::{Signal, kill};
-    use nix::unistd::Pid;
-    for phase in ["setup", "ready", "held"] {
-        let dir = tempfile::tempdir().unwrap();
-        let mut parent = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "parent_fixture", "--nocapture"])
-            .env_clear()
-            .env("HELD_PARENT_DIR", dir.path())
-            .env("HELD_PHASE", phase)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        until(|| dir.path().join("pids").exists());
-        let pids = std::fs::read_to_string(dir.path().join("pids")).unwrap();
-        let pids: Vec<u32> = pids
-            .split_whitespace()
-            .map(|s| s.parse().unwrap())
-            .collect();
-        parent.kill().unwrap();
-        parent.wait().unwrap();
-        let end = Instant::now() + Duration::from_secs(2);
-        while running(pids[0]) && Instant::now() < end {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let exited = !running(pids[0]);
-        let holder_alive = running(pids[1]);
-        let _ = kill(Pid::from_raw(pids[0] as i32), Signal::SIGKILL);
-        let _ = kill(Pid::from_raw(pids[1] as i32), Signal::SIGKILL);
-        assert!(exited, "bootstrap survived parent loss at {phase}");
-        assert!(holder_alive);
-        assert!(!dir.path().join("forbidden-marker").exists());
-    }
+    let root = tempfile::tempdir().unwrap();
+    // Only this single-purpose process adopts and waits for the orphaned fixtures.
+    let script = r#"import ctypes,os,signal,subprocess,sys,time
+assert ctypes.CDLL(None,use_errno=True).prctl(36,1,0,0,0)==0 # PR_SET_CHILD_SUBREAPER
+exe,base=sys.argv[1:]
+for phase in ('setup','ready','held'):
+    path=os.path.join(base,phase)
+    os.mkdir(path)
+    env=dict(HELD_PARENT_DIR=path,HELD_PHASE=phase,TMPDIR=path)
+    parent=subprocess.Popen([exe,'--exact','parent_fixture','--nocapture'],
+                            cwd=path,env=env,stdin=subprocess.DEVNULL)
+    child=holder=None
+    try:
+        ready=os.path.join(path,'pids')
+        end=time.monotonic()+3
+        while not os.path.exists(ready):
+            assert parent.poll() is None and time.monotonic()<end, ('fixture readiness',phase)
+            time.sleep(.005)
+        with open(ready) as record:
+            child,holder=map(int,record.read().split())
+        parent.kill()
+        assert parent.wait(timeout=3)==-signal.SIGKILL
+        end=time.monotonic()+2
+        while True:
+            pid,status=os.waitpid(child,os.WNOHANG)
+            if pid:
+                child=None
+                break
+            assert time.monotonic()<end, ('bootstrap survived parent loss',phase)
+            time.sleep(.005)
+        assert os.waitstatus_to_exitcode(status) in (22,23), (phase,status)
+        assert os.waitpid(holder,os.WNOHANG)==(0,0), ('duplicate writer exited',phase)
+        assert not os.path.exists(os.path.join(path,'forbidden-marker')), phase
+    finally:
+        parent.kill()
+        parent.wait(timeout=3)
+        for pid in (child,holder):
+            if pid is None:
+                continue
+            try:
+                # Only a live, unreaped child of this supervisor can reach kill.
+                if os.waitpid(pid,os.WNOHANG)==(0,0):
+                    os.kill(pid,signal.SIGKILL)
+                    os.waitpid(pid,0)
+            except ChildProcessError:
+                pass
+        # Early failure can precede publication of the PIDs. The watchdog and
+        # the holder's finite lifetime bound the wait for those adopted children.
+        while True:
+            try:
+                os.waitpid(-1,0)
+            except ChildProcessError:
+                break
+"#;
+    let output = Command::new("/usr/bin/python3")
+        .args(["-I", "-S", "-c", script])
+        .arg(std::env::current_exe().unwrap())
+        .arg(root.path())
+        .env_clear()
+        .current_dir(root.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]

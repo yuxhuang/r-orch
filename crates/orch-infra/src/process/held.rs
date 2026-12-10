@@ -957,10 +957,10 @@ fn kernel_start(pid: u32) -> Result<Option<ProcessStart>> {
     if pid == 0 || pid > i32::MAX as u32 {
         return Ok(None);
     }
-    kernel_start_from_stat(std::fs::read_to_string(format!("/proc/{pid}/stat")))
+    kernel_start_from_stat(std::fs::read(format!("/proc/{pid}/stat")))
 }
 
-fn kernel_start_from_stat(stat: std::io::Result<String>) -> Result<Option<ProcessStart>> {
+fn kernel_start_from_stat(stat: std::io::Result<Vec<u8>>) -> Result<Option<ProcessStart>> {
     let stat = match stat {
         Ok(stat) => stat,
         Err(e)
@@ -971,21 +971,27 @@ fn kernel_start_from_stat(stat: std::io::Result<String>) -> Result<Option<Proces
         }
         Err(e) => return Err(io_error(e)),
     };
-    let fields = stat
-        .rsplit_once(") ")
-        .ok_or_else(|| Error::other("invalid kernel process stat"))?
-        .1
-        .split_whitespace()
-        .collect::<Vec<_>>();
-    if fields.len() < 20 {
-        return Err(Error::other("invalid kernel process stat"));
-    }
-    if fields[0] == "Z" || fields[0] == "X" {
+    // The comm field is opaque bytes and can itself contain ") ".
+    let end_comm = stat
+        .windows(2)
+        .rposition(|pair| pair == b") ")
+        .ok_or_else(|| Error::other("invalid kernel process stat"))?;
+    let mut fields = stat[end_comm + 2..]
+        .split(u8::is_ascii_whitespace)
+        .filter(|field| !field.is_empty());
+    let state = fields
+        .next()
+        .ok_or_else(|| Error::other("invalid kernel process stat"))?;
+    let start = fields
+        .nth(18) // starttime is field 22, after the state (field 3).
+        .ok_or_else(|| Error::other("invalid kernel process stat"))?;
+    if matches!(state, b"Z" | b"X") {
         return Ok(None);
     }
-    let ticks = fields[19]
-        .parse::<u64>()
-        .map_err(|_| Error::other("invalid kernel start ticks"))?;
+    let ticks = std::str::from_utf8(start)
+        .ok()
+        .and_then(|start| start.parse::<u64>().ok())
+        .ok_or_else(|| Error::other("invalid kernel start ticks"))?;
     let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").map_err(io_error)?;
     Ok(Some(ProcessStart::from_recorded(&format!(
         "linux:{}:{ticks}",
@@ -1222,6 +1228,72 @@ mod tests {
                 },
             )
             .await
+    }
+
+    #[tokio::test]
+    async fn observation_preserves_owned_identity_after_opaque_comm_change() {
+        use tokio::io::AsyncWriteExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let work = Arc::new(SpawnWork::default());
+        let _cleanup = ReapOnFailure(work.clone());
+        let snapshot = EnvSnapshot {
+            base: Vec::new(),
+            forced: Vec::new(),
+        };
+        let manager =
+            LinuxHeldProcessManager::new(&fixture(), Some(snapshot), work.clone(), 1).unwrap();
+        let script = r#"import os,sys
+os.write(1,b'A')
+assert sys.stdin.buffer.read(1)==b'R'
+with open('/proc/self/comm','wb') as comm:
+    comm.write(b'opaque) \xff\n')
+os.write(1,b'B')
+sys.stdin.buffer.read(1)
+"#;
+        let args = ["-I".into(), "-S".into(), "-c".into(), script.into()];
+        let held = spawn(
+            &manager,
+            root.path(),
+            "/usr/bin/python3",
+            &args,
+            StdioMode::Pipe,
+        )
+        .await
+        .unwrap();
+        let identity = held.identity().clone();
+        let mut child = held.release().unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut output = child.stdout.take().unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            assert_eq!(output.read_u8().await.unwrap(), b'A');
+            assert_eq!(
+                manager.observe(identity.pid).unwrap(),
+                Some(identity.start.clone())
+            );
+            input.write_all(b"R").await.unwrap();
+            assert_eq!(output.read_u8().await.unwrap(), b'B');
+            assert_eq!(
+                std::fs::read(format!("/proc/{}/comm", identity.pid)).unwrap(),
+                b"opaque) \xff\n\n"
+            );
+            assert_eq!(
+                manager.observe(identity.pid).unwrap(),
+                Some(identity.start.clone())
+            );
+            assert_eq!(
+                manager
+                    .stop_identified(&identity, Duration::ZERO)
+                    .await
+                    .unwrap(),
+                IdentifiedStop::Stopped
+            );
+            child.exit.wait().await;
+            work.wait_idle().await;
+        })
+        .await
+        .expect("owned fixture completes");
     }
 
     #[tokio::test]
@@ -1623,7 +1695,7 @@ assert ctypes.CDLL(None,use_errno=True).prctl(36,1,0,0,0)==0
 exe,base=sys.argv[1:]
 for phase in ['setup','held','recorded']:
  path=os.path.join(base,phase);os.mkdir(path)
- env=dict(os.environ,ORCH_HELD_FIXTURE_ROOT=path,ORCH_HELD_FIXTURE_PHASE=phase)
+ env=dict(ORCH_HELD_FIXTURE_ROOT=path,ORCH_HELD_FIXTURE_PHASE=phase,TMPDIR=path)
  parent=subprocess.Popen([exe,'--exact','process::held::tests::native_parent_fixture','--nocapture'],env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
  record=None
  try:
@@ -1640,7 +1712,7 @@ for phase in ['setup','held','recorded']:
    time.sleep(.005)
   assert pid==record['child'], ('not definitively reaped',phase)
   assert os.WIFEXITED(status) and os.WEXITSTATUS(status) in [22,23],status
-  os.kill(record['holder'],0)
+  assert os.waitpid(record['holder'],os.WNOHANG)==(0,0), ('duplicate writer exited',phase)
   assert not os.path.exists(os.path.join(path,'marker'))
   assert os.path.exists(os.path.join(path,'synthetic-receipt')) == (phase=='recorded')
   print(phase,'definitive_reap',os.WEXITSTATUS(status),'holder_alive','no_marker',flush=True)
@@ -1656,10 +1728,11 @@ for phase in ['setup','held','recorded']:
     except ChildProcessError: pass
 "#;
         let output = Command::new("/usr/bin/python3")
-            .arg("-c")
-            .arg(script)
+            .args(["-I", "-S", "-c", script])
             .arg(std::env::current_exe().unwrap())
             .arg(root.path())
+            .env_clear()
+            .current_dir(root.path())
             .output()
             .unwrap();
         assert!(
