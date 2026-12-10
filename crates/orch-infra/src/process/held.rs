@@ -957,9 +957,18 @@ fn kernel_start(pid: u32) -> Result<Option<ProcessStart>> {
     if pid == 0 || pid > i32::MAX as u32 {
         return Ok(None);
     }
-    let stat = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+    kernel_start_from_stat(std::fs::read_to_string(format!("/proc/{pid}/stat")))
+}
+
+fn kernel_start_from_stat(stat: std::io::Result<String>) -> Result<Option<ProcessStart>> {
+    let stat = match stat {
         Ok(stat) => stat,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                || e.raw_os_error() == Some(Errno::ESRCH as i32) =>
+        {
+            return Ok(None);
+        }
         Err(e) => return Err(io_error(e)),
     };
     let fields = stat
@@ -1067,6 +1076,25 @@ mod tests {
         SpawnAdmission, StdioMode,
     };
     use tokio::io::AsyncReadExt;
+
+    #[test]
+    fn kernel_start_distinguishes_stat_read_errors() {
+        assert!(
+            kernel_start_from_stat(Err(Errno::ENOENT.into()))
+                .unwrap()
+                .is_none()
+        );
+        let err = kernel_start_from_stat(Err(Errno::EIO.into())).unwrap_err();
+        assert!(matches!(
+            err,
+            Error::Io { source, .. } if source.raw_os_error() == Some(Errno::EIO as i32)
+        ));
+        assert!(
+            kernel_start_from_stat(Err(Errno::ESRCH.into()))
+                .unwrap()
+                .is_none()
+        );
+    }
 
     #[tokio::test]
     async fn idle_notification_follows_admission_release() {
