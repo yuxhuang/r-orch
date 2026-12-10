@@ -878,18 +878,108 @@ fn regular_file_and_socket_are_not_private_control_pipes() {
         .unwrap();
     wait(&mut child, 26);
 }
+const SIGNAL_FIELDS: [&str; 3] = ["SigIgn:", "SigBlk:", "SigCgt:"];
+
+fn signal_state(bytes: &[u8]) -> [u64; 3] {
+    let status = std::str::from_utf8(bytes).unwrap();
+    SIGNAL_FIELDS.map(|field| {
+        let value = status
+            .lines()
+            .find_map(|line| line.strip_prefix(field))
+            .unwrap_or_else(|| panic!("{field} missing from /proc/self/status"));
+        u64::from_str_radix(value.trim(), 16).unwrap()
+    })
+}
+
+fn has_qualified_glibc() -> bool {
+    cfg!(all(
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        target_env = "gnu",
+        not(target_feature = "crt-static")
+    )) && Command::new("/usr/bin/getconf")
+        .arg("GNU_LIBC_VERSION")
+        .env_clear()
+        .output()
+        .is_ok_and(|output| output.status.success() && output.stdout == b"glibc 2.41\n")
+}
+
+fn signal_differences(held: [u64; 3], immediate: [u64; 3], qualified_glibc: bool) -> [u64; 3] {
+    // The watchdog's first pthread can change NPTL's SIGCANCEL (32) and
+    // SIGSETXID (33). Kernel signal N is bit N - 1 in /proc/self/status.
+    let reserved = if qualified_glibc {
+        (1 << 31) | (1 << 32)
+    } else {
+        0
+    };
+    let exemptions = [reserved, reserved, 0];
+    std::array::from_fn(|field| (held[field] ^ immediate[field]) & !exemptions[field])
+}
+
+#[test]
+fn signal_parity_exempts_only_qualified_reserved_bits() {
+    let immediate = [0x5555_5555_5555_5555; 3];
+    for (field, name) in SIGNAL_FIELDS.into_iter().enumerate() {
+        // Exercise every bit independently, including each reserved bit in
+        // each field and the ordinary signals directly beside them.
+        for signal in 1..=64 {
+            let bit = 1 << (signal - 1);
+            let mut held = immediate;
+            held[field] ^= bit;
+            let mut expected = [0; 3];
+            expected[field] = bit;
+            assert_eq!(
+                signal_differences(held, immediate, false),
+                expected,
+                "unqualified ABI, {name} signal {signal}"
+            );
+            if name != "SigCgt:" && (signal == 32 || signal == 33) {
+                expected[field] = 0;
+            }
+            assert_eq!(
+                signal_differences(held, immediate, true),
+                expected,
+                "qualified ABI, {name} signal {signal}"
+            );
+        }
+    }
+}
+
 #[test]
 fn signal_state_matches_immediate_exec() {
-    let immediate = Command::new("/bin/cat")
-        .arg("/proc/self/status")
-        .env_clear()
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .output()
-        .unwrap();
-    assert!(immediate.status.success());
+    use orch_core::process::{ProcessManager, SpawnOptions};
+    use orch_infra::process::SystemProcessManager;
+    use tokio::io::AsyncReadExt;
+
+    let immediate = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let mut child = SystemProcessManager
+                .spawn(
+                    "/bin/cat",
+                    &["/proc/self/status".into()],
+                    SpawnOptions {
+                        cwd: "/".into(),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let mut child_stdout = child.stdout.take().unwrap();
+            let mut child_stderr = child.stderr.take().unwrap();
+            tokio::try_join!(
+                child_stdout.read_to_end(&mut stdout),
+                child_stderr.read_to_end(&mut stderr),
+            )
+            .unwrap();
+            assert!(child.exit.wait().await.success());
+            assert!(stderr.is_empty());
+            stdout
+        });
+
     let mut child = spawn(BINS[0]);
     hello(&mut child);
     send(
@@ -901,19 +991,17 @@ fn signal_state_matches_immediate_exec() {
     send(&mut child, &bytes);
     let (out, err) = finish(&mut child, 0);
     assert!(err.is_empty());
-    fn signals(bytes: &[u8]) -> Vec<&str> {
-        std::str::from_utf8(bytes)
-            .unwrap()
-            .lines()
-            .filter(|line| {
-                line.starts_with("SigIgn:")
-                    || line.starts_with("SigBlk:")
-                    || line.starts_with("SigCgt:")
-            })
-            .collect()
-    }
-    assert_eq!(signals(&out), signals(&immediate.stdout));
+
+    let immediate = signal_state(&immediate);
+    let held = signal_state(&out);
+    let qualified_glibc = has_qualified_glibc();
+    assert_eq!(
+        signal_differences(held, immediate, qualified_glibc),
+        [0; 3],
+        "SigIgn/SigBlk/SigCgt: held {held:016x?}, immediate {immediate:016x?}, qualified glibc: {qualified_glibc}"
+    );
 }
+
 #[test]
 fn setup_and_partial_release_deadlines_exit_without_authorizing() {
     let mut setup = spawn(BINS[0]);
