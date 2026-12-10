@@ -2,9 +2,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-// These constructions execute in other processes, or only in test binaries.
+// These constructions have reviewed admission, execute in other processes,
+// or run only in test binaries.
 // Counts are deliberate: adding a second construction to an allowed file fails.
 const EXCEPTIONS: &[(&str, usize, &str)] = &[
+    (
+        "orch-cli/src/held_bootstrap.rs",
+        1,
+        "held child validates RELEASE before same-process CommandExt::exec",
+    ),
     (
         "orch-cli/src/spawn_subscriber_tests.rs",
         1,
@@ -55,6 +61,12 @@ const EXCEPTIONS: &[(&str, usize, &str)] = &[
         "orch-infra/src/data_dir/confined.rs",
         1,
         "cfg(test) exact crash-child re-exec with a cleared environment and private fixture; parent waits for exit 73",
+    ),
+    (
+        "orch-infra/src/process/held.rs",
+        2,
+        "cfg(test) /bin/sleep holds a duplicate descriptor in the fixture; \
+         /usr/bin/python3 runs the fixture supervisor that waits for adopted children",
     ),
     (
         "orch-infra/src/data_dir/spool.rs",
@@ -352,6 +364,7 @@ fn daemon_linked_process_constructions_are_gated_or_explicitly_excluded() {
     assert_eq!(
         gated,
         BTreeMap::from([
+            ("orch-infra/src/process/held.rs".into(), 1),
             ("orch-infra/src/process/manager.rs".into(), 1),
             ("orch-infra/src/models/discovery.rs".into(), 1),
             ("orch-infra/src/storage/remote.rs".into(), 1),

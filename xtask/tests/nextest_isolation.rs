@@ -137,6 +137,13 @@ const LEDGER: &[(&str, Verdict)] = &[
         ),
     ),
     (
+        "crates/orch-cli/src/held_bootstrap.rs",
+        Verdict::Production(
+            "enumerates this process's own /proc/self/fd to discard inherited descriptor copies \
+             before monitor and protocol duplicates exist; needs no host-wide scheduling",
+        ),
+    ),
+    (
         "crates/orch-cli/src/serve/logger.rs",
         Verdict::Production("reads this process's own /proc/self/status for its log"),
     ),
@@ -225,6 +232,10 @@ const LEDGER: &[(&str, Verdict)] = &[
             "the process_table() read at :133 is filtered by this fixture's own \
              socket directory, a per-fixture tempdir",
         ),
+    ),
+    (
+        "crates/orch-cli/tests/held_bootstrap.rs",
+        Verdict::Scoped("reads /proc for the fixture's own process and the children it starts"),
     ),
     (
         "crates/orch-cli/tests/remote_peers.rs",
@@ -342,6 +353,16 @@ const LEDGER: &[(&str, Verdict)] = &[
             "STARTED is a process-local registry of weak DataDir ownership identities; \
              each test owns its temporary data directory, dead weak entries are pruned, \
              and nextest gives each test its own registry without shared host state",
+        ),
+    ),
+    (
+        "crates/orch-infra/src/process/held.rs",
+        Verdict::Scoped(
+            "the implementation opens its own image and cwd descriptors through \
+             /proc/self/fd and reads one requested pid's stat/cwd plus the boot \
+             identity; synthetic tests use private temp roots and copied images, \
+             inspect only themselves or children they own (including fd/1), \
+             and make no host-wide process absence assertion",
         ),
     ),
     (
