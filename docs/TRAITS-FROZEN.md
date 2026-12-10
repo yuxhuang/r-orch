@@ -853,10 +853,19 @@ pub enum Signal { Term, Kill, Int, Hup }
 pub enum StdioMode { Ignore, Pipe }              // Ignore is the default
 pub struct SpawnOptions { cwd: PathBuf, env: BTreeMap<String,String>, stdin: StdioMode,
                           inherit_env: EnvInheritance }  // filter on the inherited environment
-pub struct ExitOutcome { code: Option<i32>, signal: Option<i32> }  // fn success()
+pub struct ExitOutcome { code: Option<i32>, signal: Option<i32> }  // fn success(); fn is_affirmed() (ADR 0030)
 pub struct ExitSignal;                           // Clone; fn wait().await, fn try_get()
 pub struct ExitNotifier;                         // fn notify(ExitOutcome) — first call wins
 impl ExitSignal { fn channel() -> (ExitNotifier, ExitSignal); fn resolved(ExitOutcome) -> ExitSignal }
+// ADR 0030: additive, owner-only signalling of an unreaped child
+impl ExitSignal { fn owned_channel() -> (ChildOwner, ExitSignal);
+                  fn state(&self) -> ExitState;                       // Pending | Published(ExitOutcome) | Lost
+                  fn signal_group(&self, Signal) -> PendingSignal }   // asks the owner; never signals by pid
+pub struct ChildOwner;                           // fn next_request().await -> Option<SignalRequest>; fn notify(ExitOutcome)
+pub struct SignalRequest;                        // fn signal() -> Signal; fn answer(GroupSignal)
+pub struct PendingSignal;                        // fn outcome().await -> GroupSignal
+pub enum GroupSignal { Delivered, Failed, Reaped, Unowned }
+pub enum ExitState { Pending, Published(ExitOutcome), Lost }
 pub type ChildReader = Box<dyn AsyncRead + Send + Unpin>;    // Amendment 1
 pub type ChildWriter = Box<dyn AsyncWrite + Send + Unpin>;   // Amendment 1
 pub struct SpawnedChild { pid: u32, stdout: Option<ChildReader>,
@@ -899,6 +908,27 @@ caller's arguments as separate argv entries, and after every environment layer r
 exactly `PATH=/usr/bin:/bin`, `LANG=C`, `LC_ALL=C`, `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_SYSTEM=/dev/null` and
 `GIT_CONFIG_GLOBAL=/dev/null`. Each uses the same gate, work lease (where it has one), process group and supervision as
 its own `spawn`, and the child enters `opts.cwd` by path. Adapters and agent launches never call it.
+
+`ExitSignal` gained owner-only signalling of an unreaped child in
+[ADR 0030](decisions/0030-exit-signal-owner-only-group-signal.md), additive and with every existing method unchanged
+(`channel`, `resolved`, `wait`, `try_get`, `ExitNotifier`, `SpawnedChild` and all five `ProcessManager` methods).
+`owned_channel` makes a channel whose owner, the one task that holds and reaps the child, also receives requests.
+`signal_group` never signals by pid or group id: it asks the owner, which signals the child's group only in the poll
+in which it finds the child unreaped, so the id cannot have been reused, and answers `Delivered`, `Failed`, `Reaped`
+or `Unowned`. `Delivered` means a signal was sent: to the child's group, or, when the group signal failed and the
+signal is `Kill`, to the child alone through the owner's handle. It does not say which, and it never says that every
+member received the signal or has exited. An exit signal without an owner (`channel`, `resolved`, or a dropped owner)
+sends nothing: an affirmed published exit (`ExitOutcome::is_affirmed`, an exit code or a terminating signal) answers
+`Reaped`, and anything else, including an unaffirmed `resolved` outcome, answers `Unowned`. `state` reads the evidence
+without waiting and is a snapshot, never authority to signal; a notifier dropped without publishing is `Lost`, never
+`Pending`. Settlement is separate from the answer: a tool is settled only by an affirmed exit of its leader and
+independent proof that its group has no members, and `Delivered` supplies neither.
+
+In production, `SystemProcessManager` and `SnapshotEnvProcessManager` create every child they spawn, ordinary children
+included, with `owned_channel` and reap it through the owner; `kill` and `kill_with_grace` stay pid-keyed and are the
+only way an ordinary child is signalled. A workspace tool is to be cancelled and shut down only through
+`signal_group`. No production code calls `signal_group` or `state` yet, so no caller changes; the workspace slice that
+consumes them lands separately.
 
 ## 5. `orch_core::workspace`
 

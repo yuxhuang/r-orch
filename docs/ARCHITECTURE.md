@@ -1056,6 +1056,18 @@ Implementation requirements:
   environment becomes exactly `PATH=/usr/bin:/bin`, `LANG=C`, `LC_ALL=C`, `GIT_CONFIG_NOSYSTEM=1`,
   `GIT_CONFIG_SYSTEM=/dev/null` and `GIT_CONFIG_GLOBAL=/dev/null`. The launch uses the same gate, work lease (where
   the manager has one), process group and supervision as that manager's `spawn`. Adapters never call it.
+- `ExitSignal` can be made with an owner ([ADR 0030](decisions/0030-exit-signal-owner-only-group-signal.md)):
+  `ExitSignal::owned_channel()` returns a `ChildOwner` for the one task that holds and reaps the child, and
+  `ExitSignal::signal_group(signal)` asks that owner, never a pid, to signal the child's process group. The owner
+  serves a request only in a poll that found the child unreaped, so the group id cannot have been reused. It answers
+  `Delivered` (a signal was sent to the group or, for `Kill` when the group signal failed, to the child alone; not
+  proof that every member got it or exited), `Failed`, `Reaped` or `Unowned`. An exit signal without an owner sends
+  nothing: an affirmed published exit gives `Reaped` and anything else `Unowned`. An answer is not a settlement: a
+  tool is gone only after an affirmed exit of its leader and independent proof that its group is empty.
+  `ExitSignal::state()` reads the exit evidence without waiting and is never authority to signal.
+  `SystemProcessManager` and `SnapshotEnvProcessManager` create every child they spawn, ordinary children included, with
+  such an owner; `kill` and `kill_with_grace` keep their pid-keyed behaviour for ordinary children. No production
+  code requests a signal or reads `state` yet.
 
 ### 5.6 Injected seams for determinism — a deliberate addition
 

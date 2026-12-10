@@ -25,8 +25,9 @@ use nix::errno::Errno;
 use nix::unistd::Pid;
 use orch_core::error::{Error, Result};
 use orch_core::process::{
-    EnvInheritance, ExitOutcome, ExitSignal, KILL_POLL_INTERVAL, ProcessManager,
-    REMOTE_ENV_PASSTHROUGH, Signal, SpawnOptions, SpawnedChild, StdioMode, secret_env_names,
+    ChildOwner, EnvInheritance, ExitOutcome, ExitSignal, GroupSignal, KILL_POLL_INTERVAL,
+    ProcessManager, REMOTE_ENV_PASSTHROUGH, Signal, SpawnOptions, SpawnedChild, StdioMode,
+    secret_env_names,
 };
 
 #[cfg(target_os = "linux")]
@@ -389,26 +390,91 @@ fn spawn_with(
     // what keeps `is_alive` honest: an unreaped child stays a zombie and
     // `kill(pid, 0)` would keep answering "alive". No `kill_on_drop`, so
     // the child outlives us exactly as node's `proc.unref()` allows.
-    let (notifier, exit) = ExitSignal::channel();
+    //
+    // The task that reaps is also the only one that may signal a workspace
+    // tool's group (see `supervise`); ordinary children are never signalled
+    // through it, and keep their pid-keyed `kill`.
+    let (owner, exit) = ExitSignal::owned_channel();
     tokio::spawn(async move {
         let _lease = lease;
-        let outcome = match child.wait().await {
-            Ok(status) => ExitOutcome {
-                code: status.code(),
-                signal: status.signal(),
-            },
-            Err(err) => {
-                tracing::warn!(pid, error = %err, "failed to reap child");
-                ExitOutcome {
-                    code: None,
-                    signal: None,
-                }
-            }
-        };
-        notifier.notify(outcome);
+        supervise(owner, child, deliver_group).await;
     });
 
     Ok(SpawnedChild::from_tokio(pid, stdout, stderr, stdin, exit))
+}
+
+/// Signal `child`'s process group, or at least the child itself, through the
+/// handle that still owns it. Called only by [`supervise`] while the child is
+/// unreaped, so its pid, which is also its group's id, cannot have been reused.
+pub(crate) fn deliver_group(child: &mut tokio::process::Child, signal: Signal) -> GroupSignal {
+    deliver_to(child.id(), signal, || child.start_kill().is_ok())
+}
+
+/// The decision behind [`deliver_group`]: `id` is the unreaped child's id, if it
+/// still has one, and `start_kill` kills the handle's own child.
+fn deliver_to(id: Option<u32>, signal: Signal, start_kill: impl FnOnce() -> bool) -> GroupSignal {
+    // A handle that has finished has no id, and tokio's `start_kill` then
+    // reports success without signalling: never answer `Delivered` for it.
+    let Some(id) = id else {
+        return GroupSignal::Reaped;
+    };
+    if let Some(pid) = signal_target(id)
+        && nix::sys::signal::kill(Pid::from_raw(-pid), to_nix(signal)).is_ok()
+    {
+        return GroupSignal::Delivered;
+    }
+    // The group is gone or was never led (the leader may still be signalled by
+    // the handle that owns it). The handle supports only a kill.
+    if signal == Signal::Kill && start_kill() {
+        return GroupSignal::Delivered;
+    }
+    GroupSignal::Failed
+}
+
+/// Reap `child` and publish its exit, serving signal requests until then.
+///
+/// This is the single place a workspace tool is signalled. The wait is polled
+/// first, in the same task poll as any request is served, so a request is
+/// served only after a poll that found the child unreaped. Nothing else reaps
+/// the child, so it stays unreaped (at worst a zombie) until this task polls the
+/// wait again, and its pid cannot be reused in between: the signal cannot
+/// reach another process. A request that arrives once the child is reaped is
+/// dropped unanswered, and its sender is told so. `deliver` is the system
+/// signal; tests substitute one that refuses.
+pub(crate) async fn supervise(
+    mut owner: ChildOwner,
+    mut child: tokio::process::Child,
+    mut deliver: impl FnMut(&mut tokio::process::Child, Signal) -> GroupSignal,
+) {
+    let pid = child.id();
+    let mut serving = true;
+    let status = loop {
+        tokio::select! {
+            biased;
+            status = child.wait() => break status,
+            request = owner.next_request(), if serving => match request {
+                Some(request) => {
+                    let outcome = deliver(&mut child, request.signal());
+                    request.answer(outcome);
+                }
+                None => serving = false,
+            },
+        }
+    };
+    let outcome = match status {
+        Ok(status) => ExitOutcome {
+            code: status.code(),
+            signal: status.signal(),
+        },
+        Err(err) => {
+            tracing::warn!(?pid, error = %err, "failed to reap child");
+            ExitOutcome {
+                code: None,
+                signal: None,
+            }
+        }
+    };
+    owner.notify(outcome);
 }
 
 /// SIGKILLs a probe child's whole process group when dropped before
@@ -1667,5 +1733,60 @@ mod tests {
                 describe(&survivors)
             );
         }
+    }
+
+    #[tokio::test]
+    async fn the_owner_signals_the_group_while_unreaped_and_never_after_the_reap() {
+        use orch_core::process::{ExitState, GroupSignal};
+        let pm = SystemProcessManager::new();
+        let child = pm
+            .spawn(
+                "sh",
+                // Forked before `up`, as in the group-kill test above.
+                &sh("sleep 30 & sleep 30 & printf 'up\\n'; wait"),
+                SpawnOptions::default(),
+            )
+            .expect("spawn");
+        let mut out = [0u8; 3];
+        let mut stdout = child.stdout.expect("stdout");
+        stdout.read_exact(&mut out).await.expect("read");
+        assert_eq!(child.exit.state(), ExitState::Pending);
+        // The owner holds the unreaped leader, so its group is still its own.
+        assert_eq!(
+            child.exit.signal_group(Signal::Kill).outcome().await,
+            GroupSignal::Delivered
+        );
+        assert_eq!(child.exit.wait().await.signal, Some(9));
+        if let Err(survivors) = wait_for_no_live_members(child.pid, Duration::from_secs(10)).await {
+            panic!("the owner's signal missed {}", describe(&survivors));
+        }
+        // Reaped: the id may be anyone's now, and nothing is sent to it.
+        assert_eq!(
+            child.exit.signal_group(Signal::Kill).outcome().await,
+            GroupSignal::Reaped
+        );
+    }
+
+    #[test]
+    fn a_finished_handle_is_never_reported_as_signalled() {
+        use orch_core::process::GroupSignal;
+        // A finished handle has no id; tokio's own `start_kill` then reports
+        // success without signalling. The owner's answer must not follow it.
+        assert_eq!(deliver_to(None, Signal::Kill, || true), GroupSignal::Reaped);
+        assert_eq!(deliver_to(None, Signal::Term, || true), GroupSignal::Reaped);
+        // An id that names no single process falls back to the handle's kill,
+        // and to a refusal when that is refused or not a kill.
+        assert_eq!(
+            deliver_to(Some(0), Signal::Kill, || true),
+            GroupSignal::Delivered
+        );
+        assert_eq!(
+            deliver_to(Some(0), Signal::Kill, || false),
+            GroupSignal::Failed
+        );
+        assert_eq!(
+            deliver_to(Some(0), Signal::Term, || true),
+            GroupSignal::Failed
+        );
     }
 }
