@@ -863,12 +863,16 @@ pub struct SpawnedChild { pid: u32, stdout: Option<ChildReader>,
                           stderr: Option<ChildReader>, stdin: Option<ChildWriter>,
                           exit: ExitSignal }
 impl SpawnedChild { fn from_tokio(pid, stdout, stderr, stdin, exit) -> SpawnedChild }
+pub enum WorkspaceTool { Git, Rsync }            // ADR 0029
 
 pub trait ProcessManager {
     fn is_alive(&self, pid: u32) -> bool;
     fn kill(&self, pid: u32, signal: Signal);
     async fn kill_with_grace(&self, pid: u32, grace: Duration);
     fn spawn(&self, command: &str, args: &[String], opts: SpawnOptions) -> Result<SpawnedChild>;
+    // ADR 0029: provided; the default refuses and creates no child
+    fn spawn_workspace_tool(&self, tool: WorkspaceTool, args: &[String], opts: SpawnOptions)
+        -> Result<SpawnedChild>;
 }
 
 pub const DEFAULT_KILL_GRACE: Duration;   // 10 s
@@ -883,8 +887,18 @@ a real implementation is a one-line change from the original shape.
 
 `spawn` starts the child at once and takes its working directory as a `PathBuf`. The held start that T12 needs, and the
 identity of a process that survives a restart, are a companion port,
-[Amendment 5](#amendment-5--a-held-process-port-beside-processmanager-t12); the four methods above stay as they are until
-T24.
+[Amendment 5](#amendment-5--a-held-process-port-beside-processmanager-t12); the first four methods above stay as they are
+until T24.
+
+`spawn_workspace_tool` is the fifth method, added by
+[ADR 0029](decisions/0029-workspace-tool-launch-on-process-manager.md) for the workspace code alone. Its provided body
+refuses with `Err` (`workspace tool launch unsupported`) before any child exists and never forwards to `spawn`, so every
+other implementation, `FakeProcessManager` included, compiles unchanged and refuses. Only `SystemProcessManager` and
+`SnapshotEnvProcessManager` override it, and only on Linux. They pick `/usr/bin/git` or `/usr/bin/rsync`, take the
+caller's arguments as separate argv entries, and after every environment layer replace the child's environment with
+exactly `PATH=/usr/bin:/bin`, `LANG=C`, `LC_ALL=C`, `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_SYSTEM=/dev/null` and
+`GIT_CONFIG_GLOBAL=/dev/null`. Each uses the same gate, work lease (where it has one), process group and supervision as
+its own `spawn`, and the child enters `opts.cwd` by path. Adapters and agent launches never call it.
 
 ## 5. `orch_core::workspace`
 
@@ -1319,7 +1333,10 @@ pub trait HeldProcessManager: Send + Sync {                  // no default metho
 }
 ```
 
-**Not changed.** `ProcessManager` keeps its four methods, gains no method, no supertrait and no blanket implementation.
+**Not changed.** This amendment gives `ProcessManager` no method, no supertrait and no blanket implementation. The one
+method that it gained later, the default-refusing `spawn_workspace_tool` of
+[ADR 0029](decisions/0029-workspace-tool-launch-on-process-manager.md) (§4), is not part of this port, is not a held
+start and is never an agent's launch.
 `SpawnOptions` keeps its four fields (`cwd` stays a `PathBuf`), and `ExecuteParams`, `Adapter`, `SpawnedChild`, `ExitSignal`,
 `SpawnAdmission`, `SpawnReservation` and `FakeProcessManager` compile as they did. Every implementation of `ProcessManager`
 in the tree (`SystemProcessManager` and `SnapshotEnvProcessManager` in `orch-infra`, `FakeProcessManager` in `orch-core`,

@@ -29,6 +29,9 @@ use orch_core::process::{
     REMOTE_ENV_PASSTHROUGH, Signal, SpawnOptions, SpawnedChild, StdioMode, secret_env_names,
 };
 
+#[cfg(target_os = "linux")]
+use orch_core::process::WorkspaceTool;
+
 /// The real process manager. Stateless and cheap to clone.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SystemProcessManager;
@@ -129,7 +132,17 @@ impl ProcessManager for SystemProcessManager {
     }
 
     fn spawn(&self, command: &str, args: &[String], opts: SpawnOptions) -> Result<SpawnedChild> {
-        spawn_with(command, args, opts, None, None)
+        spawn_with(command, args, opts, None, None, false)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn spawn_workspace_tool(
+        &self,
+        tool: WorkspaceTool,
+        args: &[String],
+        opts: SpawnOptions,
+    ) -> Result<SpawnedChild> {
+        spawn_with(workspace_tool_path(tool), args, opts, None, None, true)
     }
 }
 
@@ -138,7 +151,8 @@ impl ProcessManager for SystemProcessManager {
 /// snapshot taken at daemon start, then the per-spawn overlay
 /// ([`SpawnOptions::env`]), then `forced` (the daemon's own routing keys,
 /// which an inherited shell variable must not redirect). Signals and
-/// liveness are exactly [`SystemProcessManager`]'s.
+/// liveness are exactly [`SystemProcessManager`]'s. Workspace tools then apply
+/// their closed environment projection.
 ///
 /// The daemon uses this so that what an agent's child inherits is decided
 /// once, at the owner's explicit start, and never by a later `set_var` or by
@@ -154,7 +168,7 @@ pub struct SnapshotEnvProcessManager {
 pub struct EnvSnapshot {
     /// Inherited variables, already filtered by the daemon's denylist.
     pub base: Vec<(OsString, OsString)>,
-    /// Applied last, over the per-spawn overlay.
+    /// Applied over the per-spawn overlay, before workspace-tool projection.
     pub forced: Vec<(String, String)>,
 }
 
@@ -224,26 +238,50 @@ impl ProcessManager for SnapshotEnvProcessManager {
             opts,
             Some(&self.snapshot),
             self.work.as_ref(),
+            false,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn spawn_workspace_tool(
+        &self,
+        tool: WorkspaceTool,
+        args: &[String],
+        opts: SpawnOptions,
+    ) -> Result<SpawnedChild> {
+        spawn_with(
+            workspace_tool_path(tool),
+            args,
+            opts,
+            Some(&self.snapshot),
+            self.work.as_ref(),
+            true,
         )
     }
 }
 
-/// `snapshot: None` inherits this process's environment, as orch always has.
-fn spawn_with(
+// Other hosts retain the trait's fail-closed default until their tools are signed.
+#[cfg(target_os = "linux")]
+fn workspace_tool_path(tool: WorkspaceTool) -> &'static str {
+    match tool {
+        WorkspaceTool::Git => "/usr/bin/git",
+        WorkspaceTool::Rsync => "/usr/bin/rsync",
+    }
+}
+
+// Construction and use share the existing gate. Production immediately spawns;
+// tests inspect inert commands without executing any image.
+fn with_spawn_command<T>(
     command: &str,
     args: &[String],
-    opts: SpawnOptions,
+    opts: &SpawnOptions,
     snapshot: Option<&EnvSnapshot>,
-    work: Option<&Arc<super::gate::SpawnWork>>,
-) -> Result<SpawnedChild> {
-    let lease = work
-        .map(|work| {
-            super::gate::take_admitted_work(work)
-                .or_else(|| work.track())
-                .ok_or_else(|| Error::other("spawn admission closed"))
-        })
-        .transpose()?;
-    let mut child = super::gate::with_spawn_gate(|| {
+    workspace_tool: bool,
+    use_command: impl FnOnce(tokio::process::Command) -> T,
+) -> T {
+    super::gate::with_spawn_gate(|| {
+        #[cfg(all(test, target_os = "linux"))]
+        let command = &test_launch::select(command);
         let mut cmd = tokio::process::Command::new(command);
         cmd.args(args)
             .stdin(match opts.stdin {
@@ -293,13 +331,49 @@ fn spawn_with(
             }
         }
 
+        // WT3: this is deliberately after every composition layer, including future
+        // forced names. No input supplies a retained value before the first image.
+        if workspace_tool {
+            cmd.env_clear().envs([
+                ("PATH", "/usr/bin:/bin"),
+                ("LANG", "C"),
+                ("LC_ALL", "C"),
+                ("GIT_CONFIG_NOSYSTEM", "1"),
+                ("GIT_CONFIG_SYSTEM", "/dev/null"),
+                ("GIT_CONFIG_GLOBAL", "/dev/null"),
+            ]);
+        }
+
         // node's `detached: true`: a new process group whose pgid is the
         // child's pid, which is what makes `kill(-pid)` reach the whole tree.
         cmd.process_group(0);
 
-        cmd.spawn()
+        use_command(cmd)
     })
-    .map_err(|source| spawn_error(command, source))?;
+}
+
+/// Ordinary spawns with `snapshot: None` inherit this process's environment.
+/// Workspace tools close both environment paths after composition.
+fn spawn_with(
+    command: &str,
+    args: &[String],
+    opts: SpawnOptions,
+    snapshot: Option<&EnvSnapshot>,
+    work: Option<&Arc<super::gate::SpawnWork>>,
+    workspace_tool: bool,
+) -> Result<SpawnedChild> {
+    let lease = work
+        .map(|work| {
+            super::gate::take_admitted_work(work)
+                .or_else(|| work.track())
+                .ok_or_else(|| Error::other("spawn admission closed"))
+        })
+        .transpose()?;
+    let mut child =
+        with_spawn_command(command, args, &opts, snapshot, workspace_tool, |mut cmd| {
+            cmd.spawn()
+        })
+        .map_err(|source| spawn_error(command, source))?;
     // A child with no pid is reported as `Failed to spawn process: <command>`;
     // here that case is the `Err` above, and
     // a successfully spawned child always has one until it is reaped.
@@ -382,6 +456,78 @@ fn spawn_error(command: &str, source: std::io::Error) -> Error {
     }
 }
 
+/// Test-only substitution at the launch boundary, so the real
+/// `spawn_workspace_tool` overrides can run without the host's `/usr/bin` tools.
+///
+/// It is armed per fixture on the calling thread (a spawn builds its command on
+/// that thread, inside [`with_spawn_command`]), so concurrent tests and any
+/// spawn made while no guard is held see the requested program unchanged. An
+/// armed substitution replaces only the one absolute program the fixture
+/// expects; any other request is recorded and made unlaunchable, so a misrouted
+/// override fails instead of running the wrong thing. Compiled out of every
+/// non-test build.
+#[cfg(all(test, target_os = "linux"))]
+mod test_launch {
+    use std::cell::RefCell;
+    use std::path::PathBuf;
+
+    struct Armed {
+        expected: &'static str,
+        replacement: PathBuf,
+        requested: Vec<String>,
+    }
+
+    thread_local! {
+        static ARMED: RefCell<Option<Armed>> = const { RefCell::new(None) };
+    }
+
+    /// Held while a substitution is armed on this thread; dropping it disarms.
+    pub(super) struct Substitution;
+
+    impl Substitution {
+        pub(super) fn arm(expected: &'static str, replacement: PathBuf) -> Self {
+            assert!(expected.starts_with('/'), "expected program is absolute");
+            ARMED.with(|armed| {
+                let previous = armed.borrow_mut().replace(Armed {
+                    expected,
+                    replacement,
+                    requested: Vec::new(),
+                });
+                assert!(previous.is_none(), "one substitution per thread at a time");
+            });
+            Substitution
+        }
+
+        /// Disarms and returns the programs requested while armed.
+        pub(super) fn finish(self) -> Vec<String> {
+            ARMED
+                .with(|armed| armed.borrow_mut().take())
+                .map(|armed| armed.requested)
+                .unwrap_or_default()
+        }
+    }
+
+    impl Drop for Substitution {
+        fn drop(&mut self) {
+            ARMED.with(|armed| armed.borrow_mut().take());
+        }
+    }
+
+    pub(super) fn select(requested: &str) -> String {
+        ARMED.with(|armed| match armed.borrow_mut().as_mut() {
+            None => requested.to_owned(),
+            Some(armed) => {
+                armed.requested.push(requested.to_owned());
+                if requested == armed.expected {
+                    armed.replacement.to_string_lossy().into_owned()
+                } else {
+                    format!("/nonexistent/misrouted{requested}")
+                }
+            }
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -417,6 +563,725 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         false
+    }
+
+    /// Fail unless `path` has exactly `mode` (the permission bits).
+    #[cfg(target_os = "linux")]
+    fn assert_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        let actual = std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(actual, mode, "{}", path.display());
+    }
+
+    /// A fixture root that only this test's user can enter. The mode is applied
+    /// by `mkdir` itself, so there is no moment when the umask decides who can
+    /// replace what the fixture later executes.
+    #[cfg(target_os = "linux")]
+    fn private_fixture_root() -> tempfile::TempDir {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::Builder::new()
+            .prefix("workspace-tools-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        assert_mode(root.path(), 0o700);
+        root
+    }
+
+    /// A new directory created 0700 by `mkdir` itself.
+    #[cfg(target_os = "linux")]
+    fn private_dir(parent: &Path, name: &str) -> PathBuf {
+        use std::os::unix::fs::DirBuilderExt;
+        let path = parent.join(name);
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .unwrap();
+        assert_mode(&path, 0o700);
+        path
+    }
+
+    /// A private stand-in for a host workspace tool: a script in the test's own
+    /// directory that reports who it is, how it was launched and what it saw, as
+    /// NUL-terminated fields: `name`, `$0`, `$PPID`, physical cwd, whether the
+    /// relative operand `input with spaces` resolves from that cwd, `$#`, then
+    /// each argument. NUL framing keeps empty and newline-bearing arguments
+    /// unambiguous. The suite must not depend on which tools the host installs.
+    ///
+    /// A reaped child writes the file. A write descriptor opened in this process
+    /// can be inherited by another test's concurrent fork and stay open until
+    /// that fork execs, which makes executing the script fail with ETXTBSY
+    /// (rust-lang/rust#114554) however promptly this process closes its own copy.
+    /// Waiting for the child's exit signal, which follows its reaping, leaves
+    /// no writer before any exec of the file. The child goes through the
+    /// manager's own gated spawn, not a second process builder.
+    #[cfg(target_os = "linux")]
+    async fn write_synthetic_tool(dir: &Path, name: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        let script = format!(
+            "#!/bin/sh\n\
+             if [ -e 'input with spaces' ]; then seen=present; else seen=missing; fi\n\
+             printf '%s\\0' '{name}' \"$0\" \"$PPID\" \"$(pwd -P)\" \"$seen\" \"$#\" \"$@\"\n"
+        );
+        // `set -C` makes the redirection an exclusive create, and `umask 077`
+        // makes it 0600 from the first instant.
+        let mut writer = SystemProcessManager::new()
+            .spawn(
+                "/bin/sh",
+                &[
+                    "-c".to_owned(),
+                    "umask 077; set -C; printf '%s' \"$1\" > \"$2\"".to_owned(),
+                    "sh".to_owned(),
+                    script,
+                    path.to_str().unwrap().to_owned(),
+                ],
+                SpawnOptions::default(),
+            )
+            .unwrap();
+        let mut stderr = String::new();
+        writer
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .await
+            .unwrap();
+        assert!(
+            writer.exit.wait().await.success(),
+            "writing {}: {stderr}",
+            path.display()
+        );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_mode(&path, 0o700);
+        path
+    }
+
+    /// What a synthetic tool reported.
+    #[cfg(target_os = "linux")]
+    #[derive(Debug, PartialEq, Eq)]
+    struct ToolReport {
+        name: String,
+        program: String,
+        parent: u32,
+        cwd: PathBuf,
+        operand: String,
+        args: Vec<String>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl ToolReport {
+        fn parse(output: &[u8]) -> ToolReport {
+            let mut fields: Vec<String> = output
+                .split(|byte| *byte == 0)
+                .map(|field| String::from_utf8(field.to_vec()).unwrap())
+                .collect();
+            assert_eq!(fields.pop().as_deref(), Some(""), "output must end in NUL");
+            let args = fields.split_off(6);
+            assert_eq!(fields[5], args.len().to_string(), "argument count");
+            ToolReport {
+                name: fields[0].clone(),
+                program: fields[1].clone(),
+                parent: fields[2].parse().unwrap(),
+                cwd: PathBuf::from(&fields[3]),
+                operand: fields[4].clone(),
+                args,
+            }
+        }
+    }
+
+    /// The two managers, by the name each failure message uses.
+    #[cfg(target_os = "linux")]
+    fn both_managers(
+        snapshot: &SnapshotEnvProcessManager,
+    ) -> [(&'static str, &dyn ProcessManager); 2] {
+        [("system", &SystemProcessManager), ("snapshot", snapshot)]
+    }
+
+    /// Call the manager's own `spawn_workspace_tool` override with the launch
+    /// boundary armed for this call only: a request for the absolute program
+    /// `expected` runs `replacement` instead, anything else is refused. Returns
+    /// the spawn result and every program the override asked to launch.
+    #[cfg(target_os = "linux")]
+    fn spawn_through_override(
+        manager: &dyn ProcessManager,
+        tool: orch_core::process::WorkspaceTool,
+        expected: &'static str,
+        replacement: &Path,
+        args: &[String],
+        opts: SpawnOptions,
+    ) -> (Result<SpawnedChild>, Vec<String>) {
+        let armed = test_launch::Substitution::arm(expected, replacement.to_path_buf());
+        let spawned = manager.spawn_workspace_tool(tool, args, opts);
+        (spawned, armed.finish())
+    }
+
+    /// Drain a launched synthetic tool and parse its report.
+    #[cfg(target_os = "linux")]
+    async fn report_of(mut child: SpawnedChild) -> ToolReport {
+        let mut output = Vec::new();
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_end(&mut output)
+            .await
+            .unwrap();
+        let mut stderr = String::new();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .await
+            .unwrap();
+        assert!(stderr.is_empty(), "{stderr}");
+        assert!(child.exit.wait().await.success());
+        ToolReport::parse(&output)
+    }
+
+    /// The tools both overrides must select, with the absolute path each must
+    /// ask the launch boundary for. The paths are written out here, not taken
+    /// from `workspace_tool_path`, so a wrong mapping is a failure.
+    #[cfg(target_os = "linux")]
+    fn selected_tools() -> [(
+        orch_core::process::WorkspaceTool,
+        &'static str,
+        &'static str,
+    ); 2] {
+        use orch_core::process::WorkspaceTool;
+        [
+            (WorkspaceTool::Git, "git", "/usr/bin/git"),
+            (WorkspaceTool::Rsync, "rsync", "/usr/bin/rsync"),
+        ]
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn workspace_tools_launch_directly_on_both_managers() {
+        let root = private_fixture_root();
+        let cwd = std::fs::canonicalize(root.path()).unwrap();
+        let snapshot = SnapshotEnvProcessManager::new(EnvSnapshot::default());
+        for (label, manager) in both_managers(&snapshot) {
+            let bin = private_dir(root.path(), &format!("bin-{label}"));
+            for (tool, name, program) in selected_tools() {
+                let synthetic = write_synthetic_tool(&bin, name).await;
+                let (spawned, requested) = spawn_through_override(
+                    manager,
+                    tool,
+                    program,
+                    &synthetic,
+                    &args(&["--version"]),
+                    spawn_options_in(root.path()),
+                );
+                // The override asked for exactly this absolute program, once.
+                assert_eq!(requested, [program], "{label} {name}");
+                let report =
+                    report_of(spawned.unwrap_or_else(|e| panic!("{label} {name}: {e}"))).await;
+                // The launched program is the substitute, started by this process
+                // with no shell or wrapper in between.
+                assert_eq!(report.name, name, "{label}");
+                assert_eq!(
+                    report.program,
+                    synthetic.to_str().unwrap(),
+                    "{label} {name}"
+                );
+                assert_eq!(report.parent, std::process::id(), "{label} {name}");
+                assert_eq!(report.cwd, cwd, "{label} {name}");
+                assert_eq!(report.args, ["--version"], "{label} {name}");
+            }
+        }
+    }
+
+    /// The substitution is what makes the two fixtures above meaningful, so it
+    /// must go red when an override picks the wrong tool, and must not outlive
+    /// the call that armed it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn workspace_tool_launch_substitution_refuses_a_misrouted_program() {
+        use orch_core::process::WorkspaceTool;
+        let root = private_fixture_root();
+        let snapshot = SnapshotEnvProcessManager::new(EnvSnapshot::default());
+        let synthetic = write_synthetic_tool(root.path(), "rsync").await;
+        for (label, manager) in both_managers(&snapshot) {
+            // Expecting rsync but being asked for git is a misrouted override.
+            let (spawned, requested) = spawn_through_override(
+                manager,
+                WorkspaceTool::Git,
+                "/usr/bin/rsync",
+                &synthetic,
+                &args(&["--version"]),
+                spawn_options_in(root.path()),
+            );
+            assert_eq!(requested, ["/usr/bin/git"], "{label}");
+            match spawned {
+                Ok(_) => panic!("{label}: a misrouted program must not launch"),
+                Err(Error::Io { source, .. }) => {
+                    assert_eq!(source.kind(), std::io::ErrorKind::NotFound, "{label}");
+                }
+                Err(other) => panic!("{label}: {other}"),
+            }
+            // Nothing stays armed after the call.
+            assert_eq!(
+                test_launch::select("/usr/bin/git"),
+                "/usr/bin/git",
+                "{label}"
+            );
+        }
+    }
+
+    /// Regression for the executable-busy race: while other tasks fork
+    /// continuously (as concurrently running tests do), freshly written tools
+    /// must still execute. Writing from this process fails this within a few
+    /// iterations; writing from a reaped child never does.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn synthetic_tools_execute_while_other_tasks_fork() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let root = private_fixture_root();
+        let stop = Arc::new(AtomicBool::new(false));
+        let forkers: Vec<_> = (0..3)
+            .map(|_| {
+                let stop = Arc::clone(&stop);
+                tokio::spawn(async move {
+                    while !stop.load(Ordering::Relaxed) {
+                        let child = SystemProcessManager::new()
+                            .spawn("/bin/true", &[], SpawnOptions::default())
+                            .unwrap();
+                        assert!(child.exit.wait().await.success());
+                    }
+                })
+            })
+            .collect();
+        let mut outcome = Vec::new();
+        for index in 0..50 {
+            let tool = write_synthetic_tool(root.path(), &format!("tool-{index}")).await;
+            outcome.push(
+                match SystemProcessManager::new().spawn(
+                    tool.to_str().unwrap(),
+                    &[],
+                    SpawnOptions::default(),
+                ) {
+                    Ok(child) => Ok(child.exit.wait().await.success()),
+                    Err(error) => Err(error.to_string()),
+                },
+            );
+        }
+        stop.store(true, Ordering::Relaxed);
+        for forker in forkers {
+            forker.await.unwrap();
+        }
+        for (index, outcome) in outcome.into_iter().enumerate() {
+            assert_eq!(outcome, Ok(true), "tool-{index}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn workspace_tool_commands_project_all_layers_before_any_image() {
+        use std::os::unix::ffi::OsStringExt;
+        // These entries are inert: inspect Command without executing any image.
+        let names = [
+            "PATH",
+            "LANG",
+            "LC_ALL",
+            "HOME",
+            "XDG_CONFIG_HOME",
+            "ORCH_SOCKET",
+            "ORCH_FUTURE_FORCED",
+            "HF_TOKEN",
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+            "LD_AUDIT",
+            "BASH_ENV",
+            "ENV",
+            "SHELLOPTS",
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_KEY_0",
+            "GIT_CONFIG_VALUE_0",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_CONFIG_NOSYSTEM",
+            "GIT_CONFIG_SYSTEM",
+            "GIT_CONFIG_GLOBAL",
+            "GIT_EXEC_PATH",
+            "GIT_TEMPLATE_DIR",
+            "GIT_SSH",
+            "GIT_SSH_COMMAND",
+            "GIT_ASKPASS",
+            "GIT_DIR",
+            "GIT_COMMON_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_CEILING_DIRECTORIES",
+            REMOTE_ENV_PASSTHROUGH,
+        ];
+        let snapshot = EnvSnapshot {
+            base: names
+                .iter()
+                .map(|name| ((*name).into(), "base".into()))
+                .chain([(
+                    OsString::from_vec(b"NON_UTF8_\xff".to_vec()),
+                    OsString::from_vec(vec![0xff]),
+                )])
+                .collect(),
+            forced: names
+                .iter()
+                .map(|name| ((*name).into(), "forced".into()))
+                .collect(),
+        };
+        let expected: BTreeMap<OsString, Option<OsString>> = [
+            ("PATH", "/usr/bin:/bin"),
+            ("LANG", "C"),
+            ("LC_ALL", "C"),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+            ("GIT_CONFIG_SYSTEM", "/dev/null"),
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.into(), Some(v.into())))
+        .collect();
+        for tool in [WorkspaceTool::Git, WorkspaceTool::Rsync] {
+            for inherit_env in [EnvInheritance::Full, EnvInheritance::WithoutSecrets] {
+                let opts = SpawnOptions {
+                    cwd: PathBuf::from(OsString::from_vec(b"cwd with spaces_\xff".to_vec())),
+                    env: names
+                        .iter()
+                        .map(|name| ((*name).into(), "overlay".into()))
+                        .collect(),
+                    inherit_env,
+                    ..Default::default()
+                };
+                for snapshot in [None, Some(&snapshot)] {
+                    let argv = args(&["first argument", "second", ""]);
+                    let command = with_spawn_command(
+                        workspace_tool_path(tool),
+                        &argv,
+                        &opts,
+                        snapshot,
+                        true,
+                        |command| command,
+                    );
+                    let command = command.as_std();
+                    assert_eq!(command.get_program(), workspace_tool_path(tool));
+                    assert_eq!(
+                        command.get_args().collect::<Vec<_>>(),
+                        argv.iter().map(std::ffi::OsStr::new).collect::<Vec<_>>()
+                    );
+                    assert_eq!(command.get_current_dir(), Some(opts.cwd.as_path()));
+                    assert_eq!(
+                        command
+                            .get_envs()
+                            .map(|(k, v)| (k.to_owned(), v.map(ToOwned::to_owned)))
+                            .collect::<BTreeMap<_, _>>(),
+                        expected
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn workspace_tools_isolate_benign_global_configuration() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("benign config");
+        std::fs::write(&config, "[w3]\n marker = visible\n").unwrap();
+        let config = config.to_str().unwrap().to_owned();
+        let snapshot = SnapshotEnvProcessManager::new(EnvSnapshot {
+            base: vec![("GIT_CONFIG_GLOBAL".into(), config.clone().into())],
+            forced: vec![("GIT_CONFIG_GLOBAL".into(), config.clone())],
+        });
+        for manager in [&SystemProcessManager as &dyn ProcessManager, &snapshot] {
+            let mut child = manager
+                .spawn_workspace_tool(
+                    WorkspaceTool::Git,
+                    &args(&["config", "--global", "--get", "w3.marker"]),
+                    SpawnOptions {
+                        cwd: dir.path().to_path_buf(),
+                        env: [("GIT_CONFIG_GLOBAL".into(), config.clone())].into(),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            let mut output = String::new();
+            child
+                .stdout
+                .take()
+                .unwrap()
+                .read_to_string(&mut output)
+                .await
+                .unwrap();
+            assert_eq!(child.exit.wait().await.code, Some(1));
+            assert!(output.is_empty());
+            // Ordinary launch still accepts the same benign overlay.
+            let mut child = manager
+                .spawn(
+                    "/usr/bin/git",
+                    &args(&["config", "--global", "--get", "w3.marker"]),
+                    SpawnOptions {
+                        cwd: dir.path().to_path_buf(),
+                        env: [("GIT_CONFIG_GLOBAL".into(), config.clone())].into(),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            let mut output = String::new();
+            child
+                .stdout
+                .take()
+                .unwrap()
+                .read_to_string(&mut output)
+                .await
+                .unwrap();
+            assert!(child.exit.wait().await.success());
+            assert_eq!(output, "visible\n");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn workspace_tools_preserve_cwd_and_individual_arguments() {
+        let root = private_fixture_root();
+        // The cwd and the relative operand both contain spaces: only the exact
+        // directory makes `input with spaces` resolve.
+        let cwd = std::fs::canonicalize(root.path())
+            .unwrap()
+            .join("directory with spaces");
+        std::fs::create_dir(&cwd).unwrap();
+        std::fs::write(cwd.join("input with spaces"), "").unwrap();
+        let argv = args(&[
+            "-a",
+            "--",
+            "input with spaces",
+            "destination with spaces/",
+            "",
+            "*",
+            "$HOME `id` ;&|",
+            "it's \"quoted\"",
+            "two\nlines",
+            "-n",
+        ]);
+        let snapshot = SnapshotEnvProcessManager::new(EnvSnapshot::default());
+        for (label, manager) in both_managers(&snapshot) {
+            let bin = private_dir(root.path(), &format!("bin-{label}"));
+            for (tool, name, program) in selected_tools() {
+                let synthetic = write_synthetic_tool(&bin, name).await;
+                let (spawned, requested) = spawn_through_override(
+                    manager,
+                    tool,
+                    program,
+                    &synthetic,
+                    &argv,
+                    spawn_options_in(&cwd),
+                );
+                assert_eq!(requested, [program], "{label} {name}");
+                let report =
+                    report_of(spawned.unwrap_or_else(|e| panic!("{label} {name}: {e}"))).await;
+                assert_eq!(report.name, name, "{label}");
+                assert_eq!(report.cwd, cwd, "{label} {name}");
+                assert_eq!(report.operand, "present", "{label} {name}");
+                assert_eq!(report.args, argv, "{label} {name}");
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn workspace_tool_gate_and_work_lease_cover_pipes_through_reaping() {
+        use crate::process::gate::{
+            SpawnObservation, SpawnObserver, SpawnSite, SpawnStage, SpawnWork, reserve_observed,
+        };
+        use std::sync::{Mutex, PoisonError};
+        use tokio::io::AsyncWriteExt;
+        #[derive(Default)]
+        struct Observer(Mutex<Vec<SpawnStage>>);
+        impl SpawnObserver for Observer {
+            fn observe(&self, event: SpawnObservation) {
+                self.0
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(event.stage);
+            }
+        }
+        let work = Arc::new(SpawnWork::default());
+        let manager =
+            SnapshotEnvProcessManager::new(EnvSnapshot::default()).with_spawn_work(work.clone());
+        let observer = Arc::new(Observer::default());
+        let reservation = reserve_observed(SpawnSite::Workspace, Some(observer.clone())).await;
+        let mut child = reservation
+            .run(|| {
+                manager.spawn_workspace_tool(
+                    WorkspaceTool::Git,
+                    &args(&["hash-object", "--stdin"]),
+                    SpawnOptions {
+                        stdin: StdioMode::Pipe,
+                        ..Default::default()
+                    },
+                )
+            })
+            .unwrap();
+        let mut guard = GroupKillGuard::new(&manager, child.pid);
+        assert_eq!(
+            *observer.0.lock().unwrap(),
+            [SpawnStage::Waiting, SpawnStage::Entered]
+        );
+        assert!(!work.is_idle());
+        assert_eq!(
+            nix::unistd::getpgid(Some(Pid::from_raw(child.pid as i32)))
+                .unwrap()
+                .as_raw() as u32,
+            child.pid
+        );
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(b"abc").await.unwrap();
+        stdin.shutdown().await.unwrap();
+        drop(stdin);
+        let mut output = String::new();
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut output)
+            .await
+            .unwrap();
+        assert_eq!(output, "f2ba8f84ab5c1bce84a7b441cb1959cfc7093b7f\n");
+        let mut stderr = String::new();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .await
+            .unwrap();
+        assert!(stderr.is_empty());
+        assert!(child.exit.wait().await.success());
+        guard.disarm();
+        tokio::time::timeout(Duration::from_secs(10), work.wait_idle())
+            .await
+            .unwrap();
+        assert!(!manager.is_alive(child.pid));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn workspace_tool_drop_retains_child_and_lease_until_signal_and_reap() {
+        use crate::process::gate::SpawnWork;
+        let work = Arc::new(SpawnWork::default());
+        let manager =
+            SnapshotEnvProcessManager::new(EnvSnapshot::default()).with_spawn_work(work.clone());
+        let mut child = manager
+            .spawn_workspace_tool(
+                WorkspaceTool::Git,
+                &args(&["hash-object", "--stdin"]),
+                SpawnOptions {
+                    stdin: StdioMode::Pipe,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let pid = child.pid;
+        let exit = child.exit.clone();
+        let mut guard = GroupKillGuard::new(&manager, pid);
+        drop(child);
+        assert!(manager.is_alive(pid));
+        assert!(!work.is_idle());
+        manager.kill_with_grace(pid, Duration::from_secs(2)).await;
+        assert_eq!(exit.wait().await.signal, Some(15));
+        guard.disarm();
+        drop(stdin);
+        tokio::time::timeout(Duration::from_secs(10), work.wait_idle())
+            .await
+            .unwrap();
+        assert!(!manager.is_alive(pid));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn workspace_tool_setup_failure_and_sealed_admission_fail_closed() {
+        use crate::process::gate::{SpawnSite, SpawnWork, reserve_spawn};
+        let dir = tempfile::tempdir().unwrap();
+        let work = Arc::new(SpawnWork::default());
+        let manager =
+            SnapshotEnvProcessManager::new(EnvSnapshot::default()).with_spawn_work(work.clone());
+        for tool in [WorkspaceTool::Git, WorkspaceTool::Rsync] {
+            assert!(
+                manager
+                    .spawn_workspace_tool(
+                        tool,
+                        &args(&["--version"]),
+                        spawn_options_in(dir.path().join("missing"))
+                    )
+                    .is_err()
+            );
+            assert!(work.is_idle());
+        }
+        work.seal();
+        for tool in [WorkspaceTool::Git, WorkspaceTool::Rsync] {
+            let reservation = reserve_spawn(SpawnSite::Workspace).await;
+            assert!(
+                reservation
+                    .run(|| manager.spawn_workspace_tool(
+                        tool,
+                        &args(&["--version"]),
+                        SpawnOptions::default()
+                    ))
+                    .is_err()
+            );
+            assert!(work.is_idle());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn workspace_tool_admission_remains_single_use_and_manager_specific() {
+        use crate::process::gate::{SpawnDomain, SpawnWork, TrackedSpawnAdmission};
+        use orch_core::process::SpawnAdmission;
+        let work = Arc::new(SpawnWork::default());
+        let other = Arc::new(SpawnWork::default());
+        let admission = TrackedSpawnAdmission::new(SpawnDomain::default(), work.clone());
+        let manager =
+            SnapshotEnvProcessManager::new(EnvSnapshot::default()).with_spawn_work(work.clone());
+        let other_manager =
+            SnapshotEnvProcessManager::new(EnvSnapshot::default()).with_spawn_work(other.clone());
+        let mut reservation = admission.reserve().await;
+        assert!(reservation.try_admit());
+        work.seal();
+        other.seal();
+        let child = {
+            let _scope = reservation.enter();
+            assert!(
+                other_manager
+                    .spawn_workspace_tool(
+                        WorkspaceTool::Git,
+                        &args(&["--version"]),
+                        SpawnOptions::default()
+                    )
+                    .is_err()
+            );
+            let child = manager
+                .spawn_workspace_tool(
+                    WorkspaceTool::Git,
+                    &args(&["--version"]),
+                    SpawnOptions::default(),
+                )
+                .unwrap();
+            assert!(
+                manager
+                    .spawn_workspace_tool(
+                        WorkspaceTool::Rsync,
+                        &args(&["--version"]),
+                        SpawnOptions::default()
+                    )
+                    .is_err()
+            );
+            child
+        };
+        assert!(child.exit.wait().await.success());
+        tokio::time::timeout(Duration::from_secs(10), work.wait_idle())
+            .await
+            .unwrap();
+        assert!(other.is_idle());
     }
 
     #[tokio::test]

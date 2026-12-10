@@ -150,6 +150,14 @@ where
         .collect()
 }
 
+/// Trusted local workspace tools. The process owner selects the executable
+/// and constructs the closed environment; callers supply only individual argv.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceTool {
+    Git,
+    Rsync,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SpawnOptions {
     pub cwd: PathBuf,
@@ -322,6 +330,25 @@ pub trait ProcessManager: Send + Sync {
     /// goes through. The orchestrator's own grace-period kills are still
     /// required — see the spec issue in `docs/TRAITS-FROZEN.md`.
     fn spawn(&self, command: &str, args: &[String], opts: SpawnOptions) -> Result<SpawnedChild>;
+
+    /// Launch a trusted workspace tool directly, with a closed environment
+    /// constructed after all base, overlay and forced composition. Options
+    /// cannot broaden that environment. Implementations share their existing
+    /// process owner, admission and supervision; ordinary spawn is unchanged.
+    ///
+    /// Unsupported implementations refuse before creating a child. They must
+    /// never obtain support by forwarding to [`ProcessManager::spawn`].
+    fn spawn_workspace_tool(
+        &self,
+        tool: WorkspaceTool,
+        args: &[String],
+        opts: SpawnOptions,
+    ) -> Result<SpawnedChild> {
+        let _ = (tool, args, opts);
+        Err(crate::error::Error::other(
+            "workspace tool launch unsupported",
+        ))
+    }
 }
 
 /// Kernel-observed identity; unlike a PID, this distinguishes process reuse.
@@ -529,6 +556,49 @@ mod tests {
     #[test]
     fn stdin_defaults_to_ignore() {
         assert_eq!(SpawnOptions::default().stdin, StdioMode::Ignore);
+    }
+
+    // This manager implements only the four legacy methods. In particular,
+    // workspace tools must never obtain authority by reaching `spawn`.
+    struct LegacyProcessManager;
+
+    #[async_trait]
+    impl ProcessManager for LegacyProcessManager {
+        fn is_alive(&self, _pid: u32) -> bool {
+            panic!("unsupported tool launch must not inspect a process")
+        }
+
+        fn kill(&self, _pid: u32, _signal: Signal) {
+            panic!("unsupported tool launch must not signal a process")
+        }
+
+        async fn kill_with_grace(&self, _pid: u32, _grace: Duration) {
+            panic!("unsupported tool launch must not signal a process")
+        }
+
+        fn spawn(
+            &self,
+            _command: &str,
+            _args: &[String],
+            _opts: SpawnOptions,
+        ) -> Result<SpawnedChild> {
+            panic!("unsupported tool launch must not forward to ordinary spawn")
+        }
+    }
+
+    #[test]
+    fn workspace_tools_refuse_before_spawn_on_a_legacy_manager() {
+        let pm: &dyn ProcessManager = &LegacyProcessManager;
+        for tool in [WorkspaceTool::Git, WorkspaceTool::Rsync] {
+            let error = pm
+                .spawn_workspace_tool(
+                    tool,
+                    &["individual argument".into()],
+                    SpawnOptions::default(),
+                )
+                .unwrap_err();
+            assert_eq!(error.to_string(), "workspace tool launch unsupported");
+        }
     }
 
     #[test]
