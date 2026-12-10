@@ -280,6 +280,8 @@ fn with_spawn_command<T>(
     use_command: impl FnOnce(tokio::process::Command) -> T,
 ) -> T {
     super::gate::with_spawn_gate(|| {
+        #[cfg(all(test, target_os = "linux"))]
+        let command = &test_launch::select(command);
         let mut cmd = tokio::process::Command::new(command);
         cmd.args(args)
             .stdin(match opts.stdin {
@@ -454,6 +456,78 @@ fn spawn_error(command: &str, source: std::io::Error) -> Error {
     }
 }
 
+/// Test-only substitution at the launch boundary, so the real
+/// `spawn_workspace_tool` overrides can run without the host's `/usr/bin` tools.
+///
+/// It is armed per fixture on the calling thread (a spawn builds its command on
+/// that thread, inside [`with_spawn_command`]), so concurrent tests and any
+/// spawn made while no guard is held see the requested program unchanged. An
+/// armed substitution replaces only the one absolute program the fixture
+/// expects; any other request is recorded and made unlaunchable, so a misrouted
+/// override fails instead of running the wrong thing. Compiled out of every
+/// non-test build.
+#[cfg(all(test, target_os = "linux"))]
+mod test_launch {
+    use std::cell::RefCell;
+    use std::path::PathBuf;
+
+    struct Armed {
+        expected: &'static str,
+        replacement: PathBuf,
+        requested: Vec<String>,
+    }
+
+    thread_local! {
+        static ARMED: RefCell<Option<Armed>> = const { RefCell::new(None) };
+    }
+
+    /// Held while a substitution is armed on this thread; dropping it disarms.
+    pub(super) struct Substitution;
+
+    impl Substitution {
+        pub(super) fn arm(expected: &'static str, replacement: PathBuf) -> Self {
+            assert!(expected.starts_with('/'), "expected program is absolute");
+            ARMED.with(|armed| {
+                let previous = armed.borrow_mut().replace(Armed {
+                    expected,
+                    replacement,
+                    requested: Vec::new(),
+                });
+                assert!(previous.is_none(), "one substitution per thread at a time");
+            });
+            Substitution
+        }
+
+        /// Disarms and returns the programs requested while armed.
+        pub(super) fn finish(self) -> Vec<String> {
+            ARMED
+                .with(|armed| armed.borrow_mut().take())
+                .map(|armed| armed.requested)
+                .unwrap_or_default()
+        }
+    }
+
+    impl Drop for Substitution {
+        fn drop(&mut self) {
+            ARMED.with(|armed| armed.borrow_mut().take());
+        }
+    }
+
+    pub(super) fn select(requested: &str) -> String {
+        ARMED.with(|armed| match armed.borrow_mut().as_mut() {
+            None => requested.to_owned(),
+            Some(armed) => {
+                armed.requested.push(requested.to_owned());
+                if requested == armed.expected {
+                    armed.replacement.to_string_lossy().into_owned()
+                } else {
+                    format!("/nonexistent/misrouted{requested}")
+                }
+            }
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -491,30 +565,314 @@ mod tests {
         false
     }
 
+    /// Fail unless `path` has exactly `mode` (the permission bits).
+    #[cfg(target_os = "linux")]
+    fn assert_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        let actual = std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(actual, mode, "{}", path.display());
+    }
+
+    /// A fixture root that only this test's user can enter. The mode is applied
+    /// by `mkdir` itself, so there is no moment when the umask decides who can
+    /// replace what the fixture later executes.
+    #[cfg(target_os = "linux")]
+    fn private_fixture_root() -> tempfile::TempDir {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::Builder::new()
+            .prefix("workspace-tools-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        assert_mode(root.path(), 0o700);
+        root
+    }
+
+    /// A new directory created 0700 by `mkdir` itself.
+    #[cfg(target_os = "linux")]
+    fn private_dir(parent: &Path, name: &str) -> PathBuf {
+        use std::os::unix::fs::DirBuilderExt;
+        let path = parent.join(name);
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .unwrap();
+        assert_mode(&path, 0o700);
+        path
+    }
+
+    /// A private stand-in for a host workspace tool: a script in the test's own
+    /// directory that reports who it is, how it was launched and what it saw, as
+    /// NUL-terminated fields: `name`, `$0`, `$PPID`, physical cwd, whether the
+    /// relative operand `input with spaces` resolves from that cwd, `$#`, then
+    /// each argument. NUL framing keeps empty and newline-bearing arguments
+    /// unambiguous. The suite must not depend on which tools the host installs.
+    ///
+    /// A reaped child writes the file. A write descriptor opened in this process
+    /// can be inherited by another test's concurrent fork and stay open until
+    /// that fork execs, which makes executing the script fail with ETXTBSY
+    /// (rust-lang/rust#114554) however promptly this process closes its own copy.
+    /// Waiting for the child's exit signal, which follows its reaping, leaves
+    /// no writer before any exec of the file. The child goes through the
+    /// manager's own gated spawn, not a second process builder.
+    #[cfg(target_os = "linux")]
+    async fn write_synthetic_tool(dir: &Path, name: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        let script = format!(
+            "#!/bin/sh\n\
+             if [ -e 'input with spaces' ]; then seen=present; else seen=missing; fi\n\
+             printf '%s\\0' '{name}' \"$0\" \"$PPID\" \"$(pwd -P)\" \"$seen\" \"$#\" \"$@\"\n"
+        );
+        // `set -C` makes the redirection an exclusive create, and `umask 077`
+        // makes it 0600 from the first instant.
+        let mut writer = SystemProcessManager::new()
+            .spawn(
+                "/bin/sh",
+                &[
+                    "-c".to_owned(),
+                    "umask 077; set -C; printf '%s' \"$1\" > \"$2\"".to_owned(),
+                    "sh".to_owned(),
+                    script,
+                    path.to_str().unwrap().to_owned(),
+                ],
+                SpawnOptions::default(),
+            )
+            .unwrap();
+        let mut stderr = String::new();
+        writer
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .await
+            .unwrap();
+        assert!(
+            writer.exit.wait().await.success(),
+            "writing {}: {stderr}",
+            path.display()
+        );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_mode(&path, 0o700);
+        path
+    }
+
+    /// What a synthetic tool reported.
+    #[cfg(target_os = "linux")]
+    #[derive(Debug, PartialEq, Eq)]
+    struct ToolReport {
+        name: String,
+        program: String,
+        parent: u32,
+        cwd: PathBuf,
+        operand: String,
+        args: Vec<String>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl ToolReport {
+        fn parse(output: &[u8]) -> ToolReport {
+            let mut fields: Vec<String> = output
+                .split(|byte| *byte == 0)
+                .map(|field| String::from_utf8(field.to_vec()).unwrap())
+                .collect();
+            assert_eq!(fields.pop().as_deref(), Some(""), "output must end in NUL");
+            let args = fields.split_off(6);
+            assert_eq!(fields[5], args.len().to_string(), "argument count");
+            ToolReport {
+                name: fields[0].clone(),
+                program: fields[1].clone(),
+                parent: fields[2].parse().unwrap(),
+                cwd: PathBuf::from(&fields[3]),
+                operand: fields[4].clone(),
+                args,
+            }
+        }
+    }
+
+    /// The two managers, by the name each failure message uses.
+    #[cfg(target_os = "linux")]
+    fn both_managers(
+        snapshot: &SnapshotEnvProcessManager,
+    ) -> [(&'static str, &dyn ProcessManager); 2] {
+        [("system", &SystemProcessManager), ("snapshot", snapshot)]
+    }
+
+    /// Call the manager's own `spawn_workspace_tool` override with the launch
+    /// boundary armed for this call only: a request for the absolute program
+    /// `expected` runs `replacement` instead, anything else is refused. Returns
+    /// the spawn result and every program the override asked to launch.
+    #[cfg(target_os = "linux")]
+    fn spawn_through_override(
+        manager: &dyn ProcessManager,
+        tool: orch_core::process::WorkspaceTool,
+        expected: &'static str,
+        replacement: &Path,
+        args: &[String],
+        opts: SpawnOptions,
+    ) -> (Result<SpawnedChild>, Vec<String>) {
+        let armed = test_launch::Substitution::arm(expected, replacement.to_path_buf());
+        let spawned = manager.spawn_workspace_tool(tool, args, opts);
+        (spawned, armed.finish())
+    }
+
+    /// Drain a launched synthetic tool and parse its report.
+    #[cfg(target_os = "linux")]
+    async fn report_of(mut child: SpawnedChild) -> ToolReport {
+        let mut output = Vec::new();
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_end(&mut output)
+            .await
+            .unwrap();
+        let mut stderr = String::new();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .await
+            .unwrap();
+        assert!(stderr.is_empty(), "{stderr}");
+        assert!(child.exit.wait().await.success());
+        ToolReport::parse(&output)
+    }
+
+    /// The tools both overrides must select, with the absolute path each must
+    /// ask the launch boundary for. The paths are written out here, not taken
+    /// from `workspace_tool_path`, so a wrong mapping is a failure.
+    #[cfg(target_os = "linux")]
+    fn selected_tools() -> [(
+        orch_core::process::WorkspaceTool,
+        &'static str,
+        &'static str,
+    ); 2] {
+        use orch_core::process::WorkspaceTool;
+        [
+            (WorkspaceTool::Git, "git", "/usr/bin/git"),
+            (WorkspaceTool::Rsync, "rsync", "/usr/bin/rsync"),
+        ]
+    }
+
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn workspace_tools_launch_directly_on_both_managers() {
-        use orch_core::process::WorkspaceTool;
+        let root = private_fixture_root();
+        let cwd = std::fs::canonicalize(root.path()).unwrap();
         let snapshot = SnapshotEnvProcessManager::new(EnvSnapshot::default());
-        for manager in [&SystemProcessManager as &dyn ProcessManager, &snapshot] {
-            for (tool, prefix) in [
-                (WorkspaceTool::Git, "git version "),
-                (WorkspaceTool::Rsync, "rsync "),
-            ] {
-                let mut child = manager
-                    .spawn_workspace_tool(tool, &args(&["--version"]), SpawnOptions::default())
-                    .expect("supported tool");
-                let mut output = String::new();
-                child
-                    .stdout
-                    .take()
-                    .unwrap()
-                    .read_to_string(&mut output)
-                    .await
-                    .unwrap();
-                assert!(output.starts_with(prefix), "{output}");
-                assert!(child.exit.wait().await.success());
+        for (label, manager) in both_managers(&snapshot) {
+            let bin = private_dir(root.path(), &format!("bin-{label}"));
+            for (tool, name, program) in selected_tools() {
+                let synthetic = write_synthetic_tool(&bin, name).await;
+                let (spawned, requested) = spawn_through_override(
+                    manager,
+                    tool,
+                    program,
+                    &synthetic,
+                    &args(&["--version"]),
+                    spawn_options_in(root.path()),
+                );
+                // The override asked for exactly this absolute program, once.
+                assert_eq!(requested, [program], "{label} {name}");
+                let report =
+                    report_of(spawned.unwrap_or_else(|e| panic!("{label} {name}: {e}"))).await;
+                // The launched program is the substitute, started by this process
+                // with no shell or wrapper in between.
+                assert_eq!(report.name, name, "{label}");
+                assert_eq!(
+                    report.program,
+                    synthetic.to_str().unwrap(),
+                    "{label} {name}"
+                );
+                assert_eq!(report.parent, std::process::id(), "{label} {name}");
+                assert_eq!(report.cwd, cwd, "{label} {name}");
+                assert_eq!(report.args, ["--version"], "{label} {name}");
             }
+        }
+    }
+
+    /// The substitution is what makes the two fixtures above meaningful, so it
+    /// must go red when an override picks the wrong tool, and must not outlive
+    /// the call that armed it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn workspace_tool_launch_substitution_refuses_a_misrouted_program() {
+        use orch_core::process::WorkspaceTool;
+        let root = private_fixture_root();
+        let snapshot = SnapshotEnvProcessManager::new(EnvSnapshot::default());
+        let synthetic = write_synthetic_tool(root.path(), "rsync").await;
+        for (label, manager) in both_managers(&snapshot) {
+            // Expecting rsync but being asked for git is a misrouted override.
+            let (spawned, requested) = spawn_through_override(
+                manager,
+                WorkspaceTool::Git,
+                "/usr/bin/rsync",
+                &synthetic,
+                &args(&["--version"]),
+                spawn_options_in(root.path()),
+            );
+            assert_eq!(requested, ["/usr/bin/git"], "{label}");
+            match spawned {
+                Ok(_) => panic!("{label}: a misrouted program must not launch"),
+                Err(Error::Io { source, .. }) => {
+                    assert_eq!(source.kind(), std::io::ErrorKind::NotFound, "{label}");
+                }
+                Err(other) => panic!("{label}: {other}"),
+            }
+            // Nothing stays armed after the call.
+            assert_eq!(
+                test_launch::select("/usr/bin/git"),
+                "/usr/bin/git",
+                "{label}"
+            );
+        }
+    }
+
+    /// Regression for the executable-busy race: while other tasks fork
+    /// continuously (as concurrently running tests do), freshly written tools
+    /// must still execute. Writing from this process fails this within a few
+    /// iterations; writing from a reaped child never does.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn synthetic_tools_execute_while_other_tasks_fork() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let root = private_fixture_root();
+        let stop = Arc::new(AtomicBool::new(false));
+        let forkers: Vec<_> = (0..3)
+            .map(|_| {
+                let stop = Arc::clone(&stop);
+                tokio::spawn(async move {
+                    while !stop.load(Ordering::Relaxed) {
+                        let child = SystemProcessManager::new()
+                            .spawn("/bin/true", &[], SpawnOptions::default())
+                            .unwrap();
+                        assert!(child.exit.wait().await.success());
+                    }
+                })
+            })
+            .collect();
+        let mut outcome = Vec::new();
+        for index in 0..50 {
+            let tool = write_synthetic_tool(root.path(), &format!("tool-{index}")).await;
+            outcome.push(
+                match SystemProcessManager::new().spawn(
+                    tool.to_str().unwrap(),
+                    &[],
+                    SpawnOptions::default(),
+                ) {
+                    Ok(child) => Ok(child.exit.wait().await.success()),
+                    Err(error) => Err(error.to_string()),
+                },
+            );
+        }
+        stop.store(true, Ordering::Relaxed);
+        for forker in forkers {
+            forker.await.unwrap();
+        }
+        for (index, outcome) in outcome.into_iter().enumerate() {
+            assert_eq!(outcome, Ok(true), "tool-{index}");
         }
     }
 
@@ -683,37 +1041,48 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn workspace_tools_preserve_cwd_and_individual_arguments() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("input with spaces"), "").unwrap();
-        let dest = dir.path().join("destination with spaces");
-        std::fs::create_dir(&dest).unwrap();
-        let manager = SnapshotEnvProcessManager::new(EnvSnapshot::default());
-        let mut child = manager
-            .spawn_workspace_tool(
-                WorkspaceTool::Git,
-                &args(&["hash-object", "--", "input with spaces"]),
-                spawn_options_in(dir.path()),
-            )
-            .unwrap();
-        let mut output = String::new();
-        child
-            .stdout
-            .take()
+        let root = private_fixture_root();
+        // The cwd and the relative operand both contain spaces: only the exact
+        // directory makes `input with spaces` resolve.
+        let cwd = std::fs::canonicalize(root.path())
             .unwrap()
-            .read_to_string(&mut output)
-            .await
-            .unwrap();
-        assert!(child.exit.wait().await.success());
-        assert_eq!(output, "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391\n");
-        let child = manager
-            .spawn_workspace_tool(
-                WorkspaceTool::Rsync,
-                &args(&["-a", "--", "input with spaces", "destination with spaces/"]),
-                spawn_options_in(dir.path()),
-            )
-            .unwrap();
-        assert!(child.exit.wait().await.success());
-        assert_eq!(std::fs::read(dest.join("input with spaces")).unwrap(), b"");
+            .join("directory with spaces");
+        std::fs::create_dir(&cwd).unwrap();
+        std::fs::write(cwd.join("input with spaces"), "").unwrap();
+        let argv = args(&[
+            "-a",
+            "--",
+            "input with spaces",
+            "destination with spaces/",
+            "",
+            "*",
+            "$HOME `id` ;&|",
+            "it's \"quoted\"",
+            "two\nlines",
+            "-n",
+        ]);
+        let snapshot = SnapshotEnvProcessManager::new(EnvSnapshot::default());
+        for (label, manager) in both_managers(&snapshot) {
+            let bin = private_dir(root.path(), &format!("bin-{label}"));
+            for (tool, name, program) in selected_tools() {
+                let synthetic = write_synthetic_tool(&bin, name).await;
+                let (spawned, requested) = spawn_through_override(
+                    manager,
+                    tool,
+                    program,
+                    &synthetic,
+                    &argv,
+                    spawn_options_in(&cwd),
+                );
+                assert_eq!(requested, [program], "{label} {name}");
+                let report =
+                    report_of(spawned.unwrap_or_else(|e| panic!("{label} {name}: {e}"))).await;
+                assert_eq!(report.name, name, "{label}");
+                assert_eq!(report.cwd, cwd, "{label} {name}");
+                assert_eq!(report.operand, "present", "{label} {name}");
+                assert_eq!(report.args, argv, "{label} {name}");
+            }
+        }
     }
 
     #[cfg(target_os = "linux")]
