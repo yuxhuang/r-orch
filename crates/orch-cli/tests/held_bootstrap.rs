@@ -945,21 +945,42 @@ fn signal_parity_exempts_only_qualified_reserved_bits() {
     }
 }
 
+fn comparator_signal_state(bytes: &[u8], side: &str) -> [u64; 3] {
+    // cat emits the NUL-delimited environment before the text status.
+    let env_end = bytes
+        .iter()
+        .rposition(|&byte| byte == 0)
+        .map_or(0, |i| i + 1);
+    let (environment, status) = bytes.split_at(env_end);
+    assert!(
+        environment == b"LC_ALL=C\0",
+        "{side} comparator environment differs from the explicit allowlist"
+    );
+    signal_state(status)
+}
+
 #[test]
 fn signal_state_matches_immediate_exec() {
     use orch_core::process::{ProcessManager, SpawnOptions};
-    use orch_infra::process::SystemProcessManager;
+    use orch_infra::process::{EnvSnapshot, SnapshotEnvProcessManager};
     use tokio::io::AsyncReadExt;
 
+    // Both probes use absolute paths and only need a fixed locale. The
+    // snapshot manager clears the immediate child's inherited environment.
+    let env = [("LC_ALL", "C")];
+    let manager = SnapshotEnvProcessManager::new(EnvSnapshot {
+        base: env.map(|(key, value)| (key.into(), value.into())).into(),
+        ..Default::default()
+    });
     let immediate = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap()
         .block_on(async {
-            let mut child = SystemProcessManager
+            let mut child = manager
                 .spawn(
                     "/bin/cat",
-                    &["/proc/self/status".into()],
+                    &["/proc/self/environ".into(), "/proc/self/status".into()],
                     SpawnOptions {
                         cwd: "/".into(),
                         ..Default::default()
@@ -980,20 +1001,26 @@ fn signal_state_matches_immediate_exec() {
             stdout
         });
 
+    let held_env = env.map(|(key, value)| (key.as_bytes(), value.as_bytes()));
     let mut child = spawn(BINS[0]);
     hello(&mut child);
     send(
         &mut child,
-        &launch(b"/bin/cat", &[b"/proc/self/status"], &[], false),
+        &launch(
+            b"/bin/cat",
+            &[b"/proc/self/environ", b"/proc/self/status"],
+            &held_env,
+            false,
+        ),
     );
-    held(&mut child, 1, 0);
+    held(&mut child, 2, held_env.len() as u32);
     let bytes = release(&child);
     send(&mut child, &bytes);
     let (out, err) = finish(&mut child, 0);
     assert!(err.is_empty());
 
-    let immediate = signal_state(&immediate);
-    let held = signal_state(&out);
+    let immediate = comparator_signal_state(&immediate, "immediate");
+    let held = comparator_signal_state(&out, "held");
     let qualified_glibc = has_qualified_glibc();
     assert_eq!(
         signal_differences(held, immediate, qualified_glibc),
