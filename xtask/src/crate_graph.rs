@@ -134,6 +134,11 @@ const ENGINE_INFRA_SITES: &[(&str, &str)] = &[
          render_prompt, as orchestrator/dispatch.rs does",
     ),
     (
+        "orchestrator/lifecycle_v2/coordinator/tests/regressions.rs",
+        "cfg(test) native lifecycle regressions observe child exit and assemble FileConfigStore \
+         with Paths for launched-mail fault fixtures",
+    ),
+    (
         "orchestrator.rs",
         "the tick-scoped cache wrappers, which the orchestrator \
          constructs itself around the injected stores",
@@ -2251,7 +2256,10 @@ fn bootstrap_impls(repo_root: &Path) -> Result<Vec<String>> {
 mod tests {
     use super::*;
 
-    const T12_INFRA_SITES: &[&str] = &["orchestrator/lifecycle_v2/assembly.rs"];
+    const T12_INFRA_SITES: &[&str] = &[
+        "orchestrator/lifecycle_v2/assembly.rs",
+        "orchestrator/lifecycle_v2/coordinator/tests/regressions.rs",
+    ];
 
     fn engine_infra_fixture() -> tempfile::TempDir {
         let root = tempfile::tempdir().unwrap();

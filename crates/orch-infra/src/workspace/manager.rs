@@ -66,10 +66,10 @@ impl GitWorkspaceManager {
     /// `.git`, binds their identity and joins the root's shared custody. A failed
     /// open stays failed and is the refusal of every checked operation. Only the
     /// fixtures that exercise the checked workspace build a manager this way: it
-    /// is compiled out of the product until a separately admitted consumer
-    /// replaces this gate.
-    #[cfg(test)]
-    pub(super) fn new_checked(
+    /// is compiled out of the product (no `test-support` feature, no `cfg(test)`)
+    /// until a separately admitted consumer replaces this gate.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn new_checked(
         project_root: PathBuf,
         orchestry_dir: PathBuf,
         process_manager: Arc<dyn ProcessManager>,
