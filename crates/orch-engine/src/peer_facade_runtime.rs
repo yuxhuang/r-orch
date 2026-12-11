@@ -484,6 +484,10 @@ impl PeerRuns {
     }
     /// Called after external calls/collectors are quiesced, before releasing
     /// storage. Every admitted phase is joined, including lost caller results.
+    /// Joined work keeps the installed transport; once every phase has ended
+    /// the runtime drops its hold on it. Otherwise the transport's facade
+    /// reaches this runtime and its storage again, and the data directory stays
+    /// locked until the process exits.
     pub(crate) async fn shutdown(&self) -> Vec<JoinedPhase> {
         let _shutdown = self.shutdown_gate.lock().await;
         self.work.lock().unwrap_or_else(|e| e.into_inner()).stopped = true;
@@ -491,7 +495,7 @@ impl PeerRuns {
         // drain nor an outer shutdown await may discard the sole typed result.
         // Each caller receives a snapshot; repeated/concurrent drains therefore
         // report the same failures, including the original non-Clone JoinError.
-        std::future::poll_fn(|cx| {
+        let (completed, transport) = std::future::poll_fn(|cx| {
             let mut work = self.work.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 match work.tasks.poll_join_next(cx) {
@@ -499,13 +503,22 @@ impl PeerRuns {
                         work.completed.push(result.map_err(Arc::new));
                     }
                     std::task::Poll::Ready(None) => {
-                        return std::task::Poll::Ready(work.completed.clone());
+                        // Admission is closed, so nothing can take it again.
+                        // Retained streams only hold receivers, not the hub.
+                        return std::task::Poll::Ready((
+                            work.completed.clone(),
+                            work.transport.take(),
+                        ));
                     }
                     std::task::Poll::Pending => return std::task::Poll::Pending,
                 }
             }
         })
-        .await
+        .await;
+        // Dropped outside the lock: releasing the last hub reference runs
+        // arbitrary teardown.
+        drop(transport);
+        completed
     }
 }
 
