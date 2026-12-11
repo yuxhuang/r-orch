@@ -28,6 +28,11 @@ pub(super) enum StartError {
     Store(#[from] StoreError),
     #[error(transparent)]
     AfterClaim(Box<ClaimFailure>),
+    #[error("preparing receipt unknown: {primary}; settlement: {settlement:?}")]
+    PrepareUnknown {
+        primary: Box<StoreError>,
+        settlement: Option<Box<StoreError>>,
+    },
     #[error("start request key conflicts with an earlier body")]
     RequestKeyConflict,
     #[error("launch admission refused")]
@@ -46,6 +51,7 @@ type Result<T> = std::result::Result<T, StartError>;
 pub(super) struct ClaimedStart {
     pub(super) caller: Caller,
     pub(super) task: Record,
+    pub(super) agent_revision: orch_core::store::Revision,
     pub(super) run: Record,
     pub(super) lease: Lease,
     pub(super) intent: Intent,
@@ -62,13 +68,16 @@ pub(super) enum StartPhase {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("{phase:?}: {cause}; cleanup failure: {cleanup:?}")]
+#[error(
+    "{phase:?}: {cause}; cleanup failure: {cleanup:?}; delivery cleanup failure: {delivery_cleanup:?}"
+)]
 pub(super) struct ClaimFailure {
     pub(super) claim: ClaimedStart,
     pub(super) phase: StartPhase,
     #[source]
     pub(super) cause: Box<StartError>,
     pub(super) cleanup: Option<orch_core::Error>,
+    pub(super) delivery_cleanup: Option<orch_core::Error>,
 }
 
 impl PreparedStart {
@@ -76,6 +85,7 @@ impl PreparedStart {
         ClaimedStart {
             caller,
             task: self.task.clone(),
+            agent_revision: self.agent.revision,
             run: self.run.clone(),
             lease: self.lease.clone(),
             intent: self.intent.clone(),
@@ -96,6 +106,7 @@ impl StartError {
             phase,
             cause: Box::new(self),
             cleanup,
+            delivery_cleanup: None,
         }))
     }
 }
@@ -120,8 +131,17 @@ pub(super) struct StartRequest {
     pub(super) request_sha256: String,
 }
 
+#[derive(Clone)]
+pub(super) struct RestartStart {
+    pub session: orch_core::store::leases::restart::RestartSession,
+    pub evidence: orch_core::store::leases::restart::ExecutionIdentity,
+}
+
 pub(super) struct PreparedStart {
+    #[cfg(target_os = "linux")]
+    pub(super) restart: Option<Arc<crate::container::restart_authority::Authority>>,
     pub(super) task: Record,
+    pub(super) agent: Record,
     pub(super) run: Record,
     pub(super) lease: Lease,
     pub(super) intent: Intent,
@@ -139,7 +159,7 @@ pub(super) enum PrepareOutcome {
 }
 
 enum Reserved {
-    Prepared(Box<(Record, Record, Lease, Intent)>),
+    Prepared(Box<(Record, Record, Lease, Intent, Record)>),
     Refused(Refusal),
     AtCapacity,
     Exhausted(Record),
@@ -156,6 +176,8 @@ pub(super) struct PreparedLaunch {
 }
 
 pub(super) struct StartContext<'a> {
+    /// Owned daemon jobs settle admitted writes before observing cancellation.
+    pub(super) owned: bool,
     pub(super) storage: &'a dyn Storage,
     pub(super) caller: Caller,
     pub(super) scratch: Arc<crate::container::RetryDiagnosticScratch>,
@@ -197,12 +219,13 @@ where
     )
     .await?;
     drop(snapshot);
-    let outcome = prepare_start(
+    let outcome = prepare_start_mode(
         context.storage,
         context.caller.clone(),
         request,
         admission,
         context.cancellation.clone(),
+        context.owned,
     )
     .await?;
     let prepared = match outcome {
@@ -219,7 +242,7 @@ where
             cause.after_claim(&claim, StartPhase::Preparing, None)
         })?,
     };
-    let started = commit_held_start(
+    let started = commit_held_start_mode(
         context.storage,
         context.caller,
         launch.prepared,
@@ -227,6 +250,7 @@ where
         process,
         launch.publication,
         context.cancellation,
+        context.owned,
     )
     .await?;
     Ok(LifecycleOutcome::Released(Box::new(started)))
@@ -245,8 +269,19 @@ pub(super) async fn prepare_start(
     storage: &dyn Storage,
     caller: Caller,
     request: StartRequest,
+    admission: Box<dyn SpawnReservation>,
+    cancellation: CancellationToken,
+) -> Result<PrepareOutcome> {
+    prepare_start_mode(storage, caller, request, admission, cancellation, false).await
+}
+
+async fn prepare_start_mode(
+    storage: &dyn Storage,
+    caller: Caller,
+    request: StartRequest,
     mut admission: Box<dyn SpawnReservation>,
     cancellation: CancellationToken,
+    owned: bool,
 ) -> Result<PrepareOutcome> {
     dispatcher(&caller)?;
     if cancellation.is_cancelled() {
@@ -255,73 +290,23 @@ pub(super) async fn prepare_start(
     if !admission.try_admit() {
         return Err(StartError::Admission);
     }
-    let reserved = storage
-        .transaction(caller, Lane::Claims, move |unit| {
-            let scope = RequestScope::of(unit.caller(), &request.key)?;
-            let now = request.selection.now_ms;
-            let check =
-                unit.check_request_key(&scope, "run.start", &request.request_sha256, now)?;
-            match check {
-                KeyCheck::Replay(result) => return Ok(Reserved::Replay(Some(result))),
-                KeyCheck::ReplayWithoutResult => return Ok(Reserved::Replay(None)),
-                // A well-formed key reused with another body is a conflict,
-                // distinct from the port's malformed-key refusals (R46).
-                KeyCheck::Mismatch => return Ok(Reserved::KeyConflict),
-                KeyCheck::New => {}
-            }
-            let selected = &request.selection;
-            let row = claim_v2::selected(
-                unit,
-                EntityKind::Task,
-                &selected.task_id,
-                selected.task_revision,
-            )?;
-            let Entity::Task(task) = &row.entity else {
-                return Ok(Reserved::Refused(Refusal::TaskUnavailable));
-            };
-            let mode = if request.explicit {
-                Mode::Explicit
-            } else {
-                Mode::Automatic
-            };
-            if !mode.accepts(task.status) || task.awaits_approval() {
-                return Ok(Reserved::Refused(Refusal::TaskUnavailable));
-            }
-            // Preserve 1.0: only a retrying task exhausts its retry budget.
-            // Todo retains its attempt count; explicit terminal reruns reset it.
-            if task.status == TaskStatus::Retrying && task.attempts >= task.max_attempts {
-                return Ok(Reserved::Exhausted(row));
-            }
-            if let Some(cap) = request.run_cap
-                && unit.list_leases()?.len() >= cap
-            {
-                return Ok(Reserved::AtCapacity);
-            }
-            let (task, run, lease) = match claim_v2::reserve(unit, request.selection, mode)? {
-                ClaimResult::Reserved { task, run, lease } => (task, run, lease),
-                ClaimResult::Refused(reason) => return Ok(Reserved::Refused(reason)),
-            };
-            let intent = unit.add_intent(
-                &IntentPayload::ProcessStart {
-                    run: lease.run.clone(),
-                },
-                now,
-            )?;
-            unit.store_request_key(
-                &scope,
-                "run.start",
-                &request.request_sha256,
-                &lease.run,
-                now,
-            )?;
-            Ok(Reserved::Prepared(Box::new((*task, *run, lease, intent))))
-        })
-        .await?;
+    let reserved = if owned {
+        settled_prepare(storage, caller, request).await?
+    } else {
+        storage
+            .transaction(caller, Lane::Claims, move |unit| {
+                reserve_start(unit, request, false)
+            })
+            .await?
+    };
     Ok(match reserved {
         Reserved::Prepared(value) => {
-            let (task, run, lease, intent) = *value;
+            let (task, run, lease, intent, agent) = *value;
             PrepareOutcome::Prepared(Box::new(PreparedStart {
+                #[cfg(target_os = "linux")]
+                restart: None,
                 task,
+                agent,
                 run,
                 lease,
                 intent,
@@ -336,8 +321,32 @@ pub(super) async fn prepare_start(
     })
 }
 
+/// Request receipts are checked before mutable selection policy. The port's
+/// lookup lives on a unit of work; this read-only callback changes no state.
+pub(super) async fn replay_start(
+    storage: &dyn Storage,
+    caller: Caller,
+    key: String,
+    hash: String,
+    now: i64,
+) -> Result<Option<Option<String>>> {
+    dispatcher(&caller)?;
+    let scope = RequestScope::of(&caller, &key)?;
+    let answer = storage
+        .transaction(caller, Lane::Entities, move |unit| {
+            unit.check_request_key(&scope, "run.start", &hash, now)
+        })
+        .await?;
+    match answer {
+        KeyCheck::New => Ok(None),
+        KeyCheck::Replay(result) => Ok(Some(Some(result))),
+        KeyCheck::ReplayWithoutResult => Ok(Some(None)),
+        KeyCheck::Mismatch => Err(StartError::RequestKeyConflict),
+    }
+}
+
 /// Identity, not expiry, fences the held write. A renewal may change expiry.
-fn same_lease(actual: &Lease, expected: &Lease) -> bool {
+pub(super) fn same_lease(actual: &Lease, expected: &Lease) -> bool {
     actual.task == expected.task
         && actual.agent == expected.agent
         && actual.run == expected.run
@@ -358,12 +367,14 @@ fn fence(unit: &dyn UnitOfWork, lease: &Lease) -> orch_core::store::Result<()> {
 }
 
 pub(super) struct ReleasedStart {
+    pub(super) restart: Option<RestartStart>,
     pub(super) run: Record,
     pub(super) lease: Lease,
     pub(super) child: SpawnedChild,
 }
 
 pub(super) struct HeldPublication {
+    pub(super) branch: Option<String>,
     pub(super) prompt: String,
     pub(super) workspace_display: String,
     pub(super) events: Vec<SequencedEvent>,
@@ -381,6 +392,33 @@ pub(super) async fn commit_held_start(
     publication: HeldPublication,
     cancellation: CancellationToken,
 ) -> Result<ReleasedStart> {
+    commit_held_start_mode(
+        storage,
+        caller,
+        prepared,
+        child,
+        process,
+        publication,
+        cancellation,
+        false,
+    )
+    .await
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "owned settlement is internal to the existing fenced start"
+)]
+async fn commit_held_start_mode(
+    storage: &dyn Storage,
+    caller: Caller,
+    prepared: PreparedStart,
+    child: HeldChild,
+    process: Arc<dyn HeldProcessManager>,
+    publication: HeldPublication,
+    cancellation: CancellationToken,
+    owned: bool,
+) -> Result<ReleasedStart> {
     let identity = child.identity().clone();
     let mut claim = prepared.identity(caller.clone());
     claim.process = Some(identity.clone());
@@ -393,6 +431,24 @@ pub(super) async fn commit_held_start(
     if cancellation.is_cancelled() {
         return Err(abort_held(child, &claim, StartPhase::Preparing, StartError::Cancelled).await);
     }
+    // The adapter continuation and held child are already split and owned.
+    // Every fallible authority observation therefore uses the same definite
+    // abort/reap and typed secondary-cleanup path as other after-claim failures.
+    #[cfg(target_os = "linux")]
+    let restart = match &prepared.restart {
+        Some(authority) => match authority.observe(process.as_ref(), &identity) {
+            Ok(evidence) => Some(RestartStart {
+                session: authority.session.clone(),
+                evidence,
+            }),
+            Err(error) => {
+                return Err(abort_held(child, &claim, StartPhase::Preparing, error.into()).await);
+            }
+        },
+        None => None,
+    };
+    #[cfg(not(target_os = "linux"))]
+    let restart: Option<RestartStart> = None;
     let mut expected = prepared.run.clone();
     let Entity::Run(run) = &mut expected.entity else {
         return Err(abort_held(
@@ -429,15 +485,36 @@ pub(super) async fn commit_held_start(
             return Err(abort_held(child, &claim, StartPhase::Preparing, error.into()).await);
         }
     };
+    let workspace_display = run.workspace_path.clone();
     let written = expected.clone();
     let lease = prepared.lease.clone();
     let old_revision = prepared.run.revision;
     let intent = prepared.intent.clone();
     let intent_id = intent.id;
+    let mut expected_task = prepared.task.clone();
+    let changed_task = publication.branch.is_some();
+    if let Some(branch) = publication.branch {
+        let Entity::Task(task) = &mut expected_task.entity else {
+            return Err(abort_held(
+                child,
+                &claim,
+                StartPhase::Preparing,
+                StoreError::Unrepresentable.into(),
+            )
+            .await);
+        };
+        task.workspace = Some(workspace_display);
+        task.proof.get_or_insert_with(Default::default).branch = Some(branch);
+        expected_task.revision = expected_task.revision.next()?;
+    }
     let task = prepared.task.clone();
+    let task_write = expected_task.clone();
+    let agent = prepared.agent.clone();
+    let written_restart = restart.clone();
     let write = storage.transaction(caller.clone(), Lane::Claims, move |unit| {
         fence(unit, &lease)?;
         claim_v2::selected(unit, EntityKind::Task, &lease.task, task.revision)?;
+        claim_v2::selected(unit, EntityKind::Agent, &lease.agent, agent.revision)?;
         let stored_intent = unit.get_intent(intent.id)?.ok_or(StoreError::StaleEpoch)?;
         if stored_intent != intent
             || intent.done_at.is_some()
@@ -448,6 +525,12 @@ pub(super) async fn commit_held_start(
         {
             return Err(StoreError::StaleEpoch);
         }
+        if changed_task {
+            unit.update(task_write.entity, task.revision)?;
+        }
+        if let Some(restart) = &written_restart {
+            unit.reserve_restart_binding(&restart.session, &lease, &restart.evidence)?;
+        }
         let record = unit.update(written.entity, old_revision)?;
         unit.append_events(&lease.run, &lease.lineage, lease.epoch, &publication.events)?;
         // The inactive API has only the claim's logical clock. Completion and
@@ -455,13 +538,17 @@ pub(super) async fn commit_held_start(
         unit.finish_intent(intent.id, intent.created_at)?;
         Ok(record)
     });
-    let receipt = tokio::select! {
-        biased;
-        _ = cancellation.cancelled() => {
-            // Dropping the waiter cannot cancel an admitted writer job.
-            return Err(abort_held(child, &claim, StartPhase::CommitUnknown, StartError::Cancelled).await);
+    let receipt = if owned {
+        write.await
+    } else {
+        tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => {
+                // Dropping the waiter cannot cancel an admitted writer job.
+                return Err(abort_held(child, &claim, StartPhase::CommitUnknown, StartError::Cancelled).await);
+            }
+            result = write => result,
         }
-        result = write => result,
     };
     let confirmed = match receipt {
         Ok(ref record) => *record == expected,
@@ -474,21 +561,47 @@ pub(super) async fn commit_held_start(
                         let lease = view.read_lease(&prepared.lease.task).await;
                         let intent = view.read_intent(intent_id).await;
                         let task = view.get(EntityKind::Task, &prepared.lease.task).await;
+                        let agent = view.get(EntityKind::Agent, &prepared.lease.agent).await;
                         matches!(run, Ok(Some(ref row)) if *row == expected)
                             && matches!(lease, Ok(Some(ref l)) if same_lease(l, &prepared.lease))
                             && matches!(intent, Ok(Some(ref i)) if i.id == prepared.intent.id && i.payload == prepared.intent.payload && i.created_at == prepared.intent.created_at && i.done_at == Some(i.created_at))
-                            && matches!(task, Ok(Some(ref row)) if row.revision == prepared.task.revision && matches!(&row.entity, Entity::Task(t) if t.status == TaskStatus::InProgress && t.assignee.as_deref() == Some(prepared.lease.agent.as_str())))
+                            && matches!(task, Ok(Some(ref row)) if *row == expected_task)
+                            && matches!(agent, Ok(Some(ref row)) if *row == prepared.agent)
                     }
                     Err(_) => false,
                 }
             };
             tokio::select! {
                 biased;
-                _ = cancellation.cancelled() => false,
+                _ = cancellation.cancelled(), if !owned => false,
                 matched = reconcile => matched,
             }
         }
         Err(_) => false,
+    };
+    let confirmed = if confirmed {
+        if let Some(restart) = &restart {
+            let session = restart.session.clone();
+            let evidence = restart.evidence.clone();
+            let expected_lease = prepared.lease.clone();
+            storage
+                .transaction(claim.caller.clone(), Lane::Entities, move |unit| {
+                    Ok(unit.get_restart_session()?.as_ref() == Some(&session)
+                        && unit
+                            .get_restart_binding(&expected_lease.task)?
+                            .is_some_and(|binding| {
+                                binding.session == session.sequence
+                                    && binding.evidence == evidence
+                                    && same_lease(&binding.lease, &expected_lease)
+                            }))
+                })
+                .await
+                .unwrap_or(false)
+        } else {
+            true
+        }
+    } else {
+        false
     };
     if !confirmed || cancellation.is_cancelled() {
         let phase = if confirmed {
@@ -526,11 +639,353 @@ pub(super) async fn commit_held_start(
         }
     };
     Ok(ReleasedStart {
+        restart,
         run: expected,
         lease: prepared.lease,
         child,
     })
 }
 
+#[cfg(target_os = "linux")]
+pub(super) struct PreparedAdapterLaunch {
+    pub(super) prepared: PreparedStart,
+    pub(super) launch: crate::container::held_launch::Prepared,
+    pub(super) publication: HeldPublication,
+}
+
+#[cfg(target_os = "linux")]
+pub(super) struct AdapterStart {
+    pub(super) restart: Option<RestartStart>,
+    pub(super) run: Record,
+    pub(super) lease: Lease,
+    pub(super) supervised: crate::container::held_launch::Supervised,
+}
+
+#[cfg(target_os = "linux")]
+pub(super) enum AdapterLifecycleOutcome {
+    NotStarted(PrepareOutcome),
+    Released(Box<AdapterStart>),
+}
+
+#[cfg(target_os = "linux")]
+/// Real adapter coordination for the inactive lifecycle. The caller retains
+/// the ordinary supervisor through finish and completes R129 replay before
+/// calling. Diagnostic consumption and both start transactions remain in the
+/// existing start entry; no adapter may release independently of its receipt.
+pub(super) async fn start_adapter_lifecycle<C, F, Fut>(
+    context: StartContext<'_>,
+    request: StartRequest,
+    admission: Box<dyn SpawnReservation>,
+    consume: C,
+    prepare: F,
+    process: Arc<dyn HeldProcessManager>,
+) -> Result<AdapterLifecycleOutcome>
+where
+    C: FnMut(&mut dyn std::io::Read) -> orch_core::store::retries::stream::Result<()>
+        + Send
+        + 'static,
+    F: FnOnce(PreparedStart) -> Fut,
+    Fut: std::future::Future<Output = Result<PreparedAdapterLaunch>>,
+{
+    let caller = context.caller.clone();
+    let mut continuation = None;
+    let slot = &mut continuation;
+    let result = start_lifecycle(
+        context,
+        request,
+        admission,
+        consume,
+        move |prepared| async move {
+            let launch = prepare(prepared).await?;
+            let mut claim = launch.prepared.identity(caller);
+            let (child, delivery) = launch.launch.into_parts()?;
+            claim.process = Some(child.identity().clone());
+            *slot = Some((delivery, claim));
+            Ok(PreparedLaunch {
+                prepared: launch.prepared,
+                child,
+                publication: launch.publication,
+            })
+        },
+        process,
+    )
+    .await;
+    match result {
+        Err(mut error) => {
+            if let Some((delivery, _)) = continuation {
+                let cleanup = delivery.abort().await.err();
+                // The start entry has already retained the original primary
+                // and held-child cleanup. Keep delivery cleanup separately.
+                if let StartError::AfterClaim(failure) = &mut error {
+                    failure.delivery_cleanup = cleanup;
+                }
+            }
+            Err(error)
+        }
+        Ok(LifecycleOutcome::NotStarted(outcome)) => {
+            Ok(AdapterLifecycleOutcome::NotStarted(outcome))
+        }
+        Ok(LifecycleOutcome::Released(started)) => {
+            let (delivery, claim) = continuation.expect("prepared adapter owns continuation");
+            let delivered = delivery.deliver(started.child).await.map_err(|error| {
+                let mut failure = StartError::Process(error.cause).after_claim(
+                    &claim,
+                    StartPhase::RunningConfirmed,
+                    None,
+                );
+                if let StartError::AfterClaim(claim) = &mut failure {
+                    claim.delivery_cleanup = error.cleanup;
+                }
+                failure
+            })?;
+            Ok(AdapterLifecycleOutcome::Released(Box::new(AdapterStart {
+                restart: started.restart,
+                run: started.run,
+                lease: started.lease,
+                supervised: delivered.supervise(),
+            })))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;
+
+fn reserve_start(
+    unit: &mut dyn UnitOfWork,
+    request: StartRequest,
+    runtime_policy: bool,
+) -> orch_core::store::Result<Reserved> {
+    let scope = RequestScope::of(unit.caller(), &request.key)?;
+    let now = request.selection.now_ms;
+    let check = unit.check_request_key(&scope, "run.start", &request.request_sha256, now)?;
+    match check {
+        KeyCheck::Replay(result) => return Ok(Reserved::Replay(Some(result))),
+        KeyCheck::ReplayWithoutResult => return Ok(Reserved::Replay(None)),
+        // A well-formed key reused with another body is a conflict,
+        // distinct from the port's malformed-key refusals (R46).
+        KeyCheck::Mismatch => return Ok(Reserved::KeyConflict),
+        KeyCheck::New => {}
+    }
+    let selected = &request.selection;
+    let row = claim_v2::selected(
+        unit,
+        EntityKind::Task,
+        &selected.task_id,
+        selected.task_revision,
+    )?;
+    let Entity::Task(task) = &row.entity else {
+        return Ok(Reserved::Refused(Refusal::TaskUnavailable));
+    };
+    let mode = if request.explicit {
+        Mode::Explicit
+    } else {
+        Mode::Automatic
+    };
+    if !mode.accepts(task.status) || task.awaits_approval() {
+        return Ok(Reserved::Refused(Refusal::TaskUnavailable));
+    }
+    if runtime_policy && !dispatch_policy(unit, task)? {
+        return Ok(Reserved::Refused(Refusal::TaskUnavailable));
+    }
+    // Preserve 1.0: only a retrying task exhausts its retry budget.
+    // Todo retains its attempt count; explicit terminal reruns reset it.
+    if task.status == TaskStatus::Retrying && task.attempts >= task.max_attempts {
+        return Ok(Reserved::Exhausted(row));
+    }
+    // The daemon's worker bound is a resource limit. The owner's optional
+    // project cap is separate and is read again on this claim's writer.
+    let run_cap = if runtime_policy {
+        match unit.get(EntityKind::Config, "run_cap")? {
+            Some(Record {
+                entity: Entity::Config(entry),
+                ..
+            }) => serde_json::from_str::<Option<usize>>(&entry.value)
+                .map_err(|_| StoreError::Unrepresentable)?,
+            _ => None,
+        }
+    } else {
+        request.run_cap
+    };
+    if let Some(cap) = run_cap
+        && unit.list_leases()?.len() >= cap
+    {
+        return Ok(Reserved::AtCapacity);
+    }
+    let (task, run, lease) = match claim_v2::reserve(unit, request.selection, mode)? {
+        ClaimResult::Reserved { task, run, lease } => (task, run, lease),
+        ClaimResult::Refused(reason) => return Ok(Reserved::Refused(reason)),
+    };
+    // Finish's supervisor authority includes this assignment. Keep it
+    // atomic with the claim so neither a crash nor another dispatcher
+    // can observe a running reservation with an idle, unbound agent.
+    let agent = unit
+        .get(EntityKind::Agent, &lease.agent)?
+        .ok_or(StoreError::Unrepresentable)?;
+    let Entity::Agent(mut next) = agent.entity else {
+        return Err(StoreError::Unrepresentable);
+    };
+    next.status = orch_domain::AgentStatus::Running;
+    next.current_task = Some(lease.task.clone());
+    let agent = unit.update(Entity::Agent(next), agent.revision)?;
+    let intent = unit.add_intent(
+        &IntentPayload::ProcessStart {
+            run: lease.run.clone(),
+        },
+        now,
+    )?;
+    unit.store_request_key(
+        &scope,
+        "run.start",
+        &request.request_sha256,
+        &lease.run,
+        now,
+    )?;
+    Ok(Reserved::Prepared(Box::new((
+        *task, *run, lease, intent, agent,
+    ))))
+}
+
+// Selection is advisory; dependency, goal and competing scope can change
+// without changing the selected Task or Agent revision.
+fn dispatch_policy(
+    unit: &dyn UnitOfWork,
+    task: &orch_domain::Task,
+) -> orch_core::store::Result<bool> {
+    if let Some(goal) = &task.goal_id
+        && let Some(row) = unit.get(EntityKind::Goal, goal)?
+        && matches!(row.entity,Entity::Goal(g) if g.status==orch_domain::GoalStatus::Paused)
+    {
+        return Ok(false);
+    }
+    let mut page = orch_core::store::PageRequest::default();
+    let mut tasks = Vec::new();
+    loop {
+        let next = unit.list(
+            &orch_core::store::Filter::Tasks {
+                status: None,
+                goal: None,
+            },
+            &page,
+        )?;
+        tasks.extend(next.items.into_iter().filter_map(|row| match row.entity {
+            Entity::Task(t) => Some(*t),
+            _ => None,
+        }));
+        let Some(cursor) = next.next_cursor else {
+            break;
+        };
+        page.cursor = Some(cursor);
+    }
+    Ok(!orch_domain::is_blocked(task, tasks.as_slice())
+        && !tasks.iter().any(|other| {
+            other.id != task.id
+                && other.status == TaskStatus::InProgress
+                && orch_domain::scopes_overlap(task.scope.as_deref(), other.scope.as_deref())
+        }))
+}
+
+// A no-effect writer boundary orders a fresh read after a previously admitted
+// claim has settled. It does not change Claims admission or its deadline.
+struct PreparingBoundary {
+    caller: Caller,
+    entered: Arc<std::sync::atomic::AtomicBool>,
+}
+#[async_trait::async_trait]
+impl orch_core::store::CommitEvidence for PreparingBoundary {
+    async fn committed(
+        &self,
+        view: &dyn orch_core::store::ReadSnapshot,
+    ) -> orch_core::store::Result<bool> {
+        if view.caller() != &self.caller {
+            return Err(StoreError::StaleEpoch);
+        }
+        Ok(self.entered.load(std::sync::atomic::Ordering::Acquire))
+    }
+}
+async fn settled_prepare(
+    storage: &dyn Storage,
+    caller: Caller,
+    request: StartRequest,
+) -> Result<Reserved> {
+    let staged = Arc::new(std::sync::Mutex::new(None));
+    let stage = staged.clone();
+    let receipt = storage
+        .write(
+            caller.clone(),
+            Lane::Claims,
+            Box::new(move |unit| {
+                let outcome = reserve_start(unit, request, true)?;
+                *stage.lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
+                Ok(())
+            }),
+        )
+        .await;
+    match receipt {
+        Ok(()) => staged
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .ok_or_else(|| {
+                StartError::Store(StoreError::Backend(orch_core::Error::other(
+                    "preparing writer returned no result",
+                )))
+            }),
+        Err(primary @ StoreError::Backend(_)) => {
+            let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let callback = entered.clone();
+            let barrier = storage
+                .write_daemon_owned(
+                    caller.clone(),
+                    Lane::Entities,
+                    Box::new(move |_| {
+                        callback.store(true, std::sync::atomic::Ordering::Release);
+                        Ok(())
+                    }),
+                    Arc::new(PreparingBoundary {
+                        caller: caller.clone(),
+                        entered,
+                    }),
+                )
+                .await;
+            if let Err(settlement) = barrier {
+                return Err(StartError::PrepareUnknown {
+                    primary: Box::new(primary),
+                    settlement: Some(Box::new(settlement)),
+                });
+            }
+            let reserved = staged.lock().unwrap_or_else(|e| e.into_inner()).take();
+            let matched = if let Some(Reserved::Prepared(value)) = &reserved {
+                preparing_matches(storage, caller, value).await
+            } else {
+                Ok(false)
+            };
+            match matched {
+                Ok(true) => Ok(reserved.expect("matched preparing record")),
+                other => Err(StartError::PrepareUnknown {
+                    primary: Box::new(primary),
+                    settlement: other.err().map(Box::new),
+                }),
+            }
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+async fn preparing_matches(
+    storage: &dyn Storage,
+    caller: Caller,
+    expected: &(Record, Record, Lease, Intent, Record),
+) -> orch_core::store::Result<bool> {
+    let (task, run, lease, intent, agent) = expected;
+    let view = storage.read(caller.clone()).await?;
+    Ok(view.caller() == &caller
+        && view.get(EntityKind::Task, &lease.task).await?.as_ref() == Some(task)
+        && view.get(EntityKind::Run, &lease.run).await?.as_ref() == Some(run)
+        && view.get(EntityKind::Agent, &lease.agent).await?.as_ref() == Some(agent)
+        && view
+            .read_lease(&lease.task)
+            .await?
+            .as_ref()
+            .is_some_and(|actual| same_lease(actual, lease))
+        && view.read_intent(intent.id).await?.as_ref() == Some(intent))
+}
