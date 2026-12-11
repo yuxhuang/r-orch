@@ -1834,6 +1834,45 @@ pub(crate) mod diagnostic_fixture {
     use orch_infra::data_dir::{DataDir, Holder, LockKind, confined::ConfinedDir};
     use orch_infra::sqlite::{SqliteStorage, StorageOptions};
 
+    #[cfg(target_os = "linux")]
+    pub(crate) struct NativeRuntimePorts {
+        pub(crate) process: Arc<dyn ProcessManager>,
+        pub(crate) workspace: Arc<dyn orch_core::workspace::TaskWorkspaceManager>,
+        pub(crate) spool: Arc<dyn finish_spool::port::FinishSpool>,
+        pub(crate) templates: Arc<dyn orch_core::template::TemplateEngine>,
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn native_runtime_ports(root: &std::path::Path) -> NativeRuntimePorts {
+        let process = Arc::new(orch_infra::process::SystemProcessManager);
+        // The checked constructor: the legacy `new` binds no project, so every
+        // task-directory operation of a manager built by it refuses.
+        let workspace = Arc::new(orch_infra::workspace::GitWorkspaceManager::new_checked(
+            root.into(),
+            root.join(".orchestry"),
+            process.clone(),
+        ));
+        let data = Arc::new(
+            DataDir::acquire(
+                &root.join("finish-data"),
+                &Holder {
+                    kind: LockKind::Daemon,
+                    pid: std::process::id(),
+                    started_at: "synthetic".into(),
+                    binary_version: "test".into(),
+                    executable: "/synthetic".into(),
+                },
+            )
+            .unwrap(),
+        );
+        NativeRuntimePorts {
+            process,
+            workspace,
+            spool: finish_spool::open(data).await.unwrap(),
+            templates: Arc::new(orch_infra::template::LiquidTemplateEngine::new()),
+        }
+    }
+
     pub(crate) struct Fixture {
         pub(crate) root: tempfile::TempDir,
         pub(crate) scratch: Arc<RetryDiagnosticScratch>,

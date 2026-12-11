@@ -112,6 +112,16 @@ const EXCEPTIONS: &[(&str, usize, &str)] = &[
          kill-on-drop bound cleanup",
     ),
     (
+        "orch-engine/src/orchestrator/lifecycle_v2/coordinator/tests.rs",
+        1,
+        "cfg(test) synthetic Git setup; env_clear, private HOME and disabled global config; synchronous output wait",
+    ),
+    (
+        "orch-engine/src/orchestrator/lifecycle_v2/coordinator/tests/regressions.rs",
+        2,
+        "cfg(test) synthetic Git setup and private criteria-race FIFO; synchronous output waits",
+    ),
+    (
         "orch-engine/src/orchestrator/tests/resilience.rs",
         1,
         "cfg(test) process existence assertion",

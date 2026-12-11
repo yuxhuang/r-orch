@@ -1293,3 +1293,5 @@ fn finish_record(
         },
     })
 }
+#[cfg(test)]
+pub(super) mod tests;
