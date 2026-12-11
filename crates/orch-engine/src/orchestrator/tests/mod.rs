@@ -25,6 +25,7 @@ mod noop_publication;
 mod orphan_confirmation;
 mod parallel_race;
 mod pause_prelaunch;
+mod peer_supervision;
 mod perf_opts;
 mod prelaunch_final_list_error;
 mod prelaunch_record_errors;
