@@ -128,6 +128,11 @@ const ENGINE_INFRA_SITES: &[(&str, &str)] = &[
          the composition root",
     ),
     (
+        "container/assembly.rs",
+        "inactive SQLite composition root wires concrete storage, adapter registries, held/process \
+         and workspace managers; cfg(test) fixtures acquire data locks and observe native children",
+    ),
+    (
         "orchestrator/lifecycle_v2/assembly.rs",
         "inactive lifecycle composition constructs template and skill implementations and prepares \
          prompts with BuildPromptOptions, build_prompt_context, build_eco_prompt_context and \
@@ -2257,6 +2262,7 @@ mod tests {
     use super::*;
 
     const T12_INFRA_SITES: &[&str] = &[
+        "container/assembly.rs",
         "orchestrator/lifecycle_v2/assembly.rs",
         "orchestrator/lifecycle_v2/coordinator/tests/regressions.rs",
     ];

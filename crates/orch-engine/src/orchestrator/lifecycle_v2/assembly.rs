@@ -29,7 +29,8 @@ pub(crate) struct TrustedNormalSource {
     pub(crate) config: Arc<dyn ConfigStore>,
 }
 
-pub(crate) struct Request {
+/// A native dispatch request naming stored entities and a request key.
+pub struct Request {
     pub task: String,
     pub agent: String,
     pub key: String,
@@ -39,24 +40,102 @@ pub(crate) struct Request {
 pub(crate) struct Lifecycle {
     inner: coordinator::Runtime,
 }
-#[derive(Debug)]
-pub(crate) struct Completion(Arc<std::result::Result<coordinator::Outcome, coordinator::Error>>);
-impl Completion {
-    pub(crate) fn failed(&self) -> bool {
-        self.0.is_err()
-    }
-    pub(crate) fn replayed(&self) -> bool {
-        matches!(self.0.as_ref(), Ok(coordinator::Outcome::Replay(_)))
-    }
-    pub(crate) fn blocked(&self) -> bool {
-        matches!(self.0.as_ref(), Ok(coordinator::Outcome::Blocked(_)))
+
+/// The live original child of one task, as this lifecycle holds it. It exists
+/// only in memory, only from the child's release until it is reaped, so a
+/// lifecycle that did not launch the child has none and no stored row can
+/// stand in for it.
+#[derive(Clone)]
+pub(crate) struct Supervision {
+    /// The run the child belongs to.
+    pub run: String,
+    /// The fenced lease the child was launched under.
+    pub lease: orch_core::store::leases::Lease,
+    /// The authority session on the task when the child was launched.
+    pub session: Option<String>,
+}
+
+impl Supervision {
+    /// Whether `lease` is the one the child was launched under, for `task`
+    /// and `run`, with the authority session it was launched for. A renewal
+    /// may have moved the expiry; identity is what fences.
+    pub(crate) fn covers(
+        &self,
+        task: &str,
+        run: &str,
+        session: Option<&str>,
+        lease: &orch_core::store::leases::Lease,
+    ) -> bool {
+        self.run == run
+            && self.session.as_deref() == session
+            && lease.task == task
+            && super::start::same_lease(lease, &self.lease)
     }
 }
 #[derive(Debug)]
-pub(crate) struct Report(coordinator::Report);
+/// Retained native dispatch outcome; dropping its waiter does not stop work.
+pub struct Completion(Arc<std::result::Result<coordinator::Outcome, coordinator::Error>>);
+impl Completion {
+    pub fn failed(&self) -> bool {
+        self.0.is_err()
+    }
+    pub fn replayed(&self) -> bool {
+        matches!(self.0.as_ref(), Ok(coordinator::Outcome::Replay(_)))
+    }
+    pub fn blocked(&self) -> bool {
+        matches!(self.0.as_ref(), Ok(coordinator::Outcome::Blocked(_)))
+    }
+    /// Why a request did not start, for an owner that must tell the kinds
+    /// apart. `None` when the request was not blocked.
+    pub fn block_kind(&self) -> Option<&'static str> {
+        match self.0.as_ref() {
+            Ok(coordinator::Outcome::Blocked(reason)) => Some(reason.as_str()),
+            _ => None,
+        }
+    }
+}
+#[derive(Debug)]
+pub(crate) struct Report(
+    coordinator::Report,
+    Vec<crate::peer_facade::runtime::JoinedPhase>,
+    Vec<crate::container::assembly::native_facade::JoinedMessage>,
+    Vec<Arc<crate::peer_facade::PeerWorkerCleanupFailure>>,
+);
 impl Report {
+    pub(crate) fn include_cleanup(
+        &mut self,
+        cleanup: Vec<Arc<crate::peer_facade::PeerWorkerCleanupFailure>>,
+    ) {
+        self.3.extend(cleanup);
+    }
+    pub(crate) fn include_peer(&mut self, peer: Vec<crate::peer_facade::runtime::JoinedPhase>) {
+        self.1.extend(peer);
+    }
+    pub(crate) fn include_messages(
+        &mut self,
+        messages: Vec<crate::container::assembly::native_facade::JoinedMessage>,
+    ) {
+        self.2.extend(messages);
+    }
     pub(crate) fn failed(&self) -> usize {
         self.0.failed
+            + self
+                .2
+                .iter()
+                .filter(|result| match result {
+                    Ok(phase) => phase.is_err(),
+                    Err(_) => true,
+                })
+                .count()
+            + self
+                .1
+                .iter()
+                .filter(|result| match result {
+                    Ok(phase) => phase.is_err(),
+                    Err(_) => true,
+                })
+                .count()
+            + self.3.len()
     }
     pub(crate) fn completed(&self) -> usize {
         self.0.completed
@@ -67,10 +146,11 @@ impl Report {
 }
 #[derive(Debug, thiserror::Error)]
 #[error(transparent)]
-pub(crate) struct Error(#[from] coordinator::Error);
-pub(crate) struct Job(coordinator::Job);
+pub struct Error(#[from] coordinator::Error);
+/// Response receiver for work retained by the native lifecycle owner.
+pub struct Job(coordinator::Job);
 impl Job {
-    pub(crate) async fn wait(self) -> Result<Completion, Error> {
+    pub async fn wait(self) -> Result<Completion, Error> {
         Ok(Completion(self.0.wait().await?))
     }
 }
@@ -94,6 +174,7 @@ impl Lifecycle {
         events: Arc<crate::events::EventBus>,
         spool: Arc<dyn FinishSpool>,
         authority: Arc<Authority>,
+        inbound: Option<std::sync::Weak<crate::peer_facade::inbound::Inbound>>,
     ) -> orch_core::Result<Self> {
         let deps = Dependencies {
             storage,
@@ -105,6 +186,7 @@ impl Lifecycle {
             workspace,
             config,
             normal: Some(normal),
+            inbound,
             templates: Arc::new(orch_infra::template::LiquidTemplateEngine::new()),
             skills: Arc::new(orch_infra::skills::FileSkillLoader::new()),
             clock,
@@ -132,11 +214,24 @@ impl Lifecycle {
     pub(crate) async fn cancel(&self, task: &str) -> bool {
         self.inner.cancel(task).await
     }
+    /// What this lifecycle supervises for `task` right now: none before its
+    /// child is released, once a cancel has been asked, after the child is
+    /// reaped, and always for a child this lifecycle did not launch.
+    pub(crate) fn supervision(&self, task: &str) -> Option<Supervision> {
+        self.inner.supervision(task)
+    }
+    pub(crate) fn live_events(
+        &self,
+        task: &str,
+        run: &str,
+    ) -> Vec<orch_core::store::events::SequencedEvent> {
+        self.inner.live_events(task, run)
+    }
     pub(crate) async fn drain(&self) -> Report {
-        Report(self.inner.drain().await)
+        Report(self.inner.drain().await, vec![], vec![], vec![])
     }
     pub(crate) async fn shutdown(&self) -> Report {
-        Report(self.inner.shutdown().await)
+        Report(self.inner.shutdown().await, vec![], vec![], vec![])
     }
     pub(crate) async fn take_errors(&self) -> Vec<Completion> {
         self.inner

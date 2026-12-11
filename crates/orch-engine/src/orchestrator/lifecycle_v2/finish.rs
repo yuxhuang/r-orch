@@ -181,7 +181,7 @@ fn base_finish(r: &FinishRecord) -> RunFinish {
         remove_workspace: false,
     }
 }
-fn evaluate(unit: &dyn UnitOfWork, r: &FinishRecord) -> Result<RunFinish> {
+pub(crate) fn evaluate(unit: &dyn UnitOfWork, r: &FinishRecord) -> Result<RunFinish> {
     if !r.valid_decision() {
         return Err(invalid());
     }

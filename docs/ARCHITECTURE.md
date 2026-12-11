@@ -1183,6 +1183,32 @@ finish spool. Startup recovery reports remaining leases and blocks new starts
 while those leases await recovery. File-backed daemon dispatch uses the state
 mutex described above.
 
+#### Inactive SQLite native peer owner
+
+The inactive native owner composes the peer controller facade, the held-launch
+lifecycle and the finish path into one `Inactive` value on Linux. Nothing binds
+a socket, starts a link or reaches file-daemon dispatch from it, and no
+production caller constructs it yet. Shutdown is transport-first. The caller
+shuts the peer transport down before the owner, because the transport's hub
+holds the facade, the facade holds `PeerRuns`, and `PeerRuns` reaches storage.
+`Inactive::shutdown` then seals spawn admission, stops inbound admission and
+drains the transport cleanups the owner retained, joins every admitted peer
+phase and lets `PeerRuns` give up its hold on the installed transport, shuts
+the lifecycle down and waits for spawn work to go idle. Joined phases keep
+their typed outcomes in the report.
+
+`Drop` on the owner is narrower than shutdown. It calls only
+`PeerRuns::abandon`, which closes admission, aborts pending phases and releases
+the installed transport; it does not settle phases, run the lifecycle shutdown
+or report outcomes. Its purpose is to cut the cycle through the hub, so that an
+owner dropped without shutdown still lets go of its storage. Neither call
+releases the data directory lock as such, because the lock lives in `DataDir`.
+Storage, the authority, the scratch area and the spool each hold a reference to
+it, and the caller may keep clones of the `DataDir` it passed to the owner. The
+lock is released when the final `DataDir` reference is dropped, including any
+the caller retains, which can follow either path by some time. The spec and plan
+rows for native consumption stay pending until first use is proven.
+
 ### 6.2 Tick loop
 
 Automatic dispatch lives in `crates/orch-daemon/src/dispatch/mod.rs`, not in a dashboard or a

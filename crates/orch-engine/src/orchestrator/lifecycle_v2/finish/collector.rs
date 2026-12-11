@@ -17,6 +17,9 @@ pub(in crate::orchestrator::lifecycle_v2) struct Collector {
     last: u64,
 }
 impl Collector {
+    pub(in crate::orchestrator::lifecycle_v2) fn last_sequence(&self) -> u64 {
+        self.last
+    }
     pub(in crate::orchestrator::lifecycle_v2) fn after(sequence: u64) -> Self {
         Self {
             after: sequence,

@@ -73,6 +73,18 @@ pub trait PeerFacade: Send + Sync {
     async fn message_delivered(&self, id: &str) -> Result<bool>;
 }
 
+#[cfg(target_os = "linux")]
+#[allow(
+    dead_code,
+    reason = "outbound native phases await the outbound dispatcher; admission is exact-head"
+)]
+#[path = "peer_facade_runtime.rs"]
+pub(crate) mod runtime;
+
+/// Inbound native state: the held owner serving one admitted controller.
+#[path = "peer_facade_native.rs"]
+pub(crate) mod inbound;
+
 #[path = "peer_facade_worker.rs"]
 mod worker;
 pub use worker::{

@@ -126,6 +126,11 @@ pub use container::{
     ContextService, Engine, EngineSeams, FullEngine, build_full, build_full_with,
     build_full_with_peer, build_full_with_processes, build_light, build_light_with,
 };
+#[cfg(target_os = "linux")]
+pub use container::{
+    NativeCompletion, NativeDispatch, NativeDispatchError, NativeJob, NativePeerOwner,
+    NativeRuntime, NativeShutdown,
+};
 pub use doctor_service::{CheckStatus, DoctorCheck, DoctorReport, DoctorService};
 pub use events::{EventBus, EventHandler, EventSubscription, Unsubscribe};
 pub use goal_service::{GoalService, UpdateGoalFields};

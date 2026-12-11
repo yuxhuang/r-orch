@@ -52,6 +52,11 @@ pub(super) struct Dependencies {
     pub workspace: Arc<dyn orch_core::workspace::TaskWorkspaceManager>,
     pub config: OrchestratorConfig,
     pub normal: Option<Arc<super::assembly::TrustedNormalSource>>,
+    /// The admitted inbound controller, when this runtime serves one. It is
+    /// the only authority by which a remote-controlled task may run locally.
+    /// Held weakly: the owner holds this lifecycle, so the lifecycle must not
+    /// hold the owner, or neither would ever be released.
+    pub inbound: Option<std::sync::Weak<crate::peer_facade::inbound::Inbound>>,
     pub templates: Arc<dyn TemplateEngine>,
     pub skills: Arc<dyn SkillLoader>,
     pub clock: Arc<dyn Clock>,
@@ -78,6 +83,23 @@ pub(super) enum Blocked {
     Criteria,
     Exhausted,
     Recovery,
+}
+impl Blocked {
+    /// The kind's name, for an owner that must tell the kinds apart without
+    /// naming this type.
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            Blocked::Unavailable => "unavailable",
+            Blocked::Dependency => "dependency",
+            Blocked::Goal => "goal",
+            Blocked::Scope => "scope",
+            Blocked::Remote => "remote",
+            Blocked::Approval => "approval",
+            Blocked::Criteria => "criteria",
+            Blocked::Exhausted => "exhausted",
+            Blocked::Recovery => "recovery",
+        }
+    }
 }
 #[derive(Debug, thiserror::Error)]
 pub(super) enum Error {
@@ -162,12 +184,66 @@ enum ControlPhase {
 pub(super) struct Control {
     token: CancellationToken,
     phase: std::sync::Mutex<ControlPhase>,
+    /// The original child while this lifecycle holds it: set when the child is
+    /// released, cleared as soon as it is reaped. It is in memory only, so a
+    /// lifecycle that did not launch the child never has it, and no stored
+    /// lease or label can stand in for it.
+    supervision: std::sync::Mutex<Option<super::assembly::Supervision>>,
+    live: std::sync::Mutex<LiveEvents>,
+}
+
+/// A non-authoritative tail of the actual collector, using its own sequence
+/// numbers. Loss is visible as a sequence gap. Final durable drain remains the
+/// collector's responsibility; neither a subscriber nor a socket owns output.
+#[derive(Default)]
+struct LiveEvents {
+    rows: std::collections::VecDeque<(usize, orch_core::store::events::SequencedEvent)>,
+    bytes: usize,
+}
+impl LiveEvents {
+    fn push(&mut self, seq: u64, event: &orch_domain::RunEvent) {
+        struct Counter(usize);
+        impl std::io::Write for Counter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0 = self.0.saturating_add(bytes.len());
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut size = Counter(0);
+        let valid = serde_json::to_writer(&mut size, event).is_ok();
+        let event = if valid && size.0 <= 512 * 1024 {
+            event.clone()
+        } else {
+            size.0 = 256;
+            orch_domain::RunEvent {
+                timestamp: String::new(),
+                event_type: event.event_type,
+                data: serde_json::json!({"truncated": true, "message": "event too large for remote replay"}),
+            }
+        };
+        self.bytes += size.0;
+        self.rows.push_back((
+            size.0,
+            orch_core::store::events::SequencedEvent { seq, event },
+        ));
+        while self.rows.len() > 256 || self.bytes > 1024 * 1024 {
+            self.bytes -= self.rows.pop_front().expect("nonempty live tail").0;
+        }
+    }
+    fn snapshot(&self) -> Vec<orch_core::store::events::SequencedEvent> {
+        self.rows.iter().map(|(_, row)| row.clone()).collect()
+    }
 }
 impl Control {
     fn new() -> Self {
         Self {
             token: CancellationToken::new(),
             phase: std::sync::Mutex::new(ControlPhase::Open),
+            supervision: std::sync::Mutex::new(None),
+            live: std::sync::Mutex::new(LiveEvents::default()),
         }
     }
     pub(super) fn cancelled(&self) -> bool {
@@ -201,6 +277,34 @@ impl Control {
                 true
             }
         }
+    }
+    /// Publish the live original child of this dispatch, and withdraw it again
+    /// when the guard is dropped. The guard must be dropped as soon as the
+    /// child is reaped, on every path.
+    fn supervise(self: &Arc<Self>, supervision: super::assembly::Supervision) -> Supervising {
+        *self.supervision.lock().unwrap_or_else(|e| e.into_inner()) = Some(supervision);
+        Supervising(self.clone())
+    }
+    /// The child this dispatch is supervising, for as long as no cancel has
+    /// been asked of it: a cancel asked of the lifecycle ends the custody a
+    /// controller may be told about, before the reaper runs.
+    fn supervision(&self) -> Option<super::assembly::Supervision> {
+        if self.cancelled() {
+            return None;
+        }
+        self.supervision
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
+
+/// Withdraws a dispatch's published supervision when dropped.
+struct Supervising(Arc<Control>);
+
+impl Drop for Supervising {
+    fn drop(&mut self) {
+        *self.0.supervision.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 pub(super) struct Runtime {
@@ -372,6 +476,35 @@ impl Runtime {
             false
         }
     }
+    /// The live original child of `task`, while this lifecycle supervises it.
+    pub(super) fn supervision(&self, task: &str) -> Option<super::assembly::Supervision> {
+        self.cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(task)?
+            .supervision()
+    }
+    pub(super) fn live_events(
+        &self,
+        task: &str,
+        run: &str,
+    ) -> Vec<orch_core::store::events::SequencedEvent> {
+        let cancels = self.cancels.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(control) = cancels.get(task) else {
+            return vec![];
+        };
+        if control
+            .supervision()
+            .is_none_or(|supervision| supervision.run != run)
+        {
+            return vec![];
+        }
+        control
+            .live
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot()
+    }
     pub(super) async fn drain(&self) -> Report {
         let mut workers = self.workers.lock().await;
         while let Some(result) = workers.tasks.join_next().await {
@@ -442,10 +575,18 @@ async fn select(
     {
         return Ok(Err(Blocked::Unavailable));
     }
-    if a.remote.is_some()
-        || t.labels
-            .iter()
-            .any(|label| label.starts_with("remote-ctl:"))
+    if a.remote.is_some() {
+        return Ok(Err(Blocked::Remote));
+    }
+    // A remote-controlled task is an inbound mirror. It runs locally only while
+    // its own controller is the admitted inbound session; any other such task,
+    // including one left behind by an earlier controller, stays refused.
+    if let Some(controller) = crate::peer_facade::inbound::controller_of(t)
+        && !deps
+            .inbound
+            .as_ref()
+            .and_then(|inbound| inbound.upgrade())
+            .is_some_and(|inbound| inbound.dispatchable(controller))
     {
         return Ok(Err(Blocked::Remote));
     }
@@ -789,6 +930,14 @@ async fn execute(
     let Entity::Run(running) = &run.entity else {
         return Err(StoreError::Unrepresentable.into());
     };
+    // Custody a controller may be told about exists only from here, with the
+    // child released, until the reaper below has run. A lease claimed for a
+    // child that never got this far was never custody.
+    let supervision = control.supervise(super::assembly::Supervision {
+        run: running.id.clone(),
+        lease: lease.clone(),
+        session: crate::peer_facade::inbound::session_of(&task).map(str::to_owned),
+    });
     let supervision_started = tokio::time::Instant::now();
     let mail = std::mem::take(&mut *mail.lock().unwrap_or_else(|e| e.into_inner()));
     if let Err(primary) = super::assembly::acknowledge(&deps, &run, &lease, mail).await {
@@ -883,17 +1032,26 @@ async fn execute(
                         .and_then(serde_json::Value::as_str)
                         .map(str::to_owned);
                 }
-                collector.push(orch_domain::RunEvent {
+                let event = orch_domain::RunEvent {
                     timestamp: event.timestamp,
                     event_type: event.kind.to_run_event_type(),
                     data: event.data,
-                })?;
+                };
+                collector.push(event.clone())?;
+                control
+                    .live
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(collector.last_sequence(), &event);
             }
         }
     }
     if let Err(cleanup) = supervised.reap().await {
         return Err(reap_failure(renewal_failure, error, cleanup));
     }
+    // The child is reaped: nothing is supervised any more, whatever the rows
+    // still say until the finish below commits.
+    drop(supervision);
     if let Some(error) = renewal_failure {
         return Err(error.into());
     }

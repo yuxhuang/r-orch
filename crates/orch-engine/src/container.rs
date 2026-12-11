@@ -10,10 +10,18 @@
 //! in Rust there are no dynamic imports to avoid, so each tier simply
 //! constructs what it needs (ARCHITECTURE §7).
 
+#[cfg(target_os = "linux")]
+#[allow(dead_code, reason = "inactive T12 assembly awaits full acceptance")]
+pub(crate) mod assembly;
 pub mod commit;
 pub(crate) mod finish_spool;
 pub mod operation;
 mod tracked;
+#[cfg(target_os = "linux")]
+pub use assembly::{
+    NativeCompletion, NativeDispatch, NativeDispatchError, NativeFacade as NativePeerOwner,
+    NativeJob, NativeRuntime, NativeShutdown,
+};
 pub use operation::{OperationBoundary, OperationOutcome};
 
 #[cfg(test)]

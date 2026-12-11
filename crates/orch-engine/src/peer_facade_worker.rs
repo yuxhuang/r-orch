@@ -43,6 +43,15 @@ impl PeerWorkerAdmission {
     pub fn revoke(&self) {
         self.open.store(false, std::sync::atomic::Ordering::SeqCst);
     }
+    /// Whether `other` is this very session under the same transport root: a
+    /// clone of this capability is, and a capability minted for any other
+    /// session is not, however its controller's identity reads. An owner that
+    /// retained a capability at admission compares by this, so only the
+    /// admitted session's own capability is ever served.
+    pub fn same_session(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.open, &other.open)
+            && std::sync::Arc::ptr_eq(&self.transport, &other.transport)
+    }
 }
 
 /// Original operation errors and task join failures remain distinguishable.
@@ -97,7 +106,9 @@ impl PeerWorkerCleanup {
 pub struct PeerController {
     pub instance_id: String,
     pub name: String,
-    /// The owner must retain this capability and require it for dispatch.
+    /// The owner must retain this capability and require it for dispatch, and
+    /// serve only a caller that carries the retained capability itself
+    /// ([`PeerWorkerAdmission::same_session`]), never the identity alone.
     /// Revocation is immediate and does not cancel already admitted writes.
     pub admission: PeerWorkerAdmission,
 }

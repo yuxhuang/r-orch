@@ -73,6 +73,12 @@ const PRODUCTION: &[(&str, &[&str])] = &[
             "let registry = build_registry_with_clock_spawn_domain_and_prompt_directory(",
         ],
     ),
+    // Normal inactive assembly shares its default process domain with the
+    // adapter registries, workspace manager and tracked lifecycle admission.
+    (
+        "crates/orch-engine/src/container/assembly.rs",
+        &[".with_spawn_domain(domain.clone()),"],
+    ),
     (
         "crates/orch-infra/src/adapters/opencode.rs",
         &["pub fn with_spawn_domain(mut self, domain: SpawnDomain) -> Self {"],
