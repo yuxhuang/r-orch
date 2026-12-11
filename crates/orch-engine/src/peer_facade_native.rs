@@ -94,6 +94,16 @@ impl ReplayBudget {
         max_bytes: 1024 * 1024,
         event_max_bytes: 512 * 1024,
     };
+
+    /// A small budget, so a test can span several attaches with few events.
+    #[cfg(test)]
+    pub(crate) fn for_test(max_events: usize, max_bytes: usize, event_max_bytes: usize) -> Self {
+        Self {
+            max_events,
+            max_bytes,
+            event_max_bytes,
+        }
+    }
 }
 
 /// The durable events after `after_seq`, oldest first, within one attach's
@@ -1768,5 +1778,1555 @@ impl PeerWorker for Inbound {
         }
         state.session = None;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use orch_core::store::{
+        CommitEvidence, Principal, WriteWork,
+        events::SequencedEvent,
+        leases::{ClaimOutcome, NewLease},
+    };
+    use orch_domain::{ReviewCriterion, ReviewResult, TaskProof};
+
+    #[test]
+    fn every_stored_event_kind_replays_as_its_agent_event() {
+        for (event_type, kind) in [
+            (RunEventType::AgentOutput, AgentEventKind::Output),
+            (RunEventType::FileChanged, AgentEventKind::FileChange),
+            (RunEventType::CommandRun, AgentEventKind::Command),
+            (RunEventType::ToolCall, AgentEventKind::ToolCall),
+            (RunEventType::Error, AgentEventKind::Error),
+            (RunEventType::Done, AgentEventKind::Done),
+        ] {
+            let stored = RunEvent {
+                timestamp: "2026-12-09T00:00:00.000Z".into(),
+                event_type,
+                data: serde_json::json!({ "synthetic": true }),
+            };
+            let replayed = agent_event(&stored);
+            assert_eq!(replayed.kind, kind);
+            assert_eq!(replayed.kind.to_run_event_type(), event_type);
+            assert_eq!(replayed.timestamp, stored.timestamp);
+            assert_eq!(replayed.data, stored.data);
+            assert!(replayed.tokens.is_none() && replayed.error_kind.is_none());
+        }
+    }
+
+    #[test]
+    fn only_a_write_known_not_to_commit_is_a_safe_refusal() {
+        assert!(refused(&StoreError::Unrepresentable));
+        assert!(refused(&StoreError::CounterExhausted));
+        assert!(!refused(&StoreError::StaleEpoch));
+        assert!(!refused(&StoreError::Backend(Error::other(
+            "synthetic commit outcome unknown"
+        ))));
+    }
+
+    #[test]
+    fn an_event_is_measured_by_what_the_transport_would_write() {
+        for data in [
+            serde_json::json!("plain"),
+            serde_json::json!("quote \" backslash \\ and control \u{1f}"),
+            serde_json::json!({"x".repeat(300): vec![1, 2, 3]}),
+            serde_json::json!("é"),
+        ] {
+            assert_eq!(
+                encoded_len(&data),
+                serde_json::to_vec(&data).unwrap().len(),
+                "{data}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_report_cache_forgets_what_is_gone_and_evicts_the_least_recently_told() {
+        let mut reported = Reported::default();
+        for index in 0..MAX_REPORTED {
+            reported.insert(&format!("key-{index}"), "queued");
+        }
+        assert_eq!(reported.len(), MAX_REPORTED);
+        // Telling a key again makes it the newest.
+        reported.insert("key-0", "running");
+        // One more evicts the oldest that was not just told.
+        reported.insert("one-more", "queued");
+        assert_eq!(reported.len(), MAX_REPORTED);
+        assert_eq!(reported.get("key-1"), None);
+        assert_eq!(reported.get("key-0"), Some("running"));
+        // A removed or no-longer-live key is forgotten, and told again later
+        // without a stale place in the eviction order.
+        reported.remove("one-more");
+        reported.retain(|key| key != "key-2");
+        assert_eq!(reported.len(), MAX_REPORTED - 2);
+        reported.insert("key-1", "finished");
+        reported.insert("one-more", "queued");
+        assert_eq!(reported.len(), MAX_REPORTED);
+        assert_eq!(reported.get("key-1"), Some("finished"));
+        // The two that were forgotten are not in the eviction order any more:
+        // the next eviction takes the oldest key still retained.
+        reported.insert("another", "queued");
+        assert_eq!(reported.len(), MAX_REPORTED);
+        assert_eq!(reported.get("key-3"), None, "the next oldest made way");
+        assert_eq!(reported.get("key-0"), Some("running"));
+        // Every retained key has exactly one place in the order.
+        assert_eq!(reported.told.len(), reported.states.len());
+    }
+
+    /// The outcome a controller is told, case for case as the reference worker
+    /// derives it (the file worker's private `derive_outcome`). The two stay
+    /// private copies in their own crates; this pins the native one.
+    #[test]
+    fn an_outcome_settles_exactly_as_the_reference_worker_derives_it() {
+        let task = |status: TaskStatus, feedback: Option<&str>| Task {
+            status,
+            feedback: feedback.map(str::to_owned),
+            ..orch_core::test_support::make_task()
+        };
+        let run = |status: RunStatus, error: Option<&str>| Run {
+            status,
+            error: error.map(str::to_owned),
+            ..orch_core::test_support::make_run()
+        };
+        // Settled with no run at all.
+        assert_eq!(
+            derive_outcome(&task(TaskStatus::Cancelled, Some("why")), None),
+            Some(RemoteOutcome::Cancelled {
+                reason: "why".into()
+            })
+        );
+        assert_eq!(
+            derive_outcome(&task(TaskStatus::Cancelled, None), None),
+            Some(RemoteOutcome::Cancelled {
+                reason: "Worker task cancelled".into()
+            })
+        );
+        let failed_before_run = Some(RemoteOutcome::Failed {
+            error: "Worker task failed before an execution record was created".into(),
+            error_kind: None,
+        });
+        assert_eq!(
+            derive_outcome(&task(TaskStatus::Failed, None), None),
+            failed_before_run
+        );
+        // A cancelled mirror's reason is its run's error when it has one.
+        assert_eq!(
+            derive_outcome(
+                &task(TaskStatus::Cancelled, Some("why")),
+                Some(&run(RunStatus::Cancelled, Some("reaped")))
+            ),
+            Some(RemoteOutcome::Cancelled {
+                reason: "reaped".into()
+            })
+        );
+        // Failed and timed out with a run; a cancelled run under a finished task.
+        for status in [RunStatus::Failed, RunStatus::TimedOut] {
+            assert_eq!(
+                derive_outcome(&task(TaskStatus::Failed, None), Some(&run(status, None))),
+                Some(RemoteOutcome::Failed {
+                    error: "Worker execution failed".into(),
+                    error_kind: None,
+                })
+            );
+        }
+        assert_eq!(
+            derive_outcome(
+                &task(TaskStatus::Done, None),
+                Some(&run(RunStatus::Cancelled, None))
+            ),
+            Some(RemoteOutcome::Cancelled {
+                reason: "Worker run cancelled".into()
+            })
+        );
+        // Not settled: queued, running, or awaiting a result.
+        assert_eq!(derive_outcome(&task(TaskStatus::Todo, None), None), None);
+        assert_eq!(
+            derive_outcome(
+                &task(TaskStatus::InProgress, None),
+                Some(&run(RunStatus::Running, None))
+            ),
+            None
+        );
+        assert_eq!(derive_outcome(&task(TaskStatus::Review, None), None), None);
+        assert_eq!(
+            derive_outcome(
+                &task(TaskStatus::Done, None),
+                Some(&run(RunStatus::Preparing, None))
+            ),
+            None
+        );
+        let mut awaiting = task(TaskStatus::Done, None);
+        awaiting.review_criteria = Some(vec![ReviewCriterion::TestPass]);
+        awaiting.review_results = Some(vec![]);
+        assert_eq!(
+            derive_outcome(&awaiting, Some(&run(RunStatus::Succeeded, None))),
+            None
+        );
+        // Succeeded, review failed and integration failed.
+        assert_eq!(
+            derive_outcome(
+                &task(TaskStatus::Done, None),
+                Some(&run(RunStatus::Succeeded, None))
+            ),
+            Some(RemoteOutcome::Succeeded {
+                summary: String::new(),
+                files_changed: vec![],
+                branch: None,
+                review_results: None,
+                tokens: None,
+            })
+        );
+        let mut reviewed = task(TaskStatus::Done, None);
+        reviewed.review_results = Some(vec![ReviewResult {
+            criterion: ReviewCriterion::TestPass,
+            passed: false,
+            output: "failed".into(),
+        }]);
+        assert_eq!(
+            derive_outcome(&reviewed, Some(&run(RunStatus::Succeeded, None))),
+            Some(RemoteOutcome::ReviewFailed {
+                summary: String::new(),
+                review_results: reviewed.review_results.clone().unwrap(),
+            })
+        );
+        for merge in ["MERGE CONFLICT: x", "MERGE ERROR: y"] {
+            let mut merged = task(TaskStatus::Done, None);
+            merged.proof = Some(TaskProof {
+                agent_summary: Some(merge.into()),
+                ..TaskProof::default()
+            });
+            assert_eq!(
+                derive_outcome(&merged, Some(&run(RunStatus::Succeeded, None))),
+                Some(RemoteOutcome::IntegrationFailed {
+                    summary: merge.into(),
+                    info: merge.into(),
+                })
+            );
+        }
+    }
+
+    // Fault only one selected read; every later read uses the same real snapshot.
+    struct FaultView {
+        inner: Box<dyn ReadSnapshot>,
+        fault: Arc<std::sync::atomic::AtomicU8>,
+    }
+
+    impl FaultView {
+        fn fail_once(&self, kind: u8) -> StoreResult<()> {
+            if self
+                .fault
+                .compare_exchange(
+                    kind,
+                    0,
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                )
+                .is_ok()
+            {
+                Err(StoreError::Backend(Error::other(
+                    "synthetic one-shot read fault",
+                )))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[async_trait]
+    impl ReadSnapshot for FaultView {
+        fn caller(&self) -> &Caller {
+            self.inner.caller()
+        }
+        async fn get(&self, kind: EntityKind, id: &str) -> StoreResult<Option<Record>> {
+            self.inner.get(kind, id).await
+        }
+        async fn list(
+            &self,
+            filter: &Filter,
+            page: &PageRequest,
+        ) -> StoreResult<orch_core::store::Page<Record>> {
+            if filter.kind() == EntityKind::Run {
+                self.fail_once(1)?;
+            }
+            self.inner.list(filter, page).await
+        }
+    }
+
+    mod fault_finish {
+        use super::*;
+        use orch_core::RunUsage;
+        use orch_core::store::Result;
+        use orch_core::store::finish::*;
+        #[async_trait]
+        impl FinishRead for FaultView {
+            async fn read_run_usage(&self, run: &str) -> Result<Option<RunUsage>> {
+                self.inner.read_run_usage(run).await
+            }
+            async fn read_run_result(&self, run: &str) -> Result<Option<RunResult>> {
+                self.inner.read_run_result(run).await
+            }
+            async fn read_totals(&self) -> Result<ProjectTotals> {
+                self.inner.read_totals().await
+            }
+        }
+    }
+
+    mod fault_events {
+        use super::*;
+        use orch_core::store::Result;
+        use orch_core::store::events::*;
+        #[async_trait]
+        impl EventRead for FaultView {
+            async fn read_events(
+                &self,
+                run: &str,
+                after_seq: u64,
+                limit: usize,
+            ) -> Result<Vec<SequencedEvent>> {
+                self.fail_once(2)?;
+                self.inner.read_events(run, after_seq, limit).await
+            }
+            async fn read_events_tail(
+                &self,
+                run: &str,
+                count: usize,
+            ) -> Result<Vec<SequencedEvent>> {
+                self.inner.read_events_tail(run, count).await
+            }
+            async fn read_event_gaps(&self, run: &str) -> Result<Vec<EventGap>> {
+                self.inner.read_event_gaps(run).await
+            }
+        }
+    }
+
+    mod fault_intents {
+        use super::*;
+        use orch_core::store::Result;
+        use orch_core::store::intents::*;
+        #[async_trait]
+        impl IntentRead for FaultView {
+            async fn read_intent(&self, id: u64) -> Result<Option<Intent>> {
+                self.inner.read_intent(id).await
+            }
+            async fn read_pending_intents(&self, after: u64, limit: usize) -> Result<Vec<Intent>> {
+                self.inner.read_pending_intents(after, limit).await
+            }
+        }
+    }
+
+    mod fault_leases {
+        use super::*;
+        use orch_core::store::Result;
+        use orch_core::store::leases::*;
+        #[async_trait]
+        impl LeaseRead for FaultView {
+            async fn read_lease(&self, task: &str) -> Result<Option<Lease>> {
+                self.inner.read_lease(task).await
+            }
+            async fn read_agent_lease(&self, agent: &str) -> Result<Option<Lease>> {
+                self.inner.read_agent_lease(agent).await
+            }
+            async fn read_leases(&self) -> Result<Vec<Lease>> {
+                self.inner.read_leases().await
+            }
+        }
+    }
+
+    mod fault_retries {
+        use super::*;
+        use orch_core::store::Result;
+        use orch_core::store::retries::*;
+        #[async_trait]
+        impl RetryRead for FaultView {
+            async fn read_retry(&self, task: &str) -> Result<Option<Retry>> {
+                self.inner.read_retry(task).await
+            }
+            async fn read_due_retries(&self, now_ms: i64, limit: usize) -> Result<Vec<Retry>> {
+                self.inner.read_due_retries(now_ms, limit).await
+            }
+            async fn read_retries(
+                &self,
+                after: Option<&RetryCursor>,
+                limit: usize,
+            ) -> Result<RetryPage> {
+                self.inner.read_retries(after, limit).await
+            }
+        }
+    }
+
+    mod fault_attention {
+        use super::*;
+        use orch_core::store::Result;
+        use orch_core::store::attention::*;
+        #[async_trait]
+        impl AttentionRead for FaultView {
+            async fn read_attention(&self, id: u64) -> Result<Option<Attention>> {
+                self.inner.read_attention(id).await
+            }
+            async fn read_attention_page(
+                &self,
+                filter: AttentionFilter,
+                after: Option<&AttentionCursor>,
+                limit: usize,
+            ) -> Result<AttentionPage> {
+                self.inner.read_attention_page(filter, after, limit).await
+            }
+        }
+    }
+
+    mod fault_stream {
+        use super::*;
+        use orch_core::store::retries::RetryCursor;
+        use orch_core::store::retries::stream::*;
+        use tokio_util::sync::CancellationToken;
+        #[async_trait]
+        impl RetryTextRead for FaultView {
+            async fn read_retry_text(
+                &self,
+                after: Option<&RetryCursor>,
+                limit: usize,
+                sink: Box<dyn RetryTextSink>,
+                cancellation: CancellationToken,
+            ) -> std::result::Result<RetryTextPage, RetryStreamError> {
+                self.inner
+                    .read_retry_text(after, limit, sink, cancellation)
+                    .await
+            }
+        }
+    }
+
+    async fn run_status(gated: &Gated, key: &str, status: RunStatus) {
+        let key = key.to_owned();
+        gated
+            .inner
+            .transaction(caller(), Lane::Entities, move |unit| {
+                let record = unit.get(EntityKind::Run, &format!("run_{key}"))?.unwrap();
+                let Entity::Run(mut run) = record.entity else {
+                    panic!("run")
+                };
+                run.status = status;
+                unit.update(Entity::Run(run), record.revision)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn append(gated: &Gated, key: &str, rows: Vec<SequencedEvent>) {
+        let key = key.to_owned();
+        gated
+            .inner
+            .transaction(caller(), Lane::Entities, move |unit| {
+                let new = NewLease {
+                    task: format!("tsk_{key}"),
+                    agent: "agent-1".into(),
+                    run: format!("run_{key}"),
+                };
+                let ClaimOutcome::Granted(lease) = unit.claim_lease(&new, 0)? else {
+                    panic!("lease")
+                };
+                unit.append_events(&new.run, &lease.lineage, lease.epoch, &rows)?;
+                unit.release_lease(&lease.task, &lease.lineage, lease.epoch)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    fn cursor(inbound: &Inbound, key: &str) -> Option<u64> {
+        inbound
+            .state
+            .lock()
+            .unwrap()
+            .session
+            .as_ref()
+            .unwrap()
+            .attached
+            .get(key)
+            .copied()
+    }
+
+    async fn attached_terminal() -> (Arc<Gated>, Arc<Inbound>, PeerController) {
+        let gated = gated(0).await;
+        seed(
+            &gated,
+            &[("tail1", TaskStatus::Done)],
+            &[("tail1", (1..=8).map(|seq| line(seq, 100)).collect())],
+        )
+        .await;
+        run_status(&gated, "tail1", RunStatus::Running).await;
+        let inbound = inbound(&gated);
+        inbound.set_replay_budget(ReplayBudget::for_test(2, 1 << 20, 1 << 20));
+        let controller = admit(&inbound).await;
+        let (events, _) = attach(&inbound, &controller, "tail1", 0).await;
+        assert_eq!(events.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![1, 2]);
+        assert_eq!(cursor(&inbound, "tail1"), Some(2));
+        run_status(&gated, "tail1", RunStatus::Succeeded).await;
+        (gated, inbound, controller)
+    }
+
+    async fn terminal_request(
+        inbound: &Inbound,
+        controller: &PeerController,
+        challenged: bool,
+    ) -> Vec<Reply> {
+        let request = if challenged {
+            PeerWorkerRequest::Attach {
+                exec_key: "tail1".into(),
+                after_seq: cursor(inbound, "tail1").unwrap_or(8),
+                challenge: Some(PeerObservation {
+                    session: "worker:nonce".into(),
+                    nonce: "challenge".into(),
+                }),
+            }
+        } else {
+            PeerWorkerRequest::Sync {
+                active: vec!["tail1".into()],
+            }
+        };
+        PeerWorker::handle(inbound, controller, request)
+            .await
+            .unwrap()
+    }
+
+    async fn check_terminal_order(challenged: bool) {
+        let (_gated, inbound, controller) = attached_terminal().await;
+        let mut seen = vec![1, 2];
+        let mut finished = false;
+        for _ in 0..8 {
+            let replies = terminal_request(&inbound, &controller, challenged).await;
+            assert!(
+                replies
+                    .iter()
+                    .filter(|r| matches!(r, Reply::Event { .. }))
+                    .count()
+                    <= 2
+            );
+            for reply in replies {
+                match reply {
+                    Reply::Event { seq, .. } => {
+                        assert!(!finished);
+                        seen.push(seq);
+                    }
+                    Reply::Finished { .. } => {
+                        assert_eq!(
+                            seen,
+                            (1..=8).collect::<Vec<_>>(),
+                            "terminal overtook attached events"
+                        );
+                        finished = true;
+                    }
+                    _ => {}
+                }
+            }
+            if finished {
+                break;
+            }
+        }
+        assert!(finished);
+        assert_eq!(cursor(&inbound, "tail1"), None);
+    }
+
+    #[tokio::test]
+    async fn inbound_attached_sync_drains_before_finished() {
+        check_terminal_order(false).await;
+    }
+
+    #[tokio::test]
+    async fn inbound_attached_challenge_drains_before_finished() {
+        check_terminal_order(true).await;
+    }
+
+    #[tokio::test]
+    async fn inbound_attached_read_failure_defers_and_recovers() {
+        for fault in [1, 2] {
+            let (gated, inbound, controller) = attached_terminal().await;
+            gated
+                .read_fault
+                .store(fault, std::sync::atomic::Ordering::SeqCst);
+            let replies = PeerWorker::updates(inbound.as_ref(), &controller)
+                .await
+                .unwrap();
+            assert!(
+                !replies.iter().any(|r| matches!(r, Reply::Finished { .. })),
+                "read failure bypassed tail barrier"
+            );
+            assert_eq!(cursor(&inbound, "tail1"), Some(2));
+            assert_eq!(
+                gated.read_fault.load(std::sync::atomic::Ordering::SeqCst),
+                0
+            );
+            let mut seen = Vec::new();
+            let mut finished = false;
+            for _ in 0..6 {
+                for reply in PeerWorker::updates(inbound.as_ref(), &controller)
+                    .await
+                    .unwrap()
+                {
+                    match reply {
+                        Reply::Event { seq, .. } => {
+                            assert!(!finished);
+                            seen.push(seq);
+                        }
+                        Reply::Finished { .. } => {
+                            assert_eq!(seen, (3..=8).collect::<Vec<_>>());
+                            finished = true;
+                        }
+                        _ => {}
+                    }
+                }
+                if finished {
+                    break;
+                }
+            }
+            assert!(finished);
+            assert_eq!(cursor(&inbound, "tail1"), None);
+        }
+    }
+
+    async fn competing_production(target: &str) {
+        for budget in [
+            ReplayBudget::for_test(2, 1 << 20, 1 << 20),
+            ReplayBudget::for_test(100, 150, 1 << 20),
+        ] {
+            let gated = gated(0).await;
+            seed(
+                &gated,
+                &[
+                    ("storm1", TaskStatus::InProgress),
+                    ("storm2", TaskStatus::InProgress),
+                    ("quiet1", TaskStatus::Done),
+                    ("later1", TaskStatus::Done),
+                    ("live1", TaskStatus::InProgress),
+                ],
+                &[("later1", (1..=4).map(|seq| line(seq, 100)).collect())],
+            )
+            .await;
+            for key in ["storm1", "storm2", "live1"] {
+                run_status(&gated, key, RunStatus::Running).await;
+            }
+            let inbound = inbound(&gated);
+            inbound.set_replay_budget(budget);
+            let controller = admit(&inbound).await;
+            {
+                let mut state = inbound.state.lock().unwrap();
+                for key in ["storm1", "storm2", "quiet1", "later1", "live1"] {
+                    state
+                        .session
+                        .as_mut()
+                        .unwrap()
+                        .attached
+                        .insert(key.into(), 0);
+                }
+            }
+            let mut finished = BTreeSet::new();
+            let mut later = Vec::new();
+            let mut live_seen = false;
+            for tick in 0..12 {
+                for key in ["storm1", "storm2", "live1"] {
+                    append(
+                        &gated,
+                        key,
+                        (1..=4).map(|n| line(tick * 4 + n, 100)).collect(),
+                    )
+                    .await;
+                }
+                let replies = PeerWorker::updates(inbound.as_ref(), &controller)
+                    .await
+                    .unwrap();
+                let count = replies
+                    .iter()
+                    .filter(|r| matches!(r, Reply::Event { .. }))
+                    .count();
+                let bytes: usize = replies
+                    .iter()
+                    .filter_map(|r| match r {
+                        Reply::Event { event, .. } => Some(encoded_len(&event.data)),
+                        _ => None,
+                    })
+                    .sum();
+                assert!(count <= budget.max_events);
+                assert!(bytes <= budget.max_bytes + 102);
+                for reply in replies {
+                    match reply {
+                        Reply::Event { exec_key, seq, .. } if exec_key == "later1" => {
+                            assert!(!finished.contains("later1"));
+                            later.push(seq);
+                        }
+                        Reply::Event { exec_key, .. } if exec_key == "live1" => live_seen = true,
+                        Reply::Finished { exec_key, .. } => {
+                            assert_ne!(exec_key, "live1");
+                            if exec_key == "later1" {
+                                assert_eq!(later, vec![1, 2, 3, 4]);
+                            }
+                            finished.insert(exec_key);
+                        }
+                        _ => {}
+                    }
+                }
+                if (target == "live1" && live_seen) || finished.contains(target) {
+                    break;
+                }
+            }
+            assert!(
+                (target == "live1" && live_seen) || finished.contains(target),
+                "later mirror {target} starved"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn inbound_attached_empty_mirror_progresses_during_continued_production() {
+        competing_production("quiet1").await;
+    }
+
+    #[tokio::test]
+    async fn inbound_attached_queued_mirror_progresses_during_continued_production() {
+        competing_production("later1").await;
+    }
+
+    #[tokio::test]
+    async fn inbound_attached_live_mirror_progresses_during_continued_production() {
+        competing_production("live1").await;
+    }
+
+    #[tokio::test]
+    async fn inbound_attached_running_challenge_and_reconnect_keep_their_cursors() {
+        let (gated, inbound, controller) = attached_terminal().await;
+        run_status(&gated, "tail1", RunStatus::Running).await;
+        for after in [2, 4] {
+            let replies = terminal_request(&inbound, &controller, true).await;
+            assert!(replies.iter().any(
+                |r| matches!(r, Reply::State { state, observation: None, .. } if state == "running")
+            ));
+            assert_eq!(cursor(&inbound, "tail1"), Some(after + 2));
+        }
+        PeerWorker::disconnected(inbound.as_ref(), &controller)
+            .await
+            .unwrap();
+        let next = admit(&inbound).await;
+        assert_eq!(cursor(&inbound, "tail1"), None);
+        let (events, gap) = attach(&inbound, &next, "tail1", 6).await;
+        assert!(gap);
+        assert_eq!(events.iter().map(|r| r.seq).collect::<Vec<_>>(), vec![7, 8]);
+        assert_eq!(cursor(&inbound, "tail1"), Some(8));
+    }
+
+    /// A storage whose writes wait for the test. A phase can be stopped
+    /// between capturing its admission and running its write, and a write can
+    /// be made to fail with its outcome unknown.
+    struct Gated {
+        inner: orch_core::store::fake::FakeStorage,
+        permits: tokio::sync::Semaphore,
+        fail: std::sync::atomic::AtomicBool,
+        read_fault: Arc<std::sync::atomic::AtomicU8>,
+    }
+
+    #[async_trait]
+    impl Storage for Gated {
+        async fn read(&self, caller: Caller) -> StoreResult<Box<dyn ReadSnapshot>> {
+            Ok(Box::new(FaultView {
+                inner: self.inner.read(caller).await?,
+                fault: self.read_fault.clone(),
+            }))
+        }
+        async fn write_daemon_owned(
+            &self,
+            caller: Caller,
+            lane: Lane,
+            work: WriteWork,
+            _evidence: Arc<dyn CommitEvidence>,
+        ) -> StoreResult<()> {
+            self.write(caller, lane, work).await
+        }
+        async fn write(&self, caller: Caller, lane: Lane, work: WriteWork) -> StoreResult<()> {
+            self.permits
+                .acquire()
+                .await
+                .expect("the gate is never closed")
+                .forget();
+            if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(StoreError::Backend(Error::other(
+                    "synthetic write: commit outcome unknown",
+                )));
+            }
+            self.inner.write(caller, lane, work).await
+        }
+    }
+
+    fn caller() -> Caller {
+        Caller {
+            project: "native-inbound-unit".into(),
+            principal: Principal::Owner {
+                identity: "synthetic".into(),
+            },
+        }
+    }
+
+    fn controller() -> PeerController {
+        PeerController {
+            instance_id: "controller-1".into(),
+            name: "controller".into(),
+            admission: PeerWorkerAdmission::default(),
+        }
+    }
+
+    /// One inbound owner over a gated storage that lets `writes` through
+    /// before making the rest wait, before any session.
+    async fn gated(writes: usize) -> Arc<Gated> {
+        Arc::new(Gated {
+            inner: orch_core::store::fake::FakeStorage::default(),
+            permits: tokio::sync::Semaphore::new(writes),
+            fail: std::sync::atomic::AtomicBool::new(false),
+            read_fault: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+        })
+    }
+
+    fn inbound(gated: &Arc<Gated>) -> Arc<Inbound> {
+        let seams = crate::container::EngineSeams::default();
+        let (ids, clock) = (seams.ids, seams.clock);
+        Arc::new(Inbound::new(
+            gated.clone(),
+            caller(),
+            ids,
+            clock,
+            OrchestratorConfig::default(),
+            Arc::new(crate::events::EventBus::new()),
+        ))
+    }
+
+    async fn admit(inbound: &Inbound) -> PeerController {
+        let controller = controller();
+        PeerWorker::connected(inbound, &controller).await.unwrap();
+        controller
+    }
+
+    /// Let `count` prepared writes through the gate.
+    fn commit(gated: &Gated, count: usize) {
+        gated.permits.add_permits(count);
+    }
+
+    async fn stored(gated: &Gated, id: &str) -> Option<Task> {
+        let id = id.to_owned();
+        gated
+            .inner
+            .transaction(caller(), Lane::Entities, move |unit| {
+                Ok(unit
+                    .get(EntityKind::Task, &id)?
+                    .map(|record| match record.entity {
+                        Entity::Task(task) => *task,
+                        _ => unreachable!("a task record"),
+                    }))
+            })
+            .await
+            .unwrap()
+    }
+
+    fn mirror(key: &str, status: TaskStatus) -> Task {
+        let mut task = orch_core::test_support::make_task();
+        task.id = format!("tsk_{key}");
+        task.status = status;
+        task.assignee = Some("agent-1".into());
+        task.labels = vec!["remote-ctl:controller-1".into(), format!("exec:{key}")];
+        task
+    }
+
+    fn submit(key: &str) -> PeerWorkerRequest {
+        PeerWorkerRequest::Submit {
+            exec_key: key.into(),
+            agent_id: "agent-1".into(),
+            from: "owner".into(),
+            prompt: "synthetic".into(),
+            title: "synthetic".into(),
+            priority: 2,
+            review_criteria: vec![],
+            goal_id: None,
+            execution_authority: false,
+        }
+    }
+
+    /// One local agent, one mirror with one succeeded run for each key, and
+    /// the durable events of each run given.
+    async fn seed(
+        gated: &Gated,
+        mirrors: &[(&str, TaskStatus)],
+        events: &[(&str, Vec<SequencedEvent>)],
+    ) {
+        let mut agent = orch_core::test_support::make_agent();
+        agent.id = "agent-1".into();
+        agent.adapter = "shell".into();
+        agent.config.command = Some("printf synthetic".into());
+        agent.config.approval_policy = Some(ApprovalPolicy::Auto);
+        let mirrors: Vec<_> = mirrors
+            .iter()
+            .map(|(key, status)| ((*key).to_owned(), *status))
+            .collect();
+        let events: Vec<_> = events
+            .iter()
+            .map(|(key, rows)| ((*key).to_owned(), rows.clone()))
+            .collect();
+        gated
+            .inner
+            .transaction(caller(), Lane::Entities, move |unit| {
+                seeded(unit, agent, mirrors, events)
+            })
+            .await
+            .unwrap();
+    }
+
+    fn seeded(
+        unit: &mut dyn orch_core::store::UnitOfWork,
+        agent: orch_domain::Agent,
+        mirrors: Vec<(String, TaskStatus)>,
+        events: Vec<(String, Vec<SequencedEvent>)>,
+    ) -> StoreResult<()> {
+        unit.create(Entity::Agent(Box::new(agent)))?;
+        for (key, status) in mirrors {
+            unit.create(Entity::Task(Box::new(mirror(&key, status))))?;
+            let mut run = orch_core::test_support::make_run();
+            run.id = format!("run_{key}");
+            run.task_id = format!("tsk_{key}");
+            run.agent_id = "agent-1".into();
+            run.status = RunStatus::Succeeded;
+            unit.create(Entity::Run(Box::new(run)))?;
+        }
+        for (key, rows) in events {
+            let lease = NewLease {
+                task: format!("tsk_{key}"),
+                agent: "agent-1".into(),
+                run: format!("run_{key}"),
+            };
+            let ClaimOutcome::Granted(held) = unit.claim_lease(&lease, 0)? else {
+                panic!("a synthetic lease")
+            };
+            unit.append_events(&lease.run, &held.lineage, held.epoch, &rows)?;
+            unit.release_lease(&held.task, &held.lineage, held.epoch)?;
+        }
+        Ok(())
+    }
+
+    fn line(seq: u64, bytes: usize) -> SequencedEvent {
+        SequencedEvent {
+            seq,
+            event: RunEvent {
+                timestamp: "synthetic".into(),
+                event_type: RunEventType::AgentOutput,
+                data: serde_json::json!("x".repeat(bytes)),
+            },
+        }
+    }
+
+    struct Replayed {
+        seq: u64,
+        bytes: usize,
+        truncated: bool,
+    }
+
+    /// One attach's events, and whether it ended with its gap.
+    async fn attach(
+        inbound: &Inbound,
+        controller: &PeerController,
+        key: &str,
+        after_seq: u64,
+    ) -> (Vec<Replayed>, bool) {
+        let replies = PeerWorker::handle(
+            inbound,
+            controller,
+            PeerWorkerRequest::Attach {
+                exec_key: key.into(),
+                after_seq,
+                challenge: None,
+            },
+        )
+        .await
+        .unwrap();
+        let gap = matches!(replies.last(), Some(Reply::Gap { .. }));
+        let events = replies
+            .iter()
+            .filter_map(|reply| match reply {
+                Reply::Event { seq, event, .. } => Some(Replayed {
+                    seq: *seq,
+                    bytes: encoded_len(&event.data),
+                    truncated: event.data["truncated"] == true,
+                }),
+                _ => None,
+            })
+            .collect();
+        (events, gap)
+    }
+
+    /// Attach again and again from the last sequence given, until an attach
+    /// returns no event. Every attach must end with its gap and return at most
+    /// `limit` events; what comes back is in order with nothing repeated.
+    async fn drain(
+        inbound: &Inbound,
+        controller: &PeerController,
+        key: &str,
+        limit: usize,
+    ) -> Vec<Vec<Replayed>> {
+        let mut batches = Vec::new();
+        let mut after = 0;
+        loop {
+            let (events, gap) = attach(inbound, controller, key, after).await;
+            assert!(gap, "an attach ends with its gap");
+            assert!(
+                events.len() <= limit,
+                "{} events in one attach",
+                events.len()
+            );
+            for event in &events {
+                assert!(event.seq > after, "strictly after the sequence requested");
+                after = event.seq;
+            }
+            if events.is_empty() {
+                return batches;
+            }
+            batches.push(events);
+        }
+    }
+
+    #[tokio::test]
+    async fn inbound_live_updates_share_one_budget_and_finish_only_after_the_tail() {
+        for budget in [
+            ReplayBudget::for_test(7, 1 << 20, 1 << 20),
+            ReplayBudget::for_test(100, 250, 1 << 20),
+        ] {
+            let gated = gated(0).await;
+            let history: Vec<_> = (1..=10).map(|seq| line(seq, 100)).collect();
+            seed(
+                &gated,
+                &[
+                    ("one1", TaskStatus::Done),
+                    ("two1", TaskStatus::Done),
+                    ("three1", TaskStatus::Done),
+                ],
+                &[
+                    ("one1", history.clone()),
+                    ("two1", history.clone()),
+                    ("three1", history),
+                ],
+            )
+            .await;
+            let inbound = inbound(&gated);
+            inbound.set_replay_budget(budget);
+            let controller = admit(&inbound).await;
+            {
+                let mut state = inbound.state.lock().unwrap();
+                let session = state.session.as_mut().unwrap();
+                for key in ["one1", "two1", "three1"] {
+                    session.attached.insert(key.into(), 0);
+                }
+            }
+            let mut seen: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+            let mut finished = BTreeSet::new();
+            for _ in 0..40 {
+                let replies = PeerWorker::updates(inbound.as_ref(), &controller)
+                    .await
+                    .unwrap();
+                let count = replies
+                    .iter()
+                    .filter(|reply| matches!(reply, Reply::Event { .. }))
+                    .count();
+                assert!(
+                    count <= budget.max_events,
+                    "all streams share one count budget: {count}"
+                );
+                let bytes: usize = replies
+                    .iter()
+                    .filter_map(|reply| match reply {
+                        Reply::Event { event, .. } => Some(encoded_len(&event.data)),
+                        _ => None,
+                    })
+                    .sum();
+                // As in Attach, the final event may cross the byte budget so
+                // each operation advances; its individual size stays bounded.
+                assert!(
+                    bytes <= budget.max_bytes.saturating_add(200),
+                    "all streams share one byte budget: {bytes}"
+                );
+                for reply in replies {
+                    match reply {
+                        Reply::Event { exec_key, seq, .. } => {
+                            assert!(!finished.contains(&exec_key));
+                            seen.entry(exec_key).or_default().push(seq);
+                        }
+                        Reply::Finished { exec_key, .. } => {
+                            assert_eq!(
+                                seen.get(&exec_key).unwrap(),
+                                &(1..=10).collect::<Vec<_>>(),
+                                "finish cannot overtake queued events"
+                            );
+                            finished.insert(exec_key);
+                        }
+                        _ => {}
+                    }
+                }
+                if finished.len() == 3 {
+                    break;
+                }
+            }
+            assert_eq!(finished.len(), 3);
+            assert!(
+                inbound
+                    .state
+                    .lock()
+                    .unwrap()
+                    .session
+                    .as_ref()
+                    .unwrap()
+                    .attached
+                    .is_empty()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn inbound_live_attachment_capacity_keeps_finished_replay_and_reconnect_available() {
+        let gated = gated(0).await;
+        seed(
+            &gated,
+            &[("done1", TaskStatus::Done)],
+            &[("done1", vec![line(1, 10)])],
+        )
+        .await;
+        gated
+            .inner
+            .transaction(caller(), Lane::Entities, |unit| {
+                unit.create(Entity::Task(Box::new(mirror("queued1", TaskStatus::Todo))))?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let inbound = inbound(&gated);
+        let controller = admit(&inbound).await;
+        {
+            let mut state = inbound.state.lock().unwrap();
+            let session = state.session.as_mut().unwrap();
+            for index in 0..MAX_REPORTED {
+                session.attached.insert(format!("key{index}"), 0);
+            }
+        }
+        let queued = || PeerWorkerRequest::Attach {
+            exec_key: "queued1".into(),
+            after_seq: 0,
+            challenge: None,
+        };
+        assert!(
+            PeerWorker::handle(inbound.as_ref(), &controller, queued())
+                .await
+                .is_err()
+        );
+        let (events, gap) = attach(&inbound, &controller, "done1", 0).await;
+        assert!(gap);
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            inbound
+                .state
+                .lock()
+                .unwrap()
+                .session
+                .as_ref()
+                .unwrap()
+                .attached
+                .len(),
+            MAX_REPORTED
+        );
+        PeerWorker::disconnected(inbound.as_ref(), &controller)
+            .await
+            .unwrap();
+        let next = admit(&inbound).await;
+        assert!(
+            inbound
+                .state
+                .lock()
+                .unwrap()
+                .session
+                .as_ref()
+                .unwrap()
+                .attached
+                .is_empty()
+        );
+        assert!(
+            PeerWorker::handle(inbound.as_ref(), &controller, queued())
+                .await
+                .is_err()
+        );
+        assert!(
+            PeerWorker::handle(inbound.as_ref(), &next, queued())
+                .await
+                .is_ok()
+        );
+        assert_eq!(
+            inbound
+                .state
+                .lock()
+                .unwrap()
+                .session
+                .as_ref()
+                .unwrap()
+                .attached
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn a_replay_stops_at_its_event_budget_and_resumes_from_the_last_sequence() {
+        let gated = gated(0).await;
+        let history: Vec<_> = (1..=40).map(|seq| line(seq, 100)).collect();
+        seed(
+            &gated,
+            &[("long1", TaskStatus::Done)],
+            &[("long1", history)],
+        )
+        .await;
+        let inbound = inbound(&gated);
+        inbound.set_replay_budget(ReplayBudget::for_test(7, 1 << 20, 1 << 20));
+        let controller = admit(inbound.as_ref()).await;
+        let batches = drain(inbound.as_ref(), &controller, "long1", 7).await;
+        let sequences: Vec<_> = batches.iter().flatten().map(|event| event.seq).collect();
+        assert_eq!(batches.len(), 6, "five pages of seven and one of five");
+        assert_eq!(sequences, (1..=40).collect::<Vec<_>>());
+        assert!(batches.iter().take(5).all(|batch| batch.len() == 7));
+        assert!(
+            batches
+                .iter()
+                .flatten()
+                .all(|event| !event.truncated && event.bytes == 102)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_replay_stops_at_its_byte_budget_after_the_event_that_crosses_it() {
+        let gated = gated(0).await;
+        // Two row sizes, and far more events than one attach may return, so
+        // that many attaches in a row end on the byte budget.
+        let history: Vec<_> = (1..=2_000)
+            .map(|seq| line(seq, if seq <= 30 { 100 } else { 1_000 }))
+            .collect();
+        seed(
+            &gated,
+            &[("heavy1", TaskStatus::Done)],
+            &[("heavy1", history)],
+        )
+        .await;
+        let inbound = inbound(&gated);
+        inbound.set_replay_budget(ReplayBudget::for_test(1_000, 8_000, 1 << 20));
+        let controller = admit(inbound.as_ref()).await;
+        let batches = drain(inbound.as_ref(), &controller, "heavy1", 1_000).await;
+        let sequences: Vec<_> = batches.iter().flatten().map(|event| event.seq).collect();
+        assert_eq!(sequences, (1..=2_000).collect::<Vec<_>>());
+        assert!(batches.len() > 200, "{} attaches", batches.len());
+        for batch in &batches[..batches.len() - 1] {
+            let total: usize = batch.iter().map(|event| event.bytes).sum();
+            let without_last = total - batch.last().unwrap().bytes;
+            // It stopped at the event that crossed the budget, not before it
+            // and not after it: everything but that event was within it.
+            assert!(total >= 8_000, "{total}");
+            assert!(without_last < 8_000, "{without_last}");
+        }
+    }
+
+    /// One attach over `history` through a reader that honors the limit it is
+    /// asked for and records every request.
+    async fn replay_recorded(
+        history: &[SequencedEvent],
+        budget: ReplayBudget,
+        exec_key: &str,
+        after_seq: u64,
+        requests: &Mutex<Vec<(u64, usize)>>,
+    ) -> Vec<Reply> {
+        replay_bounded(budget, exec_key, after_seq, |after, limit| {
+            requests.lock().unwrap().push((after, limit));
+            let rows = history
+                .iter()
+                .filter(|row| row.seq > after)
+                .take(limit)
+                .cloned()
+                .collect();
+            async move { Ok(rows) }
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_replay_reads_one_stored_event_at_a_time() {
+        let history: Vec<_> = (1..=2_500).map(|seq| line(seq, 100)).collect();
+        let requests = Mutex::new(Vec::new());
+        let mut after = 0;
+        let mut seen = Vec::new();
+        // Attach again and again from the last sequence given, as a controller
+        // does, until the history is at its end.
+        loop {
+            let replies =
+                replay_recorded(&history, ReplayBudget::DEFAULT, "long1", after, &requests).await;
+            let seqs: Vec<u64> = replies
+                .iter()
+                .filter_map(|reply| match reply {
+                    Reply::Event { seq, .. } => Some(*seq),
+                    _ => None,
+                })
+                .collect();
+            if seqs.is_empty() {
+                break;
+            }
+            seen.extend(seqs);
+            after = *seen.last().unwrap();
+        }
+        assert_eq!(seen, (1..=2_500).collect::<Vec<_>>());
+        let asked = requests.into_inner().unwrap();
+        // Every read asks for exactly one stored event, each after the
+        // sequence before it, and nothing is read that is not returned, except
+        // the read that finds the end of the history: once by the attach that
+        // returns its last event, and once more by the attach after it.
+        assert!(
+            asked.iter().all(|(_, limit)| *limit == 1),
+            "a read asked for more than one event: {asked:?}"
+        );
+        let mut expected: Vec<u64> = (0..=2_500).collect();
+        expected.push(2_500);
+        assert_eq!(
+            asked.iter().map(|(after, _)| *after).collect::<Vec<_>>(),
+            expected
+        );
+        // On the byte budget, the event that crosses it is the last one read:
+        // nothing is read beyond it for that attach.
+        let requests = Mutex::new(Vec::new());
+        let replies = replay_recorded(
+            &history,
+            ReplayBudget::for_test(1_000, 250, 1 << 20),
+            "long1",
+            0,
+            &requests,
+        )
+        .await;
+        assert_eq!(
+            replies.len(),
+            3,
+            "102 payload bytes each; the third crosses 250"
+        );
+        assert_eq!(requests.into_inner().unwrap(), vec![(0, 1), (1, 1), (2, 1)]);
+    }
+
+    #[tokio::test]
+    async fn an_oversized_event_is_returned_as_its_marker_and_never_stalls_the_replay() {
+        let gated = gated(0).await;
+        let history = vec![line(1, 100), line(2, 4_096), line(3, 100)];
+        seed(
+            &gated,
+            &[("huge1", TaskStatus::Done)],
+            &[("huge1", history)],
+        )
+        .await;
+        let inbound = inbound(&gated);
+        inbound.set_replay_budget(ReplayBudget::for_test(1_000, 1 << 20, 256));
+        let controller = admit(inbound.as_ref()).await;
+        let (events, _) = attach(inbound.as_ref(), &controller, "huge1", 0).await;
+        assert_eq!(
+            events.iter().map(|event| event.seq).collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+        assert_eq!(
+            events
+                .iter()
+                .map(|event| event.truncated)
+                .collect::<Vec<_>>(),
+            [false, true, false]
+        );
+        assert!(events[1].bytes <= 256);
+        // The next attach resumes after it: nothing is retried for ever and
+        // nothing after it is lost.
+        let (rest, gap) = attach(inbound.as_ref(), &controller, "huge1", 2).await;
+        assert_eq!(rest.iter().map(|event| event.seq).collect::<Vec<_>>(), [3]);
+        assert!(gap);
+        let (none, gap) = attach(inbound.as_ref(), &controller, "huge1", 3).await;
+        assert!(none.is_empty() && gap);
+        // One event alone above the byte budget is still delivered alone.
+        inbound.set_replay_budget(ReplayBudget::for_test(1_000, 50, 256));
+        let (alone, gap) = attach(inbound.as_ref(), &controller, "huge1", 1).await;
+        assert_eq!(alone.iter().map(|event| event.seq).collect::<Vec<_>>(), [2]);
+        assert!(gap);
+    }
+
+    /// Poll one owner phase until it waits for the writer: by then it has read
+    /// what it needs and captured its admission, and has committed nothing.
+    fn parked<'a>(
+        phase: impl std::future::Future<Output = Result<Vec<Reply>>> + 'a,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<Reply>>> + 'a>> {
+        let mut phase = Box::pin(phase);
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(
+            phase.as_mut().poll(&mut context).is_pending(),
+            "the phase must be waiting for the writer"
+        );
+        phase
+    }
+
+    #[tokio::test]
+    async fn a_session_revoked_before_the_commit_stops_every_write_it_had_prepared() {
+        let gated = gated(0).await;
+        seed(
+            &gated,
+            &[
+                ("cancel1", TaskStatus::Todo),
+                ("done1", TaskStatus::Cancelled),
+            ],
+            &[],
+        )
+        .await;
+        let inbound = inbound(&gated);
+        let controller = admit(inbound.as_ref()).await;
+        let cancel = parked(PeerWorker::handle(
+            inbound.as_ref(),
+            &controller,
+            PeerWorkerRequest::Cancel {
+                exec_key: "cancel1".into(),
+            },
+        ));
+        let submit = parked(PeerWorker::handle(
+            inbound.as_ref(),
+            &controller,
+            submit("fresh1"),
+        ));
+        let ack = parked(PeerWorker::handle(
+            inbound.as_ref(),
+            &controller,
+            PeerWorkerRequest::FinishedAck {
+                exec_key: "done1".into(),
+            },
+        ));
+        // Takeover or disconnect, while all three wait for the writer.
+        controller.admission.revoke();
+        commit(&gated, 3);
+        assert!(cancel.await.unwrap().is_empty(), "no acknowledgement");
+        assert!(submit.await.is_err(), "no acknowledgement either way");
+        assert!(ack.await.unwrap().is_empty());
+        assert_eq!(
+            stored(&gated, "tsk_cancel1").await.unwrap().status,
+            TaskStatus::Todo
+        );
+        assert!(stored(&gated, "tsk_fresh1").await.is_none());
+        assert!(!acknowledged(&stored(&gated, "tsk_done1").await.unwrap()));
+        assert!(!inbound.dispatchable("controller-1"));
+    }
+
+    #[tokio::test]
+    async fn an_acknowledgement_with_an_unknown_commit_is_answered_again_until_it_commits() {
+        let gated = gated(0).await;
+        seed(&gated, &[("done1", TaskStatus::Cancelled)], &[]).await;
+        let inbound = inbound(&gated);
+        let first = admit(inbound.as_ref()).await;
+        gated.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        commit(&gated, 1);
+        assert!(
+            PeerWorker::handle(
+                inbound.as_ref(),
+                &first,
+                PeerWorkerRequest::FinishedAck {
+                    exec_key: "done1".into()
+                }
+            )
+            .await
+            .unwrap()
+            .is_empty()
+        );
+        assert!(!acknowledged(&stored(&gated, "tsk_done1").await.unwrap()));
+        // A later session is told the outcome again, once.
+        let second = admit(inbound.as_ref()).await;
+        assert!(matches!(
+            PeerWorker::updates(inbound.as_ref(), &second)
+                .await
+                .unwrap()
+                .as_slice(),
+            [Reply::Finished {
+                exec_key,
+                outcome: RemoteOutcome::Cancelled { .. }
+            }] if exec_key == "done1"
+        ));
+        assert!(
+            PeerWorker::updates(inbound.as_ref(), &second)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // Until its write is known to have committed; then never again.
+        gated.fail.store(false, std::sync::atomic::Ordering::SeqCst);
+        commit(&gated, 1);
+        PeerWorker::handle(
+            inbound.as_ref(),
+            &second,
+            PeerWorkerRequest::FinishedAck {
+                exec_key: "done1".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(acknowledged(&stored(&gated, "tsk_done1").await.unwrap()));
+        assert_eq!(inbound.reports_retained(), 0);
+        let third = admit(inbound.as_ref()).await;
+        assert!(
+            PeerWorker::updates(inbound.as_ref(), &third)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn only_the_admitted_sessions_own_capability_is_served_and_only_it_can_depart() {
+        // The admitted session's own writes go through; a write by anyone
+        // else would go through too, and fail the assertions below.
+        let gated = gated(4).await;
+        seed(&gated, &[("kept1", TaskStatus::Todo)], &[]).await;
+        let inbound = inbound(&gated);
+        let first = admit(inbound.as_ref()).await;
+        // The same identity with a capability that was never admitted.
+        let stranger = controller();
+        assert_eq!(stranger.instance_id, first.instance_id);
+        assert!(
+            PeerWorker::handle(inbound.as_ref(), &stranger, submit("never"))
+                .await
+                .is_err()
+        );
+        assert!(
+            PeerWorker::updates(inbound.as_ref(), &stranger)
+                .await
+                .is_err()
+        );
+        // It does not end the admitted session either.
+        PeerWorker::disconnected(inbound.as_ref(), &stranger)
+            .await
+            .unwrap();
+        assert!(inbound.dispatchable("controller-1"));
+        assert!(
+            PeerWorker::handle(inbound.as_ref(), &first, submit("kept1"))
+                .await
+                .is_ok()
+        );
+        // A later session of the same identity takes over; the earlier object
+        // is no longer served and no longer departs anything.
+        let second = admit(inbound.as_ref()).await;
+        assert!(
+            PeerWorker::handle(inbound.as_ref(), &first, submit("too-late"))
+                .await
+                .is_err()
+        );
+        PeerWorker::disconnected(inbound.as_ref(), &first)
+            .await
+            .unwrap();
+        assert!(inbound.dispatchable("controller-1"));
+        assert!(
+            PeerWorker::handle(inbound.as_ref(), &second, submit("kept1"))
+                .await
+                .is_ok()
+        );
+        // The session itself departs once.
+        PeerWorker::disconnected(inbound.as_ref(), &second)
+            .await
+            .unwrap();
+        assert!(!inbound.dispatchable("controller-1"));
+        assert!(!second.admission.is_open());
     }
 }
