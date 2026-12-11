@@ -10,6 +10,59 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 mod regressions;
 
+#[test]
+fn live_collector_tail_preserves_sequences_and_bounds_event_count() {
+    let mut live = LiveEvents::default();
+    for seq in 1..=300 {
+        live.push(
+            seq,
+            &orch_domain::RunEvent {
+                timestamp: "2026-12-09T00:00:00Z".into(),
+                event_type: orch_domain::RunEventType::AgentOutput,
+                data: serde_json::json!({"text": format!("line {seq}")}),
+            },
+        );
+    }
+    let rows = live.snapshot();
+    assert_eq!(rows.len(), 256);
+    assert_eq!(
+        rows.iter().map(|row| row.seq).collect::<Vec<_>>(),
+        (45..=300).collect::<Vec<_>>()
+    );
+    assert_eq!(rows[0].event.data, serde_json::json!({"text": "line 45"}));
+    assert!(live.bytes <= 1024 * 1024);
+}
+
+#[test]
+fn live_collector_tail_bounds_bytes_and_marks_an_oversized_event_at_its_sequence() {
+    let mut live = LiveEvents::default();
+    let mut event = orch_domain::RunEvent {
+        timestamp: "2026-12-09T00:00:00Z".into(),
+        event_type: orch_domain::RunEventType::Done,
+        data: serde_json::json!({"result": "x".repeat(400_000)}),
+    };
+    for seq in 1..=3 {
+        live.push(seq, &event);
+    }
+    assert_eq!(
+        live.snapshot()
+            .iter()
+            .map(|row| row.seq)
+            .collect::<Vec<_>>(),
+        vec![2, 3]
+    );
+    assert!(live.bytes <= 1024 * 1024);
+    event.data = serde_json::json!({"result": "x".repeat(3 * 1024 * 1024)});
+    live.push(4, &event);
+    let rows = live.snapshot();
+    let marker = rows.last().unwrap();
+    assert_eq!(marker.seq, 4);
+    assert_eq!(marker.event.event_type, orch_domain::RunEventType::Done);
+    assert_eq!(marker.event.data["truncated"], true);
+    assert!(serde_json::to_vec(&marker.event).unwrap().len() <= 256);
+    assert!(live.bytes <= 1024 * 1024);
+}
+
 struct MetadataFault {
     at: usize,
     cancel: Option<Arc<Control>>,
@@ -284,6 +337,7 @@ pub(in crate::orchestrator::lifecycle_v2) async fn native_owned_runtime() {
                     Runtime::new(
                         Dependencies {
                             normal: None,
+                            inbound: None,
                             storage: storage.clone(),
                             caller: caller(),
                             scratch: f.scratch.clone(),
@@ -671,4 +725,103 @@ pub(in crate::orchestrator::lifecycle_v2) async fn native_owned_runtime() {
         }
     }
     regressions::run().await;
+}
+
+#[test]
+fn supervision_is_published_for_the_released_child_and_withdrawn_by_cancel_or_drop() {
+    let lease = Lease {
+        task: "tsk_superv01".into(),
+        agent: "agt_one".into(),
+        run: "run_one".into(),
+        lineage: "lineage-one".into(),
+        epoch: 7,
+        expires_at: 0,
+    };
+    let supervision = || crate::orchestrator::lifecycle_v2::assembly::Supervision {
+        run: "run_one".into(),
+        lease: lease.clone(),
+        session: Some("worker:nonce".into()),
+    };
+    let control = Arc::new(Control::new());
+    // Before the child is released there is no custody to tell a controller.
+    assert!(control.supervision().is_none());
+    let guard = control.supervise(supervision());
+    let published = control
+        .supervision()
+        .expect("the child is released and live");
+    // It names exactly the task, the run, the authority session and the lease
+    // it was launched under. A renewal moves the expiry and is still that
+    // lease; another epoch, run, session or task is not.
+    assert!(published.covers("tsk_superv01", "run_one", Some("worker:nonce"), &lease));
+    assert!(published.covers(
+        "tsk_superv01",
+        "run_one",
+        Some("worker:nonce"),
+        &Lease {
+            expires_at: 99,
+            ..lease.clone()
+        }
+    ));
+    for (task, run, session, held) in [
+        (
+            "tsk_superv01",
+            "run_one",
+            Some("other:nonce"),
+            lease.clone(),
+        ),
+        (
+            "tsk_superv01",
+            "run_two",
+            Some("worker:nonce"),
+            lease.clone(),
+        ),
+        (
+            "tsk_other001",
+            "run_one",
+            Some("worker:nonce"),
+            lease.clone(),
+        ),
+        ("tsk_superv01", "run_one", None, lease.clone()),
+        (
+            "tsk_superv01",
+            "run_one",
+            Some("worker:nonce"),
+            Lease {
+                epoch: 8,
+                ..lease.clone()
+            },
+        ),
+    ] {
+        assert!(
+            !published.covers(task, run, session, &held),
+            "{task} {run} {session:?} epoch {}",
+            held.epoch
+        );
+    }
+    // A cancel asked of the lifecycle ends the custody a controller may be
+    // told about, before the reaper has run and while the guard still lives.
+    assert!(control.cancel());
+    assert!(control.supervision().is_none());
+    assert!(
+        control
+            .supervision
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    );
+    // The reaper's drop clears the record itself.
+    drop(guard);
+    assert!(
+        control
+            .supervision
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none()
+    );
+    // A dispatch never cancelled publishes until its child is reaped.
+    let control = Arc::new(Control::new());
+    let guard = control.supervise(supervision());
+    assert!(control.supervision().is_some());
+    drop(guard);
+    assert!(control.supervision().is_none());
 }
