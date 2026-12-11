@@ -520,6 +520,23 @@ impl PeerRuns {
         drop(transport);
         completed
     }
+    /// The owner is being dropped without an explicit shutdown. Closes
+    /// admission, aborts every pending phase and gives up the installed
+    /// transport, whose hub reaches this runtime and its storage again.
+    /// Aborted phases produce no typed result; only [`Self::shutdown`] reports
+    /// outcomes. Harmless after an orderly shutdown, which already did all of
+    /// it.
+    pub(crate) fn abandon(&self) {
+        let transport = {
+            let mut work = self.work.lock().unwrap_or_else(|e| e.into_inner());
+            work.stopped = true;
+            work.tasks.abort_all();
+            work.transport.take()
+        };
+        // Dropped outside the lock: releasing the last hub reference runs
+        // arbitrary teardown.
+        drop(transport);
+    }
 }
 
 fn apply_terminal_outcome(

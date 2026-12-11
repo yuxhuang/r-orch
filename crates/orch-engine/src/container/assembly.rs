@@ -118,6 +118,15 @@ impl Inactive {
     }
 }
 
+impl Drop for Inactive {
+    /// The installed transport's hub holds the facade, which holds `peer`, so
+    /// without this an owner dropped with no shutdown keeps its storage, and
+    /// the data directory lock, until the process exits.
+    fn drop(&mut self) {
+        self.peer.abandon();
+    }
+}
+
 /// What the native owner's shutdown settled, for whoever called it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NativeShutdown {
