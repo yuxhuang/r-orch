@@ -70,25 +70,29 @@ fn encode(finish: port::FinishRecord, blob: Option<disk::ErrorBlob>) -> disk::Fi
         usage: finish.usage.into(),
         last_event_number: finish.last_event_number,
         event_gaps: finish.event_gaps,
-        policy: disk::FinishPolicy {
-            attempt: policy.attempt,
-            max_attempts: policy.max_attempts,
-            task_autonomous: policy.task_autonomous,
-            remote_controlled: policy.remote_controlled,
-            approval_policy: policy.approval_policy,
-            completion_override: policy.completion_override,
-            local_accounting: policy.local_accounting,
-            runtime_ms: policy.runtime_ms,
-            remove_workspace: policy.remove_workspace,
-            now_ms: policy.now_ms,
-            retry: policy.retry.map(|r| disk::RetryObservation {
-                next_attempt: r.next_attempt,
-                base_delay_ms: r.base_delay_ms,
-                max_delay_ms: r.max_delay_ms,
-                sampled_delay_ms: r.sampled_delay_ms,
-                due_at_ms: r.due_at_ms,
-            }),
-        },
+        policy: policy_to_disk(policy),
+    }
+}
+
+fn policy_to_disk(policy: port::FinishPolicy) -> disk::FinishPolicy {
+    disk::FinishPolicy {
+        attempt: policy.attempt,
+        max_attempts: policy.max_attempts,
+        task_autonomous: policy.task_autonomous,
+        remote_controlled: policy.remote_controlled,
+        approval_policy: policy.approval_policy,
+        completion_override: policy.completion_override,
+        local_accounting: policy.local_accounting,
+        runtime_ms: policy.runtime_ms,
+        remove_workspace: policy.remove_workspace,
+        now_ms: policy.now_ms,
+        retry: policy.retry.map(|r| disk::RetryObservation {
+            next_attempt: r.next_attempt,
+            base_delay_ms: r.base_delay_ms,
+            max_delay_ms: r.max_delay_ms,
+            sampled_delay_ms: r.sampled_delay_ms,
+            due_at_ms: r.due_at_ms,
+        }),
     }
 }
 
@@ -96,7 +100,15 @@ fn decode(
     spool: Arc<Spool>,
     selected: disk::SelectedFinish,
 ) -> Result<Arc<dyn port::SelectedFinish>> {
-    let record = match selected.finish() {
+    let decision = match selected.finish() {
+        disk::StoredFinish::V3(r) => Some(r.decision.clone()),
+        _ => None,
+    };
+    let facts = match selected.finish() {
+        disk::StoredFinish::V3(r) => disk::StoredFinish::V2(Box::new(r.facts.clone())),
+        other => other.clone(),
+    };
+    let record = match &facts {
         disk::StoredFinish::Damaged => port::StoredFinish::Damaged,
         disk::StoredFinish::Legacy(r) => port::StoredFinish::Legacy {
             project: r.project.clone(),
@@ -104,6 +116,7 @@ fn decode(
             lineage: r.lineage.clone(),
             epoch: r.epoch,
         },
+        disk::StoredFinish::V3(_) => unreachable!("normalized above"),
         disk::StoredFinish::V2(r) => {
             let p = &r.policy;
             port::StoredFinish::V2(Box::new(port::FinishRecord {
@@ -130,6 +143,7 @@ fn decode(
                 last_event_number: r.last_event_number,
                 event_gaps: r.event_gaps.clone(),
                 policy: port::FinishPolicy {
+                    decision,
                     attempt: p.attempt,
                     max_attempts: p.max_attempts,
                     task_autonomous: p.task_autonomous,
@@ -171,8 +185,15 @@ impl FinishSpool for Arc<Spool> {
                 .map(|text| spool.disk.write_error(text))
                 .transpose()
                 .map_err(error)?;
-            let record = encode(finish, blob);
-            spool.disk.write_checked(&record).map_err(error)
+            let decision = finish.policy.decision.clone();
+            let facts = encode(finish, blob);
+            match decision {
+                Some(decision) => spool
+                    .disk
+                    .write_v3(&disk::FinishRecordV3 { facts, decision }),
+                None => spool.disk.write_checked(&facts),
+            }
+            .map_err(error)
         })
         .await
     }
@@ -237,10 +258,15 @@ impl FinishSpool for Arc<Spool> {
                 hash: super::finish_spool_blob_hash::of(text.as_bytes()).to_string(),
                 bytes: text.len() as u64,
             });
-            let expected = encode(finish, blob);
-            spool
-                .disk
-                .select_exact(&expected)
+            let decision = finish.policy.decision.clone();
+            let facts = encode(finish, blob);
+            let selected = match decision {
+                Some(decision) => spool
+                    .disk
+                    .select_exact_v3(&disk::FinishRecordV3 { facts, decision }),
+                None => spool.disk.select_exact(&facts),
+            };
+            selected
                 .map_err(error)?
                 .map(|selected| decode(spool.clone(), selected))
                 .transpose()
@@ -303,6 +329,7 @@ mod tests {
             last_event_number: Some(5),
             event_gaps: vec![(2, 3)],
             policy: FinishPolicy {
+                decision: None,
                 attempt: 1,
                 max_attempts: 3,
                 task_autonomous: true,
@@ -1280,6 +1307,13 @@ pub(crate) mod port {
     use std::ffi::OsString;
     use std::sync::Arc;
 
+    #[allow(
+        unused_imports,
+        reason = "consumed by the lifecycle_v2 coordinator in C2b; held"
+    )]
+    pub(crate) use super::disk::{
+        CriteriaObservation, CriteriaState, CriterionOutcome, DecisionContext,
+    };
     use async_trait::async_trait;
     use orch_core::RunUsage;
     use orch_core::store::finish::RunOutcome;
@@ -1302,8 +1336,20 @@ pub(crate) mod port {
         pub policy: FinishPolicy,
     }
 
+    impl FinishRecord {
+        pub(crate) fn valid_decision(&self) -> bool {
+            self.policy.decision.as_ref().is_none_or(|decision| {
+                decision.valid(
+                    self.outcome.status,
+                    &super::policy_to_disk(self.policy.clone()),
+                )
+            })
+        }
+    }
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub(crate) struct FinishPolicy {
+        /// None is authentic historical v2 absence, never inferred from results.
+        pub decision: Option<DecisionContext>,
         pub attempt: u32,
         pub max_attempts: u32,
         pub task_autonomous: bool,
@@ -1331,6 +1377,7 @@ pub(crate) mod port {
     /// provable already-settled/earlier-lineage disposition; uncertainty retains it.
     #[derive(Debug, Clone, PartialEq)]
     pub(crate) enum StoredFinish {
+        /// Checked facts, with Some(decision) for v3 and authentic None for v2.
         V2(Box<FinishRecord>),
         Legacy {
             project: String,

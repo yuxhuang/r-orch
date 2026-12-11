@@ -13,7 +13,7 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Disposition {
+pub(in crate::orchestrator::lifecycle_v2) enum Disposition {
     Committed,
     Closed,
     RestoreClosed,
@@ -22,7 +22,7 @@ pub(super) enum Disposition {
     NotSupervisor,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Failure {
+pub(in crate::orchestrator::lifecycle_v2) enum Failure {
     Storage,
     Invalid,
     Spool(SpoolError),
@@ -33,7 +33,7 @@ type OwnedResult<T> = std::result::Result<T, Failure>;
 
 /// Diagnostics contain counts/classes only, never error text, identities or paths.
 #[derive(Clone, Default, Debug)]
-pub(super) struct Report {
+pub(in crate::orchestrator::lifecycle_v2) struct Report {
     pub recovered: bool,
     pub active: usize,
     pub unspooled: usize,
@@ -48,7 +48,7 @@ pub(super) struct Report {
     pub unknown_names: usize,
 }
 impl Report {
-    pub(super) fn claims_allowed(&self) -> bool {
+    pub(in crate::orchestrator::lifecycle_v2) fn claims_allowed(&self) -> bool {
         self.recovered
             && self.active == 0
             && self.unspooled == 0
@@ -68,6 +68,7 @@ struct Parked {
 #[derive(Default)]
 struct State {
     report: Report,
+    workspace_intents: BTreeMap<String, orch_core::store::intents::Intent>,
     volatile: BTreeMap<String, Volatile>,
     parked: BTreeMap<(String, String, u64), Parked>,
     cursor: FinishTraversal,
@@ -81,11 +82,12 @@ struct Workers {
 
 /// One owner per supervisor generation. The caller keeps it through shutdown.
 /// Dropping a request wait never drops publication or an admitted writer future.
-pub(super) struct Owner {
+pub(in crate::orchestrator::lifecycle_v2) struct Owner {
     storage: Arc<dyn Storage>,
     spool: Arc<dyn FinishSpool>,
     caller: Caller,
     current_lineage: String,
+    runtime_policy: bool,
     state: Mutex<State>,
     serial: Mutex<()>,
     capacity: Arc<Semaphore>,
@@ -93,7 +95,7 @@ pub(super) struct Owner {
     stopping: tokio::sync::watch::Sender<bool>,
 }
 impl Owner {
-    pub(super) fn new(
+    pub(in crate::orchestrator::lifecycle_v2) fn new(
         storage: Arc<dyn Storage>,
         spool: Arc<dyn FinishSpool>,
         caller: Caller,
@@ -104,6 +106,7 @@ impl Owner {
             spool,
             caller,
             current_lineage,
+            runtime_policy: false,
             state: Mutex::new(State::default()),
             serial: Mutex::new(()),
             capacity: Arc::new(Semaphore::new(32)),
@@ -114,7 +117,39 @@ impl Owner {
             stopping: tokio::sync::watch::channel(false).0,
         })
     }
-    pub(super) async fn report(&self) -> Report {
+    pub(in crate::orchestrator::lifecycle_v2) fn new_runtime(
+        storage: Arc<dyn Storage>,
+        spool: Arc<dyn FinishSpool>,
+        caller: Caller,
+        lineage: String,
+    ) -> Arc<Self> {
+        let mut owner = Self::new(storage, spool, caller, lineage);
+        Arc::get_mut(&mut owner)
+            .expect("new owner is unshared")
+            .runtime_policy = true;
+        owner
+    }
+    pub(in crate::orchestrator::lifecycle_v2) async fn workspace_intent(
+        &self,
+        run: &str,
+    ) -> Option<orch_core::store::intents::Intent> {
+        self.state.lock().await.workspace_intents.get(run).cloned()
+    }
+    pub(in crate::orchestrator::lifecycle_v2) async fn forget_workspace_intent(
+        &self,
+        run: &str,
+        id: u64,
+    ) {
+        let mut state = self.state.lock().await;
+        if state
+            .workspace_intents
+            .get(run)
+            .is_some_and(|intent| intent.id == id)
+        {
+            state.workspace_intents.remove(run);
+        }
+    }
+    pub(in crate::orchestrator::lifecycle_v2) async fn report(&self) -> Report {
         let mut state = self.state.lock().await;
         state.report.unspooled = state.volatile.values().filter(|v| !v.published).count();
         state.report.clone()
@@ -122,11 +157,14 @@ impl Owner {
 
     /// Only an ended/reaped supervisor may submit a finish. The trusted daemon
     /// generation supplies current_lineage; it is not inferred from caller data.
-    pub(super) async fn submit(self: &Arc<Self>, record: FinishRecord) -> OwnedResult<Disposition> {
+    pub(in crate::orchestrator::lifecycle_v2) async fn submit(
+        self: &Arc<Self>,
+        record: FinishRecord,
+    ) -> OwnedResult<Disposition> {
         self.submit_collected(record, super::collector::Collector::default())
             .await
     }
-    pub(super) async fn submit_collected(
+    pub(in crate::orchestrator::lifecycle_v2) async fn submit_collected(
         self: &Arc<Self>,
         mut record: FinishRecord,
         collector: super::collector::Collector,
@@ -368,22 +406,41 @@ impl Owner {
                     .await
                     .map(|()| Disposition::Closed)
             } else {
-                finish_attempt(self.storage.as_ref(), self.caller.clone(), record.clone())
-                    .await
-                    .map(|attempt| match attempt.outcome {
-                        FinishOutcome::Refused(FinishRefusal::EarlierLineage) => {
-                            if attempt.restore_closed {
-                                Disposition::RestoreClosed
-                            } else {
-                                Disposition::RecoveryRequired
+                match finish_attempt_guarded(
+                    self.storage.as_ref(),
+                    self.caller.clone(),
+                    record.clone(),
+                    self.runtime_policy,
+                )
+                .await
+                {
+                    Err(error) => Err(error),
+                    Ok(attempt) => {
+                        if let FinishOutcome::Finished(finished) = &attempt.outcome
+                            && let Some(intent) = &finished.workspace_intent
+                        {
+                            self.state
+                                .lock()
+                                .await
+                                .workspace_intents
+                                .insert(record.run.clone(), intent.clone());
+                        }
+                        Ok(match attempt.outcome {
+                            FinishOutcome::Refused(FinishRefusal::EarlierLineage) => {
+                                if attempt.restore_closed {
+                                    Disposition::RestoreClosed
+                                } else {
+                                    Disposition::RecoveryRequired
+                                }
                             }
-                        }
-                        FinishOutcome::Refused(FinishRefusal::NotSupervisor) => {
-                            Disposition::NotSupervisor
-                        }
-                        FinishOutcome::Refused(_) => Disposition::Closed,
-                        _ => Disposition::Committed,
-                    })
+                            FinishOutcome::Refused(FinishRefusal::NotSupervisor) => {
+                                Disposition::NotSupervisor
+                            }
+                            FinishOutcome::Refused(_) => Disposition::Closed,
+                            _ => Disposition::Committed,
+                        })
+                    }
+                }
             };
             match result {
                 Ok(Disposition::Closed) if !closing => {
@@ -474,7 +531,9 @@ impl Owner {
     /// enabled. Each call performs a bounded pass; changes require a fresh pass.
     /// Caller cancellation cannot abandon a selected writer: recovery itself is
     /// registered and drained just like a live finish.
-    pub(super) async fn recover(self: &Arc<Self>) -> OwnedResult<Report> {
+    pub(in crate::orchestrator::lifecycle_v2) async fn recover(
+        self: &Arc<Self>,
+    ) -> OwnedResult<Report> {
         let permit = self
             .capacity
             .clone()
@@ -634,7 +693,7 @@ impl Owner {
     }
     /// The authorized stop renderer uses identities only for the explicitly
     /// requested loss inventory; routine diagnostics remain counts/classes.
-    pub(super) async fn unsafe_finishes(&self) -> Vec<String> {
+    pub(in crate::orchestrator::lifecycle_v2) async fn unsafe_finishes(&self) -> Vec<String> {
         self.state
             .lock()
             .await
@@ -644,7 +703,7 @@ impl Owner {
             .map(|(id, _)| id.clone())
             .collect()
     }
-    pub(super) async fn shutdown(&self) -> OwnedResult<Report> {
+    pub(in crate::orchestrator::lifecycle_v2) async fn shutdown(&self) -> OwnedResult<Report> {
         self.stopping.send_replace(true);
         let mut workers = self.workers.lock().await;
         workers.closed = true;

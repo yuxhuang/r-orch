@@ -1,8 +1,8 @@
 //! Inactive supervisor finish; T12 acceptance and T24 activation remain held.
 #![allow(dead_code, reason = "inactive finish awaits consumer acceptance")]
-mod collector;
+pub(super) mod collector;
 mod evidence;
-mod owner;
+pub(super) mod owner;
 mod replay;
 use crate::container::finish_spool::port::FinishRecord;
 use evidence::{Evidence, Staged};
@@ -33,7 +33,16 @@ async fn finish_attempt(
     caller: Caller,
     record: FinishRecord,
 ) -> Result<Attempt> {
-    if caller.project != record.project {
+    finish_attempt_guarded(storage, caller, record, false).await
+}
+
+async fn finish_attempt_guarded(
+    storage: &dyn Storage,
+    caller: Caller,
+    record: FinishRecord,
+    runtime_policy: bool,
+) -> Result<Attempt> {
+    if caller.project != record.project || !record.valid_decision() {
         return Err(StoreError::Unrepresentable);
     }
     let evidence = Evidence::new(caller.clone());
@@ -45,7 +54,21 @@ async fn finish_attempt(
             Lane::Entities,
             Box::new(move |unit| {
                 let outcome = match evaluate(unit, &record) {
-                    Ok(finish) => unit.finish_run(&finish, record.policy.now_ms)?,
+                    Ok(mut finish) => {
+                        if runtime_policy && record.policy.decision.is_none() && record.policy.approval_policy==Some(orch_domain::ApprovalPolicy::Auto)
+                            && record.outcome.status==RunStatus::Succeeded
+                            && record.policy.completion_override.is_none()
+                            && matches!(unit.get(EntityKind::Task,&record.task)?,Some(orch_core::store::Record{entity:Entity::Task(task),..}) if task.status==TaskStatus::InProgress)
+                        {
+                            let enabled=match unit.get(EntityKind::Config,"preapproval")? {
+                                Some(orch_core::store::Record{entity:Entity::Config(entry),..})=>serde_json::from_str::<bool>(&entry.value).map_err(|_|StoreError::Backend(orch_core::Error::other("project preapproval is not a boolean")))?,
+                                _=>false,
+                            };
+                            if let Some(task)=&mut finish.task {task.next.status=if enabled {TaskStatus::Done}else{TaskStatus::Review};}
+                            if !enabled {finish.remove_workspace=false;}
+                        }
+                        unit.finish_run(&finish, record.policy.now_ms)?
+                    },
                     Err(error) => {
                         // A policy failure cannot outrank the adapter's lineage
                         // classification. This probe has no related writes; if it
@@ -159,7 +182,11 @@ fn base_finish(r: &FinishRecord) -> RunFinish {
     }
 }
 fn evaluate(unit: &dyn UnitOfWork, r: &FinishRecord) -> Result<RunFinish> {
+    if !r.valid_decision() {
+        return Err(invalid());
+    }
     let mut finish = base_finish(r);
+    let mut criteria_may_remove = false;
     // Preserve the port's NotSupervisor answer, without deriving related writes.
     if !matches!(unit.caller().principal, Principal::Owner { .. }) {
         return Ok(finish);
@@ -213,6 +240,41 @@ fn evaluate(unit: &dyn UnitOfWork, r: &FinishRecord) -> Result<RunFinish> {
                 }
                 task.status = status;
             }
+            if let Some(decision) = &r.policy.decision
+                && let Some((configuration, observation)) = decision.criteria()
+                && r.outcome.status == RunStatus::Succeeded
+            {
+                use crate::container::finish_spool::port::{CriteriaState, DecisionContext};
+                let same = task.review_criteria.as_deref().unwrap_or_default() == configuration;
+                if !same {
+                    task.review_results = None;
+                    task.proof.get_or_insert_with(Default::default).test_results = Some(
+                        "Current completion criteria not executed: criterion set changed after capture.".into());
+                }
+                if observation.state == CriteriaState::Cancelled {
+                    task.status = TaskStatus::Cancelled;
+                } else if !same {
+                    task.status = TaskStatus::Review;
+                } else if matches!(decision, DecisionContext::Auto { .. }) {
+                    let enabled = match unit.get(EntityKind::Config, "preapproval")? {
+                        Some(orch_core::store::Record {
+                            entity: Entity::Config(entry),
+                            ..
+                        }) => serde_json::from_str::<bool>(&entry.value).map_err(|_| {
+                            StoreError::Backend(orch_core::Error::other(
+                                "project preapproval is not a boolean",
+                            ))
+                        })?,
+                        _ => false,
+                    };
+                    task.status = if enabled {
+                        TaskStatus::Done
+                    } else {
+                        TaskStatus::Review
+                    };
+                }
+            }
+            criteria_may_remove = task.status == TaskStatus::Done;
             task.updated_at = r.outcome.finished_at.clone();
             if r.outcome.status == RunStatus::Succeeded {
                 let old = task.proof.take().unwrap_or_default();
@@ -310,7 +372,11 @@ fn evaluate(unit: &dyn UnitOfWork, r: &FinishRecord) -> Result<RunFinish> {
         tokens_cache_read: count(r.usage.tokens_cache_read)?,
         tokens_cache_write: count(r.usage.tokens_cache_write)?,
     };
-    finish.remove_workspace = r.policy.remove_workspace;
+    finish.remove_workspace = r.policy.remove_workspace
+        && r.policy
+            .decision
+            .as_ref()
+            .is_none_or(|decision| decision.criteria().is_none() || criteria_may_remove);
     Ok(finish)
 }
 #[cfg(test)]
@@ -426,3 +492,6 @@ fn close_unit(u: &mut dyn UnitOfWork, r: &FinishRecord) -> Result<Staged> {
 
 #[cfg(test)]
 mod owner_tests;
+
+#[cfg(test)]
+mod decision_tests;

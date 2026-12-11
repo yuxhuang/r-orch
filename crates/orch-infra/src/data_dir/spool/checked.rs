@@ -2,7 +2,12 @@
 //! held. A selection grants no write authority: its owner must evaluate R36 in
 //! a fresh fenced transaction before acknowledging it. Dropping it does nothing.
 use super::*;
+mod v3;
 use orch_domain::{AdapterErrorKind, ApprovalPolicy, TaskStatus, TokenUsage};
+pub use v3::{
+    CriteriaObservation, CriteriaState, CriterionOutcome, DecisionContext, FinishRecordV3,
+};
+use v3::{EnvelopeV3, encode_v3};
 
 /// Content-addressed, spool-pinned UTF-8. Objects live in spool/error-blobs,
 /// outside blob GC. This version never deletes them, even after retirement.
@@ -239,6 +244,7 @@ impl FinishRecordV2 {
 pub enum StoredFinish {
     Legacy(Box<FinishRecord>),
     V2(Box<FinishRecordV2>),
+    V3(Box<FinishRecordV3>),
     Damaged,
 }
 
@@ -335,6 +341,9 @@ pub(super) fn version(bytes: &[u8]) -> Result<Option<u64>, SpoolError> {
 // Inspect only the bounded prefix. Stop at the discriminator rather than
 // requiring a complete oversized envelope or buffering its tail.
 pub(super) fn oversized_version(bytes: &[u8]) -> Result<u64, SpoolError> {
+    oversized_version_for(bytes, 2)
+}
+fn oversized_version_for(bytes: &[u8], latest: u64) -> Result<u64, SpoolError> {
     struct Probe<'a>(&'a mut Option<u64>);
     impl<'de> serde::de::Visitor<'de> for Probe<'_> {
         type Value = ();
@@ -365,7 +374,7 @@ pub(super) fn oversized_version(bytes: &[u8]) -> Result<u64, SpoolError> {
         return Err(SpoolError::RecoveryRequired);
     }
     match found {
-        Some(v @ (1 | 2)) => Ok(v),
+        Some(v) if (1..=latest).contains(&v) => Ok(v),
         Some(_) => Err(SpoolError::UnsupportedVersion),
         None => Err(SpoolError::RecoveryRequired),
     }
@@ -506,8 +515,13 @@ impl FinishSpool {
     }
 
     pub fn write_checked(&self, finish: &FinishRecordV2) -> Result<(), SpoolError> {
+        self.write_encoded(finish, encode_v2(finish)?)
+    }
+    pub fn write_v3(&self, finish: &FinishRecordV3) -> Result<(), SpoolError> {
+        self.write_encoded(&finish.facts, encode_v3(finish)?)
+    }
+    fn write_encoded(&self, finish: &FinishRecordV2, bytes: Vec<u8>) -> Result<(), SpoolError> {
         let _guard = self.lock_mutation()?;
-        let bytes = encode_v2(finish)?;
         self.verify_error(finish)?;
         let name = finish_file_name(&finish.project, &finish.run);
         match self.load_selected(&name) {
@@ -623,10 +637,12 @@ impl FinishSpool {
         let entry = if let Some((name, _)) = original.get(next.position) {
             // Inventoried names are recognized UTF-8, never caller paths.
             let selected = self.load_selected(name.to_str().ok_or(SpoolError::Unavailable)?);
-            if let Ok(selected) = &selected
-                && let StoredFinish::V2(f) = selected.finish()
-                && let Some(blob) = &f.error
-            {
+            let facts = selected.as_ref().ok().and_then(|s| match s.finish() {
+                StoredFinish::V2(f) => Some(f.as_ref()),
+                StoredFinish::V3(f) => Some(&f.facts),
+                _ => None,
+            });
+            if let Some(blob) = facts.and_then(|f| f.error.as_ref()) {
                 let stamp = FileStamp::from(self.open_error(blob)?.metadata()?);
                 next.blobs.push((blob.clone(), stamp));
             }
@@ -663,6 +679,19 @@ impl FinishSpool {
         &self,
         expected: &FinishRecordV2,
     ) -> Result<Option<SelectedFinish>, SpoolError> {
+        self.select_exact_encoded(expected, || encode_v2(expected))
+    }
+    pub fn select_exact_v3(
+        &self,
+        expected: &FinishRecordV3,
+    ) -> Result<Option<SelectedFinish>, SpoolError> {
+        self.select_exact_encoded(&expected.facts, || encode_v3(expected))
+    }
+    fn select_exact_encoded(
+        &self,
+        expected: &FinishRecordV2,
+        encode: impl FnOnce() -> Result<Vec<u8>, SpoolError>,
+    ) -> Result<Option<SelectedFinish>, SpoolError> {
         let _guard = self.serial.lock().map_err(|_| SpoolError::Unavailable)?;
         let name = finish_file_name(&expected.project, &expected.run);
         let selected = match self.load_selected(&name) {
@@ -676,7 +705,7 @@ impl FinishSpool {
             }
             Err(e) => return Err(e),
         };
-        let bytes = encode_v2(expected)?;
+        let bytes = encode()?;
         if selected.byte_len == bytes.len() as u64
             && selected.content_hash == BlobHash::of(&bytes).to_string()
         {
@@ -715,7 +744,7 @@ impl FinishSpool {
         // Oversized damage is represented by a digest, not retained unbounded
         // bytes, so acknowledgement still checks its complete content.
         if bytes.len() > MAX_FINISH_BYTES {
-            oversized_version(&bytes)?;
+            oversized_version_for(&bytes, 3)?;
             let mut hash = HashWriter(Sha256::new());
             hash.write_all(&bytes)?;
             let rest = io::copy(&mut file, &mut hash)?;
@@ -747,6 +776,18 @@ impl FinishSpool {
                 {
                     self.verify_error(&e.finish)?;
                     StoredFinish::V2(Box::new(e.finish))
+                }
+                _ => StoredFinish::Damaged,
+            },
+            Some(3) => match serde_json::from_slice::<EnvelopeV3>(&bytes) {
+                Ok(e)
+                    if e.finish.valid()
+                        && finish_file_name(&e.finish.facts.project, &e.finish.facts.run)
+                            == name
+                        && digest(&e.finish)? == e.checksum =>
+                {
+                    self.verify_error(&e.finish.facts)?;
+                    StoredFinish::V3(Box::new(e.finish))
                 }
                 _ => StoredFinish::Damaged,
             },

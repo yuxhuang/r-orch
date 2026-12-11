@@ -72,6 +72,7 @@ pub(super) async fn seed_named(storage: &dyn Storage, project: &str, run_id: &st
                 last_event_number: None,
                 event_gaps: vec![],
                 policy: FinishPolicy {
+                    decision: None,
                     attempt: 1,
                     max_attempts: 3,
                     task_autonomous: false,

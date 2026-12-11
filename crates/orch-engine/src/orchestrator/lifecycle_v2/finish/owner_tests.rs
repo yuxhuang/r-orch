@@ -157,6 +157,12 @@ impl Storage for Scripted {
         if self.mode == 9 && n == 1 {
             return Err(StoreError::InvalidFinish("synthetic permanent".into()));
         }
+        // Mode 8 keeps a counter-exhausted head exhausted whenever it is
+        // offered, so that a stalled host cannot change the outcome by letting
+        // its two-second park expire; only call 1, the later record, commits.
+        if self.mode == 8 && n != 1 {
+            return Err(StoreError::CounterExhausted);
+        }
         if n == 0 {
             match self.mode {
                 1 => {
@@ -1006,13 +1012,24 @@ async fn counter_parked_head_does_not_hide_a_later_committed_record_or_hold_clai
         parked.run = id;
         sp.persist(parked).await.unwrap();
         sp.persist(r.clone()).await.unwrap();
-        let storage = Scripted::new(f.storage.clone(), 7);
+        let storage = Scripted::new(f.storage.clone(), 8);
         let owner = Owner::new(storage.clone(), sp.clone(), caller(), r.lineage);
+        let before = tokio::time::Instant::now();
         owner.recover().await.unwrap();
         let report = owner.recover().await.unwrap();
+        let elapsed = before.elapsed();
         assert!(report.counter_exhausted);
         assert!(report.claims_allowed());
         assert_eq!(report.pending, 1);
+        // The two-second park is set after `before`, so while both passes fit
+        // inside it the parked head is not offered to storage again: only the
+        // head's first call and the later record's call happened. On a host
+        // stalled past the window the head is legitimately retried (and stays
+        // exhausted under mode 8), so the call count is checked only when the
+        // window provably cannot have expired.
+        if elapsed < std::time::Duration::from_secs(2) {
+            assert_eq!(storage.calls.load(Ordering::SeqCst), 2);
+        }
         assert_eq!(
             sp.traverse(&FinishTraversal::default())
                 .await
@@ -2043,6 +2060,7 @@ struct FailedClosure {
     inner: Arc<dyn Storage>,
     calls: AtomicUsize,
     entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
 }
 #[async_trait::async_trait]
 impl Storage for FailedClosure {
@@ -2064,6 +2082,11 @@ impl Storage for FailedClosure {
             self.inner.write_daemon_owned(c, l, w, e).await
         } else {
             self.entered.notify_one();
+            // Hold the first failing closure call until the test has raised the
+            // stop, so no retry interval can elapse between the failure and it.
+            if n == 1 {
+                self.release.notified().await;
+            }
             Err(StoreError::Backend(orch_core::Error::other(
                 "opaque closure failure",
             )))
@@ -2081,6 +2104,7 @@ async fn failed_closure_keeps_record_through_stop_then_reopens_to_shared_closure
             inner: f.storage.clone(),
             calls: Default::default(),
             entered: Default::default(),
+            release: Default::default(),
         });
         let owner = Owner::new(wrapped.clone(), sp.clone(), caller(), r.lineage.clone());
         let worker = owner.clone();
@@ -2095,7 +2119,14 @@ async fn failed_closure_keeps_record_through_stop_then_reopens_to_shared_closure
             1
         );
         assert!(!owner.report().await.claims_allowed());
-        owner.shutdown().await.unwrap();
+        // `shutdown` raises the stop before its first await, so the stop is
+        // standing while the failing closure call is still held. The owner then
+        // meets it before any retry wait, whatever the wall clock does.
+        let (stopped, ()) = tokio::join!(owner.shutdown(), async {
+            tokio::task::yield_now().await;
+            wrapped.release.notify_one();
+        });
+        stopped.unwrap();
         assert_eq!(finish.await.unwrap(), Err(owner::Failure::Stopped));
         assert_eq!(wrapped.calls.load(Ordering::SeqCst), 2);
         let (storage, sql): (Arc<dyn Storage>, _) = match kind {

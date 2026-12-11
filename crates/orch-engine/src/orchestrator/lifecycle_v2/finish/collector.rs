@@ -11,20 +11,23 @@ use std::{
 
 const CAPACITY: usize = 256;
 #[derive(Default)]
-pub(super) struct Collector {
+pub(in crate::orchestrator::lifecycle_v2) struct Collector {
     rows: VecDeque<SequencedEvent>,
     after: u64,
     last: u64,
 }
 impl Collector {
-    pub(super) fn after(sequence: u64) -> Self {
+    pub(in crate::orchestrator::lifecycle_v2) fn after(sequence: u64) -> Self {
         Self {
             after: sequence,
             last: sequence,
             ..Self::default()
         }
     }
-    pub(super) fn push(&mut self, event: orch_domain::RunEvent) -> Result<()> {
+    pub(in crate::orchestrator::lifecycle_v2) fn push(
+        &mut self,
+        event: orch_domain::RunEvent,
+    ) -> Result<()> {
         self.last = self
             .last
             .checked_add(1)
@@ -40,7 +43,7 @@ impl Collector {
     }
     /// A refused queue cannot retain unbounded raw output, but it must retain
     /// the exact loss facts with the finish before dropping that output.
-    pub(super) fn capture_loss(&self, record: &mut FinishRecord) {
+    pub(in crate::orchestrator::lifecycle_v2) fn capture_loss(&self, record: &mut FinishRecord) {
         if self.last > self.after {
             record.last_event_number = Some(self.last);
             record.event_gaps.push((self.after, self.last - self.after));
@@ -49,7 +52,7 @@ impl Collector {
 
     /// Called by the lifecycle's owned worker, never the disposable request wait.
     /// A failed settled flush becomes a captured gap before finish publication.
-    pub(super) async fn drain(
+    pub(in crate::orchestrator::lifecycle_v2) async fn drain(
         self,
         storage: &dyn Storage,
         caller: Caller,

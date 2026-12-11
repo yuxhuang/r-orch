@@ -24,7 +24,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 mod checked;
 pub use checked::{
-    CheckedFinish, ErrorBlob, FinishPolicy, FinishRecordV2, FinishTraversal, RetryObservation,
+    CheckedFinish, CriteriaObservation, CriteriaState, CriterionOutcome, DecisionContext,
+    ErrorBlob, FinishPolicy, FinishRecordV2, FinishRecordV3, FinishTraversal, RetryObservation,
     SelectedFinish, StoredFinish, TraversalStep,
 };
 
