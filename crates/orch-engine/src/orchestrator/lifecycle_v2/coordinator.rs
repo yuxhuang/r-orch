@@ -6,12 +6,16 @@ use super::{
         collector::Collector,
         owner::{Disposition, Failure as FinishFailure, Owner, Report as FinishReport},
     },
-    start::{self, AdapterLifecycleOutcome, PrepareOutcome, PreparedAdapterLaunch, StartError},
+    start::{
+        self, AdapterLifecycleOutcome, PrepareOutcome, PreparedAdapterLaunch, StartError,
+        StartPhase,
+    },
 };
 use crate::container::{
     RetryDiagnosticScratch,
     finish_spool::port::{FinishPolicy, FinishRecord, FinishSpool, RetryObservation},
     held_launch::Factory,
+    restart_authority::RenewError,
 };
 use futures::StreamExt;
 use orch_core::{
@@ -21,8 +25,7 @@ use orch_core::{
     process::{EnvInheritance, HeldEntry, HeldProcessManager, SpawnAdmission},
     skills::SkillLoader,
     store::{
-        Caller, Entity, EntityKind, Filter, Lane, PageRequest, Principal, Record, Storage,
-        StorageExt, StoreError,
+        Caller, Entity, EntityKind, Filter, PageRequest, Principal, Record, Storage, StoreError,
         leases::{Lease, restart::ExecutionIdentity},
     },
     template::TemplateEngine,
@@ -64,6 +67,31 @@ pub(super) struct Dependencies {
     pub events: Arc<crate::events::EventBus>,
     #[cfg(test)]
     pub drop_completion_workspace: bool,
+}
+impl Dependencies {
+    /// The same dependencies over another storage: the one an operation that
+    /// must not settle after a stop writes through.
+    fn rebound(&self, storage: Arc<dyn Storage>) -> Self {
+        Self {
+            storage,
+            caller: self.caller.clone(),
+            scratch: self.scratch.clone(),
+            process: self.process.clone(),
+            factory: self.factory.clone(),
+            admission: self.admission.clone(),
+            workspace: self.workspace.clone(),
+            config: self.config.clone(),
+            normal: self.normal.clone(),
+            inbound: self.inbound.clone(),
+            templates: self.templates.clone(),
+            skills: self.skills.clone(),
+            clock: self.clock.clone(),
+            ids: self.ids.clone(),
+            events: self.events.clone(),
+            #[cfg(test)]
+            drop_completion_workspace: self.drop_completion_workspace,
+        }
+    }
 }
 #[derive(Clone, serde::Serialize)]
 pub(super) struct Dispatch {
@@ -129,6 +157,28 @@ pub(super) enum Error {
         adapter: Option<String>,
         cleanup: orch_core::Error,
     },
+    /// The elapsed observation stopped. Not a replaced or missing lease: the
+    /// run's original child (if any) was reaped or, when that failed, its
+    /// unresolved cleanup is carried in `ElapsedStop::cleanup`. The row and
+    /// lease were left as they were for restart recovery. A start failure the
+    /// stop outranked rides along in `ElapsedStop::start`, unsettled.
+    #[error("elapsed observation stopped: {0}")]
+    ElapsedStopped(Box<ElapsedStop>),
+    /// A start failed after its claim and the same-session confirmation that
+    /// must precede any settlement failed for a reason of its own (a storage
+    /// error, a replaced session or lease), not because of the stop. Nothing
+    /// was admitted, spooled, finished or released: the claim, the Running row
+    /// it may hold and the exact lease stay for restart recovery. Both causes
+    /// stay typed and are displayed bounded.
+    #[error(
+        "start failure not settled, claim confirmation failed: {}; start: {}",
+        bounded(.confirmation),
+        bounded(.start)
+    )]
+    UnconfirmedStart {
+        start: Box<StartError>,
+        confirmation: Box<StoreError>,
+    },
     #[error("mail acknowledgment failed: {primary}; cleanup: {cleanup:?}")]
     Mail {
         primary: Box<StoreError>,
@@ -140,6 +190,68 @@ pub(super) enum Error {
     WorkerLost,
     #[error("process or workspace failure: {0}")]
     Process(#[from] orch_core::Error),
+}
+/// What accompanies a stop: the adapter's own error when the child ended
+/// differently, the owned cleanup that is still unresolved when the reap
+/// failed, which is kept typed and never compensated, and the start failure a
+/// stop outranked, a diagnostic only: it settled nothing.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "adapter: {}; unresolved cleanup: {}; start failure not settled: {}",
+    bounded_debug(.adapter),
+    bounded_debug(.cleanup),
+    bounded_start(.start)
+)]
+pub(super) struct ElapsedStop {
+    pub adapter: Option<String>,
+    pub cleanup: Option<orch_core::Error>,
+    pub start: Option<Box<StartError>>,
+}
+impl Error {
+    fn elapsed_stopped(adapter: Option<String>, cleanup: Option<orch_core::Error>) -> Self {
+        Self::ElapsedStopped(Box::new(ElapsedStop {
+            adapter,
+            cleanup,
+            start: None,
+        }))
+    }
+    /// A start that failed after its claim, outranked by the stop: the failure
+    /// is carried as a secondary diagnostic and nothing is finished.
+    fn elapsed_stopped_start(failure: Box<start::ClaimFailure>) -> Self {
+        Self::ElapsedStopped(Box::new(ElapsedStop {
+            adapter: None,
+            cleanup: None,
+            start: Some(Box::new(StartError::AfterClaim(failure))),
+        }))
+    }
+}
+/// The most one diagnostic contributes to a displayed compound error. The typed
+/// value stays whole in memory: only its rendering is cut.
+const DISPLAYED_DIAGNOSTIC: usize = 256;
+fn bounded(value: &dyn std::fmt::Display) -> String {
+    let text = value.to_string();
+    match text.char_indices().nth(DISPLAYED_DIAGNOSTIC) {
+        None => text,
+        Some((end, _)) => format!("{}...[truncated]", &text[..end]),
+    }
+}
+fn bounded_debug(value: &dyn std::fmt::Debug) -> String {
+    bounded(&format!("{value:?}"))
+}
+/// A start failure for display: its phase, cause and cleanup errors, never the
+/// claim's task, run, caller or lease records.
+fn bounded_start(start: &Option<Box<StartError>>) -> String {
+    match start {
+        Some(start) => format!("Some({})", bounded(start.as_ref())),
+        None => "None".to_owned(),
+    }
+}
+/// Take an elapsed observation. A failure here is always the stop: the
+/// authority has no other way to fail a sample.
+fn sampled(authority: &crate::container::restart_authority::Authority) -> Result<()> {
+    authority
+        .sample_stop()
+        .map_err(|_| Error::elapsed_stopped(None, None))
 }
 type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug)]
@@ -190,6 +302,19 @@ pub(super) struct Control {
     /// lease or label can stand in for it.
     supervision: std::sync::Mutex<Option<super::assembly::Supervision>>,
     live: std::sync::Mutex<LiveEvents>,
+    #[cfg(test)]
+    seams: Seams,
+}
+
+/// Test pins inside the settlement of a failed start. Each runs once, holding
+/// no lock of its own: `classified` after the start is classified and before
+/// its terminal is chosen, `ordered` once the completion is admitted and before
+/// the choice returns, which holds the latch lock when the start is bound.
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct Seams {
+    pub(super) classified: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    pub(super) ordered: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 /// A non-authoritative tail of the actual collector, using its own sequence
@@ -244,6 +369,21 @@ impl Control {
             phase: std::sync::Mutex::new(ControlPhase::Open),
             supervision: std::sync::Mutex::new(None),
             live: std::sync::Mutex::new(LiveEvents::default()),
+            #[cfg(test)]
+            seams: Seams::default(),
+        }
+    }
+    #[cfg(test)]
+    fn seam(
+        &self,
+        which: impl FnOnce(&Seams) -> &std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    ) {
+        let pinned = which(&self.seams)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(pinned) = pinned {
+            pinned();
         }
     }
     pub(super) fn cancelled(&self) -> bool {
@@ -260,12 +400,6 @@ impl Control {
             }
         }
     }
-    fn accepted_cancel(&self) -> bool {
-        matches!(
-            *self.phase.lock().unwrap_or_else(|e| e.into_inner()),
-            ControlPhase::Cancelled
-        )
-    }
     /// Atomic with cancel: once an irreversible completion is admitted, callers
     /// cannot report that they cancelled it. Its owner waits for settlement.
     pub(super) fn admit_completion(&self) -> bool {
@@ -277,6 +411,14 @@ impl Control {
                 true
             }
         }
+    }
+    /// The irreversible admission of a completion that is Failed whatever was
+    /// cancelled before it: a stop that won the latch first (C-1). An earlier
+    /// accepted cancellation does not leave the control cancellable. The phase
+    /// is Completing from here, so a later cancel is refused as it is after any
+    /// admitted completion, and the token it already cancelled stays cancelled.
+    pub(super) fn admit_failed_completion(&self) {
+        *self.phase.lock().unwrap_or_else(|error| error.into_inner()) = ControlPhase::Completing;
     }
     /// Publish the live original child of this dispatch, and withdraw it again
     /// when the guard is dropped. The guard must be dropped as soon as the
@@ -376,7 +518,7 @@ impl Runtime {
             return Err(Error::Stopped);
         }
         if let Some(authority) = &self.authority {
-            authority.sample()?;
+            sampled(authority)?;
         }
         let finish = replay(&self.finish).await?;
         let view = self.deps.storage.read(self.deps.caller.clone()).await?;
@@ -686,7 +828,7 @@ async fn execute(
         return Ok(Outcome::Blocked(Blocked::Recovery));
     }
     if let Some(authority) = &authority {
-        authority.sample()?;
+        sampled(authority)?;
     }
     if !replay(&finish).await?.claims_allowed() {
         return Ok(Outcome::Blocked(Blocked::Recovery));
@@ -724,9 +866,18 @@ async fn execute(
     let prepared_capability = capability.clone();
     let mail = Arc::new(std::sync::Mutex::new(Vec::new()));
     let prepared_mail = mail.clone();
+    // Every write of the start (claim, Running publication, the readback that
+    // precedes the release) is ordered with the stop. The ordinary Failed
+    // finish of a start is not: it goes through the finish owner (C-1).
+    let fence = authority
+        .as_ref()
+        .map(|authority| authority.fence(deps.storage.clone()));
     let started = start::start_adapter_lifecycle(
         start::StartContext {
-            storage: deps.storage.as_ref(),
+            storage: match &fence {
+                Some(fence) => fence.as_ref(),
+                None => deps.storage.as_ref(),
+            },
             caller: deps.caller.clone(),
             scratch: deps.scratch.clone(),
             diagnostic_limit: 100,
@@ -870,56 +1021,26 @@ async fn execute(
             });
         }
         Err(StartError::AfterClaim(failure)) => {
-            // The owned start waits for its admitted write. Cleanup errors never
-            // become authority to close a potentially live run.
-            if failure.cleanup.is_some() || failure.delivery_cleanup.is_some() {
-                return Err(Error::Start(Box::new(StartError::AfterClaim(failure))));
-            }
-            // Delivery abort cancels the adapter token to join its worker. That
-            // cleanup signal must not erase an unrelated original start failure.
-            let cancelled = control.accepted_cancel()
-                || matches!(failure.cause.as_ref(), StartError::Cancelled);
-            let mut failed_task = task.clone();
-            if let Entity::Run(run) = &failure.claim.run.entity {
-                failed_task.attempts = run.attempt;
-            }
-            control.admit_completion();
-            let record = finish_record(
+            return settle_failed_start(
                 &deps,
-                &failed_task,
+                &finish,
+                &serial,
+                &control,
+                authority.as_deref(),
+                &task,
                 &agent,
-                &failure.claim.lease,
-                Terminal {
-                    status: if cancelled {
-                        RunStatus::Cancelled
-                    } else {
-                        RunStatus::Failed
-                    },
-                    error: Some(failure.cause.to_string()),
-                    result: None,
-                    usage: orch_core::RunUsage::default(),
-                    runtime_ms: clock.elapsed().as_millis() as u64,
-                    now_ms: deps.clock.now_ms(),
-                    error_kind: None,
-                    tokens: None,
-                },
-                None,
-            )?;
-            if let Err(finish_failure) = finish.submit(record).await {
-                return Err(Error::Finish {
-                    failure: finish_failure,
-                    primary: Some(Box::new(Error::Start(Box::new(StartError::AfterClaim(
-                        failure,
-                    ))))),
-                });
-            }
-            return if cancelled {
-                Ok(Outcome::Cancelled)
-            } else {
-                Err(Error::Start(Box::new(StartError::AfterClaim(failure))))
-            };
+                clock,
+                failure,
+            )
+            .await;
         }
-        Err(error) => return Err(Error::Start(Box::new(error))),
+        Err(error) => {
+            // A claim refused by the stop is no start failure: nothing was written.
+            if fence.as_ref().is_some_and(|fence| fence.refused()) {
+                return Err(Error::elapsed_stopped(None, None));
+            }
+            return Err(Error::Start(Box::new(error)));
+        }
     };
     let start::AdapterStart {
         restart,
@@ -940,10 +1061,30 @@ async fn execute(
     });
     let supervision_started = tokio::time::Instant::now();
     let mail = std::mem::take(&mut *mail.lock().unwrap_or_else(|e| e.into_inner()));
-    if let Err(primary) = super::assembly::acknowledge(&deps, &run, &lease, mail).await {
-        return Err(Error::Mail {
-            primary: Box::new(primary),
-            cleanup: supervised.reap().await.err(),
+    // A nonempty acknowledgement after a stop is not sent: the worker resends
+    // (#721). It is one write ordered with the stop, so a refusal names the
+    // stop and nothing else.
+    let acknowledgement = match authority.as_ref() {
+        Some(authority) if !mail.is_empty() => {
+            let fence = authority.fence(deps.storage.clone());
+            let bound = deps.rebound(fence.clone());
+            let result = super::assembly::acknowledge(&bound, &run, &lease, mail).await;
+            (result, fence.refused())
+        }
+        _ => (
+            super::assembly::acknowledge(&deps, &run, &lease, mail).await,
+            false,
+        ),
+    };
+    if let (Err(primary), refused) = acknowledgement {
+        let cleanup = supervised.reap().await.err();
+        return Err(if refused {
+            Error::elapsed_stopped(None, cleanup)
+        } else {
+            Error::Mail {
+                primary: Box::new(primary),
+                cleanup,
+            }
         });
     }
     let mut collector = Collector::default();
@@ -958,7 +1099,9 @@ async fn execute(
         std::time::Duration::from_secs(1),
     );
     renewal.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut renewal_failure = None;
+    // Why the last renewal did not settle, by the failing call and never by a
+    // later read of the latch.
+    let mut renewal_failure: Option<RenewError> = None;
     let mut renewing = authority.is_some();
     let effective = super::assembly::effective_agent_config(&agent, &deps.config);
     let deadline = tokio::time::sleep_until(
@@ -988,11 +1131,14 @@ async fn execute(
             _ = renewal.tick(), if renewing => {
                 let authority = authority.as_ref().expect("bound runtime");
                 let Some(evidence) = evidence.clone() else {
-                    renewal_failure = Some(StoreError::StaleEpoch); break;
+                    renewal_failure = Some(StoreError::StaleEpoch.into()); break;
                 };
                 match renew_supervised(&deps, authority, &mut supervised, &run, &lease, &evidence).await {
                     Ok(live) => renewing = live,
-                    Err(error) => { renewal_failure = Some(error); break; }
+                    Err(error) => {
+                        renewal_failure = Some(error);
+                        break;
+                    }
                 }
                 continue;
             }
@@ -1046,18 +1192,36 @@ async fn execute(
             }
         }
     }
-    if let Err(cleanup) = supervised.reap().await {
-        return Err(reap_failure(renewal_failure, error, cleanup));
-    }
-    // The child is reaped: nothing is supervised any more, whatever the rows
-    // still say until the finish below commits.
+    let reaped = supervised.reap().await;
+    // Live custody ends with the reap attempt, before completion can wait.
     drop(supervision);
-    if let Some(error) = renewal_failure {
-        return Err(error.into());
+    // An exit that no renewal confirmed (EOF, a stream error, cancel, deadline
+    // or stall between ticks) reaches the first completion effect only if a
+    // fresh sample still passes: a stop that won must leave the Running row and
+    // exact lease for restart recovery. A confirmed completion skips this.
+    let stopped_now = completion_stopped(renewal_failure.is_some(), renewing, authority.as_deref());
+    if let Some(stop) = after_reap(reaped, renewal_failure, &error, stopped_now) {
+        return Err(stop);
     }
     let ended_now = deps.clock.now_ms();
     let ended_runtime = clock.elapsed().as_millis() as u64;
     let _completion_gate = serial.lock().await;
+    // An exit that no renewal confirmed settles only after the same session
+    // confirms it here, under the coordinator lock and before the first finish,
+    // effect or lease release. The sample above confers nothing on its own: a
+    // stop that arrived since, or arrives in this step, wins. A completion a
+    // renewal already confirmed (`renewing == false`) was committed before any
+    // later stop and finishes normally.
+    confirm_completion(
+        &deps,
+        authority.as_deref(),
+        renewing,
+        &run,
+        &lease,
+        evidence.as_ref(),
+        &error,
+    )
+    .await?;
     let mut task = task;
     task.attempts = running.attempt;
     let status = if token.is_cancelled() {
@@ -1267,14 +1431,13 @@ async fn confirm_original_completion(
     run: &Record,
     lease: &Lease,
     evidence: &ExecutionIdentity,
-) -> orch_core::store::Result<()> {
-    authority.sample()?;
+) -> std::result::Result<(), RenewError> {
     let session = authority.session.clone();
     let run = run.clone();
     let lease = lease.clone();
     let evidence = evidence.clone();
-    deps.storage
-        .transaction(deps.caller.clone(), Lane::Entities, move |unit| {
+    authority
+        .fenced(deps.storage.as_ref(), deps.caller.clone(), move |unit| {
             if unit.get_restart_session()?.as_ref() != Some(&session)
                 || unit.get(EntityKind::Run, &lease.run)?.as_ref() != Some(&run)
                 || unit
@@ -1303,16 +1466,20 @@ async fn renew_supervised(
     run: &Record,
     lease: &Lease,
     evidence: &ExecutionIdentity,
-) -> orch_core::store::Result<bool> {
+) -> std::result::Result<bool, RenewError> {
     let exit = if let Some(exit) = supervised.original_exit() {
         exit
     } else {
         match authority
-            .renew(lease.clone(), evidence.clone(), deps.clock.now_ms())
+            .renew_checked(lease.clone(), evidence.clone(), deps.clock.now_ms())
             .await
         {
             Ok(_) => return Ok(true),
-            Err(StoreError::StaleEpoch) => {
+            // A stopped lifetime never waits for an exit that cannot be committed.
+            // Only the stop itself is that: a replaced or missing lease keeps its
+            // grace even when a sibling latched the stop meanwhile.
+            Err(RenewError::Stopped) => return Err(RenewError::Stopped),
+            Err(RenewError::Store(StoreError::StaleEpoch)) => {
                 // Kernel exit can precede the original reaper's notification.
                 // Give only that owned result one interval to settle. A live
                 // replacement or missing custody still times out and is reaped;
@@ -1334,10 +1501,266 @@ async fn renew_supervised(
         }
     };
     if exit.code.is_none() && exit.signal.is_none() {
-        return Err(StoreError::StaleEpoch);
+        return Err(StoreError::StaleEpoch.into());
     }
     confirm_original_completion(deps, authority, run, lease, evidence).await?;
     Ok(false)
+}
+
+/// What an exit owes before its first completion effect. An exit that no
+/// renewal confirmed (`renewing`) settles only if the same session confirms it
+/// now, as one writer step ordered with the stop: a stop wins, with the
+/// adapter's own error kept, and an independent failure keeps its type. A
+/// completion a renewal already confirmed was committed before any later stop
+/// and owes nothing, whatever the latch says.
+async fn confirm_completion(
+    deps: &Dependencies,
+    authority: Option<&crate::container::restart_authority::Authority>,
+    renewing: bool,
+    run: &Record,
+    lease: &Lease,
+    evidence: Option<&ExecutionIdentity>,
+    adapter: &Option<String>,
+) -> Result<()> {
+    let (true, Some(authority)) = (renewing, authority) else {
+        return Ok(());
+    };
+    let confirmed = match evidence {
+        Some(evidence) => confirm_original_completion(deps, authority, run, lease, evidence).await,
+        None => Err(StoreError::StaleEpoch.into()),
+    };
+    match confirmed {
+        Ok(()) => Ok(()),
+        Err(RenewError::Stopped) => Err(Error::elapsed_stopped(adapter.clone(), None)),
+        Err(RenewError::Store(failure)) => Err(failure.into()),
+    }
+}
+
+/// What a start that failed after its claim owes a stop.
+#[derive(Debug, PartialEq, Eq)]
+enum ClaimStop {
+    /// Finish as the failure says: no stop, or the ordinary Failed finish of
+    /// the start phase before Running was published (C-1). A bound start's
+    /// terminal is chosen with its completion admission, ordered with the latch
+    /// (`admit_terminal`): the latch read here decides nothing.
+    Settle,
+    /// The stop outranked it and nothing is finished.
+    Stopped,
+    /// Running may be committed: settle only after the same session confirms
+    /// it under the coordinator lock.
+    Confirm,
+    /// Unresolved cleanup, no stop: the claim stays for recovery, unsettled.
+    Retain,
+}
+/// `latched` is whether the stop is latched, which includes every refusal of a
+/// write of this very start or of its physical release: each is a read of the
+/// latch. `unresolved` is whether cleanup of the original or the delivered
+/// child failed, which is never authority to close a possibly live run.
+fn claim_stop(bound: bool, phase: StartPhase, latched: bool, unresolved: bool) -> ClaimStop {
+    match (bound, phase) {
+        (false, _) if unresolved => ClaimStop::Retain,
+        (false, _) => ClaimStop::Settle,
+        (true, StartPhase::Preparing) => match (unresolved, latched) {
+            (false, _) => ClaimStop::Settle,
+            (true, true) => ClaimStop::Stopped,
+            (true, false) => ClaimStop::Retain,
+        },
+        (true, _) => match (latched, unresolved) {
+            (true, _) => ClaimStop::Stopped,
+            (false, true) => ClaimStop::Retain,
+            (false, false) => ClaimStop::Confirm,
+        },
+    }
+}
+
+/// What the worker owes a start that failed after its claim. A stop wins once
+/// Running may exist and is then the primary outcome, the start failure and its
+/// cleanup errors typed beside it and nothing settled. Admission, spool, finish
+/// and lease release follow only `Ok(())` from the same-session confirmation;
+/// any other answer leaves the claim for R41 with both causes typed.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the worker's own state, passed by reference"
+)]
+async fn settle_failed_start(
+    deps: &Dependencies,
+    finish: &Arc<Owner>,
+    serial: &Mutex<()>,
+    control: &Control,
+    authority: Option<&crate::container::restart_authority::Authority>,
+    task: &Task,
+    agent: &Agent,
+    started: Instant,
+    failure: Box<start::ClaimFailure>,
+) -> Result<Outcome> {
+    let unresolved = failure.cleanup.is_some() || failure.delivery_cleanup.is_some();
+    let decision = claim_stop(
+        authority.is_some(),
+        failure.phase,
+        authority.is_some_and(|authority| authority.stopped()),
+        unresolved,
+    );
+    // Held through the finish below: nothing else completes beside it.
+    let _confirmed = match decision {
+        ClaimStop::Settle => None,
+        // The owned start waits for its admitted write. Cleanup errors never
+        // become authority to close a potentially live run.
+        ClaimStop::Retain => return Err(Error::Start(Box::new(StartError::AfterClaim(failure)))),
+        ClaimStop::Stopped => return Err(Error::elapsed_stopped_start(failure)),
+        ClaimStop::Confirm => {
+            let authority = authority.expect("bound runtime");
+            let held = serial.lock().await;
+            match confirm_claim(deps, authority, &failure.claim.lease).await {
+                Ok(()) => Some(held),
+                Err(RenewError::Stopped) => return Err(Error::elapsed_stopped_start(failure)),
+                Err(RenewError::Store(confirmation)) => {
+                    return Err(Error::UnconfirmedStart {
+                        start: Box::new(StartError::AfterClaim(failure)),
+                        confirmation: Box::new(confirmation),
+                    });
+                }
+            }
+        }
+    };
+    // Delivery abort cancels the adapter token to join its worker. That
+    // cleanup signal must not erase an unrelated original start failure. A
+    // start that may still be Preparing chooses its terminal and admits its
+    // completion in one step with the latch (C-1); a confirmed one was
+    // committed before any later stop and takes no latch.
+    let cancelled = match (decision, authority) {
+        (ClaimStop::Settle, Some(authority)) => {
+            #[cfg(test)]
+            control.seam(|seams| &seams.classified);
+            authority.ordered_with_stop(|latched| admit_terminal(control, &failure, latched))
+        }
+        _ => admit_terminal(control, &failure, false),
+    };
+    let mut failed_task = task.clone();
+    if let Entity::Run(run) = &failure.claim.run.entity {
+        failed_task.attempts = run.attempt;
+    }
+    let record = finish_record(
+        deps,
+        &failed_task,
+        agent,
+        &failure.claim.lease,
+        Terminal {
+            status: if cancelled {
+                RunStatus::Cancelled
+            } else {
+                RunStatus::Failed
+            },
+            error: Some(failure.cause.to_string()),
+            result: None,
+            usage: orch_core::RunUsage::default(),
+            runtime_ms: started.elapsed().as_millis() as u64,
+            now_ms: deps.clock.now_ms(),
+            error_kind: None,
+            tokens: None,
+        },
+        None,
+    )?;
+    if let Err(finish_failure) = finish.submit(record).await {
+        return Err(Error::Finish {
+            failure: finish_failure,
+            primary: Some(Box::new(Error::Start(Box::new(StartError::AfterClaim(
+                failure,
+            ))))),
+        });
+    }
+    if cancelled {
+        Ok(Outcome::Cancelled)
+    } else {
+        Err(Error::Start(Box::new(StartError::AfterClaim(failure))))
+    }
+}
+
+/// Whether a failed start finishes Cancelled, chosen with its first
+/// irreversible completion admission as one step, and under the lock a latch is
+/// published under for a start that may still be Preparing. A latched stop
+/// ended the choice first: C-1's ordinary Failed, whatever cancellation was
+/// accepted meanwhile, and admitted irreversibly even over one, so no later
+/// cancel is accepted before the finish. Otherwise the admission came first
+/// and its ordinary outcome stands, a stop that follows changing none of it. A
+/// cancellation accepted before the admission wins it; one after finds it
+/// admitted.
+fn admit_terminal(control: &Control, failure: &start::ClaimFailure, latched: bool) -> bool {
+    let cancelled = if latched {
+        // Failed is final once the stop is first: admitted even over a prior
+        // accepted cancel, so no later cancel is accepted before the finish.
+        control.admit_failed_completion();
+        false
+    } else {
+        !control.admit_completion() || matches!(failure.cause.as_ref(), StartError::Cancelled)
+    };
+    #[cfg(test)]
+    control.seam(|seams| &seams.ordered);
+    cancelled
+}
+
+/// The same-session confirmation of a claim whose start failed after Running
+/// may have been published: its session is active and its exact lease is still
+/// held. One writer step ordered with the stop, like every confirmation.
+async fn confirm_claim(
+    deps: &Dependencies,
+    authority: &crate::container::restart_authority::Authority,
+    lease: &Lease,
+) -> std::result::Result<(), RenewError> {
+    let session = authority.session.clone();
+    let lease = lease.clone();
+    authority
+        .fenced(deps.storage.as_ref(), deps.caller.clone(), move |unit| {
+            if unit.get_restart_session()?.as_ref() != Some(&session)
+                || unit
+                    .get_lease(&lease.task)?
+                    .is_none_or(|current| !start::same_lease(&current, &lease))
+            {
+                return Err(StoreError::StaleEpoch);
+            }
+            Ok(())
+        })
+        .await
+}
+
+/// The completion-admission sample: whether a stop wins over an exit that no
+/// renewal confirmed. A run whose renewal already failed has its own cause, and
+/// one confirmed complete (`renewing == false`) or never bound takes no sample.
+fn completion_stopped(
+    renewal_failed: bool,
+    renewing: bool,
+    authority: Option<&crate::container::restart_authority::Authority>,
+) -> bool {
+    !renewal_failed && renewing && authority.is_some_and(|a| a.sample_stop().is_err())
+}
+
+/// What a worker owes once its original child has been reaped, before any
+/// completion effect: `Some` is the error it returns with no finish and no row
+/// or lease change, `None` lets it complete. `origin` is the renewal that
+/// failed (the stop, or an independent storage or custody error), and
+/// `stopped_now` the completion-admission sample of an unconfirmed exit. A
+/// stop keeps a failed reap typed beside it and never compensates it.
+fn after_reap(
+    reaped: std::result::Result<(), orch_core::Error>,
+    origin: Option<RenewError>,
+    adapter: &Option<String>,
+    stopped_now: bool,
+) -> Option<Error> {
+    match (reaped, origin) {
+        (Err(cleanup), Some(RenewError::Stopped)) => {
+            Some(Error::elapsed_stopped(adapter.clone(), Some(cleanup)))
+        }
+        (Err(cleanup), Some(RenewError::Store(primary))) => {
+            Some(reap_failure(Some(primary), adapter.clone(), cleanup))
+        }
+        (Err(cleanup), None) if stopped_now => {
+            Some(Error::elapsed_stopped(adapter.clone(), Some(cleanup)))
+        }
+        (Err(cleanup), None) => Some(reap_failure(None, adapter.clone(), cleanup)),
+        (Ok(()), Some(RenewError::Stopped)) => Some(Error::elapsed_stopped(adapter.clone(), None)),
+        (Ok(()), Some(RenewError::Store(error))) => Some(error.into()),
+        (Ok(()), None) if stopped_now => Some(Error::elapsed_stopped(adapter.clone(), None)),
+        (Ok(()), None) => None,
+    }
 }
 
 fn reap_failure(

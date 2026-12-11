@@ -2058,20 +2058,182 @@ pub(crate) mod diagnostic_fixture {
     reason = "inactive T12 assembly awaits full executable acceptance"
 )]
 pub(crate) mod restart_authority {
+    use async_trait::async_trait;
     use orch_core::{
-        process::{HeldProcessManager, ProcessIdentity},
+        process::{HeldChild, HeldProcessManager, ProcessIdentity, SpawnedChild},
         store::{
-            Caller, Lane, Storage, StorageExt, StoreError,
+            Caller, CommitEvidence, Lane, ReadSnapshot, Storage, StorageExt, StoreError,
+            UnitOfWork, WriteWork,
             leases::{Lease, restart::*},
         },
     };
-    use std::sync::{Arc, Mutex};
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    /// The elapsed observation and its sticky stop. Shared with the writer
+    /// closures that must sample on the writer thread.
+    struct Guard {
+        elapsed: Mutex<orch_infra::clock::RestartElapsed>,
+        /// Sticky: set by the first failed sample, never cleared. The elapsed
+        /// guard is permanent for this lifetime, and this is the engine's
+        /// readable record of that, since `StoreError` carries no such cause.
+        /// Stored only while holding `publish`.
+        stopped: Arc<AtomicBool>,
+        /// Serializes the publication of `stopped` with the COMMIT of every
+        /// request that armed the writer's commit fence: such a COMMIT either
+        /// sees the latch and is refused, or finishes before it is published.
+        publish: Arc<Mutex<()>>,
+    }
+    impl Guard {
+        fn sample(&self) -> Result<(), Stopped> {
+            let sampled = match self.elapsed.lock() {
+                Ok(mut elapsed) => elapsed.sample().map(|_| ()).map_err(|_| ()),
+                Err(_) => Err(()),
+            };
+            if sampled.is_err() {
+                // Published under the commit fence, so no armed COMMIT is
+                // between its latch read and its return when this stores.
+                let first = {
+                    let _publishing = self.publish.lock().unwrap_or_else(|e| e.into_inner());
+                    !self.stopped.swap(true, Ordering::AcqRel)
+                };
+                if first {
+                    tracing::error!(
+                        "elapsed observation stopped: no run is renewed, confirmed, published or acknowledged until restart; only a write that committed before the stop stands"
+                    );
+                }
+                return Err(Stopped);
+            }
+            Ok(())
+        }
+    }
+
+    /// The elapsed observation stopped. Never a storage or custody failure.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct Stopped;
+
+    /// Why a renewal or confirmation did not settle. The origin is decided by
+    /// the failing call itself, never by reading the latch afterwards, so a
+    /// sibling's stop cannot relabel an independent storage or custody error.
+    #[derive(Debug)]
+    pub(crate) enum RenewError {
+        Stopped,
+        Store(StoreError),
+    }
+    impl From<StoreError> for RenewError {
+        fn from(error: StoreError) -> Self {
+            Self::Store(error)
+        }
+    }
+
+    /// The outcome of `Authority::release`.
+    pub(crate) enum Release {
+        /// No stop was latched when the release transition ran: whatever it
+        /// returned stands.
+        Done(orch_core::Result<SpawnedChild>),
+        /// The stop was latched first. Nothing was released and the child is
+        /// handed back, still held, to be aborted and reaped by its owner.
+        Refused(HeldChild),
+    }
+
+    /// One writer step ordered with the stop. The sample is taken on the
+    /// writer, so a step queued behind a latch cannot settle; `work` runs; and
+    /// the latch is read once more before the closure returns, so a stop that
+    /// arrived meanwhile rolls the write back. `refused` is set only by this
+    /// step's own sample or recheck, never by a failure of `work`: it is the
+    /// origin of a refusal, which a later read of the latch cannot be.
+    fn ordered<T, F>(
+        guard: Arc<Guard>,
+        refused: Arc<AtomicBool>,
+        work: F,
+    ) -> impl FnOnce(&mut dyn UnitOfWork) -> orch_core::store::Result<T> + Send + 'static
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut dyn UnitOfWork) -> orch_core::store::Result<T> + Send + 'static,
+    {
+        move |unit| {
+            if guard.sample().is_err() {
+                refused.store(true, Ordering::Release);
+                return Err(StoreError::StaleEpoch);
+            }
+            let value = work(unit)?;
+            if guard.stopped.load(Ordering::Acquire) {
+                refused.store(true, Ordering::Release);
+                return Err(StoreError::StaleEpoch);
+            }
+            // Last act: order this request's COMMIT, every attempt of it, with
+            // the publication of a latch. A COMMIT that the latch refuses sets
+            // `refused` and rolls the request back.
+            orch_infra::sqlite::SqliteStorage::arm_commit_fence(
+                guard.publish.clone(),
+                guard.stopped.clone(),
+                refused,
+            );
+            Ok(value)
+        }
+    }
+
+    /// The storage handed to one operation that must not publish after a stop:
+    /// the Running publication and its release readback, a nonempty mail
+    /// acknowledgement. Every `write` is one `ordered` step and is refused as
+    /// `StaleEpoch`; `refused()` tells such a refusal from an independent
+    /// failure. Reads and daemon-owned boundary writes are untouched. The finish owner and the ordinary Failed
+    /// finish of a start never go through it (C-1). Build one per operation:
+    /// its marker names that operation alone.
+    pub(crate) struct Fenced {
+        inner: Arc<dyn Storage>,
+        guard: Arc<Guard>,
+        refused: Arc<AtomicBool>,
+    }
+    impl Fenced {
+        /// Whether this operation was refused by the stop itself.
+        pub(crate) fn refused(&self) -> bool {
+            self.refused.load(Ordering::Acquire)
+        }
+    }
+    #[async_trait]
+    impl Storage for Fenced {
+        async fn read(&self, caller: Caller) -> orch_core::store::Result<Box<dyn ReadSnapshot>> {
+            self.inner.read(caller).await
+        }
+        async fn write(
+            &self,
+            caller: Caller,
+            lane: Lane,
+            work: WriteWork,
+        ) -> orch_core::store::Result<()> {
+            let step = ordered(self.guard.clone(), self.refused.clone(), work);
+            match self.inner.write(caller, lane, Box::new(step)).await {
+                // Refused by the stop, in the closure or at COMMIT: known not
+                // committed, whatever the writer called it. Never an unknown
+                // commit for the caller to reconcile.
+                Err(_) if self.refused() => Err(StoreError::StaleEpoch),
+                other => other,
+            }
+        }
+        async fn write_daemon_owned(
+            &self,
+            caller: Caller,
+            lane: Lane,
+            work: WriteWork,
+            evidence: Arc<dyn CommitEvidence>,
+        ) -> orch_core::store::Result<()> {
+            // Only the start's boundary write that settles an unknown commit
+            // is daemon-owned here. It changes no row, and ordering it would
+            // turn an unknown commit into an unsettled one: it passes through.
+            self.inner
+                .write_daemon_owned(caller, lane, work, evidence)
+                .await
+        }
+    }
 
     pub(crate) struct Authority {
         storage: Arc<dyn Storage>,
         caller: Caller,
         pub(crate) session: RestartSession,
-        elapsed: Mutex<orch_infra::clock::RestartElapsed>,
+        guard: Arc<Guard>,
     }
     impl Authority {
         pub(crate) async fn begin(
@@ -2079,18 +2241,49 @@ pub(crate) mod restart_authority {
             caller: Caller,
         ) -> orch_core::store::Result<Self> {
             // No retry or reconciliation can turn unknown startup into authority.
-            let session = storage
+            let session = Self::start(&storage, &caller).await?;
+            let elapsed = storage.restart_elapsed(caller.clone(), &session).await?;
+            Ok(Self::bound(storage, caller, session, elapsed))
+        }
+        /// As `begin`, over a scripted byte source below the real guard.
+        #[cfg(test)]
+        pub(crate) async fn begin_with_source(
+            storage: Arc<orch_infra::sqlite::SqliteStorage>,
+            caller: Caller,
+            source: Box<dyn orch_infra::clock::ElapsedSource>,
+        ) -> orch_core::store::Result<Self> {
+            let session = Self::start(&storage, &caller).await?;
+            let elapsed = storage
+                .restart_elapsed_with_source(caller.clone(), &session, source)
+                .await?;
+            Ok(Self::bound(storage, caller, session, elapsed))
+        }
+        async fn start(
+            storage: &orch_infra::sqlite::SqliteStorage,
+            caller: &Caller,
+        ) -> orch_core::store::Result<RestartSession> {
+            storage
                 .transaction(caller.clone(), Lane::Entities, |unit| {
                     unit.begin_restart_session()
                 })
-                .await?;
-            let elapsed = storage.restart_elapsed(caller.clone(), &session).await?;
-            Ok(Self {
+                .await
+        }
+        fn bound(
+            storage: Arc<orch_infra::sqlite::SqliteStorage>,
+            caller: Caller,
+            session: RestartSession,
+            elapsed: orch_infra::clock::RestartElapsed,
+        ) -> Self {
+            Self {
                 storage,
                 caller,
                 session,
-                elapsed: Mutex::new(elapsed),
-            })
+                guard: Arc::new(Guard {
+                    elapsed: Mutex::new(elapsed),
+                    stopped: Arc::new(AtomicBool::new(false)),
+                    publish: Arc::new(Mutex::new(())),
+                }),
+            }
         }
         pub(crate) fn storage(
             &self,
@@ -2101,13 +2294,25 @@ pub(crate) mod restart_authority {
             }
             Ok(self.storage.clone())
         }
+        /// Take one elapsed observation. Any failure (a regression, an origin
+        /// change, a read error or a poisoned lock) stops this lifetime for
+        /// good: it is recorded in `stopped()` and every later call fails.
         pub(crate) fn sample(&self) -> orch_core::store::Result<()> {
-            self.elapsed
-                .lock()
-                .map_err(|_| StoreError::StaleEpoch)?
-                .sample()
-                .map_err(|_| StoreError::StaleEpoch)?;
-            Ok(())
+            self.sample_stop().map_err(|_| StoreError::StaleEpoch)
+        }
+        /// As `sample`, with the stop as its own cause.
+        pub(crate) fn sample_stop(&self) -> Result<(), Stopped> {
+            self.guard.sample()
+        }
+        /// The lock a latch is published under, for tests that stand in for an
+        /// armed COMMIT in flight.
+        #[cfg(test)]
+        pub(crate) fn publication(&self) -> Arc<Mutex<()>> {
+            self.guard.publish.clone()
+        }
+        /// True once any sample has failed. Expiry and takeover must consult it.
+        pub(crate) fn stopped(&self) -> bool {
+            self.guard.stopped.load(Ordering::Acquire)
         }
         pub(crate) fn observe(
             &self,
@@ -2138,30 +2343,112 @@ pub(crate) mod restart_authority {
             }
             Ok(evidence)
         }
+        /// Run `work` as one writer step ordered with the stop (`ordered`). A
+        /// latched stop refuses the operation before it is queued. One that
+        /// arrives later is read again inside the writer's transaction, under
+        /// the publication lock and on every COMMIT attempt, and rolls the step
+        /// back; a stop that arrives once COMMIT has returned follows the step
+        /// and leaves it standing.
+        pub(crate) async fn fenced<T, F>(
+            &self,
+            storage: &dyn Storage,
+            caller: Caller,
+            work: F,
+        ) -> Result<T, RenewError>
+        where
+            T: Send + 'static,
+            F: FnOnce(&mut dyn UnitOfWork) -> orch_core::store::Result<T> + Send + 'static,
+        {
+            if self.stopped() {
+                return Err(RenewError::Stopped);
+            }
+            let refused = Arc::new(AtomicBool::new(false));
+            let settled = storage
+                .transaction(
+                    caller,
+                    Lane::Entities,
+                    ordered(self.guard.clone(), refused.clone(), work),
+                )
+                .await;
+            match settled {
+                Ok(value) => Ok(value),
+                // The request's own marker, set by its sample, its recheck or
+                // its refused COMMIT: the stop is the primary cause even if
+                // the rollback that followed failed too.
+                Err(_) if refused.load(Ordering::Acquire) => Err(RenewError::Stopped),
+                Err(error) => Err(RenewError::Store(error)),
+            }
+        }
+        /// Release the held child unless the stop is latched. The latch is read
+        /// and the synchronous release transition performed under the lock a
+        /// latch is published under, so the two are ordered: a latch published
+        /// first refuses the release, and one published after it follows a
+        /// release that already happened (the ordinary later path applies). On
+        /// refusal the lock is already free when this returns, so the caller
+        /// can abort and reap the original child through its own owner without
+        /// holding it. No PID is ever consulted.
+        pub(crate) fn release(&self, child: HeldChild) -> Release {
+            let _publishing = self.guard.publish.lock().unwrap_or_else(|e| e.into_inner());
+            if self.guard.stopped.load(Ordering::Acquire) {
+                return Release::Refused(child);
+            }
+            Release::Done(child.release())
+        }
+        /// Run one synchronous `decide` under the lock a latch is published
+        /// under, given whether the stop is latched at that moment. A stop that
+        /// publishes first is seen by `decide`; one that publishes later follows
+        /// everything `decide` did and changes none of it. The guard is gone
+        /// when this returns, so the caller can submit its result without
+        /// holding a lock across an await.
+        pub(crate) fn ordered_with_stop<T>(&self, decide: impl FnOnce(bool) -> T) -> T {
+            let _publishing = self.guard.publish.lock().unwrap_or_else(|e| e.into_inner());
+            decide(self.guard.stopped.load(Ordering::Acquire))
+        }
+        /// `inner` with every write ordered with this authority's stop.
+        pub(crate) fn fence(&self, inner: Arc<dyn Storage>) -> Arc<Fenced> {
+            Arc::new(Fenced {
+                inner,
+                guard: self.guard.clone(),
+                refused: Arc::new(AtomicBool::new(false)),
+            })
+        }
+        pub(crate) async fn renew_checked(
+            &self,
+            lease: Lease,
+            evidence: ExecutionIdentity,
+            now_ms: i64,
+        ) -> Result<Lease, RenewError> {
+            let session = self.session.clone();
+            self.fenced(self.storage.as_ref(), self.caller.clone(), move |unit| {
+                // The current exact expiry is selected inside this writer: wake
+                // may follow a previous renewal, but never a new lease or run.
+                let current = unit.get_lease(&lease.task)?.ok_or(StoreError::StaleEpoch)?;
+                if current.task != lease.task
+                    || current.agent != lease.agent
+                    || current.run != lease.run
+                    || current.lineage != lease.lineage
+                    || current.epoch != lease.epoch
+                {
+                    return Err(StoreError::StaleEpoch);
+                }
+                unit.renew_restart_binding(&session, &current, &evidence, now_ms)
+            })
+            .await
+        }
+        /// `renew_checked` with the stop folded into `StaleEpoch`.
+        #[cfg(test)]
         pub(crate) async fn renew(
             &self,
             lease: Lease,
             evidence: ExecutionIdentity,
             now_ms: i64,
         ) -> orch_core::store::Result<Lease> {
-            self.sample()?;
-            let session = self.session.clone();
-            self.storage
-                .transaction(self.caller.clone(), Lane::Entities, move |unit| {
-                    // The current exact expiry is selected inside this writer: wake
-                    // may follow a previous renewal, but never a new lease or run.
-                    let current = unit.get_lease(&lease.task)?.ok_or(StoreError::StaleEpoch)?;
-                    if current.task != lease.task
-                        || current.agent != lease.agent
-                        || current.run != lease.run
-                        || current.lineage != lease.lineage
-                        || current.epoch != lease.epoch
-                    {
-                        return Err(StoreError::StaleEpoch);
-                    }
-                    unit.renew_restart_binding(&session, &current, &evidence, now_ms)
-                })
+            self.renew_checked(lease, evidence, now_ms)
                 .await
+                .map_err(|error| match error {
+                    RenewError::Stopped => StoreError::StaleEpoch,
+                    RenewError::Store(error) => error,
+                })
         }
     }
 }

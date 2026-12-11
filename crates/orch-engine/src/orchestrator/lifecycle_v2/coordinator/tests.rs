@@ -8,6 +8,7 @@ use orch_core::store::{
 use orch_core::test_support::{FakeSkillLoader, FixedClock, SeqIdGenerator};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+mod elapsed_stop;
 mod regressions;
 
 #[test]
