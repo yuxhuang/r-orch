@@ -2332,6 +2332,2385 @@ mod peer_runtime_tests {
 }
 
 #[cfg(test)]
+mod inbound_tests {
+    use super::*;
+    use crate::orchestrator::lifecycle_v2::assembly::Completion;
+    use crate::peer_facade::inbound::MAX_REPORTED as REPORT_BOUND;
+    use crate::peer_facade::{
+        PeerController, PeerFacade, PeerObservation, PeerWorker, PeerWorkerAdmission,
+        PeerWorkerCleanup, PeerWorkerCleanupFailure, PeerWorkerReply as Reply,
+        PeerWorkerRequest as Request,
+    };
+    use orch_core::{
+        remote::{NoopRemoteBridge, RemoteExecutionAuthority, RemoteOutcome},
+        store::{
+            Caller, Entity, EntityKind, Filter, Lane, PageRequest, Principal, Storage, StorageExt,
+            events::SequencedEvent,
+            leases::{ClaimOutcome, NewLease},
+        },
+    };
+    use orch_domain::{
+        Agent, AgentStatus, ApprovalPolicy, RemoteRef, ReviewCriterion, ReviewResult, RunEvent,
+        RunEventType, RunStatus, Task, TaskStatus,
+    };
+    use orch_infra::data_dir::DataDir;
+
+    fn caller() -> Caller {
+        Caller {
+            project: "native-inbound-assembly".into(),
+            principal: Principal::Owner {
+                identity: "synthetic".into(),
+            },
+        }
+    }
+
+    fn controller() -> PeerController {
+        controller_id("controller-1")
+    }
+
+    /// A controller object with its own, still open, capability.
+    fn controller_id(instance: &str) -> PeerController {
+        PeerController {
+            instance_id: instance.into(),
+            name: "controller".into(),
+            admission: PeerWorkerAdmission::default(),
+        }
+    }
+
+    fn submit_with(key: &str, agent: &str, from: &str, title: &str, goal: Option<&str>) -> Request {
+        Request::Submit {
+            exec_key: key.into(),
+            agent_id: agent.into(),
+            from: from.into(),
+            prompt: "  do the thing  ".into(),
+            title: title.into(),
+            priority: 2,
+            review_criteria: vec![],
+            goal_id: goal.map(str::to_owned),
+            execution_authority: true,
+        }
+    }
+
+    fn submit(key: &str) -> Request {
+        submit_with(key, "inbound-agent", "owner", " Inbound title ", None)
+    }
+
+    fn now_ms() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64
+    }
+
+    async fn seed_agent(engine: &Inactive, id: &str, policy: ApprovalPolicy) {
+        let id = id.to_owned();
+        engine
+            .storage
+            .transaction(caller(), Lane::Entities, move |u| {
+                let mut agent = orch_core::test_support::make_agent();
+                agent.id = id;
+                agent.adapter = "shell".into();
+                agent.status = AgentStatus::Idle;
+                agent.current_task = None;
+                agent.config.command = Some("printf inbound-output".into());
+                agent.config.approval_policy = Some(policy);
+                u.create(Entity::Agent(Box::new(agent)))?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn change_agent(
+        engine: &Inactive,
+        id: &str,
+        change: impl FnOnce(&mut Agent) + Send + 'static,
+    ) {
+        let id = id.to_owned();
+        engine
+            .storage
+            .transaction(caller(), Lane::Entities, move |u| {
+                let row = u.get(EntityKind::Agent, &id)?.unwrap();
+                let Entity::Agent(mut agent) = row.entity else {
+                    unreachable!()
+                };
+                change(&mut agent);
+                u.update(Entity::Agent(agent), row.revision)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    /// One inbound mirror, labelled as this owner's worker writes it.
+    fn mirror(id: &str, controller: &str, key: &str) -> Task {
+        let mut task = orch_core::test_support::make_task();
+        task.id = id.into();
+        task.status = TaskStatus::Todo;
+        task.attempts = 0;
+        task.assignee = Some("inbound-agent".into());
+        task.labels = vec![
+            format!("remote:{controller}"),
+            format!("remote-ctl:{controller}"),
+            format!("exec:{key}"),
+        ];
+        task
+    }
+
+    async fn create(engine: &Inactive, task: Task) {
+        engine
+            .storage
+            .transaction(caller(), Lane::Entities, move |u| {
+                u.create(Entity::Task(Box::new(task)))?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    /// A mirror with one run and two durable events. `lease_from` leaves its
+    /// lease in place, claimed at that instant, instead of releasing it.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one seeded execution names every stored field"
+    )]
+    async fn seed_executed(
+        engine: &Inactive,
+        agent: &str,
+        id: &str,
+        key: &str,
+        status: TaskStatus,
+        run: RunStatus,
+        session: Option<&str>,
+        lease_from: Option<i64>,
+    ) {
+        let mut task = mirror(id, "controller-1", key);
+        task.status = status;
+        task.attempts = 1;
+        if let Some(session) = session {
+            task.labels.push(format!("remote-session:{session}"));
+        }
+        let run_id = format!("run_{key}");
+        let mut record = orch_core::test_support::make_run();
+        record.id = run_id.clone();
+        record.task_id = id.into();
+        record.agent_id = agent.into();
+        record.status = run;
+        let claimed_at = lease_from.unwrap_or_else(now_ms);
+        let id = id.to_owned();
+        let agent = agent.to_owned();
+        engine
+            .storage
+            .transaction(caller(), Lane::Entities, move |u| {
+                u.create(Entity::Task(Box::new(task)))?;
+                u.create(Entity::Run(Box::new(record)))?;
+                let ClaimOutcome::Granted(held) = u.claim_lease(
+                    &NewLease {
+                        task: id,
+                        agent,
+                        run: run_id.clone(),
+                    },
+                    claimed_at,
+                )?
+                else {
+                    panic!("synthetic lease")
+                };
+                let line = |seq, text| SequencedEvent {
+                    seq,
+                    event: RunEvent {
+                        timestamp: "2026-12-09T00:00:00.000Z".into(),
+                        event_type: RunEventType::AgentOutput,
+                        data: serde_json::json!(text),
+                    },
+                };
+                u.append_events(
+                    &run_id,
+                    &held.lineage,
+                    held.epoch,
+                    &[line(1, "line one"), line(2, "line two")],
+                )?;
+                if lease_from.is_none() {
+                    u.release_lease(&held.task, &held.lineage, held.epoch)?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn dispatch(engine: &Inactive, task: &str, key: &str) -> Completion {
+        engine
+            .lifecycle
+            .dispatch(crate::orchestrator::lifecycle_v2::assembly::Request {
+                task: task.into(),
+                agent: "inbound-agent".into(),
+                key: format!("synthetic-inbound-{key}"),
+                explicit: false,
+            })
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap()
+    }
+
+    /// A normal assembly with one local agent, serving one admitted controller.
+    struct Fixture {
+        _root: tempfile::TempDir,
+        engine: Inactive,
+        current: std::sync::Mutex<PeerController>,
+    }
+
+    impl Fixture {
+        /// A project directory and its acquired data directory, before any
+        /// owner exists: rows written through them are what a restart inherits.
+        fn project() -> (tempfile::TempDir, Arc<DataDir>) {
+            let root = super::tests::fixture_root();
+            std::fs::create_dir(root.path().join(".orchestry")).unwrap();
+            // A synthetic project is no git repository, so it states the shared
+            // workspace its agents use, as a real project does.
+            std::fs::write(
+                root.path().join(".orchestry/config.yml"),
+                "defaults:\n  agent:\n    workspace_mode: shared\n",
+            )
+            .unwrap();
+            let data = Arc::new(
+                DataDir::acquire(&root.path().join("data"), &super::tests::holder()).unwrap(),
+            );
+            (root, data)
+        }
+
+        async fn new(policy: ApprovalPolicy) -> Self {
+            let (root, data) = Self::project();
+            Self::over(root, data, policy).await
+        }
+
+        /// The normal assembly over a data directory that may already hold
+        /// rows, serving one admitted controller.
+        async fn over(root: tempfile::TempDir, data: Arc<DataDir>, policy: ApprovalPolicy) -> Self {
+            let engine = build(
+                root.path().into(),
+                data,
+                caller(),
+                super::tests::image(root.path()),
+                super::tests::environment(root.path()),
+                super::tests::seams(root.path()),
+            )
+            .await
+            .unwrap();
+            seed_agent(&engine, "inbound-agent", policy).await;
+            let fixture = Self {
+                _root: root,
+                engine,
+                current: std::sync::Mutex::new(controller()),
+            };
+            // The owner has two `prepare` phases; the worker's is the one that
+            // must precede any session.
+            PeerWorker::prepare(fixture.engine.facade.as_ref())
+                .await
+                .unwrap();
+            fixture
+                .engine
+                .facade
+                .connected(&fixture.current())
+                .await
+                .unwrap();
+            fixture
+        }
+
+        /// The session the listener currently serves.
+        fn current(&self) -> PeerController {
+            self.current.lock().unwrap().clone()
+        }
+
+        /// Admit a new session of the same controller, as the listener does on
+        /// reconnect. The previous session's capability is revoked.
+        async fn reconnect(&self) -> PeerController {
+            let next = controller();
+            self.engine.facade.connected(&next).await.unwrap();
+            *self.current.lock().unwrap() = next.clone();
+            next
+        }
+
+        async fn handle(&self, request: Request) -> Vec<Reply> {
+            self.engine
+                .facade
+                .handle(&self.current(), request)
+                .await
+                .unwrap()
+        }
+
+        async fn updates(&self) -> Vec<Reply> {
+            self.engine.facade.updates(&self.current()).await.unwrap()
+        }
+
+        async fn handle_from(&self, who: &PeerController, request: Request) -> Result<Vec<Reply>> {
+            self.engine.facade.handle(who, request).await
+        }
+
+        async fn updates_from(&self, who: &PeerController) -> Result<Vec<Reply>> {
+            self.engine.facade.updates(who).await
+        }
+
+        async fn task(&self, id: &str) -> Option<Task> {
+            let view = self.engine.storage.read(caller()).await.unwrap();
+            let row = view.get(EntityKind::Task, id).await.unwrap()?;
+            match row.entity {
+                Entity::Task(task) => Some(*task),
+                _ => panic!("not a task"),
+            }
+        }
+
+        async fn tasks(&self) -> Vec<Task> {
+            let view = self.engine.storage.read(caller()).await.unwrap();
+            let mut request = PageRequest::default();
+            let mut tasks = Vec::new();
+            loop {
+                let page = view
+                    .list(
+                        &Filter::Tasks {
+                            status: None,
+                            goal: None,
+                        },
+                        &request,
+                    )
+                    .await
+                    .unwrap();
+                tasks.extend(page.items.into_iter().filter_map(|row| match row.entity {
+                    Entity::Task(task) => Some(*task),
+                    _ => None,
+                }));
+                let Some(next) = page.next_cursor else {
+                    return tasks;
+                };
+                request.cursor = Some(next);
+            }
+        }
+
+        async fn runs(&self, task: &str) -> usize {
+            let view = self.engine.storage.read(caller()).await.unwrap();
+            view.list(
+                &Filter::Runs {
+                    task: Some(task.into()),
+                    agent: None,
+                },
+                &PageRequest::default(),
+            )
+            .await
+            .unwrap()
+            .items
+            .len()
+        }
+
+        async fn submitted(&self, key: &str) -> (String, Option<String>) {
+            match self.handle(submit(key)).await.as_slice() {
+                [
+                    Reply::Submitted {
+                        worker_task_id,
+                        execution_session,
+                        ..
+                    },
+                ] => (worker_task_id.clone(), execution_session.clone()),
+                replies => panic!("{replies:?}"),
+            }
+        }
+
+        async fn finished(&self) -> (String, RemoteOutcome) {
+            match self.updates().await.as_slice() {
+                [Reply::Finished { exec_key, outcome }] => (exec_key.clone(), outcome.clone()),
+                replies => panic!("{replies:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn inbound_submit_binds_one_durable_mirror_per_execution_key() {
+        let f = Fixture::new(ApprovalPolicy::Auto).await;
+        let (id, session) = f.submitted("exec-1").await;
+        // The session is the one shape the listener admits back as a challenge:
+        // this owner's identity, then a nonce the listener admits back: 32..=128
+        // bytes of the URL-safe alphabet.
+        let session = session.expect("execution authority was negotiated");
+        let (instance, nonce) = session.split_once(':').expect("instance:nonce");
+        assert!(!instance.is_empty() && instance.len() <= 128);
+        assert!(
+            (32..=128).contains(&nonce.len())
+                && nonce
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        );
+        let stored = f.task(&id).await.expect("the mirror is durable");
+        assert_eq!(stored.status, TaskStatus::Todo);
+        assert_eq!(stored.assignee.as_deref(), Some("inbound-agent"));
+        assert_eq!(stored.max_attempts, 1);
+        assert_eq!(stored.priority, 2);
+        assert_eq!(stored.title, "Inbound title");
+        // A mirror's prompt is the controller's own text.
+        assert_eq!(stored.description, "  do the thing  ");
+        for label in [
+            "remote-ctl:controller-1",
+            "exec:exec-1",
+            "remote-from:owner",
+            "remote:controller",
+        ] {
+            assert!(stored.labels.iter().any(|l| l == label), "{label}");
+        }
+        assert!(
+            stored
+                .labels
+                .iter()
+                .any(|l| l == &format!("remote-session:{session}"))
+        );
+        assert!(!stored.awaits_approval());
+        // The same key replays the same mirror and session; nothing is created
+        // twice and no authority is minted for it again.
+        let (again, same) = f.submitted("exec-1").await;
+        assert_eq!(again, id);
+        assert_eq!(same.as_deref(), Some(session.as_str()));
+        assert_eq!(f.tasks().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn inbound_execution_keys_are_scoped_to_their_controller() {
+        let f = Fixture::new(ApprovalPolicy::Auto).await;
+        // A mirror another controller left on this worker.
+        create(&f.engine, mirror("tsk_other01", "controller-2", "shared")).await;
+        assert!(matches!(
+            f.handle(submit("shared")).await.as_slice(),
+            [Reply::Refused { exec_key, reason }] if exec_key == "shared"
+                && reason == "execution key belongs to a different controller"
+        ));
+        // It is not this controller's to observe or replay.
+        assert!(matches!(
+            f.handle(Request::Sync {
+                active: vec!["shared".into()]
+            })
+            .await
+            .as_slice(),
+            [Reply::State { exec_key, state, worker_task_id: None, reason: None, .. }]
+                if exec_key == "shared" && state == "unknown"
+        ));
+        assert!(matches!(
+            f.handle(Request::Attach {
+                exec_key: "shared".into(),
+                after_seq: 0,
+                challenge: None
+            })
+            .await
+            .as_slice(),
+            [Reply::Gap { exec_key }] if exec_key == "shared"
+        ));
+        // A key this controller does not own is cancelled as far as it is
+        // concerned, and the other controller's mirror is left alone.
+        assert!(matches!(
+            f.handle(Request::Cancel {
+                exec_key: "shared".into()
+            })
+            .await
+            .as_slice(),
+            [Reply::CancelAck { exec_key }] if exec_key == "shared"
+        ));
+        assert_eq!(
+            f.task("tsk_other01").await.unwrap().status,
+            TaskStatus::Todo
+        );
+        assert_eq!(f.tasks().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn inbound_submit_refuses_what_cannot_run_here_without_writing() {
+        let f = Fixture::new(ApprovalPolicy::Auto).await;
+        seed_agent(&f.engine, "disabled-agent", ApprovalPolicy::Auto).await;
+        seed_agent(&f.engine, "remote-agent", ApprovalPolicy::Auto).await;
+        change_agent(&f.engine, "disabled-agent", |agent| {
+            agent.status = AgentStatus::Disabled;
+        })
+        .await;
+        change_agent(&f.engine, "remote-agent", |agent| {
+            agent.remote = Some(RemoteRef {
+                alias: "elsewhere".into(),
+                online: true,
+            });
+        })
+        .await;
+        let refused = "invalid submit or unknown/disabled local agent";
+        for (index, request) in [
+            submit_with("key-0", "missing", "owner", "title", None),
+            submit_with("key-1", "disabled-agent", "owner", "title", None),
+            submit_with("key-2", "remote-agent", "owner", "title", None),
+            submit_with("key-3", "agent@worker", "owner", "title", None),
+            submit_with("key-4", "inbound-agent", "", "title", None),
+            submit_with("key-5", "inbound-agent", "a@b", "title", None),
+            submit_with("key-6", "inbound-agent", "owner", "   ", None),
+            submit_with(
+                "key-7",
+                "inbound-agent",
+                "owner",
+                "title",
+                Some("goal-missing"),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let expected = format!("key-{index}");
+            assert!(
+                matches!(
+                    f.handle(request).await.as_slice(),
+                    [Reply::Refused { exec_key, reason }] if *exec_key == expected && reason == refused
+                ),
+                "case {index}"
+            );
+        }
+        assert!(f.tasks().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn inbound_mirror_of_a_non_auto_agent_waits_for_the_owner() {
+        let f = Fixture::new(ApprovalPolicy::Suggest).await;
+        let (id, _) = f.submitted("held-1").await;
+        assert!(f.task(&id).await.unwrap().awaits_approval());
+        // No child and no execution record: the lifecycle refuses it too.
+        let completion = dispatch(&f.engine, &id, "held").await;
+        assert_eq!(completion.block_kind(), Some("unavailable"));
+        assert_eq!(f.runs(&id).await, 0);
+        // The controller is told why, by the name of the command to run.
+        assert!(matches!(
+            f.updates().await.as_slice(),
+            [Reply::State { state, reason: Some(reason), .. }]
+                if state == "queued"
+                    && reason.starts_with("awaiting approval:")
+                    && reason.contains(&format!("orch task approve {id}"))
+        ));
+    }
+
+    #[tokio::test]
+    async fn inbound_mirror_dispatches_only_while_its_controller_is_admitted() {
+        let f = Fixture::new(ApprovalPolicy::Auto).await;
+        // A mirror waiting on an unfinished dependency: a dispatch that passes
+        // every gate stops there, before any child can exist.
+        let mut unfinished = orch_core::test_support::make_task();
+        unfinished.id = "tsk_unfin01".into();
+        create(&f.engine, unfinished).await;
+        let mut gate = mirror("tsk_gate01", "controller-1", "gate-1");
+        gate.depends_on = vec!["tsk_unfin01".into()];
+        create(&f.engine, gate).await;
+        assert_eq!(
+            dispatch(&f.engine, "tsk_gate01", "admitted")
+                .await
+                .block_kind(),
+            Some("dependency")
+        );
+        let first = f.current();
+        // A revoked session loses eligibility at once.
+        first.admission.revoke();
+        assert_eq!(
+            dispatch(&f.engine, "tsk_gate01", "revoked")
+                .await
+                .block_kind(),
+            Some("remote")
+        );
+        assert!(f.updates_from(&first).await.is_err());
+        // So does a disconnected one, and nothing more of it is served.
+        f.engine.facade.disconnected(&first).await.unwrap();
+        assert_eq!(
+            dispatch(&f.engine, "tsk_gate01", "disconnected")
+                .await
+                .block_kind(),
+            Some("remote")
+        );
+        assert!(f.handle_from(&first, submit("too-late")).await.is_err());
+        // A capability that was never admitted is open, and still refuses.
+        let stranger = controller_id("controller-2");
+        assert!(f.handle_from(&stranger, submit("stranger")).await.is_err());
+        assert_eq!(
+            dispatch(&f.engine, "tsk_gate01", "unadmitted")
+                .await
+                .block_kind(),
+            Some("remote")
+        );
+        assert!(f.tasks().await.len() == 2);
+        // A later session of the same controller regains it.
+        f.reconnect().await;
+        assert_eq!(
+            dispatch(&f.engine, "tsk_gate01", "readmitted")
+                .await
+                .block_kind(),
+            Some("dependency")
+        );
+        // The earlier object has the same identity, and is no longer served.
+        assert!(!first.admission.is_open());
+        assert!(f.handle_from(&first, submit("stale")).await.is_err());
+        assert!(f.updates_from(&first).await.is_err());
+        assert!(f.handle_from(&stranger, submit("stranger")).await.is_err());
+        assert_eq!(f.tasks().await.len(), 2);
+        assert_eq!(f.runs("tsk_gate01").await, 0);
+        // A fresh capability with the admitted identity is open, and is still
+        // not that session.
+        let fresh = controller_id("controller-1");
+        assert!(fresh.admission.is_open());
+        assert!(f.handle_from(&fresh, submit("fresh")).await.is_err());
+        assert_eq!(
+            dispatch(&f.engine, "tsk_gate01", "fresh")
+                .await
+                .block_kind(),
+            Some("dependency")
+        );
+        // Neither it nor the earlier object departs the admitted session: only
+        // the session's own capability does.
+        for stale in [&fresh, &first] {
+            f.engine.facade.disconnected(stale).await.unwrap();
+            assert_eq!(
+                dispatch(&f.engine, "tsk_gate01", "departed")
+                    .await
+                    .block_kind(),
+                Some("dependency")
+            );
+            assert!(f.updates_from(&f.current()).await.is_ok());
+        }
+        assert_eq!(f.tasks().await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn inbound_mirror_runs_natively_and_reports_its_outcome_until_acknowledged() {
+        let f = Fixture::new(ApprovalPolicy::Auto).await;
+        let (id, _) = f.submitted("run-1").await;
+        let completion = dispatch(&f.engine, &id, "run").await;
+        assert!(!completion.failed(), "{completion:?}");
+        assert!(!completion.blocked(), "{completion:?}");
+        assert_eq!(f.engine.lifecycle.drain().await.failed(), 0);
+        assert!(matches!(
+            f.task(&id).await.unwrap().status,
+            TaskStatus::Done | TaskStatus::Review
+        ));
+        // The outcome is delivered until the controller acknowledges it.
+        let (exec_key, outcome) = f.finished().await;
+        assert_eq!(exec_key, "run-1");
+        assert!(
+            matches!(outcome, RemoteOutcome::Succeeded { .. }),
+            "{outcome:?}"
+        );
+        assert!(f.updates().await.is_empty());
+        // A new session of the same controller has not been told, so it is.
+        f.reconnect().await;
+        assert!(matches!(
+            f.updates().await.as_slice(),
+            [Reply::Finished { .. }]
+        ));
+        f.handle(Request::FinishedAck {
+            exec_key: "run-1".into(),
+        })
+        .await;
+        assert!(
+            f.task(&id)
+                .await
+                .unwrap()
+                .labels
+                .iter()
+                .any(|l| l == "remote-finished-ack")
+        );
+        f.reconnect().await;
+        assert!(f.updates().await.is_empty());
+        // The final events are durable and replay from the requested sequence.
+        let replies = f
+            .handle(Request::Attach {
+                exec_key: "run-1".into(),
+                after_seq: 0,
+                challenge: None,
+            })
+            .await;
+        assert!(
+            replies
+                .iter()
+                .any(|reply| matches!(reply, Reply::Event { seq: 1, .. }))
+        );
+        assert!(matches!(replies.last(), Some(Reply::Gap { .. })));
+        // A terminal mirror is cancelled as far as the controller is concerned.
+        assert!(matches!(
+            f.handle(Request::Cancel {
+                exec_key: "run-1".into()
+            })
+            .await
+            .as_slice(),
+            [Reply::CancelAck { .. }]
+        ));
+    }
+
+    #[tokio::test]
+    async fn inbound_sync_cancels_the_mirrors_a_controller_stopped_tracking() {
+        let f = Fixture::new(ApprovalPolicy::Auto).await;
+        let (kept, _) = f.submitted("keep-1").await;
+        let (dropped, _) = f.submitted("drop-1").await;
+        // The reply is one view; the swept mirror's outcome follows it, as it
+        // would on any later tick. A repeated key is answered once.
+        let replies = f
+            .handle(Request::Sync {
+                active: vec!["keep-1".into(), "keep-1".into()],
+            })
+            .await;
+        let [queued, again, finished] = replies.as_slice() else {
+            panic!("{replies:?}")
+        };
+        for reply in [queued, again] {
+            assert!(
+                matches!(reply, Reply::State { exec_key, state, .. } if exec_key == "keep-1" && state == "queued"),
+                "{reply:?}"
+            );
+        }
+        assert!(
+            matches!(
+                finished,
+                Reply::Finished {
+                    exec_key,
+                    outcome: RemoteOutcome::Cancelled { reason },
+                } if exec_key == "drop-1" && reason.starts_with("orphaned remote mirror:")
+            ),
+            "{finished:?}"
+        );
+        assert_eq!(f.task(&kept).await.unwrap().status, TaskStatus::Todo);
+        let cancelled = f.task(&dropped).await.unwrap();
+        assert_eq!(cancelled.status, TaskStatus::Cancelled);
+        assert_eq!(
+            cancelled.feedback.as_deref(),
+            Some(
+                "orphaned remote mirror: controller controller-1 no longer tracks execution drop-1"
+            )
+        );
+        // It was never asked to be acknowledged, so nothing is sent again.
+        assert!(f.updates().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn inbound_cancel_is_acknowledged_once_applied_and_repeats_harmlessly() {
+        let f = Fixture::new(ApprovalPolicy::Auto).await;
+        let (id, _) = f.submitted("cancel-1").await;
+        for key in ["cancel-1", "cancel-1", "never-submitted"] {
+            assert!(matches!(
+                f.handle(Request::Cancel {
+                    exec_key: key.into()
+                })
+                .await
+                .as_slice(),
+                [Reply::CancelAck { exec_key }] if exec_key == key
+            ));
+        }
+        let cancelled = f.task(&id).await.unwrap();
+        assert_eq!(cancelled.status, TaskStatus::Cancelled);
+        assert_eq!(
+            cancelled.feedback.as_deref(),
+            Some("cancelled by controller controller")
+        );
+        let (exec_key, outcome) = f.finished().await;
+        assert_eq!(exec_key, "cancel-1");
+        assert!(matches!(
+            outcome,
+            RemoteOutcome::Cancelled { reason } if reason == "cancelled by controller controller"
+        ));
+    }
+
+    #[tokio::test]
+    async fn inbound_cancel_of_a_finished_mirror_takes_its_ordinary_transition() {
+        let f = Fixture::new(ApprovalPolicy::Auto).await;
+        seed_executed(
+            &f.engine,
+            "inbound-agent",
+            "tsk_done01",
+            "done-1",
+            TaskStatus::Done,
+            RunStatus::Succeeded,
+            None,
+            None,
+        )
+        .await;
+        seed_executed(
+            &f.engine,
+            "stale-agent",
+            "tsk_review1",
+            "review-1",
+            TaskStatus::Review,
+            RunStatus::Succeeded,
+            None,
+            None,
+        )
+        .await;
+        // A terminal mirror is cancelled as far as the controller is concerned,
+        // and is not touched.
+        assert!(matches!(
+            f.handle(Request::Cancel {
+                exec_key: "done-1".into()
+            })
+            .await
+            .as_slice(),
+            [Reply::CancelAck { .. }]
+        ));
+        let done = f.task("tsk_done01").await.unwrap();
+        assert_eq!(done.status, TaskStatus::Done);
+        assert_eq!(done.feedback, None);
+        // One still awaiting the owner's review takes the transition the domain
+        // allows, with the reason on the task.
+        assert!(matches!(
+            f.handle(Request::Cancel {
+                exec_key: "review-1".into()
+            })
+            .await
+            .as_slice(),
+            [Reply::CancelAck { .. }]
+        ));
+        let review = f.task("tsk_review1").await.unwrap();
+        assert_eq!(review.status, TaskStatus::Cancelled);
+        assert_eq!(
+            review.feedback.as_deref(),
+            Some("cancelled by controller controller")
+        );
+        // Neither leaves the controller a key to retry: both outcomes are
+        // delivered once and no acknowledgement is repeated.
+        let replies = f.updates().await;
+        for (exec_key, cancelled) in [("done-1", false), ("review-1", true)] {
+            assert!(
+                replies.iter().any(|reply| matches!(
+                    reply,
+                    Reply::Finished { exec_key: key, outcome }
+                        if key == exec_key
+                            && matches!(outcome, RemoteOutcome::Cancelled { .. }) == cancelled
+                )),
+                "{replies:?}"
+            );
+        }
+        assert!(
+            !replies
+                .iter()
+                .any(|reply| matches!(reply, Reply::CancelAck { .. }))
+        );
+    }
+
+    #[tokio::test]
+    async fn inbound_attach_replays_durable_events_after_the_requested_sequence() {
+        let f = Fixture::new(ApprovalPolicy::Auto).await;
+        seed_executed(
+            &f.engine,
+            "inbound-agent",
+            "tsk_repla01",
+            "replay-1",
+            TaskStatus::Done,
+            RunStatus::Succeeded,
+            None,
+            None,
+        )
+        .await;
+        for (after, expected) in [
+            (0, vec![(1, "line one"), (2, "line two")]),
+            (1, vec![(2, "line two")]),
+            (2, vec![]),
+            (9, vec![]),
+        ] {
+            let replies = f
+                .handle(Request::Attach {
+                    exec_key: "replay-1".into(),
+                    after_seq: after,
+                    challenge: None,
+                })
+                .await;
+            let replayed: Vec<(u64, &str)> = replies
+                .iter()
+                .filter_map(|reply| match reply {
+                    Reply::Event { seq, event, .. } => Some((*seq, event.data.as_str()?)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(replayed, expected, "after {after}");
+            assert!(
+                matches!(replies.last(), Some(Reply::Gap { exec_key }) if exec_key == "replay-1")
+            );
+        }
+        // A finished execution confirms no observation, whatever is offered.
+        let challenge = PeerObservation {
+            session: "worker:obs_aaaaaaaaaobs_bbbbbbbbbobs_cccccccccobs_dddddddddobs_eeeeeeeeobs_ffffffff".into(),
+            nonce: "obs_nonce".into(),
+        };
+        let replies = f
+            .handle(Request::Attach {
+                exec_key: "replay-1".into(),
+                after_seq: 0,
+                challenge: Some(challenge),
+            })
+            .await;
+        // It is told as its outcome, with no state that claims to be finished.
+        assert!(matches!(
+            replies.as_slice(),
+            [
+                _,
+                _,
+                Reply::Gap { .. },
+                Reply::Finished {
+                    exec_key,
+                    outcome: RemoteOutcome::Succeeded { .. },
+                }
+            ] if exec_key == "replay-1"
+        ));
+    }
+
+    #[tokio::test]
+    async fn inbound_terminal_attach_waits_for_the_first_replay_to_drain() {
+        let f = Fixture::new(ApprovalPolicy::Auto).await;
+        let key = "proof-1";
+        let mirror = "tsk_proof01";
+        let session = format!("worker:{}", "s".repeat(32));
+        seed_executed(
+            &f.engine,
+            "inbound-agent",
+            mirror,
+            key,
+            TaskStatus::Done,
+            RunStatus::Succeeded,
+            None,
+            None,
+        )
+        .await;
+        let session_label = format!("remote-session:{session}");
+        change_task(&f.engine, mirror, move |task| {
+            task.labels.push(session_label);
+        })
+        .await;
+        f.engine
+            .facade
+            .set_replay_budget(crate::peer_facade::inbound::ReplayBudget::for_test(
+                1,
+                1 << 20,
+                1 << 20,
+            ));
+        let challenge = PeerObservation {
+            session,
+            nonce: "n".repeat(32),
+        };
+        let attach = |after_seq| Request::Attach {
+            exec_key: key.into(),
+            after_seq,
+            challenge: Some(challenge.clone()),
+        };
+        let first = f.handle(attach(0)).await;
+        assert!(
+            matches!(first.as_slice(), [
+            Reply::Event { seq: 1, .. }, Reply::Gap { .. },
+            Reply::State { state, observation: None, .. }
+        ] if state == "unknown"),
+            "{first:?}"
+        );
+        let second = f.handle(attach(1)).await;
+        assert!(
+            matches!(second.as_slice(), [
+            Reply::Event { seq: 2, .. }, Reply::Gap { .. },
+            Reply::ObservedFinished {
+                observation: echo, worker_task_id, outcome: RemoteOutcome::Succeeded { .. }, ..
+            }
+        ] if echo.session == challenge.session
+            && echo.nonce == challenge.nonce && worker_task_id == mirror),
+            "{second:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn inbound_finished_is_only_ever_told_as_its_outcome() {
+        let f = Fixture::new(ApprovalPolicy::Auto).await;
+        seed_executed(
+            &f.engine,
+            "inbound-agent",
+            "tsk_told01",
+            "told-1",
+            TaskStatus::Done,
+            RunStatus::Succeeded,
+            None,
+            None,
+        )
+        .await;
+        // The listener renders a state as a sync item that has no outcome, and
+        // a controller refuses a finished item without one. So a finished
+        // mirror is told as its outcome, in every kind of answer.
+        let challenge = PeerObservation {
+            session: "worker:obs_nonce".into(),
+            nonce: "obs_nonce".into(),
+        };
+        let sync = f
+            .handle(Request::Sync {
+                active: vec!["told-1".into()],
+            })
+            .await;
+        // A sync says it once: the outcome, and not then again as an update.
+        assert_eq!(
+            sync.iter()
+                .filter(|reply| matches!(reply, Reply::Finished { .. }))
+                .count(),
+            1,
+            "{sync:?}"
+        );
+        let told = [
+            sync,
+            f.updates().await,
+            f.handle(Request::Attach {
+                exec_key: "told-1".into(),
+                after_seq: 0,
+                challenge: Some(challenge),
+            })
+            .await,
+        ]
+        .concat();
+        let bare = told
+            .iter()
+            .filter(|reply| matches!(reply, Reply::State { state, .. } if state == "finished"))
+            .count();
+        assert_eq!(bare, 0, "{told:?}");
+        assert!(
+            told.iter().any(|reply| matches!(
+                reply,
+                Reply::Finished {
+                    exec_key,
+                    outcome: RemoteOutcome::Succeeded { .. }
+                } if exec_key == "told-1"
+            )),
+            "{told:?}"
+        );
+    }
+
+    /// A finished mirror with `count` durable events, each `bytes` of payload.
+    async fn seed_history(engine: &Inactive, key: &str, count: u64, bytes: usize) {
+        let mut task = mirror(&format!("tsk_{key}"), "controller-1", key);
+        task.status = TaskStatus::Done;
+        task.attempts = 1;
+        let mut record = orch_core::test_support::make_run();
+        record.id = format!("run_{key}");
+        record.task_id = task.id.clone();
+        record.agent_id = "history-agent".into();
+        record.status = RunStatus::Succeeded;
+        let run = record.id.clone();
+        let id = task.id.clone();
+        engine
+            .storage
+            .transaction(caller(), Lane::Entities, move |u| {
+                u.create(Entity::Task(Box::new(task)))?;
+                u.create(Entity::Run(Box::new(record)))?;
+                let ClaimOutcome::Granted(held) = u.claim_lease(
+                    &NewLease {
+                        task: id,
+                        agent: "history-agent".into(),
+                        run: run.clone(),
+                    },
+                    now_ms(),
+                )?
+                else {
+                    panic!("synthetic lease")
+                };
+                for first in (1..=count).step_by(100) {
+                    let rows: Vec<_> = (first..=(first + 99).min(count))
+                        .map(|seq| SequencedEvent {
+                            seq,
+                            event: RunEvent {
+                                timestamp: "synthetic".into(),
+                                event_type: RunEventType::AgentOutput,
+                                data: serde_json::json!("x".repeat(bytes)),
+                            },
+                        })
+                        .collect();
+                    u.append_events(&run, &held.lineage, held.epoch, &rows)?;
+                }
+                u.release_lease(&held.task, &held.lineage, held.epoch)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    /// The sequences of one attach's events, after checking it ended with its
+    /// gap and carried nothing else.
+    fn replayed(replies: &[Reply]) -> (Vec<u64>, usize) {
+        assert!(
+            matches!(replies.last(), Some(Reply::Gap { .. })),
+            "{replies:?}"
+        );
+        replies
+            .iter()
+            .filter_map(|reply| match reply {
+                Reply::Event { seq, event, .. } => {
+                    Some((*seq, event.data.as_str().map_or(0, str::len)))
+                }
+                _ => None,
+            })
+            .fold((Vec::new(), 0), |(mut seqs, bytes), (seq, size)| {
+                seqs.push(seq);
+                (seqs, bytes + size)
+            })
+    }
+
+    async fn attach_after(f: &Fixture, key: &str, after_seq: u64) -> Vec<Reply> {
+        f.handle(Request::Attach {
+            exec_key: key.into(),
+            after_seq,
+            challenge: None,
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn inbound_attach_replays_a_long_history_one_budget_at_a_time() {
+        let f = Fixture::new(ApprovalPolicy::Auto).await;
+        seed_history(&f.engine, "history-1", 2_500, 100).await;
+        let mut after = 0;
+        let mut seen = Vec::new();
+        // The reference ring's event count per attach, in order, and then
+        // nothing: each answer ends with its gap and continues from the last
+        // sequence it gave.
+        for expected in [1_000, 1_000, 500] {
+            let (seqs, _) = replayed(&attach_after(&f, "history-1", after).await);
+            assert_eq!(seqs.len(), expected);
+            assert_eq!(seqs.first(), Some(&(after + 1)));
+            assert_eq!(seqs.last(), Some(&(after + expected as u64)));
+            after += expected as u64;
+            seen.extend(seqs);
+        }
+        assert_eq!(seen, (1..=2_500).collect::<Vec<_>>());
+        assert_eq!(
+            attach_after(&f, "history-1", after).await.len(),
+            1,
+            "a gap alone"
+        );
+    }
+
+    #[tokio::test]
+    async fn inbound_attach_replays_a_heavy_history_within_its_byte_budget() {
+        let f = Fixture::new(ApprovalPolicy::Auto).await;
+        seed_history(&f.engine, "heavy-1", 300, 8_192).await;
+        let mut after = 0;
+        let mut attaches = 0;
+        loop {
+            let (seqs, bytes) = replayed(&attach_after(&f, "heavy-1", after).await);
+            let Some(last) = seqs.last() else {
+                break;
+            };
+            // One mebibyte of payload, and the single event that crossed it.
+            assert!(
+                bytes <= 1024 * 1024 + 8_192 + 2,
+                "{bytes} payload bytes in one attach"
+            );
+            assert_eq!(seqs.first(), Some(&(after + 1)));
+            after = *last;
+            attaches += 1;
+        }
+        assert_eq!(after, 300, "the whole history, in order, nothing dropped");
+        assert!(attaches >= 3, "{attaches} attaches");
+    }
+
+    /// The state a challenged `Attach` answers for this controller's
+    /// execution `key`, without its gap and events.
+    async fn state_of(f: &Fixture, key: &str, offered: &str) -> Reply {
+        let challenge = PeerObservation {
+            session: offered.into(),
+            nonce: "obs_nonce".into(),
+        };
+        let replies = f
+            .handle(Request::Attach {
+                exec_key: key.into(),
+                after_seq: 0,
+                challenge: Some(challenge),
+            })
+            .await;
+        replies
+            .into_iter()
+            .rfind(|reply| !matches!(reply, Reply::Gap { .. } | Reply::Event { .. }))
+            .expect("a challenged attach answers with the execution's state")
+    }
+
+    /// A running execution the lifecycle does not supervise: running, and
+    /// observed by nobody.
+    fn unobserved(reply: &Reply) -> bool {
+        matches!(
+            reply,
+            Reply::State {
+                state,
+                observation: None,
+                ..
+            } if state == "running"
+        )
+    }
+
+    /// Whether a challenged `Attach` offering `offered` confirmed live
+    /// supervision of this controller's execution `key`.
+    async fn observed(f: &Fixture, key: &str, offered: &str) -> bool {
+        matches!(
+            state_of(f, key, offered).await,
+            Reply::State {
+                state,
+                observation: Some(_),
+                ..
+            } if state == "running"
+        )
+    }
+
+    #[tokio::test]
+    async fn inbound_prior_lease_and_session_never_confirm_supervision() {
+        let (root, data) = Fixture::project();
+        // What a previous daemon left behind: a running mirror with its run,
+        // the authority session on the task and a lease that has not expired,
+        // all written before this owner exists. No child is launched.
+        let session = "prior-worker:obs_aaaaaaaaaobs_bbbbbbbbbobs_cccccccccobs_dddddddddobs_eeeeeeeeobs_ffffffff";
+        {
+            let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+            let mut task = mirror("tsk_prior01", "controller-1", "prior-1");
+            task.status = TaskStatus::InProgress;
+            task.attempts = 1;
+            task.labels.push(format!("remote-session:{session}"));
+            let mut record = orch_core::test_support::make_run();
+            record.id = "run_prior-1".into();
+            record.task_id = "tsk_prior01".into();
+            record.agent_id = "prior-agent".into();
+            record.status = RunStatus::Running;
+            let now = now_ms();
+            storage
+                .transaction(caller(), Lane::Entities, move |u| {
+                    u.create(Entity::Task(Box::new(task)))?;
+                    u.create(Entity::Run(Box::new(record)))?;
+                    assert!(matches!(
+                        u.claim_lease(
+                            &NewLease {
+                                task: "tsk_prior01".into(),
+                                agent: "prior-agent".into(),
+                                run: "run_prior-1".into(),
+                            },
+                            now,
+                        )?,
+                        ClaimOutcome::Granted(_)
+                    ));
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        }
+        let f = Fixture::over(root, data, ApprovalPolicy::Auto).await;
+        // The rows still read as a live execution. That is all they are.
+        assert!(unobserved(&state_of(&f, "prior-1", session).await));
+        assert!(!observed(&f, "prior-1", session).await);
+    }
+
+    #[tokio::test]
+    async fn inbound_observation_needs_the_supervision_this_lifecycle_holds() {
+        let f = Fixture::new(ApprovalPolicy::Auto).await;
+        let session = "controller-worker:obs_aaaaaaaaaobs_bbbbbbbbbobs_cccccccccobs_dddddddddobs_eeeeeeeeobs_ffffffff";
+        // Stored rows with no child behind them: an unexpired lease with the
+        // session on the task, and an expired one.
+        seed_executed(
+            &f.engine,
+            "live-agent",
+            "tsk_live01",
+            "live-1",
+            TaskStatus::InProgress,
+            RunStatus::Running,
+            Some(session),
+            Some(now_ms()),
+        )
+        .await;
+        seed_executed(
+            &f.engine,
+            "stale-agent",
+            "tsk_stale1",
+            "stale-1",
+            TaskStatus::InProgress,
+            RunStatus::Running,
+            Some(session),
+            Some(now_ms() - 86_400_000),
+        )
+        .await;
+        for key in ["live-1", "stale-1"] {
+            assert!(
+                unobserved(&state_of(&f, key, session).await),
+                "{key}: a lease and a session label are rows, not a child"
+            );
+        }
+        // The real thing, through the lifecycle's own dispatch: a mirror whose
+        // child this lifecycle launches and supervises.
+        change_agent(&f.engine, "inbound-agent", |agent| {
+            agent.config.command = Some("printf inbound-output; exec /bin/sleep 30".into());
+        })
+        .await;
+        let (id, execution) = f.submitted("own-1").await;
+        let execution = execution.expect("execution authority was negotiated");
+        assert!(
+            !observed(&f, "own-1", &execution).await,
+            "queued: nothing is supervised"
+        );
+        let job = f
+            .engine
+            .lifecycle
+            .dispatch(crate::orchestrator::lifecycle_v2::assembly::Request {
+                task: id.clone(),
+                agent: "inbound-agent".into(),
+                key: "synthetic-inbound-own".into(),
+                explicit: false,
+            })
+            .await
+            .unwrap();
+        // While the child is live, the supervision this lifecycle holds is
+        // what confirms the observation.
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !observed(&f, "own-1", &execution).await {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the dispatched mirror is supervised while its child is live");
+        // A saved string from another session proves nothing, even now.
+        assert!(
+            !observed(
+                &f,
+                "own-1",
+                "controller-worker:someone_elses_nonce_0000000000000000000000"
+            )
+            .await
+        );
+        // A later run record on the same task is not the child being
+        // supervised, even while that child is live.
+        let mut decoy = orch_core::test_support::make_run();
+        decoy.id = "run_decoy01".into();
+        decoy.task_id = id.clone();
+        decoy.agent_id = "inbound-agent".into();
+        decoy.attempt = 2;
+        decoy.status = RunStatus::Running;
+        f.engine
+            .storage
+            .transaction(caller(), Lane::Entities, move |u| {
+                u.create(Entity::Run(Box::new(decoy)))?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert!(
+            !observed(&f, "own-1", &execution).await,
+            "the task's latest run is not the supervised child"
+        );
+        f.engine
+            .storage
+            .transaction(caller(), Lane::Entities, move |u| {
+                let row = u.get(EntityKind::Run, "run_decoy01")?.unwrap();
+                u.delete(EntityKind::Run, "run_decoy01", row.revision)
+            })
+            .await
+            .unwrap();
+        assert!(
+            observed(&f, "own-1", &execution).await,
+            "and the live child is again"
+        );
+        // A cancel asked of the lifecycle ends the custody before the reaper
+        // runs: the lease is still there and the child still alive.
+        assert!(f.engine.lifecycle.cancel(&id).await);
+        assert!(unobserved(&state_of(&f, "own-1", &execution).await));
+        let completion = job.wait().await.unwrap();
+        assert!(!completion.failed(), "{completion:?}");
+        assert_eq!(f.engine.lifecycle.drain().await.failed(), 0);
+        // The reaped child cannot confirm liveness. The settled mirror can
+        // answer a challenge for its exact execution session.
+        assert!(!observed(&f, "own-1", &execution).await);
+        assert!(matches!(
+            state_of(&f, "own-1", &execution).await,
+            Reply::ObservedFinished {
+                observation,
+                worker_task_id,
+                outcome: RemoteOutcome::Cancelled { .. },
+                ..
+            } if observation.session == execution && worker_task_id == id
+        ));
+        assert!(matches!(
+            state_of(&f, "own-1", session).await,
+            Reply::Finished {
+                outcome: RemoteOutcome::Cancelled { .. },
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn inbound_shutdown_stops_admission_and_leaves_every_mirror_as_it_was() {
+        let f = Fixture::new(ApprovalPolicy::Auto).await;
+        let (id, _) = f.submitted("kept-1").await;
+        // The trait's phase, not the facade's message drain.
+        PeerWorker::shutdown(f.engine.facade.as_ref())
+            .await
+            .unwrap();
+        PeerWorker::shutdown(f.engine.facade.as_ref())
+            .await
+            .unwrap();
+        let session = f.current();
+        assert!(f.engine.facade.connected(&controller()).await.is_err());
+        assert!(f.handle_from(&session, submit("too-late")).await.is_err());
+        assert!(f.updates_from(&session).await.is_err());
+        assert_eq!(
+            dispatch(&f.engine, &id, "stopped").await.block_kind(),
+            Some("remote")
+        );
+        let kept = f.task(&id).await.unwrap();
+        assert_eq!(kept.status, TaskStatus::Todo);
+        assert!(kept.labels.iter().all(|l| l != "remote-finished-ack"));
+    }
+
+    #[tokio::test]
+    async fn dropping_the_owner_releases_its_data_lock() {
+        let f = Fixture::new(ApprovalPolicy::Auto).await;
+        f.submitted("unreleased-1").await;
+        // The project directory outlives the owner, as it does for a daemon.
+        let Fixture {
+            _root: root,
+            engine,
+            current,
+        } = f;
+        let path = root.path().join("data");
+        // The lifecycle must not keep the inbound owner alive. If it did,
+        // neither would ever be released, and with them the data lock.
+        drop((engine, current));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Ok(data) = DataDir::acquire(&path, &super::tests::holder()) {
+                    break data;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("dropping the owner must release its data lock");
+    }
+
+    #[tokio::test]
+    async fn inbound_shutdown_drains_a_retained_transport_cleanup_and_reports_it_again() {
+        let f = Fixture::new(ApprovalPolicy::Auto).await;
+        let failure = Error::other("the listener ended with a failure");
+        let retained = Arc::new(PeerWorkerCleanup::new(tokio::spawn(async move {
+            vec![PeerWorkerCleanupFailure::Operation(failure)]
+        })));
+        f.engine.facade.retain_transport(retained);
+        // The owner's shutdown drains what it retained, without a transport.
+        assert_eq!(f.engine.shutdown().await.failed(), 1);
+        // A repeated shutdown reports the same typed failure.
+        assert_eq!(f.engine.shutdown().await.failed(), 1);
+    }
+
+    async fn change_task(
+        engine: &Inactive,
+        id: &str,
+        change: impl FnOnce(&mut Task) + Send + 'static,
+    ) {
+        let id = id.to_owned();
+        engine
+            .storage
+            .transaction(caller(), Lane::Entities, move |u| {
+                let row = u.get(EntityKind::Task, &id)?.unwrap();
+                let Entity::Task(mut task) = row.entity else {
+                    unreachable!()
+                };
+                change(&mut task);
+                u.update(Entity::Task(task), row.revision)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    /// Whether the controller durably acknowledged the mirror's outcome.
+    fn acknowledged(task: &Task) -> bool {
+        task.labels.iter().any(|l| l == "remote-finished-ack")
+    }
+
+    /// The execution keys a list of replies tells as finished.
+    fn finished_keys(replies: &[Reply]) -> Vec<String> {
+        replies
+            .iter()
+            .filter_map(|reply| match reply {
+                Reply::Finished { exec_key, .. } => Some(exec_key.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The execution keys a list of replies tells a bare state for.
+    fn stated_keys(replies: &[Reply]) -> Vec<String> {
+        replies
+            .iter()
+            .filter_map(|reply| match reply {
+                Reply::State { exec_key, .. } => Some(exec_key.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn inbound_acknowledges_a_settled_outcome_with_or_without_a_run_and_nothing_unsettled() {
+        let f = Fixture::new(ApprovalPolicy::Auto).await;
+        // Cancelled before it was ever dispatched: settled, and no run exists.
+        let (cancelled, _) = f.submitted("cancel-1").await;
+        f.handle(Request::Cancel {
+            exec_key: "cancel-1".into(),
+        })
+        .await;
+        assert_eq!(f.runs(&cancelled).await, 0);
+        // Failed before an execution record was created: settled, no run.
+        let mut failed = mirror("tsk_fail01", "controller-1", "failed-1");
+        failed.status = TaskStatus::Failed;
+        create(&f.engine, failed).await;
+        // Still held by a lease, and awaiting a review result: not settled.
+        seed_executed(
+            &f.engine,
+            "held-agent",
+            "tsk_held01",
+            "held-1",
+            TaskStatus::InProgress,
+            RunStatus::Running,
+            None,
+            Some(now_ms()),
+        )
+        .await;
+        seed_executed(
+            &f.engine,
+            "pending-agent",
+            "tsk_pend01",
+            "pending-1",
+            TaskStatus::Review,
+            RunStatus::Succeeded,
+            None,
+            None,
+        )
+        .await;
+        change_task(&f.engine, "tsk_pend01", |task| {
+            task.review_criteria = Some(vec![ReviewCriterion::TestPass]);
+            task.review_results = Some(vec![]);
+        })
+        .await;
+        // Exactly what the reference worker acknowledges: an outcome it was told.
+        let replies = f.updates().await;
+        let mut settled = finished_keys(&replies);
+        settled.sort();
+        assert_eq!(settled, ["cancel-1", "failed-1"]);
+        assert!(replies.iter().any(|reply| matches!(
+            reply,
+            Reply::Finished { exec_key, outcome: RemoteOutcome::Cancelled { .. } } if exec_key == "cancel-1"
+        )));
+        assert!(replies.iter().any(|reply| matches!(
+            reply,
+            Reply::Finished { exec_key, outcome: RemoteOutcome::Failed { error, .. } }
+                if exec_key == "failed-1"
+                    && error.as_str() == "Worker task failed before an execution record was created"
+        )));
+        let mut unsettled = stated_keys(&replies);
+        unsettled.sort();
+        assert_eq!(unsettled, ["held-1", "pending-1"]);
+        for key in [
+            "cancel-1",
+            "failed-1",
+            "held-1",
+            "pending-1",
+            "never-submitted",
+        ] {
+            f.handle(Request::FinishedAck {
+                exec_key: key.into(),
+            })
+            .await;
+        }
+        // Only the two settled outcomes are recorded, durably.
+        assert!(acknowledged(&f.task(&cancelled).await.unwrap()));
+        assert!(acknowledged(&f.task("tsk_fail01").await.unwrap()));
+        assert!(!acknowledged(&f.task("tsk_held01").await.unwrap()));
+        assert!(!acknowledged(&f.task("tsk_pend01").await.unwrap()));
+        // A new session of the same controller is not told the two settled
+        // outcomes again, and is still told the two unsettled ones.
+        f.reconnect().await;
+        let replies = f.updates().await;
+        assert!(finished_keys(&replies).is_empty(), "{replies:?}");
+        let mut unsettled = stated_keys(&replies);
+        unsettled.sort();
+        assert_eq!(unsettled, ["held-1", "pending-1"]);
+    }
+
+    /// A retained cleanup that fails with `message` once the test releases it.
+    fn retained_cleanup(
+        message: &'static str,
+    ) -> (
+        Arc<PeerWorkerCleanup>,
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    ) {
+        let (release, receive) = tokio::sync::oneshot::channel();
+        let (done, completed) = tokio::sync::oneshot::channel();
+        (
+            Arc::new(PeerWorkerCleanup::new(tokio::spawn(async move {
+                receive.await.unwrap();
+                let _ = done.send(());
+                vec![PeerWorkerCleanupFailure::Operation(Error::other(message))]
+            }))),
+            release,
+            completed,
+        )
+    }
+
+    #[tokio::test]
+    async fn inbound_shutdown_keeps_cleanup_custody_through_cancellation() {
+        let f = Fixture::new(ApprovalPolicy::Auto).await;
+        // An early cleanup fails at once; a later one waits for the test.
+        let (early_done, early) = tokio::sync::oneshot::channel();
+        f.engine
+            .facade
+            .retain_transport(Arc::new(PeerWorkerCleanup::new(tokio::spawn(async move {
+                let _ = early_done.send(());
+                vec![PeerWorkerCleanupFailure::Operation(Error::other(
+                    "the early failure",
+                ))]
+            }))));
+        let (later, release, completed) = retained_cleanup("the later failure");
+        f.engine.facade.retain_transport(later);
+        // The first shutdown is cancelled midway, once the early cleanup has
+        // been accounted and while the later one still runs.
+        let cancelled = tokio::time::timeout(std::time::Duration::from_millis(30), async {
+            let shutdown = f.engine.shutdown();
+            tokio::pin!(shutdown);
+            tokio::select! {
+                biased;
+                _ = &mut shutdown => panic!("the later cleanup has not run"),
+                _ = early => {}
+            }
+            std::future::pending::<()>().await;
+            unreachable!("the timeout drops this, and with it the shutdown")
+        })
+        .await;
+        assert!(cancelled.is_err());
+        release.send(()).unwrap();
+        completed.await.unwrap();
+        // Nothing left with it: a later shutdown accounts both, once each, and
+        // says so again.
+        assert_eq!(f.engine.shutdown().await.failed(), 2);
+        assert_eq!(f.engine.shutdown().await.failed(), 2);
+    }
+
+    #[tokio::test]
+    async fn inbound_concurrent_shutdowns_wait_for_the_same_cleanup() {
+        let f = Fixture::new(ApprovalPolicy::Auto).await;
+        let (retained, release, completed) = retained_cleanup("the only failure");
+        f.engine.facade.retain_transport(retained);
+        let first = f.engine.shutdown();
+        tokio::pin!(first);
+        tokio::select! {
+            biased;
+            _ = &mut first => panic!("a shutdown must await the retained cleanup"),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(30)) => {}
+        }
+        // A second shutdown does not answer before the first one's cleanup
+        // completes, and takes no share of it.
+        let second = f.engine.shutdown();
+        tokio::pin!(second);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(30), &mut second)
+                .await
+                .is_err(),
+            "a concurrent shutdown answered early"
+        );
+        release.send(()).unwrap();
+        completed.await.unwrap();
+        // Every waiter observes the completion and the same single failure.
+        assert_eq!(first.await.failed(), 1);
+        assert_eq!(second.await.failed(), 1);
+        assert_eq!(f.engine.shutdown().await.failed(), 1);
+    }
+
+    #[tokio::test]
+    async fn inbound_fresh_capability_with_the_admitted_identity_writes_nothing() {
+        let f = Fixture::new(ApprovalPolicy::Auto).await;
+        // The admitted session is one object with its own capability. Another
+        // object of the same identity, with a capability that never was
+        // admitted, is open and is still not that session.
+        let stranger = controller_id("controller-1");
+        assert!(stranger.admission.is_open());
+        let result = f.handle_from(&stranger, submit("never-connected")).await;
+        assert!(
+            result.is_err(),
+            "never-connected capability wrote a mirror: {result:?}"
+        );
+        assert!(f.updates_from(&stranger).await.is_err());
+        assert!(f.tasks().await.is_empty());
+        // Revoking the stranger's capability changes nothing for the admitted
+        // session, which is served as before.
+        stranger.admission.revoke();
+        assert!(matches!(
+            f.handle(submit("kept-1")).await.as_slice(),
+            [Reply::Submitted { .. }]
+        ));
+        assert_eq!(f.tasks().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn inbound_report_cache_is_bounded_through_churn() {
+        let f = Fixture::new(ApprovalPolicy::Auto).await;
+        // More mirrors than the owner retains reports for, written as one
+        // transaction, as a controller's own submissions would accumulate.
+        let churn = REPORT_BOUND + 64;
+        let key = |index: usize| format!("churn-{index:05}");
+        f.engine
+            .storage
+            .transaction(caller(), Lane::Entities, move |u| {
+                for index in 0..churn {
+                    u.create(Entity::Task(Box::new(mirror(
+                        &format!("tsk_churn{index:05}"),
+                        "controller-1",
+                        &key(index),
+                    ))))?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        // Every mirror is told once; the bound holds while it happens.
+        let first = f.updates().await;
+        assert_eq!(stated_keys(&first).len(), churn);
+        assert_eq!(f.engine.facade.reports_retained(), REPORT_BOUND);
+        // The reports beyond the bound made way, so exactly those keys are
+        // told again on the next tick, and a different group the tick after.
+        let second = f.updates().await;
+        assert_eq!(second.len(), churn - REPORT_BOUND);
+        let again = stated_keys(&second);
+        assert!(again.iter().all(|key| stated_keys(&first).contains(key)));
+        assert_eq!(f.engine.facade.reports_retained(), REPORT_BOUND);
+        let third = stated_keys(&f.updates().await);
+        assert_eq!(third.len(), churn - REPORT_BOUND);
+        assert!(third.iter().all(|key| !again.contains(key)));
+        // A sync that still tracks every mirror starts the cache again from
+        // its own answer and those mirrors: it neither grows nor forgets what
+        // is suppressed.
+        let replies = f
+            .handle(Request::Sync {
+                active: (0..churn).map(&key).collect(),
+            })
+            .await;
+        assert!(replies.iter().any(|reply| matches!(
+            reply,
+            Reply::State { exec_key, state, .. } if exec_key == &key(0) && state == "queued"
+        )));
+        assert_eq!(f.engine.facade.reports_retained(), REPORT_BOUND);
+        assert_eq!(stated_keys(&f.updates().await).len(), churn - REPORT_BOUND);
+    }
+
+    #[tokio::test]
+    async fn inbound_acknowledged_and_gone_mirrors_keep_no_report() {
+        let f = Fixture::new(ApprovalPolicy::Auto).await;
+        let (cancelled, _) = f.submitted("cancel-1").await;
+        f.submitted("keep-1").await;
+        let (gone, _) = f.submitted("gone-1").await;
+        assert_eq!(stated_keys(&f.updates().await).len(), 3);
+        assert_eq!(f.engine.facade.reports_retained(), 3);
+        // An acknowledged outcome needs no report left to suppress.
+        f.handle(Request::Cancel {
+            exec_key: "cancel-1".into(),
+        })
+        .await;
+        assert_eq!(finished_keys(&f.updates().await), ["cancel-1"]);
+        assert!(!acknowledged(&f.task(&cancelled).await.unwrap()));
+        assert_eq!(f.engine.facade.reports_retained(), 3);
+        f.handle(Request::FinishedAck {
+            exec_key: "cancel-1".into(),
+        })
+        .await;
+        assert_eq!(f.engine.facade.reports_retained(), 2);
+        // A mirror deleted behind the owner is forgotten by the next tick,
+        // which keeps the mirrors still live and nothing else.
+        f.engine
+            .storage
+            .transaction(caller(), Lane::Entities, move |u| {
+                let row = u.get(EntityKind::Task, &gone)?.unwrap();
+                u.delete(EntityKind::Task, &gone, row.revision)
+            })
+            .await
+            .unwrap();
+        assert_eq!(f.engine.facade.reports_retained(), 2);
+        assert!(f.updates().await.is_empty());
+        assert_eq!(f.engine.facade.reports_retained(), 1);
+        // A sync ends with the same update, so it forgets a deleted mirror
+        // without a tick of its own.
+        let (late, _) = f.submitted("late-1").await;
+        assert_eq!(stated_keys(&f.updates().await), ["late-1"]);
+        assert_eq!(f.engine.facade.reports_retained(), 2);
+        f.engine
+            .storage
+            .transaction(caller(), Lane::Entities, move |u| {
+                let row = u.get(EntityKind::Task, &late)?.unwrap();
+                u.delete(EntityKind::Task, &late, row.revision)
+            })
+            .await
+            .unwrap();
+        f.handle(Request::Sync {
+            active: vec!["keep-1".into(), "missing-1".into()],
+        })
+        .await;
+        assert_eq!(f.engine.facade.reports_retained(), 1);
+        assert!(f.updates().await.is_empty());
+    }
+
+    /// The reference worker's behaviour the owner keeps: the controller's
+    /// typed review criteria are carried on its mirror, the local approval
+    /// policy still governs whether that mirror runs, and a local
+    /// `Review` -> `Cancelled` transition after an acknowledged outcome
+    /// stands, with a later sync deriving the changed outcome. Whether an
+    /// acknowledged protocol result should instead be frozen is the owner's
+    /// decision (E117); nothing here changes the reference behaviour.
+    #[tokio::test]
+    async fn inbound_mirror_carries_the_controllers_criteria_under_local_authority() {
+        let criteria = vec![ReviewCriterion::TestPass, ReviewCriterion::Lint];
+        let delegated = Request::Submit {
+            exec_key: "criteria-1".into(),
+            agent_id: "inbound-agent".into(),
+            from: "owner".into(),
+            prompt: "do the thing".into(),
+            title: "Delegated".into(),
+            priority: 2,
+            review_criteria: criteria.clone(),
+            goal_id: None,
+            execution_authority: false,
+        };
+        // On an agent that needs approval, the criteria are carried and the
+        // mirror still waits for this instance's owner.
+        let held = Fixture::new(ApprovalPolicy::Suggest).await;
+        let (id, _) = match held.handle(delegated.clone()).await.as_slice() {
+            [Reply::Submitted { worker_task_id, .. }] => (worker_task_id.clone(), ()),
+            replies => panic!("{replies:?}"),
+        };
+        let mirror = held.task(&id).await.unwrap();
+        assert_eq!(mirror.review_criteria, Some(criteria.clone()));
+        assert!(mirror.awaits_approval());
+        assert_eq!(held.runs(&id).await, 0);
+        // On an auto agent they are carried the same way.
+        let f = Fixture::new(ApprovalPolicy::Auto).await;
+        let (id, _) = match f.handle(delegated).await.as_slice() {
+            [Reply::Submitted { worker_task_id, .. }] => (worker_task_id.clone(), ()),
+            replies => panic!("{replies:?}"),
+        };
+        assert_eq!(f.task(&id).await.unwrap().review_criteria, Some(criteria));
+        // An acknowledged outcome is acknowledged; a later local cancel of a
+        // mirror awaiting review takes the domain's transition, as the
+        // reference's non-strict cancel does, and no update reports it.
+        seed_executed(
+            &f.engine,
+            "reviewed-agent",
+            "tsk_rev01",
+            "acked-1",
+            TaskStatus::Review,
+            RunStatus::Succeeded,
+            None,
+            None,
+        )
+        .await;
+        let replies = f.updates().await;
+        assert_eq!(finished_keys(&replies), ["acked-1"]);
+        f.handle(Request::FinishedAck {
+            exec_key: "acked-1".into(),
+        })
+        .await;
+        assert!(matches!(
+            f.handle(Request::Cancel {
+                exec_key: "acked-1".into()
+            })
+            .await
+            .as_slice(),
+            [Reply::CancelAck { .. }]
+        ));
+        let review = f.task("tsk_rev01").await.unwrap();
+        assert_eq!(review.status, TaskStatus::Cancelled);
+        assert_eq!(
+            review.feedback.as_deref(),
+            Some("cancelled by controller controller")
+        );
+        assert!(acknowledged(&review));
+        assert!(f.updates().await.is_empty());
+        // A later sync derives what the mirror is now, as the reference does.
+        let replies = f
+            .handle(Request::Sync {
+                active: vec!["criteria-1".into(), "acked-1".into()],
+            })
+            .await;
+        assert!(replies.iter().any(|reply| matches!(
+            reply,
+            Reply::Finished {
+                exec_key,
+                outcome: RemoteOutcome::Cancelled { reason }
+            } if exec_key == "acked-1" && reason.as_str() == "cancelled by controller controller"
+        )));
+        assert_eq!(finished_keys(&replies), ["acked-1"]);
+    }
+
+    /// One fixed check: the command a criterion is, and its arguments.
+    fn check(criterion: ReviewCriterion) -> (&'static str, &'static [&'static str]) {
+        match criterion {
+            ReviewCriterion::TestPass => ("npm", &["test"]),
+            ReviewCriterion::Typecheck => ("npx", &["tsc", "--noEmit"]),
+            ReviewCriterion::Lint => ("npm", &["run", "lint"]),
+        }
+    }
+
+    /// A check as its command asks for it.
+    fn check_text(criterion: ReviewCriterion) -> String {
+        let (command, args) = check(criterion);
+        std::iter::once(command)
+            .chain(args.iter().copied())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// A check's result as the fake checks give it. A failed check's output
+    /// also ends with the shell adapter's exit error, where the reference
+    /// worker keeps the child's own text alone.
+    fn result(criterion: ReviewCriterion, passed: bool) -> ReviewResult {
+        let mut output = format!(
+            "fake {} {}",
+            check_text(criterion),
+            if passed { "ok" } else { "failed" }
+        );
+        if !passed {
+            output.push_str("\nShell command exited with code 1");
+        }
+        ReviewResult {
+            criterion,
+            passed,
+            output,
+        }
+    }
+
+    /// The outcome a controller is told, reduced to what the criteria decide.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum Told {
+        Succeeded(Option<Vec<ReviewResult>>),
+        ReviewFailed(Vec<ReviewResult>),
+        Other(String),
+    }
+
+    fn told(outcome: &RemoteOutcome) -> Told {
+        match outcome {
+            RemoteOutcome::Succeeded { review_results, .. } => {
+                Told::Succeeded(review_results.clone())
+            }
+            RemoteOutcome::ReviewFailed { review_results, .. } => {
+                Told::ReviewFailed(review_results.clone())
+            }
+            other => Told::Other(format!("{other:?}")),
+        }
+    }
+
+    /// What the owner did with one controller-selected list, from the submit
+    /// to the outcome. The same record as the reference worker's tests.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct Observed {
+        /// The criteria the mirror carries, in the order they were sent.
+        carried: Option<Vec<ReviewCriterion>>,
+        /// Whether the mirror waited for the owner's approval before it ran.
+        held: bool,
+        /// Agent runs and checks while it waited.
+        while_held: (usize, usize),
+        /// Agent runs of the mirror once it may run.
+        launches: usize,
+        /// The checks that ran, as their text and whether each ran in the
+        /// owner's own project.
+        checks: Vec<(String, bool)>,
+        /// How the mirror completed.
+        status: TaskStatus,
+        /// The results kept on the mirror.
+        review_results: Option<Vec<ReviewResult>>,
+        /// The outcome the controller is told.
+        told: Told,
+    }
+
+    impl Observed {
+        /// A mirror that ran `checks` for `criteria` in the owner's project,
+        /// all passed, and completed.
+        fn ran(list: &[ReviewCriterion], checks: &[&str], criteria: &[ReviewCriterion]) -> Self {
+            let results = criteria
+                .iter()
+                .map(|criterion| result(*criterion, true))
+                .collect::<Vec<_>>();
+            let kept = (!results.is_empty()).then(|| results.clone());
+            Self {
+                carried: Some(list.to_vec()),
+                held: false,
+                while_held: (0, 0),
+                launches: 1,
+                checks: checks
+                    .iter()
+                    .map(|text| ((*text).to_owned(), true))
+                    .collect(),
+                status: TaskStatus::Done,
+                review_results: kept.clone(),
+                told: Told::Succeeded(kept),
+            }
+        }
+
+        /// The same row, held until the owner approves it and completing in
+        /// `status`.
+        fn row(&self, held: bool, status: TaskStatus) -> Self {
+            Self {
+                held,
+                status,
+                ..self.clone()
+            }
+        }
+    }
+
+    /// Fake `npm` and `npx` in the project, which is first on the children's
+    /// PATH. Each appends its arguments and working directory to the
+    /// project's `criteria-calls.log`, then prints a marker and fails when its
+    /// command and arguments match the project's `criteria-fail` pattern. The
+    /// host's own `npm` and `npx` are behind them on that PATH and are never
+    /// reached.
+    fn fake_checks(root: &std::path::Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let log = root.join("criteria-calls.log").display().to_string();
+        let fail = root.join("criteria-fail").display().to_string();
+        for name in ["npm", "npx"] {
+            let script = format!(
+                "#!/bin/sh\n\
+                 printf '%s %s | %s\\n' {name} \"$*\" \"$(/bin/pwd)\" >> \"{log}\"\n\
+                 fail=$(/bin/cat \"{fail}\" 2>/dev/null)\n\
+                 case \"{name} $*\" in $fail) printf 'fake {name} %s failed\\n' \"$*\" >&2; exit 1;; esac\n\
+                 printf 'fake {name} %s ok\\n' \"$*\"\n",
+            );
+            let path = root.join(name);
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+
+    /// The checks the fakes ran, as their text and whether each ran in the
+    /// project.
+    fn checks_ran(project: &std::path::Path) -> Vec<(String, bool)> {
+        std::fs::read_to_string(project.join("criteria-calls.log"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| {
+                let (text, directory) = line.split_once(" | ").expect("a logged check");
+                (text.to_owned(), std::path::Path::new(directory) == project)
+            })
+            .collect()
+    }
+
+    /// A controller's submission, with its own review criteria.
+    fn delegated(key: &str, criteria: &[ReviewCriterion]) -> Request {
+        Request::Submit {
+            exec_key: key.into(),
+            agent_id: "inbound-agent".into(),
+            from: "owner".into(),
+            prompt: "do the thing".into(),
+            title: "Delegated".into(),
+            priority: 2,
+            review_criteria: criteria.to_vec(),
+            goal_id: None,
+            execution_authority: true,
+        }
+    }
+
+    /// The project's pre-approval policy, as only its owner sets it.
+    async fn set_preapproval(engine: &Inactive, on: bool) {
+        engine
+            .storage
+            .transaction(caller(), Lane::Entities, move |u| {
+                let entry = orch_core::store::ConfigEntry {
+                    key: "preapproval".into(),
+                    value: on.to_string(),
+                };
+                match u.get(EntityKind::Config, "preapproval")? {
+                    Some(row) => {
+                        u.update(Entity::Config(entry), row.revision)?;
+                    }
+                    None => {
+                        u.create(Entity::Config(entry))?;
+                    }
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    /// E117 item 1, one row: the controller's `list`, with `failing` the check
+    /// that fails, submitted to an agent under `policy` in a project whose
+    /// pre-approval is `preapproval`. A mirror held for approval is approved,
+    /// as `orch task approve` changes it, once what it did while held is
+    /// recorded.
+    async fn observe_list(
+        list: &[ReviewCriterion],
+        failing: Option<ReviewCriterion>,
+        policy: ApprovalPolicy,
+        preapproval: bool,
+    ) -> Observed {
+        let (root, data) = Fixture::project();
+        fake_checks(root.path());
+        // Fail closed before any dispatch: a missing fake would let a check
+        // reach the host's own npm or npx.
+        for name in ["npm", "npx"] {
+            assert!(
+                root.path().join(name).is_file(),
+                "the fake {name} is not in the project"
+            );
+        }
+        if let Some(failing) = failing {
+            std::fs::write(root.path().join("criteria-fail"), check_text(failing)).unwrap();
+        }
+        let project = root.path().canonicalize().unwrap();
+        let f = Fixture::over(root, data, policy).await;
+        set_preapproval(&f.engine, preapproval).await;
+        let (id, _) = match f.handle(delegated("criteria-1", list)).await.as_slice() {
+            [Reply::Submitted { worker_task_id, .. }] => (worker_task_id.clone(), ()),
+            replies => panic!("{replies:?}"),
+        };
+        let submitted = f.task(&id).await.unwrap();
+        let carried = submitted.review_criteria.clone();
+        let held = submitted.awaits_approval();
+        let mut while_held = (0, 0);
+        if held {
+            // Security F4: a controller's criteria do not exempt a suggest or
+            // manual agent from the owner's approval. Nothing launches.
+            assert_eq!(
+                dispatch(&f.engine, &id, "held").await.block_kind(),
+                Some("unavailable")
+            );
+            assert_eq!(f.task(&id).await.unwrap().status, TaskStatus::Todo);
+            let reason = format!(
+                "{} run `orch task approve {id}` on this worker",
+                orch_domain::AWAITING_APPROVAL_REASON
+            );
+            assert!(matches!(
+                f.updates().await.as_slice(),
+                [Reply::State { state, reason: told, .. }]
+                    if state == "queued" && told.as_deref() == Some(reason.as_str())
+            ));
+            while_held = (f.runs(&id).await, checks_ran(&project).len());
+            change_task(&f.engine, &id, |task| {
+                task.labels
+                    .retain(|label| label != orch_domain::AWAITING_APPROVAL_LABEL);
+            })
+            .await;
+            let approved = f.task(&id).await.unwrap();
+            assert!(!approved.awaits_approval());
+            assert_eq!(approved.review_criteria, carried);
+        }
+        let completion = dispatch(&f.engine, &id, "ran").await;
+        assert!(!completion.failed(), "{completion:?}");
+        assert!(!completion.blocked(), "{completion:?}");
+        assert_eq!(f.engine.lifecycle.drain().await.failed(), 0);
+        let mirror = f.task(&id).await.unwrap();
+        let outcome = f.updates().await.into_iter().find_map(|reply| match reply {
+            Reply::Finished {
+                exec_key, outcome, ..
+            } if exec_key == "criteria-1" => Some(outcome),
+            _ => None,
+        });
+        Observed {
+            carried,
+            held,
+            while_held,
+            launches: f.runs(&id).await,
+            checks: checks_ran(&project),
+            status: mirror.status,
+            review_results: mirror.review_results,
+            told: outcome
+                .as_ref()
+                .map(told)
+                .unwrap_or(Told::Other("no Finished reply".into())),
+        }
+    }
+
+    /// E117 item 1, paired with the reference worker's
+    /// `mirror_for_auto_agent_runs_the_selected_criteria_subset`.
+    ///
+    /// A selected subset is carried as it was sent. Only those checks run,
+    /// each once, in the owner's own project, and the controller is told their
+    /// results. The receiver's rules decide the rest: a `suggest` or `manual`
+    /// agent holds the list until its owner approves, an `auto` agent runs it
+    /// at once, and a mirror whose checks pass completes whatever the
+    /// project's pre-approval is.
+    #[tokio::test]
+    async fn inbound_mirror_for_auto_agent_runs_the_selected_criteria_subset() {
+        let selected = [ReviewCriterion::TestPass, ReviewCriterion::Typecheck];
+        let ran = Observed::ran(
+            &selected,
+            &["npx tsc --noEmit", "npm test"],
+            &[ReviewCriterion::Typecheck, ReviewCriterion::TestPass],
+        );
+        for (policy, preapproval, held, status) in [
+            (ApprovalPolicy::Auto, false, false, TaskStatus::Done),
+            (ApprovalPolicy::Auto, true, false, TaskStatus::Done),
+            (ApprovalPolicy::Suggest, false, true, TaskStatus::Done),
+            (ApprovalPolicy::Suggest, true, true, TaskStatus::Done),
+            (ApprovalPolicy::Manual, false, true, TaskStatus::Done),
+            (ApprovalPolicy::Manual, true, true, TaskStatus::Done),
+        ] {
+            assert_eq!(
+                observe_list(&selected, None, policy, preapproval).await,
+                ran.row(held, status),
+                "{policy:?}, preapproval {preapproval}"
+            );
+        }
+    }
+
+    /// E117 item 1, paired with the reference worker's
+    /// `mirror_for_auto_agent_with_omitted_criteria_runs_no_check`.
+    ///
+    /// An omitted list is carried as the empty list it is. The owner invents
+    /// no minimum check: nothing runs, no result is kept, and the controller
+    /// is told the same success without results in every row. How the mirror
+    /// then completes is the receiver's rule, not anything the controller
+    /// selected: an `auto` agent's mirror completes only while the project's
+    /// pre-approval is on, and everywhere else it stops for the owner's review.
+    /// (The reference worker has no project pre-approval, and completes it.)
+    #[tokio::test]
+    async fn inbound_mirror_for_auto_agent_with_omitted_criteria_runs_no_check() {
+        let omitted: [ReviewCriterion; 0] = [];
+        let ran = Observed::ran(&omitted, &[], &[]);
+        for (policy, preapproval, held, status) in [
+            (ApprovalPolicy::Auto, false, false, TaskStatus::Review),
+            (ApprovalPolicy::Auto, true, false, TaskStatus::Done),
+            (ApprovalPolicy::Suggest, false, true, TaskStatus::Review),
+            (ApprovalPolicy::Suggest, true, true, TaskStatus::Review),
+            (ApprovalPolicy::Manual, false, true, TaskStatus::Review),
+            (ApprovalPolicy::Manual, true, true, TaskStatus::Review),
+        ] {
+            assert_eq!(
+                observe_list(&omitted, None, policy, preapproval).await,
+                ran.row(held, status),
+                "{policy:?}, preapproval {preapproval}"
+            );
+        }
+    }
+
+    /// E117 item 1, paired with the reference worker's
+    /// `mirror_for_auto_agent_runs_each_repeated_criterion`.
+    ///
+    /// A repeated criterion is carried as it was sent and runs once per
+    /// occurrence: nothing is deduplicated and no check is added. The staged
+    /// order (typecheck, lint, tests) decides when each runs, not the order
+    /// the controller listed them in.
+    #[tokio::test]
+    async fn inbound_mirror_for_auto_agent_runs_each_repeated_criterion() {
+        let repeated = [
+            ReviewCriterion::Lint,
+            ReviewCriterion::TestPass,
+            ReviewCriterion::Lint,
+        ];
+        let ran = Observed::ran(
+            &repeated,
+            &["npm run lint", "npm run lint", "npm test"],
+            &[
+                ReviewCriterion::Lint,
+                ReviewCriterion::Lint,
+                ReviewCriterion::TestPass,
+            ],
+        );
+        for (policy, preapproval, held, status) in [
+            (ApprovalPolicy::Auto, false, false, TaskStatus::Done),
+            (ApprovalPolicy::Auto, true, false, TaskStatus::Done),
+            (ApprovalPolicy::Suggest, false, true, TaskStatus::Done),
+            (ApprovalPolicy::Suggest, true, true, TaskStatus::Done),
+            (ApprovalPolicy::Manual, false, true, TaskStatus::Done),
+            (ApprovalPolicy::Manual, true, true, TaskStatus::Done),
+        ] {
+            assert_eq!(
+                observe_list(&repeated, None, policy, preapproval).await,
+                ran.row(held, status),
+                "{policy:?}, preapproval {preapproval}"
+            );
+        }
+    }
+
+    /// E117 item 1, paired with the reference worker's
+    /// `mirror_reports_a_failed_selected_check_and_runs_no_later_check`.
+    ///
+    /// The outcome reports what the checks did. A selected check that fails is
+    /// kept as failed, ends the list there, and is told as a review failure.
+    /// What the failing check then does to the mirror is the receiver's rule:
+    /// it waits for the owner's review, unless the project's pre-approval is
+    /// on and the agent is `auto`, in which case the mirror completes as
+    /// approved. (The reference worker never carries a mirror past a failing
+    /// check.)
+    #[tokio::test]
+    async fn inbound_mirror_reports_a_failed_selected_check_and_runs_no_later_check() {
+        let selected = [ReviewCriterion::TestPass, ReviewCriterion::Typecheck];
+        let failed = result(ReviewCriterion::Typecheck, false);
+        let failed_row = Observed {
+            carried: Some(selected.to_vec()),
+            held: false,
+            while_held: (0, 0),
+            launches: 1,
+            checks: vec![("npx tsc --noEmit".into(), true)],
+            status: TaskStatus::Review,
+            review_results: Some(vec![failed.clone()]),
+            told: Told::ReviewFailed(vec![failed]),
+        };
+        for (policy, preapproval, held, status) in [
+            (ApprovalPolicy::Auto, false, false, TaskStatus::Review),
+            (ApprovalPolicy::Auto, true, false, TaskStatus::Done),
+            (ApprovalPolicy::Suggest, false, true, TaskStatus::Review),
+            (ApprovalPolicy::Suggest, true, true, TaskStatus::Review),
+            (ApprovalPolicy::Manual, false, true, TaskStatus::Review),
+            (ApprovalPolicy::Manual, true, true, TaskStatus::Review),
+        ] {
+            assert_eq!(
+                observe_list(
+                    &selected,
+                    Some(ReviewCriterion::Typecheck),
+                    policy,
+                    preapproval
+                )
+                .await,
+                failed_row.row(held, status),
+                "{policy:?}, preapproval {preapproval}"
+            );
+        }
+    }
+
+    struct NoAuthority;
+    impl RemoteExecutionAuthority for NoAuthority {}
+
+    #[tokio::test]
+    async fn native_runtime_hands_a_transport_one_owner_and_hands_its_issuer_over_once() {
+        let root = super::tests::fixture_root();
+        std::fs::create_dir(root.path().join(".orchestry")).unwrap();
+        let data =
+            Arc::new(DataDir::acquire(&root.path().join("data"), &super::tests::holder()).unwrap());
+        let runtime = NativeRuntime::build(
+            root.path().into(),
+            data,
+            caller(),
+            super::tests::image(root.path()),
+            super::tests::environment(root.path()),
+            super::tests::seams(root.path()),
+        )
+        .await
+        .unwrap();
+        let owner = runtime.owner();
+        assert!(Arc::ptr_eq(&owner, &runtime.owner()));
+        // No stream is retained before complete discovery.
+        assert!(
+            runtime
+                .install_transport(Arc::new(NoopRemoteBridge), Arc::new(NoAuthority), vec![],)
+                .is_err()
+        );
+        PeerFacade::prepare(owner.as_ref()).await.unwrap();
+        runtime
+            .install_transport(Arc::new(NoopRemoteBridge), Arc::new(NoAuthority), vec![])
+            .unwrap();
+        // The transport is installed once, with the whole discovered set.
+        assert!(
+            runtime
+                .install_transport(Arc::new(NoopRemoteBridge), Arc::new(NoAuthority), vec![],)
+                .is_err()
+        );
+        assert!(runtime.take_issuer().is_ok());
+        assert!(runtime.take_issuer().is_err());
+        let shutdown = runtime.shutdown().await;
+        assert_eq!(
+            shutdown,
+            NativeShutdown {
+                completed: 0,
+                failed: 0,
+                restart_remaining: 0,
+            }
+        );
+    }
+}
+
+#[cfg(test)]
 mod native_facade_tests {
     use super::*;
     use crate::peer_facade::PeerFacade;
