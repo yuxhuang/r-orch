@@ -2003,6 +2003,122 @@ pub(crate) mod diagnostic_fixture {
     }
 }
 
+/// Concrete restart observations stay at the infrastructure assembly boundary.
+/// A session is usable only after the original startup writer returned success.
+#[cfg(target_os = "linux")]
+#[allow(
+    dead_code,
+    reason = "inactive T12 assembly awaits full executable acceptance"
+)]
+pub(crate) mod restart_authority {
+    use orch_core::{
+        process::{HeldProcessManager, ProcessIdentity},
+        store::{
+            Caller, Lane, Storage, StorageExt, StoreError,
+            leases::{Lease, restart::*},
+        },
+    };
+    use std::sync::{Arc, Mutex};
+
+    pub(crate) struct Authority {
+        storage: Arc<dyn Storage>,
+        caller: Caller,
+        pub(crate) session: RestartSession,
+        elapsed: Mutex<orch_infra::clock::RestartElapsed>,
+    }
+    impl Authority {
+        pub(crate) async fn begin(
+            storage: Arc<orch_infra::sqlite::SqliteStorage>,
+            caller: Caller,
+        ) -> orch_core::store::Result<Self> {
+            // No retry or reconciliation can turn unknown startup into authority.
+            let session = storage
+                .transaction(caller.clone(), Lane::Entities, |unit| {
+                    unit.begin_restart_session()
+                })
+                .await?;
+            let elapsed = storage.restart_elapsed(caller.clone(), &session).await?;
+            Ok(Self {
+                storage,
+                caller,
+                session,
+                elapsed: Mutex::new(elapsed),
+            })
+        }
+        pub(crate) fn storage(
+            &self,
+            caller: &Caller,
+        ) -> orch_core::store::Result<Arc<dyn Storage>> {
+            if caller != &self.caller {
+                return Err(StoreError::StaleEpoch);
+            }
+            Ok(self.storage.clone())
+        }
+        pub(crate) fn sample(&self) -> orch_core::store::Result<()> {
+            self.elapsed
+                .lock()
+                .map_err(|_| StoreError::StaleEpoch)?
+                .sample()
+                .map_err(|_| StoreError::StaleEpoch)?;
+            Ok(())
+        }
+        pub(crate) fn observe(
+            &self,
+            process: &dyn HeldProcessManager,
+            held: &ProcessIdentity,
+        ) -> orch_core::store::Result<ExecutionIdentity> {
+            self.sample()?;
+            if process
+                .observe(held.pid)
+                .map_err(StoreError::Backend)?
+                .as_ref()
+                != Some(&held.start)
+            {
+                return Err(StoreError::StaleEpoch);
+            }
+            let evidence = orch_infra::clock::observe_local_process(held.pid)
+                .map_err(|error| StoreError::Backend(orch_core::Error::other(error.to_string())))?;
+            let ExecutionIdentity::Local {
+                boot_id,
+                start_ticks,
+                ..
+            } = &evidence
+            else {
+                return Err(StoreError::StaleEpoch);
+            };
+            if held.start.as_str() != format!("linux:{boot_id}:{start_ticks}") {
+                return Err(StoreError::StaleEpoch);
+            }
+            Ok(evidence)
+        }
+        pub(crate) async fn renew(
+            &self,
+            lease: Lease,
+            evidence: ExecutionIdentity,
+            now_ms: i64,
+        ) -> orch_core::store::Result<Lease> {
+            self.sample()?;
+            let session = self.session.clone();
+            self.storage
+                .transaction(self.caller.clone(), Lane::Entities, move |unit| {
+                    // The current exact expiry is selected inside this writer: wake
+                    // may follow a previous renewal, but never a new lease or run.
+                    let current = unit.get_lease(&lease.task)?.ok_or(StoreError::StaleEpoch)?;
+                    if current.task != lease.task
+                        || current.agent != lease.agent
+                        || current.run != lease.run
+                        || current.lineage != lease.lineage
+                        || current.epoch != lease.epoch
+                    {
+                        return Err(StoreError::StaleEpoch);
+                    }
+                    unit.renew_restart_binding(&session, &current, &evidence, now_ms)
+                })
+                .await
+        }
+    }
+}
+
 /// Inactive local T12 assembly. The normal registry and daemon stay unchanged.
 ///
 /// Before production wiring, the held stop path must bound grace and compute
@@ -2326,6 +2442,7 @@ pub(crate) mod held_launch {
                 )
                 .await);
             };
+            let exit = child.exit.clone();
             if let Err(result) = reply.send(Ok(child)) {
                 let cleanup_error = if let Ok(mut child) = result {
                     // Drain both real read ends through definitive reap even
@@ -2365,6 +2482,7 @@ pub(crate) mod held_launch {
             };
             match result {
                 Ok(handle) if handle.pid == expected_pid => Ok(Delivery {
+                    exit,
                     handle: Some(handle),
                     cleanup: Some(cleanup),
                 }),
@@ -2444,6 +2562,7 @@ pub(crate) mod held_launch {
     }
 
     pub(crate) struct Delivery {
+        exit: orch_core::process::ExitSignal,
         handle: Option<ExecuteHandle>,
         cleanup: Option<ReleasedChildGuard>,
     }
@@ -2452,6 +2571,7 @@ pub(crate) mod held_launch {
         /// legacy acceptance seam, this does not disarm cleanup on handoff.
         pub(crate) fn supervise(mut self) -> Supervised {
             Supervised {
+                exit: self.exit.clone(),
                 handle: self.handle.take().expect("delivery owns adapter handle"),
                 cleanup: self.cleanup.take().expect("delivery owns cleanup"),
             }
@@ -2465,10 +2585,18 @@ pub(crate) mod held_launch {
         }
     }
     pub(crate) struct Supervised {
+        exit: orch_core::process::ExitSignal,
         pub(crate) handle: ExecuteHandle,
         cleanup: ReleasedChildGuard,
     }
     impl Supervised {
+        /// Evidence from this exact child's original reaper, never a PID reread.
+        pub(crate) fn original_exit(&self) -> Option<orch_core::process::ExitOutcome> {
+            self.exit.try_get()
+        }
+        pub(crate) async fn wait_original_exit(&self) -> orch_core::process::ExitOutcome {
+            self.exit.wait().await
+        }
         /// EOF of an adapter stream alone is not proof of process exit. Keep
         /// native ownership until its definitive reap, even for a failed stream.
         pub(crate) async fn reap(self) -> Result<()> {
