@@ -281,6 +281,7 @@ async fn one(case: &str, kind: &str) {
     let clock = Arc::new(FixedClock::new());
     let deps = Dependencies {
         normal: None,
+        inbound: None,
         storage: storage.clone(),
         caller: caller(),
         scratch: f.scratch.clone(),
@@ -1270,6 +1271,7 @@ async fn mailbox_faults() {
                             )),
                         },
                     )),
+                    inbound: None,
                     templates: ports.templates,
                     skills: Arc::new(FakeSkillLoader::new()),
                     clock: Arc::new(FixedClock::new()),

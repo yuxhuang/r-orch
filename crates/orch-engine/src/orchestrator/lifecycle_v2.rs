@@ -12,6 +12,7 @@ mod criteria;
 #[cfg(test)]
 mod exhaustion_tests;
 mod finish;
+pub(crate) use finish::evaluate as evaluate_finish;
 mod permanent_failure;
 mod session;
 #[allow(

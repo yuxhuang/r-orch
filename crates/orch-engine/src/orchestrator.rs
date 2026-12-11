@@ -41,7 +41,7 @@ pub mod claim_v2;
 mod collect;
 mod daemon;
 mod dispatch;
-mod lifecycle_v2;
+pub(crate) mod lifecycle_v2;
 mod preparation_cleanup;
 mod recovery;
 mod remote;
