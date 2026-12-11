@@ -17,7 +17,8 @@ use std::time::{Duration, Instant};
 mod position_indexes;
 mod retry_occurrences;
 
-pub const SCHEMA_VERSION: usize = 10;
+pub const SCHEMA_VERSION: usize = 11;
+pub const OUTBOUND_IDENTITY: &str = include_str!("migrations/011_outbound_identity.sql");
 pub const IMPORT_POSITION_INDEXES: &str =
     include_str!("migrations/010_import_position_indexes.sql");
 pub const PEER_RESERVATIONS: &str = include_str!("migrations/009_peer_reservations.sql");
@@ -65,6 +66,7 @@ pub const SHIPPED_STEPS: [&str; SCHEMA_VERSION] = [
     RESTART_SESSIONS,
     PEER_RESERVATIONS,
     IMPORT_POSITION_INDEXES,
+    OUTBOUND_IDENTITY,
 ];
 
 /// Bytes `apply_migrations` holds while it runs `steps`, or `None` when the
@@ -1342,7 +1344,8 @@ mod startup_accounting_tests {
     fn the_shipped_list_is_every_numbered_step_in_order() {
         assert_eq!(SHIPPED_STEPS.len(), SCHEMA_VERSION);
         assert_eq!(SHIPPED_STEPS[0], INITIAL_SCHEMA);
-        assert_eq!(SHIPPED_STEPS[SCHEMA_VERSION - 1], IMPORT_POSITION_INDEXES);
+        assert_eq!(SHIPPED_STEPS[SCHEMA_VERSION - 2], IMPORT_POSITION_INDEXES);
+        assert_eq!(SHIPPED_STEPS[SCHEMA_VERSION - 1], OUTBOUND_IDENTITY);
         assert_eq!(SHIPPED_STEPS[2], TASK_FORMAT);
     }
 

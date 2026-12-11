@@ -148,7 +148,7 @@ fn fresh_schema_creates_every_position_index_before_any_entity_rows() {
     assert_eq!(
         c.query_row::<i64, _, _>("PRAGMA user_version", [], |r| r.get(0))
             .unwrap(),
-        10
+        11
     );
     for table in ["projects"]
         .into_iter()
@@ -169,7 +169,7 @@ fn fresh_schema_creates_every_position_index_before_any_entity_rows() {
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();
-    assert_eq!(history, (1..=10).collect::<Vec<_>>());
+    assert_eq!(history, (1..=11).collect::<Vec<_>>());
     assert_eq!(
         std::fs::read_dir(tmp.path().join("data/backups"))
             .unwrap()

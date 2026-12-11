@@ -13,11 +13,11 @@ pub(super) fn task(id: &str) -> Task {
     .unwrap()
 }
 
-/// The ten shipped migration scripts, in registry order. A fresh destination
+/// The eleven shipped migration scripts, in registry order. A fresh destination
 /// runs all of them before any row exists; this lists them independently of the
 /// production registry so `the_fixture_schema_equals_the_production_fresh_schema`
 /// can catch the two drifting apart.
-fn fresh_scripts() -> [&'static str; 10] {
+fn fresh_scripts() -> [&'static str; 11] {
     use super::super::migrations as m;
     [
         m::INITIAL_SCHEMA,
@@ -30,10 +30,11 @@ fn fresh_scripts() -> [&'static str; 10] {
         m::RESTART_SESSIONS,
         m::PEER_RESERVATIONS,
         m::IMPORT_POSITION_INDEXES,
+        m::OUTBOUND_IDENTITY,
     ]
 }
 
-/// An empty in-memory database holding the complete fresh schema (001-010).
+/// An empty in-memory database holding the complete fresh schema (001-011).
 /// DDL only: it has no migration ledger rows and is not a predecessor installer.
 pub(super) fn conn() -> rusqlite::Connection {
     let c = rusqlite::Connection::open_in_memory().unwrap();

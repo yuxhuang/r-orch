@@ -87,7 +87,7 @@ fn corrupt(form: i64, check: &'static str, locator: &'static str) -> SqliteError
 }
 
 /// A key is the text itself up to 65,536 bytes and its digest beyond.
-fn key(id: &str) -> (i64, String) {
+pub(in crate::sqlite) fn key(id: &str) -> (i64, String) {
     if id.len() <= INLINE_TEXT_MAX_BYTES {
         (0, id.to_owned())
     } else {

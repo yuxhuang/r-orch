@@ -7,6 +7,9 @@ mod import_batch;
 pub use import_batch::{ImportTaskSession, import_working_bytes};
 #[cfg(test)]
 mod memory_tests;
+mod outbound;
+#[cfg(test)]
+mod outbound_tests;
 mod page;
 #[cfg(test)]
 mod page_tests;

@@ -682,10 +682,16 @@ fn quiescent(root: &Path) -> std::collections::BTreeMap<PathBuf, (u32, Vec<u8>)>
 fn predecessor(root: &Path, tasks_index: bool, runs_index: bool) {
     let current = orch_infra::sqlite::migrations::SCHEMA_VERSION;
     assert_eq!(
-        current, 10,
+        current, 11,
         "update the predecessor shapes with the migration set"
     );
-    sql(root, "DELETE FROM schema_migrations WHERE version=10", true);
+    // Migration 011's table (and its trigger) did not exist in a schema-9 binary.
+    sql(root, "DROP TABLE outbound_message_identity", true);
+    sql(
+        root,
+        "DELETE FROM schema_migrations WHERE version IN (10, 11)",
+        true,
+    );
     sql(root, "PRAGMA user_version=9", true);
     for (keep, index) in [
         (tasks_index, "tasks_by_position"),
@@ -896,7 +902,7 @@ fn following_the_guidance_imports_again_and_the_current_schema_still_resumes_and
         assert!(root.path().join("source/.orch-project").exists());
         assert_eq!(
             sql(root.path(), "PRAGMA user_version", false),
-            json!([[10]])
+            json!([[11]])
         );
         assert_eq!(
             sql(
