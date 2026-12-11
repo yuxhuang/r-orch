@@ -36,6 +36,14 @@
 //! outer rollback succeeds) and raised again, and the `Writer::run` behaviour
 //! below applies. `submit` keeps that behaviour for every panic.
 //!
+//! A request may arm a commit fence from its own callback (`arm_commit_fence`):
+//! every COMMIT attempt of that request, each BUSY retry included, then takes
+//! the fence's publication lock, re-reads the latch under it and holds the lock
+//! through COMMIT's return. A latch set before the attempt refuses it (the
+//! request rolls back, rows unchanged, and the request's marker names the
+//! refusal); a publisher that arrives during the attempt waits and publishes
+//! after it. Only the request that armed is affected, and nothing is kept past it.
+//!
 //! Eligible BEGIN failures retain the original FnOnce and deadline. Only BUSY
 //! COMMIT on the same active transaction is retried in place; other failures
 //! are cleaned up and returned with an authoritative or unknown outcome.
@@ -54,6 +62,7 @@ use contain::contain;
 use failure::{FailureSource, FailureState, FatalCause};
 use policy::{Episode, RetryCode, WriteOutcome};
 use rusqlite::{DropBehavior, Transaction};
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
@@ -177,6 +186,57 @@ impl Default for WorkerClock {
     }
 }
 
+/// A request's commit fence, armed by its own callback on the writer thread.
+/// `publish` serializes the publication of `latch` with a COMMIT attempt, and
+/// `refused` is the request's marker that its COMMIT was refused by the latch.
+struct CommitFence {
+    publish: Arc<Mutex<()>>,
+    latch: Arc<AtomicBool>,
+    refused: Arc<AtomicBool>,
+}
+
+thread_local! {
+    // The writer thread runs one request at a time. `FenceScope` clears the
+    // slot when a request starts and when it leaves, however it leaves.
+    static COMMIT_FENCE: RefCell<Option<CommitFence>> = const { RefCell::new(None) };
+}
+
+/// Arm the commit fence of the request whose callback is running on this thread.
+/// Every COMMIT attempt of that request takes `publish`, re-reads `latch` under
+/// it and holds `publish` through COMMIT's return, releasing it between
+/// attempts. A publisher stores `latch` only while holding `publish`. If the
+/// latch is set when an attempt starts, the attempt is refused, `refused` is
+/// set and the request rolls back. Meaningful only inside a writer callback:
+/// any other thread's slot is never read.
+pub(in crate::sqlite) fn arm_commit_fence(
+    publish: Arc<Mutex<()>>,
+    latch: Arc<AtomicBool>,
+    refused: Arc<AtomicBool>,
+) {
+    COMMIT_FENCE.with(|slot| {
+        *slot.borrow_mut() = Some(CommitFence {
+            publish,
+            latch,
+            refused,
+        })
+    });
+}
+
+/// Clears the armed fence when a request starts and when it ends, on every
+/// exit including an unwind, so no fence outlives the request that armed it.
+struct FenceScope;
+impl FenceScope {
+    fn new() -> Self {
+        let _ = COMMIT_FENCE.try_with(|slot| slot.borrow_mut().take());
+        Self
+    }
+}
+impl Drop for FenceScope {
+    fn drop(&mut self) {
+        let _ = COMMIT_FENCE.try_with(|slot| slot.borrow_mut().take());
+    }
+}
+
 impl Gate {
     fn now(&self) -> Instant {
         #[cfg(test)]
@@ -207,7 +267,37 @@ impl Gate {
         std::thread::sleep(duration);
     }
 
+    /// One COMMIT attempt. When the request armed a fence, the attempt holds
+    /// its publication lock from the latch read through the return of COMMIT
+    /// (and of the test seams below), so a publisher cannot slip between them.
     fn commit(&self, tx: &Transaction<'_>) -> rusqlite::Result<()> {
+        let fence = COMMIT_FENCE.with(|slot| {
+            slot.borrow().as_ref().map(|fence| {
+                (
+                    fence.publish.clone(),
+                    fence.latch.clone(),
+                    fence.refused.clone(),
+                )
+            })
+        });
+        let _held = match &fence {
+            Some((publish, latch, refused)) => {
+                let held = publish.lock().unwrap_or_else(PoisonError::into_inner);
+                if latch.load(Ordering::Acquire) {
+                    refused.store(true, Ordering::Release);
+                    return Err(rusqlite::Error::SqliteFailure(
+                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT_COMMITHOOK),
+                        Some("commit refused: the request's stop latch is set".into()),
+                    ));
+                }
+                Some(held)
+            }
+            None => None,
+        };
+        self.commit_attempt(tx)
+    }
+
+    fn commit_attempt(&self, tx: &Transaction<'_>) -> rusqlite::Result<()> {
         #[cfg(any(test, feature = "test-support"))]
         if let Some(fault) = self
             .synthetic_commit
@@ -302,6 +392,7 @@ fn execute_episode<T>(
     wait: &dyn Fn(Duration),
     work: impl FnOnce(&Transaction<'_>) -> Result<T>,
 ) -> Result<T> {
+    let _fence_scope = FenceScope::new();
     episode.outcome(WriteOutcome::NotStarted, None);
     episode.before_attempt(now, wait)?;
     gate.rolled_back.store(false, Ordering::SeqCst);

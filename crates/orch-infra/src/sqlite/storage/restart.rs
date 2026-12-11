@@ -169,6 +169,23 @@ pub(super) fn renew(
 }
 
 impl SqliteStorage {
+    /// Order the COMMIT of the request whose callback is running with the
+    /// publication of a latch (E155). Called from inside a write callback, on
+    /// the writer thread, as its last act. Every COMMIT attempt of that request,
+    /// each BUSY retry included, takes `publish`, re-reads `latch` under it and
+    /// holds `publish` through COMMIT's return; a set latch refuses the attempt,
+    /// sets `refused` and rolls the request back with its rows unchanged. The
+    /// publisher stores `latch` only while holding `publish`, so it either wins
+    /// before an attempt or waits for it and publishes after. Nothing outlives
+    /// the request. A call from any other thread is inert.
+    pub fn arm_commit_fence(
+        publish: Arc<Mutex<()>>,
+        latch: Arc<std::sync::atomic::AtomicBool>,
+        refused: Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        super::super::writer::arm_commit_fence(publish, latch, refused)
+    }
+
     /// Construct an elapsed observation only for the known-active, committed
     /// incarnation held by this storage. Caller strings cannot mint an origin.
     pub async fn restart_elapsed(
