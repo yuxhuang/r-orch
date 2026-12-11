@@ -1,6 +1,18 @@
 //! Inactive SQLite lifecycle consumer. No file-daemon dispatch calls this module.
 
+#[cfg(target_os = "linux")]
+#[allow(dead_code, reason = "inactive T12 assembly awaits full acceptance")]
+pub(crate) mod assembly;
+#[cfg(target_os = "linux")]
+mod completion;
+#[cfg(target_os = "linux")]
+mod coordinator;
+#[cfg(target_os = "linux")]
+mod criteria;
+#[cfg(test)]
+mod exhaustion_tests;
 mod finish;
+mod permanent_failure;
 mod session;
 #[allow(
     dead_code,

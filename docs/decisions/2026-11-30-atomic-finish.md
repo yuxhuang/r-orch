@@ -21,3 +21,11 @@ Independent entity updates allow partial completion and are rejected. Retaining 
 ## Captured finish decisions
 
 The inactive SQLite lifecycle stores the decision alongside the finish facts in version 3 of the checked spool record. A replay can compare captured criteria with current criteria before it commits the finish. Reconstructing the original decision from current settings alone loses that distinction. Historical records keep their existing read paths. Runtime adoption and downgrade qualification require separate verification.
+
+## Coordinator replay identity
+
+Use the existing held-launch request hash for the coordinator's logical start
+request. Bind the task, agent and explicit-dispatch flag so a repeated key
+cannot silently change those inputs. Keep the request key in the existing
+receipt lookup and bind mutable task and agent records separately when preparing
+a new start. Completion uses the version 3 finish spool described above.
