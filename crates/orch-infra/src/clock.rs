@@ -295,18 +295,44 @@ pub(crate) fn observe_elapsed(session: &str) -> std::io::Result<orch_core::clock
     }
 }
 
+/// A replaceable byte source below the real guard, for proofs that must drive
+/// the elapsed observation without reading `/proc`. The guard, its stop rule
+/// and `RestartElapsed::sample` stay the production code; only the read changes.
+/// Compiled only for tests and `test-support`, which product crates never enable.
+#[cfg(any(test, feature = "test-support"))]
+pub trait ElapsedSource: Send + std::fmt::Debug {
+    fn read(&mut self, session: &str) -> std::io::Result<orch_core::clock::ElapsedSample>;
+}
+
 /// A non-cloneable observation lifetime. Create after the startup transaction
 /// commits, using its storage-issued session. Reuse it across every wake.
 #[derive(Debug)]
 pub struct RestartElapsed {
     session: String,
     guard: orch_core::clock::ElapsedGuard,
+    #[cfg(any(test, feature = "test-support"))]
+    source: Option<Box<dyn ElapsedSource>>,
 }
 impl RestartElapsed {
     pub(crate) fn new(
         session: &orch_core::store::leases::restart::RestartSession,
     ) -> std::io::Result<Self> {
-        let sample = observe_elapsed(&session.identity)?;
+        Self::baseline(session, observe_elapsed(&session.identity)?)
+    }
+    /// The first read, which sets the baseline, comes from `source` as well.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn with_source(
+        session: &orch_core::store::leases::restart::RestartSession,
+        mut source: Box<dyn ElapsedSource>,
+    ) -> std::io::Result<Self> {
+        let mut elapsed = Self::baseline(session, source.read(&session.identity)?)?;
+        elapsed.source = Some(source);
+        Ok(elapsed)
+    }
+    fn baseline(
+        session: &orch_core::store::leases::restart::RestartSession,
+        sample: orch_core::clock::ElapsedSample,
+    ) -> std::io::Result<Self> {
         let mut guard = orch_core::clock::ElapsedGuard::new(sample.origin.clone());
         guard
             .observe(sample)
@@ -314,10 +340,19 @@ impl RestartElapsed {
         Ok(Self {
             session: session.identity.clone(),
             guard,
+            #[cfg(any(test, feature = "test-support"))]
+            source: None,
         })
     }
+    fn read(&mut self) -> std::io::Result<orch_core::clock::ElapsedSample> {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(source) = self.source.as_mut() {
+            return source.read(&self.session);
+        }
+        observe_elapsed(&self.session)
+    }
     pub fn sample(&mut self) -> std::io::Result<(orch_core::clock::ElapsedSample, u64)> {
-        match observe_elapsed(&self.session) {
+        match self.read() {
             Ok(sample) => {
                 let delta = self
                     .guard

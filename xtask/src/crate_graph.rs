@@ -139,6 +139,11 @@ const ENGINE_INFRA_SITES: &[(&str, &str)] = &[
          render_prompt, as orchestrator/dispatch.rs does",
     ),
     (
+        "orchestrator/lifecycle_v2/coordinator/tests/elapsed_stop.rs",
+        "cfg(test) elapsed-stop regressions drive the real restart guard over a scripted \
+         ElapsedSource and real SQLite storage",
+    ),
+    (
         "orchestrator/lifecycle_v2/coordinator/tests/regressions.rs",
         "cfg(test) native lifecycle regressions observe child exit and assemble FileConfigStore \
          with Paths for launched-mail fault fixtures",

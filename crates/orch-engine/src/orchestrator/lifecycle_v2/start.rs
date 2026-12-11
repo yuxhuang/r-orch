@@ -39,6 +39,10 @@ pub(super) enum StartError {
     Admission,
     #[error("launch cancelled")]
     Cancelled,
+    /// The elapsed stop was latched before the held child could be released.
+    /// Nothing was released: the original child was aborted and reaped.
+    #[error("elapsed observation stopped before the held child was released")]
+    ReleaseRefused,
     #[error(transparent)]
     Process(#[from] orch_core::Error),
     #[error(transparent)]
@@ -621,7 +625,30 @@ async fn commit_held_start_mode(
         };
         return Err(abort_held(child, &claim, phase, cause).await);
     }
-    let child = match child.release() {
+    // The latch and the physical release are ordered by one lock, so a stop
+    // that wins refuses the release (the readback above is no authority for a
+    // transition it does not cover). The guard is gone before the abort below.
+    #[cfg(target_os = "linux")]
+    let released = match prepared.restart.as_deref() {
+        Some(authority) => match authority.release(child) {
+            crate::container::restart_authority::Release::Done(released) => released,
+            crate::container::restart_authority::Release::Refused(child) => {
+                // The committed Running row, binding and exact lease stay for
+                // R41. The original owner reaps; never a PID alone.
+                return Err(abort_held(
+                    child,
+                    &claim,
+                    StartPhase::RunningConfirmed,
+                    StartError::ReleaseRefused,
+                )
+                .await);
+            }
+        },
+        None => child.release(),
+    };
+    #[cfg(not(target_os = "linux"))]
+    let released = child.release();
+    let child = match released {
         Ok(child) => child,
         Err(error) => {
             // Never retry release or launch a replacement. R36/R41 must close

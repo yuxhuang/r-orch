@@ -193,6 +193,33 @@ impl SqliteStorage {
         caller: Caller,
         session: &RestartSession,
     ) -> store::Result<crate::clock::RestartElapsed> {
+        self.elapsed_for(caller, session, crate::clock::RestartElapsed::new)
+            .await
+    }
+
+    /// The same checks as `restart_elapsed`, over a scripted byte source below
+    /// the real guard. Tests only: product crates never enable `test-support`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn restart_elapsed_with_source(
+        &self,
+        caller: Caller,
+        session: &RestartSession,
+        source: Box<dyn crate::clock::ElapsedSource>,
+    ) -> store::Result<crate::clock::RestartElapsed> {
+        self.elapsed_for(caller, session, move |session| {
+            crate::clock::RestartElapsed::with_source(session, source)
+        })
+        .await
+    }
+
+    async fn elapsed_for(
+        &self,
+        caller: Caller,
+        session: &RestartSession,
+        build: impl FnOnce(&RestartSession) -> std::io::Result<crate::clock::RestartElapsed>
+        + Send
+        + 'static,
+    ) -> store::Result<crate::clock::RestartElapsed> {
         use orch_core::store::StorageExt;
         let expected = session.clone();
         let shared = self.owner.shared.clone();
@@ -207,7 +234,7 @@ impl SqliteStorage {
             {
                 return Err(StoreError::StaleEpoch);
             }
-            crate::clock::RestartElapsed::new(&expected).map_err(|_| StoreError::StaleEpoch)
+            build(&expected).map_err(|_| StoreError::StaleEpoch)
         })
         .await
     }
