@@ -304,6 +304,14 @@ const LEDGER: &[(&str, Verdict)] = &[
         ),
     ),
     (
+        "crates/orch-engine/src/container/assembly.rs",
+        Verdict::Scoped(
+            "fixture_root reads only the calling thread's own /proc/thread-self/status \
+             for its effective UID before it creates a private 0700 temp root; no other \
+             process is observed, and each test owns its root and database directory",
+        ),
+    ),
+    (
         "crates/orch-engine/src/orchestrator/retry_diagnostics.rs",
         Verdict::Scoped(
             "only spool_descriptors reads /proc/self/fd at :535; it counts targets \
