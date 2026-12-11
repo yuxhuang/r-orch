@@ -1417,3 +1417,34 @@ fn local_running(state: &OrchestratorState) -> usize {
         .filter(|entry| entry.remote.is_none())
         .count()
 }
+
+/// Render from the coordinator's freshly bound entities, never caller-supplied
+/// prompt bytes. Keep the infrastructure dependency at the existing assembly seam.
+pub(super) async fn render_local_prompt(
+    templates: &dyn orch_core::template::TemplateEngine,
+    skills: &dyn orch_core::skills::SkillLoader,
+    task: &Task,
+    agent: &orch_domain::Agent,
+    config: &orch_domain::OrchestratorConfig,
+    workspace: &str,
+    agents: &[orch_domain::Agent],
+) -> Result<(String, Option<String>)> {
+    let options = BuildPromptOptions {
+        all_agents: agents,
+        feedback: task.feedback.clone(),
+        ..Default::default()
+    };
+    let context = if orch_domain::effective_prompt_mode(&agent.config, &config.defaults.agent).0
+        == PromptMode::Eco
+    {
+        build_eco_prompt_context(task, agent, task.attempts, workspace, config, options)
+    } else {
+        build_prompt_context(task, agent, task.attempts, workspace, config, options)
+    };
+    let loaded = skills
+        .load_skills(agent.config.skills.as_deref().unwrap_or_default())
+        .await?;
+    let rendered =
+        render_prompt(templates, config.prompt.as_ref(), &context, Some(&loaded)).await?;
+    Ok((rendered.prompt, rendered.system_prompt))
+}

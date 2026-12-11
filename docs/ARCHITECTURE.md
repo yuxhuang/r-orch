@@ -1172,6 +1172,17 @@ reconcile skips the stall check too until the collector deregisters (removing `f
 Dispatch waits for that deregistration before starting the task again: collector state and cancel tokens are keyed
 by task id, so a second run alongside a draining collector would be completed by the old run's late handler.
 
+#### Inactive SQLite lifecycle coordinator
+
+The Linux SQLite lifecycle coordinator serializes recovery, start admission and
+completion at a coordinator mutex. Its worker set bounds concurrent runs, and
+each admitted task owns its cancellation control. Supervision and lease renewal
+can run between the start and completion critical sections. The coordinator
+checks start receipts for replay and submits completion through the checked
+finish spool. Startup recovery reports remaining leases and blocks new starts
+while those leases await recovery. File-backed daemon dispatch uses the state
+mutex described above.
+
 ### 6.2 Tick loop
 
 Automatic dispatch lives in `crates/orch-daemon/src/dispatch/mod.rs`, not in a dashboard or a

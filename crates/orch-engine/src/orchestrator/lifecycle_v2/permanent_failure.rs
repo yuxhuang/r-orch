@@ -1,0 +1,220 @@
+//! R39 prelaunch exhaustion. No process, new claim or extra attempt is made.
+//! The returned notifications are published only after the owned write settles.
+use orch_core::store::{
+    Caller, CommitEvidence, Entity, EntityKind, Filter, Lane, PageRequest, Principal, ReadSnapshot,
+    Record, Storage, StoreError,
+    intents::{Intent, IntentPayload},
+};
+use orch_domain::{OrchestratorEvent, TaskStatus};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex},
+};
+type Result<T> = orch_core::store::Result<T>;
+#[derive(Default)]
+struct Staged {
+    before: Vec<Record>,
+    after: Vec<Record>,
+    intents: Vec<Intent>,
+}
+struct Evidence {
+    caller: Caller,
+    staged: Mutex<Staged>,
+}
+#[async_trait::async_trait]
+impl CommitEvidence for Evidence {
+    async fn committed(&self, view: &dyn ReadSnapshot) -> Result<bool> {
+        if view.caller() != &self.caller {
+            return Err(StoreError::StaleEpoch);
+        }
+        let (before, after, intents) = {
+            let stage = self.staged.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                stage.before.clone(),
+                stage.after.clone(),
+                stage.intents.clone(),
+            )
+        };
+        if after.is_empty() {
+            return Ok(false);
+        }
+        let mut applied = true;
+        let mut unchanged = true;
+        for (old, new) in before.iter().zip(&after) {
+            let actual = view.get(EntityKind::Task, new.entity.id()).await?;
+            applied &= actual.as_ref() == Some(new);
+            unchanged &= actual.as_ref() == Some(old);
+            applied &= view.read_retry(new.entity.id()).await?.is_none()
+                && view.read_lease(new.entity.id()).await?.is_none();
+        }
+        for intent in &intents {
+            applied &= view.read_intent(intent.id).await?.as_ref() == Some(intent);
+        }
+        if applied {
+            Ok(true)
+        } else if unchanged {
+            Ok(false)
+        } else {
+            Err(StoreError::InvalidFinish(
+                "partial exhaustion evidence".into(),
+            ))
+        }
+    }
+}
+pub(super) async fn exhausted(
+    storage: &dyn Storage,
+    caller: Caller,
+    expected: Record,
+    reason: String,
+    now_ms: i64,
+) -> Result<Vec<OrchestratorEvent>> {
+    if !matches!(caller.principal, Principal::Owner { .. }) {
+        return Err(StoreError::InvalidFinish(
+            "exhaustion requires dispatcher".into(),
+        ));
+    }
+    let evidence = Arc::new(Evidence {
+        caller: caller.clone(),
+        staged: Mutex::new(Staged::default()),
+    });
+    let proof = evidence.clone();
+    let (send, receive) = tokio::sync::oneshot::channel();
+    storage
+        .write_daemon_owned(
+            caller,
+            Lane::Entities,
+            Box::new(move |unit| {
+                let id = expected.entity.id().to_owned();
+                let root = super::super::claim_v2::selected(
+                    unit,
+                    EntityKind::Task,
+                    &id,
+                    expected.revision,
+                )?;
+                if root != expected {
+                    return Err(StoreError::StaleEpoch);
+                }
+                let Entity::Task(task) = &root.entity else {
+                    return Err(StoreError::Unrepresentable);
+                };
+                if task.status != TaskStatus::Retrying
+                    || task.attempts < task.max_attempts
+                    || task.awaits_approval()
+                {
+                    return Err(StoreError::InvalidFinish(
+                        "task is not eligible for exhaustion".into(),
+                    ));
+                }
+                if let Some(goal) = &task.goal_id
+                    && matches!(unit.get(EntityKind::Goal, goal)?,
+                        Some(Record { entity: Entity::Goal(goal), .. })
+                            if goal.status == orch_domain::GoalStatus::Paused)
+                {
+                    return Err(StoreError::InvalidFinish(
+                        "goal paused before exhaustion".into(),
+                    ));
+                }
+                let mut page = PageRequest::default();
+                let mut rows = Vec::new();
+                loop {
+                    let next = unit.list(
+                        &Filter::Tasks {
+                            status: None,
+                            goal: None,
+                        },
+                        &page,
+                    )?;
+                    rows.extend(next.items);
+                    let Some(cursor) = next.next_cursor else {
+                        break;
+                    };
+                    page.cursor = Some(cursor);
+                }
+                let mut reverse: BTreeMap<String, Vec<Record>> = BTreeMap::new();
+                for row in rows {
+                    if let Entity::Task(task) = &row.entity {
+                        for dependency in &task.depends_on {
+                            reverse
+                                .entry(dependency.clone())
+                                .or_default()
+                                .push(row.clone());
+                        }
+                    }
+                }
+                let mut changed = vec![root];
+                let mut queue = vec![id.clone()];
+                let mut visited = BTreeSet::from([id.clone()]);
+                let mut head = 0;
+                while head < queue.len() {
+                    let parent = &queue[head];
+                    head += 1;
+                    if let Some(dependents) = reverse.get(parent) {
+                        for row in dependents {
+                            let Entity::Task(task) = &row.entity else {
+                                unreachable!()
+                            };
+                            if orch_domain::is_terminal(task.status)
+                                || !visited.insert(task.id.clone())
+                            {
+                                continue;
+                            }
+                            queue.push(task.id.clone());
+                            changed.push(row.clone());
+                        }
+                    }
+                }
+                // This prelaunch reservation carries no run/lease authority.
+                // Refuse the entire unit if an identified process needs T13
+                // settlement; never infer a release fence from its assignee.
+                for row in &changed {
+                    if unit.get_lease(row.entity.id())?.is_some() {
+                        return Err(StoreError::StaleEpoch);
+                    }
+                }
+                let mut stage = Staged::default();
+                let mut events = Vec::new();
+                for row in changed {
+                    let Entity::Task(mut task) = row.entity.clone() else {
+                        unreachable!()
+                    };
+                    let previous = task.status;
+                    task.status = TaskStatus::Failed;
+                    task.updated_at = orch_core::clock::iso_from_epoch_ms(now_ms);
+                    let task_id = task.id.clone();
+                    stage.before.push(row.clone());
+                    stage
+                        .after
+                        .push(unit.update(Entity::Task(task), row.revision)?);
+                    unit.delete_retry(&task_id)?;
+                    stage.intents.push(unit.add_intent(
+                        &IntentPayload::WorkspaceRemove {
+                            task: task_id.clone(),
+                        },
+                        now_ms,
+                    )?);
+                    events.push(OrchestratorEvent::TaskStatusChanged {
+                        task_id: task_id.clone(),
+                        from: previous,
+                        to: TaskStatus::Failed,
+                    });
+                    if task_id != id {
+                        events.push(OrchestratorEvent::TaskCascadeFailed {
+                            task_id,
+                            failed_dependency_id: id.clone(),
+                            reason: reason.clone(),
+                        });
+                    }
+                }
+                // The original final-attempt path leaves the goal and
+                // unrelated siblings unchanged.
+                *proof.staged.lock().unwrap_or_else(|e| e.into_inner()) = stage;
+                let _ = send.send(events);
+                Ok(())
+            }),
+            evidence,
+        )
+        .await?;
+    receive.await.map_err(|_| {
+        StoreError::Backend(orch_core::Error::other("exhaustion writer response lost"))
+    })
+}

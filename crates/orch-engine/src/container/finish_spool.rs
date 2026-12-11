@@ -1307,10 +1307,6 @@ pub(crate) mod port {
     use std::ffi::OsString;
     use std::sync::Arc;
 
-    #[allow(
-        unused_imports,
-        reason = "consumed by the lifecycle_v2 coordinator in C2b; held"
-    )]
     pub(crate) use super::disk::{
         CriteriaObservation, CriteriaState, CriterionOutcome, DecisionContext,
     };

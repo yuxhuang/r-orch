@@ -360,6 +360,7 @@ async fn running_prompt_identity_and_receipt_survive_sqlite_reopen() {
 #[tokio::test]
 async fn retry_start_preserves_missing_row_and_explicit_override_without_spending_exhausted_budget()
 {
+    super::super::exhaustion_tests::exhaustion_cascade_proof().await;
     for kind in ["memory", "file", "sqlite"] {
         for (status, attempts, row, explicit) in [
             (TaskStatus::Retrying, 1, false, false),

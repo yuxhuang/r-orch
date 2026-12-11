@@ -128,6 +128,12 @@ const ENGINE_INFRA_SITES: &[(&str, &str)] = &[
          the composition root",
     ),
     (
+        "orchestrator/lifecycle_v2/assembly.rs",
+        "inactive lifecycle composition constructs template and skill implementations and prepares \
+         prompts with BuildPromptOptions, build_prompt_context, build_eco_prompt_context and \
+         render_prompt, as orchestrator/dispatch.rs does",
+    ),
+    (
         "orchestrator.rs",
         "the tick-scoped cache wrappers, which the orchestrator \
          constructs itself around the injected stores",
@@ -2244,6 +2250,66 @@ fn bootstrap_impls(repo_root: &Path) -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const T12_INFRA_SITES: &[&str] = &["orchestrator/lifecycle_v2/assembly.rs"];
+
+    fn engine_infra_fixture() -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        for file in ENGINE_INFRA_SITES
+            .iter()
+            .map(|(file, _)| *file)
+            .chain(T12_INFRA_SITES.iter().copied())
+        {
+            let path = root.path().join("crates/orch-engine/src").join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "use orch_infra::storage::Paths;\n").unwrap();
+        }
+        root
+    }
+
+    #[test]
+    fn t12_infra_sites_are_individually_registered() {
+        let root = engine_infra_fixture();
+        assert_eq!(
+            engine_infra_sites(root.path()).unwrap(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn t12_infra_sites_do_not_allow_unlisted_siblings() {
+        let root = engine_infra_fixture();
+        for file in T12_INFRA_SITES {
+            let sibling = Path::new(file).with_file_name("unlisted.rs");
+            let path = root.path().join("crates/orch-engine/src").join(&sibling);
+            for text in [
+                "use orch_infra::storage::Paths;",
+                "#[cfg(test)] mod tests { use orch_infra::storage::Paths; }",
+                "// orch_infra is still a deliberate reference",
+            ] {
+                std::fs::write(&path, text).unwrap();
+                let problems = engine_infra_sites(root.path()).unwrap();
+                assert_eq!(problems.len(), 1, "{file}: {text}: {problems:?}");
+                assert!(
+                    problems[0].contains(&format!("{}` names `orch_infra`", sibling.display()))
+                );
+            }
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn t12_infra_sites_do_not_leave_standing_permission() {
+        let root = engine_infra_fixture();
+        for file in T12_INFRA_SITES {
+            let path = root.path().join("crates/orch-engine/src").join(file);
+            std::fs::write(&path, "// no infrastructure reference\n").unwrap();
+            let problems = engine_infra_sites(root.path()).unwrap();
+            assert_eq!(problems.len(), 1, "{file}: {problems:?}");
+            assert!(problems[0].contains(&format!("lists `{file}`, which no longer names")));
+            std::fs::write(path, "use orch_infra::storage::Paths;\n").unwrap();
+        }
+    }
 
     #[test]
     fn the_allowed_table_is_acyclic_and_self_consistent() {

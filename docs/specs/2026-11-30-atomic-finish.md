@@ -48,3 +48,16 @@ Pending implementation and exact-head Linux checks. The draft must retain failed
 ## Checked finish-spool version 3
 
 The JSON envelope contains `version` (3), `finish`, and `checksum`. The finish object pairs version 2 `facts` with a required `decision`. Its `origin` is `ordinary`, `explicit_override`, `criteria`, or `auto`. Criteria and auto decisions carry the ordered configuration and observation. The checksum is lowercase hexadecimal SHA-256 of the serialized finish object. The checked reader validates the decision against the facts, the project/run filename, the checksum, and any referenced error content. Versions 1 and 2 keep their existing read paths. The legacy entry point refuses version 3.
+
+## Inactive coordinator start and finish
+
+The Linux coordinator hashes the compact JSON array
+`["run.start", task_id, agent_id, explicit]` with the existing held-launch
+request hash. The request key selects the stored start receipt. The hash binds
+the request fields for replay. Prompts are rendered from the bound task and
+agent records when admitting a new start.
+
+The coordinator submits captured completion criteria and their observation
+through the existing version 3 finish-spool record. This slice uses the current
+start receipt and finish record layouts. The file-backed daemon continues to
+use its existing execution path.
