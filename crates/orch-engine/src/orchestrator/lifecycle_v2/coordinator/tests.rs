@@ -184,6 +184,10 @@ pub(in crate::orchestrator::lifecycle_v2) async fn native_owned_runtime() {
                     std::fs::write(root.path().join("base"), b"synthetic base").unwrap();
                     for args in [
                         vec!["init", "-b", "main"],
+                        // The checked merge-back runs with no global, system or
+                        // environment identity, so it needs one in the repository.
+                        vec!["config", "user.name", "Synthetic"],
+                        vec!["config", "user.email", "synthetic@example.invalid"],
                         vec!["add", "base"],
                         vec![
                             "-c",

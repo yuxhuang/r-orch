@@ -134,6 +134,13 @@ async fn one(case: &str, kind: &str) {
     std::fs::create_dir(root.path().join(".orchestry")).unwrap();
     std::fs::write(root.path().join("base"), b"synthetic").unwrap();
     git(root.path(), &["init", "-b", "main"]);
+    // The checked merge-back runs with no global, system or environment
+    // identity, so it needs one in the repository.
+    git(root.path(), &["config", "user.name", "Synthetic"]);
+    git(
+        root.path(),
+        &["config", "user.email", "synthetic@example.invalid"],
+    );
     git(root.path(), &["add", "base"]);
     git(
         root.path(),
