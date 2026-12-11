@@ -17,3 +17,7 @@ Use the existing results table independently of run rows, preserve the first res
 ## Alternatives and consequences
 
 Independent entity updates allow partial completion and are rejected. Retaining result only in run JSON loses it during pruning and is rejected. No library or schema addition is needed: existing transaction, serialization and result primitives suffice. This adds inactive port methods and implementations, not daemon execution, restart/session authority or process wiring.
+
+## Captured finish decisions
+
+The inactive SQLite lifecycle stores the decision alongside the finish facts in version 3 of the checked spool record. A replay can compare captured criteria with current criteria before it commits the finish. Reconstructing the original decision from current settings alone loses that distinction. Historical records keep their existing read paths. Runtime adoption and downgrade qualification require separate verification.

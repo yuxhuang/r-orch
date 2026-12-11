@@ -44,3 +44,7 @@ None within this foundation; downstream activation holds are unchanged.
 ## Verification
 
 Pending implementation and exact-head Linux checks. The draft must retain failed checks and may not claim downstream acceptance.
+
+## Checked finish-spool version 3
+
+The JSON envelope contains `version` (3), `finish`, and `checksum`. The finish object pairs version 2 `facts` with a required `decision`. Its `origin` is `ordinary`, `explicit_override`, `criteria`, or `auto`. Criteria and auto decisions carry the ordered configuration and observation. The checksum is lowercase hexadecimal SHA-256 of the serialized finish object. The checked reader validates the decision against the facts, the project/run filename, the checksum, and any referenced error content. Versions 1 and 2 keep their existing read paths. The legacy entry point refuses version 3.
