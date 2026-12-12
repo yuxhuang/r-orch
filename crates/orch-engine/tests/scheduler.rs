@@ -588,6 +588,33 @@ fn retries_dispatch_in_candidate_order_and_not_in_deadline_order() {
 }
 
 #[test]
+fn tied_due_retries_dispatch_the_lower_ordinal_even_with_a_later_deadline() {
+    let retrying = |id| Task {
+        status: TaskStatus::Retrying,
+        attempts: 1,
+        ..with(id, 3, Some("goal_1"), "2026-01-01T00:00:00Z")
+    };
+    let mut v = view(
+        vec![retrying("tsk_later_due"), retrying("tsk_earlier_due")],
+        vec![agent("agt_1")],
+    );
+    // Put the earlier retry first in both input lists while retaining its higher ordinal.
+    v.tasks.reverse();
+    v.retries = vec![
+        RetryWait {
+            task_id: "tsk_earlier_due".into(),
+            due_at_ms: NOW - 2,
+        },
+        RetryWait {
+            task_id: "tsk_later_due".into(),
+            due_at_ms: NOW - 1,
+        },
+    ];
+
+    assert_eq!(pairs(&decide(&v)), [("tsk_later_due", "agt_1")]);
+}
+
+#[test]
 fn a_paused_goal_holds_its_tasks_only() {
     let mut v = view(
         vec![
