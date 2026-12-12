@@ -24,6 +24,10 @@ use orch_infra::storage::remote::{metadata_text, validate_snapshot};
 
 /// A peer's display name and OS, as they appear in `orch remote status`.
 const MAX_NAME_BYTES: usize = 64;
+/// The longest `exec_key` the protocol accepts anywhere else (`lib.rs`, `worker.rs`).
+const MAX_EXEC_KEY_BYTES: usize = 256;
+/// States are a short fixed vocabulary; a longer one is already garbage.
+const MAX_STATE_BYTES: usize = 32;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{Arc, Mutex},
@@ -1615,8 +1619,14 @@ fn bound_item(item: &mut crate::protocol::SyncItem) {
 /// Log a worker's explanation for a state. The phase carries the same reason
 /// into task views; the log keeps it for the keys no view covers — an unknown
 /// key with no execution of its own, say.
+///
+/// `exec_key` and `state` arrive raw (the authority needs the exact bytes), and
+/// `State` is logged before `phase_of` validates the state, so both are bounded
+/// here, at the one place that logs them, rather than at each call site.
 fn log_reason(config: &RemoteConfig, exec_key: &str, state: &str, reason: Option<&str>) {
     if let Some(reason) = reason {
+        let exec_key = metadata_text(exec_key, MAX_EXEC_KEY_BYTES);
+        let state = metadata_text(state, MAX_STATE_BYTES);
         tracing::warn!(alias = %config.alias, %exec_key, %state, %reason, "Remote execution state");
     }
 }
@@ -2440,6 +2450,88 @@ mod tests {
         ));
         assert!(error.starts_with("]0;pwnedboom "), "{error:?}");
         assert!(error.len() <= MAX_REASON_BYTES, "{}", error.len());
+    }
+
+    /// Collects the fields of every event as `name=value` text, with no
+    /// formatter in between to hide what the log would actually contain.
+    struct Capture(Arc<Mutex<Vec<String>>>);
+    struct Fields(String);
+    impl tracing::field::Visit for Fields {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0.push_str(&format!("{}={value:?} ", field.name()));
+        }
+    }
+    impl tracing::Subscriber for Capture {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut fields = Fields(String::new());
+            event.record(&mut fields);
+            self.0.lock().unwrap().push(fields.0);
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+    fn logged(exec_key: &str, state: &str, reason: Option<&str>) -> Vec<String> {
+        let config = RemoteConfig {
+            alias: "w1".into(),
+            addr: "127.0.0.1:1".into(),
+            added_at: "now".into(),
+        };
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        tracing::subscriber::with_default(Capture(lines.clone()), || {
+            log_reason(&config, exec_key, state, reason)
+        });
+        lines.lock().unwrap().clone()
+    }
+
+    #[test]
+    fn peer_exec_key_and_state_are_bounded_before_they_reach_the_log() {
+        let hostile_key = format!("exec\nFORGED line\x1b[31m\u{2028}{}", "k".repeat(1 << 20));
+        let hostile_state = format!("bad\r\nFORGED\x1b]0;pwned\x07{}", "s".repeat(1 << 20));
+        let lines = logged(&hostile_key, &hostile_state, Some("why"));
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let line = &lines[0];
+        // `%field` records through Display, so the capture holds exactly the
+        // text a formatter would print.
+        assert!(
+            !line
+                .chars()
+                .any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}')),
+            "control characters survived: {line:?}"
+        );
+        assert!(line.contains("exec_key=execFORGED line[31mkkk"), "{line:?}");
+        assert!(line.contains("state=badFORGED]0;pwnedsss"), "{line:?}");
+        assert!(line.len() < 2048, "unbounded: {}", line.len());
+        assert!(line.contains(&"k".repeat(100)), "{line:?}");
+        assert!(!line.contains(&"k".repeat(MAX_EXEC_KEY_BYTES)), "{line:?}");
+        assert!(!line.contains(&"s".repeat(MAX_STATE_BYTES)), "{line:?}");
+    }
+
+    #[test]
+    fn ordinary_peer_exec_key_state_and_reason_are_logged_unchanged() {
+        let key = "exec_0123456789-abc.def:ghi";
+        for state in ["unknown", "queued", "running"] {
+            let lines = logged(key, state, Some("worker restarted"));
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(
+                lines[0].contains(&format!("exec_key={key} state={state} "))
+                    && lines[0].contains("reason=worker restarted"),
+                "{:?}",
+                lines[0]
+            );
+        }
+        // A key at the protocol's own limit is not trimmed.
+        let longest = "k".repeat(MAX_EXEC_KEY_BYTES);
+        assert!(logged(&longest, "unknown", Some("r"))[0].contains(&longest));
+        // No reason, no line, as before.
+        assert!(logged(key, "unknown", None).is_empty());
     }
 
     #[tokio::test]
