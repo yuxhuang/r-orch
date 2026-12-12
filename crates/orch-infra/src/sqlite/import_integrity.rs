@@ -223,6 +223,41 @@ impl ImportAdmission {
         );
         Ok(())
     }
+    /// A config row: the generic observation for everything the import holds live
+    /// (the codec and whether any object exists), and the physical extent of the row
+    /// for the completion hydration.
+    ///
+    /// The generic extent counts every byte nine times, because a Task's or Run's
+    /// native projections, inline detail, declared detail length and membership text
+    /// all repeat its text. A config row has two texts and no members, so it repeats
+    /// each text at most as often as its own physical row does, below. A million
+    /// character value therefore costs `128 * ~1 MB` in the walk (the reader's
+    /// envelope is `extent * 128`), not `128 * 9 MB`; the multiplier and the codec
+    /// reservation are the same as for every other family.
+    pub(crate) fn observe_config(
+        &mut self,
+        row: &orch_core::store::ConfigEntry,
+        budget: &Budget,
+    ) -> std::result::Result<(), crate::import::memory::MemoryFailure> {
+        let overflow = || budget.overflow(Mechanism::Orch);
+        let mut generic = Self::default();
+        generic.observe(row, 0, row.key.len() as u64, false, budget)?;
+        self.objects |= generic.objects;
+        self.codec = self.codec.max(generic.codec);
+        let size = EncodingSize::of(row).ok_or_else(overflow)?;
+        let n = size.bytes.checked_add(128).ok_or_else(overflow)?;
+        let extent = config_extent(row).ok_or_else(overflow)?;
+        let object = n
+            .checked_mul(2)
+            .and_then(|n| n.checked_add(256))
+            .is_none_or(|n| n > crate::blob::INLINE_TEXT_MAX_BYTES as u64);
+        let hydration = hydration_working_bytes(extent, object)
+            .and_then(|bytes| without_physical_window(bytes, object))
+            .ok_or_else(overflow)?;
+        self.hydration = self.hydration.max(hydration);
+        Ok(())
+    }
+
     // For Run/Task only: typed JSON bounds scalar text; replacing long strings
     // by tags cannot increase detail by more than 256 per reference. Native
     // projections + root detail + declared root length + scalar objects need
@@ -355,6 +390,55 @@ impl ImportAdmission {
         );
         Ok(())
     }
+}
+
+/// The bytes of one stored config row that the completion walk's extent adds up
+/// (`verify_with_window`: the `project_config` row, its `entity_details` row, its
+/// `entity_blob_refs` rows, the declared detail length, and the registered object
+/// sizes), bounded from the typed row. Each text is either inline (at most
+/// `INLINE_TEXT_MAX_BYTES`) and then in its native cell and in the detail, or an
+/// object of its own size beside a tag below 256 bytes in the detail. The detail is
+/// itself inline or an object, and its length is also declared once. An object is
+/// one reference row for each `MAX_BLOB_BYTES` chunk, and every reference row repeats
+/// the key.
+fn config_extent(row: &orch_core::store::ConfigEntry) -> Option<u64> {
+    const NATIVE_FIXED: u64 = 384; // ids, counters, hashes and digit counts of the native row
+    const DETAIL_FIXED: u64 = 192;
+    const REF_FIXED: u64 = 192;
+    const TAG: u64 = 256;
+    const WRAPPER: u64 = 32; // `{"key":,"value":}` is 17
+    let inline = crate::blob::INLINE_TEXT_MAX_BYTES as u64;
+    // (native cell, text in the detail, object)
+    let slot = |text: &str, hashed_cell: u64| -> Option<(u64, u64, u64)> {
+        let raw = text.len() as u64;
+        if raw > inline {
+            Some((hashed_cell, TAG, raw))
+        } else {
+            Some((raw, EncodingSize::of(&text)?.bytes, 0))
+        }
+    };
+    // A key beyond the inline limit is stored as its 64-byte hash in the key cell
+    // and in every `entity_key`; a long value leaves its cell empty.
+    let (key_cell, key_detail, key_object) = slot(&row.key, 64)?;
+    let (value_cell, value_detail, value_object) = slot(&row.value, 0)?;
+    let detail = key_detail.checked_add(value_detail)?.checked_add(WRAPPER)?;
+    let detail_object = if detail > inline { detail } else { 0 };
+    let objects = key_object
+        .checked_add(value_object)?
+        .checked_add(detail_object)?;
+    let streams =
+        u64::from(key_object > 0) + u64::from(value_object > 0) + u64::from(detail_object > 0);
+    let refs = streams.checked_add(objects / crate::blob::MAX_BLOB_BYTES)?;
+    NATIVE_FIXED
+        .checked_add(key_cell)?
+        .checked_add(value_cell)?
+        .checked_add(DETAIL_FIXED)?
+        .checked_add(key_cell)?
+        .checked_add(refs.checked_mul(REF_FIXED.checked_add(key_cell)?)?)?
+        // the detail as an inline cell or an object, and as the declared length
+        .checked_add(detail.checked_mul(2)?)?
+        .checked_add(key_object)?
+        .checked_add(value_object)
 }
 
 fn task_members(task: &orch_domain::Task) -> Option<u64> {
@@ -1191,9 +1275,7 @@ mod tests {
                 key: "k".repeat(65_537),
                 value: "\"\\\0".repeat(bytes / 4),
             };
-            admission
-                .observe(&config, 0, config.key.len() as u64, false, &budget)
-                .unwrap();
+            admission.observe_config(&config, &budget).unwrap();
             let record = cctg::NativeSql::new(&tx, &disk, "p", Some(&principal), 0)
                 .create(Entity::Config(config))
                 .unwrap();
@@ -1215,6 +1297,101 @@ mod tests {
             }
             assert_eq!(selected.remaining().unwrap(), before);
             assert_eq!(selected.failure(), None);
+        }
+    }
+
+    /// The least limit under which the real walk of one stored config row succeeds, with
+    /// a lease on the read window as the completion has it, to the byte.
+    fn least_walk_limit(key: &str, value: &str) -> (u64, ImportAdmission) {
+        let (_temp, data) = crate::sqlite::test_data();
+        let disk = DiskBlobStore::open(data.root()).unwrap();
+        let mut conn = connection();
+        let tx = conn.transaction().unwrap();
+        let principal = Principal::Owner {
+            identity: "test".into(),
+        };
+        let config = ConfigEntry {
+            key: key.into(),
+            value: value.into(),
+        };
+        let mut admission = ImportAdmission::default();
+        admission
+            .observe_config(&config, &Budget::new(Default::default()))
+            .unwrap();
+        let record = cctg::NativeSql::new(&tx, &disk, "p", Some(&principal), 0)
+            .create(Entity::Config(config))
+            .unwrap();
+        pin(&tx, "config", record.entity.id());
+        let walks = |limit: u64| {
+            let selected = Budget::new(limit.to_string().parse().unwrap());
+            let Ok(window) = crate::sqlite::ImportReadWindow::new(&selected) else {
+                return false;
+            };
+            let Ok(lease) = window.borrow(&selected) else {
+                return false;
+            };
+            verify_with_window(&tx, data.root(), "p", &selected, Some(&lease)).is_ok()
+        };
+        let (mut refused, mut admitted) = (0, 8 << 30);
+        assert!(walks(admitted));
+        while admitted - refused > 1 {
+            let middle = refused + (admitted - refused) / 2;
+            if walks(middle) {
+                admitted = middle;
+            } else {
+                refused = middle;
+            }
+        }
+        (admitted, admission)
+    }
+
+    /// The prediction of a config row's completion hydration is the real walk's
+    /// reservation plus a constant, not nine times the text beside it: the walk
+    /// reserves `128 * extent`, and a stored config row holds each text about once.
+    /// Covers inline and object texts, escape-heavy text (six times its length in the
+    /// detail) and keys beyond the inline limit.
+    #[test]
+    fn config_admission_covers_the_physical_row_without_the_nine_fold_extent() {
+        let escaped = |n: usize| "\"\\\0".repeat(n / 4);
+        let cases: Vec<(String, String)> = vec![
+            ("k".into(), "v".into()),
+            ("prompt.template".into(), "\"x\"".into()),
+            ("k".repeat(65_536), "v".repeat(65_536)),
+            ("k".into(), escaped(65_536)),
+            ("k".repeat(65_536), escaped(65_536)),
+            ("k".repeat(65_537), "v".into()),
+            ("k".repeat(65_537), "v".repeat(65_537)),
+            ("k".into(), "x".repeat(65_537)),
+            (
+                "prompt.template".into(),
+                format!("\"{}\"", "x".repeat(1_000_000)),
+            ),
+            ("prompt.template".into(), escaped(1_000_000)),
+            ("k".repeat(200_000), "v".repeat(1_000_000)),
+        ];
+        for (key, value) in cases {
+            let (least, admission) = least_walk_limit(&key, &value);
+            let window = crate::sqlite::ImportReadWindow::bytes().unwrap();
+            // One position array of one row beside the hydration, as the existing walk test
+            // allows for.
+            let predicted = admission.hydration + window + 4096 + 32;
+            assert!(
+                least <= predicted,
+                "key {} value {}: the walk needs {least}, the prediction holds {predicted}",
+                key.len(),
+                value.len()
+            );
+            // Measured 65,280 to 147,072 bytes over the walk in every case. The nine-fold
+            // extent was about 770 MB over it for the million-character value, so a
+            // quarter of a MiB cannot hide a text counted again.
+            let slack = 256 << 10;
+            assert!(
+                predicted - least <= slack,
+                "key {} value {}: the prediction {predicted} is {} over the walk's {least}",
+                key.len(),
+                value.len(),
+                predicted - least
+            );
         }
     }
 

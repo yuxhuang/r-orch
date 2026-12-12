@@ -3580,12 +3580,14 @@ mod native_tests {
         );
     }
 
-    /// The synthetic mixed source of the E84 catalogue: one 1 MiB flow Task of about 174,000
-    /// scalars, a Run, a 4 MiB state with retries, and a config whose `prompt.template` is a
-    /// million characters. Its completion hydration is a million-character config's, which
-    /// is large by itself; the Task's row custody is large too, but no row is held while the
-    /// completion runs.
-    fn mixed_source(root: &Path) -> PathBuf {
+    /// The synthetic sources of the E84 catalogue, as the parts that make them: `task1m`, one
+    /// 1 MiB flow Task of about 174,000 scalars; `tasks3k`, 3,000 small Tasks; `run0`, one
+    /// Run; `run200`, 200 Runs of 2,000 characters; `state`, a 4 MiB state with retries; and
+    /// `config`, a config whose `prompt.template` is a million characters. The completion
+    /// hydration of a source with `config` is a million-character config's, which is large
+    /// by itself; a Task's row custody is large too, but no row is held while the completion
+    /// runs.
+    fn config_source(root: &Path, parts: &[&str]) -> PathBuf {
         let source = root.join("source");
         let orch = source.join(".orchestry");
         std::fs::create_dir_all(orch.join("tasks")).unwrap();
@@ -3596,42 +3598,77 @@ mod native_tests {
             text.push_str(&" ".repeat(to - text.len()));
             text
         };
-        let flow = "{id: t1, title: t, description: d, status: todo, priority: 1, created_at: '2025-01-01T00:00:00.000Z', updated_at: '2025-01-01T00:00:00.000Z', attempts: 0, max_attempts: 3, extra: [";
-        let items = vec!["10000"; (1_048_576 - flow.len() - 8) / 6].join(",");
-        std::fs::write(
-            orch.join("tasks/t1.yml"),
-            pad(format!("{flow}{items}]}}\n"), 1_048_576),
-        )
-        .unwrap();
-        std::fs::write(
-            orch.join("runs/run_empty.json"),
-            r#"{"id":"run_empty","task_id":"task_missing","agent_id":"agent_missing","attempt":0,"status":"succeeded","started_at":"opaque","workspace_path":"/never/open","prompt":""}"#,
-        )
-        .unwrap();
-        let mut state = String::from(
-            r#"{"version":1,"onboardingCompleted":true,"running":{},"claimed":[],"retry_queue":["#,
-        );
-        let mut entries = Vec::new();
-        let mut size = state.len();
-        for i in 0.. {
-            let entry = format!(
-                r#"{{"task_id":"{i:08x}-aaaa-bbbb-cccc-{i:012x}","attempt":1,"due_at":"2026-01-01T00:00:00.000Z","error":"temporary failure"}}"#
-            );
-            if size + entry.len() + 40 > 4_194_304 {
-                break;
+        let run = |id: &str, prompt: &str| {
+            format!(
+                r#"{{"id":"run_{id}","task_id":"task_missing","agent_id":"agent_missing","attempt":0,"status":"succeeded","started_at":"opaque","workspace_path":"/never/open","prompt":"{prompt}"}}"#
+            )
+        };
+        for part in parts {
+            match *part {
+                "task1m" => {
+                    let flow = "{id: t1, title: t, description: d, status: todo, priority: 1, created_at: '2025-01-01T00:00:00.000Z', updated_at: '2025-01-01T00:00:00.000Z', attempts: 0, max_attempts: 3, extra: [";
+                    let items = vec!["10000"; (1_048_576 - flow.len() - 8) / 6].join(",");
+                    std::fs::write(
+                        orch.join("tasks/t1.yml"),
+                        pad(format!("{flow}{items}]}}\n"), 1_048_576),
+                    )
+                    .unwrap();
+                }
+                "tasks3k" => {
+                    for i in 0..3000 {
+                        std::fs::write(
+                            orch.join(format!("tasks/t{i:04}.yml")),
+                            format!("{{id: t{i:04}, title: t, description: d, status: todo, priority: 1, created_at: '2025-01-01T00:00:00.000Z', updated_at: '2025-01-01T00:00:00.000Z', attempts: 0, max_attempts: 3}}\n"),
+                        )
+                        .unwrap();
+                    }
+                }
+                "run0" => {
+                    std::fs::write(orch.join("runs/run_empty.json"), run("empty", "")).unwrap()
+                }
+                "run200" => {
+                    for i in 0..200 {
+                        std::fs::write(
+                            orch.join(format!("runs/run_{i:04}.json")),
+                            run(&format!("{i:04}"), &"x".repeat(2000)),
+                        )
+                        .unwrap();
+                    }
+                }
+                "state" => {
+                    let mut state = String::from(
+                        r#"{"version":1,"onboardingCompleted":true,"running":{},"claimed":[],"retry_queue":["#,
+                    );
+                    let mut entries = Vec::new();
+                    let mut size = state.len();
+                    for i in 0.. {
+                        let entry = format!(
+                            r#"{{"task_id":"{i:08x}-aaaa-bbbb-cccc-{i:012x}","attempt":1,"due_at":"2026-01-01T00:00:00.000Z","error":"temporary failure"}}"#
+                        );
+                        if size + entry.len() + 40 > 4_194_304 {
+                            break;
+                        }
+                        size += entry.len() + usize::from(!entries.is_empty());
+                        entries.push(entry);
+                    }
+                    state.push_str(&entries.join(","));
+                    state.push_str("]}");
+                    std::fs::write(orch.join("state.json"), pad(state, 4_194_304)).unwrap();
+                }
+                "config" => std::fs::write(
+                    orch.join("config.yml"),
+                    format!("{{prompt: {{template: {}}}}}\n", "x".repeat(1_000_000)),
+                )
+                .unwrap(),
+                other => panic!("unknown part {other}"),
             }
-            size += entry.len() + usize::from(!entries.is_empty());
-            entries.push(entry);
         }
-        state.push_str(&entries.join(","));
-        state.push_str("]}");
-        std::fs::write(orch.join("state.json"), pad(state, 4_194_304)).unwrap();
-        std::fs::write(
-            orch.join("config.yml"),
-            format!("{{prompt: {{template: {}}}}}\n", "x".repeat(1_000_000)),
-        )
-        .unwrap();
         source
+    }
+
+    /// The mixed source of the E84 catalogue: `task1m+run0+state+config`.
+    fn mixed_source(root: &Path) -> PathBuf {
+        config_source(root, &["task1m", "run0", "state", "config"])
     }
 
     /// The parent imported this source at 2 GiB in both modes. Its largest row's custody
@@ -3660,6 +3697,41 @@ mod native_tests {
                 "dry {dry_run}: {}",
                 done.detail
             );
+        }
+    }
+
+    /// The five config-bearing shapes of the E84 catalogue. The parent refused every one at the
+    /// default limit before any write, because the completion hydration of a
+    /// million-character config was predicted at nine times its text; the walk reserves
+    /// about once. They import at the default in both modes now, and the full import
+    /// reads back complete.
+    #[tokio::test]
+    async fn the_config_bearing_catalogue_imports_at_the_default_limit() {
+        let _serial = SERIAL.lock().await;
+        for (parts, imported) in [
+            (vec!["task1m", "state", "config"], 20),
+            (vec!["tasks3k", "config"], 3019),
+            (vec!["run0", "state", "config"], 20),
+            (vec!["run200", "state", "config"], 219),
+            (vec!["task1m", "run0", "state", "config"], 21),
+        ] {
+            for dry_run in [true, false] {
+                let root = tempfile::tempdir().unwrap();
+                let source = config_source(root.path(), &parts);
+                let done = run(ledger_request(root.path(), &source, None, dry_run, false)).await;
+                assert_eq!(
+                    done.exit_code, 0,
+                    "{parts:?} dry {dry_run}: {}",
+                    done.detail
+                );
+                assert!(!has_refusal(&done), "{parts:?} dry {dry_run}");
+                assert_eq!(
+                    done.imported,
+                    if dry_run { 0 } else { imported },
+                    "{parts:?} dry {dry_run}: {}",
+                    done.detail
+                );
+            }
         }
     }
 
@@ -3726,7 +3798,7 @@ mod native_tests {
             async move { run(request).await }
         };
         let step = 64u64 << 20;
-        let (mut refused, mut admitted) = (1024 << 20, 2048 << 20);
+        let (mut refused, mut admitted) = (512 << 20, 1024 << 20);
         assert_eq!(dry(refused).await.exit_code, 2);
         assert_eq!(dry(admitted).await.exit_code, 0);
         while admitted - refused > step {
