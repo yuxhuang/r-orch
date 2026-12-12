@@ -200,7 +200,12 @@ pub struct FinishSpool {
 #[derive(Debug, Default)]
 pub struct ReplayReport {
     pub committed: usize,
-    /// Damaged records plus the caller's absent/finished/old-lineage records.
+    /// Damaged records (they fail their check) plus valid records whose callback
+    /// returned [`ReplayDisposition::Discard`]. A lineage mismatch alone never
+    /// justifies that answer: an earlier-lineage record is retired only when its
+    /// run is stored finished and no lease names it (R129, ADR0020 decision 12).
+    /// Any other recovery obligation is not counted here; the callback keeps the
+    /// file by returning an error.
     pub discarded: usize,
     /// Listing entries outside the hash grammar. Never opened or removed.
     pub unrecognized: Vec<OsString>,
