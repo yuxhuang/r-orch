@@ -97,6 +97,20 @@ fn script(step: &str) -> String {
 }
 fn contract(ci: &str) {
     let preflight = job(ci, "preflight");
+    assert_eq!(preflight.matches("\n    permissions:").count(), 1);
+    let (_, permissions_block) = preflight
+        .split_once("\n    permissions:\n")
+        .expect("preflight job permissions mapping");
+    let mut permissions: Vec<_> = permissions_block
+        .lines()
+        .filter(|line| {
+            let line = line.trim_start();
+            !line.is_empty() && !line.starts_with('#')
+        })
+        .map_while(|line| line.strip_prefix("      "))
+        .collect();
+    permissions.sort();
+    assert_eq!(permissions, ["contents: read", "pull-requests: read"]);
     assert!(preflight.contains("    if: github.event_name == 'pull_request'\n"));
     assert!(preflight.contains("          ref: ${{ github.sha }}\n"));
     assert!(preflight.contains("          fetch-depth: 2\n"));
@@ -509,6 +523,23 @@ fn classification_guard_executes_fail_closed_truth_table() {
 #[test]
 fn workflow_mutants_are_discriminated() {
     contract(CI);
+    let preflight = job(CI, "preflight");
+    for (old, new) in [
+        ("      contents: read\n", "      contents: write\n"),
+        ("      pull-requests: read\n", ""),
+        (
+            "      pull-requests: read\n",
+            "      pull-requests: read\n\n      # Additional scope\n      issues: read\n",
+        ),
+    ] {
+        let changed = preflight.replacen(old, new, 1);
+        assert_ne!(changed, preflight);
+        let mutant = CI.replacen(preflight, &changed, 1);
+        assert!(
+            std::panic::catch_unwind(|| contract(&mutant)).is_err(),
+            "survived preflight permission change {old:?} to {new:?}"
+        );
+    }
     for name in ["test", "ambient"] {
         let original = job(CI, name);
         let changed = original.replacen("timeout-minutes: 50", "timeout-minutes: 30", 1);

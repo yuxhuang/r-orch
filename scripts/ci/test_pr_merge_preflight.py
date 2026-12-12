@@ -109,6 +109,20 @@ class MergePreflight(unittest.TestCase):
         self.api.write_text(json.dumps(self.identity))
         self.assert_refused()
 
+    def test_closed_pr_is_refused(self):
+        self.identity['state'] = 'closed'
+        self.api.write_text(json.dumps(self.identity))
+        result = self.assert_refused()
+        self.assertIn('"state": "closed"', result.stdout)
+        self.assertIn('live PR metadata differs from event', result.stderr)
+
+    def test_wrong_base_repository_is_refused(self):
+        self.identity['base']['repo']['full_name'] = 'owner/other'
+        self.api.write_text(json.dumps(self.identity))
+        result = self.assert_refused()
+        self.assertIn('"repository": "owner/other"', result.stdout)
+        self.assertIn('live PR metadata differs from event', result.stderr)
+
     def test_changed_api_head_is_refused_even_if_refs_lag(self):
         self.identity['head']['sha'] = self.other
         self.api.write_text(json.dumps(self.identity))
