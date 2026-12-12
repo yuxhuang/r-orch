@@ -1209,7 +1209,7 @@ mod tests {
             let selected = Budget::new(limit);
             let before = selected.remaining().unwrap();
             {
-                let window = crate::sqlite::ImportReadWindow::reserve(&selected).unwrap();
+                let window = crate::sqlite::ImportReadWindow::new(&selected).unwrap();
                 let lease = window.borrow(&selected).unwrap();
                 verify_with_window(&tx, data.root(), "p", &selected, Some(&lease)).unwrap();
             }
@@ -1232,12 +1232,16 @@ mod tests {
         // Caller custody is additional. This is the original default ledger,
         // neither a reduced scalar nor a raised memory limit.
         let _caller = budget.reserve(Mechanism::Orch, 418 * 1024 * 1024).unwrap();
-        let window = crate::sqlite::ImportReadWindow::reserve(&budget).unwrap();
+        let window = crate::sqlite::ImportReadWindow::new(&budget).unwrap();
         let _codec = budget.reserve(Mechanism::Orch, admission.codec).unwrap();
+        // The reader's envelope excludes the window; a lease charges it beside the
+        // reader, so the prediction holds both.
+        let held = window.hold().unwrap();
         let reader = budget
             .reserve(Mechanism::Orch, admission.hydration)
             .unwrap();
         drop(reader);
+        drop(held);
         let (_temp, data) = crate::sqlite::test_data();
         let disk = DiskBlobStore::open(data.root()).unwrap();
         let mut conn = connection();
@@ -1270,18 +1274,17 @@ mod tests {
         assert_eq!(tx.query_row("SELECT count(*) FROM entity_blob_refs WHERE family='run' AND locator='/prompt' AND size=0", [], |r| r.get::<_, i64>(0)).unwrap(),1);
         // A real native read with one physical charge fits here; a second
         // independent window would refuse. The lease never replaces scalar,
-        // structural, per-row or position reservations.
+        // structural, per-row or position reservations. Naming the window charges
+        // nothing: only a live lease holds its capacity.
         for unwind in [false, true] {
             let budget = Budget::new("419430400".parse().unwrap());
             let baseline = budget.remaining().unwrap();
-            let window = crate::sqlite::ImportReadWindow::reserve(&budget).unwrap();
-            let charged = budget.remaining().unwrap();
-            assert_eq!(
-                baseline - charged,
-                crate::sqlite::ImportReadWindow::bytes().unwrap()
-            );
+            let window = crate::sqlite::ImportReadWindow::new(&budget).unwrap();
+            assert_eq!(budget.remaining().unwrap(), baseline);
+            let charged = baseline - crate::sqlite::ImportReadWindow::bytes().unwrap();
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let lease = window.borrow(&budget).unwrap();
+                assert_eq!(budget.remaining().unwrap(), charged);
                 assert!(
                     window.borrow(&budget).is_err(),
                     "nested borrow must refuse, never deadlock"
@@ -1294,7 +1297,7 @@ mod tests {
                 }
             }));
             assert_eq!(result.is_err(), unwind);
-            assert_eq!(budget.remaining().unwrap(), charged);
+            assert_eq!(budget.remaining().unwrap(), baseline);
             // Panic poisoning must not prevent a later reader making progress.
             {
                 let lease = window.borrow(&budget).unwrap();
@@ -1307,8 +1310,9 @@ mod tests {
                     [],
                 )
                 .unwrap();
+                assert_eq!(budget.remaining().unwrap(), charged);
             }
-            assert_eq!(budget.remaining().unwrap(), charged);
+            assert_eq!(budget.remaining().unwrap(), baseline);
             assert!(budget.failure().is_none());
             drop(window);
             assert_eq!(budget.remaining().unwrap(), baseline);
@@ -1326,7 +1330,7 @@ mod tests {
             .join(&hash);
         for oversized in [false, true] {
             let budget = Budget::new(Default::default());
-            let window = crate::sqlite::ImportReadWindow::reserve(&budget).unwrap();
+            let window = crate::sqlite::ImportReadWindow::new(&budget).unwrap();
             let baseline = budget.remaining().unwrap();
             {
                 let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
@@ -1344,6 +1348,11 @@ mod tests {
             std::fs::write(&path, b"").unwrap();
             let lease = window.borrow(&budget).unwrap();
             verify_with_window(&tx, data.root(), "p", &budget, Some(&lease)).unwrap();
+            assert_eq!(
+                budget.remaining().unwrap(),
+                baseline - crate::sqlite::ImportReadWindow::bytes().unwrap()
+            );
+            drop(lease);
             assert_eq!(budget.remaining().unwrap(), baseline);
         }
         let selected = Budget::new("419430400".parse().unwrap());

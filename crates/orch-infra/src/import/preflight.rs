@@ -746,7 +746,43 @@ impl PreparedImport {
         self.budget.reserve(super::memory::Mechanism::Orch, bytes)
     }
 
-    pub fn reserve_storage_window(
+    /// The largest custody any one row keeps from its load until its receipt drains.
+    /// A staged row holds it beside a lease, so a caller probes the staging envelope
+    /// beside this charge, and only that: no completion phase holds a loaded row.
+    pub fn reserve_row_custody(
+        &self,
+    ) -> Result<super::memory::Reservation, super::memory::MemoryFailure> {
+        use super::memory::Mechanism;
+        let overflow = || self.budget.overflow(Mechanism::Orch);
+        let mut peak = 0u64;
+        for input in &self.templates {
+            let custody = admission::template_row(input.bytes, input.name.len(), input.hash.len())
+                .ok_or_else(overflow)?;
+            peak = peak.max(custody);
+        }
+        for input in &self.native {
+            let (_, retained) = input
+                .json_row
+                .or_else(|| row_charges(input.checked_bytes))
+                .ok_or_else(overflow)?;
+            let branch = input
+                .run
+                .as_ref()
+                .map_or(Some(0), planned_branch_charge)
+                .ok_or_else(overflow)?;
+            peak = peak.max(retained.checked_add(branch).ok_or_else(overflow)?);
+        }
+        if let Some(config) = self.config_rows().as_ref() {
+            for row in &config.rows {
+                peak = peak.max(admission::config_row(row).ok_or_else(overflow)?);
+            }
+        }
+        self.budget.reserve(Mechanism::Orch, peak)
+    }
+
+    /// The physical whole-get capacity the storage may read through. It is charged
+    /// only inside a lease, and predicted with [`crate::sqlite::ImportReadWindow::hold`].
+    pub fn storage_window(
         &self,
         fresh: bool,
     ) -> Result<crate::sqlite::ImportReadWindow, super::memory::MemoryFailure> {
@@ -760,9 +796,9 @@ impl PreparedImport {
             && self.state_plan().groups() == 0
             && self.state_plan().retries() == 0;
         if inline {
-            crate::sqlite::ImportReadWindow::inline_only(&self.budget)
+            Ok(crate::sqlite::ImportReadWindow::inline_only(&self.budget))
         } else {
-            crate::sqlite::ImportReadWindow::reserve(&self.budget)
+            crate::sqlite::ImportReadWindow::new(&self.budget)
         }
     }
 
@@ -777,18 +813,27 @@ impl PreparedImport {
             })
     }
 
-    /// The staging and final hydration owners reserve these same envelopes in
-    /// their real paths. Probe beside all caller custody before either mode opens
-    /// the destination. Positions reserves two arrays over at most all rows.
-    pub fn check_storage_admission(&self) -> Result<(), super::memory::MemoryFailure> {
+    /// The Task staging owner reserves this envelope in its real path, while a loaded
+    /// row and the read window are live. The caller probes it holding both, before either
+    /// mode opens the destination.
+    pub fn check_staging_admission(&self) -> Result<(), super::memory::MemoryFailure> {
         use super::memory::Mechanism;
         // A staged Task and its compiled plan die when the Task seals. Final
-        // completion hydration starts only after that session has ended; probe
-        // each peak beside caller + invocation custody, not beside each other.
+        // completion hydration starts only after that session has ended, so it is
+        // probed on its own, by `check_completion_admission`.
         drop(
             self.budget
                 .reserve(Mechanism::Orch, self.storage_admission.staging)?,
         );
+        Ok(())
+    }
+
+    /// The final hydration and event owners reserve these same envelopes in their real
+    /// paths. They run after the last row has been written and released, beside the read
+    /// window's lease and the invocation's own custody but no loaded row: the caller
+    /// probes them holding no row. Positions reserves two arrays over at most all rows.
+    pub fn check_completion_admission(&self) -> Result<(), super::memory::MemoryFailure> {
+        use super::memory::Mechanism;
         let positions = (self.row_count() as u64)
             .checked_mul(32)
             .and_then(|n| n.checked_add(4096))
@@ -819,11 +864,13 @@ impl PreparedImport {
                 .ok_or_else(|| self.budget.overflow(Mechanism::Orch))?;
             drop(self.budget.reserve(Mechanism::Orch, batch)?);
         }
-        self.check_row_admission()
+        Ok(())
     }
 
-    /// Probe each later load's frozen charge beside the caller's live first row and
-    /// workers, without reading the source again or changing fault/read boundaries.
+    /// Probe each row load's frozen charge beside the caller's workers, without reading
+    /// the source again or changing fault/read boundaries. A load runs outside any read
+    /// lease and while no earlier row is held, so the caller probes it holding neither
+    /// the read window nor the first row it loaded.
     pub fn check_row_admission(&self) -> Result<(), super::memory::MemoryFailure> {
         use super::memory::Mechanism;
         let admit = |bytes: Option<u64>| {

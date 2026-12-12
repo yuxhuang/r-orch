@@ -272,3 +272,73 @@ async fn task_session_and_envelope_are_charged_to_the_selected_ledger() {
         0
     );
 }
+
+/// The whole-get capacity is on the ledger only while a prediction holds it or a
+/// lease reads under it; a row load inside a lease runs without it.
+#[test]
+fn the_read_window_is_charged_only_while_a_hold_or_a_lease_has_it() {
+    let budget = Budget::new(Default::default());
+    let baseline = budget.remaining().unwrap();
+    let bytes = ImportReadWindow::bytes().unwrap();
+    let window = ImportReadWindow::new(&budget).unwrap();
+    assert_eq!(
+        budget.remaining().unwrap(),
+        baseline,
+        "naming the capacity charges nothing"
+    );
+    {
+        let _held = window.hold().unwrap();
+        assert_eq!(budget.remaining().unwrap(), baseline - bytes);
+    }
+    assert_eq!(budget.remaining().unwrap(), baseline);
+    let lease = window.borrow(&budget).unwrap();
+    assert_eq!(budget.remaining().unwrap(), baseline - bytes);
+    assert_eq!(lease.credit(&budget).unwrap(), bytes);
+    let seen = lease
+        .without_capacity(|| budget.remaining().unwrap())
+        .unwrap();
+    assert_eq!(seen, baseline, "a load holds no physical read buffer");
+    assert_eq!(budget.remaining().unwrap(), baseline - bytes);
+    assert_eq!(lease.credit(&budget).unwrap(), bytes);
+    drop(lease);
+    assert_eq!(budget.remaining().unwrap(), baseline);
+    let inline = ImportReadWindow::inline_only(&budget);
+    let lease = inline.borrow(&budget).unwrap();
+    assert_eq!(budget.remaining().unwrap(), baseline);
+    assert_eq!(lease.credit(&budget).unwrap(), 0);
+    assert!(budget.failure().is_none());
+}
+
+/// A lease that finds no room for its capacity refuses, latches the ledger's failure
+/// for the invocation to report, and leaves the exclusion free for a later lease.
+#[test]
+fn a_lease_without_room_for_its_capacity_refuses_and_latches_the_failure() {
+    let budget = Budget::new(Default::default());
+    let bytes = ImportReadWindow::bytes().unwrap();
+    let window = ImportReadWindow::new(&budget).unwrap();
+    let room = budget.remaining().unwrap() - (bytes - 1);
+    let held = budget.reserve(Mechanism::Orch, room).unwrap();
+    assert!(window.borrow(&budget).is_err());
+    assert_eq!(budget.failure().unwrap().mechanism, Mechanism::Orch);
+    drop(held);
+    assert!(window.borrow(&budget).is_ok());
+}
+
+/// The capacity is charged again after a load, beside the row the load returned: a
+/// ledger that no longer holds both refuses the step instead of overcommitting.
+#[test]
+fn a_load_that_leaves_no_room_for_the_capacity_is_refused_when_it_returns() {
+    let budget = Budget::new(Default::default());
+    let bytes = ImportReadWindow::bytes().unwrap();
+    let window = ImportReadWindow::new(&budget).unwrap();
+    let lease = window.borrow(&budget).unwrap();
+    let mut row = None;
+    let result = lease.without_capacity(|| {
+        // The load keeps all but one byte short of the capacity.
+        let room = budget.remaining().unwrap() - (bytes - 1);
+        row = Some(budget.reserve(Mechanism::Orch, room).unwrap());
+    });
+    assert!(result.is_err());
+    assert_eq!(budget.failure().unwrap().mechanism, Mechanism::Orch);
+    drop(row);
+}
