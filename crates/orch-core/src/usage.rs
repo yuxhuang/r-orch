@@ -535,6 +535,18 @@ mod tests {
     }
 
     #[test]
+    fn pi_native_lifecycle_with_assistant_but_no_usage_ignores_wrapper_counters() {
+        for kind in ["message_end", "turn_end"] {
+            let usage = observed(
+                "pi",
+                json!({"type":kind, "usage":{"input":5, "output":1, "reasoning":2,
+                    "cacheRead":3, "cacheWrite":4}, "message":{"role":"assistant"}}),
+            );
+            assert_eq!(counters(&usage), [None; 5], "{kind}");
+        }
+    }
+
+    #[test]
     fn pi_native_lifecycle_keeps_unknown_separate_from_zero_and_validates_counts() {
         for kind in ["message_end", "turn_end"] {
             for value in [
@@ -679,6 +691,35 @@ mod tests {
             json!({"type":"message_end", "usage":{"input":0, "output":0}}),
         );
         assert_eq!(counters(&usage), [Some(0), Some(0), None, None, None]);
+    }
+
+    #[test]
+    fn pi_legacy_response_reads_top_level_counters() {
+        let usage = observed(
+            "pi",
+            json!({"type":"response", "usage":{"input":17, "output":6, "reasoning":2,
+                "cacheRead":4, "cacheWrite":3}}),
+        );
+        assert_eq!(
+            counters(&usage),
+            [Some(17), Some(6), Some(2), Some(4), Some(3)]
+        );
+    }
+
+    #[test]
+    fn pi_legacy_response_preserves_explicit_zero_counters() {
+        let usage = observed(
+            "pi",
+            json!({"type":"response", "usage":{"input":0, "output":0, "reasoning":0,
+                "cacheRead":0, "cacheWrite":0}}),
+        );
+        assert_eq!(counters(&usage), [Some(0); 5]);
+    }
+
+    #[test]
+    fn pi_legacy_response_without_usage_leaves_counters_unknown() {
+        let usage = observed("pi", json!({"type":"response"}));
+        assert_eq!(counters(&usage), [None; 5]);
     }
 
     #[test]
