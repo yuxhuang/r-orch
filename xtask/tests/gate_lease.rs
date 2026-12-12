@@ -1467,6 +1467,19 @@ sys.exit(out.returncode)
     assert!(field(&record, "contention-sampling").contains("every 15s"));
 }
 
+fn stubborn_child_script(ready: &Path, publish: &Path, release: &Path, polls: u32) -> String {
+    use witness::fixture::{publish_shell_pid, shell_quote};
+
+    // The success path explicitly releases the orphan after observing it.
+    // Bound the fallback so the orphan also exits if that observer fails.
+    let publication = publish_shell_pid(ready, publish);
+    let release = shell_quote(release.to_str().unwrap());
+    format!(
+        "trap '' TERM; {publication}; i=0; while [ ! -f {release} ]; do \
+         [ \"$i\" -lt {polls} ] || exit 124; /bin/sleep 0.05 || exit $?; i=$((i+1)); done"
+    )
+}
+
 /// A gate-only TERM while **`cargo nextest run` is the direct child**, with a
 /// test child that ignores TERM.
 ///
@@ -1485,11 +1498,13 @@ sys.exit(out.returncode)
 /// reach rather than harder. ADR 0022 Consequences records it for the owner.
 #[test]
 fn suite_cancellation_finishes_the_use_and_leaves_a_term_ignoring_test_child() {
-    use witness::fixture::rust_literal;
+    use witness::fixture::partial_path;
     let sandbox = Sandbox::new();
     sandbox.mini("#[test]\nfn sample() {}\n", true);
     let ready = sandbox.temporary.join("stubborn.pid");
+    let publish = sandbox.temporary.join("stubborn.publish");
     let release = sandbox.temporary.join("stubborn.release");
+    let script = stubborn_child_script(&ready, &publish, &release, 1200);
     sandbox.write(
         "fixture/src/lib.rs",
         format!(
@@ -1497,19 +1512,27 @@ fn suite_cancellation_finishes_the_use_and_leaves_a_term_ignoring_test_child() {
 #[test]
 fn stubborn_child_outlives_cancellation() {{
     std::process::Command::new("/bin/sh")
-        .args(["-c", concat!("trap '' TERM; echo $$ > ", {ready}, "; while [ ! -f ", {release}, " ]; do sleep 0.05; done")])
+        .args(["-c", {script:?}])
         .spawn()
         .unwrap();
     std::thread::sleep(std::time::Duration::from_secs(120));
 }}
 "#,
-            ready = rust_literal(&ready),
-            release = rust_literal(&release),
+            script = script,
         ),
     );
     let marker = sandbox.root.join("target/.gate-state/warm.use");
     let mut gate =
         sandbox.spawn(&mut sandbox.gate(&["pr", "--part", "suite", "--lease-wait", "0"]));
+    // Stand on the partial publication: the child has created its staging
+    // file and is held before writing the PID. The PID marker must not exist
+    // yet, so a parent that waits for it cannot read an empty value (#303).
+    wait_for(&partial_path(&ready), COMMAND_BUDGET);
+    assert!(
+        !ready.exists(),
+        "the PID marker must be absent until the whole PID is published"
+    );
+    fs::write(&publish, "go").unwrap();
     wait_for(&ready, COMMAND_BUDGET);
     let child: u64 = fs::read_to_string(&ready).unwrap().trim().parse().unwrap();
     gate.signal("TERM");
@@ -1736,12 +1759,122 @@ fn output_holder_wait_status_rejects_nonzero_containing_zero() {
     );
 }
 
+/// A marker published by `publish_shell_pid` is never visible empty: while the
+/// child stands between creating its staging file and writing the value, the
+/// final name does not exist; once it exists, it holds the child's whole PID.
+#[test]
+fn shell_marker_publication_is_absent_while_partial_and_holds_the_whole_pid_once_visible() {
+    use witness::fixture::{partial_path, publish_shell_pid};
+    let sandbox = Sandbox::filesystem_only();
+    let marker = sandbox.temporary.join("marker.pid");
+    let hold = sandbox.temporary.join("marker.hold");
+    let child = sandbox.spawn(
+        sandbox
+            .command("/bin/sh")
+            .args(["-c", &publish_shell_pid(&marker, &hold)]),
+    );
+    let pid = child.child.id();
+    wait_for(&partial_path(&marker), HANDSHAKE_BUDGET);
+    assert!(
+        !marker.exists(),
+        "the final name must not exist while the value is unwritten"
+    );
+    assert_eq!(fs::read_to_string(partial_path(&marker)).unwrap(), "");
+    fs::write(&hold, "go").unwrap();
+    child.finish(HANDSHAKE_BUDGET).code(0);
+    assert_eq!(fs::read_to_string(&marker).unwrap(), format!("{pid}\n"));
+    assert!(
+        !partial_path(&marker).exists(),
+        "the staging file is renamed away"
+    );
+}
+
+#[test]
+fn shell_marker_publication_exits_without_a_pid_when_buffered_close_fails() {
+    use witness::fixture::{partial_path, publish_shell_pid};
+
+    let sandbox = Sandbox::filesystem_only();
+    let marker = sandbox.temporary.join("marker.pid");
+    let hold = sandbox.temporary.join("marker.hold");
+    let continued = sandbox.temporary.join("continued");
+    fs::write(&hold, "go").unwrap();
+    let publication = publish_shell_pid(&marker, &hold);
+    // The PID fits in the buffer. A zero file-size limit fails its flush
+    // at close. Send diagnostics to the null device so the same limit does
+    // not also fail the interpreter's diagnostic output.
+    let script = format!(
+        "exec 2>/dev/null; trap '' XFSZ; ulimit -f 0 || exit 99; {publication}; : > continued"
+    );
+    let output = sandbox.run(
+        sandbox
+            .command("/bin/sh")
+            .current_dir(&sandbox.temporary)
+            .args(["-c", &script]),
+    );
+    assert!(!marker.exists(), "failed I/O published a PID marker");
+    assert_eq!(fs::read(partial_path(&marker)).unwrap(), b"");
+    assert!(
+        !continued.exists(),
+        "caller continued after failed publication"
+    );
+    assert_eq!(output.status.code(), Some(1), "{}", output.stderr);
+}
+
+#[test]
+fn shell_marker_publication_exits_when_rename_cannot_replace_the_destination() {
+    use witness::fixture::{partial_path, publish_shell_pid};
+
+    let sandbox = Sandbox::filesystem_only();
+    let marker = sandbox.temporary.join("marker.pid");
+    let hold = sandbox.temporary.join("marker.hold");
+    fs::create_dir(&marker).unwrap();
+    fs::write(&hold, "go").unwrap();
+    let publication = publish_shell_pid(&marker, &hold);
+    let script = format!("{publication}; : > continued");
+    let output = sandbox.run(
+        sandbox
+            .command("/bin/sh")
+            .current_dir(&sandbox.temporary)
+            .args(["-c", &script]),
+    );
+    assert_eq!(
+        marker.read_dir().unwrap().count(),
+        0,
+        "rename wrote into the directory"
+    );
+    assert!(
+        partial_path(&marker).is_file(),
+        "failed rename consumed staging"
+    );
+    assert!(
+        !sandbox.temporary.join("continued").exists(),
+        "caller continued after failed rename"
+    );
+    assert_eq!(output.status.code(), Some(1), "{}", output.stderr);
+}
+
+#[test]
+fn stubborn_child_exits_when_final_release_never_arrives() {
+    let sandbox = Sandbox::filesystem_only();
+    let marker = sandbox.temporary.join("marker.pid");
+    let hold = sandbox.temporary.join("marker.hold");
+    let release = sandbox.temporary.join("marker.release");
+    fs::write(&hold, "go").unwrap();
+    let script = stubborn_child_script(&marker, &hold, &release, 1);
+    let child = sandbox.spawn(sandbox.command("/bin/sh").args(["-c", &script]));
+    let pid = child.child.id();
+    child.finish(HANDSHAKE_BUDGET).code(124);
+    assert_eq!(fs::read_to_string(marker).unwrap(), format!("{pid}\n"));
+}
+
 fn interrupted_output_holder(tier: &str) {
-    use witness::fixture::rust_literal;
+    use witness::fixture::{partial_path, publish_in_rust, rust_literal};
     let sandbox = Sandbox::new();
     sandbox.mini("#[test]\nfn sample() {}\n", true);
     let boundary = Boundary::new(&sandbox);
     let waited = sandbox.temporary.join("worker.waited");
+    let publish = sandbox.temporary.join("worker.publish");
+    let publish_waited = publish_in_rust(&waited, "format!(\"{:?}\", status.code())", &publish);
     // A doc-test, for the reason given in the completed-holder test above:
     // only `cargo test --doc` still hands the gate's own pipe to what the
     // suite starts.
@@ -1756,14 +1889,14 @@ fn sample() {{}}
 /// let mut child = std::process::Command::new("/usr/bin/python3")
 ///     .args([{payload}, "holder", {socket}]).spawn().unwrap();
 /// let status = child.wait().unwrap();
-/// std::fs::write({waited}, format!("{{:?}}", status.code())).unwrap();
+/// {publish_waited}
 /// assert!(status.success());
 /// ```
 pub fn controlled_output_holder() {{}}
 "#,
             payload = rust_literal(&sandbox.temporary.join("payload.py")),
             socket = rust_literal(&boundary.path),
-            waited = rust_literal(&waited),
+            publish_waited = publish_waited,
         ),
     );
     let mut gate =
@@ -1807,6 +1940,16 @@ pub fn controlled_output_holder() {{}}
         .then(|| sandbox.run(&mut sandbox.gate(&[tier, "--part", "suite", "--lease-wait", "0"])));
     worker.alive();
     worker.release();
+    // The doc-test has reaped the worker and is held between creating its
+    // staging file and writing the status: the partial state. The status
+    // marker must not exist yet, so the exact-status read below can never see
+    // a created-but-empty file (#131).
+    wait_for(&partial_path(&waited), HANDSHAKE_BUDGET);
+    assert!(
+        !waited.exists(),
+        "the status marker must be absent until the whole status is published"
+    );
+    fs::write(&publish, "go").unwrap();
     wait_for(&waited, HANDSHAKE_BUDGET);
     require_successful_worker_wait(&fs::read_to_string(waited).unwrap());
     require_process_gone(&sandbox, worker.ready["pid"].as_u64().unwrap());
