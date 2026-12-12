@@ -493,11 +493,16 @@ impl Entity { pub fn validate_storage_input(&self) -> Result<()>; }        // Er
   changes `task_id` or `agent_id` of a persisted claim is refused by SQLite's native guard (`Unrepresentable`, "claimed
   run identity"), and decision 8's change did not add the guard to the references. Decision 10 adds it, for a Run that
   `allocate_claimed_run` made, and the parity of that case is recorded in "Added for issue 441 (ADR 0020 decision 10)"
-  below, not here. Which refusal wins when more than one applies is not part of
-  the contract, except that all three answer `AlreadyExists` and `IdAlias` before a representability refusal on `create`
-  and a stale revision before it on `update`; on `update` of a row at the revision ceiling SQLite answers the exhausted
-  counter first and the references the refusal (issue 545). The bound constants are duplicated between
-  `orch-core` and the SQLite codec (issue 544).
+  below.
+- **Task refusal order (issue 545, ADR 0020 decision 8).** All three adapters check the stored row and expected
+  revision, then validate the caller's Task, then increment the revision. At the ceiling (`u64::MAX` for the
+  references and `i64::MAX` for SQLite), a stale revision is `StaleRevision`. With a matching revision, an
+  invalid value is `Unrepresentable` and a valid one is `CounterExhausted`. The `create` precedence of
+  `AlreadyExists` and `IdAlias` over `Unrepresentable`, and SQLite's detection of a damaged counter during lookup,
+  are verified from code. For other families, the existing precedence of `AlreadyExists` and `IdAlias` on
+  `create`, and of a stale revision on `update` away from the ceiling, applies when a representability refusal
+  also applies. The contract specifies no ceiling order for another family. The bound constants are duplicated
+  between `orch-core` and the SQLite codec (issue 544).
 
 #### Added for issue 441 (ADR 0020 decision 10)
 

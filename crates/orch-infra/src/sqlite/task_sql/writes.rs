@@ -156,8 +156,8 @@ impl<'a, 'conn> TaskWrite<'a, 'conn> {
 
     fn update_inner(&mut self, task: Task, expected: Revision) -> Result<Record> {
         let (_, position) = self.current(&task.id, expected)?;
-        let revision = next_revision(expected)?;
         codec::validate(&task).map_err(write_error)?;
+        let revision = next_revision(expected)?;
         let detail = codec::encode(self.sql.disk, &task).map_err(write_error)?;
         self.atomic(|this| {
             let mut values = vec![Value::Text(this.sql.project.into())];

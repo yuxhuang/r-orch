@@ -1100,16 +1100,12 @@ it is not the T10 acceptance, which is recorded in "T10 acceptance record" below
 
 [ADR 0020](../decisions/0020-storage-consumer-contracts.md) decision 8 records the decision, the spec's "Permanent input
 refusal (issue 441)" (under "Storage port v2") states the contract, and `docs/TRAITS-FROZEN.md` ("Added for issue 441")
-records the signatures. T12's first Task write and retry classification need a caller input that can never be stored to
-be told from a fault that may clear. `main` at `7800f65a7` has no such variant: SQLite answered a refused Task or Context
-with `StoreError::Backend` and a fixed message, and the memory and file references accepted the same input. The change
-that carries this section adds `StoreError::Unrepresentable`, makes the three adapters refuse the same Task keys, Task
-times and Context provenance, and maps SQLite's native refusal after its failure observation. It adds no schema, no
-stored data, no signature beyond the variant and two validators, and no caller; no daemon path uses it. A test result is
-a receipt of the PR that carries the change, not a statement of this plan.
+records the signatures. PR #552 landed the ordinary Task and Context refusal contract at `f1861be2`. The
+three adapters refuse the same Task keys, Task times and Context provenance with `StoreError::Unrepresentable`.
+SQLite maps the native refusal after observing it in its failure state. T12's first Task write and retry
+classification need this distinction from backend faults.
 
-**What exists.** Read at the code commit `deb18c4cb` (tree `361ed8e8b`), which is `aea90b200` plus two restored test
-strings, on `f4e3bde1e`, on `7800f65a7`.
+**Landed pieces.** The original code candidate was `deb18c4cb` (tree `361ed8e8b`).
 
 | Piece | Where | State |
 |---|---|---|
@@ -1122,8 +1118,8 @@ strings, on `f4e3bde1e`, on `7800f65a7`.
 | Fixtures the new rule invalidated | `crates/orch-core/src/test_support/factories.rs`, `crates/orch-engine/src/orchestrator/claim_v2/tests.rs`, `crates/orch-infra/src/sqlite/task_page/tests.rs` | Migrated; deliberately invalid inputs stay invalid |
 | The claimed-Run lifecycle proof on three adapters | T12's claim-allocation lifecycle task | **Held, not built** (the proof on a real run); the allocation it needs, and the three-adapter proof of the guard, are the slice "Claimed Run allocation (issue 441)" below, built by the producer's change and inactive |
 
-**Commands that select what exists, and the counts to expect** (Linux, a private checkout, the default Cargo target;
-a selection that matches zero tests, or ignores one, fails the check):
+**Original test selections and counts at PR #552** (Linux, a private checkout, the default Cargo target).
+The #545 section below lists the expected counts for the integrated fix.
 
 | Command | Expect |
 |---|---|
@@ -1143,8 +1139,8 @@ for its run, and on SQLite read the four native `set_by_*` columns before and af
 matrix on the first head passed 44 and failed 16, the converter-only repair passed 48 and failed 18, the claim fixtures
 passed 0 and failed 42 before their migration, an unbounded libtest run of the `storage::` library selection failed 163
 with `TooManyOpenFiles` at a soft limit of 1,024 files and passed (471, 1 ignored) with `--test-threads=4`, and the first
-scoped Clippy run reported `type_complexity` in a test helper before a named alias fixed it. The matrix count of 66 is
-provisional until the final freeze of the change's head.
+scoped Clippy run reported `type_complexity` in a test helper before a named alias fixed it. PR #552 landed the
+66-test matrix. The additional Task precedence tests are listed in "Task refusal precedence (issue 545)" below.
 
 **Held: the identity of a claimed Run** (the lead's decision of 28 November 2026, option A). The change that carried
 this section proved the ordinary public-port refusal and claimed no parity for a claimed Run: SQLite's native guard refuses
@@ -1167,9 +1163,35 @@ development-fast results and the current-`main` hosted Linux `check` and `test` 
 merge state. Nothing in this section releases them. The claimed-Run proof above is a separate hold.
 
 **Follow-ups kept with their issues (none is a contract waiver):** #544, the 65,536 and canonical-time bounds are written
-in `orch-core` and in the SQLite codec and only the shared tests keep them equal; #545, which refusal wins on `update` of a
-row at the revision ceiling; #546, the stored document bound of a retry diagnostic on SQLite against R97's whole-text
-promise: decided by the lead's rulings of 2026-11-29 and built by PR #578, with one independent code review passed with conditions and no hosted CI on the actual merge yet ("Retry diagnostic format v2 (issue 546)"). The security reasoning behind the bounds and the evidence for them stay private.
+in `orch-core` and in the SQLite codec and the shared tests keep them equal. #545 has its own section below.
+For #546, PR #578 landed the retry storage format that preserves R97's whole-text promise ("Retry diagnostic format
+v2 (issue 546)"). The security reasoning behind the bounds and the evidence for them stay private.
+
+### Task refusal precedence (issue 545)
+
+[ADR 0020](../decisions/0020-storage-consumer-contracts.md) decision 8 records the Task update order accepted on
+29 November 2026. A Task update checks the stored row and expected revision, then validates the value, then increments
+the revision. The fix moves SQLite's validation ahead of the increment in `TaskWrite::update_inner`. The
+spec's "Permanent input refusal (issue 441)" lists the stale, invalid and valid controls and the unchanged-row
+assertions. The contract specifies no ceiling order for another family. This slice has no daemon caller.
+
+| Linux test selection | Expected with #545 integrated |
+|---|---|
+| `cargo test -p orch-infra --test permanent_input` | 75 total, the 66 from PR #552 plus three stale controls and six durable ceiling tests |
+| The same with `-- file_ceiling::` or `-- sqlite_ceiling::` | 3 each |
+| The same with `-- stale_invalid_update_keeps_stale_precedence_and_state` | 3, one per adapter |
+| `cargo test -p orch-core --features test-support --lib -- revision_ceiling` | 3 private memory ceiling tests |
+
+**Previous verification.** The original #545 freeze recorded 75 public and three private memory tests passing, and
+a subsequent development `fast` run on the corrected combined head passed 7,151 tests with 14 ignored. The earlier
+characterization run failed the #494 snapshot retirement test (6,906 passed, one failed, 13 ignored). Its isolated
+retry passed. An intermediate development run failed the blob round-trip and single-writer admission tests
+(7,084 passed, two failed, 14 skipped). The initial and interrupted attempts remain in the private evidence.
+
+**Current verification.** The documentation and implementation are reconciled against the current base in parallel.
+The prior tests and reviews apply to their original heads. The integrated change needs its own verification, review
+of changed bytes and successful Linux `check` and `test` on the actual merge. T12 first-use and acceptance gates
+continue to apply.
 
 ### Claimed Run allocation (issue 441)
 
@@ -3234,7 +3256,8 @@ result, and the earlier discriminator and the broader control of #480 stand as r
 | T10, active readers (R127) and the physical R142 corpus (development member `6706afcbc`) | One commit on `07fecf1ed`, not part of PR 385 when read and not wired (it landed on `main` as PR #424, `e087144be`, and the daemon does not call it): the adapter side of R127 (one passive checkpoint on its own connection, the backlog from its frame counts, interruption of a read that is older than 30 s while the backlog is over 256 MiB, `snapshot_expired` for that one owned snapshot) and the physical R142 corpus as `cfg(test)` code on the borrowed entity driver and the shared failure state. Development runs on Linux: `sqlite::read_pool::` 11 passed, `sqlite::storage::` 57 passed, 0 failed (the plan's "As built at `6706afcbc`" has the tests; the 22 physical tests passed in the same development run). Not done: the checkpoint job and its schedule (T15), a whole `fast` run, a hosted run, an independent review, the corpus's whole current qualification, the freeze and the acceptance; nothing is activated |
 | T10 acceptance (storage only) | Recorded in "T10 acceptance record" above, from `main` at `550fa43ad` (tree `214c8a372`) and the hosted push run 46135776569, which passed `check`, `test` and `ambient`. The whole review of PR #427's landing (`24c40bcf4`) and the delta review of the 32 commits after it each passed with conditions; the records of the Linux runs, of issues 166, 167, 286, 379 and 409 (the five closing lines of the pull request that carries it), of issue 127 (the owner closes it by hand) and of what stays open are in that subsection. Nothing is wired or activated, and T12, the importer and every later consumer keep their gates |
 | T8 and T10, retry diagnostic format (issue 546) | Built by PR #578 on `main` `aa7cb89c1`: the lead's rulings of 2026-11-29 (ADR 0020 decision 11, the spec's "Retry diagnostic format v2 (SQLite, issue 546)", the plan's section of that name, `docs/TRAITS-FROZEN.md`, the RUNBOOK and the README upgrade note) and the code that builds them: migration 007, the v2 header and readers, the write path, `check_named_complete`, `named_objects_page` and the pull verifier. Integrated runs on the first head of the PR (builder): focused adapter 101/0, migration 19/0/1, `permanent_input` 66/0, `retry_stream` 14/0, development fast first failed (7,208 passed, 2 failed, 15 ignored: two `s17` peer-readiness tests, issue 527, each passing alone) and then passed on the unchanged head (7,210 passed, 0 failed, 15 ignored), neither hosted CI. Hosted `check` and `test` succeeded on that head and apply to it alone. One independent code review passed with conditions; this documentation corrects its two findings and awaits a scope-limited delta review and fresh hosted CI. The private driver of G6(b) is a recorded check, not CI. The consumers are not built. Issue 546 stays open until the implementation is qualified; T24 activation waits for a verified commit of `main` that contains the migration (LD1) |
-| T8 and T10, permanent input refusal (issue 441) | Contract written by this documentation (ADR 0020 decision 8, the spec's "Permanent input refusal (issue 441)", `docs/TRAITS-FROZEN.md`, the plan's section of that name) for a code candidate whose head is `deb18c4cb` (five commits on `7800f65a7`; draft PR pending). Linux, read from that head: the public matrix `permanent_input` passed 66 of 66 (provisional until the final freeze), the private unit tests and the fixture selections of the plan's section passed with the counts it gives. Pending: development `fast` on the completed head, the independent code and static security delta reviews, the hosted Linux `check` and `test` on the actual merge, and the lead's recommendation. The identity of a claimed Run is held with T12 and issue 441 stays open. Nothing is wired into the daemon, no consumer is released, and no acceptance of T12's first use follows |
+| T8 and T10, permanent input refusal (issue 441) | ADR 0020 decision 8 and the original permanent-input matrix landed in PR #552 (`f1861be2`). PR #573 (`047cc50b`) landed the separate claimed-Run allocation contract and guard proof. T12 first-use and acceptance gates continue to apply. |
+| T8 and T10, Task refusal precedence (issue 545) | ADR 0020 decision 8 and "Task refusal precedence (issue 545)" above describe the Task-only fix and the matrix expected after integration. The earlier combined-head results retain their original scope. Current integration, review and actual-merge CI are pending. |
 | T12 and the storage port, claimed Run allocation (issue 441) | Contract written by this documentation (ADR 0020 decision 10, the spec's "Claimed Run allocation (issue 441)" and R144, the plan's section of that name, one changelog fragment) from the lead's decision of 28 November 2026 (option A), read against `main` at `55cc79e06`: `LeaseWrite` has three implementers and no operation that creates a Run, the SQLite claim tuple, its `CHECK`, its three unique indexes and its native guard exist, the references have no binding, and no `run_no` or `attempt_no` counter exists. The producer's implementation on the memory fake, the file reference and SQLite and its public matrix (47) are frozen at a code head, and the as-built sync (C3) and the `docs/TRAITS-FROZEN.md` entry are written from it ("As built (C3)" in that section). Pending: three differences of the as-built code from the contract text, pending the lead's disposition, the independent code review and any security review the lead requires, and `fast` and the hosted Linux `check` and `test` on the actual merge. Nothing is wired: the daemon uses the file backend, `claim_v2` still calls `claim_lease` and an ordinary `create`, and issue 441 stays open for T12's integrated lifecycle proof and the controller's acceptance |
 | T12, workspace ownership port and process entry (R145) | Contract written by this documentation (ADR 0017 decision 29, the spec's R145 and "Workspace port and process entry", `docs/TRAITS-FROZEN.md` Amendment 4, the plan's subsection of that name), from `main` at `aa7cb89c1`. Nothing is built: no `orch-core` name, no helper, no test of R145 exists. The slices W1 to W4 are separate tasks with separate paths; of the spec's three open points, point 1 is decided by the held-process contract (next row) and points 2 and 3 are not. No first-use or acceptance hold moves |
 | T12, workspace claim, fill and removal (R145 (2) and (7)) | Contract written by this documentation (ADR 0017 decision 31, the spec's "Claiming, filling and removing a task's directory", `docs/TRAITS-FROZEN.md` Amendment 4 rules 7 to 9, the plan's subsection of that name) on the held-process and process-start documentation, from the owner's disposition of 2026-11-29 (escalation 13, option A), the independent security challenge of the producer design, and the owner's disposition of the same day on escalation 14 (option 1), which accepts Git's own recursive cleanup of a failed or interrupted initialization as a sixth same-user residual for 1.1 (H1, decided; reassessed at 2.0). Nothing is built: the helper's new operations, the workspace implementation and every vector WV1 to WV32 are owed. Nothing is held on account of H1; the integration hold and all release evidence, and every process, first-use, qualification, activation and publication gate, stand |
