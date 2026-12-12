@@ -13,9 +13,10 @@ use std::time::Duration;
 use common::{Rig, ScriptedProcessManager, adapter_fixture};
 use orch_core::test_support::{make_agent, make_task};
 use orch_domain::{
-    AdapterErrorKind, Agent, AgentStatus, RunEventType, RunStatus, Task, TaskStatus, TokenUsage,
+    AdapterErrorKind, Agent, AgentStatus, OrchestratorEvent, RunEventType, RunStatus, Task,
+    TaskStatus, TokenUsage, default_config,
 };
-use orch_infra::adapters::{AntigravityAdapter, GrokAdapter, PiAdapter};
+use orch_infra::adapters::{AntigravityAdapter, ClaudeAdapter, GrokAdapter, PiAdapter};
 
 fn agent(id: &str, name: &str, adapter: &str) -> Agent {
     Agent {
@@ -48,6 +49,170 @@ fn only_run(rig: &Rig) -> orch_domain::Run {
     let runs = rig.runs.snapshot();
     assert_eq!(runs.len(), 1, "expected exactly one run");
     runs.into_iter().next().expect("a run")
+}
+
+// ── Claude ───────────────────────────────────────────────────────────────
+
+const CLAUDE_TASK: &str = "tsk_claude";
+const CLAUDE_DEPENDENT: &str = "tsk_claude_dependent";
+const CLAUDE_RETRY_DELAY_MS: u64 = 1_234;
+
+async fn claude_rig(max_attempts: u32, prompt_dir: &std::path::Path) -> Rig {
+    let processes = ScriptedProcessManager::new(12345);
+    let mut config = default_config();
+    config.scheduling.poll_interval_ms = 100_000;
+    config.scheduling.retry_base_delay_ms = CLAUDE_RETRY_DELAY_MS;
+    let rig = Rig::with_config(
+        vec![
+            Task {
+                max_attempts,
+                ..task(CLAUDE_TASK, "Run Claude")
+            },
+            Task {
+                depends_on: vec![CLAUDE_TASK.into()],
+                ..task(CLAUDE_DEPENDENT, "Use the prerequisite result")
+            },
+        ],
+        vec![agent("agt_claude", "claude-engineer", "claude")],
+        Arc::new(
+            ClaudeAdapter::new(processes.clone())
+                .with_system_prompt_directory(Some(prompt_dir.to_owned())),
+        ),
+        processes,
+        config,
+    );
+
+    rig.orchestrator.daemon_tick(true).await.unwrap();
+    assert_eq!(rig.task(CLAUDE_TASK).status, TaskStatus::InProgress);
+    assert_eq!(rig.task(CLAUDE_DEPENDENT).status, TaskStatus::Todo);
+    assert_eq!(rig.processes.spawns().len(), 1);
+    rig
+}
+
+async fn finish_claude(rig: &Rig, result: &serde_json::Value, exit_code: i32) {
+    rig.processes.write_line(&result.to_string()).await;
+    rig.processes.close_stdout();
+    rig.processes.close_stderr();
+    rig.processes.exit(exit_code);
+}
+
+async fn check_claude_turn_limit(exit_code: i32, max_attempts: u32) {
+    let prompt_dir = tempfile::tempdir().unwrap();
+    let rig = claude_rig(max_attempts, prompt_dir.path()).await;
+    let result = serde_json::json!({
+        "type": "result",
+        "subtype": "error_max_turns",
+        "is_error": true,
+        "terminal_reason": "max_turns",
+        "stop_reason": "tool_use",
+        "errors": ["Reached maximum number of turns (10)"],
+        "usage": {"input_tokens": 11, "output_tokens": 7, "cache_read_input_tokens": 3}
+    });
+    finish_claude(&rig, &result, exit_code).await;
+    let retrying = max_attempts > 1;
+    let expected = if retrying {
+        TaskStatus::Retrying
+    } else {
+        TaskStatus::Failed
+    };
+    rig.wait_for_status(CLAUDE_TASK, expected).await;
+    // Finish holds the state lock through retry enqueue or failure cascade.
+    rig.orchestrator.daemon_tick(true).await.unwrap();
+
+    let run = only_run(&rig);
+    assert_eq!(run.attempt, 1);
+    assert_eq!(run.status, RunStatus::Failed);
+    let error = run.error.as_deref().expect("persisted provider failure");
+    assert!(error.contains("max_turns"), "{error}");
+    assert!(
+        error.contains("Reached maximum number of turns (10)"),
+        "{error}"
+    );
+    let tokens = run.tokens.expect("persisted provider usage");
+    assert_eq!((tokens.input, tokens.output, tokens.cache_read), (11, 7, 3));
+    let events = rig.runs.peek_events(&run.id);
+    let [event] = events.as_slice() else {
+        panic!("expected one terminal event: {events:?}")
+    };
+    assert_eq!(event.event_type, RunEventType::Error);
+    let data: serde_json::Value = serde_json::from_str(event.data.as_str().unwrap()).unwrap();
+    assert_eq!(data, result);
+    assert_eq!(rig.task(CLAUDE_TASK).status, expected);
+
+    let retries: Vec<_> = rig
+        .events()
+        .into_iter()
+        .filter_map(|event| match event {
+            OrchestratorEvent::RunRetry {
+                run_id,
+                attempt,
+                delay_ms,
+            } => Some((run_id, attempt, delay_ms)),
+            _ => None,
+        })
+        .collect();
+    if retrying {
+        assert_eq!(retries, [(run.id, 2, CLAUDE_RETRY_DELAY_MS)]);
+        assert_eq!(rig.task(CLAUDE_DEPENDENT).status, TaskStatus::Todo);
+        assert!(rig.transitions(CLAUDE_DEPENDENT).is_empty());
+    } else {
+        assert!(retries.is_empty());
+        assert_eq!(rig.task(CLAUDE_DEPENDENT).status, TaskStatus::Failed);
+        assert_eq!(rig.transitions(CLAUDE_DEPENDENT), ["todo→failed"]);
+    }
+    assert_eq!(rig.processes.spawns().len(), 1);
+}
+
+#[tokio::test]
+async fn claude_turn_limit_with_zero_exit_obeys_retry_budget() {
+    check_claude_turn_limit(0, 2).await;
+    check_claude_turn_limit(0, 1).await;
+}
+
+#[tokio::test]
+async fn claude_turn_limit_with_nonzero_exit_obeys_retry_budget() {
+    check_claude_turn_limit(1, 2).await;
+    check_claude_turn_limit(1, 1).await;
+}
+
+#[tokio::test]
+async fn claude_success_releases_the_dependent() {
+    let prompt_dir = tempfile::tempdir().unwrap();
+    let rig = claude_rig(2, prompt_dir.path()).await;
+    finish_claude(
+        &rig,
+        &serde_json::json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "result": "ready",
+            "usage": {"input_tokens": 11, "output_tokens": 7}
+        }),
+        0,
+    )
+    .await;
+    rig.wait_for_status(CLAUDE_TASK, TaskStatus::Done).await;
+    let run = rig
+        .runs
+        .snapshot()
+        .into_iter()
+        .find(|run| run.task_id == CLAUDE_TASK)
+        .unwrap();
+    assert_eq!(run.status, RunStatus::Succeeded);
+    assert_eq!(run.tokens.expect("successful usage").total, 18);
+    assert_eq!(run_event_types(&rig, &run.id), [RunEventType::Done]);
+    assert_eq!(
+        rig.task(CLAUDE_TASK)
+            .proof
+            .unwrap()
+            .agent_summary
+            .as_deref(),
+        Some("ready"),
+    );
+
+    rig.orchestrator.daemon_tick(true).await.unwrap();
+    assert_eq!(rig.task(CLAUDE_DEPENDENT).status, TaskStatus::InProgress);
+    assert_eq!(rig.processes.spawns().len(), 2);
 }
 
 // ── Pi ───────────────────────────────────────────────────────────────────

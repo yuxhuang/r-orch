@@ -470,6 +470,32 @@ async fn an_unknown_event_type_becomes_output() {
 }
 
 #[tokio::test]
+async fn either_explicit_failure_marker_makes_a_claude_result_terminal() {
+    for result in [
+        json!({"type": "result", "is_error": true, "result": "Provider failed"}),
+        json!({"type": "result", "subtype": "error_max_turns", "terminal_reason": "max_turns"}),
+    ] {
+        let collected = run(Script::lines([result.to_string()])).await;
+        assert_eq!(collected.kinds(), [AgentEventKind::Error]);
+        assert_eq!(collected.first().data, result);
+        let reason = result
+            .get("result")
+            .or_else(|| result.get("terminal_reason"))
+            .unwrap();
+        assert!(collected.error_message().contains(reason.as_str().unwrap()));
+    }
+}
+
+#[tokio::test]
+async fn an_ordinary_error_event_with_a_clean_exit_remains_telemetry() {
+    let collected = run(Script::lines([
+        r#"{"type":"error","error":"temporary diagnostic"}"#,
+    ]))
+    .await;
+    assert_eq!(collected.expect_ok().kinds(), [AgentEventKind::Error]);
+}
+
+#[tokio::test]
 async fn a_non_zero_exit_without_a_done_event_fails_the_run() {
     let collected = run(Script::new().exit(1)).await;
     assert_eq!(

@@ -18,16 +18,21 @@ use std::sync::{Arc, Once};
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
-use orch_core::adapter::{Adapter, AdapterError, AdapterTestResult, ExecuteHandle, ExecuteParams};
+use orch_core::adapter::{
+    Adapter, AdapterError, AdapterTestResult, AgentEvent, AgentEventKind, ExecuteHandle,
+    ExecuteParams,
+};
 use orch_core::clock::Clock;
 use orch_core::process::{DEFAULT_KILL_GRACE, ProcessManager, SpawnOptions, StdioMode};
 use orch_domain::AdapterErrorKind;
+use serde_json::Value;
 use tempfile::TempPath;
 use tokio::io::AsyncWriteExt;
 use tokio::runtime::{Handle, RuntimeFlavor};
 
 use super::util::{
-    parse_stream_json_line, probe_version, streaming_events, system_clock, version_probe_failure,
+    parse_stream_json_line, probe_version, streaming_events_with_result_failure, system_clock,
+    version_probe_failure,
 };
 use crate::process::spawn::{ChildWriter, StderrPolicy, spawn_child};
 
@@ -369,6 +374,51 @@ fn write_prompt(stdin: Option<ChildWriter>, prompt: String) {
     });
 }
 
+fn parse_claude_line(line: &str, clock: &dyn Clock) -> Option<(AgentEvent, Option<AdapterError>)> {
+    let mut event = parse_stream_json_line(line, clock, true)?;
+    if event.kind != AgentEventKind::Done {
+        return Some((event, None));
+    }
+
+    let result = &event.data;
+    let terminal_reason = result.get("terminal_reason").and_then(Value::as_str);
+    let subtype = result.get("subtype").and_then(Value::as_str);
+    if result.get("is_error").and_then(Value::as_bool) != Some(true)
+        && !subtype.is_some_and(|subtype| subtype.starts_with("error_"))
+        && terminal_reason != Some("max_turns")
+    {
+        return Some((event, None));
+    }
+
+    let details = [
+        terminal_reason,
+        subtype,
+        result.get("result").and_then(Value::as_str),
+    ]
+    .into_iter()
+    .flatten()
+    .chain(
+        result
+            .get("errors")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str),
+    )
+    .filter(|detail| !detail.trim().is_empty())
+    .collect::<Vec<_>>();
+    let mut message = "Claude reported a failed result".to_owned();
+    if !details.is_empty() {
+        message.push_str(": ");
+        message.push_str(&details.join(": "));
+    }
+
+    event.kind = AgentEventKind::Error;
+    let failure = AdapterError::new(message, None);
+    event.error_kind = Some(failure.kind);
+    Some((event, Some(failure)))
+}
+
 #[async_trait]
 impl Adapter for ClaudeAdapter {
     fn kind(&self) -> &'static str {
@@ -409,14 +459,14 @@ impl Adapter for ClaudeAdapter {
 
         let pid = io.pid;
         let clock = Arc::clone(&self.clock);
-        let events = streaming_events(
+        let events = streaming_events_with_result_failure(
             io,
             move |line| {
                 // Owning the file here ties its deletion to the event stream
                 // being dropped; `the_system_prompt_file_is_removed_after_the_run`
                 // and `..._when_the_run_is_dropped` depend on this capture.
                 let _keep_alive = &system_prompt_file;
-                parse_stream_json_line(line, clock.as_ref(), true)
+                parse_claude_line(line, clock.as_ref())
             },
             "Claude",
             params.cancel,

@@ -134,6 +134,25 @@ pub fn streaming_events<P>(
 where
     P: FnMut(&str) -> Option<AgentEvent> + Send + 'static,
 {
+    streaming_events_with_result_failure(
+        io,
+        move |line| parse(line).map(|event| (event, None)),
+        adapter_name,
+        cancel,
+    )
+}
+
+/// Deliver a failed result's event before returning its failure as a stream
+/// error, so consumers can record the provider payload and usage first.
+pub(super) fn streaming_events_with_result_failure<P>(
+    io: ChildIo,
+    mut parse: P,
+    adapter_name: &'static str,
+    cancel: CancellationToken,
+) -> BoxStream<'static, std::result::Result<AgentEvent, AdapterError>>
+where
+    P: FnMut(&str) -> Option<(AgentEvent, Option<AdapterError>)> + Send + 'static,
+{
     let ChildIo {
         stdout,
         exit,
@@ -143,6 +162,7 @@ where
 
     Box::pin(async_stream::try_stream! {
         let mut got_done_event = false;
+        let mut result_failure = None;
 
         if let Some(stdout) = stdout {
             let mut lines = Box::pin(read_lines(stdout));
@@ -158,7 +178,10 @@ where
                         break;
                     }
                 };
-                if let Some(event) = parse(&line) {
+                if let Some((event, failure)) = parse(&line) {
+                    if result_failure.is_none() {
+                        result_failure = failure;
+                    }
                     if event.kind == AgentEventKind::Done {
                         got_done_event = true;
                     }
@@ -179,6 +202,13 @@ where
         }
 
         let outcome = exit.wait().await;
+
+        if let Some(mut failure) = result_failure
+            && !cancel.is_cancelled()
+        {
+            failure.exit_code = outcome.code;
+            Err(failure)?;
+        }
 
         // A `done` event suppresses every exit-code error, and so does an
         // aborted run. `code == None` (killed by a signal) does not throw.
