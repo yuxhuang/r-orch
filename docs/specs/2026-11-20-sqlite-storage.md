@@ -2268,7 +2268,7 @@ path calls it. The engine's `claim_v2` reservation still calls `claim_lease` and
   | `claimed_run_an_exhausted_counter_restores_everything`: each counter at `i64::MAX` is `CounterExhausted` and nothing changes | yes | yes | yes |
   | `claimed_run_damaged_allocation_state_is_refused_and_never_repaired`: refused, nothing changed, no counter raised | yes (10 kinds) | yes (13 kinds) | yes (6 kinds with their exact error variants, then the six again with the two epoch controls through a real `SqliteStorage`: the writer keeps serving) |
   | `file_claimed_run_legacy_document_reads_as_unclaimed`: a document without the section; an ordinary Run reassignable; the first grant issues 1 and 1 | | yes | |
-  | `file_claimed_run_guard_and_counters_survive_release_and_reopen` and `sqlite_claimed_run_guard_and_counters_survive_release_and_reopen`: each field, live and released, before and after a reopen; numbering continues | | yes | yes |
+  | `file_claimed_run_guard_and_counters_survive_release_and_reopen` and `sqlite_claimed_run_worker_guard_and_counters_survive_release_and_reopen`: each field, live and released, before and after a reopen; numbering continues | | yes | yes |
   | `sqlite_claimed_run_pristine_database_issues_one_and_one`: no counter rows read as no claims, and the rows exist afterwards; each wrong principal field is refused first | | | yes |
   | `claimed_run_caught_late_failure_restores_lease_tuple_references_and_counters`, `claimed_run_counter_keys_keep_full_literal_and_indirect_identities_separate` | | | yes |
 
