@@ -1477,7 +1477,7 @@ async fn prepare_inner(
         legacy_pins.sort_by(|a, b| a.path.cmp(&b.path));
         for row in &config.rows {
             storage_admission
-                .observe(row, 0, row.key.len() as u64, false, &options.budget)
+                .observe_config(row, &options.budget)
                 .map_err(PreflightError::Memory)?;
         }
         for retry in &state.retries {
