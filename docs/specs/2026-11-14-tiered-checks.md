@@ -6,8 +6,8 @@ A pull-request run can receive an event merge (`GITHUB_SHA`) that GitHub has sin
 replaced because the target branch moved. This amendment records the contract of
 the `preflight` job built by draft PR 414 (head `ca534eda0a4d2f40b664c589f1bf3f1947798ff8`).
 It changes no required check name, no tier rule and no part of the gate; PRs
-only. Closes #405 and nothing else; the review findings that PR 414 leaves open
-are #415 and #416.
+only. PR 414 closes #405. The 2026-11-27 review tracked #415 and #416 as
+follow-ups.
 
 | Requirement | Contract |
 |---|---|
@@ -15,7 +15,7 @@ are #415 and #416.
 | P2: live identity | Through the GitHub API it requires that the live PR has the event's number, is open, belongs to the event repository, targets the event's base branch and has the event's head SHA. A difference is a refusal that needs a fresh event, not a retry. |
 | P3: live pair | `ls-remote` reads the target branch tip, the PR head ref and the advertised PR merge ref. The head ref must equal the event head. |
 | P4: ordered parents | A merge qualifies only if it has exactly two parents, in this order: the current target tip, then the event head. If the event merge matches, no fetch is made (fast path). Otherwise the advertised merge is fetched by SHA at depth 2, never by the moving ref, and checked the same way. |
-| P5: stale or missing merge | While the advertised merge is stale or unpublished, it polls inside the same deadline. Expiry is a refusal. |
+| P5: stale or missing merge | While the advertised merge is stale or unpublished, it polls inside the same deadline, pausing between polling iterations for 1, 2, 3, 4, then 5 seconds, with later pauses staying at 5 seconds. An advertised merge already fetched and rejected for the current target tip and head is not fetched again until the advertisement, the tip or the head changes. Expiry is a refusal. |
 | P6: recheck before output | Identity and refs are read again after a fetch and before output, on the fast path as well. The loop publishes only a pair that is still current. |
 | P7: outputs | Exactly two outputs, `merge` (the verified merge SHA) and `base` (its first parent), written in one step immediately before exit 0. The log shows the observed and expected hashes and the verified tree. A killed or refused run publishes nothing. |
 | P8: fail closed | Any failed, malformed, duplicated or indeterminate lookup, fetch or parse refuses. Partial output does not rescue a failed call. No refusal is retried inside the job. |
@@ -33,13 +33,19 @@ changed head or target needs a fresh `pull_request` event (a pushed commit, or
 close and reopen), which for a changed head also needs delta review and fresh CI.
 Only the target moving keeps the head review.
 
-Not proven at this head: the hosted run 45949276424 took the fast path, so the
-stale-merge branch has local fixture coverage only (P4–P6; recording a hosted
-recovery is #416). Open follow-ups, none part of this amendment: polling rate
-and transient lookup failures (#415: one second between reads, two API requests
-a second measured on a stale merge, and one failed lookup refuses), and negative
-fixtures for the open-state and repository terms plus an exact permissions
-assertion (#416).
+The 2026-11-27 PR 414 review recorded hosted run 45949276424 on the fast path.
+
+**2026-12-12 follow-up.** Decision A for #415 retains P8 for release 1.1. The
+first failed API lookup, ref lookup or fetch immediately refuses preflight,
+including during polling. Recover by rerunning all jobs of the same workflow
+run as described in the RUNBOOK above.
+
+The lower #416 commit already contains refusal fixtures for a closed PR and a
+wrong base repository, plus an assertion that the preflight job's permissions
+mapping contains exactly `contents: read` and `pull-requests: read`. The stale-merge
+branch (P4–P6) has local fixture coverage. T27 still requires the first genuine
+hosted stale-event recovery, with the hosted run ID, the resolved merge's ordered
+parents and its tree recorded.
 
 ## PR3 implementation clarification — 2026-11-17
 

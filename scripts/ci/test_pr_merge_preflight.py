@@ -141,6 +141,169 @@ class MergePreflight(unittest.TestCase):
         shim.chmod(0o700)
         self.env['PATH'] = str(bindir) + os.pathsep + self.env['PATH']
 
+    def count_calls(self, git_before=''):
+        """Log every API request and Git subcommand; `git_before` runs after logging."""
+        log = self.root / 'calls'
+        curl = self.root / 'api-bin' / 'curl'
+        curl.write_text(f'#!/bin/sh\necho api >> {shlex.quote(str(log))}\ncat "$PR_FIXTURE"\n')
+        self.shim_git(before=f'echo "$1" >> {shlex.quote(str(log))}\n' + git_before)
+        return log
+
+    def calls(self, log):
+        names = log.read_text().split() if log.exists() else []
+        return {name: names.count(name) for name in ('api', 'ls-remote', 'fetch')}
+
+    def test_stale_advertised_merge_is_fetched_once_and_polled_slowly(self):
+        # Before the change this made about two API requests a second and
+        # fetched the same rejected object every second (#415).
+        self.publish(self.other, self.head)
+        self.git('push', '-q', 'origin', f'{self.merge}:refs/pull/7/merge')
+        log = self.count_calls()
+        started = time.monotonic()
+        result = self.run_preflight(PR_MERGE_TIMEOUT_SECONDS='4')
+        self.assertLess(time.monotonic() - started, 6)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.output.read_text(), '')
+        self.assertIn('deadline expired', result.stderr)
+        calls = self.calls(log)
+        self.assertEqual(calls['fetch'], 1, calls)
+        self.assertEqual(result.stdout.count('observed candidate'), 1)
+        # Reads at 0s (twice, around the one fetch), 1s and 3s; the next
+        # pause (3s) outlasts the deadline.
+        self.assertTrue(3 <= calls['api'] <= 4, calls)
+        self.assertEqual(calls['api'], calls['ls-remote'])
+
+    def test_unpublished_merge_is_polled_slowly(self):
+        self.publish(self.other, self.head)
+        log = self.count_calls()
+        result = self.run_preflight(PR_MERGE_TIMEOUT_SECONDS='4')
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.output.read_text(), '')
+        calls = self.calls(log)
+        self.assertEqual(calls['fetch'], 0, calls)
+        self.assertTrue(2 <= calls['api'] <= 3, calls)
+        self.assertEqual(calls['api'], calls['ls-remote'])
+
+    def test_rejected_merge_is_refetched_when_the_pair_changes(self):
+        # The same stale object stays advertised while the target tip moves
+        # on: it was rejected for the old pair only, so it is checked again.
+        newer_base = self.commit(self.other)
+        self.publish(self.other, self.head)
+        self.git('push', '-q', 'origin', f'{self.merge}:refs/pull/7/merge')
+        marker = shlex.quote(str(self.root / 'moved'))
+        log = self.count_calls(f"""
+# Move the target before the second read that follows the fetch.
+if [[ "$1" == ls-remote && -f {marker}.read ]]; then
+  "$real_git" push -q --force origin {newer_base}:refs/heads/main
+fi
+[[ "$1" != ls-remote || ! -f {marker}.fetched ]] || touch {marker}.read
+[[ "$1" != fetch ]] || touch {marker}.fetched
+""")
+        result = self.run_preflight(PR_MERGE_TIMEOUT_SECONDS='4')
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.output.read_text(), '')
+        self.assertEqual(self.calls(log)['fetch'], 2, result.stdout)
+        self.assertIn(newer_base, result.stdout)
+
+    def shim_sleep(self, *steps):
+        """Replace `sleep` with a recorder that never waits.
+
+        Step N (1-based) runs `steps[N-1]` after the Nth request is logged, so a
+        fixture scripts how the remote changes between polls. Returns the log.
+        """
+        log = self.root / 'sleeps'
+        bindir = self.root / 'sleep-bin'
+        bindir.mkdir()
+        shim = bindir / 'sleep'
+        cases = ''.join(f'  {n})\n{step or "    :"}\n    ;;\n' for n, step in enumerate(steps, 1))
+        real_git = subprocess.check_output(['which', 'git'], text=True).strip()
+        shim.write_text(f'#!/bin/bash\nreal_git={shlex.quote(real_git)}\n'
+                        f'echo "$1" >> {shlex.quote(str(log))}\n'
+                        f'case "$(wc -l < {shlex.quote(str(log))})" in\n{cases}esac\n')
+        shim.chmod(0o700)
+        self.env['PATH'] = str(bindir) + os.pathsep + self.env['PATH']
+        return log
+
+    def fetched(self):
+        """Log the object each fetch asks for; returns the log path."""
+        log = self.root / 'fetched'
+        self.shim_git(before=f'[[ "$1" != fetch ]] || echo "${{@: -1}}" >> {shlex.quote(str(log))}')
+        return log
+
+    def remote_cmd(self, *args):
+        return f'    "$real_git" {" ".join(shlex.quote(str(a)) for a in args)}'
+
+    def lines(self, log):
+        return log.read_text().split() if log.exists() else []
+
+    def test_rejection_does_not_survive_an_unpublished_poll(self):
+        # P5: stale A, then no merge ref, then A again is a new observation.
+        current = self.commit(self.other, self.head)
+        self.publish(self.other, self.head)
+        advertise = lambda sha: self.remote_cmd('push', '-q', '--force', 'origin',
+                                                f'{sha}:refs/pull/7/merge')
+        self.git('push', '-q', 'origin', f'{self.merge}:refs/pull/7/merge')
+        fetched = self.fetched()
+        self.shim_sleep(self.remote_cmd('push', '-q', 'origin', ':refs/pull/7/merge'),
+                        advertise(self.merge), advertise(current))
+        result = self.run_preflight(PR_MERGE_TIMEOUT_SECONDS='120')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.lines(fetched), [self.merge, self.merge, current])
+        self.assertEqual(self.output.read_text(), f'merge={current}\nbase={self.other}\n')
+
+    def test_rejection_does_not_survive_a_ref_that_vanishes_during_fetch(self):
+        current = self.commit(self.other, self.head)
+        self.publish(self.other, self.head)
+        self.git('push', '-q', 'origin', f'{self.merge}:refs/pull/7/merge')
+        marker = shlex.quote(str(self.root / 'vanished'))
+        log = self.root / 'fetched'
+        self.shim_git(before=f'[[ "$1" != fetch ]] || echo "${{@: -1}}" >> {shlex.quote(str(log))}',
+                      after=f'if [[ "$1" == fetch && ! -f {marker} ]]; then\n  touch {marker}\n'
+                            f'  "$real_git" push -q origin :refs/pull/7/merge\nfi')
+        self.shim_sleep(self.remote_cmd('push', '-q', '--force', 'origin', f'{self.merge}:refs/pull/7/merge'),
+                        self.remote_cmd('push', '-q', '--force', 'origin', f'{current}:refs/pull/7/merge'))
+        result = self.run_preflight(PR_MERGE_TIMEOUT_SECONDS='120')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.lines(log), [self.merge, self.merge, current])
+
+    def test_rejection_holds_while_the_same_stale_merge_stays_advertised(self):
+        current = self.commit(self.other, self.head)
+        self.publish(self.other, self.head)
+        self.git('push', '-q', 'origin', f'{self.merge}:refs/pull/7/merge')
+        fetched = self.fetched()
+        self.shim_sleep('', '', '', self.remote_cmd('push', '-q', '--force', 'origin',
+                                                    f'{current}:refs/pull/7/merge'))
+        result = self.run_preflight(PR_MERGE_TIMEOUT_SECONDS='120')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.lines(fetched), [self.merge, current])
+
+    def test_backoff_requests_are_deterministic_under_one_deadline(self):
+        # Declared sequence 1, 2, 3, 4, then the 5 s cap, with no real waiting.
+        current = self.commit(self.other, self.head)
+        self.publish(self.other, self.head)
+        sleeps = self.shim_sleep('', '', '', '', '', self.remote_cmd(
+            'push', '-q', '--force', 'origin', f'{current}:refs/pull/7/merge'))
+        result = self.run_preflight(PR_MERGE_TIMEOUT_SECONDS='120')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.lines(sleeps), ['1', '2', '3', '4', '5', '5'])
+        self.assertEqual(self.output.read_text(), f'merge={current}\nbase={self.other}\n')
+
+    def test_single_failed_api_lookup_is_not_retried(self):
+        # P8: a failed lookup refuses at once; #415 asks whether that should change.
+        self.publish(self.other, self.head)
+        log = self.count_calls()
+        curl = self.root / 'api-bin' / 'curl'
+        curl.write_text(curl.read_text() + 'exit 22\n')
+        result = self.assert_refused()
+        self.assertIn('live PR lookup failed', result.stderr)
+        self.assertEqual(self.calls(log), dict(api=1, **{'ls-remote': 0, 'fetch': 0}))
+
+    def test_single_failed_ref_lookup_is_not_retried(self):
+        log = self.count_calls('[[ "$1" != ls-remote ]] || exit 128')
+        result = self.assert_refused()
+        self.assertIn('live ref lookup failed', result.stderr)
+        self.assertEqual(self.calls(log), dict(api=1, **{'ls-remote': 1, 'fetch': 0}))
+
     def test_fast_path_does_not_fetch(self):
         self.shim_git(before='[[ "$1" != fetch ]] || exit 99')
         result = self.run_preflight()

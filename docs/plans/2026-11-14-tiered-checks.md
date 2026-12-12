@@ -36,13 +36,23 @@ preflight's merge and base.
 4. Only `main` moved: keep the head review and rerun CI on the new merge. A
    changed head: delta review and fresh CI.
 
-At the head above, current `main` was `7a2fb42e955f2d07dbd06fa5c344c0f022fde005`
+In the 2026-11-27 PR 414 review, `main` was `7a2fb42e955f2d07dbd06fa5c344c0f022fde005`
 and `git merge-tree --write-tree` gave tree `3d749e820bd75002d5a87602a13ee046a2dad298`.
-Run 45949276424 tested merge `b9a9d2f88f69ecd534757390bdc04babd1aab0a6` on the
-older parent `22e1ff29`, tree `8aaae2c0a88a93fcfe9b9940991704128b3013c6`; it does
-not qualify against the newer `main`. Hosted recovery through the stale branch is
-not yet recorded (#416), and the polling rate and transient-failure handling are
-#415.
+Run 45949276424 took the fast path and tested merge
+`b9a9d2f88f69ecd534757390bdc04babd1aab0a6` on the older parent `22e1ff29`, tree
+`8aaae2c0a88a93fcfe9b9940991704128b3013c6`. Qualification against the newer
+`main` required a fresh run.
+
+**2026-12-12 follow-up.** For #415, P5 increases the pause between polling
+iterations from 1 second to a maximum of 5 seconds within the 120-second
+deadline. Decision A retains P8 for release 1.1. The first failed API lookup,
+ref lookup or fetch immediately refuses preflight, including during polling.
+The lookup-failure recovery above applies.
+
+The lower #416 commit contains the closed-PR and wrong-base-repository refusal
+fixtures and the exact preflight permissions assertion. T27 still requires the
+first genuine hosted stale-event recovery. Record the hosted run ID, the resolved
+merge's ordered parents and its tree.
 
 ## PR4 nextest adoption — 2026-11-24 (divergence from this plan)
 
