@@ -33,6 +33,7 @@ git check-ref-format "$base_ref" || refuse 'invalid base ref'
 printf 'expected event repository=%s PR=%s target=%s head=%s\n' "$GITHUB_REPOSITORY" "$PR_NUMBER" "$PR_BASE_REF" "$PR_HEAD_SHA"
 : "${GITHUB_OUTPUT:?missing output path}"
 
+rejected=
 live_pair() {
   # Public Git reads remain anonymous; only this API request gets a read token.
   local identity refs sha ref extra
@@ -79,9 +80,19 @@ if not valid:
   printf 'expected base=%s head=%s advertised_merge=%s\n' "${expected_base:-<indeterminate>}" "${expected_head:-<indeterminate>}" "${advertised_merge:-<unpublished>}"
   [[ -n $expected_base && -n $expected_head ]] || refuse 'live ref missing; expected pair indeterminate'
   [[ $expected_head == "$PR_HEAD_SHA" ]] || refuse 'live head differs from event; fresh event required'
+  # Every read is an observation of the whole tuple. A rejection holds only
+  # while reads keep showing the same advertisement, base and head; any change,
+  # including an unpublished merge ref, ends it, so a reappearance is fetched anew.
+  [[ -z $rejected || $rejected == "$advertised_merge $expected_base $expected_head" ]] || rejected=
 }
 
 live_pair
+# Poll with a growing pause (1s to 5s) inside the same total deadline. An
+# advertised merge fetched and rejected for this exact base/head pair cannot
+# become valid by itself, so it is not fetched again while every read keeps
+# showing the same advertisement, base and head (live_pair ends the rejection
+# on any observed change).
+delay=1
 while :; do
   if [[ $parents == "$expected_base $expected_head" ]]; then
     verified_base=$expected_base
@@ -95,7 +106,7 @@ while :; do
       exit 0
     fi
   fi
-  if [[ -n $advertised_merge ]]; then
+  if [[ -n $advertised_merge && $rejected != "$advertised_merge $expected_base $expected_head" ]]; then
     # Fetch the advertised object by SHA, never by the moving ref. A changed
     # advertisement cannot silently select a different object during fetch.
     GIT_TERMINAL_PROMPT=0 git fetch --no-tags --depth=2 origin "$advertised_merge" || refuse 'candidate fetch failed'
@@ -104,8 +115,12 @@ while :; do
     printf 'observed candidate merge=%s parents=[%s]\n' "$merge" "$parents"
     live_pair
     if [[ $parents == "$expected_base $expected_head" ]]; then continue; fi
+    # Remember the rejection only if this read still advertises the object just
+    # checked; if the ref moved or vanished during the fetch, look again.
+    if [[ $merge == "$advertised_merge" ]]; then rejected="$merge $expected_base $expected_head"; fi
   fi
   echo 'PR merge preflight: awaiting publication of current ordered pair'
-  sleep 1
+  sleep "$delay"
+  delay=$(( delay < 5 ? delay + 1 : 5 ))
   live_pair
 done
