@@ -2,7 +2,7 @@
 //! Synthetic fixtures only. Provenance checks do not grant caller authority.
 use orch_core::storage::ContextEntry;
 use orch_core::store::{
-    Caller, Entity, EntityKind, Lane, Principal, Record, Storage, StorageExt, StoreError,
+    Caller, Entity, EntityKind, Lane, Principal, Record, Revision, Storage, StorageExt, StoreError,
     fake::FakeStorage,
 };
 use orch_core::test_support::make_task;
@@ -411,10 +411,178 @@ async fn reopen_after_refusal(adapter: Adapter) {
     refusal(error);
 }
 
+// Issue 545: stale revision, then caller representability, then revision exhaustion.
+// FakeStorage has no public revision-seeding seam. Reaching its u64 ceiling via
+// public updates is not bounded, so only the durable adapters get ceiling rows.
+async fn ceiling_fixture(adapter: Adapter) -> (Fixture, Record) {
+    let mut fixture = Fixture::new(adapter);
+    let mut before = fixture.create(task("ceiling")).await;
+    let ceiling = match adapter {
+        Adapter::File => {
+            let path = fixture.root.path().join("file/p-70/state.json");
+            let mut document: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            let records = document["records"].as_array_mut().unwrap();
+            assert_eq!(records.len(), 1);
+            records[0]["revision"] = u64::MAX.into();
+            std::fs::write(path, serde_json::to_vec(&document).unwrap()).unwrap();
+            u64::MAX
+        }
+        Adapter::Sqlite => {
+            let conn = open_connection(
+                fixture.data.as_ref().unwrap(),
+                ConnectionRole::Writer,
+                Synchronous::Normal,
+            )
+            .unwrap();
+            assert_eq!(
+                conn.execute(
+                    "UPDATE tasks SET revision=?1 WHERE project_id='p' AND id='ceiling'",
+                    [i64::MAX],
+                )
+                .unwrap(),
+                1
+            );
+            i64::MAX as u64
+        }
+        Adapter::Memory => panic!("memory has no public ceiling-row setup seam"),
+    };
+    before.revision = serde_json::from_value(ceiling.into()).unwrap();
+    fixture.reopen().await;
+    assert_eq!(
+        fixture.get(EntityKind::Task, "ceiling").await,
+        Some(before.clone())
+    );
+    (fixture, before)
+}
+
+async fn stale_invalid_update(adapter: Adapter) {
+    let fixture = Fixture::new(adapter);
+    let before = fixture.create(task("first")).await;
+    let expected = before.revision.next().unwrap();
+    let mut invalid = before.entity.clone();
+    set(&mut invalid, Field::Updated, "not-canonical");
+    let error = fixture
+        .storage
+        .transaction(owner(), Lane::Entities, move |unit| {
+            Ok(unit.update(invalid, expected).unwrap_err())
+        })
+        .await
+        .unwrap();
+    assert!(matches!(error, StoreError::StaleRevision {
+        kind: EntityKind::Task, ref id, expected: got, actual: Some(actual),
+    } if id == "first" && got == expected && actual == before.revision));
+    assert_eq!(fixture.get(EntityKind::Task, "first").await, Some(before));
+}
+
+#[derive(Clone, Copy)]
+enum CeilingUpdate {
+    Invalid,
+    Valid,
+    StaleInvalid,
+}
+
+async fn ceiling_update(adapter: Adapter, scenario: CeilingUpdate) {
+    let (mut fixture, before) = ceiling_fixture(adapter).await;
+    // Vary the bounded-key and timestamp validators separately at the ceiling.
+    let fields = if matches!(scenario, CeilingUpdate::Valid) {
+        vec![]
+    } else {
+        vec![
+            (Field::Goal, "x".repeat(65_537)),
+            (Field::Updated, "not-canonical".into()),
+        ]
+    };
+    let inputs = if fields.is_empty() {
+        vec![before.entity.clone()]
+    } else {
+        fields
+            .into_iter()
+            .map(|(field, value)| {
+                let mut input = before.entity.clone();
+                set(&mut input, field, &value);
+                input
+            })
+            .collect()
+    };
+    for input in inputs {
+        let expected = if matches!(scenario, CeilingUpdate::StaleInvalid) {
+            Revision::ONE
+        } else {
+            before.revision
+        };
+        let baseline = before.clone();
+        let error = fixture
+            .storage
+            .transaction(owner(), Lane::Entities, move |unit| {
+                let error = unit.update(input, expected).unwrap_err();
+                assert_eq!(unit.get(EntityKind::Task, "ceiling")?, Some(baseline));
+                Ok(error)
+            })
+            .await
+            .unwrap();
+        match scenario {
+            CeilingUpdate::Invalid => refusal(error),
+            CeilingUpdate::Valid => {
+                assert!(
+                    matches!(error, StoreError::CounterExhausted),
+                    "got {error:?}"
+                );
+            }
+            CeilingUpdate::StaleInvalid => {
+                assert!(matches!(error, StoreError::StaleRevision {
+                    kind: EntityKind::Task, ref id, expected: got, actual: Some(actual),
+                } if id == "ceiling" && got == expected && actual == before.revision));
+            }
+        }
+        assert_eq!(
+            fixture.get(EntityKind::Task, "ceiling").await,
+            Some(before.clone())
+        );
+        fixture.reopen().await;
+        assert_eq!(
+            fixture.get(EntityKind::Task, "ceiling").await,
+            Some(before.clone())
+        );
+    }
+    // A caught refusal leaves the writer usable and consumes no ordering slot.
+    let after = fixture.create(task("after")).await;
+    assert_eq!(after.position, before.position + 1);
+    fixture.reopen().await;
+    assert_eq!(fixture.get(EntityKind::Task, "after").await, Some(after));
+    assert_eq!(fixture.get(EntityKind::Task, "ceiling").await, Some(before));
+}
+
+macro_rules! ceiling_matrix {
+    ($module:ident, $adapter:expr) => {
+        mod $module {
+            use super::*;
+            #[tokio::test]
+            async fn invalid_update_at_revision_ceiling_is_unrepresentable_without_mutation() {
+                ceiling_update($adapter, CeilingUpdate::Invalid).await;
+            }
+            #[tokio::test]
+            async fn valid_update_at_revision_ceiling_is_exhausted_without_mutation() {
+                ceiling_update($adapter, CeilingUpdate::Valid).await;
+            }
+            #[tokio::test]
+            async fn stale_invalid_update_at_revision_ceiling_keeps_stale_precedence_and_state() {
+                ceiling_update($adapter, CeilingUpdate::StaleInvalid).await;
+            }
+        }
+    };
+}
+ceiling_matrix!(file_ceiling, Adapter::File);
+ceiling_matrix!(sqlite_ceiling, Adapter::Sqlite);
+
 macro_rules! matrix {
     ($module:ident, $adapter:expr) => {
         mod $module {
             use super::*;
+            #[tokio::test]
+            async fn stale_invalid_update_keeps_stale_precedence_and_state() {
+                stale_invalid_update($adapter).await;
+            }
             #[tokio::test]
             async fn empty_and_maximum_utf8_keys_round_trip() {
                 accepted_keys($adapter).await;

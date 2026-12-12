@@ -9,7 +9,8 @@
 - Amends: nothing in [0017](0017-sqlite-storage.md). It adds to the port that decision 3 defines, applies decisions 7
   and 11 to the retry row, and is the ADR that `docs/TRAITS-FROZEN.md` requires for its record of the landed v2
   port. It supersedes no accepted ADR.
-- Amended: decision 8 (28 November 2026) adds the permanent input refusal of issue 441, decision 9 (2026-11-28)
+- Amended: decision 8 adds permanent input refusal (issue 441, 28 November 2026) and Task revision-ceiling
+  precedence (issue 545, 29 November 2026). Decision 9 (2026-11-28)
   adds a bounded, verified streaming read of a retry's whole text for its first production consumer (T12) and records
   how that consumer recovers from `Resource` (issue 554), decision 10 (2026-11-28) gives the claimed-Run case that
   decision 8 held a contract: one lease operation that allocates a claimed Run (issue 441), and decision 11 (2026-11-29)
@@ -216,6 +217,14 @@ reference conformance reconciliation (#196) landed and #130 closed:
      refused these values natively.
    - *Nothing changes when it refuses.* The row, revision and position are as before, no position is consumed, and a
      caught refusal leaves the rest of the unit of work intact; a returned one rolls the unit back.
+   - *Task revision-ceiling precedence (issue 545).* The controller accepted this Task update order on 29 November
+     2026. All three adapters check the stored row and the expected revision, validate the caller's value, then
+     increment the revision. The first refusal wins. At the ceiling a stale revision is `StaleRevision`. With a
+     matching revision an invalid value is `Unrepresentable` and a valid one is `CounterExhausted`. The ceiling is
+     `u64::MAX` on the memory fake and file reference and `i64::MAX` on SQLite. Each refusal preserves the row,
+     revision and position. SQLite checks for damaged stored counters during lookup, and on `create` the adapters
+     check `AlreadyExists` and `IdAlias` before `Unrepresentable`. These last two checks are established by reading
+     the code. The contract specifies no ceiling order for another family. `move_to_end` takes no value to validate.
    - *Mapping on SQLite.* Both public converters map the native `SqliteError::Unrepresentable` to the variant after
      the failure state has observed it, and drop its text. It is an ordinary class that latches nothing. Every other
      arm keeps its classification.
@@ -942,10 +951,9 @@ reference conformance reconciliation (#196) landed and #130 closed:
   and, by decision 10, the identity of a Run that the allocation made. The retry diagnostic document bound needs no
   refusal on the references: decision 11 keeps R97's whole-text promise by removing it on SQLite, and built that in
   PR #578 (issue 546), so a retry write no longer has that cause.
-- Three follow-ups are filed and are not part of this contract: the bound constants are written twice, in `orch-core`
-  and in the SQLite codec, with the shared tests as the only guard against drift (issue 544); which refusal wins on
-  `update` at a row on the revision ceiling differs between SQLite and the references (issue 545); and the retry
-  diagnostic document bound (issue 546, decision 11, built by PR #578).
+- Issue 544 tracks duplicate bound constants in `orch-core` and the SQLite codec. Decision 8 now specifies the
+  Task refusal order (#545). SQLite meets it by moving validation before the revision increment. Decision 11 keeps
+  R97's whole-text promise for retry diagnostics (#546).
 - Decision 11 gives up, for a path that R97 itself calls rare: a second table and a migration; the task id repeated in
   every chunk row; two rows for a single-object diagnostic instead of one; a permanent frozen v1 reader (kept in the
   migration's module) for a population that should be empty before activation; and one pass over a project's retry rows
@@ -953,9 +961,10 @@ reference conformance reconciliation (#196) landed and #130 closed:
   whole project until it is replaced or removed: that costs disk space and never data. A write of very many chunks holds
   the writer for its inserts (100,000 rows took 0.5 s in the probe).
 - Nothing here activates a consumer. The reference tests are the Linux public matrix `permanent_input` of `orch-infra`
-  (20 scenarios on each of the three adapters, three file-only and three SQLite-only fault and reopen tests: 66), the
-  private unit tests of `orch-core` and the file reference, and the migrated fixtures. This ADR records the names and
-  counts that are expected, and a result is a receipt of the PR that carries the change.
+  (21 scenarios on each of the three adapters, three fault and reopen tests on each durable adapter, and three ceiling
+  tests on each durable adapter, for 75 tests), the private unit tests of `orch-core` and the file reference, and the
+  migrated fixtures. The three private memory ceiling tests are in `store::fake::tests`. Test results belong to the
+  corresponding review or verification receipt.
 - `LeaseWrite` gains a required method, so every implementer must supply it: the memory fake, the file reference and
   SQLite are the three on the base, and a test double that implements the trait must too. This is a change to a trait
   that `docs/TRAITS-FROZEN.md` records, so the change that implements decision 10 updates that file with the method

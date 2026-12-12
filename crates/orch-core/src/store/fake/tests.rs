@@ -195,3 +195,145 @@ async fn cancelled_retry_join_retains_the_typed_io_error_and_join_source() {
         .unwrap();
     assert!(join.is_cancelled());
 }
+
+// The public fake has no seed API. Keep the synthetic ceiling inside its private
+// tests rather than widening production/test-support interfaces for one fixture.
+#[derive(Clone, Copy)]
+enum CeilingUpdate {
+    Invalid,
+    Valid,
+    StaleInvalid,
+}
+
+async fn task_ceiling_update(scenario: CeilingUpdate) {
+    use crate::store::StorageExt;
+    use crate::test_support::make_task;
+
+    let storage = FakeStorage::default();
+    let mut task = make_task();
+    task.id = "ceiling".into();
+    let mut before = storage
+        .transaction(caller(), Lane::Entities, move |unit| {
+            unit.create(Entity::Task(Box::new(task)))
+        })
+        .await
+        .unwrap();
+    before.revision = serde_json::from_value(u64::MAX.into()).unwrap();
+    storage
+        .projects
+        .lock()
+        .await
+        .get_mut(&caller().project)
+        .unwrap()
+        .rows
+        .insert((EntityKind::Task, "ceiling".into()), before.clone());
+    assert_eq!(
+        storage
+            .read(caller())
+            .await
+            .unwrap()
+            .get(EntityKind::Task, "ceiling")
+            .await
+            .unwrap(),
+        Some(before.clone())
+    );
+    for timestamp in [false, true] {
+        let mut input = before.entity.clone();
+        if !matches!(scenario, CeilingUpdate::Valid) {
+            let Entity::Task(task) = &mut input else {
+                unreachable!()
+            };
+            if timestamp {
+                task.updated_at = "not-canonical".into();
+            } else {
+                task.goal_id = Some("x".repeat(65_537));
+            }
+        }
+        let expected = if matches!(scenario, CeilingUpdate::StaleInvalid) {
+            Revision::ONE
+        } else {
+            before.revision
+        };
+        let baseline = before.clone();
+        storage
+            .transaction(caller(), Lane::Entities, move |unit| {
+                let error = unit.update(input, expected).unwrap_err();
+                match scenario {
+                    CeilingUpdate::Invalid => {
+                        assert!(matches!(error, StoreError::Unrepresentable), "{error:?}");
+                        assert_eq!(error.to_string(), "input cannot be represented by storage");
+                        assert_eq!(format!("{error:?}"), "Unrepresentable");
+                        assert!(std::error::Error::source(&error).is_none());
+                    }
+                    CeilingUpdate::Valid => {
+                        assert!(matches!(error, StoreError::CounterExhausted), "{error:?}")
+                    }
+                    CeilingUpdate::StaleInvalid => {
+                        assert!(matches!(error, StoreError::StaleRevision {
+                        kind: EntityKind::Task, ref id, expected: got, actual: Some(actual),
+                    } if id == "ceiling" && got == expected && actual == baseline.revision))
+                    }
+                }
+                assert_eq!(unit.get(EntityKind::Task, "ceiling")?, Some(baseline));
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            storage
+                .read(caller())
+                .await
+                .unwrap()
+                .get(EntityKind::Task, "ceiling")
+                .await
+                .unwrap(),
+            Some(before.clone())
+        );
+    }
+    let baseline = before.clone();
+    let after = storage
+        .transaction(caller(), Lane::Entities, move |unit| {
+            // Refusal can be caught in the same unit as a successful write.
+            let mut invalid = baseline.entity.clone();
+            let Entity::Task(task) = &mut invalid else {
+                unreachable!()
+            };
+            task.updated_at = "not-canonical".into();
+            assert!(matches!(
+                unit.update(invalid, baseline.revision),
+                Err(StoreError::Unrepresentable)
+            ));
+            let Entity::Task(mut task) = baseline.entity else {
+                unreachable!()
+            };
+            task.id = "after".into();
+            unit.create(Entity::Task(task))
+        })
+        .await
+        .unwrap();
+    assert_eq!(after.position, before.position + 1);
+    let snapshot = storage.read(caller()).await.unwrap();
+    assert_eq!(
+        snapshot.get(EntityKind::Task, "after").await.unwrap(),
+        Some(after)
+    );
+    assert_eq!(
+        snapshot.get(EntityKind::Task, "ceiling").await.unwrap(),
+        Some(before)
+    );
+}
+
+#[tokio::test]
+async fn invalid_task_update_at_revision_ceiling_is_unrepresentable_without_mutation() {
+    task_ceiling_update(CeilingUpdate::Invalid).await;
+}
+
+#[tokio::test]
+async fn valid_task_update_at_revision_ceiling_is_exhausted_without_mutation() {
+    task_ceiling_update(CeilingUpdate::Valid).await;
+}
+
+#[tokio::test]
+async fn stale_invalid_task_update_at_revision_ceiling_keeps_stale_precedence_and_state() {
+    task_ceiling_update(CeilingUpdate::StaleInvalid).await;
+}

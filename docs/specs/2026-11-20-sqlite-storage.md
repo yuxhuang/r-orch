@@ -1965,20 +1965,32 @@ stored data, schema, protocol, requirement row, cursor or dependency, and nothin
   persistent stores and an unclaimed Run as the control, is R144's, and the allocation's change runs it on the three
   adapters for a Run that `allocate_claimed_run` made (a result is a receipt of that change). This text claims no
   acceptance of the first use of any consumer, and issue 441 stays open.
-- *Not decided here.* Which refusal wins when several apply is not part of the contract, except that all three adapters
-  answer `AlreadyExists` and `IdAlias` before a representability refusal on `create` and a stale revision before it on
-  `update`. On `update` of a row at the revision ceiling SQLite answers the exhausted counter first and the references the
-  refusal (issue 545). The 65,536 and canonical-time rules are written twice, in `orch-core` and in the SQLite codec
-  (issue 544). Whether a retry diagnostic whose stored document is over its bound (4 MiB on SQLite) needs a refusal on the
-  references is decided: it does not, and the disposition that keeps R97's whole-text promise is the format of "Retry
-  diagnostic format v2 (SQLite, issue 546)", which removed the bound on SQLite, built by PR #578. The references validate on write only:
-  a stored Task whose times are not canonical can still be read, and an update that keeps them is refused.
+- *Task update refusal order (issue 545).* The three adapters check the stored row and expected revision, then
+  validate the caller's value, then increment the revision. An absent row or mismatched revision yields
+  `StaleRevision` (`actual` is `None` for an absent row). SQLite detects an invalid stored revision or position
+  during lookup, before comparing the expected revision or validating the input. This is fatal stored-data damage
+  under R140. On `create`, existing-row and alias checks (`AlreadyExists` and `IdAlias`) precede validation.
+  The damaged-counter and create precedence are established by reading the code.
+  - The memory fake and file reference use a `u64::MAX` ceiling. SQLite uses `i64::MAX` because its revision
+    column is signed. At that limit and with a matching revision, invalid input yields `Unrepresentable` and valid
+    input yields `CounterExhausted`. A refused update preserves the row, revision and position. A unit can catch
+    the error and continue. The next create takes the next position.
+  - SQLite's `TaskWrite::update_inner` in `crates/orch-infra/src/sqlite/task_sql/writes.rs` validates before it
+    increments. Both references already used that order. `move_to_end` takes no value to validate.
+  - For other families, `AlreadyExists` and `IdAlias` on `create` and `StaleRevision` on `update` away from
+    the ceiling precede an applicable representability refusal. The contract specifies no ceiling order for
+    another family.
+- *Related contracts.* The 65,536-byte and canonical-time rules are written in both `orch-core` and the SQLite codec
+  (issue 544). Decision 11 preserves R97's whole-text promise by removing the old SQLite retry document bound
+  ("Retry diagnostic format v2 (SQLite, issue 546)", PR #578). The references validate Task times on write, so a
+  stored Task with noncanonical times can still be read and an update that keeps them is refused.
 
-  Tests required, the public matrix `crates/orch-infra/tests/permanent_input.rs` (66 tests: the 20 scenarios below
-  run on each of the memory fake, the file reference and SQLite as `memory::`, `file::` and `sqlite::`, then three
-  tests of the file reference and three of SQLite). Each refusal is checked for the exact variant, the exact text and
-  `Debug`, and no source; each is also run as an update where the field is not `id`, inside a unit that catches it and
-  continues, and the state, revisions and positions are compared afterwards.
+  Tests required, the public matrix `crates/orch-infra/tests/permanent_input.rs` (75 tests). Each of the 21 shared
+  scenarios runs on the memory fake, the file reference and SQLite (`memory::`, `file::` and `sqlite::`).
+  Each durable adapter also has three fault and reopen tests and three ceiling tests (`file_ceiling::` and
+  `sqlite_ceiling::`). The Task input-refusal scenarios check the exact `Unrepresentable` variant, message and
+  `Debug` output and the absence of a source. For fields other than `id` they also exercise an update in a unit
+  that catches the refusal and continues, then compare the state, revisions and positions.
 
   | Required | Test (in each of the three modules) |
   |---|---|
@@ -1989,6 +2001,7 @@ stored data, schema, protocol, requirement row, cursor or dependency, and nothin
   | A time of 65,537 bytes is refused in `created_at` and in `updated_at` | `oversized_created_time_is_refused`, `oversized_updated_time_is_refused` |
   | An empty time, a second-precision time, an offset, an expanded year, a day that does not exist, month 13 and the millisecond after the maximum are refused | `empty_time_is_refused`, `second_precision_created_time_is_refused`, `offset_updated_time_is_refused`, `expanded_year_is_refused`, `impossible_date_is_refused`, `invalid_month_is_refused`, `time_after_storage_maximum_is_refused` |
   | An update, a create and an invalid create in one unit: the unit rolls back every row, revision and position when the refusal is returned | `returned_refusal_rolls_back_rows_revisions_and_positions` |
+  | An invalid update that carries a stale revision is `StaleRevision` (the stale revision is the current one plus one), with the row, its revision and its position unchanged (issue 545) | `stale_invalid_update_keeps_stale_precedence_and_state` |
   | A Context created by an Owner, a Worker and a Task principal at exactly 65,536 bytes of identity (and of run) is accepted; one byte more is refused with nothing created; an update by that over-bound caller succeeds and preserves provenance (on SQLite, the four native `set_by_*` columns are read before and after) | `context_creation_bounds_provenance_and_update_preserves_it` (Owner), `worker_context_creation_bounds_provenance_and_update_preserves_it`, `task_context_creation_bounds_identity_and_update_preserves_it`, `task_context_creation_bounds_run_and_update_preserves_it` |
 
   | Required | Test (one each) |
@@ -1997,9 +2010,27 @@ stored data, schema, protocol, requirement row, cursor or dependency, and nothin
   | A backend fault is not an input refusal and leaves the evidence it was given | `file_io_failure_is_backend_and_preserves_the_canary`; `sqlite_statement_fault_is_backend_without_latching_and_can_be_retried` (a trigger aborts the insert; the same create succeeds after it is dropped) |
   | Damaged persisted data is not an input refusal | `file_stored_damage_is_a_decode_error_and_is_not_overwritten`; `sqlite_stored_damage_is_fatal_corruption_instead_of_input_refusal` (the detail row is deleted; the read answers `storage_unavailable` and the failure state holds the logical-corruption cause) |
 
+  The ceiling fixtures seed synthetic rows at each adapter's limit. The file reference sets the revision in
+  `state.json` and SQLite sets it in the `tasks` row, followed by a reopen. The fake seeds its private state.
+  The invalid and stale controls each vary an oversized `goal_id` and a noncanonical `updated_at`. The
+  `Unrepresentable` checks assert the exact message and `Debug` output and the absence of a source. The ceiling
+  tests check the row inside the unit and on a fresh read, and on the durable adapters after a reopen. They also
+  verify that a subsequent create takes the next position. The memory test additionally catches a refusal and
+  creates another Task in the same unit.
+
+  | Required | Test |
+  |---|---|
+  | An invalid update at the ceiling is `Unrepresentable` and changes nothing | `file_ceiling::invalid_update_at_revision_ceiling_is_unrepresentable_without_mutation`, `sqlite_ceiling::invalid_update_at_revision_ceiling_is_unrepresentable_without_mutation`; memory, in `orch-core`: `store::fake::tests::invalid_task_update_at_revision_ceiling_is_unrepresentable_without_mutation` |
+  | A valid update that repeats the stored value at the ceiling yields `CounterExhausted` and preserves the row | `file_ceiling::valid_update_at_revision_ceiling_is_exhausted_without_mutation`, `sqlite_ceiling::valid_update_at_revision_ceiling_is_exhausted_without_mutation`, `store::fake::tests::valid_task_update_at_revision_ceiling_is_exhausted_without_mutation` |
+  | An invalid update at the ceiling that expects revision 1 yields `StaleRevision` with `actual` equal to the ceiling | `file_ceiling::stale_invalid_update_at_revision_ceiling_keeps_stale_precedence_and_state`, `sqlite_ceiling::stale_invalid_update_at_revision_ceiling_keeps_stale_precedence_and_state`, `store::fake::tests::stale_invalid_task_update_at_revision_ceiling_keeps_stale_precedence_and_state` |
+
+  The ordinary stale control, away from the ceiling, is the matrix test
+  `stale_invalid_update_keeps_stale_precedence_and_state` of the first table.
+
   Private unit tests of the same change: `store::entity::permanent_input_tests` (2: the exact boundaries of
   `validate_storage_input` and of `validate_context_provenance`) and `store::fake::permanent_input_tests` (1) in
-  `orch-core` (feature `test-support`), and `storage::v2::permanent_input_tests` (2) in the file reference's module.
+  `orch-core` (feature `test-support`), plus three ceiling cases in `store::fake::tests` and two
+  `storage::v2::permanent_input_tests` in the file reference's module.
   The fixtures that the new rule invalidated were migrated: the shared factory's time is
   `2025-01-01T00:00:00.000Z`, the `claim_v2` tests' Task helper and three expectations use `1970-01-01T00:00:00.000Z`,
   and `mixed_timestamp_precision_is_a_documented_incompatible_representation` keeps its deliberately invalid
@@ -2266,11 +2297,16 @@ path calls it. The engine's `claim_v2` reservation still calls `claim_lease` and
   | `claimed_run_tuple_and_counters_follow_the_grant`: the tuple of a grant and the counters read back, `Run.attempt` kept apart | yes (also starts a second task at 1, refuses each wrong principal field, and reads the hidden marks after the last delete: `(2, 2)`, then `(3, 3)`) | yes (also starts a second task at 1, refuses each wrong principal field, and reads the watermarks after a delete) | yes (reads the columns and both counter rows) |
   | `claimed_run_bootstrap_seeds_the_counters_from_the_largest_imported_values`: imported `(1,1,1,1)`, `(2,1,2,2)`, `(3,0,3,NULL)`, `(4,1,4,5)` give counters 4 and 5, the first grant `(5,1,5,6)` with epoch 5, a retained `(10,12)` gives `(11,13)`, the uncounted tuple is kept | yes | yes | yes |
   | `claimed_run_an_exhausted_counter_restores_everything`: each counter at `i64::MAX` is `CounterExhausted` and nothing changes | yes | yes | yes |
-  | `claimed_run_damaged_allocation_state_is_refused_and_never_repaired`: refused, nothing changed, no counter raised | yes (10 kinds) | yes (13 kinds) | yes (6 kinds with their exact error variants, then the six again with the two epoch controls through a real `SqliteStorage`: the writer keeps serving) |
+  | `claimed_run_damaged_allocation_state_is_refused_and_never_repaired`: refused, nothing changed, no counter raised | yes (11 cases) | yes (13 cases) | yes (eight native cases with exact error variants: six counter cases, a behind epoch, and a separate attempt-watermark case. Through a real `SqliteStorage`, six counter cases and two epoch controls independently check rollback and continued writer service) |
   | `file_claimed_run_legacy_document_reads_as_unclaimed`: a document without the section; an ordinary Run reassignable; the first grant issues 1 and 1 | | yes | |
   | `file_claimed_run_guard_and_counters_survive_release_and_reopen` and `sqlite_claimed_run_guard_and_counters_survive_release_and_reopen`: each field, live and released, before and after a reopen; numbering continues | | yes | yes |
   | `sqlite_claimed_run_pristine_database_issues_one_and_one`: no counter rows read as no claims, and the rows exist afterwards; each wrong principal field is refused first | | | yes |
   | `claimed_run_caught_late_failure_restores_lease_tuple_references_and_counters`, `claimed_run_counter_keys_keep_full_literal_and_indirect_identities_separate` | | | yes |
+
+  The damage cases above are iterations within each adapter's test. On SQLite, the six counter cases exercise
+  missing, negative and behind values for each of `run_no` and `attempt_no`. The native pins additionally assert
+  `LeaseCorrupt` for a behind epoch and `CounterBehind` for a sparse attempt watermark. The public epoch controls
+  set `next_epoch` to 0 and 1 and verify the public error and continued writer service.
 
   The counts that the selectors must show are in the plan's "Claimed Run allocation (issue 441)". The `orch-infra`
   selector `claimed_run_` also matches the existing `sqlite::r142_physical::a_claimed_and_an_unclaimed_run_obey_the_two_case_check_and_crud_never_allocates_or_reassigns`
@@ -2780,7 +2816,9 @@ requires the parent task in its own writer transaction) belong to that path, and
 atomic as one operation:
 
 1. Refuse, before any object is published, what needs no write: a stale revision, an id alias, a value that is
-   `Unrepresentable`, an exhausted counter.
+   `Unrepresentable`, an exhausted counter. An `update` checks the stored row and expected revision, then
+   validates the value, then increments the revision (issue 545). A `create` checks for an existing row or id alias
+   before validation.
 2. Publish every object the new value needs through the blob adapter (R58: write, sync, rename), and check
    that each returned hash is the one computed. The objects of a value are published in order, and all of them
    before any row names one.
