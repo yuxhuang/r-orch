@@ -261,8 +261,14 @@ impl SqliteStorage {
                 let plan = prepared.state_plan();
                 let status = unit.state_checkpoint(&source, &plan)?;
                 for index in 0..prepared.row_count() {
-                    let row = prepared
-                        .load_row(index)
+                    // A load reads source files and holds no physical read buffer: the
+                    // lease's capacity is off the ledger for it and back before the row
+                    // is staged beside it.
+                    let loaded = match &_import_read {
+                        Some(lease) => lease.without_capacity(|| prepared.load_row(index))?,
+                        None => prepared.load_row(index),
+                    };
+                    let row = loaded
                         .map_err(|_| backend("source changed during fixed-point validation"))?;
                     let recovered_target = if plan
                         .group_for(&row.entity)
@@ -3735,7 +3741,7 @@ mod state_tests {
         );
         assert!(!prepared.report.refused());
         let source_path = source.path().to_str().unwrap().to_owned();
-        let window = Arc::new(ImportReadWindow::inline_only(&budget).unwrap());
+        let window = Arc::new(ImportReadWindow::inline_only(&budget));
         let (_root, data) = crate::sqlite::test_data();
         let data = Arc::new(data);
         let storage = SqliteStorage::open_with_memory(
@@ -3804,7 +3810,7 @@ mod state_tests {
         let budget = Budget::new(Default::default());
         let (source, prepared) = fixed_point_fixture(&budget).await;
         let source_path = source.path().to_str().unwrap().to_owned();
-        let window = shared.then(|| Arc::new(ImportReadWindow::reserve(&budget).unwrap()));
+        let window = shared.then(|| Arc::new(ImportReadWindow::new(&budget).unwrap()));
         let (_root, data) = crate::sqlite::test_data();
         let armed = Arc::new(AtomicBool::new(false));
         let baseline = Arc::new(AtomicU64::new(0));
@@ -3856,7 +3862,13 @@ mod state_tests {
         .unwrap();
         let envelope = task_envelope(&row.entity, !shared).unwrap();
         assert_ne!(envelope, task_envelope(&row.entity, shared).unwrap());
-        let expected = envelope + row._custody.as_ref().unwrap().bytes();
+        // The window is charged while the session's lease reads, beside the row.
+        let capacity = if shared {
+            ImportReadWindow::bytes().unwrap()
+        } else {
+            0
+        };
+        let expected = capacity + envelope + row._custody.as_ref().unwrap().bytes();
         drop(row);
         // Observe the real row custody and codec charges together at SQL entry.
 
@@ -6749,7 +6761,7 @@ mod import_custody_tests {
         let budget = Budget::new(Default::default());
         let memory = SqliteMemory::new(budget.clone()).unwrap();
         let baseline = budget.remaining().unwrap();
-        let window = Arc::new(ImportReadWindow::inline_only(&budget).unwrap());
+        let window = Arc::new(ImportReadWindow::inline_only(&budget));
         assert_eq!(budget.remaining().unwrap(), baseline);
         let (_temp, data) = crate::sqlite::test_data();
         let db = data.database_path();
@@ -6852,7 +6864,7 @@ mod import_custody_tests {
         let budget = Budget::new(Default::default());
         let memory = SqliteMemory::new(budget.clone()).unwrap();
         let baseline = budget.remaining().unwrap();
-        let window = Arc::new(ImportReadWindow::reserve(&budget).unwrap());
+        let window = Arc::new(ImportReadWindow::new(&budget).unwrap());
         let (_temp, data) = crate::sqlite::test_data();
         let storage = SqliteStorage::open_with_memory(
             Arc::new(data),
@@ -6939,7 +6951,7 @@ mod import_custody_tests {
             let before = budget.remaining().unwrap();
             let charge = Arc::new(budget.reserve(Mechanism::Orch, 1234567).unwrap());
             let weak = Arc::downgrade(&charge);
-            let window = Arc::new(ImportReadWindow::reserve(&budget).unwrap());
+            let window = Arc::new(ImportReadWindow::new(&budget).unwrap());
             let weak_window = Arc::downgrade(&window);
             let (_temp, data) = crate::sqlite::test_data();
             let result = SqliteStorage::open_with_memory(
@@ -6984,7 +6996,7 @@ mod import_custody_tests {
         assert_eq!(foreign.remaining().unwrap(), before);
         let budget = Budget::new(Default::default());
         let memory = SqliteMemory::new(budget).unwrap();
-        let window = Arc::new(ImportReadWindow::reserve(&foreign).unwrap());
+        let window = Arc::new(ImportReadWindow::new(&foreign).unwrap());
         let (_temp, data) = crate::sqlite::test_data();
         let result = SqliteStorage::open_with_memory(
             Arc::new(data),
@@ -7009,9 +7021,9 @@ mod import_custody_tests {
             let custody = Arc::new(budget.reserve(Mechanism::Orch, 1234567).unwrap());
             let weak = Arc::downgrade(&custody);
             let window = Arc::new(if physical {
-                ImportReadWindow::reserve(&budget).unwrap()
+                ImportReadWindow::new(&budget).unwrap()
             } else {
-                ImportReadWindow::inline_only(&budget).unwrap()
+                ImportReadWindow::inline_only(&budget)
             });
             let weak_window = Arc::downgrade(&window);
             let (_temp, data) = crate::sqlite::test_data();

@@ -55,45 +55,60 @@ use std::{
 use tokio::sync::{Semaphore, oneshot};
 use view::{ReadView, Unit};
 
-/// Import-only physical whole-get capacity. An Arc retains the charge; only a
-/// live exclusive lease permits crediting this capacity against a reader.
-/// Ordinary storage never creates this owner.
+/// Import-only physical whole-get capacity. The capacity is charged only while a
+/// live exclusive lease holds it: the buffers it covers exist only inside a lease,
+/// so the ledger counts them there and nowhere else. A lease credits it against a
+/// reader's own envelope. Ordinary storage never creates this owner.
 pub struct ImportReadWindow {
     busy: Mutex<()>,
-    charge: crate::import::memory::Reservation,
+    budget: crate::import::memory::Budget,
+    /// Zero marks the inline-only witness: it never covers a physical read.
+    bytes: u64,
 }
 impl ImportReadWindow {
     pub fn bytes() -> Option<u64> {
         crate::blob::MAX_BLOB_BYTES.checked_add(1)?.checked_mul(4)
     }
-    pub fn reserve(
+    /// Names the capacity without charging it. Charge it with [`Self::hold`] to
+    /// predict a peak, or by borrowing a lease to read.
+    pub fn new(
         budget: &crate::import::memory::Budget,
     ) -> std::result::Result<Self, crate::import::memory::MemoryFailure> {
         use crate::import::memory::Mechanism;
-        let bytes = Self::bytes().ok_or_else(|| budget.overflow(Mechanism::Orch))?;
         Ok(Self {
             busy: Mutex::new(()),
-            charge: budget.reserve(Mechanism::Orch, bytes)?,
+            budget: budget.clone(),
+            bytes: Self::bytes().ok_or_else(|| budget.overflow(Mechanism::Orch))?,
         })
     }
     /// A same-ledger, exclusive no-read witness. Only preflight may construct
     /// it after proving a fresh invocation has only small inline flat rows.
-    pub(crate) fn inline_only(
-        budget: &crate::import::memory::Budget,
-    ) -> std::result::Result<Self, crate::import::memory::MemoryFailure> {
-        Ok(Self {
+    pub(crate) fn inline_only(budget: &crate::import::memory::Budget) -> Self {
+        Self {
             busy: Mutex::new(()),
-            charge: budget.reserve(crate::import::memory::Mechanism::Orch, 0)?,
-        })
+            budget: budget.clone(),
+            bytes: 0,
+        }
+    }
+    /// Charge the capacity for as long as the caller holds the guard: a probe of
+    /// the peaks a lease will see. Nothing is allocated, so the caller drops the
+    /// guard when its prediction ends.
+    pub fn hold(
+        &self,
+    ) -> std::result::Result<crate::import::memory::Reservation, crate::import::memory::MemoryFailure>
+    {
+        self.budget
+            .reserve(crate::import::memory::Mechanism::Orch, self.bytes)
     }
     fn physical(&self) -> bool {
-        self.charge.bytes() != 0
+        self.bytes != 0
     }
     pub fn belongs_to(&self, budget: &crate::import::memory::Budget) -> bool {
-        self.charge.belongs_to(budget)
+        self.budget.shares_ledger(budget)
     }
     /// Never wait behind a reader that might itself need the writer queue.
     /// A nested or competing operation refuses before its first physical read.
+    /// A physical window charges its capacity here; the lease releases it.
     pub(crate) fn borrow(
         &self,
         budget: &crate::import::memory::Budget,
@@ -110,17 +125,51 @@ impl ImportReadWindow {
                 return Err(backend("import reader window busy"));
             }
         };
-        Ok(ImportReadLease {
+        let lease = ImportReadLease {
+            charge: Mutex::new(None),
             window: self,
             _held: held,
-        })
+        };
+        lease.charge_capacity()?;
+        Ok(lease)
     }
 }
+/// The charge is the first field: it leaves the ledger before the exclusion ends,
+/// and after every buffer the lease covered has been destroyed.
 pub(crate) struct ImportReadLease<'a> {
+    charge: Mutex<Option<crate::import::memory::Reservation>>,
     window: &'a ImportReadWindow,
     _held: std::sync::MutexGuard<'a, ()>,
 }
 impl ImportReadLease<'_> {
+    fn charge_capacity(&self) -> store::Result<()> {
+        if self.window.physical() {
+            // The reservation latches a refusal on the ledger, which the invocation
+            // reports; the storage port carries no typed memory error.
+            let held = self
+                .window
+                .hold()
+                .map_err(|_| backend("import read window exceeds the memory budget"))?;
+            *self
+                .charge
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(held);
+        }
+        Ok(())
+    }
+    /// Run `load`, which allocates no physical read buffer, with the capacity off
+    /// the ledger, then charge it again. The caller holds no reader across the call.
+    pub(crate) fn without_capacity<R>(&self, load: impl FnOnce() -> R) -> store::Result<R> {
+        drop(
+            self.charge
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take(),
+        );
+        let loaded = load();
+        self.charge_capacity()?;
+        Ok(loaded)
+    }
     /// Check in the reader's selecting transaction, before content or native
     /// readers can touch an object. Zero-byte and dangling references also
     /// invalidate a no-read witness; absence never grants whole-get credit.
@@ -157,7 +206,12 @@ impl ImportReadLease<'_> {
         if !self.window.belongs_to(budget) {
             return Err(backend("foreign import reader ledger"));
         }
-        Ok(self.window.charge.bytes())
+        Ok(self
+            .charge
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map_or(0, |held| held.bytes()))
     }
 }
 

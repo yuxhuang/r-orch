@@ -1275,7 +1275,10 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
         result.detail = "state source changed before writing".into();
         return result;
     }
-    // Perform the first verified second read before creating the destination.
+    // Perform the first verified second read before creating the destination. This read is
+    // the gate; nothing writes its value. Its custody ends with the gate, because the
+    // write loop loads row 0 again, like every other row, so no later phase may count it
+    // as live.
     let input = prepared.clone();
     let first = {
         let _held = stage(&dest, "first_row", &budget);
@@ -1305,6 +1308,7 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
         result.detail = "state source changed before writing".into();
         return result;
     }
+    drop(first);
     // The storage owner's construction envelope is admitted before the destination
     // is created or acquired, so a limit that cannot hold it refuses with nothing
     // changed (a fresh path stays absent, a retained prefix stays as it was). The
@@ -1333,7 +1337,8 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
     #[cfg(test)]
     native_tests::observe_codec(&dest, &_storage_working);
     storage_options.import_custody = Some(_storage_working.clone());
-    let storage_window = match prepared.reserve_storage_window(existing.is_none()) {
+    // The capacity is charged only while a lease reads, never for the whole import.
+    let storage_window = match prepared.storage_window(existing.is_none()) {
         Ok(window) => Arc::new(window),
         Err(failure) => {
             result.unfinished = existing.is_some();
@@ -1341,31 +1346,47 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
         }
     };
     storage_options.import_read_window = Some(storage_window.clone());
-    // The first row remains live through resume validation. Probe the same later
-    // load charges beside it and the worker envelope, without extra source reads.
-    // The migration owner keeps this construction charge through startup. Probe
-    // that same envelope while the first row and workers are live, before either
-    // mode can succeed or create a destination. Startup takes its actual guard
-    // again below; the predictive probe must not charge that working set twice.
-    match orch_infra::sqlite::migrations::reserve_startup_working(
-        &budget,
-        &orch_infra::sqlite::migrations::SHIPPED_STEPS,
-    ) {
-        Ok(working) => drop(working),
-        Err(failure) => {
-            result.unfinished = existing.is_some();
-            return refuse_memory(result, failure, Phase::PreWrite);
-        }
-    }
-    let prediction = (|| -> Result<(), MemoryFailure> {
+    // A lease and a staged row are live together; completion hydration and the event
+    // walks hold the lease and no row. Probe the staging envelope beside the read window
+    // and the largest custody a row keeps, and the completion envelopes beside the window
+    // alone, so a row never counts as live in a phase it has left. Neither the window nor
+    // a row is held when the row loads and the migration startup are probed beside the
+    // workers.
+    let prediction = (|| {
+        let window = storage_window.hold()?;
         let _snapshot = orch_infra::import::completion::reserve_snapshot_working(&budget)?;
         let _index = orch_infra::import::completion::reserve_snapshot_index_limit(&budget)?;
         let _catalogues = admit_completion(&prepared, &budget).map_err(|error| match error {
             CatalogueError::Memory(failure) => failure,
             _ => budget.overflow(Mechanism::Orch),
         })?;
-        prepared.check_storage_admission()
-    })();
+        {
+            let _row = prepared.reserve_row_custody()?;
+            // Where a test reads the ledger beside the window and the row.
+            let _held = stage(&dest, "staging_probe", &budget);
+            prepared.check_staging_admission()?;
+        }
+        {
+            // Beside the window alone.
+            let _held = stage(&dest, "completion_probe", &budget);
+            prepared.check_completion_admission()?;
+        }
+        drop(window);
+        // Beside neither.
+        let _held = stage(&dest, "row_probe", &budget);
+        prepared.check_row_admission()
+    })()
+    .and_then(|()| {
+        // The migration owner keeps this construction charge through startup. Probe
+        // that same envelope beside the workers, before either mode can succeed or
+        // create a destination. Startup takes its actual guard again below; the
+        // predictive probe must not charge that working set twice.
+        orch_infra::sqlite::migrations::reserve_startup_working(
+            &budget,
+            &orch_infra::sqlite::migrations::SHIPPED_STEPS,
+        )
+        .map(drop)
+    });
     if let Err(failure) = prediction {
         result.unfinished = existing.is_some();
         return refuse_memory(result, failure, Phase::PreWrite);
@@ -1722,15 +1743,12 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
         let closed = storage.close().await.is_ok();
         return finish_failure(&memory, result, None, closed);
     }
-    let mut first = Some(first);
     for index in 0..prepared.row_count() {
         if cancelled(&cancel) {
             result.detail = "cancelled; import unfinished".into();
             break;
         }
-        let row = if let Some(row) = first.take() {
-            row
-        } else {
+        let row = {
             let input = prepared.clone();
             match tokio::task::spawn_blocking(move || input.load_row(index)).await {
                 Ok(Ok(row)) => row,
@@ -3467,9 +3485,10 @@ mod native_tests {
     }
 
     /// The Task's stage envelope is admitted on its own, after the row was loaded and
-    /// while it is held. The test above refuses the load; this one leaves the load all
-    /// it needs and refuses only the envelope, so a stage that stopped charging it
-    /// would let this Task through.
+    /// while it is held, beside the read window its lease charges. The test above
+    /// refuses the load; this one leaves the load all it needs and refuses only the
+    /// stage, so a stage that stopped charging its envelope or its window would let this
+    /// Task through.
     #[tokio::test]
     async fn a_task_stage_envelope_that_does_not_fit_is_refused_and_a_resume_completes() {
         async fn with_room(leave: u64) -> (tempfile::TempDir, PathBuf, ImportOutcome) {
@@ -3484,7 +3503,8 @@ mod native_tests {
             (root, source, outcome)
         }
         // The least room the stage needs: bisect the one place the hook acts.
-        let (mut none, mut enough) = (0u64, 64 << 20);
+        let window = orch_infra::sqlite::ImportReadWindow::bytes().unwrap();
+        let (mut none, mut enough) = (0u64, (64 << 20) + window);
         assert_eq!(with_room(enough).await.2.exit_code, 0);
         while enough - none > 1 {
             let middle = none + (enough - none) / 2;
@@ -3495,8 +3515,8 @@ mod native_tests {
             }
         }
         assert!(
-            enough > 65_536,
-            "the envelope is more than its fixed allowance"
+            enough > window + 65_536,
+            "the envelope is more than its fixed allowance, beside the window"
         );
         let (root, source, refused) = with_room(enough - 1).await;
         assert_eq!(refused.exit_code, 1, "{}", refused.detail);
@@ -3518,6 +3538,219 @@ mod native_tests {
         let done = run(ledger_request(root.path(), &source, None, false, true)).await;
         assert_eq!(done.exit_code, 0, "{}", done.detail);
         assert!(!done.unfinished && !has_refusal(&done));
+    }
+
+    /// The first row is only the gate, and the read window is only a lease's: after the
+    /// gate no row is held through the workers, and the row the write loop loads is held
+    /// beside no window, so the loop's load and its stage are admitted one at a time.
+    #[tokio::test]
+    async fn neither_the_gate_row_nor_the_read_window_is_held_outside_its_phase() {
+        let _serial = SERIAL.lock().await;
+        let root = tempfile::tempdir().unwrap();
+        let source = ledger_source(root.path(), 0);
+        std::fs::remove_file(source.join(".orchestry/runs/run_a.jsonl")).unwrap();
+        let used = Arc::new(std::sync::Mutex::new(Vec::<(String, u64)>::new()));
+        let sink = used.clone();
+        let _hook = staged(
+            root.path().join("destination"),
+            Box::new(move |at, budget| {
+                let held = MemoryLimit::DEFAULT.bytes() - budget.remaining().unwrap();
+                sink.lock().unwrap().push((at.to_owned(), held));
+                Vec::new()
+            }),
+        );
+        let done = run(ledger_request(root.path(), &source, None, false, false)).await;
+        assert_eq!(done.exit_code, 0, "{}", done.detail);
+        let at = |point: &str| {
+            let seen = used.lock().unwrap();
+            seen.iter()
+                .find(|(at, _)| at == point)
+                .unwrap_or_else(|| panic!("no {point}"))
+                .1
+        };
+        assert_eq!(
+            at("workers"),
+            at("first_row"),
+            "the gate row's custody ended with the gate"
+        );
+        let window = orch_infra::sqlite::ImportReadWindow::bytes().unwrap();
+        assert!(
+            at("task_stage") < at("workers") + window,
+            "the loaded row waits for its stage beside no read window"
+        );
+    }
+
+    /// The synthetic mixed source of the E84 catalogue: one 1 MiB flow Task of about 174,000
+    /// scalars, a Run, a 4 MiB state with retries, and a config whose `prompt.template` is a
+    /// million characters. Its completion hydration is a million-character config's, which
+    /// is large by itself; the Task's row custody is large too, but no row is held while the
+    /// completion runs.
+    fn mixed_source(root: &Path) -> PathBuf {
+        let source = root.join("source");
+        let orch = source.join(".orchestry");
+        std::fs::create_dir_all(orch.join("tasks")).unwrap();
+        std::fs::create_dir_all(orch.join("runs")).unwrap();
+        std::fs::create_dir(root.join("tmp")).unwrap();
+        let pad = |mut text: String, to: usize| {
+            assert!(text.len() <= to);
+            text.push_str(&" ".repeat(to - text.len()));
+            text
+        };
+        let flow = "{id: t1, title: t, description: d, status: todo, priority: 1, created_at: '2025-01-01T00:00:00.000Z', updated_at: '2025-01-01T00:00:00.000Z', attempts: 0, max_attempts: 3, extra: [";
+        let items = vec!["10000"; (1_048_576 - flow.len() - 8) / 6].join(",");
+        std::fs::write(
+            orch.join("tasks/t1.yml"),
+            pad(format!("{flow}{items}]}}\n"), 1_048_576),
+        )
+        .unwrap();
+        std::fs::write(
+            orch.join("runs/run_empty.json"),
+            r#"{"id":"run_empty","task_id":"task_missing","agent_id":"agent_missing","attempt":0,"status":"succeeded","started_at":"opaque","workspace_path":"/never/open","prompt":""}"#,
+        )
+        .unwrap();
+        let mut state = String::from(
+            r#"{"version":1,"onboardingCompleted":true,"running":{},"claimed":[],"retry_queue":["#,
+        );
+        let mut entries = Vec::new();
+        let mut size = state.len();
+        for i in 0.. {
+            let entry = format!(
+                r#"{{"task_id":"{i:08x}-aaaa-bbbb-cccc-{i:012x}","attempt":1,"due_at":"2026-01-01T00:00:00.000Z","error":"temporary failure"}}"#
+            );
+            if size + entry.len() + 40 > 4_194_304 {
+                break;
+            }
+            size += entry.len() + usize::from(!entries.is_empty());
+            entries.push(entry);
+        }
+        state.push_str(&entries.join(","));
+        state.push_str("]}");
+        std::fs::write(orch.join("state.json"), pad(state, 4_194_304)).unwrap();
+        std::fs::write(
+            orch.join("config.yml"),
+            format!("{{prompt: {{template: {}}}}}\n", "x".repeat(1_000_000)),
+        )
+        .unwrap();
+        source
+    }
+
+    /// The parent imported this source at 2 GiB in both modes. Its largest row's custody
+    /// belongs to staging, beside the read window; the completion hydration that the
+    /// config makes large runs after every row is gone, so the two are never summed.
+    #[tokio::test]
+    async fn the_largest_row_is_not_charged_beside_the_completion_hydration() {
+        let _serial = SERIAL.lock().await;
+        let root = tempfile::tempdir().unwrap();
+        let source = mixed_source(root.path());
+        let two_gib = "2147483648";
+        for dry_run in [true, false] {
+            let done = run(ledger_request(
+                root.path(),
+                &source,
+                Some(two_gib),
+                dry_run,
+                false,
+            ))
+            .await;
+            assert_eq!(done.exit_code, 0, "dry {dry_run}: {}", done.detail);
+            assert!(!has_refusal(&done), "dry {dry_run}");
+            assert_eq!(
+                done.imported,
+                if dry_run { 0 } else { 21 },
+                "dry {dry_run}: {}",
+                done.detail
+            );
+        }
+    }
+
+    /// The ledger at each probe of the prediction: the staging envelope is probed beside
+    /// the read window and the largest row custody, the completion envelopes beside the
+    /// window alone, and the row loads beside neither. A probe that gained or lost a
+    /// charge it does not hold in the import fails here, whatever limit it would admit.
+    #[tokio::test]
+    async fn each_probe_holds_the_window_and_the_row_only_while_they_are_live_together() {
+        let _serial = SERIAL.lock().await;
+        let root = tempfile::tempdir().unwrap();
+        let source = mixed_source(root.path());
+        let used = Arc::new(std::sync::Mutex::new(Vec::<(String, u64)>::new()));
+        let sink = used.clone();
+        let _hook = staged(
+            root.path().join("destination"),
+            Box::new(move |at, budget| {
+                let held = budget.limit().bytes() - budget.remaining().unwrap();
+                sink.lock().unwrap().push((at.to_owned(), held));
+                Vec::new()
+            }),
+        );
+        let done = run(ledger_request(
+            root.path(),
+            &source,
+            Some("2147483648"),
+            true,
+            false,
+        ))
+        .await;
+        assert_eq!(done.exit_code, 0, "{}", done.detail);
+        let at = |point: &str| {
+            let seen = used.lock().unwrap();
+            seen.iter()
+                .find(|(at, _)| at == point)
+                .unwrap_or_else(|| panic!("no {point}"))
+                .1
+        };
+        let window = orch_infra::sqlite::ImportReadWindow::bytes().unwrap();
+        let (staging, completion, rows) =
+            (at("staging_probe"), at("completion_probe"), at("row_probe"));
+        assert!(
+            staging > completion + (1 << 20),
+            "a staged row is held beside the window: {staging} against {completion}"
+        );
+        assert_eq!(
+            completion,
+            rows + window,
+            "completion is probed beside the window, and the row loads beside neither"
+        );
+    }
+
+    /// The prediction is no looser than the import: the least limit a dry run admits, to
+    /// 64 MiB, also admits the full import, and 64 MiB less refuses before any write.
+    /// Dropping the row from the completion probe must not drop it from staging.
+    #[tokio::test]
+    async fn the_least_dry_limit_of_the_mixed_source_admits_the_full_import() {
+        let _serial = SERIAL.lock().await;
+        let root = tempfile::tempdir().unwrap();
+        let source = mixed_source(root.path());
+        let dry = |limit: u64| {
+            let request =
+                ledger_request(root.path(), &source, Some(&limit.to_string()), true, false);
+            async move { run(request).await }
+        };
+        let step = 64u64 << 20;
+        let (mut refused, mut admitted) = (1024 << 20, 2048 << 20);
+        assert_eq!(dry(refused).await.exit_code, 2);
+        assert_eq!(dry(admitted).await.exit_code, 0);
+        while admitted - refused > step {
+            let middle = refused + (admitted - refused) / 2;
+            if dry(middle).await.exit_code == 0 {
+                admitted = middle;
+            } else {
+                refused = middle;
+            }
+        }
+        let below = dry(refused).await;
+        assert_eq!(below.exit_code, 2, "{}", below.detail);
+        assert_eq!(below.detail, PRE_WRITE_MEMORY);
+        assert!(!root.path().join("destination").exists());
+        let full = run(ledger_request(
+            root.path(),
+            &source,
+            Some(&admitted.to_string()),
+            false,
+            false,
+        ))
+        .await;
+        assert_eq!(full.exit_code, 0, "{}", full.detail);
+        assert_eq!(full.imported, 21, "{}", full.detail);
     }
 
     /// What one SQLite context takes from a ledger: its fixed record, the write-ahead-log
