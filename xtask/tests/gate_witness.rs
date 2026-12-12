@@ -935,6 +935,60 @@ def cargo_subcommand(args):
         }
     }
 
+    /// Where a marker is staged before it is published at `path`.
+    pub fn partial_path(path: &Path) -> PathBuf {
+        let mut staged = path.as_os_str().to_owned();
+        staged.push(".partial");
+        PathBuf::from(staged)
+    }
+
+    // Both fixture callers need a checked close before rename. Rust File's
+    // Drop discards close errors. The context manager checks buffered writes
+    // and close, and os.replace never treats the final path as a directory.
+    const PUBLISH_MARKER: &str = r#"
+import os, sys, time
+
+staged, target, hold, value = sys.argv[1:]
+deadline = time.monotonic() + 60
+with open(staged, "x", encoding="utf-8") as marker:
+    while not os.path.exists(hold):
+        if time.monotonic() >= deadline:
+            sys.exit("marker publication release timed out")
+        time.sleep(0.05)
+    if marker.write(value) != len(value):
+        sys.exit("short marker write")
+os.replace(staged, target)
+"#;
+
+    pub fn shell_quote(value: &str) -> String {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    }
+
+    /// Publish the shell's PID after the observer sees empty staging. A
+    /// publication error terminates the calling shell before it can continue.
+    pub fn publish_shell_pid(path: &Path, hold: &Path) -> String {
+        format!(
+            "/usr/bin/python3 -I -c {script} {staged} {target} {hold} \"$$\n\" || exit $?",
+            script = shell_quote(PUBLISH_MARKER),
+            staged = shell_quote(partial_path(path).to_str().unwrap()),
+            target = shell_quote(path.to_str().unwrap()),
+            hold = shell_quote(hold.to_str().unwrap()),
+        )
+    }
+
+    /// Generate a Rust statement that publishes an exit status in a doc-test.
+    pub fn publish_in_rust(path: &Path, value_expr: &str, hold: &Path) -> String {
+        // Debug formatting escapes the Python source onto one rustdoc line.
+        format!(
+            "{{ let value = {value_expr}; let published = std::process::Command::new(\"/usr/bin/python3\") \
+             .args([\"-I\", \"-c\", {PUBLISH_MARKER:?}, {staged}, {target}, {hold}, &value]) \
+             .status().unwrap(); assert!(published.success(), \"status publication failed: {{published}}\"); }}",
+            staged = rust_literal(&partial_path(path)),
+            target = rust_literal(path),
+            hold = rust_literal(hold),
+        )
+    }
+
     pub fn backdate(path: &Path) {
         fs::File::options()
             .read(true)
