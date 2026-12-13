@@ -16,16 +16,22 @@ use orch_core::{
         RemoteRunEvent, RemoteSubmit,
     },
     store::{
-        Caller, Lane, Record, Storage, StorageExt, StoreError, UnitOfWork,
+        Caller, Entity, EntityKind, Lane, Record, Storage, StorageExt, StoreError, UnitOfWork,
         leases::{Lease, restart::*},
     },
 };
-use orch_domain::{RunStatus, SchedulingConfig, TaskStatus};
+use orch_domain::{RemotePhase, RunStatus, SchedulingConfig, TaskStatus};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
-use tokio::{sync::oneshot, task::JoinSet};
+use tokio::{
+    sync::{oneshot, watch},
+    task::JoinSet,
+};
 
 type Result<T> = std::result::Result<T, Error>;
 pub(crate) type PhaseCompletion = Arc<Result<Phase>>;
@@ -115,6 +121,9 @@ struct Transport {
 }
 struct Work {
     stopped: bool,
+    /// Stop has sealed claim admission. Original phases already admitted, and
+    /// those that account for an admitted claim, still run to a typed result.
+    claims_closed: bool,
     transport: Option<Arc<Transport>>,
     tasks: JoinSet<Arc<Result<Phase>>>,
     completed: Vec<JoinedPhase>,
@@ -136,6 +145,9 @@ pub(crate) struct PeerRuns {
     streams: Mutex<BTreeMap<(String, String), RetainedStream>>,
     work: Mutex<Work>,
     shutdown_gate: tokio::sync::Mutex<()>,
+    stopping: watch::Sender<bool>,
+    /// Claims refused because Stop had already sealed admission.
+    claims_refused: AtomicU64,
 }
 #[allow(
     dead_code,
@@ -162,8 +174,11 @@ impl PeerRuns {
             claiming: Mutex::new(BTreeSet::new()),
             streams: Mutex::new(BTreeMap::new()),
             shutdown_gate: tokio::sync::Mutex::new(()),
+            stopping: watch::Sender::new(false),
+            claims_refused: AtomicU64::new(0),
             work: Mutex::new(Work {
                 stopped: false,
+                claims_closed: false,
                 transport: None,
                 tasks: JoinSet::new(),
                 completed: Vec::new(),
@@ -290,7 +305,25 @@ impl PeerRuns {
             Arc<Transport>,
         ) -> futures::future::BoxFuture<'static, Result<Phase>>,
     ) -> Result<Job> {
+        self.admit(false, run)
+    }
+    /// Admit one phase under the same lock that Stop uses to seal claims, so
+    /// a claim is either admitted, and then joined like any phase, or refused
+    /// with nothing pinned, written or sent. `claim` marks a new outbound
+    /// claim; an original phase is never refused by the claim seal.
+    fn admit(
+        self: &Arc<Self>,
+        claim: bool,
+        run: impl FnOnce(
+            Arc<Self>,
+            Arc<Transport>,
+        ) -> futures::future::BoxFuture<'static, Result<Phase>>,
+    ) -> Result<Job> {
         let mut work = self.work.lock().unwrap_or_else(|e| e.into_inner());
+        if claim && (work.claims_closed || work.stopped) {
+            self.claims_refused.fetch_add(1, Ordering::AcqRel);
+            return Err(Error::Stopped);
+        }
         if work.stopped {
             return Err(Error::Stopped);
         }
@@ -403,7 +436,7 @@ impl PeerRuns {
         {
             return Err(Error::Association);
         }
-        self.phase(move |owner, transport| {
+        self.admit(true, move |owner, transport| {
             Box::pin(async move {
                 // The typed stop at the phase's own sample, before any claim
                 // state, pin or write. Nothing was admitted, so nothing is
@@ -505,18 +538,122 @@ impl PeerRuns {
             })
         })
     }
+    /// Keep the exact original stream with its owner while waiting for a
+    /// phase that can be challenged. An unchallenged phase is only a hint.
+    pub(crate) fn consume_running(self: &Arc<Self>, alias: String, key: String) -> Result<Job> {
+        let reservation = self
+            .attempted
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(alias.clone(), key.clone()))
+            .cloned()
+            .ok_or(Error::Association)?;
+        self.phase(move |owner, transport| {
+            Box::pin(async move {
+                let mut stopping = owner.stopping.subscribe();
+                loop {
+                    let event = tokio::select! {
+                        biased;
+                        _ = stopping.wait_for(|stopping| *stopping) => return Err(Error::Stopped),
+                        event = owner.next(&alias, &key) => event?,
+                    };
+                    match event {
+                        Some(RemoteRunEvent::Phase(update))
+                            if update.phase == RemotePhase::Running =>
+                        {
+                            return owner.bind_original(&transport, reservation, true).await;
+                        }
+                        Some(RemoteRunEvent::Unknown | RemoteRunEvent::Finished(_)) | None => {
+                            return Err(Error::Unknown);
+                        }
+                        Some(event) if event.is_terminal_hint() => return Err(Error::Unknown),
+                        Some(_) => {}
+                    }
+                }
+            })
+        })
+    }
+
     /// Original correlation and live custody are separate: observe outside the
     /// writer, then consume the opaque challenge in the exact fenced mutation.
     pub(crate) fn bind(self: &Arc<Self>, reservation: PeerReservation) -> Result<Job> {
-        self.phase(move |owner, transport| Box::pin(async move {
-            owner.authority.sample()?;
-            let evidence=transport.authority.original_binding(&reservation.alias,&reservation.execution_key)?;
-            if !matches!(&evidence,ExecutionIdentity::PeerV2 {controller_id,alias,execution_key,..} if controller_id==&reservation.controller_id && alias==&reservation.alias && execution_key==&reservation.execution_key) {return Err(Error::Association);}
-            let session=owner.authority.session.clone();
-            transport.authority.observe(PeerTransition {project:owner.caller.project.clone(),current:session.clone(),prior:None,lease:reservation.lease.clone(),evidence:evidence.clone(),action:PeerAction::Reserve}).await?;
-            owner.storage.transaction(owner.caller.clone(),Lane::Entities,move |u|u.bind_peer(&session,&reservation,&evidence)).await?;
-            Ok(Phase::Bound)
-        }))
+        self.phase(move |owner, transport| {
+            Box::pin(async move { owner.bind_original(&transport, reservation, false).await })
+        })
+    }
+
+    async fn bind_original(
+        &self,
+        transport: &Transport,
+        reservation: PeerReservation,
+        mark_running: bool,
+    ) -> Result<Phase> {
+        self.authority.sample()?;
+        let evidence = transport
+            .authority
+            .original_binding(&reservation.alias, &reservation.execution_key)?;
+        if !matches!(&evidence, ExecutionIdentity::PeerV2 { controller_id, alias, execution_key, .. }
+            if controller_id == &reservation.controller_id
+                && alias == &reservation.alias
+                && execution_key == &reservation.execution_key)
+        {
+            return Err(Error::Association);
+        }
+        let session = self.authority.session.clone();
+        transport
+            .authority
+            .observe(PeerTransition {
+                project: self.caller.project.clone(),
+                current: session.clone(),
+                prior: None,
+                lease: reservation.lease.clone(),
+                evidence: evidence.clone(),
+                action: PeerAction::Reserve,
+            })
+            .await?;
+        self.storage
+            .transaction(self.caller.clone(), Lane::Entities, move |unit| {
+                unit.bind_peer(&session, &reservation, &evidence)?;
+                if mark_running {
+                    let lease = &reservation.lease;
+                    let Record {
+                        entity: Entity::Run(mut run),
+                        revision,
+                        ..
+                    } = unit
+                        .get(EntityKind::Run, &lease.run)?
+                        .ok_or(StoreError::StaleEpoch)?
+                    else {
+                        return Err(StoreError::Unrepresentable);
+                    };
+                    let Record {
+                        entity: Entity::Task(task),
+                        ..
+                    } = unit
+                        .get(EntityKind::Task, &lease.task)?
+                        .ok_or(StoreError::StaleEpoch)?
+                    else {
+                        return Err(StoreError::Unrepresentable);
+                    };
+                    if run.id != lease.run
+                        || run.task_id != lease.task
+                        || run.agent_id != lease.agent
+                        || task.status != TaskStatus::InProgress
+                        || task.attempts != run.attempt
+                        || task.assignee.as_deref() != Some(&lease.agent)
+                        || run.status != RunStatus::Preparing
+                        || run.pid.is_some()
+                        || run.process_start.is_some()
+                    {
+                        return Err(StoreError::StaleEpoch);
+                    }
+                    run.status = RunStatus::Running;
+                    unit.update(Entity::Run(run), revision)?;
+                }
+                Ok(())
+            })
+            .await?;
+        Ok(Phase::Bound)
     }
     /// Queuing cancellation never releases or settles an execution. Keep the
     /// original stream until the worker supplies an actual terminal outcome.
@@ -673,6 +810,24 @@ impl PeerRuns {
             });
         }
     }
+    /// Stop's seal on new outbound claims, ordered with admission by the one
+    /// phase lock. A claim admitted before this call is a joined phase whose
+    /// typed result, including its original enqueue, survives a lost caller;
+    /// every claim after it is refused before any pin, write or send. It does
+    /// not close original phases, acknowledgement, cancel, terminal settlement
+    /// or retirement. Idempotent.
+    pub(crate) fn close_claims(&self) {
+        self.work
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .claims_closed = true;
+    }
+    /// How many claims were refused by [`Self::close_claims`] or a shutdown. A
+    /// caller whose dispatch failed compares it across the call to learn that
+    /// the failure was that refusal, which left nothing to account for.
+    pub(crate) fn claims_refused(&self) -> u64 {
+        self.claims_refused.load(Ordering::Acquire)
+    }
     /// Called after external calls/collectors are quiesced, before releasing
     /// storage. Every admitted phase is joined, including lost caller results.
     /// Joined work keeps the installed transport; once every phase has ended
@@ -682,6 +837,7 @@ impl PeerRuns {
     pub(crate) async fn shutdown(&self) -> Vec<JoinedPhase> {
         let _shutdown = self.shutdown_gate.lock().await;
         self.work.lock().unwrap_or_else(|e| e.into_inner()).stopped = true;
+        self.stopping.send_replace(true);
         // Retain under the same lock that removes each task. Neither a dropped
         // drain nor an outer shutdown await may discard the sole typed result.
         // Each caller receives a snapshot; repeated/concurrent drains therefore

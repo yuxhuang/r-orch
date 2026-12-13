@@ -87,6 +87,111 @@ impl OpContext {
     }
 }
 
+/// The private native endpoint has its own result, without a commit ordinal.
+pub(crate) async fn sandbox_request(
+    owner: &orch_engine::container::NativeRuntime,
+    request: Request,
+    raw: &[u8],
+) -> OpResult<Box<RawValue>> {
+    use orch_core::store::{Entity, EntityKind, Filter, PageRequest};
+    use orch_proto::error::{ErrorCode, Execution};
+
+    let invalid = || {
+        ErrorBody::new(
+            ErrorCode::InvalidArguments,
+            "unsupported fixture-profile operation or arguments",
+            Execution::NotExecuted,
+        )
+    };
+    let unknown = |_| {
+        ErrorBody::new(
+            ErrorCode::General,
+            "native storage operation failed",
+            Execution::Unknown,
+        )
+    };
+    let wire: serde_json::Value = serde_json::from_slice(raw).map_err(|_| invalid())?;
+    let args = wire["req"]["args"].as_object().ok_or_else(invalid)?;
+    let only = |keys: &[&str]| args.keys().all(|key| keys.contains(&key.as_str()));
+
+    let result = match request {
+        Request::TaskCreate(a) if only(&["title", "description", "assignee"]) => {
+            let title = a.title.into_inner();
+            let assignee = a.assignee.map(|s| s.into_inner());
+            if title.trim().is_empty()
+                || assignee.as_deref().is_some_and(|id| {
+                    !id.rsplit_once('@').is_some_and(|(agent, alias)| {
+                        orch_core::ids::is_well_formed_id(agent, "agt")
+                            && orch_infra::storage::remote::validate_alias(alias).is_ok()
+                    })
+                })
+            {
+                return Err(invalid());
+            }
+            let task = owner
+                .sandbox_create(
+                    title,
+                    a.description.map(|s| s.into_inner()).unwrap_or_default(),
+                    assignee,
+                )
+                .await
+                .map_err(unknown)?;
+            serde_json::value::to_raw_value(&task)
+        }
+        Request::TaskGet(a) if only(&["id"]) => {
+            let view = owner.sandbox_snapshot().await.map_err(unknown)?;
+            let row = view.get(EntityKind::Task, &a.id).await.map_err(unknown)?;
+            let Some(Entity::Task(task)) = row.map(|row| row.entity) else {
+                return Err(ErrorBody::new(
+                    ErrorCode::NotFound,
+                    "task not found",
+                    Execution::NotExecuted,
+                ));
+            };
+            serde_json::value::to_raw_value(&task)
+        }
+        Request::RunList(a) if only(&["task_id"]) => {
+            let task = a.task_id.ok_or_else(invalid)?.into_inner();
+            let view = owner.sandbox_snapshot().await.map_err(unknown)?;
+            let mut page = PageRequest::default();
+            let filter = Filter::Runs {
+                task: Some(task),
+                agent: None,
+            };
+            let mut runs = Vec::new();
+            loop {
+                let rows = view.list(&filter, &page).await.map_err(unknown)?;
+                for row in rows.items {
+                    let Entity::Run(run) = row.entity else {
+                        return Err(unknown(orch_core::store::StoreError::Unrepresentable));
+                    };
+                    runs.push(run);
+                }
+                if runs.len() > page.limit {
+                    return Err(ErrorBody::new(
+                        ErrorCode::Overloaded,
+                        "fixture run list is too large",
+                        Execution::NotExecuted,
+                    ));
+                }
+                let Some(cursor) = rows.next_cursor else {
+                    break;
+                };
+                page.cursor = Some(cursor);
+            }
+            serde_json::value::to_raw_value(&runs)
+        }
+        _ => return Err(invalid()),
+    };
+    result.map_err(|_| {
+        ErrorBody::new(
+            ErrorCode::General,
+            "native result could not be encoded",
+            Execution::Unknown,
+        )
+    })
+}
+
 type Observations = HashMap<(u64, RequestId), Arc<AtomicBool>>;
 
 /// The live project's operation adapter. All clones keep one engine, run

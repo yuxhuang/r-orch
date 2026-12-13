@@ -174,6 +174,15 @@ impl PreparedStart {
     /// Detach, or bring the daemon up in the foreground and serve until a
     /// stop trigger; see [`start`].
     pub async fn run(mut self) -> Result<DaemonExit, DaemonError> {
+        #[cfg(target_os = "linux")]
+        if let Some(data_home) = self.sandbox_data_home() {
+            // This task holds the full composition even if the foreground
+            // caller drops its waiter while peer preparation is suspended.
+            let (custody, lost_custody) = watch::channel(false);
+            let result = tokio::spawn(self.run_sandbox(data_home, lost_custody)).await;
+            drop(custody);
+            return result.map_err(|_| DaemonError::StopIncomplete)?;
+        }
         if self.options.detach {
             return crate::detach::spawn_detached(&self.options, &self.root).await;
         }
@@ -238,6 +247,573 @@ impl PreparedStart {
             versions: None,
             snapshot: self.snapshot,
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl PreparedStart {
+    /// The compile-only composition reuses the ordinary foreground command.
+    /// Its explicit socket, imported project and data home are confined to a
+    /// single private sandbox with a private process environment.
+    fn sandbox_data_home(&self) -> Option<PathBuf> {
+        use std::os::unix::fs::MetadataExt;
+        let sandbox = self.options.socket.as_deref()?.parent()?;
+        let home = PathBuf::from(std::env::var_os("HOME")?)
+            .canonicalize()
+            .ok()?;
+        let tmp = PathBuf::from(std::env::var_os("TMPDIR")?)
+            .canonicalize()
+            .ok()?;
+        let data_home = PathBuf::from(std::env::var_os("ORCH_DATA_HOME")?)
+            .canonicalize()
+            .ok()?;
+        let meta = std::fs::symlink_metadata(sandbox).ok()?;
+        (!self.options.detach
+            && self.log.is_none()
+            && sandbox.canonicalize().ok()?.as_path() == sandbox
+            && meta.is_dir()
+            && meta.uid() == nix::unistd::geteuid().as_raw()
+            && meta.mode() & 0o777 == 0o700
+            && self.root.parent() == Some(sandbox)
+            && data_home.parent() == Some(sandbox)
+            && home.starts_with(sandbox)
+            && tmp.starts_with(sandbox)
+            && std::fs::symlink_metadata(self.root.join(".orch-project")).is_ok())
+        .then_some(data_home)
+    }
+
+    async fn run_sandbox(
+        self,
+        data_home: PathBuf,
+        lost_custody: watch::Receiver<bool>,
+    ) -> Result<DaemonExit, DaemonError> {
+        use orch_core::store::{Caller, Principal};
+        use orch_engine::container::NativeRuntime;
+        use orch_infra::data_dir::confined::ConfinedDir;
+        use orch_infra::data_dir::{DataDir, DataDirError, Holder, LockKind, paths};
+        use orch_peer::NativePeerRuntime;
+
+        let invalid = |message: &str| DaemonError::InvalidArguments(message.into());
+        let substrate = |error: DataDirError| match error {
+            DataDirError::Held(_) => {
+                DaemonError::Operation(Box::new(orch_proto::error::ErrorBody::new(
+                    orch_proto::error::ErrorCode::LockConflict,
+                    &error.to_string(),
+                    orch_proto::error::Execution::NotExecuted,
+                )))
+            }
+            error => DaemonError::Core(orch_core::Error::other(error.to_string())),
+        };
+        if lost_custody.has_changed().is_err() {
+            return Ok(DaemonExit::CLEAN);
+        }
+        if self.options.peer_name.is_some() {
+            return Err(invalid("sandbox does not admit peer-name overrides"));
+        }
+        let listen = self
+            .options
+            .listen
+            .as_deref()
+            .map(|address| {
+                address
+                    .parse::<std::net::SocketAddr>()
+                    .ok()
+                    .filter(|addr| addr.ip().is_loopback())
+                    .ok_or_else(|| invalid("sandbox peer listener must be loopback"))
+            })
+            .transpose()?;
+        // From here a signal or a lost foreground waiter is latched, by a task
+        // that waits for it, into the same gate an authenticated Stop latches
+        // into. Activation runs under that gate, so it is ordered with every
+        // interruption instead of sampling for one.
+        let gate = crate::session::StartupGate::new();
+        let _latch = LatchTask(tokio::spawn(latch_interrupts(
+            Signals::install()?,
+            lost_custody,
+            gate.clone(),
+        )));
+        let (project_id, meta) = discovery::project_identity(&self.root)?;
+        discovery::check_state_dir_owner(&self.root, &meta)?;
+        let root = ConfinedDir::open(&self.root)
+            .map_err(DataDirError::from)
+            .map_err(substrate)?;
+        let state = root
+            .open_dir(".orchestry")
+            .map_err(DataDirError::from)
+            .map_err(substrate)?;
+        let stat = nix::sys::stat::fstat(&state)
+            .map_err(|err| discovery::io_error("identify sandbox project", err.into()))?;
+        if (stat.st_dev, stat.st_ino) != (project_id.dev, project_id.ino) {
+            return Err(invalid("sandbox project identity changed"));
+        }
+        let project = crate::import::read_pointer(&root)
+            .map_err(|()| invalid("invalid sandbox imported-project pointer"))?
+            .ok_or_else(|| invalid("sandbox imported-project pointer is missing"))?;
+        let data_path = paths::resolve(None, &data_home, &project).map_err(substrate)?;
+        if data_path.parent() != Some(data_home.as_path()) {
+            return Err(invalid(
+                "imported data directory is outside the sandbox data home",
+            ));
+        }
+
+        let executable = std::env::current_exe()
+            .map_err(|err| discovery::io_error("resolve the ordinary binary", err))?;
+        let executable_text = executable
+            .to_str()
+            .ok_or_else(|| invalid("binary path is not UTF-8"))?;
+        let seams = EngineSeams::default();
+        let pid = std::process::id();
+        let instance = seams.ids.generate("daemon");
+        let holder = Holder {
+            kind: LockKind::Daemon,
+            pid,
+            started_at: seams.clock.now_iso(),
+            binary_version: orch_proto::BINARY_VERSION.into(),
+            executable: executable_text.into(),
+        };
+        let data = Arc::new(DataDir::acquire(&data_path, &holder).map_err(substrate)?);
+        let source_identity = nix::sys::stat::fstat(&root)
+            .map_err(|err| discovery::io_error("identify imported project root", err.into()))?;
+        let completion_key = project.clone();
+        let completion = tokio::task::spawn_blocking({
+            let held = Arc::clone(&data);
+            move || sandbox_import_completion(&held, &completion_key)
+        })
+        .await
+        .map_err(|_| invalid("sandbox import completion reader failed"))??;
+        if (completion.project_dir_dev, completion.project_dir_ino)
+            != (source_identity.st_dev, source_identity.st_ino)
+        {
+            return Err(invalid("sandbox data belongs to a different imported root"));
+        }
+        let (listener, endpoint) = SandboxEndpoint::bind(&self.socket).await?;
+        let mut composition = NativeComposition {
+            peer: None,
+            expected_links: Vec::new(),
+            selector: None,
+            owner: Arc::new(
+                NativeRuntime::build(
+                    self.root.clone(),
+                    data,
+                    Caller {
+                        principal: Principal::Owner {
+                            identity: "local_owner".into(),
+                        },
+                        project,
+                    },
+                    executable,
+                    orch_infra::process::EnvSnapshot {
+                        base: self.snapshot.base,
+                        forced: crate::env::forced(&self.root, Some(&self.socket)),
+                    },
+                    seams,
+                )
+                .await?,
+            ),
+        };
+        let dispatch = self.options.dispatch == DispatchMode::On;
+        let server = Server::sandbox(
+            ServerConfig {
+                project_root: self.root.clone(),
+                project_id,
+                instance,
+                pid,
+                protocol: orch_proto::LOCAL_PROTOCOL,
+                binary: orch_proto::BINARY_VERSION.into(),
+                euid: nix::unistd::geteuid().as_raw(),
+            },
+            &composition.owner,
+            gate.clone(),
+        );
+        // The listener is served from here, while the peer is still preparing,
+        // so a Stop already in flight is read and ordered with activation
+        // instead of waiting in the backlog until after it. Only a Stop does
+        // anything before activation: a session waits for the gate.
+        let accepting = crate::listener::accept_loop(listener, server.clone());
+        tokio::pin!(accepting);
+        let mut listener_ended = false;
+        let prepared = {
+            let prepare = async {
+                // The owner exists, so a latched interruption is joined, not
+                // lost. Preparation is never dropped half-way: it runs to its
+                // end, and the activation below decides what it was for.
+                if gate.interrupted().is_some() {
+                    return Ok(());
+                }
+                let metadata = composition.owner.remote_metadata();
+                let remotes = metadata.list().await?;
+                if remotes.iter().any(|remote| {
+                    !remote
+                        .addr
+                        .parse::<std::net::SocketAddr>()
+                        .is_ok_and(|addr| addr.ip().is_loopback())
+                }) {
+                    return Err(orch_core::Error::invalid_arguments(
+                        "sandbox remotes must use loopback",
+                    ));
+                }
+                composition.expected_links =
+                    remotes.into_iter().map(|remote| remote.alias).collect();
+                let issuer = composition.owner.take_issuer()?;
+                let facade = composition.owner.owner();
+                let mut peer = if let Some(address) = listen {
+                    NativePeerRuntime::prepare_with_worker(
+                        facade,
+                        issuer,
+                        metadata,
+                        orch_infra::storage::Paths::new(&self.root)
+                            .remotes_dir()
+                            .join("_listener.json"),
+                        &address.to_string(),
+                    )
+                    .await?
+                } else {
+                    NativePeerRuntime::prepare(facade, issuer).await?
+                };
+                let recovered = peer.take_recovered();
+                let bridge = peer.bridge();
+                let authority = peer.execution_authority();
+                composition.peer = Some(peer);
+                composition
+                    .owner
+                    .install_transport(bridge, authority, recovered)?;
+                root.check_child_dir(".orchestry", &state)
+                    .map_err(|e| orch_core::Error::other(e.to_string()))?;
+                Ok::<_, orch_core::Error>(())
+            };
+            tokio::pin!(prepare);
+            loop {
+                tokio::select! {
+                    result = &mut prepare => break result,
+                    () = &mut accepting, if !listener_ended => listener_ended = true,
+                }
+            }
+        };
+        let mut failure = None;
+        let mut activated = false;
+        match prepared {
+            Ok(()) => {
+                // The one activation. Under the gate and with nothing awaited,
+                // either every interruption latched so far (an authenticated
+                // Stop, a signal, a lost foreground waiter) is seen and
+                // nothing starts, or the transport, the selector and both
+                // readiness lines all follow and any later interruption takes
+                // the joined teardown below. The composition holds the
+                // selector and its original phase, so the transport-first
+                // drain joins them, and a drain that is lost or dropped
+                // cannot detach either.
+                let owner = &composition.owner;
+                let selector = &mut composition.selector;
+                let peer = &mut composition.peer;
+                let socket = &self.socket;
+                let interrupted = gate.activate(|| {
+                    if let Some(peer) = peer.as_mut() {
+                        peer.start();
+                    }
+                    *selector = dispatch.then(|| {
+                        tokio::spawn(sandbox_dispatch(owner.clone(), server.drain_signal()))
+                    });
+                    let mut out = std::io::stdout().lock();
+                    let _ = writeln!(out, "listening {}", socket.display());
+                    let _ = writeln!(out, "dispatch {}", if dispatch { "on" } else { "off" });
+                    let _ = out.flush();
+                });
+                match interrupted {
+                    None => activated = true,
+                    Some(reason) => tracing::info!(reason, "interrupted before readiness"),
+                }
+            }
+            Err(error) => failure = Some(error),
+        }
+        if activated && !listener_ended {
+            let mut stop = server.stop.requested();
+            tokio::select! {
+                biased;
+                () = crate::session::until_set(&mut stop) => {},
+                reason = gate.interruption() => tracing::info!(reason, "stopping"),
+                () = &mut accepting => listener_ended = true,
+            }
+        }
+        // Whatever ended the start, a Stop, a signal, the loss of the
+        // foreground waiter or a failed preparation, it takes this one
+        // teardown. First wake any session still waiting for activation, then
+        // seal claim admission before anything else. A claim admitted earlier
+        // is a joined phase, accounted below even when its caller is gone;
+        // every later one is refused before a pin or a write.
+        gate.interrupt("teardown");
+        composition.owner.close_remote_claims();
+        server.begin_drain();
+        if !listener_ended {
+            (&mut accepting).await;
+        }
+        server.drain_sandbox_requests().await;
+        if !activated {
+            // The transport never started, so no link is expected to join.
+            composition.expected_links.clear();
+        }
+        let clean = composition.drain().await;
+        let clean = endpoint.remove() && clean;
+        server.stop.finish(clean && failure.is_none());
+        let idle = server.wait_idle(SESSION_DRAIN).await;
+        if let Some(error) = failure {
+            return Err(error.into());
+        }
+        Ok(if clean && idle {
+            DaemonExit::CLEAN
+        } else {
+            DaemonExit {
+                code: 1,
+                clean: false,
+            }
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn sandbox_import_completion(
+    data: &orch_infra::data_dir::DataDir,
+    project: &str,
+) -> Result<orch_infra::import::completion::ImportComplete, DaemonError> {
+    use orch_infra::import::completion::ImportComplete;
+    use orch_infra::sqlite::{ConnectionRole, Synchronous, open_connection};
+
+    let invalid =
+        || DaemonError::InvalidArguments("sandbox import completion could not be validated".into());
+    let read = open_connection(data, ConnectionRole::Reader, Synchronous::Normal)
+        .map_err(|_| invalid())?;
+    let raw: String = read
+        .query_row(
+            "SELECT value FROM daemon_config
+         WHERE key = ?1 AND length(CAST(value AS BLOB)) <= 4096
+         AND NOT EXISTS (SELECT 1 FROM daemon_config WHERE substr(key,1,7) = 'import:')
+         AND (SELECT count(*) FROM daemon_config WHERE substr(key,1,16) = 'import-complete:') = 1",
+            [ImportComplete::key(project)],
+            |row| row.get(0),
+        )
+        .map_err(|_| invalid())?;
+    let completion: ImportComplete = serde_json::from_str(&raw).map_err(|_| invalid())?;
+    if completion.version != 1 || completion.project_id != project {
+        return Err(invalid());
+    }
+    Ok(completion)
+}
+
+/// Owns both halves of the private composition and the selector that holds
+/// an owner clone. Every destructor path drops transport first, then seals
+/// claim admission and aborts the selector, so a lost or cancelled drain
+/// cannot leave either holding the owner. Only the joined path can supply
+/// clean Stop completion.
+#[cfg(target_os = "linux")]
+struct NativeComposition {
+    peer: Option<orch_peer::NativePeerRuntime>,
+    expected_links: Vec<String>,
+    selector: Option<tokio::task::JoinHandle<Result<Option<String>, orch_core::Error>>>,
+    owner: Arc<orch_engine::container::NativeRuntime>,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for NativeComposition {
+    fn drop(&mut self) {
+        drop(self.peer.take());
+        self.owner.close_remote_claims();
+        if let Some(selector) = self.selector.take() {
+            selector.abort();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl NativeComposition {
+    async fn drain(mut self) -> bool {
+        let mut joins = None;
+        let mut clean = true;
+        if let Some(peer) = self.peer.take() {
+            let (manager, cleanup) = peer.shutdown_joined().await;
+            clean = cleanup.is_empty();
+            match manager {
+                Ok(joined) => {
+                    for (alias, result) in &joined {
+                        if let Err(error) = result {
+                            tracing::error!(%alias, %error, "sandbox peer link failed to join");
+                            clean = false;
+                        }
+                    }
+                    for alias in &self.expected_links {
+                        if !joined.iter().any(|(actual, _)| actual == alias) {
+                            tracing::error!(%alias, "sandbox peer link join is unaccounted");
+                            clean = false;
+                        }
+                    }
+                    joins = Some(joined);
+                }
+                Err(error) => {
+                    tracing::error!(%error, "sandbox peer manager was not joined");
+                    clean = false;
+                }
+            }
+        }
+        let report = self.owner.shutdown().await;
+        clean &= report.failed == 0;
+        // The handle stays in `self` while awaited, so a dropped drain still
+        // aborts the selector through `Drop` instead of detaching it.
+        if let Some(selector) = self.selector.as_mut() {
+            let joined = selector.await;
+            self.selector = None;
+            match joined {
+                Ok(Ok(None)) => {}
+                Ok(Ok(Some(alias))) => {
+                    clean &=
+                        joins.is_some_and(|rows| rows.iter().any(|(joined, _)| *joined == alias));
+                }
+                Ok(Err(error)) => {
+                    tracing::error!(%error, "sandbox dispatch or Running/Bound phase failed");
+                    clean = false;
+                }
+                Err(error) => {
+                    tracing::error!(%error, "sandbox selector was not joined");
+                    clean = false;
+                }
+            }
+        }
+        let writer = self.owner.sandbox_drain_writer().await;
+        if let Err(error) = writer {
+            tracing::error!(%error, "sandbox writer drain failed");
+            clean = false;
+        }
+        clean
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn sandbox_dispatch(
+    owner: Arc<orch_engine::container::NativeRuntime>,
+    mut stop: watch::Receiver<bool>,
+) -> Result<Option<String>, orch_core::Error> {
+    use orch_core::store::{Entity, Filter, PageRequest};
+    use orch_domain::TaskStatus;
+    use orch_engine::container::{NativeRemoteDispatch, NativeRemoteOutcome};
+
+    let storage_error =
+        |error: orch_core::store::StoreError| orch_core::Error::other(error.to_string());
+    let mut tick = tokio::time::interval(Duration::from_millis(50));
+    loop {
+        tokio::select! {
+            biased;
+            () = crate::session::until_set(&mut stop) => return Ok(None),
+            _ = tick.tick() => {},
+        }
+        let view = owner.sandbox_snapshot().await.map_err(storage_error)?;
+        let rows = view
+            .list(
+                &Filter::Tasks {
+                    status: Some(TaskStatus::Todo),
+                    goal: None,
+                },
+                &PageRequest {
+                    limit: 2,
+                    ..PageRequest::default()
+                },
+            )
+            .await
+            .map_err(storage_error)?;
+        drop(view);
+        let [row] = rows.items.as_slice() else {
+            continue;
+        };
+        let Entity::Task(task) = &row.entity else {
+            continue;
+        };
+        let Some(agent) = task.assignee.as_ref() else {
+            continue;
+        };
+        if !agent.contains('@') || *stop.borrow() {
+            continue;
+        }
+        // Only a live projection can commit. The outbound lane pins and
+        // rechecks the worker before its one claim, then enqueues only after
+        // that commit. A replay or held/unknown outcome never permits a send.
+        // The watch above is only a shortcut: Stop's seal, taken with claim
+        // admission in the peer runtime, decides across every await below.
+        let refused = owner.remote_claims_refused();
+        let outcome = match owner
+            .dispatch_remote(NativeRemoteDispatch {
+                task: task.id.clone(),
+                agent: agent.clone(),
+                key: selector_key(&task.id),
+                explicit: false,
+            })
+            .await
+        {
+            Ok(outcome) => outcome,
+            // Stop sealed claim admission while this dispatch awaited. The
+            // refusal precedes every pin, write and send, so nothing exists
+            // to account for. Any other error stays a failure.
+            Err(_) if owner.remote_claims_refused() != refused => return Ok(None),
+            Err(error) => return Err(orch_core::Error::other(error.to_string())),
+        };
+        match outcome {
+            NativeRemoteOutcome::Submitted { alias, run, .. } => {
+                owner.consume_remote_running(alias.clone(), run).await?;
+                return Ok(Some(alias));
+            }
+            NativeRemoteOutcome::Replay(_) | NativeRemoteOutcome::Blocked("recovery") => {
+                return Ok(None);
+            }
+            NativeRemoteOutcome::Blocked("unavailable" | "remote") => {}
+            other => {
+                return Err(orch_core::Error::other(format!(
+                    "sandbox dispatch: {other:?}"
+                )));
+            }
+        }
+    }
+}
+
+/// The selector's request key for one task. Its fixed prefix scopes it to
+/// this selector, and the SHA-256 of the task ID in lowercase hex is stable
+/// and always 72 characters of `a-z 0-9 -`, inside the store's 16-to-128
+/// `A-Z a-z 0-9 _ -` shape whatever characters or length a task ID has.
+#[cfg(target_os = "linux")]
+fn selector_key(task: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("t24-sel-{:x}", Sha256::digest(task.as_bytes()))
+}
+
+#[cfg(target_os = "linux")]
+struct SandboxEndpoint(Endpoint);
+
+#[cfg(target_os = "linux")]
+impl SandboxEndpoint {
+    async fn bind(path: &Path) -> Result<(tokio::net::UnixListener, Self), DaemonError> {
+        match discovery::classify_socket(path).await? {
+            SocketState::Absent => {}
+            SocketState::Stale { dev, ino } => discovery::remove_if_same(path, dev, ino)?,
+            _ => {
+                return Err(DaemonError::InvalidArguments(
+                    "sandbox socket cannot be replaced".into(),
+                ));
+            }
+        }
+        let (listener, dev, ino) = discovery::bind_private(path)?;
+        let endpoint = Self(Endpoint {
+            path: path.into(),
+            dev,
+            ino,
+        });
+        let listener = tokio::net::UnixListener::from_std(listener)
+            .map_err(|err| discovery::io_error("register the sandbox listener", err))?;
+        Ok((listener, endpoint))
+    }
+
+    fn remove(&self) -> bool {
+        discovery::remove_if_same(&self.0.path, self.0.dev, self.0.ino).is_ok()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for SandboxEndpoint {
+    fn drop(&mut self) {
+        self.remove();
     }
 }
 
@@ -424,6 +1000,35 @@ impl<'a> StartInterrupt<'a> {
             self.latched = Some(reason);
         }
         outcome
+    }
+}
+
+/// Waits for the first signal or for the foreground waiter that held custody
+/// to be lost, and latches it into the start's gate. It is a task, not a
+/// sample, so an interruption is ordered with activation by the gate's lock
+/// whichever thread observes it.
+#[cfg(target_os = "linux")]
+async fn latch_interrupts(
+    mut signals: Signals,
+    mut custody: watch::Receiver<bool>,
+    gate: Arc<crate::session::StartupGate>,
+) {
+    let reason = tokio::select! {
+        biased;
+        () = crate::session::until_set(&mut custody) => "custody",
+        reason = signals.recv() => reason,
+    };
+    gate.interrupt(reason);
+}
+
+/// Aborts the latch task when the start ends on any path.
+#[cfg(target_os = "linux")]
+struct LatchTask(tokio::task::JoinHandle<()>);
+
+#[cfg(target_os = "linux")]
+impl Drop for LatchTask {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
@@ -2158,5 +2763,75 @@ mod tests {
             discovery::select_project_root(None, &nested).unwrap(),
             temp.path().canonicalize().unwrap()
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_selector_key_fits_the_store_shape_for_every_task_id() {
+        let long = "t".repeat(4096);
+        let ids = [
+            "tsk_abc1234",
+            "",
+            "a",
+            "task:with:colons and spaces/and\\slashes\n",
+            "ünïcödé-タスク",
+            long.as_str(),
+        ];
+        let mut keys = std::collections::BTreeSet::new();
+        for id in ids {
+            let key = selector_key(id);
+            orch_core::store::request_keys::check_key(&key).unwrap();
+            assert_eq!(key, selector_key(id), "the key is stable");
+            assert!(keys.insert(key), "distinct IDs get distinct keys");
+        }
+    }
+
+    /// The latch is a task that waits, so a loss of custody observed while a
+    /// start is preparing is already latched when activation asks, and
+    /// activation then starts nothing.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_lost_custody_is_latched_by_its_task_and_beats_activation() {
+        let (custody, lost) = watch::channel(false);
+        let gate = crate::session::StartupGate::new();
+        let latch = tokio::spawn(latch_interrupts(
+            Signals::install().unwrap(),
+            lost,
+            gate.clone(),
+        ));
+        assert_eq!(gate.interrupted(), None);
+        drop(custody);
+        latch.await.unwrap();
+        assert_eq!(gate.interrupted(), Some("custody"));
+        let mut started = false;
+        assert_eq!(gate.activate(|| started = true), Some("custody"));
+        assert!(!started, "an interrupted start must not activate");
+        // Latched once: a later Stop does not replace the reason.
+        gate.interrupt("stop");
+        assert_eq!(gate.interrupted(), Some("custody"));
+    }
+
+    /// The other order: a start that activated first is not undone, the later
+    /// interruption is latched and wakes the running loop.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_interruption_after_activation_is_latched_and_wakes_the_loop() {
+        let (custody, lost) = watch::channel(false);
+        let gate = crate::session::StartupGate::new();
+        let latch = tokio::spawn(latch_interrupts(
+            Signals::install().unwrap(),
+            lost,
+            gate.clone(),
+        ));
+        let mut started = false;
+        assert_eq!(gate.activate(|| started = true), None);
+        assert!(started);
+        let waiting = tokio::spawn({
+            let gate = gate.clone();
+            async move { gate.interruption().await }
+        });
+        drop(custody);
+        latch.await.unwrap();
+        assert_eq!(waiting.await.unwrap(), "custody");
     }
 }

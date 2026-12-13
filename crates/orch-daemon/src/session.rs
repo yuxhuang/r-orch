@@ -126,7 +126,7 @@ impl Drop for TrackerToken {
 /// Everything a connection needs. One per daemon.
 pub(crate) struct Server {
     pub(crate) config: ServerConfig,
-    pub(crate) handler: ServiceHandler,
+    backend: Backend,
     pub(crate) stop: StopControl,
     pre_handshake: Arc<Semaphore>,
     overflow: Arc<Semaphore>,
@@ -136,6 +136,117 @@ pub(crate) struct Server {
     busy_rejections: AtomicU64,
     drain: watch::Sender<bool>,
     tracker: Tracker,
+    /// Orders a private start's interruptions with its activation; only the
+    /// sandbox backend consults it.
+    startup: Arc<StartupGate>,
+}
+
+enum Backend {
+    Legacy(ServiceHandler),
+    Sandbox {
+        owner: std::sync::Weak<orch_engine::container::NativeRuntime>,
+        requests: tokio::sync::RwLock<()>,
+        /// Seals new remote claims. Run at the authenticated Stop boundary,
+        /// before Stop is acknowledged.
+        seal: Box<dyn Fn() + Send + Sync>,
+    },
+}
+
+/// What a private start has decided so far: whether it activated, and the
+/// first interruption it saw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Startup {
+    active: bool,
+    interrupted: Option<&'static str>,
+}
+
+/// The one ordering boundary between a private start's interruptions and its
+/// activation. Everything that can interrupt a start (an authenticated Stop,
+/// a signal, the loss of the foreground waiter) is latched here, by its own
+/// task or session, the moment it is observed. Activation (starting the
+/// transport, spawning the selector and publishing readiness) runs under the
+/// same boundary and only if nothing was latched. So an interruption either
+/// precedes activation, which then never starts anything, or follows it
+/// completely and takes the ordinary joined teardown.
+///
+/// A signal the kernel delivered that the runtime has not yet broadcast
+/// cannot be ordered by anything in this process; it counts as arriving after
+/// whichever step is in progress, and the joined teardown seals it too.
+#[derive(Debug)]
+pub(crate) struct StartupGate(watch::Sender<Startup>);
+
+impl StartupGate {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self(
+            watch::channel(Startup {
+                active: false,
+                interrupted: None,
+            })
+            .0,
+        ))
+    }
+
+    /// Latch an interruption. The first one stays; later ones change nothing.
+    pub(crate) fn interrupt(&self, reason: &'static str) {
+        self.0.send_if_modified(|state| {
+            if state.interrupted.is_some() {
+                return false;
+            }
+            state.interrupted = Some(reason);
+            true
+        });
+    }
+
+    /// The first interruption latched so far.
+    pub(crate) fn interrupted(&self) -> Option<&'static str> {
+        self.0.borrow().interrupted
+    }
+
+    /// Run `start` and mark the start active, unless an interruption is
+    /// already latched, in which case `start` does not run and that reason is
+    /// returned. Nothing can be latched between the check and `start`: the
+    /// latch takes the same lock. `start` must not await or touch the gate.
+    pub(crate) fn activate(&self, start: impl FnOnce()) -> Option<&'static str> {
+        let mut won = None;
+        self.0.send_if_modified(|state| {
+            if let Some(reason) = state.interrupted {
+                won = Some(reason);
+                return false;
+            }
+            start();
+            state.active = true;
+            true
+        });
+        won
+    }
+
+    /// Wait for the first interruption, whenever it is latched.
+    pub(crate) async fn interruption(&self) -> &'static str {
+        let mut state = self.0.subscribe();
+        match state.wait_for(|state| state.interrupted.is_some()).await {
+            Ok(state) => state.interrupted.unwrap_or("interrupted"),
+            Err(_) => "interrupted",
+        }
+    }
+
+    /// Wait until the start is decided: `true` if it activated, `false` if an
+    /// interruption won.
+    async fn opened(&self) -> bool {
+        let mut state = self.0.subscribe();
+        match state
+            .wait_for(|state| state.active || state.interrupted.is_some())
+            .await
+        {
+            Ok(state) => state.active,
+            Err(_) => false,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct SandboxOk {
+    id: RequestId,
+    ok: Box<serde_json::value::RawValue>,
 }
 
 impl Server {
@@ -154,9 +265,150 @@ impl Server {
         pre_handshake: usize,
         sessions: usize,
     ) -> Arc<Self> {
+        Self::with_backend(
+            config,
+            Backend::Legacy(handler),
+            pre_handshake,
+            sessions,
+            StartupGate::new(),
+        )
+    }
+
+    pub(crate) fn sandbox(
+        config: ServerConfig,
+        owner: &Arc<orch_engine::container::NativeRuntime>,
+        startup: Arc<StartupGate>,
+    ) -> Arc<Self> {
+        let sealing = Arc::downgrade(owner);
+        Self::sandbox_with(
+            config,
+            Arc::downgrade(owner),
+            Box::new(move || {
+                if let Some(owner) = sealing.upgrade() {
+                    owner.close_remote_claims();
+                }
+            }),
+            startup,
+        )
+    }
+
+    fn sandbox_with(
+        config: ServerConfig,
+        owner: std::sync::Weak<orch_engine::container::NativeRuntime>,
+        seal: Box<dyn Fn() + Send + Sync>,
+        startup: Arc<StartupGate>,
+    ) -> Arc<Self> {
+        Self::with_backend(
+            config,
+            Backend::Sandbox {
+                owner,
+                requests: tokio::sync::RwLock::new(()),
+                seal,
+            },
+            limits::PRE_HANDSHAKE_SLOTS,
+            limits::MAX_SESSIONS,
+            startup,
+        )
+    }
+
+    /// The boundary of an authenticated private Stop: it has passed the
+    /// kernel uid and project checks and decoded as a Stop intent. Before the
+    /// daemon says Accepted, the start is latched as interrupted, so a start
+    /// still preparing never activates, new remote claims are sealed, so the
+    /// claim admission Stop acknowledged is closed, and the stop is requested.
+    /// A connection that is merely queued crosses none of this.
+    fn stop_boundary(&self) {
+        if let Backend::Sandbox { seal, .. } = &self.backend {
+            self.startup.interrupt("stop");
+            seal();
+            self.stop.request();
+        }
+    }
+
+    async fn sandbox_requests<R, W>(
+        &self,
+        mut reader: FrameReader<BufReader<R>>,
+        mut writer: W,
+        owner: &std::sync::Weak<orch_engine::container::NativeRuntime>,
+        requests: &tokio::sync::RwLock<()>,
+    ) where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        let mut drain = self.drain_signal();
+        loop {
+            let line = tokio::select! {
+                biased;
+                () = until_set(&mut drain) => break,
+                line = reader.read_line(MAX_FRAME_BYTES) => match line {
+                    Ok(Some(line)) => line,
+                    _ => break,
+                },
+            };
+            let frame = match ndjson::decode::<RequestFrame>(&line) {
+                Ok(frame) => frame,
+                Err(error) => {
+                    let Some(id) = probe_id(&line, &error) else {
+                        break;
+                    };
+                    if ndjson::write_frame(
+                        &mut writer,
+                        &ErrFrame {
+                            id,
+                            err: invalid_request(&line, &error),
+                        },
+                        MAX_FRAME_BYTES,
+                    )
+                    .await
+                    .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
+            };
+            let result = {
+                let _admission = requests.read().await;
+                if *self.drain.borrow() {
+                    break;
+                }
+                let Some(owner) = owner.upgrade() else {
+                    break;
+                };
+                // No disconnect branch can cancel admitted native writer work.
+                crate::ops::sandbox_request(&owner, frame.req, &line).await
+            };
+            let id = frame.id;
+            let sent = match result {
+                Ok(ok) => {
+                    ndjson::write_frame(&mut writer, &SandboxOk { id, ok }, MAX_FRAME_BYTES).await
+                }
+                Err(err) => {
+                    ndjson::write_frame(&mut writer, &ErrFrame { id, err }, MAX_FRAME_BYTES).await
+                }
+            };
+            if sent.is_err() {
+                break;
+            }
+        }
+    }
+
+    pub(crate) async fn drain_sandbox_requests(&self) {
+        if let Backend::Sandbox { requests, .. } = &self.backend {
+            let _drained = requests.write().await;
+        }
+    }
+
+    fn with_backend(
+        config: ServerConfig,
+        backend: Backend,
+        pre_handshake: usize,
+        sessions: usize,
+        startup: Arc<StartupGate>,
+    ) -> Arc<Self> {
         Arc::new(Server {
             config,
-            handler,
+            backend,
             stop: StopControl::new(),
             pre_handshake: Arc::new(Semaphore::new(pre_handshake)),
             overflow: Arc::new(Semaphore::new(OVERFLOW_SLOTS)),
@@ -166,6 +418,7 @@ impl Server {
             busy_rejections: AtomicU64::new(0),
             drain: watch::channel(false).0,
             tracker: Tracker::default(),
+            startup,
         })
     }
 
@@ -174,10 +427,12 @@ impl Server {
     }
 
     fn publish_counts(&self) {
-        self.handler.update_session_counts(
-            u32::try_from(self.live()).unwrap_or(u32::MAX),
-            self.busy_rejections.load(Ordering::SeqCst),
-        );
+        if let Backend::Legacy(handler) = &self.backend {
+            handler.update_session_counts(
+                u32::try_from(self.live()).unwrap_or(u32::MAX),
+                self.busy_rejections.load(Ordering::SeqCst),
+            );
+        }
     }
 
     /// Stop accepting and tell every session to finish.
@@ -316,7 +571,10 @@ impl Server {
                 return;
             }
         };
-        if hello.project_id != self.config.project_id {
+        if hello.project_id != self.config.project_id
+            || (matches!(self.backend, Backend::Sandbox { .. })
+                && hello.project_root != wire_path(&self.config.project_root))
+        {
             let reply = HandshakeReply::reject(Reject {
                 code: RejectCode::WrongProject,
                 message: bounded("this daemon serves a different project"),
@@ -334,6 +592,9 @@ impl Server {
             // RT2: after the uid and project checks, stop is honoured whatever
             // the versions; nothing but this envelope is decoded.
             Intent::Stop => {
+                // Latch, seal and request first: once a client has seen
+                // Accepted, nothing it can observe is ordered before them.
+                self.stop_boundary();
                 if reply_frame(
                     &mut write,
                     &self.welcome(compatible, Some(StopState::Accepted)),
@@ -365,6 +626,12 @@ impl Server {
             }
             Intent::Unknown | Intent::Session => {}
         }
+        // A private start serves no session until it has activated. A session
+        // that arrives while it prepares waits here, behind any Stop, which
+        // never does; one that outlives an interrupted start is closed.
+        if matches!(self.backend, Backend::Sandbox { .. }) && !self.startup.opened().await {
+            return;
+        }
         if !compatible {
             tracing::debug!(
                 client_protocol = hello.protocol,
@@ -381,6 +648,18 @@ impl Server {
             let _ = reply_frame(&mut write, &reply).await;
             return;
         };
+        if matches!(self.backend, Backend::Sandbox { .. })
+            && (session.mode != orch_proto::handshake::SessionMode::Normal
+                || session.caller.kind != orch_proto::handshake::CallerKind::Cli
+                || session.caller.agent_id.is_some())
+        {
+            let reply = reject(
+                RejectCode::HandshakeFailed,
+                "sandbox requires its owner's normal CLI session",
+            );
+            let _ = reply_frame(&mut write, &reply).await;
+            return;
+        }
         let Ok(session_slot) = Arc::clone(&self.sessions).try_acquire_owned() else {
             self.busy_rejections.fetch_add(1, Ordering::SeqCst);
             self.publish_counts();
@@ -395,7 +674,15 @@ impl Server {
             .is_ok()
         {
             drop(slot);
-            self.serve_requests(reader, write, session, peer).await;
+            match &self.backend {
+                Backend::Legacy(handler) => {
+                    self.serve_requests(handler, reader, write, session, peer)
+                        .await
+                }
+                Backend::Sandbox {
+                    owner, requests, ..
+                } => self.sandbox_requests(reader, write, owner, requests).await,
+            }
         }
         self.live_sessions.fetch_sub(1, Ordering::SeqCst);
         self.publish_counts();
@@ -404,6 +691,7 @@ impl Server {
 
     async fn serve_requests<R, W>(
         self: &Arc<Self>,
+        handler: &ServiceHandler,
         reader: FrameReader<BufReader<R>>,
         write: W,
         session: Session,
@@ -499,7 +787,7 @@ impl Server {
                 continue;
             }
             inflight.spawn(run_request(
-                self.handler.clone(),
+                handler.clone(),
                 base.clone(),
                 frame,
                 outbox.clone(),
@@ -523,7 +811,9 @@ impl Server {
         events.begin_drain();
         // Cancel observations first so streams end; started writes finish and
         // their cleanup is ordered behind them by the handler.
-        if let Err(error) = self.handler.disconnect(session_id).await {
+        if let Backend::Legacy(handler) = &self.backend
+            && let Err(error) = handler.disconnect(session_id).await
+        {
             tracing::debug!(session_id, code = ?error.code, "disconnect cleanup failed");
         }
         let _ = tokio::time::timeout(DRAIN_TIMEOUT, async {
@@ -2081,5 +2371,177 @@ mod tests {
             .map(|b| format!("{b:02x}"))
             .collect();
         assert_eq!(summary.sha256.as_str(), digest);
+    }
+
+    /// A private start's server over a root that needs no engine: the claim
+    /// seal is a recorder and there is no owner to reach.
+    fn private_start(
+        root: &std::path::Path,
+        gate: &Arc<StartupGate>,
+        seal: impl Fn() + Send + Sync + 'static,
+    ) -> Arc<Server> {
+        Server::sandbox_with(
+            ServerConfig {
+                project_root: root.to_path_buf(),
+                project_id: ProjectId { dev: 1, ino: 2 },
+                instance: "private-start-probe".into(),
+                pid: std::process::id(),
+                protocol: orch_proto::LOCAL_PROTOCOL,
+                binary: orch_proto::BINARY_VERSION.into(),
+                euid: EUID(),
+            },
+            std::sync::Weak::new(),
+            Box::new(seal),
+            gate.clone(),
+        )
+    }
+
+    fn private_stop(server: &Server, root: &std::path::Path) -> Hello {
+        Hello::stop(WirePath::new(root).unwrap(), server.config.project_id)
+    }
+
+    fn private_session(server: &Server, root: &std::path::Path) -> Hello {
+        Hello::session(
+            WirePath::new(root).unwrap(),
+            server.config.project_id,
+            &Caller {
+                kind: CallerKind::Cli,
+                agent_id: None,
+                pid: None,
+            },
+            SessionMode::Normal,
+        )
+    }
+
+    /// The authenticated Stop boundary seals claims and requests Stop before
+    /// acknowledging. The buffer is smaller than the acknowledgement, so the
+    /// client can keep the write from finishing while it awaits both events.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_private_stop_is_latched_and_sealed_before_it_is_acknowledged() {
+        let root = tempfile::tempdir().unwrap();
+        let gate = StartupGate::new();
+        let sealed = Arc::new(tokio::sync::Notify::new());
+        let server = private_start(root.path(), &gate, {
+            let sealed = sealed.clone();
+            move || sealed.notify_one()
+        });
+        let mut requested = server.stop.requested();
+        let (client, daemon) = tokio::io::duplex(8);
+        server.admit(daemon, me());
+        let mut stream = BufReader::new(client);
+        send_hello(&mut stream, &private_stop(&server, root.path())).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            sealed.notified().await;
+            requested
+                .wait_for(|set| *set)
+                .await
+                .expect("the Stop watch stayed open");
+        })
+        .await
+        .expect("claims were sealed and Stop requested before reading the acknowledgement");
+        assert_eq!(gate.interrupted(), Some("stop"));
+        let Reply::Welcome(accepted) = reply(&mut stream).await else {
+            panic!("stop is accepted");
+        };
+        assert_eq!(accepted.stop_state, Some(StopState::Accepted));
+        server.stop.finish(true);
+        let Reply::Welcome(completed) = reply(&mut stream).await else {
+            panic!("clean stop completes");
+        };
+        assert_eq!(completed.stop_state, Some(StopState::Completed));
+    }
+
+    /// An authenticated Stop that arrives while the start is preparing wins:
+    /// the activation that follows starts nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_read_while_the_start_prepares_wins_over_its_activation() {
+        let root = tempfile::tempdir().unwrap();
+        let gate = StartupGate::new();
+        let server = private_start(root.path(), &gate, || {});
+        let mut stream = connect(&server, me());
+        send_hello(&mut stream, &private_stop(&server, root.path())).await;
+        let Reply::Welcome(accepted) = reply(&mut stream).await else {
+            panic!("stop is accepted");
+        };
+        assert_eq!(accepted.stop_state, Some(StopState::Accepted));
+        let mut started = false;
+        assert_eq!(gate.activate(|| started = true), Some("stop"));
+        assert!(!started, "no transport, selector or readiness after Stop");
+        server.stop.finish(true);
+        let Reply::Welcome(completed) = reply(&mut stream).await else {
+            panic!("clean stop completes");
+        };
+        assert_eq!(completed.stop_state, Some(StopState::Completed));
+    }
+
+    /// The other order: a Stop that follows activation is acknowledged and
+    /// sealed, and does not undo what activated.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_after_activation_is_sealed_and_acknowledged_without_undoing_it() {
+        let root = tempfile::tempdir().unwrap();
+        let gate = StartupGate::new();
+        let sealed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server = private_start(root.path(), &gate, {
+            let sealed = sealed.clone();
+            move || sealed.store(true, Ordering::SeqCst)
+        });
+        let mut started = false;
+        assert_eq!(gate.activate(|| started = true), None);
+        assert!(started);
+        let mut stream = connect(&server, me());
+        send_hello(&mut stream, &private_stop(&server, root.path())).await;
+        let Reply::Welcome(accepted) = reply(&mut stream).await else {
+            panic!("stop is accepted");
+        };
+        assert_eq!(accepted.stop_state, Some(StopState::Accepted));
+        assert!(sealed.load(Ordering::SeqCst));
+        assert_eq!(gate.interrupted(), Some("stop"));
+        assert_eq!(gate.interruption().await, "stop");
+        server.stop.finish(true);
+        let Reply::Welcome(completed) = reply(&mut stream).await else {
+            panic!("clean stop completes");
+        };
+        assert_eq!(completed.stop_state, Some(StopState::Completed));
+    }
+
+    /// A connection that is only queued, or a session, is not a Stop: it
+    /// latches nothing and seals nothing, waits for activation, and is closed
+    /// without a byte if the start is interrupted instead.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_session_waits_for_activation_and_is_closed_if_the_start_is_interrupted() {
+        let root = tempfile::tempdir().unwrap();
+        let gate = StartupGate::new();
+        let sealed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server = private_start(root.path(), &gate, {
+            let sealed = sealed.clone();
+            move || sealed.store(true, Ordering::SeqCst)
+        });
+        let _queued = connect(&server, me());
+        let mut waiting = connect(&server, me());
+        send_hello(&mut waiting, &private_session(&server, root.path())).await;
+        let mut pending = String::new();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), waiting.read_line(&mut pending))
+                .await
+                .is_err(),
+            "a session is not served before activation"
+        );
+        assert_eq!(gate.interrupted(), None);
+        assert!(!sealed.load(Ordering::SeqCst));
+        assert_eq!(gate.activate(|| {}), None);
+        let Reply::Welcome(welcome) = reply(&mut waiting).await else {
+            panic!("a session is served once activated");
+        };
+        assert!(welcome.compatible);
+        assert_eq!(welcome.stop_state, None);
+        // A connection that never sent a Hello authenticated nothing.
+        assert_eq!(gate.interrupted(), None);
+
+        let gate = StartupGate::new();
+        let server = private_start(root.path(), &gate, || {});
+        let mut stream = connect(&server, me());
+        send_hello(&mut stream, &private_session(&server, root.path())).await;
+        gate.interrupt("SIGTERM");
+        assert!(eof(&mut stream).await, "closed without a byte");
     }
 }

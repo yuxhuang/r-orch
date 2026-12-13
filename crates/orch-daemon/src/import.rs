@@ -2337,7 +2337,8 @@ fn publish_pointer(root: &ConfinedDir, project: &str) -> Result<(), ()> {
     root.publish_project_pointer(project).map_err(|_| ())
 }
 
-fn read_pointer(root: &ConfinedDir) -> Result<Option<String>, ()> {
+/// Read the bounded project ID from the already confined project directory.
+pub(crate) fn read_pointer(root: &ConfinedDir) -> Result<Option<String>, ()> {
     use orch_infra::data_dir::confined::FileAccess;
     use std::io::Read;
     let file = match root.open_file(".orch-project", FileAccess::Untrusted) {

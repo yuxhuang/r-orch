@@ -19,7 +19,10 @@ use orch_infra::{
         held::LinuxHeldProcessManager,
     },
     sqlite::{SqliteStorage, StorageOptions},
-    storage::{FileConfigStore, Paths},
+    storage::{
+        FileConfigStore, Paths,
+        remote::{FileRemoteStore, RemoteAgentDirectory},
+    },
 };
 
 use crate::orchestrator::lifecycle_v2::assembly::{Lifecycle, Report, TrustedNormalSource};
@@ -33,7 +36,10 @@ pub(crate) struct Inactive {
     pub(crate) outbound: Arc<crate::orchestrator::lifecycle_v2::outbound::Outbound>,
     pub(crate) facade: Arc<native_facade::NativeFacade>,
     adapters: Arc<AdapterRegistry>,
+    clock: Arc<dyn orch_core::clock::Clock>,
+    ids: Arc<dyn orch_core::ids::IdGenerator>,
     caller: Caller,
+    remote_metadata: FileRemoteStore,
     config: orch_domain::OrchestratorConfig,
     source: Arc<dyn ConfigStore>,
     scratch: Arc<super::RetryDiagnosticScratch>,
@@ -166,14 +172,30 @@ impl NativeRuntime {
         environment: EnvSnapshot,
         seams: super::EngineSeams,
     ) -> Result<Self> {
-        build(project_root, data, caller, image, environment, seams)
-            .await
-            .map(|inner| Self(Arc::new(inner)))
+        let metadata = FileRemoteStore::for_native_owner(Paths::new(&project_root), &data);
+        build_with_metadata(
+            project_root,
+            data,
+            caller,
+            image,
+            environment,
+            seams,
+            ElapsedSeam::default(),
+            metadata,
+        )
+        .await
+        .map(|inner| Self(Arc::new(inner)))
     }
 
     /// The one owner arc that supplies both peer ports to the transport.
     pub fn owner(&self) -> Arc<native_facade::NativeFacade> {
         self.0.facade.clone()
+    }
+
+    /// Share the data-holder-scoped registry and health leases with the native
+    /// transport prepared for this owner.
+    pub fn remote_metadata(&self) -> FileRemoteStore {
+        self.0.remote_metadata.clone()
     }
 
     /// Hand the reserved peer issuer to the transport, once, before it starts.
@@ -227,6 +249,101 @@ impl NativeRuntime {
         self.0.outbound.dispatch(request).await
     }
 
+    /// Stop's seal on new remote claims, ordered with claim admission by the
+    /// peer runtime's one phase lock. The daemon takes it at the authenticated
+    /// Stop boundary, before Stop is acknowledged, so a claim admitted after
+    /// the client saw Accepted cannot exist. A claim admitted before the seal keeps
+    /// its joined phase, its claims transaction and its original enqueue, and
+    /// its typed result is reported by [`Self::shutdown`] even if the caller
+    /// is gone. Every claim after the seal is refused before any pin, write
+    /// or send. The original Running/Bound phase, cancel, terminal settlement,
+    /// retirement and acknowledgement are not closed by it. Idempotent.
+    pub fn close_remote_claims(&self) {
+        self.0.peer.close_claims();
+    }
+
+    /// How many claims the seal or a shutdown refused. A dispatch that failed
+    /// while this grew failed on that refusal and left nothing to account for.
+    pub fn remote_claims_refused(&self) -> u64 {
+        self.0.peer.claims_refused()
+    }
+
+    /// Consume the original phase only for this owner's newly submitted run.
+    /// The outcome is retained by the owner if the waiting caller disconnects.
+    pub async fn consume_remote_running(&self, alias: String, run: String) -> Result<()> {
+        use crate::peer_facade::runtime::Phase;
+
+        let job = self
+            .0
+            .peer
+            .consume_running(alias, run)
+            .map_err(|e| Error::other(e.to_string()))?;
+        let result = job.wait().await.map_err(|e| Error::other(e.to_string()))?;
+        match result.as_ref() {
+            Ok(Phase::Bound) => Ok(()),
+            Ok(_) => Err(Error::other("Expected the original Running/Bound phase")),
+            Err(error) => Err(Error::other(error.to_string())),
+        }
+    }
+
+    /// Create the one fixture-profile Todo through this owner's writer.
+    pub async fn sandbox_create(
+        &self,
+        title: String,
+        description: String,
+        assignee: Option<String>,
+    ) -> orch_core::store::Result<orch_domain::Task> {
+        use orch_core::store::{Entity, Lane, StorageExt};
+        use orch_domain::{Task, TaskStatus};
+
+        let now = self.0.clock.now_iso();
+        let task = Task {
+            id: self.0.ids.generate("tsk"),
+            title,
+            description,
+            status: TaskStatus::Todo,
+            priority: self.0.config.defaults.task.priority,
+            assignee,
+            labels: Vec::new(),
+            depends_on: Vec::new(),
+            created_at: now.clone(),
+            updated_at: now,
+            attempts: 0,
+            max_attempts: self.0.config.defaults.task.max_attempts,
+            workspace_mode: None,
+            workspace: None,
+            proof: None,
+            review_criteria: None,
+            review_results: None,
+            scope: None,
+            feedback: None,
+            goal_id: None,
+            attachments: None,
+        };
+        self.0
+            .storage
+            .transaction(self.0.caller.clone(), Lane::Entities, move |unit| {
+                let record = unit.create(Entity::Task(Box::new(task)))?;
+                let Entity::Task(task) = record.entity else {
+                    return Err(orch_core::store::StoreError::Unrepresentable);
+                };
+                Ok(*task)
+            })
+            .await
+    }
+
+    /// Read fixture rows through the same held owner's SQLite snapshot.
+    pub async fn sandbox_snapshot(
+        &self,
+    ) -> orch_core::store::Result<Box<dyn orch_core::store::ReadSnapshot>> {
+        self.0.storage.read(self.0.caller.clone()).await
+    }
+
+    /// Join the admitted SQLite work after the transport and owner have drained.
+    pub async fn sandbox_drain_writer(&self) -> orch_core::store::Result<()> {
+        self.0.storage.close().await
+    }
+
     /// Ask the retained lifecycle to cancel a task. It continues to own reap
     /// and fenced settlement; the boolean reports acceptance, not closure.
     pub async fn cancel(&self, task: &str) -> bool {
@@ -248,8 +365,8 @@ impl NativeRuntime {
 /// The persisted remote projection and controller id the outbound entry reads,
 /// injected here so the entry names no concrete store.
 struct PersistedRemote {
-    directory: orch_infra::storage::remote::RemoteAgentDirectory,
-    metadata: orch_infra::storage::remote::FileRemoteStore,
+    directory: RemoteAgentDirectory,
+    metadata: FileRemoteStore,
 }
 
 #[async_trait::async_trait]
@@ -276,6 +393,7 @@ fn store_error(error: orch_core::store::StoreError) -> Error {
 /// Normal compiled construction, kept separate from FullEngine and its active
 /// file orchestrator. The caller already holds the exact exclusive DataDir.
 /// An installed absolute bootstrap image is mandatory; no PATH discovery.
+#[cfg(test)]
 pub(crate) async fn build(
     project_root: PathBuf,
     data: Arc<DataDir>,
@@ -304,6 +422,7 @@ pub(crate) struct ElapsedSeam {
     pub(crate) source: Option<Box<dyn orch_infra::clock::ElapsedSource>>,
 }
 
+#[cfg(test)]
 pub(crate) async fn build_with(
     project_root: PathBuf,
     data: Arc<DataDir>,
@@ -312,6 +431,34 @@ pub(crate) async fn build_with(
     environment: EnvSnapshot,
     seams: super::EngineSeams,
     elapsed: ElapsedSeam,
+) -> Result<Inactive> {
+    let metadata = FileRemoteStore::new(Paths::new(&project_root));
+    build_with_metadata(
+        project_root,
+        data,
+        caller,
+        image,
+        environment,
+        seams,
+        elapsed,
+        metadata,
+    )
+    .await
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "assembly receives the owner's existing inputs"
+)]
+async fn build_with_metadata(
+    project_root: PathBuf,
+    data: Arc<DataDir>,
+    caller: Caller,
+    image: PathBuf,
+    environment: EnvSnapshot,
+    seams: super::EngineSeams,
+    elapsed: ElapsedSeam,
+    metadata: FileRemoteStore,
 ) -> Result<Inactive> {
     if !matches!(caller.principal, Principal::Owner { .. }) {
         return Err(Error::invalid_arguments(
@@ -438,27 +585,27 @@ pub(crate) async fn build_with(
         lifecycle.clone(),
         peer.clone(),
         Arc::new(PersistedRemote {
-            directory: orch_infra::storage::remote::RemoteAgentDirectory::new(paths.clone()),
-            metadata: orch_infra::storage::remote::FileRemoteStore::new(paths.clone()),
+            directory: RemoteAgentDirectory::from_store(metadata.clone()),
+            metadata: metadata.clone(),
         }),
         Arc::new(orch_infra::template::LiquidTemplateEngine::new()),
         Arc::new(orch_infra::skills::FileSkillLoader::new()),
         config.clone(),
         clock.clone(),
-        seams.ids,
+        seams.ids.clone(),
         events.clone(),
     ));
     let facade = Arc::new(native_facade::NativeFacade::new(
         storage.clone(),
         caller.clone(),
         peer.clone(),
-        orch_infra::storage::remote::FileRemoteStore::new(paths),
+        metadata.clone(),
         config
             .peer
             .name
             .clone()
             .unwrap_or_else(|| config.project.name.clone()),
-        clock,
+        clock.clone(),
         events,
         inbound,
     ));
@@ -469,7 +616,10 @@ pub(crate) async fn build_with(
         lifecycle,
         storage,
         adapters,
+        clock,
+        ids: seams.ids,
         caller,
+        remote_metadata: metadata,
         config,
         source,
         scratch,
@@ -1462,6 +1612,14 @@ mod peer_runtime_tests {
             }
             Ok(())
         }
+        fn preflight_original(&self, _: &RemoteSubmit) -> orch_core::Result<()> {
+            self.calls.lock().unwrap().push("preflight");
+            Ok(())
+        }
+        fn pin_selected(&self, _: &str, _: &str, _: &str) -> orch_core::Result<()> {
+            self.calls.lock().unwrap().push("pin_selected");
+            Ok(())
+        }
         fn submit_original(&self, _: RemoteSubmit) -> orch_core::Result<RemoteExecuteHandle> {
             self.calls.lock().unwrap().push("submit");
             let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
@@ -1652,6 +1810,172 @@ mod peer_runtime_tests {
             .unwrap();
         let reservation = runs.reservation(lease, &request(), "controller").unwrap();
         (temp, runs, transport, faults, reservation)
+    }
+    #[tokio::test]
+    async fn a_claim_after_the_stop_seal_is_refused_before_any_pin_or_body() {
+        let (_temp, runs, transport, _faults, reservation) = fixture().await;
+        runs.close_claims();
+        let refused = runs.claim(
+            request(),
+            "worker".into(),
+            Box::new(|_, _| panic!("a sealed claim ran its body")),
+        );
+        assert!(matches!(refused, Err(Error::Stopped)));
+        assert_eq!(runs.claims_refused(), 1);
+        assert!(transport.calls.lock().unwrap().is_empty());
+        // The seal closes new claims only. The original phase still runs and
+        // reaches its transport, so an admitted claim stays accountable.
+        let submitted = runs
+            .submit(reservation, request())
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        assert!(matches!(submitted.as_ref(), Ok(Phase::Submitted)));
+        assert_eq!(*transport.calls.lock().unwrap(), ["pin", "submit"]);
+        assert_eq!(runs.claims_refused(), 1);
+        runs.shutdown().await;
+    }
+    #[tokio::test]
+    async fn a_claim_admitted_before_the_stop_seal_is_joined_with_its_typed_result() {
+        let (_temp, runs, transport, _faults, _reservation) = fixture().await;
+        let admitted = runs
+            .claim(
+                request(),
+                "worker".into(),
+                Box::new(|_, _| Ok(Claimed::AtCapacity)),
+            )
+            .unwrap();
+        // The phase is admitted and not yet polled: the seal comes strictly
+        // after its admission and cannot recall it.
+        runs.close_claims();
+        let phase = admitted.wait().await.unwrap();
+        assert!(matches!(
+            phase.as_ref(),
+            Ok(Phase::Claimed(Claimed::AtCapacity))
+        ));
+        assert_eq!(
+            *transport.calls.lock().unwrap(),
+            ["preflight", "pin_selected"]
+        );
+        assert_eq!(runs.claims_refused(), 0);
+        let later = runs.claim(
+            request(),
+            "worker".into(),
+            Box::new(|_, _| panic!("a claim after the seal ran its body")),
+        );
+        assert!(matches!(later, Err(Error::Stopped)));
+        assert_eq!(runs.claims_refused(), 1);
+        assert_eq!(
+            *transport.calls.lock().unwrap(),
+            ["preflight", "pin_selected"]
+        );
+        // The joined shutdown still reports the admitted phase's result.
+        let joined = runs.shutdown().await;
+        assert!(
+            matches!(joined.as_slice(), [Ok(result)] if matches!(result.as_ref(), Ok(Phase::Claimed(Claimed::AtCapacity))))
+        );
+    }
+    /// A claim admitted before Stop seals admission still commits and enqueues
+    /// once. After the seal, a fresh key hits the seal and the original key
+    /// hits the replay guard. Neither refusal pins, writes or enqueues anything.
+    #[tokio::test]
+    async fn a_created_claim_admitted_before_the_stop_seal_commits_and_enqueues_once() {
+        let (_temp, runs, transport, _faults, reservation) = fixture().await;
+        let held = reservation.clone();
+        let admitted = runs
+            .claim(
+                request(),
+                "worker".into(),
+                Box::new(move |unit, session| {
+                    unit.reserve_peer(session, &held)?;
+                    let task = unit
+                        .get(EntityKind::Task, "task")?
+                        .ok_or(orch_core::store::StoreError::Unrepresentable)?;
+                    let run = unit
+                        .get(EntityKind::Run, "run")?
+                        .ok_or(orch_core::store::StoreError::Unrepresentable)?;
+                    Ok(Claimed::Created(Box::new(Created {
+                        task,
+                        run,
+                        lease: held.lease.clone(),
+                        reservation: held,
+                    })))
+                }),
+            )
+            .unwrap();
+        runs.close_claims();
+        let phase = admitted.wait().await.unwrap();
+        assert!(matches!(
+            phase.as_ref(),
+            Ok(Phase::Claimed(Claimed::Created(created))) if created.reservation == reservation
+        ));
+        assert_eq!(
+            *transport.calls.lock().unwrap(),
+            ["preflight", "pin_selected", "submit"],
+            "one pin and one original enqueue, after the commit"
+        );
+        assert_eq!(runs.claims_refused(), 0);
+        let durable = transport
+            .storage
+            .read(caller())
+            .await
+            .unwrap()
+            .read_peer_discovery()
+            .await
+            .unwrap();
+        assert_eq!(
+            durable,
+            [PeerDiscovery::Uncertain(reservation.clone())],
+            "the committed original reservation is durable"
+        );
+        let fresh = runs.claim(
+            RemoteSubmit {
+                exec_key: "after-seal".into(),
+                ..request()
+            },
+            "worker".into(),
+            Box::new(|_, _| panic!("the sealed fresh claim ran its transaction body")),
+        );
+        assert!(matches!(fresh, Err(Error::Stopped)));
+        assert_eq!(runs.claims_refused(), 1);
+
+        let replay = runs.claim(
+            request(),
+            "worker".into(),
+            Box::new(|_, _| panic!("the original-key replay ran its transaction body")),
+        );
+        assert!(matches!(replay, Err(Error::Association)));
+        assert_eq!(runs.claims_refused(), 1, "the replay never reached the seal");
+
+        let joined = runs.shutdown().await;
+        assert!(
+            matches!(
+                joined.as_slice(),
+                [Ok(result)] if matches!(
+                    result.as_ref(),
+                    Ok(Phase::Claimed(Claimed::Created(created))) if created.reservation == reservation
+                )
+            ),
+            "the joined shutdown still reports the admitted claim"
+        );
+        assert_eq!(
+            *transport.calls.lock().unwrap(),
+            ["preflight", "pin_selected", "submit"],
+            "neither refusal added a preflight, pin or enqueue"
+        );
+        let after_refusals = transport
+            .storage
+            .read(caller())
+            .await
+            .unwrap()
+            .read_peer_discovery()
+            .await
+            .unwrap();
+        assert_eq!(
+            after_refusals, durable,
+            "neither refusal changed the durable reservation set"
+        );
     }
     #[tokio::test]
     async fn reserve_unknown_never_submits_even_when_readback_is_committed() {
