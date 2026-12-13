@@ -72,8 +72,8 @@ const CLAUDE_CANARY: &str = "CANARY-8c41e7";
 const CLAUDE_FAILURE: &str = "Claude reported a failed result \
     (terminal_reason: max_turns) (subtype: error_max_turns)";
 
-async fn claude_rig(max_attempts: u32, retry_delay_ms: u64, prompt_dir: &std::path::Path) -> Rig {
-    claude_rig_over(max_attempts, retry_delay_ms, prompt_dir, false).await
+async fn claude_rig(max_attempts: u32, retry_delay_ms: u64, prompt_root: &std::path::Path) -> Rig {
+    claude_rig_over(max_attempts, retry_delay_ms, prompt_root, false).await
 }
 
 /// `claude_rig`, optionally over a child whose stdout fails with a read error
@@ -81,7 +81,7 @@ async fn claude_rig(max_attempts: u32, retry_delay_ms: u64, prompt_dir: &std::pa
 async fn claude_rig_over(
     max_attempts: u32,
     retry_delay_ms: u64,
-    prompt_dir: &std::path::Path,
+    prompt_root: &std::path::Path,
     stdout_read_fails: bool,
 ) -> Rig {
     let processes = ScriptedProcessManager::new(12345);
@@ -106,7 +106,10 @@ async fn claude_rig_over(
         ],
         vec![agent("agt_claude", "claude-engineer", "claude")],
         Arc::new(
-            ClaudeAdapter::new(spawner).with_system_prompt_directory(Some(prompt_dir.to_owned())),
+            // Claude creates this child with mode 0700. The existing temp
+            // root's mode depends on the caller's umask.
+            ClaudeAdapter::new(spawner)
+                .with_system_prompt_directory(Some(prompt_root.join("prompts"))),
         ),
         processes,
         config,
