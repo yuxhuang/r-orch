@@ -118,16 +118,25 @@ impl Collected {
 
     /// The kind a failed run is recorded with, which must describe the same
     /// failure as the diagnostic. The first failed result's classification
-    /// wins while the stream failure is that result's: then the two kinds
-    /// agree. Any other stream failure (a read error after the result, say)
-    /// carries its own diagnostic, so the result's kind does not apply. Then
-    /// the last error event's kind is preferred, and the stream failure's
-    /// kind is the fallback, which is all a bare exit code has.
-    fn failure_kind(&self, stream_kind: AdapterErrorKind) -> Option<AdapterErrorKind> {
+    /// wins while the stream failure is that result's own. Any other stream
+    /// failure (a read error after the result, say) carries its own
+    /// diagnostic, so the result's kind does not apply, even when the two
+    /// kinds agree. Then the last error event's kind is preferred, and the
+    /// stream failure's kind is the fallback, which is all a bare exit code
+    /// has.
+    ///
+    /// The adapter raises a result's failure only once the child has exited,
+    /// so it carries the exit status and the result's kind. A stdout read
+    /// error is raised before the child is awaited and carries no status,
+    /// whatever its own classification. `AdapterError` has no field naming its
+    /// origin, so this is the provenance there is. A child killed by a signal
+    /// after its result has no exit code either and reads as independent: the
+    /// earlier event's kind then applies, as it does to a bare exit code.
+    fn failure_kind(&self, stream: &AdapterError) -> Option<AdapterErrorKind> {
         self.terminal_error_kind
-            .filter(|kind| *kind == stream_kind)
+            .filter(|kind| stream.exit_code.is_some() && *kind == stream.kind)
             .or(self.last_error_kind)
-            .or(Some(stream_kind))
+            .or(Some(stream.kind))
     }
 }
 
@@ -265,7 +274,7 @@ impl Orchestrator {
 
         if let Some(err) = stream_error {
             let error = err.to_string();
-            let error_kind = collected.failure_kind(err.kind);
+            let error_kind = collected.failure_kind(&err);
             let failure_tokens = collected.failure_usage();
             let entry = {
                 let state = self.inner.state.lock().await;
@@ -1210,28 +1219,72 @@ mod tests {
         assert_eq!(noted(&[]).terminal_error_kind, None);
     }
 
+    /// The failure a failed result raises once the child has exited.
+    fn result_failure(kind: AdapterErrorKind) -> AdapterError {
+        AdapterError::with_kind("failed result", kind, Some(1))
+    }
+
+    /// A failure raised before the child was awaited, such as a read error.
+    fn read_failure(kind: AdapterErrorKind) -> AdapterError {
+        AdapterError::with_kind("read error", kind, None)
+    }
+
     #[test]
     fn a_result_failure_is_settled_with_its_own_kind_over_earlier_events() {
         let mut collected = noted(&[Unknown, RateLimit]);
         collected.last_error_kind = Some(AuthFailed);
-        assert_eq!(collected.failure_kind(Unknown), Some(Unknown));
+        assert_eq!(
+            collected.failure_kind(&result_failure(Unknown)),
+            Some(Unknown)
+        );
     }
 
     #[test]
     fn another_stream_failure_keeps_its_own_diagnostic_and_classification() {
         // A failed result, then a read error that classified differently.
         let mut collected = noted(&[RateLimit]);
-        assert_eq!(collected.failure_kind(Unknown), Some(Unknown));
+        assert_eq!(
+            collected.failure_kind(&read_failure(Unknown)),
+            Some(Unknown)
+        );
         // An earlier error event is the fallback ahead of the stream's kind.
         collected.last_error_kind = Some(AuthFailed);
-        assert_eq!(collected.failure_kind(Unknown), Some(AuthFailed));
+        assert_eq!(
+            collected.failure_kind(&read_failure(Unknown)),
+            Some(AuthFailed)
+        );
+    }
+
+    #[test]
+    fn an_independent_failure_of_the_results_own_kind_is_still_independent() {
+        let mut collected = noted(&[Unknown]);
+        assert_eq!(
+            collected.failure_kind(&read_failure(Unknown)),
+            Some(Unknown)
+        );
+        collected.last_error_kind = Some(AuthFailed);
+        assert_eq!(
+            collected.failure_kind(&read_failure(Unknown)),
+            Some(AuthFailed)
+        );
+        // Raised after the exit, but of another kind than the result's.
+        assert_eq!(
+            collected.failure_kind(&AdapterError::with_kind("exit", RateLimit, Some(1))),
+            Some(AuthFailed)
+        );
+        // The result's own failure is unaffected by the same earlier event.
+        assert_eq!(
+            collected.failure_kind(&result_failure(Unknown)),
+            Some(Unknown)
+        );
     }
 
     #[test]
     fn without_a_result_the_earlier_event_then_the_exit_decide() {
         let mut collected = noted(&[]);
-        assert_eq!(collected.failure_kind(ProcessCrash), Some(ProcessCrash));
+        let exit = AdapterError::with_kind("exit", ProcessCrash, Some(1));
+        assert_eq!(collected.failure_kind(&exit), Some(ProcessCrash));
         collected.last_error_kind = Some(AuthFailed);
-        assert_eq!(collected.failure_kind(ProcessCrash), Some(AuthFailed));
+        assert_eq!(collected.failure_kind(&exit), Some(AuthFailed));
     }
 }

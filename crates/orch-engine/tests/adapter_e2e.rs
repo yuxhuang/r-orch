@@ -8,17 +8,23 @@
 
 mod common;
 
+use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use common::{Rig, ScriptedProcessManager, adapter_fixture};
 use orch_core::adapter::AdapterError;
+use orch_core::process::{ChildReader, ProcessManager, Signal, SpawnOptions, SpawnedChild};
 use orch_core::test_support::{FakeAdapter, done_event, error_event, make_agent, make_task};
 use orch_domain::{
     AdapterErrorKind, Agent, AgentStatus, OrchestratorEvent, RunEventType, RunStatus, Task,
     TaskStatus, TokenUsage, default_config,
 };
 use orch_infra::adapters::{AntigravityAdapter, ClaudeAdapter, GrokAdapter, PiAdapter};
+use tokio::io::{AsyncRead, ReadBuf};
 
 fn agent(id: &str, name: &str, adapter: &str) -> Agent {
     Agent {
@@ -65,7 +71,23 @@ const CLAUDE_FAILURE: &str = "Claude reported a failed result \
     (terminal_reason: max_turns) (subtype: error_max_turns)";
 
 async fn claude_rig(max_attempts: u32, retry_delay_ms: u64, prompt_dir: &std::path::Path) -> Rig {
+    claude_rig_over(max_attempts, retry_delay_ms, prompt_dir, false).await
+}
+
+/// `claude_rig`, optionally over a child whose stdout fails with a read error
+/// where it would have ended.
+async fn claude_rig_over(
+    max_attempts: u32,
+    retry_delay_ms: u64,
+    prompt_dir: &std::path::Path,
+    stdout_read_fails: bool,
+) -> Rig {
     let processes = ScriptedProcessManager::new(12345);
+    let spawner: Arc<dyn ProcessManager> = if stdout_read_fails {
+        Arc::new(EioAtEof(processes.clone()))
+    } else {
+        processes.clone()
+    };
     let mut config = default_config();
     config.scheduling.poll_interval_ms = 100_000;
     config.scheduling.retry_base_delay_ms = retry_delay_ms;
@@ -82,8 +104,7 @@ async fn claude_rig(max_attempts: u32, retry_delay_ms: u64, prompt_dir: &std::pa
         ],
         vec![agent("agt_claude", "claude-engineer", "claude")],
         Arc::new(
-            ClaudeAdapter::new(processes.clone())
-                .with_system_prompt_directory(Some(prompt_dir.to_owned())),
+            ClaudeAdapter::new(spawner).with_system_prompt_directory(Some(prompt_dir.to_owned())),
         ),
         processes,
         config,
@@ -94,6 +115,60 @@ async fn claude_rig(max_attempts: u32, retry_delay_ms: u64, prompt_dir: &std::pa
     assert_eq!(rig.task(CLAUDE_DEPENDENT).status, TaskStatus::Todo);
     assert_eq!(rig.processes.spawns().len(), 1);
     rig
+}
+
+/// The scripted child, except that its stdout ends with EIO instead of EOF:
+/// the failure of a pipe, not of the provider.
+struct EioAtEof(Arc<ScriptedProcessManager>);
+
+#[async_trait]
+impl ProcessManager for EioAtEof {
+    fn is_alive(&self, pid: u32) -> bool {
+        self.0.is_alive(pid)
+    }
+
+    fn kill(&self, pid: u32, signal: Signal) {
+        self.0.kill(pid, signal);
+    }
+
+    async fn kill_with_grace(&self, pid: u32, grace: Duration) {
+        self.0.kill_with_grace(pid, grace).await;
+    }
+
+    fn spawn(
+        &self,
+        command: &str,
+        args: &[String],
+        opts: SpawnOptions,
+    ) -> orch_core::error::Result<SpawnedChild> {
+        let mut child = self.0.spawn(command, args, opts)?;
+        child.stdout = child
+            .stdout
+            .take()
+            .map(|inner| Box::new(EioReader { inner }) as ChildReader);
+        Ok(child)
+    }
+}
+
+struct EioReader {
+    inner: ChildReader,
+}
+
+impl AsyncRead for EioReader {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        match Pin::new(&mut self.inner).poll_read(cx, buf) {
+            // EOF becomes EIO (errno 5), as on a failing device.
+            Poll::Ready(Ok(())) if buf.filled().len() == before => {
+                Poll::Ready(Err(io::Error::from_raw_os_error(5)))
+            }
+            other => other,
+        }
+    }
 }
 
 async fn finish_claude(rig: &Rig, result: &serde_json::Value, exit_code: i32) {
@@ -666,6 +741,27 @@ async fn an_unclassified_first_result_outranks_an_earlier_event_and_a_later_resu
     assert_eq!(run.error_kind, Some(AdapterErrorKind::Unknown));
 }
 
+/// The matched control for the EIO cases below: the child's own failed result
+/// raises the failure, so its unclassified kind stands over an earlier event.
+#[tokio::test]
+async fn an_unclassified_result_outranks_an_earlier_event_at_exit_zero() {
+    let (run, agent) = claude_failed_run(
+        &[r#"{"type":"error","error":{"message":"401 Unauthorized"}}"#],
+        &[failed_result("error_first", "something odd happened")],
+        0,
+    )
+    .await;
+    assert_eq!(
+        run.error.as_deref(),
+        Some(diagnostic("error_first").as_str())
+    );
+    assert_eq!(run.error_kind, Some(AdapterErrorKind::Unknown));
+    assert_eq!(
+        agent.last_error.expect("agent error").kind,
+        AdapterErrorKind::Unknown.as_str()
+    );
+}
+
 #[tokio::test]
 async fn a_classified_first_result_is_not_replaced_by_a_later_unclassified_one() {
     let (run, _) = claude_failed_run(
@@ -740,34 +836,171 @@ async fn first_claude_failure_keeps_the_kind_of_its_diagnostic() {
     );
 }
 
+/// A fake adapter that ends a run with `failure` after an optional classified
+/// error event and a failed result of `result_kind`; the run's settled error
+/// and kind.
+async fn fake_failed_result_run(
+    earlier_error: Option<AdapterErrorKind>,
+    result_kind: AdapterErrorKind,
+    failure: AdapterError,
+) -> orch_domain::Run {
+    const TIMESTAMP: &str = "2026-01-01T00:00:00.000Z";
+    let mut result = done_event(TIMESTAMP);
+    result.error_kind = Some(result_kind);
+    let events = earlier_error
+        .map(|kind| error_event(TIMESTAMP, "401 Unauthorized", kind))
+        .into_iter()
+        .chain([result]);
+    let adapter = FakeAdapter::failing_after(events, failure)
+        .with_kind("claude")
+        .with_pid(12345);
+    let rig = failing_rig(
+        Arc::new(adapter),
+        "claude",
+        ScriptedProcessManager::new(12345),
+    )
+    .await;
+    let run = failed_run(&rig).await;
+    assert_eq!(
+        rig.agent("agt_failed")
+            .last_error
+            .expect("agent error")
+            .kind,
+        run.error_kind.expect("run kind").as_str(),
+    );
+    run
+}
+
+/// A stream failure that is not the failed result's own, such as a read error
+/// after the result, carries its own diagnostic. Its kind comes from the last
+/// error event, else its own classification, whether or not that equals the
+/// result's.
 #[tokio::test]
 async fn a_stream_failure_after_a_failed_result_uses_the_nonresult_fallback() {
-    const TIMESTAMP: &str = "2026-01-01T00:00:00.000Z";
-    const DIAGNOSTIC: &str = "could not read child stdout";
+    use AdapterErrorKind::{AuthFailed, RateLimit, Unknown};
 
-    for earlier_error in [None, Some(AdapterErrorKind::AuthFailed)] {
-        let mut result = done_event(TIMESTAMP);
-        result.error_kind = Some(AdapterErrorKind::RateLimit);
-        let events = earlier_error
-            .map(|kind| error_event(TIMESTAMP, "401 Unauthorized", kind))
-            .into_iter()
-            .chain([result]);
-        let adapter = FakeAdapter::failing_after(events, AdapterError::new(DIAGNOSTIC, None))
-            .with_kind("claude")
-            .with_pid(12345);
-        let rig = failing_rig(
-            Arc::new(adapter),
-            "claude",
-            ScriptedProcessManager::new(12345),
-        )
-        .await;
-        let run = failed_run(&rig).await;
-        assert_eq!(run.error.as_deref(), Some(DIAGNOSTIC));
+    const READ_FAILURE: &str = "could not read child stdout";
+    // Classifies as `RateLimit`, the same kind as the result below.
+    const RATE_LIMITED_READ: &str = "429 Too Many Requests while reading stdout";
+
+    for (earlier_error, result_kind, read_failure, expected) in [
+        (None, RateLimit, READ_FAILURE, Unknown),
+        (Some(AuthFailed), RateLimit, READ_FAILURE, AuthFailed),
+        // The failure's kind equals the result's: still not the result's.
+        (None, Unknown, READ_FAILURE, Unknown),
+        (Some(AuthFailed), Unknown, READ_FAILURE, AuthFailed),
+        (None, RateLimit, RATE_LIMITED_READ, RateLimit),
+        (Some(AuthFailed), RateLimit, RATE_LIMITED_READ, AuthFailed),
+    ] {
+        let failure = AdapterError::new(read_failure, None);
         assert_eq!(
-            run.error_kind,
-            Some(earlier_error.unwrap_or(AdapterErrorKind::Unknown))
+            failure.kind,
+            if read_failure == READ_FAILURE {
+                Unknown
+            } else {
+                RateLimit
+            }
+        );
+        let run = fake_failed_result_run(earlier_error, result_kind, failure).await;
+        assert_eq!(
+            (run.error.as_deref(), run.error_kind),
+            (Some(read_failure), Some(expected)),
+            "earlier {earlier_error:?}, result {result_kind:?}",
         );
     }
+}
+
+/// The failure the failed result raised after the child exited keeps the
+/// result's kind over an earlier event's, in every kind pairing.
+#[tokio::test]
+async fn a_failed_results_own_failure_keeps_the_result_kind() {
+    use AdapterErrorKind::{AuthFailed, RateLimit, Unknown};
+
+    const DIAGNOSTIC: &str = "Claude reported a failed result (subtype: error_during_execution)";
+
+    for earlier_error in [None, Some(AuthFailed)] {
+        for result_kind in [Unknown, RateLimit, AuthFailed] {
+            for exit_code in [0, 1] {
+                let failure = AdapterError::with_kind(DIAGNOSTIC, result_kind, Some(exit_code));
+                let run = fake_failed_result_run(earlier_error, result_kind, failure).await;
+                assert_eq!(
+                    (run.error.as_deref(), run.error_kind),
+                    (Some(DIAGNOSTIC), Some(result_kind)),
+                    "earlier {earlier_error:?}, exit {exit_code}",
+                );
+            }
+        }
+    }
+}
+
+/// An error raised after the exit, but of another kind than the result's, is
+/// not the result's failure either.
+#[tokio::test]
+async fn an_exit_failure_of_another_kind_is_not_the_failed_results() {
+    use AdapterErrorKind::{AuthFailed, RateLimit, Unknown};
+
+    for (earlier_error, expected) in [(None, RateLimit), (Some(AuthFailed), AuthFailed)] {
+        let failure = AdapterError::with_kind("agent exited with code 1", RateLimit, Some(1));
+        let run = fake_failed_result_run(earlier_error, Unknown, failure).await;
+        assert_eq!(run.error_kind, Some(expected), "earlier {earlier_error:?}");
+    }
+}
+
+/// Real adapter, stream and settlement: the child reports a failed result the
+/// provider could not classify, then its stdout fails with EIO.
+async fn claude_result_then_eio(earlier_error: bool) -> (orch_domain::Run, orch_domain::Agent) {
+    let prompt_dir = tempfile::tempdir().unwrap();
+    let rig = claude_rig_over(1, CLAUDE_RETRY_DELAY_MS, prompt_dir.path(), true).await;
+    if earlier_error {
+        rig.processes
+            .write_line(r#"{"type":"error","error":{"message":"401 Unauthorized"}}"#)
+            .await;
+    }
+    script_child(
+        &rig,
+        &[serde_json::json!({
+            "type": "result",
+            "is_error": true,
+            "subtype": "error_first",
+            "errors": ["something odd happened"],
+            "usage": {"input_tokens": 11, "output_tokens": 7}
+        })],
+        1,
+    )
+    .await;
+    rig.wait_for_status(CLAUDE_TASK, TaskStatus::Failed).await;
+    let run = only_run(&rig);
+    assert_eq!(run.status, RunStatus::Failed);
+    assert_eq!(usage_of(&run), Some((11, 7)));
+    (run, rig.agent("agt_claude"))
+}
+
+#[tokio::test]
+async fn an_eio_after_an_unclassified_result_takes_the_earlier_events_kind() {
+    let (run, agent) = claude_result_then_eio(true).await;
+    assert_eq!(
+        run.error.as_deref(),
+        Some("Input/output error (os error 5)")
+    );
+    assert_eq!(run.error_kind, Some(AdapterErrorKind::AuthFailed));
+    assert_eq!(
+        agent.last_error.expect("agent error").kind,
+        AdapterErrorKind::AuthFailed.as_str()
+    );
+}
+
+#[tokio::test]
+async fn an_eio_after_an_unclassified_result_without_other_evidence_is_unknown() {
+    let (run, agent) = claude_result_then_eio(false).await;
+    assert_eq!(
+        run.error.as_deref(),
+        Some("Input/output error (os error 5)")
+    );
+    assert_eq!(run.error_kind, Some(AdapterErrorKind::Unknown));
+    assert_eq!(
+        agent.last_error.expect("agent error").kind,
+        AdapterErrorKind::Unknown.as_str()
+    );
 }
 
 // ── Pi ───────────────────────────────────────────────────────────────────
