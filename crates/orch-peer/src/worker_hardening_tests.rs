@@ -381,7 +381,7 @@ async fn oversized_event_live_and_replay_keep_session_open_for_next_frame() {
     write_frame(read.get_mut(), &Frame::Ping).await.unwrap();
     assert!(matches!(socket_data(&mut read).await, Some(Frame::Pong)));
     let tap = listener.worker.tap.lock().unwrap();
-    assert_eq!(tap.rings["key"].events[0].1.data["truncated"], true);
+    assert_eq!(tap.rings["key"].events[0].event.data["truncated"], true);
 }
 
 #[tokio::test]
