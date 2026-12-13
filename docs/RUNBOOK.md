@@ -32,6 +32,7 @@ If you are looking for *what r-orch is* and how to build it, start at the [READM
 | Planning an upgrade that migrates a SQLite database, or a sweep, backup or export that names a damaged retry diagnostic (the migration is built; the commands are specified, not built) | [Retry diagnostics and the pre-upgrade backup](#retry-diagnostics-and-the-pre-upgrade-backup) |
 | `orch import` exits 1 with `cannot start native writer: …` | [An offline import stops while starting the SQLite writer](#an-offline-import-stops-while-starting-the-sqlite-writer) |
 | Need to see what r-orch is doing internally | [Debugging](#debugging) |
+| `Claude reported a failed result` in a run log | [Claude reports a failed result](#claude-reports-a-failed-result) |
 | Agent processes still running after a cancel | [Stray agent subprocesses](#stray-agent-subprocesses-after-a-cancel) |
 | An agent has run for hours and nothing stopped it | [`timeout_ms` is not a timeout](#timeout_ms-is-not-a-timeout) |
 | Running r-orch from inside a Claude Code session | [Nested agent sessions](#nested-agent-sessions) |
@@ -794,6 +795,35 @@ orch doctor                           # adapter availability — note it checks 
 `orch doctor` reports whether the AI CLIs are installed and whether you are in a git repository. It does
 **not** check the lock, the state file, index consistency, or disk space. With a daemon it exits 0 even when
 checks fail. Without one it runs no check and exits 7 (3 outside a project).
+
+---
+
+## Claude reports a failed result
+
+Run `orch logs <run-id>` and look for the terminal diagnostic `Claude reported a failed result`. In a
+local run, orch treats a parsed Claude result as a failure when it has `is_error: true`, a `subtype`
+starting with `error_`, or `terminal_reason: max_turns`. A child exit status of 0 still leaves the run
+failed. The diagnostic can include the `terminal_reason` and `subtype` in parentheses. A `max_turns`
+reason means Claude reported reaching its turn limit. The diagnostic omits missing or blank markers
+and displays `unrecognized` for nonblank markers outside the allowed form of 1–64 ASCII characters
+from `a–z`, `0–9`, underscore and hyphen.
+
+With attempts remaining, the task goes to `retrying` and waits for its configured backoff. Waiting
+dependents stay blocked. When the attempt budget is exhausted, the task goes to `failed` and orch
+also marks its nonterminal dependents `failed` without dispatching the waiting tasks. A dependent's
+cascade reason identifies the failed prerequisite and includes its terminal diagnostic.
+
+The terminal diagnostic and cascade reason omit free text from the failed result. The active local
+event stream omits the stored `done` event. The automatically assembled retry prompt uses the
+diagnostic and selects previous output from ordinary output and error events, which can contain their own text.
+
+The human `orch logs <run-id>` output also shows a separate preview of each returned event. For the
+failed result's `done` event, this preview can show provider fields as serialized JSON, including JSON
+escapes, in up to 80 UTF-16 code units. A character that would cross that boundary is omitted whole.
+Use `orch --json logs <run-id>` to read the stored events in the log window, which defaults to the
+last 50 events. For storage, orch reserializes the parsed result, keeping up to 8,192 Unicode scalar
+values and appending an ellipsis if truncated. The run records reported token usage separately. A
+configured peer can also forward the result event through its separate event stream.
 
 ---
 

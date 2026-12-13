@@ -18,16 +18,21 @@ use std::sync::{Arc, Once};
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
-use orch_core::adapter::{Adapter, AdapterError, AdapterTestResult, ExecuteHandle, ExecuteParams};
+use orch_core::adapter::{
+    Adapter, AdapterError, AdapterTestResult, AgentEvent, AgentEventKind, ExecuteHandle,
+    ExecuteParams,
+};
 use orch_core::clock::Clock;
 use orch_core::process::{DEFAULT_KILL_GRACE, ProcessManager, SpawnOptions, StdioMode};
 use orch_domain::AdapterErrorKind;
+use serde_json::Value;
 use tempfile::TempPath;
 use tokio::io::AsyncWriteExt;
 use tokio::runtime::{Handle, RuntimeFlavor};
 
 use super::util::{
-    parse_stream_json_line, probe_version, streaming_events, system_clock, version_probe_failure,
+    classify, parse_stream_json_line, probe_version, streaming_events_with_result_failure,
+    system_clock, version_probe_failure,
 };
 use crate::process::spawn::{ChildWriter, StderrPolicy, spawn_child};
 
@@ -369,6 +374,77 @@ fn write_prompt(stdin: Option<ChildWriter>, prompt: String) {
     });
 }
 
+/// Longest provider marker the live diagnostic repeats.
+const MAX_REASON_LEN: usize = 64;
+
+/// A short lowercase identifier for the terminal diagnostic. Other values
+/// use the fixed label `unrecognized`.
+fn reason_marker(value: &str) -> &str {
+    let identifier = !value.is_empty()
+        && value.len() <= MAX_REASON_LEN
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'));
+    if identifier { value } else { "unrecognized" }
+}
+
+/// Parse one Claude stdout line, plus the failure a terminal result reports.
+///
+/// A failed result stays a `Done` event for run evidence and usage. The first
+/// failed result supplies the diagnostic raised after the child exits. That
+/// diagnostic uses only allowlisted markers. Selected provider text is used
+/// to classify the failure, and the kind travels on the event so the collector
+/// can apply it to the failure the result itself raises. The collector cannot
+/// tell that failure from another one of the same kind, so the stream settles
+/// an independent failure's kind first (see `streaming_events_with_result_failure`).
+/// Explicit evidence views and peer streams can still carry the result payload.
+fn parse_claude_line(line: &str, clock: &dyn Clock) -> Option<(AgentEvent, Option<AdapterError>)> {
+    let mut event = parse_stream_json_line(line, clock, true)?;
+    if event.kind != AgentEventKind::Done {
+        return Some((event, None));
+    }
+
+    let result = &event.data;
+    let terminal_reason = result.get("terminal_reason").and_then(Value::as_str);
+    let subtype = result.get("subtype").and_then(Value::as_str);
+    if result.get("is_error").and_then(Value::as_bool) != Some(true)
+        && !subtype.is_some_and(|subtype| subtype.starts_with("error_"))
+        && terminal_reason != Some("max_turns")
+    {
+        return Some((event, None));
+    }
+
+    let mut message = "Claude reported a failed result".to_owned();
+    for (name, value) in [("terminal_reason", terminal_reason), ("subtype", subtype)] {
+        if let Some(value) = value.filter(|value| !value.trim().is_empty()) {
+            message.push_str(&format!(" ({name}: {})", reason_marker(value)));
+        }
+    }
+
+    let provider_text = [
+        terminal_reason,
+        subtype,
+        result.get("result").and_then(Value::as_str),
+    ]
+    .into_iter()
+    .flatten()
+    .chain(
+        result
+            .get("errors")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str),
+    )
+    .collect::<Vec<_>>()
+    .join(": ");
+    let kind = classify(&provider_text);
+    // The collector ranks this above an earlier event's classification, which
+    // is only a fallback for a bare exit code.
+    event.error_kind = Some(kind);
+    Some((event, Some(AdapterError::with_kind(message, kind, None))))
+}
+
 #[async_trait]
 impl Adapter for ClaudeAdapter {
     fn kind(&self) -> &'static str {
@@ -409,14 +485,14 @@ impl Adapter for ClaudeAdapter {
 
         let pid = io.pid;
         let clock = Arc::clone(&self.clock);
-        let events = streaming_events(
+        let events = streaming_events_with_result_failure(
             io,
             move |line| {
                 // Owning the file here ties its deletion to the event stream
                 // being dropped; `the_system_prompt_file_is_removed_after_the_run`
                 // and `..._when_the_run_is_dropped` depend on this capture.
                 let _keep_alive = &system_prompt_file;
-                parse_stream_json_line(line, clock.as_ref(), true)
+                parse_claude_line(line, clock.as_ref())
             },
             "Claude",
             params.cancel,

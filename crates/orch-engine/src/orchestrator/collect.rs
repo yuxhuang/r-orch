@@ -72,9 +72,18 @@ fn slice_chars(value: &str, max: usize) -> &str {
 #[derive(Default)]
 pub(super) struct Collected {
     tokens: Option<TokenUsage>,
+    /// What an `error` event reported. Read only when the run fails, never
+    /// for a success, so an error the run recovered from cannot replace the
+    /// terminal event's usage.
+    failure_tokens: Option<TokenUsage>,
     result_text: Option<String>,
     last_agent_message: Option<String>,
     last_error_kind: Option<AdapterErrorKind>,
+    /// The classification the first failed `done` event carries. The adapter
+    /// raises its diagnostic from that same first result, so a later result
+    /// never replaces it, even one the first left unclassified. It outranks
+    /// `last_error_kind`, which an earlier error event may have set.
+    terminal_error_kind: Option<AdapterErrorKind>,
     /// A set, because an agent commonly edits the same file repeatedly.
     files_changed: BTreeSet<String>,
     /// What the adapter supplied about tokens, model and version. `None`
@@ -92,6 +101,42 @@ pub(super) struct UsageSeed {
 struct ObservedUsage {
     adapter: &'static str,
     usage: RunUsage,
+}
+
+impl Collected {
+    /// The usage a failed run keeps: an error event's own, else the terminal
+    /// `done` event's.
+    fn failure_usage(&self) -> Option<TokenUsage> {
+        self.failure_tokens.or(self.tokens)
+    }
+
+    /// Remember a failed result's classification, unless an earlier failed
+    /// result already set it.
+    fn note_terminal_kind(&mut self, kind: AdapterErrorKind) {
+        self.terminal_error_kind.get_or_insert(kind);
+    }
+
+    /// The kind a failed run is recorded with, which must describe the same
+    /// failure as the diagnostic.
+    ///
+    /// The first failed result's classification applies to the stream failure
+    /// that carries it. An `AdapterError` has no field naming where it came
+    /// from, and neither an exit code, which a child killed by a signal or
+    /// lost to the reaper does not have, nor the diagnostic text, nor its
+    /// kind says so. So a failure of the result's kind is taken to be the
+    /// result's, and the adapter must settle any other failure it raises
+    /// after a failed result first: the stream behind Claude gives it the last
+    /// error event's kind, else its own, which equals the result's only when
+    /// attributing it to the result changes nothing. A different adapter
+    /// that raises such a failure with the result's kind has it attributed to
+    /// the result. Any other stream failure takes the last error event's
+    /// kind, then its own, which is all a bare exit code has.
+    fn failure_kind(&self, stream: &AdapterError) -> Option<AdapterErrorKind> {
+        self.terminal_error_kind
+            .filter(|kind| *kind == stream.kind)
+            .or(self.last_error_kind)
+            .or(Some(stream.kind))
+    }
 }
 
 impl Orchestrator {
@@ -228,7 +273,8 @@ impl Orchestrator {
 
         if let Some(err) = stream_error {
             let error = err.to_string();
-            let error_kind = collected.last_error_kind.or(Some(err.kind));
+            let error_kind = collected.failure_kind(&err);
+            let failure_tokens = collected.failure_usage();
             let entry = {
                 let state = self.inner.state.lock().await;
                 state
@@ -237,8 +283,14 @@ impl Orchestrator {
             };
             match entry {
                 Some(entry) => {
-                    self.handle_run_failure(task_id, &entry, &error, error_kind)
-                        .await?;
+                    self.handle_run_failure_with_usage(
+                        task_id,
+                        &entry,
+                        &error,
+                        error_kind,
+                        failure_tokens,
+                    )
+                    .await?;
                 }
                 // Reconcile already cleaned the entry up. Finalize the run
                 // directly, or it stays `running` forever.
@@ -260,7 +312,12 @@ impl Orchestrator {
                                 }
                                 self.deps()
                                     .run_service
-                                    .finish(run_id, RunStatus::Failed, None, Some(error.clone()))
+                                    .finish(
+                                        run_id,
+                                        RunStatus::Failed,
+                                        failure_tokens,
+                                        Some(error.clone()),
+                                    )
                                     .await
                                     .map(|_| ())
                             },
@@ -327,6 +384,9 @@ impl Orchestrator {
                     }
                     match event.kind {
                         AgentEventKind::Done => {
+                            if let Some(kind) = event.error_kind {
+                                collected.note_terminal_kind(kind);
+                            }
                             if let Some(tokens) = event.tokens {
                                 collected.tokens = Some(create_token_usage(
                                     tokens.input,
@@ -439,6 +499,9 @@ impl Orchestrator {
                             });
                         }
                         AgentEventKind::Error => {
+                            if let Some(tokens) = event.tokens {
+                                collected.failure_tokens = Some(tokens);
+                            }
                             if let Some(kind) = event.error_kind {
                                 collected.last_error_kind = Some(kind);
                             }
@@ -722,6 +785,18 @@ impl Orchestrator {
         error: &str,
         error_kind: Option<AdapterErrorKind>,
     ) -> Result<()> {
+        self.handle_run_failure_with_usage(task_id, entry, error, error_kind, None)
+            .await
+    }
+
+    async fn handle_run_failure_with_usage(
+        &self,
+        task_id: &str,
+        entry: &RunningEntry,
+        error: &str,
+        error_kind: Option<AdapterErrorKind>,
+        tokens: Option<TokenUsage>,
+    ) -> Result<()> {
         let result = self
             .deps()
             .events
@@ -741,8 +816,10 @@ impl Orchestrator {
                     {
                         return Ok(());
                     }
-                    self.handle_run_failure_locked(state, task_id, entry, error, error_kind)
-                        .await
+                    self.handle_run_failure_locked_with_usage(
+                        state, task_id, entry, error, error_kind, tokens,
+                    )
+                    .await
                 },
             )
             .await
@@ -758,6 +835,19 @@ impl Orchestrator {
         entry: &RunningEntry,
         error: &str,
         error_kind: Option<AdapterErrorKind>,
+    ) -> Result<()> {
+        self.handle_run_failure_locked_with_usage(state, task_id, entry, error, error_kind, None)
+            .await
+    }
+
+    async fn handle_run_failure_locked_with_usage(
+        &self,
+        state: &mut OrchestratorState,
+        task_id: &str,
+        entry: &RunningEntry,
+        error: &str,
+        error_kind: Option<AdapterErrorKind>,
+        tokens: Option<TokenUsage>,
     ) -> Result<()> {
         self.flush_state_lazy(state).await;
         self.drop_cancel(task_id).await;
@@ -775,7 +865,7 @@ impl Orchestrator {
             .finish_with_error_kind(
                 &entry.run_id,
                 RunStatus::Failed,
-                None,
+                tokens,
                 Some(error.to_owned()),
                 error_kind,
             )
@@ -1098,4 +1188,83 @@ fn write_tool_file_path(data: &serde_json::Value) -> Option<String> {
     WRITE_TOOLS
         .contains(&name.to_lowercase().as_str())
         .then(|| file_path.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use AdapterErrorKind::{AuthFailed, ProcessCrash, RateLimit, Unknown};
+
+    fn noted(kinds: &[AdapterErrorKind]) -> Collected {
+        let mut collected = Collected::default();
+        for kind in kinds {
+            collected.note_terminal_kind(*kind);
+        }
+        collected
+    }
+
+    #[test]
+    fn the_first_failed_result_decides_the_terminal_kind() {
+        assert_eq!(
+            noted(&[RateLimit, AuthFailed]).terminal_error_kind,
+            Some(RateLimit)
+        );
+        // An unclassified first result is still a result.
+        assert_eq!(
+            noted(&[Unknown, RateLimit]).terminal_error_kind,
+            Some(Unknown)
+        );
+        assert_eq!(noted(&[]).terminal_error_kind, None);
+    }
+
+    /// A stream failure of `kind`, however the child ended.
+    fn failure(kind: AdapterErrorKind, exit_code: Option<i32>) -> AdapterError {
+        AdapterError::with_kind("stream failure", kind, exit_code)
+    }
+
+    /// The failure of the result's kind is the result's, whatever the child's
+    /// exit status was: a code, a signal, or nothing the reaper reported.
+    #[test]
+    fn a_failure_of_the_results_kind_takes_the_results_kind_whatever_the_exit_status() {
+        for exit_code in [Some(0), Some(1), None] {
+            for result_kind in [Unknown, RateLimit, AuthFailed] {
+                let mut collected = noted(&[result_kind, ProcessCrash]);
+                assert_eq!(
+                    collected.failure_kind(&failure(result_kind, exit_code)),
+                    Some(result_kind)
+                );
+                collected.last_error_kind = Some(ProcessCrash);
+                assert_eq!(
+                    collected.failure_kind(&failure(result_kind, exit_code)),
+                    Some(result_kind)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_failure_of_another_kind_than_the_results_takes_the_last_error_event_then_its_own() {
+        for exit_code in [Some(0), Some(1), None] {
+            let mut collected = noted(&[RateLimit]);
+            assert_eq!(
+                collected.failure_kind(&failure(Unknown, exit_code)),
+                Some(Unknown)
+            );
+            collected.last_error_kind = Some(AuthFailed);
+            assert_eq!(
+                collected.failure_kind(&failure(Unknown, exit_code)),
+                Some(AuthFailed)
+            );
+        }
+    }
+
+    #[test]
+    fn without_a_result_the_earlier_event_then_the_exit_decide() {
+        let mut collected = noted(&[]);
+        let exit = AdapterError::with_kind("exit", ProcessCrash, Some(1));
+        assert_eq!(collected.failure_kind(&exit), Some(ProcessCrash));
+        collected.last_error_kind = Some(AuthFailed);
+        assert_eq!(collected.failure_kind(&exit), Some(AuthFailed));
+    }
 }

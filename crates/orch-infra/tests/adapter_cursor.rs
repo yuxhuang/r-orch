@@ -202,6 +202,23 @@ async fn a_done_event_suppresses_the_exit_error() {
     assert_eq!(collected.kinds(), [AgentEventKind::Done]);
 }
 
+/// Control for the Claude-only failure markers: the shared stream-json result
+/// path is unchanged for Cursor, so a result carrying them is still `done`.
+#[tokio::test]
+async fn a_marker_bearing_result_is_still_done_for_cursor() {
+    let result = json!({
+        "type": "result",
+        "subtype": "error_max_turns",
+        "is_error": true,
+        "terminal_reason": "max_turns",
+    });
+    for exit in [0, 1] {
+        let collected = run(Script::lines([result.to_string()]).exit(exit)).await;
+        collected.expect_ok();
+        assert_eq!(collected.kinds(), [AgentEventKind::Done]);
+    }
+}
+
 #[tokio::test]
 async fn stderr_written_before_the_stream_is_polled_still_reaches_the_error() {
     // The stderr drain starts inside `spawn_child` at execute() time, not

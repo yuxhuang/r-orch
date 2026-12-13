@@ -177,12 +177,18 @@ impl ScriptedProcessManager {
 
     /// Resolve the child's exit, as a real process close would.
     pub fn exit(&self, code: i32) {
+        self.exit_with(ExitOutcome {
+            code: Some(code),
+            signal: None,
+        });
+    }
+
+    /// Resolve the child's exit with any outcome: a terminating signal has no
+    /// code, and a failed reap has neither.
+    pub fn exit_with(&self, outcome: ExitOutcome) {
         *Self::lock(&self.alive) = false;
         if let Some(child) = Self::lock(&self.children).last() {
-            child.exit.notify(ExitOutcome {
-                code: Some(code),
-                signal: None,
-            });
+            child.exit.notify(outcome);
         }
     }
 }
@@ -273,6 +279,11 @@ pub struct Rig {
     pub tasks: Arc<FakeTaskStore>,
     pub agents: Arc<FakeAgentStore>,
     pub runs: Arc<FakeRunStore>,
+    #[allow(
+        dead_code,
+        reason = "only suites that read the rendered prompt context use it"
+    )]
+    pub templates: Arc<FakeTemplateEngine>,
     pub processes: Arc<ScriptedProcessManager>,
     events: Arc<Mutex<Vec<OrchestratorEvent>>>,
     _recorder: orch_engine::events::Unsubscribe,
@@ -300,6 +311,7 @@ impl Rig {
         config: OrchestratorConfig,
     ) -> Rig {
         let task_store = Arc::new(FakeTaskStore::with_tasks(tasks));
+        let templates = Arc::new(FakeTemplateEngine::new());
         let agent_store = Arc::new(FakeAgentStore::with_agents(agents));
         let run_store = Arc::new(FakeRunStore::new());
         let state_store = Arc::new(FakeStateStore::new());
@@ -326,7 +338,7 @@ impl Rig {
             state_store: Arc::clone(&state_store) as Arc<dyn StateStore>,
             adapters: Arc::new(registry),
             workspace: Arc::new(FakeWorkspaceManager::new()),
-            templates: Arc::new(FakeTemplateEngine::new()),
+            templates: Arc::clone(&templates) as Arc<dyn orch_core::template::TemplateEngine>,
             processes: Arc::clone(&processes) as Arc<dyn ProcessManager>,
             events: Arc::clone(&bus),
             task_service: Arc::new(TaskService::new(
@@ -369,6 +381,7 @@ impl Rig {
             tasks: task_store,
             agents: agent_store,
             runs: run_store,
+            templates,
             processes,
             events,
             _recorder: recorder,

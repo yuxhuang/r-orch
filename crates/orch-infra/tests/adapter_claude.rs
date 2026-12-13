@@ -469,6 +469,209 @@ async fn an_unknown_event_type_becomes_output() {
     assert_eq!(collected.kinds(), [AgentEventKind::Output]);
 }
 
+/// Each marker alone must fail the run, with either exit code: the exit status
+/// never decides, and no other field is needed.
+#[tokio::test]
+async fn each_explicit_failure_marker_alone_fails_the_run_at_either_exit_code() {
+    let cases = [
+        (
+            "is_error",
+            json!({"type": "result", "is_error": true, "usage": {"input_tokens": 4, "output_tokens": 2}}),
+            "Claude reported a failed result",
+        ),
+        (
+            "subtype",
+            json!({"type": "result", "subtype": "error_max_turns", "usage": {"input_tokens": 4, "output_tokens": 2}}),
+            "(subtype: error_max_turns)",
+        ),
+        (
+            "terminal_reason",
+            json!({"type": "result", "terminal_reason": "max_turns", "usage": {"input_tokens": 4, "output_tokens": 2}}),
+            "(terminal_reason: max_turns)",
+        ),
+    ];
+    for (marker, result, expected) in cases {
+        for exit in [0, 1] {
+            let collected = run(Script::lines([result.to_string()]).exit(exit)).await;
+            let case = format!("{marker} at exit {exit}");
+            // The raw result stays a `done` event with its usage; the stream
+            // error is what fails the run.
+            assert_eq!(collected.kinds(), [AgentEventKind::Done], "{case}");
+            assert_eq!(collected.first().data, result, "{case}");
+            let tokens = collected.first().tokens.expect("usage on the result");
+            assert_eq!((tokens.input, tokens.output), (4, 2), "{case}");
+            assert!(collected.error_message().contains(expected), "{case}");
+            assert_eq!(collected.error.as_ref().unwrap().exit_code, Some(exit));
+        }
+    }
+}
+
+/// The negative controls: a result with no failure marker completes whatever
+/// words it contains.
+#[tokio::test]
+async fn a_successful_result_is_not_a_failure_even_when_it_mentions_one() {
+    let result = json!({
+        "type": "result",
+        "subtype": "success",
+        "is_error": false,
+        "result": "max_turns error_max_turns is_error",
+    });
+    let collected = run(Script::lines([result.to_string()])).await;
+    assert_eq!(collected.expect_ok().kinds(), [AgentEventKind::Done]);
+}
+
+const CANARY: &str = "CANARY-5f3a9c";
+
+/// The failure the stream raises carries allowlisted markers only. Free text,
+/// extra fields and control characters stay in the stored result event.
+#[tokio::test]
+async fn the_failure_message_repeats_only_allowlisted_markers() {
+    let result = json!({
+        "type": "result",
+        "subtype": "error_max_turns",
+        "is_error": true,
+        "terminal_reason": "max_turns",
+        "result": format!("{CANARY}-result"),
+        "errors": [format!("{CANARY}-errors"), 7, {"nested": format!("{CANARY}-nested")}],
+        "session_id": format!("{CANARY}-session"),
+        "extra": {"token": format!("{CANARY}-extra")},
+    });
+    let collected = run(Script::lines([result.to_string()])).await;
+    assert_eq!(
+        collected.error_message(),
+        "Claude reported a failed result (terminal_reason: max_turns) (subtype: error_max_turns)"
+    );
+    // Retrievable, byte for byte, with the run.
+    assert_eq!(collected.first().data, result);
+}
+
+#[tokio::test]
+async fn markers_that_are_not_plain_identifiers_are_never_repeated() {
+    // JSON escape text, so the decoded marker carries real control characters.
+    let hostile = [
+        r"error_\u001b[31mred\u001b[0m".to_owned(),
+        r"error_max_turns\nINJECTED: fake log line".to_owned(),
+        r"error_max_turns\r\u202e\u2028\u0085\u0007\u0000".to_owned(),
+        // Twice per line, so keep the whole frame under the 16 KiB reader cap.
+        format!("error_{}", "x".repeat(5_000)),
+        format!("Error {CANARY} with spaces"),
+    ];
+    for marker in hostile {
+        let line = format!(
+            r#"{{"type":"result","is_error":true,"terminal_reason":"{marker}","subtype":"{marker}"}}"#
+        );
+        let collected = run(Script::lines([line])).await;
+        let message = collected.error_message();
+        assert_eq!(
+            message,
+            "Claude reported a failed result (terminal_reason: unrecognized) (subtype: unrecognized)"
+        );
+        assert!(message.len() < 128, "{message}");
+        assert!(!message.chars().any(char::is_control), "{message:?}");
+        assert!(!message.contains(CANARY), "{message}");
+    }
+}
+
+/// The retry policy still sees what the provider reported, though only the
+/// allowlisted markers are displayed.
+#[tokio::test]
+async fn the_failure_kind_is_classified_from_the_provider_text() {
+    let result = json!({
+        "type": "result",
+        "subtype": "error_during_execution",
+        "is_error": true,
+        "errors": ["429 Too Many Requests"],
+    });
+    let collected = run(Script::lines([result.to_string()])).await;
+    let error = collected.error.as_ref().expect("failed");
+    assert_eq!(error.kind, AdapterErrorKind::RateLimit);
+    assert!(!error.message.contains("429"), "{}", error.message);
+    // The stored result event carries the same kind, which is how the
+    // collector ranks it above an earlier event's classification.
+    assert_eq!(
+        collected.first().error_kind,
+        Some(AdapterErrorKind::RateLimit)
+    );
+}
+
+/// The failure a failed result raises carries the result's kind however the
+/// child ended, and the exit code only when it had one. Nothing in the error
+/// but its kind says it came from the result, so the kind must not depend on
+/// the ending, nor on an earlier event's.
+#[tokio::test]
+async fn the_failed_results_failure_keeps_its_kind_whatever_ended_the_child() {
+    let result = json!({
+        "type": "result",
+        "subtype": "error_during_execution",
+        "is_error": true,
+        "errors": ["429 Too Many Requests"],
+    });
+    let earlier = r#"{"type":"error","error":{"message":"401 Unauthorized"}}"#;
+    for (name, script, exit_code) in [
+        (
+            "exit 0",
+            Script::lines([earlier.to_owned(), result.to_string()]).exit(0),
+            Some(0),
+        ),
+        (
+            "exit 1",
+            Script::lines([earlier.to_owned(), result.to_string()]).exit(1),
+            Some(1),
+        ),
+        (
+            "signal",
+            Script::lines([earlier.to_owned(), result.to_string()]).killed_by(15),
+            None,
+        ),
+    ] {
+        let collected = run(script).await;
+        let error = collected.error.as_ref().expect(name);
+        assert_eq!(error.kind, AdapterErrorKind::RateLimit, "{name}");
+        assert_eq!(error.exit_code, exit_code, "{name}");
+        assert_eq!(
+            collected.kinds(),
+            [AgentEventKind::Error, AgentEventKind::Done],
+            "{name}"
+        );
+        assert_eq!(
+            collected.last().error_kind,
+            Some(AdapterErrorKind::RateLimit),
+            "{name}"
+        );
+    }
+}
+
+/// A result that is not a failure never carries a kind.
+#[tokio::test]
+async fn a_successful_result_carries_no_error_kind() {
+    let collected = run(Script::lines([
+        json!({"type": "result", "subtype": "success", "result": "429 Too Many Requests"})
+            .to_string(),
+    ]))
+    .await;
+    assert_eq!(collected.expect_ok().first().error_kind, None);
+}
+
+/// Shared-parser control: the same marker-bearing result is still `done` for
+/// the other adapters that parse stream-json, so only Claude changed.
+#[test]
+fn the_shared_stream_json_parser_still_reports_a_failed_result_as_done() {
+    let line = r#"{"type":"result","subtype":"error_max_turns","is_error":true,"terminal_reason":"max_turns"}"#;
+    let event =
+        orch_infra::adapters::util::parse_stream_json_line(line, fixed_clock().as_ref(), false)
+            .expect("an event");
+    assert_eq!(event.kind, AgentEventKind::Done);
+}
+
+#[tokio::test]
+async fn an_ordinary_error_event_with_a_clean_exit_remains_telemetry() {
+    let collected = run(Script::lines([
+        r#"{"type":"error","error":"temporary diagnostic"}"#,
+    ]))
+    .await;
+    assert_eq!(collected.expect_ok().kinds(), [AgentEventKind::Error]);
+}
+
 #[tokio::test]
 async fn a_non_zero_exit_without_a_done_event_fails_the_run() {
     let collected = run(Script::new().exit(1)).await;
