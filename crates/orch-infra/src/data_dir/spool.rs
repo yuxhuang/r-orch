@@ -165,6 +165,8 @@ enum Step {
     SyncScratchAfter,
     Remove,
     SyncRemoval,
+    /// One bounded read of an oversized record while its digest is computed.
+    Digest,
 }
 
 // Match the blob adapter's operation seam: production executes unchanged;
