@@ -1011,12 +1011,15 @@ impl SessionHealth {
 
 struct Links(BTreeMap<String, (RemoteConfig, crate::Shutdown, AbortOnDrop)>);
 
+pub(crate) type LinkJoins = Vec<(String, std::result::Result<(), tokio::task::JoinError>)>;
+
 pub(crate) async fn manage(ctx: Context, hub: Arc<LinkHub>) {
-    manage_owner(ctx.into(), hub).await;
+    let _ = manage_owner(ctx.into(), hub).await;
 }
 
-pub(crate) async fn manage_owner(ctx: LinkContext, hub: Arc<LinkHub>) {
+pub(crate) async fn manage_owner(ctx: LinkContext, hub: Arc<LinkHub>) -> LinkJoins {
     let mut links = Links(BTreeMap::new());
+    let mut joins = Vec::new();
     // Per alias: when its link task may be respawned, and how long the next
     // wait is. A link that panics on every attempt must not spin at 4 Hz.
     let mut respawn: BTreeMap<String, (Instant, Backoff)> = BTreeMap::new();
@@ -1046,7 +1049,12 @@ pub(crate) async fn manage_owner(ctx: LinkContext, hub: Arc<LinkHub>) {
         for alias in removed {
             if let Some((_, stop, mut task)) = links.0.remove(&alias) {
                 stop.stop();
-                let _ = (&mut task.0).await;
+                let joined = (&mut task.0).await;
+                // A retirement already in progress when Stop arrives still
+                // belongs to this drain.
+                if ctx.stop.is_stopping() {
+                    joins.push((alias.clone(), joined));
+                }
             }
             if !configs.iter().any(|config| config.alias == alias) {
                 hub.remove_alias(&alias);
@@ -1086,7 +1094,17 @@ pub(crate) async fn manage_owner(ctx: LinkContext, hub: Arc<LinkHub>) {
                 link_ctx.fork_link();
                 let stop = link_ctx.stop.clone();
                 let task = tokio::spawn(run_link(link_ctx, hub.clone(), config.clone()));
-                links.0.insert(alias, (config, stop, AbortOnDrop(task)));
+                if let Some((_, _, mut previous)) = links
+                    .0
+                    .insert(alias.clone(), (config, stop, AbortOnDrop(task)))
+                {
+                    // Respawn only replaces an already finished task. If Stop
+                    // has arrived, keep its result alongside the new task's.
+                    let joined = (&mut previous.0).await;
+                    if ctx.stop.is_stopping() {
+                        joins.push((alias, joined));
+                    }
+                }
             }
         }
     }
@@ -1095,9 +1113,10 @@ pub(crate) async fn manage_owner(ctx: LinkContext, hub: Arc<LinkHub>) {
     for (_, stop, _) in links.0.values() {
         stop.stop();
     }
-    for (_, _, mut task) in std::mem::take(&mut links.0).into_values() {
-        let _ = (&mut task.0).await;
+    for (alias, (_, _, mut task)) in std::mem::take(&mut links.0) {
+        joins.push((alias, (&mut task.0).await));
     }
+    joins
 }
 
 async fn blocked() -> bool {

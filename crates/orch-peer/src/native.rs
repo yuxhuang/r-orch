@@ -6,10 +6,16 @@ use orch_core::{
     remote::{RemoteBridge, RemoteExecuteHandle, RemoteExecutionAuthority, RemoteRecovery},
     store::leases::restart::{ExecutionIdentity, PeerAuthority},
 };
-use orch_engine::peer_facade::{PeerFacade, PeerWorker, PeerWorkerAdmission, PeerWorkerCleanup};
+use orch_engine::peer_facade::{
+    PeerFacade, PeerWorker, PeerWorkerAdmission, PeerWorkerCleanup, PeerWorkerCleanupFailure,
+};
 use orch_infra::storage::remote::FileRemoteStore;
 
-use crate::{AbortOnDrop, Shutdown, link::LinkHub, transport::LinkContext};
+use crate::{
+    Shutdown,
+    link::{LinkHub, LinkJoins},
+    transport::LinkContext,
+};
 
 /// Transport held by the native runtime through shutdown. Native inbound
 /// execution uses injected owner operations and existing peer metadata only;
@@ -25,7 +31,7 @@ pub struct NativePeerRuntime {
     ctx: LinkContext,
     hub: Arc<LinkHub>,
     recovered: Vec<RemoteExecuteHandle>,
-    tasks: Vec<AbortOnDrop>,
+    manager: Option<tokio::task::JoinHandle<LinkJoins>>,
     started: bool,
     admission: PeerWorkerAdmission,
     cleanup: Option<Arc<PeerWorkerCleanup>>,
@@ -92,7 +98,7 @@ impl NativePeerRuntime {
             ctx,
             hub,
             recovered,
-            tasks: vec![],
+            manager: None,
             started: false,
             admission: PeerWorkerAdmission::default(),
             cleanup: None,
@@ -208,11 +214,10 @@ impl NativePeerRuntime {
                     .expect("prepared listener start")
                     .send(listener);
             }
-            self.tasks
-                .push(AbortOnDrop(tokio::spawn(crate::link::manage_owner(
-                    self.ctx.clone(),
-                    self.hub.clone(),
-                ))));
+            self.manager = Some(tokio::spawn(crate::link::manage_owner(
+                self.ctx.clone(),
+                self.hub.clone(),
+            )));
         }
     }
 
@@ -225,26 +230,45 @@ impl NativePeerRuntime {
 
     /// Revoke native admission, then await every link/state phase outside the
     /// writer. Does not finish, release, or invent outcomes for durable rows.
-    pub async fn shutdown(mut self) {
+    pub async fn shutdown(self) {
+        let _ = self.shutdown_joined().await;
+    }
+
+    /// Drain the transport and return its join evidence to the stop owner.
+    ///
+    /// A manager failure leaves its links unaccounted. A successful manager
+    /// join still requires checking each alias result and the inbound failures.
+    pub async fn shutdown_joined(
+        mut self,
+    ) -> (
+        std::result::Result<LinkJoins, PeerWorkerCleanupFailure>,
+        Vec<Arc<PeerWorkerCleanupFailure>>,
+    ) {
         self.admission.revoke();
         self.hub.stop_native();
         self.ctx.stop.stop();
         self.listener.take();
         self.listener_start.take();
-        for task in &mut self.tasks {
-            if let Err(error) = (&mut task.0).await {
-                tracing::error!(%error, "Native peer service failed during shutdown");
-            }
+        let links = match self.manager.as_mut() {
+            Some(manager) => manager.await.map_err(PeerWorkerCleanupFailure::Join),
+            None if self.started => Err(Error::other("Missing native peer manager join").into()),
+            None => Ok(Vec::new()),
+        };
+        self.manager = None;
+        if let Err(error) = &links {
+            tracing::error!(%error, "Native peer service failed during shutdown");
         }
-        self.tasks.clear();
-        if let Some(cleanup) = &self.cleanup {
-            for error in cleanup.drain().await {
-                self.ctx.error(
-                    error.to_string(),
-                    "Native inbound worker shutdown failed".into(),
-                );
-            }
+        let inbound = match &self.cleanup {
+            Some(cleanup) => cleanup.drain().await,
+            None => Vec::new(),
+        };
+        for error in &inbound {
+            self.ctx.error(
+                error.to_string(),
+                "Native inbound worker shutdown failed".into(),
+            );
         }
+        (links, inbound)
     }
 }
 
@@ -253,7 +277,9 @@ impl Drop for NativePeerRuntime {
         self.admission.revoke();
         self.hub.stop_native();
         self.ctx.stop.stop();
-        self.tasks.clear();
+        if let Some(manager) = self.manager.take() {
+            manager.abort();
+        }
         self.listener.take();
         self.listener_start.take();
     }

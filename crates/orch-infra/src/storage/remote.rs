@@ -5,8 +5,10 @@ use orch_domain::{Agent, AgentStatus, InboundStatus, RemoteConfig, RemoteRef, Re
 use std::{
     collections::BTreeMap,
     fs::File,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
 };
+
+use crate::data_dir::DataDir;
 
 use super::fs_utils::{
     atomic_write_with_mode, ensure_dir, owner_only, read_json, read_yaml, write_json_with_mode,
@@ -582,6 +584,7 @@ fn write_synced(tmp: &std::path::Path, content: &str) -> std::io::Result<()> {
 #[derive(Debug, Clone)]
 pub struct FileRemoteStore {
     paths: Paths,
+    native_holder: Option<Weak<DataDir>>,
     // Locks belong to the publisher's lifetime, never to a cached snapshot.
     health: Arc<Mutex<HealthMap>>,
     #[cfg(test)]
@@ -592,9 +595,20 @@ impl FileRemoteStore {
     pub fn new(paths: Paths) -> Self {
         Self {
             paths,
+            native_holder: None,
             health: Arc::default(),
             #[cfg(test)]
             pause: Arc::default(),
+        }
+    }
+
+    /// Use the native owner's data lock for liveness. Readers must share this
+    /// store with the link publisher so foreign health leases cannot qualify.
+    /// Idle metadata handles do not extend the data lock's lifetime.
+    pub fn for_native_owner(paths: Paths, data: &Arc<DataDir>) -> Self {
+        Self {
+            native_holder: Some(Arc::downgrade(data)),
+            ..Self::new(paths)
         }
     }
 
@@ -625,6 +639,14 @@ impl FileRemoteStore {
             Err(std::fs::TryLockError::WouldBlock) => true,
             Err(std::fs::TryLockError::Error(_)) => false,
         }
+    }
+
+    fn has_live_link(&self, alias: &str) -> bool {
+        if self.native_holder.is_some() {
+            let health = self.health.lock().unwrap_or_else(|e| e.into_inner());
+            return health.contains_key(alias) && self.link_is_live(alias);
+        }
+        self.link_is_live(alias)
     }
 
     async fn mark_link_online(&self, alias: &str) -> Result<()> {
@@ -756,6 +778,9 @@ impl FileRemoteStore {
     }
 
     async fn owner_is_live(&self) -> bool {
+        if let Some(holder) = &self.native_holder {
+            return holder.upgrade().is_some();
+        }
         check_lock(&self.paths.lock_path()).await.acquired
             && !is_stale_by_age(&self.paths.lock_path()).await
     }
@@ -777,7 +802,7 @@ impl FileRemoteStore {
                 .map(|error| metadata_text(error, 1024));
             if !self.owner_is_live().await {
                 status.online = false;
-            } else if status.online && !self.link_is_live(alias) {
+            } else if status.online && !self.has_live_link(alias) {
                 status.online = false;
                 status.last_error = Some("Live peer link unavailable; cached online status is not authoritative. Check peer connection and status persistence errors.".into());
             }
@@ -1068,9 +1093,11 @@ pub struct RemoteAgentDirectory {
 
 impl RemoteAgentDirectory {
     pub fn new(paths: Paths) -> Self {
-        Self {
-            store: FileRemoteStore::new(paths),
-        }
+        Self::from_store(FileRemoteStore::new(paths))
+    }
+
+    pub fn from_store(store: FileRemoteStore) -> Self {
+        Self { store }
     }
 
     pub async fn list(&self, mut local: Vec<Agent>) -> Result<Vec<Agent>> {
