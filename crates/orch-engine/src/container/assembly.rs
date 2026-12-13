@@ -713,6 +713,196 @@ mod tests {
         assert!(sibling.outstanding_duties().is_empty());
     }
 
+    /// What the retained drain's join handle says, without taking it: `None` when
+    /// the runtime retains no drain, otherwise whether the task has ended.
+    async fn retained_drain_finished(runtime: &NativeRuntime) -> Option<bool> {
+        runtime
+            .retained_drain
+            .lock()
+            .await
+            .as_ref()
+            .map(tokio::task::JoinHandle::is_finished)
+    }
+
+    /// The later collection `NativeRuntime::shutdown` documents. While a tracked
+    /// workspace duty is outstanding the call returns an unpopulated snapshot and an
+    /// owned task keeps draining. Once custody settles, a further call on the same
+    /// runtime collects what that drain actually saw. The tracked-duty test above
+    /// drops the runtime before this can happen; here nothing is dropped until the
+    /// collection has returned.
+    #[tokio::test]
+    async fn normal_assembly_collects_the_actual_drain_once_custody_settles() {
+        let root = fixture_root();
+        let git = root.path().join(".git");
+        std::fs::create_dir(&git).unwrap();
+        std::fs::write(git.join("config"), b"").unwrap();
+        let runtime = shutdown_runtime(root.path()).await;
+        // A transport would hold this handle; the release below must wait for it too.
+        let facade = runtime.owner();
+        let work = runtime.inner.work.clone();
+        let data = root.path().join("data");
+
+        // One finished job gives the real drain a count that the pending snapshot,
+        // which is built from defaults, can never carry. Shared mode spawns no
+        // workspace tool, so it cannot disturb the synthetic duty below.
+        seed(&runtime.inner, "printf recollected-output").await;
+        let job = runtime.dispatch(request("recollect")).await.unwrap();
+        let completion = tokio::time::timeout(Duration::from_secs(15), job.wait())
+            .await
+            .expect("the seeded job must finish before shutdown")
+            .unwrap();
+        assert!(!completion.failed(), "{completion:?}");
+
+        // The same synthetic tracked duty as the test above: a real stdin-blocked
+        // tool under the native reaper, with custody's exit evidence held by `owner`.
+        let (mut owner, exit) = ExitSignal::owned_channel();
+        let tool = Arc::new(ShutdownWorkspaceTool {
+            exit,
+            process: SnapshotEnvProcessManager::new(environment(root.path()))
+                .with_spawn_work(work.clone()),
+            child: Default::default(),
+        });
+        let sibling = GitWorkspaceManager::new_checked(
+            root.path().to_path_buf(),
+            root.path().join(".orchestry"),
+            tool.clone(),
+        );
+        let operation = sibling.changed_files_for_task(SHUTDOWN_TASK, SHUTDOWN_BRANCH);
+        tokio::pin!(operation);
+        let expected = tokio::time::timeout(
+            Duration::from_secs(5),
+            std::future::poll_fn(|cx| {
+                assert!(
+                    operation.as_mut().poll(cx).is_pending(),
+                    "layout probe ended before custody registered its duty"
+                );
+                let duties = sibling.outstanding_duties();
+                if duties.is_empty() {
+                    std::task::Poll::Pending
+                } else {
+                    std::task::Poll::Ready(duties)
+                }
+            }),
+        )
+        .await
+        .expect("workspace custody must register the synthetic tool");
+        let child = tool.child.lock().unwrap().take().unwrap();
+        assert_eq!(
+            expected,
+            [format!(
+                "tool process group {} (leader unreaped)",
+                child.pid
+            )]
+        );
+        assert!(!work.is_idle(), "native reaper must own a work lease");
+
+        // Pending: custody asks the tool's owner to stop it, the owner refuses, and
+        // shutdown reports the duty without the drain's counts. The bound is the
+        // production settle bound (10 s) plus slack; there is no seam to shorten it.
+        let observe_custody = async {
+            let signal = owner.next_request().await?;
+            let sealed = work.is_sealed();
+            let kind = signal.signal();
+            signal.answer(GroupSignal::Failed);
+            Some((sealed, kind))
+        };
+        let (pending, observation) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(15), runtime.shutdown()),
+            tokio::time::timeout(Duration::from_secs(5), observe_custody)
+        );
+        let pending =
+            pending.expect("shutdown must deliver the tracked duty before waiting for idle");
+        let (sealed_at_custody, signal_kind) = observation
+            .expect("custody shutdown must reach the tool's owner")
+            .expect("the owner's request channel must stay open");
+        assert!(sealed_at_custody, "seal must precede the custody request");
+        assert!(matches!(signal_kind, Signal::Kill));
+        assert_eq!(pending.workspace_outstanding, expected);
+        assert_eq!(
+            (pending.completed, pending.failed, pending.restart_remaining),
+            (0, 0, 0),
+            "the pending snapshot carries no drain counts"
+        );
+        assert_eq!(
+            retained_drain_finished(&runtime).await,
+            Some(false),
+            "the pending report must leave a live drain with the owner"
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), runtime.shutdown())
+                .await
+                .expect("a repeat while pending must not wait for the drain"),
+            pending
+        );
+
+        // Everything the drain waits on by itself is now done: the tool has exited
+        // for real and its work lease is released. Custody has no exit evidence yet,
+        // so there is still nothing to collect.
+        drop(child.stdin);
+        let outcome = tokio::time::timeout(Duration::from_secs(5), child.exit.wait())
+            .await
+            .expect("tracked tool must reap after EOF");
+        assert!(outcome.success(), "{outcome:?}");
+        tokio::time::timeout(Duration::from_secs(5), work.wait_idle())
+            .await
+            .expect("native reaper must release the work lease");
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), runtime.shutdown())
+                .await
+                .expect("an unsettled duty must not make the call wait for the drain"),
+            pending,
+            "idle work alone must not release the collection"
+        );
+        assert_eq!(retained_drain_finished(&runtime).await, Some(false));
+        assert!(
+            DataDir::acquire(&data, &holder()).is_err(),
+            "storage must stay locked while the drain is retained"
+        );
+
+        // Settle: publish the exit evidence and let the layout probe finish.
+        owner.notify(outcome);
+        let finished = tokio::time::timeout(Duration::from_secs(5), &mut operation)
+            .await
+            .expect("synthetic layout probe must finish")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            finished.contains("unsupported reference storage"),
+            "{finished}"
+        );
+        assert!(sibling.outstanding_duties().is_empty());
+
+        // Collect: the same runtime now returns the drain's own result, which has
+        // a completed job and no outstanding duty, so it is neither the pending
+        // snapshot nor an unpopulated default. The retained handle is consumed.
+        let collected = tokio::time::timeout(Duration::from_secs(15), runtime.shutdown())
+            .await
+            .expect("collection must await the retained drain, not start another");
+        assert_eq!(
+            collected,
+            NativeShutdown {
+                completed: 1,
+                failed: 0,
+                restart_remaining: 0,
+                workspace_outstanding: vec![],
+            }
+        );
+        assert_ne!(collected, pending);
+        assert_eq!(retained_drain_finished(&runtime).await, None);
+
+        // Release: collecting settles the work but does not release the storage;
+        // dropping every handle does, and nothing keeps the owner alive after it.
+        assert!(
+            DataDir::acquire(&data, &holder()).is_err(),
+            "collection alone must not release the data lock"
+        );
+        let owner_alive = Arc::downgrade(&runtime.inner);
+        drop(runtime);
+        drop(facade);
+        reacquire(&data).await;
+        assert!(owner_alive.upgrade().is_none());
+    }
+
     fn caller() -> Caller {
         Caller {
             project: "synthetic-assembly".into(),
