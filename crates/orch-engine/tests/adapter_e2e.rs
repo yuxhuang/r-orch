@@ -18,7 +18,8 @@ use async_trait::async_trait;
 use common::{Rig, ScriptedProcessManager, adapter_fixture};
 use orch_core::adapter::AdapterError;
 use orch_core::process::{
-    ChildReader, ExitOutcome, ProcessManager, Signal, SpawnOptions, SpawnedChild,
+    ChildReader, ExitOutcome, ExitSignal, GroupSignal, ProcessManager, Signal, SpawnOptions,
+    SpawnedChild,
 };
 use orch_core::test_support::{FakeAdapter, done_event, error_event, make_agent, make_task};
 use orch_domain::{
@@ -84,12 +85,26 @@ async fn claude_rig_over(
     prompt_root: &std::path::Path,
     stdout_read_fails: bool,
 ) -> Rig {
+    claude_rig_with(max_attempts, retry_delay_ms, prompt_root, |processes| {
+        if stdout_read_fails {
+            Arc::new(EioAtEof(processes.clone()))
+        } else {
+            processes.clone()
+        }
+    })
+    .await
+}
+
+/// `claude_rig` over the child process manager `spawner` makes from the shared
+/// scripted one.
+async fn claude_rig_with(
+    max_attempts: u32,
+    retry_delay_ms: u64,
+    prompt_root: &std::path::Path,
+    spawner: impl FnOnce(&Arc<ScriptedProcessManager>) -> Arc<dyn ProcessManager>,
+) -> Rig {
     let processes = ScriptedProcessManager::new(12345);
-    let spawner: Arc<dyn ProcessManager> = if stdout_read_fails {
-        Arc::new(EioAtEof(processes.clone()))
-    } else {
-        processes.clone()
-    };
+    let spawner = spawner(&processes);
     let mut config = default_config();
     config.scheduling.poll_interval_ms = 100_000;
     config.scheduling.retry_base_delay_ms = retry_delay_ms;
@@ -176,6 +191,129 @@ impl AsyncRead for EioReader {
     }
 }
 
+/// How the owner of a scripted child answers a request to signal it.
+#[derive(Clone, Copy, Debug)]
+enum Owner {
+    /// SIGTERM is delivered and ends the child, as a child that obeys it does.
+    Obeys,
+    /// The request is held unanswered until the child ends some other way,
+    /// as an owner whose answer is slow.
+    Holds,
+}
+
+/// The scripted child, except that its exit is reaped by an owner, as the
+/// system manager's is, which serves each request to signal the child and
+/// records it. The shared fake gives its children no owner, so nothing could
+/// be signalled through it. Whoever signals by pid still reaches the shared
+/// fake's `kill_with_grace` record, which must stay empty for the run's own
+/// stop.
+struct OwnedChildren {
+    inner: Arc<ScriptedProcessManager>,
+    owner: Owner,
+    requests: Arc<std::sync::Mutex<Vec<Signal>>>,
+}
+
+impl OwnedChildren {
+    fn new(inner: &Arc<ScriptedProcessManager>, owner: Owner) -> Arc<Self> {
+        Arc::new(Self {
+            inner: inner.clone(),
+            owner,
+            requests: Arc::default(),
+        })
+    }
+
+    /// The signals the owner was asked to deliver, in order.
+    fn requests(&self) -> Vec<Signal> {
+        self.requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
+#[async_trait]
+impl ProcessManager for OwnedChildren {
+    fn is_alive(&self, pid: u32) -> bool {
+        self.inner.is_alive(pid)
+    }
+
+    fn kill(&self, pid: u32, signal: Signal) {
+        self.inner.kill(pid, signal);
+    }
+
+    async fn kill_with_grace(&self, pid: u32, grace: Duration) {
+        self.inner.kill_with_grace(pid, grace).await;
+    }
+
+    fn spawn(
+        &self,
+        command: &str,
+        args: &[String],
+        opts: SpawnOptions,
+    ) -> orch_core::error::Result<SpawnedChild> {
+        let mut child = self.inner.spawn(command, args, opts)?;
+        let (mut owner, exit) = ExitSignal::owned_channel();
+        let scripted_exit = std::mem::replace(&mut child.exit, exit);
+        let (mode, requests, inner) = (self.owner, self.requests.clone(), self.inner.clone());
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                tokio::select! {
+                    biased;
+                    // The scripted child ends (or the canceller ends it): the
+                    // owner reaps it, so a request still held is dropped
+                    // unserved and the published exit answers it.
+                    outcome = scripted_exit.wait() => {
+                        owner.notify(outcome);
+                        return;
+                    }
+                    request = owner.next_request() => match request {
+                        Some(request) => {
+                            requests
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .push(request.signal());
+                            match mode {
+                                Owner::Obeys => {
+                                    request.answer(GroupSignal::Delivered);
+                                    let outcome = ExitOutcome { code: None, signal: Some(15) };
+                                    inner.exit_with(outcome);
+                                    owner.notify(outcome);
+                                    return;
+                                }
+                                Owner::Holds => held.push(request),
+                            }
+                        }
+                        None => {
+                            owner.notify(scripted_exit.wait().await);
+                            return;
+                        }
+                    },
+                }
+            }
+        });
+        Ok(child)
+    }
+}
+
+/// `claude_rig` over children that have an owner, which the test can read.
+async fn claude_rig_owned(
+    max_attempts: u32,
+    retry_delay_ms: u64,
+    prompt_root: &std::path::Path,
+    owner: Owner,
+) -> (Rig, Arc<OwnedChildren>) {
+    let slot = std::sync::Mutex::new(None);
+    let rig = claude_rig_with(max_attempts, retry_delay_ms, prompt_root, |processes| {
+        let owned = OwnedChildren::new(processes, owner);
+        *slot.lock().unwrap() = Some(owned.clone());
+        owned
+    })
+    .await;
+    let owned = slot.into_inner().unwrap().expect("the spawner ran");
+    (rig, owned)
+}
+
 async fn finish_claude(rig: &Rig, result: &serde_json::Value, exit_code: i32) {
     rig.processes.write_line(&result.to_string()).await;
     rig.processes.close_stdout();
@@ -216,9 +354,18 @@ fn assert_single_line_bounded(text: &str) {
 }
 
 async fn check_claude_turn_limit(exit_code: i32, max_attempts: u32) {
+    check_claude_turn_limit_of_size(exit_code, max_attempts, 0).await;
+}
+
+/// `padding` extra bytes ride in the result frame, so the whole line is
+/// larger than the shared reader's old 16 KiB cap.
+async fn check_claude_turn_limit_of_size(exit_code: i32, max_attempts: u32, padding: usize) {
     let prompt_dir = tempfile::tempdir().unwrap();
     let rig = claude_rig(max_attempts, CLAUDE_RETRY_DELAY_MS, prompt_dir.path()).await;
-    let result = claude_turn_limit_result();
+    let mut result = claude_turn_limit_result();
+    if padding > 0 {
+        result["padding"] = serde_json::json!("p".repeat(padding));
+    }
     finish_claude(&rig, &result, exit_code).await;
     let retrying = max_attempts > 1;
     let expected = if retrying {
@@ -244,8 +391,18 @@ async fn check_claude_turn_limit(exit_code: i32, max_attempts: u32) {
         panic!("expected one terminal event: {events:?}")
     };
     assert_eq!(event.event_type, RunEventType::Done);
-    let data: serde_json::Value = serde_json::from_str(event.data.as_str().unwrap()).unwrap();
-    assert_eq!(data, result);
+    if padding == 0 {
+        let data: serde_json::Value = serde_json::from_str(event.data.as_str().unwrap()).unwrap();
+        assert_eq!(data, result);
+    } else {
+        // The stored copy is bounded like every run event, but it is still
+        // the result frame, not raw text.
+        let stored = event.data.as_str().unwrap();
+        assert!(
+            stored.starts_with(r#"{"type":"result","subtype":"error_max_turns""#),
+            "the stored event is not the result frame"
+        );
+    }
     let live = live_surface(&rig);
     assert!(!live.contains(CLAUDE_CANARY), "{live}");
     assert!(live.contains(CLAUDE_FAILURE), "{live}");
@@ -307,6 +464,170 @@ async fn claude_turn_limit_with_zero_exit_obeys_retry_budget() {
 async fn claude_turn_limit_with_nonzero_exit_obeys_retry_budget() {
     check_claude_turn_limit(1, 2).await;
     check_claude_turn_limit(1, 1).await;
+}
+
+/// A failed result past the old 16 KiB cap, up to the 1 MiB limit, is the same
+/// failure: reason, usage, retry budget and blocked dependents are unchanged.
+#[tokio::test]
+async fn a_large_claude_failed_result_obeys_the_same_retry_budget_at_either_exit_code() {
+    for padding in [20_000, 400_000, 1_040_000] {
+        for exit_code in [0, 1] {
+            check_claude_turn_limit_of_size(exit_code, 2, padding).await;
+            check_claude_turn_limit_of_size(exit_code, 1, padding).await;
+        }
+    }
+}
+
+/// How the child ends relative to an oversized frame.
+#[derive(Clone, Copy, Debug)]
+enum ChildEnd {
+    /// Still running when the frame is read: the run must stop it.
+    Running,
+    /// Already gone with this code, as a child that writes and exits is.
+    Exited(i32),
+}
+
+const OVERFLOW_FAILURE: &str = "Claude stdout frame exceeded 1048576 bytes; the run was stopped";
+
+/// One byte past the limit, shaped like a success: the frame that used to be
+/// cut and released.
+fn oversized_frame() -> String {
+    let mut frame = serde_json::json!({
+        "type": "result", "subtype": "success", "is_error": false,
+        "result": "ready", "usage": {"input_tokens": 11, "output_tokens": 7},
+        "padding": ""
+    })
+    .to_string();
+    let fill = 1_048_577 - frame.len();
+    frame = frame.replacen(
+        r#""padding":"""#,
+        &format!(r#""padding":"{}""#, "p".repeat(fill)),
+        1,
+    );
+    assert_eq!(frame.len(), 1_048_577);
+    frame
+}
+
+/// One byte past the limit: the run fails, whatever the exit code, and is
+/// retried or cascades like any other failure.
+async fn check_claude_overflow(end: ChildEnd, max_attempts: u32, terminated: bool) {
+    let prompt_dir = tempfile::tempdir().unwrap();
+    let (rig, owned) = claude_rig_owned(
+        max_attempts,
+        CLAUDE_RETRY_DELAY_MS,
+        prompt_dir.path(),
+        Owner::Obeys,
+    )
+    .await;
+    let case = format!("{end:?}, {max_attempts} attempts, terminated: {terminated}");
+    if let ChildEnd::Exited(code) = end {
+        rig.processes.exit(code);
+    }
+    let frame = oversized_frame();
+    if terminated {
+        rig.processes.write_line(&frame).await;
+    } else {
+        rig.processes.write_stdout(&frame).await;
+    }
+
+    let expected = if max_attempts > 1 {
+        TaskStatus::Retrying
+    } else {
+        TaskStatus::Failed
+    };
+    rig.wait_for_status(CLAUDE_TASK, expected).await;
+    rig.orchestrator.daemon_tick(true).await.unwrap();
+
+    let run = only_run(&rig);
+    assert_eq!(run.status, RunStatus::Failed, "{case}");
+    assert_eq!(run.error.as_deref(), Some(OVERFLOW_FAILURE), "{case}");
+    assert_eq!(run.attempt, 1, "{case}");
+    // The frame never became an event, and is not echoed anywhere.
+    assert!(rig.runs.peek_events(&run.id).is_empty(), "{case}");
+    assert!(!live_surface(&rig).contains("pppppppp"), "{case}");
+    assert_eq!(rig.task(CLAUDE_TASK).status, expected, "{case}");
+    assert_ne!(rig.task(CLAUDE_TASK).status, TaskStatus::Done, "{case}");
+    match expected {
+        TaskStatus::Retrying => {
+            assert_eq!(
+                rig.task(CLAUDE_DEPENDENT).status,
+                TaskStatus::Todo,
+                "{case}"
+            );
+            assert!(rig.transitions(CLAUDE_DEPENDENT).is_empty(), "{case}");
+        }
+        _ => {
+            assert_eq!(
+                rig.task(CLAUDE_DEPENDENT).status,
+                TaskStatus::Failed,
+                "{case}"
+            );
+            assert_eq!(rig.transitions(CLAUDE_DEPENDENT), ["todo→failed"], "{case}");
+        }
+    }
+    // Cleanup: a child still running is stopped once, by asking its owner, and
+    // one that had already exited is not signalled at all. Neither goes by pid.
+    assert!(
+        rig.processes.killed_with_grace().is_empty(),
+        "{case}: {:?}",
+        rig.processes.killed_with_grace()
+    );
+    match end {
+        ChildEnd::Running => assert_eq!(owned.requests(), [Signal::Term], "{case}"),
+        ChildEnd::Exited(_) => assert!(owned.requests().is_empty(), "{case}"),
+    }
+    assert_eq!(rig.processes.spawns().len(), 1, "{case}");
+}
+
+#[tokio::test]
+async fn a_claude_frame_over_the_limit_fails_the_run_and_stops_the_child() {
+    for terminated in [true, false] {
+        for max_attempts in [1, 2] {
+            check_claude_overflow(ChildEnd::Running, max_attempts, terminated).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_claude_frame_over_the_limit_fails_the_run_at_exit_zero_and_one() {
+    for code in [0, 1] {
+        for terminated in [true, false] {
+            for max_attempts in [1, 2] {
+                check_claude_overflow(ChildEnd::Exited(code), max_attempts, terminated).await;
+            }
+        }
+    }
+}
+
+/// A large successful result still completes the task, with its usage and a
+/// bounded summary, and releases the dependent.
+#[tokio::test]
+async fn a_large_claude_success_keeps_its_summary_and_usage_and_releases_the_dependent() {
+    for exit_code in [0, 1] {
+        let prompt_dir = tempfile::tempdir().unwrap();
+        let rig = claude_rig(2, CLAUDE_RETRY_DELAY_MS, prompt_dir.path()).await;
+        let summary = format!("{}{}", "ready ", "s".repeat(600_000));
+        finish_claude(
+            &rig,
+            &serde_json::json!({
+                "type": "result", "subtype": "success", "is_error": false,
+                "result": summary, "usage": {"input_tokens": 11, "output_tokens": 7}
+            }),
+            exit_code,
+        )
+        .await;
+        rig.wait_for_status(CLAUDE_TASK, TaskStatus::Done).await;
+        let run = only_run(&rig);
+        assert_eq!(run.status, RunStatus::Succeeded);
+        assert_eq!(run.tokens.expect("successful usage").total, 18);
+        let agent_summary = rig.task(CLAUDE_TASK).proof.unwrap().agent_summary.unwrap();
+        assert!(agent_summary.starts_with("ready ss"), "exit {exit_code}");
+        assert_eq!(agent_summary.chars().count(), 2000, "exit {exit_code}");
+
+        rig.orchestrator.daemon_tick(true).await.unwrap();
+        assert_eq!(rig.task(CLAUDE_DEPENDENT).status, TaskStatus::InProgress);
+        assert!(rig.processes.killed_with_grace().is_empty());
+    }
 }
 
 /// The retry sees the sanitized error and the failed attempt's agent output,
@@ -961,6 +1282,17 @@ async fn settled_claude_failure(
     max_attempts: u32,
     error: &str,
 ) -> (orch_domain::Run, orch_domain::Agent) {
+    settled_claude_failure_with_usage(rig, max_attempts, error, (11, 7)).await
+}
+
+/// [`settled_claude_failure`], for a run whose recorded usage is `usage`
+/// (input, output) rather than the 11 and 7 of the shared fixture.
+async fn settled_claude_failure_with_usage(
+    rig: &Rig,
+    max_attempts: u32,
+    error: &str,
+    usage: (u64, u64),
+) -> (orch_domain::Run, orch_domain::Agent) {
     let (task, dependent) = failed_with_budget(max_attempts);
     rig.wait_for_status(CLAUDE_TASK, task).await;
     rig.wait_for_status(CLAUDE_DEPENDENT, dependent).await;
@@ -969,7 +1301,7 @@ async fn settled_claude_failure(
     let agent = rig.agent("agt_claude");
     assert_eq!(run.status, RunStatus::Failed);
     assert_eq!(run.error.as_deref(), Some(error));
-    assert_eq!(usage_of(&run), Some((11, 7)));
+    assert_eq!(usage_of(&run), Some(usage));
     assert!(agent.current_task.is_none());
     assert_eq!(agent.status, AgentStatus::Idle);
     (run, agent)
@@ -1144,6 +1476,176 @@ async fn a_failed_results_own_failure_keeps_its_kind_however_the_child_ended() {
                     "{case}"
                 );
             }
+        }
+    }
+}
+
+/// Real adapter, stream and settlement: duplicate failed results, then a frame
+/// over the limit. The overflow is the run's failure, with the child stopped by
+/// its owner, once. It is not the result's: its kind is the earlier error
+/// event's, else its own, never the first result's.
+///
+/// The two results carry different token counts, which pins the collector's
+/// existing usage rule: each token-bearing `done` replaces the usage before it,
+/// so the run keeps the later result's counts. First-result attribution is for
+/// the diagnostic and the kind only, and usage does not follow it. The
+/// collector is as it was.
+#[tokio::test]
+async fn an_overflow_after_duplicate_failed_results_is_not_the_results_failure() {
+    use AdapterErrorKind::{AuthFailed, ProcessCrash};
+
+    const FIRST: (u64, u64) = (11, 7);
+    const LATER: (u64, u64) = (13, 5);
+    let rate_limited = serde_json::json!({
+        "type": "result",
+        "is_error": true,
+        "subtype": "error_first",
+        "errors": ["429 Too Many Requests"],
+        "usage": {"input_tokens": FIRST.0, "output_tokens": FIRST.1}
+    });
+    let duplicate = serde_json::json!({
+        "type": "result",
+        "is_error": true,
+        "subtype": "error_second",
+        "errors": ["401 Unauthorized"],
+        "usage": {"input_tokens": LATER.0, "output_tokens": LATER.1}
+    });
+    for max_attempts in [1, 2] {
+        for (earlier_error, expected) in [(true, AuthFailed), (false, ProcessCrash)] {
+            for terminated in [true, false] {
+                let prompt_dir = tempfile::tempdir().unwrap();
+                let (rig, owned) = claude_rig_owned(
+                    max_attempts,
+                    CLAUDE_RETRY_DELAY_MS,
+                    prompt_dir.path(),
+                    Owner::Obeys,
+                )
+                .await;
+                if earlier_error {
+                    rig.processes
+                        .write_line(r#"{"type":"error","error":{"message":"401 Unauthorized"}}"#)
+                        .await;
+                }
+                for line in [&rate_limited, &duplicate] {
+                    rig.processes.write_line(&line.to_string()).await;
+                }
+                if terminated {
+                    rig.processes.write_line(&oversized_frame()).await;
+                } else {
+                    rig.processes.write_stdout(&oversized_frame()).await;
+                }
+                let (run, agent) =
+                    settled_claude_failure_with_usage(&rig, max_attempts, OVERFLOW_FAILURE, LATER)
+                        .await;
+                let case = format!(
+                    "budget {max_attempts}, earlier {earlier_error}, terminated {terminated}"
+                );
+                assert_eq!(run.error_kind, Some(expected), "{case}");
+                assert_eq!(
+                    agent.last_error.expect("agent error").kind,
+                    expected.as_str(),
+                    "{case}"
+                );
+                // The child was still running: the run stopped it, once, by
+                // asking its owner and not by pid.
+                assert_eq!(owned.requests(), [Signal::Term], "{case}");
+                assert!(rig.processes.killed_with_grace().is_empty(), "{case}");
+            }
+        }
+    }
+}
+
+/// An owner that cannot confirm the stop, or has no answer: the run still
+/// fails, and says so in the same fixed text, without a pid signal. Both
+/// budgets, so the failure is retried or cascades like any other.
+#[tokio::test]
+async fn an_overflow_whose_stop_cannot_be_confirmed_still_fails_the_run_with_fixed_text() {
+    const UNCONFIRMED: &str =
+        "Claude stdout frame exceeded 1048576 bytes; the child could not be confirmed stopped";
+    for max_attempts in [1, 2] {
+        // The shared fake's child has no owner: nothing is there to ask.
+        let prompt_dir = tempfile::tempdir().unwrap();
+        let rig = claude_rig(max_attempts, CLAUDE_RETRY_DELAY_MS, prompt_dir.path()).await;
+        rig.processes.write_stdout(&oversized_frame()).await;
+        let (task, dependent) = failed_with_budget(max_attempts);
+        rig.wait_for_status(CLAUDE_TASK, task).await;
+        rig.wait_for_status(CLAUDE_DEPENDENT, dependent).await;
+        let run = only_run(&rig);
+        assert_eq!(run.status, RunStatus::Failed, "budget {max_attempts}");
+        assert_eq!(
+            run.error.as_deref(),
+            Some(UNCONFIRMED),
+            "budget {max_attempts}"
+        );
+        assert_eq!(run.error_kind, Some(AdapterErrorKind::ProcessCrash));
+        assert!(!live_surface(&rig).contains("pppppppp"));
+        assert!(rig.processes.killed_with_grace().is_empty());
+    }
+}
+
+/// A run cancelled while the stop of an overflowed child is still pending ends
+/// as cancelled: the overflow is neither recorded on the run nor on the agent,
+/// and nothing retries or cascades from it.
+///
+/// The owner holds the request unanswered, so the stop is pending when the
+/// task is cancelled. The canceller then ends the child, which is how it
+/// stops one, and the owner reaps it and drops the request.
+#[tokio::test]
+async fn a_cancellation_while_the_overflow_stop_is_pending_is_not_recorded_as_the_overflow() {
+    for terminated in [true, false] {
+        for max_attempts in [1, 2] {
+            let prompt_dir = tempfile::tempdir().unwrap();
+            let (rig, owned) = claude_rig_owned(
+                max_attempts,
+                CLAUDE_RETRY_DELAY_MS,
+                prompt_dir.path(),
+                Owner::Holds,
+            )
+            .await;
+            let case = format!("budget {max_attempts}, terminated {terminated}");
+            if terminated {
+                rig.processes.write_line(&oversized_frame()).await;
+            } else {
+                rig.processes.write_stdout(&oversized_frame()).await;
+            }
+            // The stop is pending: asked for, and not answered.
+            for _ in 0..500 {
+                if !owned.requests().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(owned.requests(), [Signal::Term], "{case}");
+            assert_eq!(
+                rig.task(CLAUDE_TASK).status,
+                TaskStatus::InProgress,
+                "{case}"
+            );
+
+            rig.orchestrator.cancel_task(CLAUDE_TASK).await.unwrap();
+            rig.wait_for_status(CLAUDE_TASK, TaskStatus::Cancelled)
+                .await;
+            // The collector has seen the end of the stream by now, or sees it
+            // on the next tick; neither may turn the cancellation into a failure.
+            rig.orchestrator.daemon_tick(true).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+
+            let run = only_run(&rig);
+            assert_eq!(run.status, RunStatus::Cancelled, "{case}");
+            assert_eq!(run.error, None, "{case}");
+            assert_eq!(
+                rig.task(CLAUDE_TASK).status,
+                TaskStatus::Cancelled,
+                "{case}"
+            );
+            assert_ne!(rig.task(CLAUDE_TASK).status, TaskStatus::Retrying, "{case}");
+            let agent = rig.agent("agt_claude");
+            assert!(agent.last_error.is_none(), "{case}: {:?}", agent.last_error);
+            assert_eq!(agent.status, AgentStatus::Idle, "{case}");
+            assert_eq!(rig.processes.spawns().len(), 1, "{case}");
+            // Only the canceller's own stop reached the child by pid.
+            assert_eq!(rig.processes.killed_with_grace().len(), 1, "{case}");
+            assert_eq!(owned.requests(), [Signal::Term], "{case}");
         }
     }
 }

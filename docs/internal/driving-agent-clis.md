@@ -1,9 +1,9 @@
 # Driving agent CLIs
 
 Version 2. Code baseline: **`40a6dc7` (v0.10.0)**. Every source citation below is pinned to
-`40a6dc78a8bd305ac00163282629c50855616788`; it describes this checkout, not a promise about the latest
-provider CLI. Examples are existing repository fixtures, not fresh provider sessions. Scheduling, task
-handoffs, goals and pause/resume of orchestration belong in
+`40a6dc78a8bd305ac00163282629c50855616788`. The [buffering section](#buffering-and-large-output)
+also describes the later Claude frame limit and worker forwarding behaviour. Examples use existing
+repository fixtures. Scheduling, task handoffs, goals and pause/resume of orchestration belong in
 [Orchestration: answers at a glance](orchestration.md#answers-at-a-glance).
 
 ## Answers at a glance
@@ -558,20 +558,42 @@ even if a descendant remains in the group. A descendant holding stdout/stderr op
 
 | Layer | Limit/behavior | Consequence |
 |---|---|---|
-| Shared stdout line reader | Split on LF; empty lines dropped; trailing fragment emitted; CR retained; cap decoded lines at 16,384 UTF-16 units | Truncated JSON normally becomes raw output, losing structured event semantics. |
-| Pending bytes before newline | `Vec<u8>` grows until a delimiter/EOF; cap is applied only on decode | The line cap is **not** a bound on peak memory for an unterminated line. |
+| Shared stdout line reader (every adapter except Claude and Pi) | Split on LF; empty lines dropped; trailing fragment emitted; CR retained; cap decoded lines at 16,384 UTF-16 units | Truncated JSON normally becomes raw output, losing structured event semantics. |
+| Pending bytes in the shared reader | `Vec<u8>` grows until a delimiter or EOF. The decoded text cap is applied later. | An unterminated line can keep growing in memory. |
+| Claude stdout line reader | Delivers frames whole up to 1,048,576 raw bytes, excluding LF and counting CR. Checks the limit as bytes arrive, including for an unterminated frame. | Rejects the over-limit frame before parsing. See [overflow diagnostics and recovery](../RUNBOOK.md#claude-stdout-frame-exceeds-the-limit). |
 | Pi line reader | No 16,384-unit cap; strips trailing CR | Terminal transcript frames remain parseable, but may be large. |
 | Stderr tail | Drain concurrently, retain last 4,096 bytes for Claude/Codex/Pi/OpenCode/Cursor | Appended to exit errors before classification; not a complete stderr archive. |
 | Grok/Antigravity stderr | Drain and discard | Their error message cannot include lost stderr detail. |
 | Shell `EventBuffer` | FIFO capacity 1,024 events; producer waits for space; close wakes both sides | Backpressure instead of queue growth; closed buffer drops later pushes and drains queued events. |
 | Collector JSONL data | 8,192 characters, then `…` when truncated | Outer JSONL remains serializable, but inner data string may no longer parse as complete JSON. |
 | Collector bus data | 4,096 characters, then `…` | UI preview can be shorter than the stored event. |
+| Claude worker forwarding | Per event, at most 32,768 serialized bytes of `data`, 1,024 JSON values and depth 32 from the root at zero | The worker tap gets a bounded copy for forwarding and replay. See [mirrored progress](../RUNBOOK.md#mirrored-claude-progress-is-shortened). |
 
 Sources: [line_reader.rs:18 @40a6dc7][src116]
 [line_reader.rs:77 @40a6dc7][src155] [spawn.rs:29 @40a6dc7][src156]
 [spawn.rs:169 @40a6dc7][src48] [buffer.rs:22 @40a6dc7][src157]
 [buffer.rs:81 @40a6dc7][src158] [orchestrator.rs:71 @40a6dc7][src159]
 [collect.rs:44 @40a6dc7][src160].
+
+Claude previously used the shared reader's decoded cap of 16,384 UTF-16 code units. Its new reader
+can hold up to the raw frame limit plus one 16 KiB read in the pending vector's **length**. That
+figure describes the bytes checked for framing. The vector's capacity, separate read buffer, decoded
+text and parsed JSON have their own allocations. Lossy UTF-8 decoding can expand an accepted frame
+to as much as three times its raw length.
+
+On overflow the adapter closes stdout before asking the child owner to stop the group. The bounded
+waits total up to 25 seconds. The owner may signal only while it holds the unreaped leader, and an
+affirmed exit confirms only that leader. The adapter checks cancellation again after cleanup and
+suppresses the overflow error if cancelled. Otherwise it emits the fixed diagnostic as
+`ProcessCrash` with no exit code. If an earlier error event supplied a kind, the collector can
+record that kind with the overflow diagnostic.
+
+The forwarding copy preserves event kind, timestamp, token counters and error kind. The worker
+collector still uses the original event for local storage and bus output with their existing caps,
+as well as usage, classification and retry. For duplicate failed results the first parsed failure
+provides the result diagnostic and kind when it is the terminal failure. A later token-bearing
+`Done` can replace the stored usage from an earlier `Done`, and error-event tokens take
+precedence on failure when present.
 
 The shared streaming adapters read stdout as the consumer polls; Shell alone merges two pumping tasks
 through `EventBuffer`. Grok and Antigravity accumulate complete final text; Pi retains transcript-related
@@ -598,9 +620,10 @@ Sources: [util.rs:181 @40a6dc7][src165] [grok.rs:240 @40a6dc7][src166]
 [collect.rs:91 @40a6dc7][src14] [collect.rs:286 @40a6dc7][src172]
 [collect.rs:343 @40a6dc7][src173].
 
-Thus an error-looking payload, `Done`, a zero OS exit, a succeeded run, and a task approved as done are
-five different observations. For example, Claude's `result` parser does not inspect `is_error` or
-`subtype` before constructing `Done`; it is not a semantic success validator.
+An error-looking payload, `Done`, a zero OS exit, a succeeded run and a task approved as done are
+five different observations. At the baseline, Claude's `result` parser constructed `Done` without
+inspecting `is_error` or `subtype`. Current Claude failure markers and retry behaviour are documented in
+[Claude reports a failed result](../RUNBOOK.md#claude-reports-a-failed-result).
 [util.rs:306 @40a6dc7][src174] [collect.rs:380 @40a6dc7][src117]
 
 ### Usage and pricing
@@ -619,8 +642,9 @@ not summed across every output event; missing usage stays `None`. The domain tot
 
 There is no normalized price/currency/cost field in `Run` or `TokenUsage`, and the finish path does not
 convert usage to money. A provider `cost` field may survive in event payload data, as in the OpenCode
-fixture, but that is not an r-orch billing ledger. Failed-run handling finishes with no token total,
-even if an earlier event carried usage. [orch-domain/src/run.rs:59 @40a6dc7][src74]
+fixture. At the baseline, failed-run handling finished with no token total even if an earlier event
+carried usage. See [buffering and large output](#buffering-and-large-output) for current Claude usage
+precedence. [orch-domain/src/run.rs:59 @40a6dc7][src74]
 [run_service.rs:141 @40a6dc7][src78] [collect.rs:579 @40a6dc7][src181]
 [opencode/session.jsonl:5 @40a6dc7][src182]
 
@@ -872,7 +896,8 @@ These are focused checks for changes to this boundary, rather than a request to 
 | Codex duplicated error plus `turn.failed` | One matching adjacent error observation | `codex/duplicate-error` fixture |
 | Pi `agent_end` with `willRetry`, then retry and settle | Do not finalize the first end; settle final pending completion | `pi/auto-retry` fixture |
 | OpenCode `step_finish: tool-calls`, then stop | No Done for intermediate step; Done for stop | `opencode/session` fixture |
-| Invalid JSON or overlong completed line | Text fallback, not an invented structured tool event | Invalid JSON: `claude/errors.jsonl`; overlong lines: `cap_line` and line-reader cap tests (the fixture has no overlong line) |
+| Invalid JSON or an overlong line cut by the shared reader | Text fallback for malformed JSON | `claude/errors.jsonl` (invalid JSON), `cap_line` and line-reader cap tests (shared reader) |
+| Claude frame over 1,048,576 raw bytes | Fixed overflow diagnostic after bounded owner cleanup, unless cancellation takes precedence | Line-reader, Claude adapter and collector tests |
 | Shell exit zero / nonzero / signal | Normal EOF / stream error / stream error, unless cancelled | `exit_failure` tests |
 | Producer fills Shell queue then consumer drains | Producer blocks for space; order retained | `EventBuffer` tests |
 | Effort unset vs valid vs invalid combination | No selector/probe vs one native selector vs pre-spawn rejection or legacy ignore | Effort dispatch matrix tests |

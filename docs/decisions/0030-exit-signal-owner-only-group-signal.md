@@ -77,6 +77,21 @@ workspace work), with the existing methods unchanged. This ADR and the matching 
    lease, the process group, the environment composition, the fakes and doubles, and every existing caller. Ordinary
    children (adapters, agent launches, diagnostics) keep their pid-keyed `kill` and are never signalled through
    this surface.
+
+   **Amendment (2026-12-13).** Claude's stdout frame-limit overflow stop in
+   [`adapters/util.rs`](../../crates/orch-infra/src/adapters/util.rs) is the first production request through
+   `ExitSignal::signal_group` for an ordinary child. This approval amends decision 5 only for that overflow stop.
+   The statements about production use in decision 6 and Consequences describe the original rollout.
+   The adapter asks the task that owns the unreaped child to send SIGTERM. It requests SIGKILL if the owner
+   reports that SIGTERM failed or if the 10-second grace expires after SIGTERM is delivered. There is no
+   pid-keyed fallback. The owner may use its own child handle for SIGKILL under decision 4.
+
+   Each owner reply and the final exit wait have a 5-second bound, for a total wait budget of up to 25 seconds.
+   A reaped or unowned response, or a timeout waiting for the SIGTERM reply, leads to a bounded wait for exit
+   evidence. The stop is confirmed only when the adapter observes an affirmed exit of the leader. Group
+   settlement still requires independent evidence under decision 7. Cancellation takes precedence over the
+   overflow when the stop finishes.
+
 6. **No production request yet.** Production does use the channel: every child that `SystemProcessManager` or
    `SnapshotEnvProcessManager` spawns (ordinary children and workspace tools alike, through the shared `spawn_with`) is
    created with `owned_channel` and reaped by `supervise`. What does not exist is a production caller of

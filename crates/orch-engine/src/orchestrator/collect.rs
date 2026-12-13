@@ -31,6 +31,10 @@ use crate::orchestrator::tick::epoch_ms_from_iso;
 #[cfg(test)]
 use crate::review_runner::{ReviewRunner, ReviewRunnerOptions, all_passed, format_report};
 
+mod tap_bound;
+#[cfg(test)]
+mod tap_bound_tests;
+
 /// Whether a string is a timestamp `Date.prototype.toISOString` would produce.
 ///
 /// Only the canonical form is accepted — so `2025-01-01T00:00:00Z` (no
@@ -104,6 +108,13 @@ struct ObservedUsage {
 }
 
 impl Collected {
+    /// The adapter the run was started with, as the usage seed named it.
+    /// `None` when the caller named none, which also leaves the event tap's
+    /// copy as the adapter produced it.
+    fn source_adapter(&self) -> Option<&'static str> {
+        self.usage.as_ref().map(|observed| observed.adapter)
+    }
+
     /// The usage a failed run keeps: an error event's own, else the terminal
     /// `done` event's.
     fn failure_usage(&self) -> Option<TokenUsage> {
@@ -375,7 +386,13 @@ impl Orchestrator {
                         .unwrap_or_else(|e| e.into_inner())
                         .clone();
                     if let Some(tap) = tap {
-                        tap.record(task_id, run_id, &event);
+                        // The tap keeps what it is given, so a Claude event is
+                        // bounded first. Everything below uses the full event.
+                        tap.record(
+                            task_id,
+                            run_id,
+                            &tap_bound::tap_copy(collected.source_adapter(), &event),
+                        );
                     }
                     // Before anything below reduces the event, and independent of
                     // `event.tokens`, which cannot tell unknown from zero.
