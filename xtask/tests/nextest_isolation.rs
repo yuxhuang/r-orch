@@ -287,6 +287,15 @@ const LEDGER: &[(&str, Verdict)] = &[
         ),
     ),
     (
+        WATCH_SHUTDOWN,
+        Verdict::Scoped(
+            "the detached supervisor checks only its launcher's child PID (parent, executable \
+             and private fixture markers), and reads its own thread's children for the \
+             empty-start check and to reap adopted descendants. The fsync preload reads only \
+             the fixture daemon's own descriptor to identify the held stage",
+        ),
+    ),
+    (
         "crates/orch-cli/tests/yaml_bomb.rs",
         Verdict::Scoped("samples /proc/<its own daemon's pid>/status at :138"),
     ),
@@ -594,6 +603,19 @@ fn hits(lines: &[String]) -> Vec<usize> {
         .collect()
 }
 
+const WATCH_SHUTDOWN: &str = "crates/orch-cli/tests/watch_shutdown.rs";
+
+// Pin the six observations this Scoped row covers so an added or changed
+// detector hit in the same fixture still requires review.
+const WATCH_SHUTDOWN_OBSERVATIONS: &[&str] = &[
+    r#"with open(f"/proc/{pid}/status", "rb") as status:"#,
+    r#"if not os.path.samefile(f"/proc/{pid}/exe", executable):"#,
+    r#"with open(f"/proc/{pid}/environ", "rb") as env:"#,
+    r#"with open("/proc/thread-self/children", "rb") as children:"#,
+    r#"with open("/proc/thread-self/children", "rb") as children:"#,
+    r#"snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);"#,
+];
+
 /// This Scoped row covers one observation, not every future read in the file.
 /// Pin the helper's executable shape (ignoring whitespace), so predicates left
 /// in a comment, bypassed by an early return, or changed from AND to OR cannot
@@ -856,6 +878,13 @@ fn every_isolation_pattern_is_classified_and_the_configuration_matches() {
             assert_retry_descriptor_scope(lines);
         }
         let found = hits(lines);
+        if path == WATCH_SHUTDOWN {
+            let observations: Vec<_> = found.iter().map(|&line| lines[line - 1].trim()).collect();
+            assert_eq!(
+                observations, WATCH_SHUTDOWN_OBSERVATIONS,
+                "{path}:{found:?}: only the six reviewed fixture-scoped observations are classified"
+            );
+        }
         if found.is_empty() {
             continue;
         }

@@ -6,6 +6,7 @@
 //! a client's behalf.
 
 use crate::DaemonError;
+use crate::gitignore::{GitignoreError, ensure_runtime_gitignore};
 use nix::libc;
 use orch_proto::discovery::{
     DISCOVERY_FILE, DaemonRecord, MAX_DISCOVERY_BYTES, MAX_SOCKET_PATH_BYTES,
@@ -17,8 +18,10 @@ use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-/// `.orchestry/run`: the daemon-owned private directory (socket, transfers).
+/// `.orchestry/run`: the daemon-owned private directory (socket, transfers, discovery stage).
 pub(crate) const RUN_DIR: &str = "run";
 pub(crate) const SOCKET_NAME: &str = "orch.sock";
 const STATE_DIR: &str = ".orchestry";
@@ -370,9 +373,150 @@ pub(crate) fn discovery_path(root: &Path) -> PathBuf {
     root.join(STATE_DIR).join(DISCOVERY_FILE)
 }
 
-/// Publish `daemon.json` atomically: a 0600 temp file created exclusively in
-/// `.orchestry/`, fsynced, then renamed over the old record.
-pub(crate) fn publish(root: &Path, record: &DaemonRecord) -> Result<PathBuf, DaemonError> {
+/// The lifecycle owns the stage name until it publishes or discards it.
+pub(crate) struct StagedRecord {
+    target: PathBuf,
+    temp: Option<PathBuf>,
+    file: Arc<File>,
+}
+
+impl StagedRecord {
+    /// Call under the project owner guard after preparing the private run
+    /// directory. Allocate `run/daemon.json.<pid>.<serial>.tmp` exclusively.
+    /// Try the next serial if the candidate name is occupied. Ownership
+    /// and mode cannot establish provenance, so leave every occupant
+    /// in place. Late workers hold only an open file, so a name can
+    /// never give them access to a successor's stage.
+    pub(crate) fn create(root: &Path) -> Result<Self, DaemonError> {
+        static NEXT_STAGE: AtomicU64 = AtomicU64::new(0);
+        Self::create_after_ignoring(root, ensure_runtime_gitignore, |root| {
+            Self::create_numbered(root, &NEXT_STAGE)
+        })
+    }
+
+    fn create_after_ignoring<Ensure, Allocate>(
+        root: &Path,
+        ensure_ignore: Ensure,
+        allocate: Allocate,
+    ) -> Result<Self, DaemonError>
+    where
+        Ensure: FnOnce(&Path) -> Result<usize, GitignoreError>,
+        Allocate: FnOnce(&Path) -> Result<Self, DaemonError>,
+    {
+        // Install the run/ rule before the stage name can be seen by Git.
+        // A refusal is a warning (R2), so startup can still publish.
+        if let Err(error) = ensure_ignore(root) {
+            tracing::warn!(op = error.op, code = ?error.code, "runtime .gitignore entries not ensured");
+        }
+        allocate(root)
+    }
+
+    fn create_numbered(root: &Path, next: &AtomicU64) -> Result<Self, DaemonError> {
+        let target = discovery_path(root);
+        let run_dir = root.join(STATE_DIR).join(RUN_DIR);
+        let failure =
+            |source| io_error(&format!("stage discovery in {}", run_dir.display()), source);
+        let (temp, file) = loop {
+            let serial = next.fetch_add(1, Ordering::Relaxed);
+            let temp = run_dir.join(format!(
+                "{DISCOVERY_FILE}.{}.{serial}.tmp",
+                std::process::id()
+            ));
+            // `O_EXCL` never follows a final symlink, opens no FIFO and
+            // creates nothing over an existing entry of any kind.
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&temp)
+            {
+                Ok(file) => break (temp, file),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(failure(error)),
+            }
+        };
+        Ok(Self {
+            target,
+            temp: Some(temp),
+            file: Arc::new(file),
+        })
+    }
+
+    pub(crate) fn writer(&self) -> Arc<File> {
+        Arc::clone(&self.file)
+    }
+
+    fn check_identity(&self, path: &Path) -> io::Result<()> {
+        let found = std::fs::symlink_metadata(path)?;
+        let owned = self.file.metadata()?;
+        if (found.dev(), found.ino()) != (owned.dev(), owned.ino()) {
+            return Err(io::Error::other("discovery stage was replaced"));
+        }
+        Ok(())
+    }
+
+    /// Atomically replace the visible record after its writer has synced it.
+    pub(crate) fn publish(self) -> Result<(), DaemonError> {
+        self.publish_with(|temp, target| std::fs::rename(temp, target))
+    }
+
+    fn publish_with(
+        mut self,
+        rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
+    ) -> Result<(), DaemonError> {
+        let temp = self.temp.as_ref().expect("unpublished discovery record");
+        self.check_identity(temp)
+            .and_then(|()| rename(temp, &self.target))
+            .map_err(|source| {
+                let mut context = format!("publish {}", self.target.display());
+                if source.raw_os_error() == Some(libc::EXDEV) {
+                    context
+                        .push_str(" (keep .orchestry/run and .orchestry on the same filesystem)");
+                }
+                io_error(&context, source)
+            })?;
+        self.temp = None;
+        Ok(())
+    }
+
+    /// Unlink before releasing the guard, even if write or sync is still
+    /// blocked. The worker can finish on its unlinked inode.
+    pub(crate) fn discard(mut self) -> Result<(), DaemonError> {
+        self.unlink()
+            .map_err(|source| io_error("discard discovery stage", source))
+    }
+
+    fn unlink(&mut self) -> io::Result<()> {
+        if let Some(temp) = self.temp.take() {
+            match self
+                .check_identity(&temp)
+                .and_then(|()| std::fs::remove_file(&temp))
+            {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(source) => return Err(source),
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for StagedRecord {
+    fn drop(&mut self) {
+        if let Err(error) = self.unlink() {
+            tracing::warn!(kind = ?error.kind(), "discovery stage cleanup failed");
+        }
+    }
+}
+
+/// The blocking worker encodes, writes and syncs through a descriptor. The
+/// lifecycle alone can publish or unlink the staged record's name.
+pub(crate) fn write_stage(
+    mut file: &File,
+    record: &DaemonRecord,
+    sync: impl FnOnce(&File) -> io::Result<()>,
+) -> Result<(), DaemonError> {
     let mut bytes = serde_json::to_vec_pretty(record)
         .map_err(|_| DaemonError::InvalidArguments("daemon.json could not be encoded".into()))?;
     bytes.push(b'\n');
@@ -382,27 +526,9 @@ pub(crate) fn publish(root: &Path, record: &DaemonRecord) -> Result<PathBuf, Dae
             bytes.len()
         )));
     }
-    let target = discovery_path(root);
-    let temp = root
-        .join(STATE_DIR)
-        .join(format!(".{DISCOVERY_FILE}.{}.tmp", std::process::id()));
-    let _ = std::fs::remove_file(&temp);
-    let write = || -> io::Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&temp)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        std::fs::rename(&temp, &target)
-    };
-    write().map_err(|source| {
-        let _ = std::fs::remove_file(&temp);
-        io_error(&format!("publish {}", target.display()), source)
-    })?;
-    Ok(target)
+    let failure = |source| io_error("write discovery stage", source);
+    file.write_all(&bytes).map_err(failure)?;
+    sync(file).map_err(failure)
 }
 
 /// Read `daemon.json` the way a client must (D4): no symlink, no blocking on
@@ -752,9 +878,23 @@ mod tests {
 
     #[test]
     fn discovery_record_is_private_atomic_and_removed_only_by_its_generation() {
-        let temp = tempfile::tempdir().unwrap();
-        std::fs::create_dir(temp.path().join(".orchestry")).unwrap();
-        let path = publish(temp.path(), &record(temp.path(), "i1")).unwrap();
+        let temp = state_dir();
+        let path = discovery_path(temp.path());
+        let staged = StagedRecord::create(temp.path()).unwrap();
+        let stage_path = staged.temp.clone().unwrap();
+        let run = temp.path().join(".orchestry/run");
+        assert_eq!(stage_path.parent(), Some(run.as_path()));
+        assert_eq!(std::fs::metadata(&run).unwrap().mode() & 0o777, 0o700);
+        assert_eq!(
+            std::fs::metadata(&stage_path).unwrap().mode() & 0o777,
+            0o600
+        );
+        write_stage(&staged.writer(), &record(temp.path(), "i1"), File::sync_all).unwrap();
+        let inode = std::fs::metadata(&stage_path).unwrap().ino();
+        assert!(!path.exists());
+        staged.publish().unwrap();
+        assert!(!stage_path.exists());
+        assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode);
         assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
         assert_eq!(
             read_record(temp.path()).unwrap().unwrap().instance.as_str(),
@@ -766,10 +906,594 @@ mod tests {
         assert!(!path.exists());
     }
 
-    #[test]
-    fn discovery_read_ignores_fifos_links_and_public_files() {
+    fn state_dir() -> tempfile::TempDir {
         let temp = tempfile::tempdir().unwrap();
         std::fs::create_dir(temp.path().join(".orchestry")).unwrap();
+        prepare_private_dir(&temp.path().join(".orchestry/run")).unwrap();
+        temp
+    }
+
+    #[test]
+    fn cross_device_publication_refuses_and_discards_only_its_stage() {
+        let temp = state_dir();
+        let root = temp.path();
+        let occupant = stage_at(root, 0);
+        std::fs::write(&occupant, b"unrelated").unwrap();
+        let occupant_inode = std::fs::metadata(&occupant).unwrap().ino();
+        let stage = StagedRecord::create_numbered(root, &AtomicU64::new(0)).unwrap();
+        let staged_path = stage_at(root, 1);
+        write_stage(&stage.writer(), &record(root, "i1"), File::sync_all).unwrap();
+        let error = stage
+            .publish_with(|from, to| {
+                assert_eq!(from, staged_path);
+                assert_eq!(to, root.join(".orchestry/daemon.json"));
+                assert!(from.exists());
+                Err(io::Error::from_raw_os_error(libc::EXDEV))
+            })
+            .unwrap_err();
+
+        assert!(
+            error.to_string().contains("on the same filesystem"),
+            "{error}"
+        );
+        assert!(matches!(
+            error,
+            DaemonError::Io { source, .. } if source.raw_os_error() == Some(libc::EXDEV)
+        ));
+        assert!(!discovery_path(root).exists());
+        assert!(!staged_path.exists());
+        assert_eq!(std::fs::read(&occupant).unwrap(), b"unrelated");
+        assert_eq!(std::fs::metadata(&occupant).unwrap().ino(), occupant_inode);
+    }
+
+    fn git(root: &Path, args: &[&str]) -> String {
+        let ignore = root.join(".orchestry/.gitignore");
+        // Git's blocking open of an ignore FIFO needs a writer before it can
+        // handle the empty input. Hold one only for Git, never for maintenance.
+        let _fifo_peer = std::fs::symlink_metadata(&ignore)
+            .is_ok_and(|meta| meta.file_type().is_fifo())
+            .then(|| {
+                OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&ignore)
+                    .unwrap()
+            });
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", root)
+            .env("TMPDIR", root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    #[derive(Clone, Default)]
+    struct IgnoreWarnings(Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl tracing::Subscriber for IgnoreWarnings {
+        fn enabled(&self, meta: &tracing::Metadata<'_>) -> bool {
+            *meta.level() == tracing::Level::WARN
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Fields(String);
+
+            impl tracing::field::Visit for Fields {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    use std::fmt::Write as _;
+                    write!(self.0, " {}={value:?}", field.name()).unwrap();
+                }
+            }
+
+            let mut fields = Fields(String::new());
+            event.record(&mut fields);
+            self.0.lock().unwrap().push(fields.0);
+        }
+    }
+
+    fn assert_stage_index(
+        setup: impl FnOnce(&Path),
+        ensure_ignore: impl FnOnce(&Path) -> Result<usize, GitignoreError>,
+        refusal: Option<&str>,
+    ) {
+        let temp = state_dir();
+        let root = temp.path();
+        git(root, &["init", "--quiet", "--template="]);
+        let state = root.join(".orchestry");
+        let control = state.join("config.yml");
+        std::fs::write(&control, "control: before\n").unwrap();
+        git(root, &["add", ".orchestry/config.yml"]);
+        std::fs::write(&control, "control: after\n").unwrap();
+        setup(&state.join(".gitignore"));
+
+        let warnings = IgnoreWarnings::default();
+        let stage = tracing::subscriber::with_default(warnings.clone(), || {
+            StagedRecord::create_after_ignoring(root, ensure_ignore, |root| {
+                let stage = StagedRecord::create_numbered(root, &AtomicU64::new(0)).unwrap();
+                let path = stage.temp.as_ref().unwrap();
+                let relative = path.strip_prefix(root).unwrap().to_str().unwrap();
+                assert_eq!(path.parent(), Some(state.join("run").as_path()));
+                assert_eq!(std::fs::metadata(path).unwrap().len(), 0);
+                let logged = warnings.0.lock().unwrap();
+                let ignored = git(
+                    root,
+                    &[
+                        "ls-files",
+                        "--others",
+                        "--ignored",
+                        "--exclude-standard",
+                        "--",
+                        relative,
+                    ],
+                );
+                if let Some(refusal) = refusal {
+                    assert_eq!(logged.len(), 1, "{logged:?}");
+                    assert!(logged[0].contains("runtime .gitignore entries not ensured"));
+                    assert!(logged[0].ends_with(refusal), "{logged:?}");
+                    assert!(ignored.is_empty(), "ignored before writing: {ignored}");
+                } else {
+                    assert!(logged.is_empty(), "{logged:?}");
+                    assert_eq!(ignored, format!("{relative}\n"), "ignore at creation");
+                }
+                eprintln!(
+                    "stage at creation: {relative}, ignored={}; warnings={logged:?}",
+                    !ignored.is_empty()
+                );
+                Ok(stage)
+            })
+        })
+        .unwrap();
+
+        let path = stage.temp.as_ref().unwrap().clone();
+        let relative = path.strip_prefix(root).unwrap().to_str().unwrap();
+        write_stage(&stage.writer(), &record(root, "i1"), File::sync_all).unwrap();
+        git(root, &["add", ".orchestry"]);
+        assert_eq!(
+            git(root, &["show", ":.orchestry/config.yml"]),
+            "control: after\n",
+            "the modified tracked control must be indexed"
+        );
+        let index_paths = || git(root, &["ls-files", "--", ".orchestry/run/"]);
+        let index = index_paths();
+        if refusal.is_some() {
+            assert_eq!(index, format!("{relative}\n"));
+            assert_eq!(
+                git(root, &["show", &format!(":{relative}")]).as_bytes(),
+                std::fs::read(&path).unwrap()
+            );
+        } else {
+            assert!(index.is_empty(), "indexed {index}");
+        }
+        stage.discard().unwrap();
+        assert!(!path.exists());
+        assert_eq!(index_paths(), index, "stage cleanup leaves the index alone");
+        assert_eq!(
+            warnings.0.lock().unwrap().len(),
+            usize::from(refusal.is_some())
+        );
+        eprintln!(
+            "git add indexed the modified config; stage index entries: {}",
+            index.lines().count()
+        );
+    }
+
+    #[test]
+    fn fresh_start_ignores_the_stage_at_creation() {
+        assert_stage_index(|_| {}, ensure_runtime_gitignore, None);
+    }
+
+    #[test]
+    fn legacy_upgrade_ignores_the_stage_at_creation() {
+        assert_stage_index(
+            |ignore| std::fs::write(ignore, "*.lock\n").unwrap(),
+            ensure_runtime_gitignore,
+            None,
+        );
+    }
+
+    #[test]
+    fn existing_run_rule_ignores_the_stage_at_creation() {
+        assert_stage_index(
+            |ignore| std::fs::write(ignore, "*.lock\nrun/\n").unwrap(),
+            ensure_runtime_gitignore,
+            None,
+        );
+    }
+
+    #[test]
+    fn ignore_symlink_warns_once_and_leaves_the_stage_indexable() {
+        assert_stage_index(
+            |ignore| {
+                let target = ignore.with_file_name("legacy-ignore");
+                std::fs::write(&target, "*.lock\n").unwrap();
+                std::os::unix::fs::symlink(target, ignore).unwrap();
+            },
+            ensure_runtime_gitignore,
+            Some(r#"op="open" code=Symlink"#),
+        );
+    }
+
+    #[test]
+    fn oversized_ignore_warns_once_and_leaves_the_stage_indexable() {
+        assert_stage_index(
+            |ignore| std::fs::write(ignore, vec![b'x'; 64 * 1024 + 1]).unwrap(),
+            ensure_runtime_gitignore,
+            Some(r#"op="read" code=TooLarge"#),
+        );
+    }
+
+    #[test]
+    fn ignore_fifo_warns_once_and_leaves_the_stage_indexable() {
+        assert_stage_index(
+            |ignore| {
+                nix::unistd::mkfifo(
+                    ignore,
+                    nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+                )
+                .unwrap()
+            },
+            ensure_runtime_gitignore,
+            Some(r#"op="stat" code=NotRegularFile"#),
+        );
+    }
+
+    #[test]
+    fn foreign_ignore_owner_warns_once_and_leaves_the_stage_indexable() {
+        use crate::gitignore::GitignoreErrorCode;
+
+        assert_stage_index(
+            |ignore| std::fs::write(ignore, "*.lock\n").unwrap(),
+            // Exercise the startup response without requiring a privileged chown.
+            |_| {
+                Err(GitignoreError {
+                    op: "stat",
+                    code: GitignoreErrorCode::ForeignOwner,
+                })
+            },
+            Some(r#"op="stat" code=ForeignOwner"#),
+        );
+    }
+
+    #[test]
+    fn ignore_io_error_warns_once_and_leaves_the_stage_indexable() {
+        assert_stage_index(
+            |ignore| std::fs::create_dir(ignore).unwrap(),
+            ensure_runtime_gitignore,
+            Some(r#"op="open" code=Io(EISDIR)"#),
+        );
+    }
+
+    fn stage_at(root: &Path, serial: u64) -> PathBuf {
+        root.join(".orchestry/run").join(format!(
+            "{DISCOVERY_FILE}.{}.{serial}.tmp",
+            std::process::id()
+        ))
+    }
+
+    fn run_entries(root: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(root.join(".orchestry/run"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Entries the daemon did not create, one per kind a collision can meet.
+    /// Each is small, owned by the euid and private where it is a file, which
+    /// is exactly what the earlier reclaim rule took for daemon residue.
+    struct Occupants {
+        root: PathBuf,
+        file: (PathBuf, u64),
+        public: (PathBuf, u64),
+        linked: (PathBuf, u64),
+        link: PathBuf,
+        symlink: PathBuf,
+        outside: PathBuf,
+        dir: PathBuf,
+        fifo: PathBuf,
+    }
+
+    impl Occupants {
+        /// Plant occupants at serials 0..=6 of this process's stage names.
+        fn plant(root: &Path) -> Self {
+            let put = |serial: u64, mode: u32, bytes: &[u8]| {
+                let path = stage_at(root, serial);
+                let mut file = OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .mode(mode)
+                    .open(&path)
+                    .unwrap();
+                file.write_all(bytes).unwrap();
+                let ino = file.metadata().unwrap().ino();
+                (path, ino)
+            };
+            let file = put(0, 0o600, b"uncommitted notes, not a daemon record\n");
+            let public = put(1, 0o644, b"world readable bytes");
+            let linked = put(2, 0o600, b"a second name exists");
+            let link = root.join(".orchestry/run/elsewhere");
+            std::fs::hard_link(&linked.0, &link).unwrap();
+            let outside = root.join("outside");
+            std::fs::write(&outside, b"target of a link").unwrap();
+            let symlink = stage_at(root, 3);
+            std::os::unix::fs::symlink(&outside, &symlink).unwrap();
+            let dir = stage_at(root, 4);
+            std::fs::create_dir(&dir).unwrap();
+            let fifo = stage_at(root, 5);
+            nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+            // A dangling link is also an occupant.
+            std::os::unix::fs::symlink(root.join("nowhere"), stage_at(root, 6)).unwrap();
+            Self {
+                root: root.to_path_buf(),
+                file,
+                public,
+                linked,
+                link,
+                symlink,
+                outside,
+                dir,
+                fifo,
+            }
+        }
+
+        /// Serial 7 is the first free name.
+        const FIRST_FREE: u64 = 7;
+
+        fn assert_untouched(&self) {
+            for (path, ino) in [&self.file, &self.public, &self.linked] {
+                let meta = std::fs::symlink_metadata(path).unwrap();
+                assert!(meta.is_file(), "{} changed kind", path.display());
+                assert_eq!(meta.ino(), *ino, "{} was replaced", path.display());
+            }
+            assert_eq!(
+                std::fs::read(&self.file.0).unwrap(),
+                b"uncommitted notes, not a daemon record\n"
+            );
+            assert_eq!(
+                std::fs::read(&self.public.0).unwrap(),
+                b"world readable bytes"
+            );
+            assert_eq!(
+                std::fs::read(&self.linked.0).unwrap(),
+                b"a second name exists"
+            );
+            assert_eq!(std::fs::read(&self.link).unwrap(), b"a second name exists");
+            assert_eq!(
+                std::fs::symlink_metadata(&self.linked.0).unwrap().nlink(),
+                2
+            );
+            assert_eq!(std::fs::read_link(&self.symlink).unwrap(), self.outside);
+            assert_eq!(std::fs::read(&self.outside).unwrap(), b"target of a link");
+            assert!(std::fs::symlink_metadata(&self.dir).unwrap().is_dir());
+            assert!(
+                std::fs::symlink_metadata(&self.fifo)
+                    .unwrap()
+                    .file_type()
+                    .is_fifo()
+            );
+            assert!(std::fs::read_link(stage_at(&self.root, 6)).is_ok());
+        }
+    }
+
+    #[test]
+    fn pre_existing_entries_at_stage_names_survive_creation_publication_and_cleanup() {
+        for outcome in ["publish", "discard", "drop"] {
+            let temp = state_dir();
+            let occupants = Occupants::plant(temp.path());
+            let next = AtomicU64::new(0);
+            let stage = StagedRecord::create_numbered(temp.path(), &next).unwrap();
+            let expected = stage_at(temp.path(), Occupants::FIRST_FREE);
+            assert_eq!(stage.temp.as_deref(), Some(expected.as_path()), "{outcome}");
+            occupants.assert_untouched();
+            write_stage(&stage.writer(), &record(temp.path(), "i1"), File::sync_all).unwrap();
+            occupants.assert_untouched();
+            match outcome {
+                "publish" => {
+                    stage.publish().unwrap();
+                    assert!(read_record(temp.path()).unwrap().is_some());
+                }
+                "discard" => stage.discard().unwrap(),
+                _ => drop(stage),
+            }
+            occupants.assert_untouched();
+            assert!(!expected.exists(), "{outcome}: the stage name was left");
+            assert_eq!(
+                run_entries(temp.path()).len(),
+                8,
+                "{outcome}: {:?}",
+                run_entries(temp.path())
+            );
+        }
+    }
+
+    #[test]
+    fn startup_succeeds_beside_a_private_small_file_at_the_first_candidate_name() {
+        // The shape the previous reclaim rule deleted: user-owned, 0600, one
+        // link, far below the record bound.
+        let temp = state_dir();
+        let slot = stage_at(temp.path(), 0);
+        std::fs::write(&slot, b"unrelated").unwrap();
+        std::fs::set_permissions(&slot, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let ino = std::fs::metadata(&slot).unwrap().ino();
+        let next = AtomicU64::new(0);
+        let stage = StagedRecord::create_numbered(temp.path(), &next).unwrap();
+        stage.discard().unwrap();
+        assert_eq!(std::fs::read(&slot).unwrap(), b"unrelated");
+        assert_eq!(std::fs::metadata(&slot).unwrap().ino(), ino);
+    }
+
+    #[test]
+    fn crash_residue_is_kept_and_never_blocks_the_next_start() {
+        // A predecessor that died mid-write leaves a partial record under a
+        // name of the same shape. Residue cannot be told from an occupant, so
+        // the next start leaves it and takes the next serial.
+        let temp = state_dir();
+        let residue = stage_at(temp.path(), 0);
+        std::fs::write(&residue, b"{\"schema\": 1, \"project_root\": \"/par").unwrap();
+        let dead = temp
+            .path()
+            .join(".orchestry/run/daemon.json.999999999.0.tmp");
+        std::fs::write(&dead, b"{\"schema\"").unwrap();
+        for _ in 0..2 {
+            let next = AtomicU64::new(0);
+            let stage = StagedRecord::create_numbered(temp.path(), &next).unwrap();
+            write_stage(&stage.writer(), &record(temp.path(), "i1"), File::sync_all).unwrap();
+            stage.publish().unwrap();
+            assert_eq!(
+                std::fs::read(&residue).unwrap(),
+                b"{\"schema\": 1, \"project_root\": \"/par"
+            );
+            assert_eq!(std::fs::read(&dead).unwrap(), b"{\"schema\"");
+        }
+        assert_eq!(
+            read_record(temp.path()).unwrap().unwrap().instance.as_str(),
+            "i1"
+        );
+    }
+
+    #[test]
+    fn simultaneous_starts_with_the_same_process_id_take_distinct_names() {
+        // Two allocators that both begin at serial 0 model a process id that
+        // was reused, or a hostile racer: exclusive create arbitrates.
+        let temp = state_dir();
+        let root = temp.path().to_path_buf();
+        let gate = Arc::new(std::sync::Barrier::new(8));
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                let (root, gate) = (root.clone(), Arc::clone(&gate));
+                std::thread::spawn(move || {
+                    let next = AtomicU64::new(0);
+                    gate.wait();
+                    StagedRecord::create_numbered(&root, &next).unwrap()
+                })
+            })
+            .collect();
+        let stages: Vec<_> = workers.into_iter().map(|w| w.join().unwrap()).collect();
+        let mut names: Vec<_> = stages.iter().map(|s| s.temp.clone().unwrap()).collect();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), 8);
+        drop(stages);
+        assert!(run_entries(temp.path()).is_empty());
+    }
+
+    #[test]
+    fn an_interrupted_write_leaves_unrelated_bytes_and_a_reused_name_to_the_successor() {
+        let temp = state_dir();
+        let occupants = Occupants::plant(temp.path());
+        let next = AtomicU64::new(0);
+        let stage = StagedRecord::create_numbered(temp.path(), &next).unwrap();
+        let name = stage.temp.clone().unwrap();
+        let writer = stage.writer();
+        let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let record = record(temp.path(), "retired");
+        let worker = std::thread::spawn(move || {
+            write_stage(&writer, &record, |file| {
+                held_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                file.sync_all()
+            })
+        });
+        // The worker is blocked inside the sync with its bytes already
+        // written; the lifecycle discards while it is still blocked.
+        held_rx.recv().unwrap();
+        assert!(std::fs::metadata(&name).unwrap().len() > 0);
+        stage.discard().unwrap();
+        assert!(!name.exists());
+        occupants.assert_untouched();
+
+        // A successor that takes the same serial gets the freed name.
+        let again = AtomicU64::new(Occupants::FIRST_FREE);
+        let successor = StagedRecord::create_numbered(temp.path(), &again).unwrap();
+        assert_eq!(successor.temp.as_deref(), Some(name.as_path()));
+        write_stage(
+            &successor.writer(),
+            &self::record(temp.path(), "successor"),
+            File::sync_all,
+        )
+        .unwrap();
+        release_tx.send(()).unwrap();
+        worker.join().unwrap().unwrap();
+        successor.publish().unwrap();
+        assert_eq!(
+            read_record(temp.path()).unwrap().unwrap().instance.as_str(),
+            "successor"
+        );
+        occupants.assert_untouched();
+    }
+
+    #[test]
+    fn disposal_removes_only_its_own_name_and_never_a_replacement() {
+        let temp = state_dir();
+        // A second name for the stage (what a concurrent copy or link leaves)
+        // does not stop the daemon removing its own name, and the bytes stay.
+        let next = AtomicU64::new(0);
+        let stage = StagedRecord::create_numbered(temp.path(), &next).unwrap();
+        let name = stage.temp.clone().unwrap();
+        write_stage(&stage.writer(), &record(temp.path(), "i1"), File::sync_all).unwrap();
+        let extra = temp.path().join(".orchestry/collected");
+        std::fs::hard_link(&name, &extra).unwrap();
+        stage.discard().unwrap();
+        assert!(!name.exists());
+        assert!(DaemonRecord::decode(&std::fs::read(&extra).unwrap()).is_ok());
+
+        // A different file moved onto the name is not the daemon's: neither
+        // cleanup nor publication touches it.
+        for publish in [false, true] {
+            let stage = StagedRecord::create_numbered(temp.path(), &next).unwrap();
+            let name = stage.temp.clone().unwrap();
+            let imposter = temp.path().join("imposter");
+            std::fs::write(&imposter, b"someone else's file").unwrap();
+            std::fs::rename(&imposter, &name).unwrap();
+            let outcome = if publish {
+                stage.publish()
+            } else {
+                stage.discard()
+            };
+            assert!(outcome.is_err(), "publish={publish}");
+            assert_eq!(std::fs::read(&name).unwrap(), b"someone else's file");
+            assert!(!discovery_path(temp.path()).exists(), "publish={publish}");
+            std::fs::remove_file(&name).unwrap();
+        }
+
+        // Dropping a stage whose name was replaced also leaves the occupant.
+        let stage = StagedRecord::create_numbered(temp.path(), &next).unwrap();
+        let name = stage.temp.clone().unwrap();
+        std::fs::remove_file(&name).unwrap();
+        std::fs::write(&name, b"successor bytes").unwrap();
+        drop(stage);
+        assert_eq!(std::fs::read(&name).unwrap(), b"successor bytes");
+    }
+
+    #[test]
+    fn discovery_read_ignores_fifos_links_and_public_files() {
+        let temp = state_dir();
         let path = discovery_path(temp.path());
         nix::unistd::mkfifo(&path, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
         assert!(
@@ -778,7 +1502,9 @@ mod tests {
         );
         std::fs::remove_file(&path).unwrap();
 
-        publish(temp.path(), &record(temp.path(), "i1")).unwrap();
+        let staged = StagedRecord::create(temp.path()).unwrap();
+        write_stage(&staged.writer(), &record(temp.path(), "i1"), File::sync_all).unwrap();
+        staged.publish().unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(read_record(temp.path()).unwrap().is_none());
     }

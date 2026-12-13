@@ -74,9 +74,30 @@ procedures.
 | Turn dispatch on or off | `orch daemon dispatch on` / `off` | Off does not stop running agents |
 | Stop it | `orch daemon stop` | Returns once the daemon has confirmed its cleanup and released the project, by exiting or by releasing its ownership lock (at most 30 s); it stops the local agents (the usual 10 s grace) and records their runs `cancelled`; remote runs are not cancelled. If it cannot confirm that an agent stopped, it exits 1 with `daemon shutdown cleanup failed; recovery evidence was retained` |
 
-`Ctrl+C`, SIGTERM and SIGHUP (closing the terminal or tmux pane of a foreground daemon) stop it cleanly, like
-`orch daemon stop`. A detached daemon survives closing its terminal or pane; it does not survive a reboot, and orch
-supplies no launchd job, watchdog or restart.
+`Ctrl+C`, SIGTERM and SIGHUP (closing the terminal or tmux pane of a foreground daemon) request a clean stop.
+During startup, the daemon can stop waiting for a stalled configuration read or discovery record write and sync.
+If recovery is already running, the daemon keeps the project lock and lets recovery finish before acting on the
+stop. After staging discovery, it checks for a pending stop immediately
+before activation. A signal observed by that check skips discovery publication, client and inbound peer admission,
+dispatch and the `listening` line. The foreground daemon exits 0 after clean shutdown. A detached launcher
+reports a failed start when its child exits before readiness.
+
+After the activation check, the daemon publishes the record and can serve clients before it prints `listening`.
+Signals observed after that check use the normal shutdown path. On a clean stop, the daemon removes its PID lock
+and releases the advisory owner guard. The stable `.orchestry/.daemon-owner.lock` file stays in place.
+
+Discovery is staged in `.orchestry/run/` and atomically renamed to `.orchestry/daemon.json`. If those directories
+are on different filesystems, startup fails without publishing a new record. Keep `.orchestry/run/` and
+`.orchestry/` on the same filesystem.
+
+After the daemon lifecycle returns, the CLI waits up to two seconds for abandoned runtime work. Startup recovery
+can take longer. If recovery is stuck and you need to force termination, verify the daemon PID and project as
+described in [After a daemon crash or `kill -9`](#after-a-daemon-crash-or-kill--9) before sending SIGKILL. Process
+exit can be delayed while the kernel is blocked on I/O. After the process exits, the next start can reclaim the
+stale PID lock once it acquires the owner guard and confirms the recorded PID is dead.
+
+A detached daemon survives closing its terminal or pane. It does not survive a reboot, and orch supplies no
+launchd job, watchdog or restart.
 
 To see which orch processes run, `pgrep -fl orch` lists the daemon (`orch daemon start`, `orch serve` or
 `orch run --watch`) and its clients (`orch mcp`, `orch tui`, `orch web`) separately. On Linux use `pgrep -af orch`:
