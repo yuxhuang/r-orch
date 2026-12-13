@@ -260,7 +260,7 @@ where
     Ok(LifecycleOutcome::Released(Box::new(started)))
 }
 
-fn dispatcher(caller: &Caller) -> orch_core::store::Result<()> {
+pub(super) fn dispatcher(caller: &Caller) -> orch_core::store::Result<()> {
     match caller.principal {
         Principal::Owner { .. } => Ok(()),
         // A task's authenticated lease is never dispatcher reservation authority.
@@ -823,14 +823,7 @@ fn reserve_start(
     // The daemon's worker bound is a resource limit. The owner's optional
     // project cap is separate and is read again on this claim's writer.
     let run_cap = if runtime_policy {
-        match unit.get(EntityKind::Config, "run_cap")? {
-            Some(Record {
-                entity: Entity::Config(entry),
-                ..
-            }) => serde_json::from_str::<Option<usize>>(&entry.value)
-                .map_err(|_| StoreError::Unrepresentable)?,
-            _ => None,
-        }
+        project_run_cap(unit)?
     } else {
         request.run_cap
     };
@@ -873,9 +866,21 @@ fn reserve_start(
     ))))
 }
 
+/// The owner's optional project run cap, read on the claiming writer.
+pub(super) fn project_run_cap(unit: &dyn UnitOfWork) -> orch_core::store::Result<Option<usize>> {
+    match unit.get(EntityKind::Config, "run_cap")? {
+        Some(Record {
+            entity: Entity::Config(entry),
+            ..
+        }) => serde_json::from_str::<Option<usize>>(&entry.value)
+            .map_err(|_| StoreError::Unrepresentable),
+        _ => Ok(None),
+    }
+}
+
 // Selection is advisory; dependency, goal and competing scope can change
 // without changing the selected Task or Agent revision.
-fn dispatch_policy(
+pub(super) fn dispatch_policy(
     unit: &dyn UnitOfWork,
     task: &orch_domain::Task,
 ) -> orch_core::store::Result<bool> {

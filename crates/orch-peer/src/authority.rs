@@ -21,6 +21,14 @@ struct Original {
 }
 type ObservationReply = Result<Option<Arc<RemoteOutcome>>>;
 
+/// The worker instance a reservation was made for, captured before it commits.
+/// A `selected` pin was made against the instance the dispatch was selected
+/// under; a legacy pin took whichever instance held the link.
+struct Pin {
+    controller: String,
+    worker: String,
+    selected: bool,
+}
 struct Pending {
     binding: ExecutionIdentity,
     nonce: String,
@@ -45,6 +53,7 @@ pub(crate) struct Authority {
     generations: BTreeMap<String, u64>,
     links: BTreeMap<String, Live>,
     originals: BTreeMap<(String, String), Original>,
+    pins: BTreeMap<(String, String), Pin>,
 }
 fn unavailable() -> Error {
     Error::other("Peer execution authority unavailable: missing current negotiated custody")
@@ -63,6 +72,7 @@ impl Authority {
             self.disconnect(&alias);
         }
         self.generations.clear();
+        self.pins.clear();
         self.issuer = None;
     }
     pub(crate) fn offered(&self) -> Option<u32> {
@@ -191,7 +201,9 @@ impl Authority {
     pub(crate) fn tracked(&self, alias: &str, key: &str) -> bool {
         self.originals.contains_key(&(alias.into(), key.into()))
     }
-    pub(crate) fn original_submit(&mut self, alias: &str, key: &str) -> Result<()> {
+    /// Capture the worker instance on the ready link before the reservation
+    /// commits, so the committed reservation can only ever be submitted to it.
+    pub(crate) fn pin_original(&mut self, alias: &str, key: &str) -> Result<()> {
         let link = self
             .links
             .get(alias)
@@ -203,11 +215,83 @@ impl Authority {
                 "Original peer submission already attempted or rehydrated",
             ));
         }
+        if self.pins.get(&id).is_some_and(|pin| pin.selected) {
+            return Err(Error::other(
+                "Original peer reservation is already pinned to its selected worker",
+            ));
+        }
+        self.pins.insert(
+            id,
+            Pin {
+                controller: link.controller.clone(),
+                worker: link.worker.clone(),
+                selected: false,
+            },
+        );
+        Ok(())
+    }
+    /// Capture the ready link for the key only if it holds `worker`, the
+    /// instance the dispatch was selected under, so that selection and pin are
+    /// one atomic comparison. A refusal stores nothing: no pin, no tombstone.
+    /// A selected pin is single-assignment and is never replaced.
+    pub(crate) fn pin_selected(&mut self, alias: &str, key: &str, worker: &str) -> Result<()> {
+        let link = self
+            .links
+            .get(alias)
+            .filter(|l| l.ready)
+            .ok_or_else(unavailable)?;
+        let id = (alias.into(), key.into());
+        if self.originals.contains_key(&id) || self.pins.contains_key(&id) {
+            return Err(Error::other(
+                "Original peer submission already attempted, rehydrated or pinned",
+            ));
+        }
+        if link.worker != worker {
+            return Err(Error::other(
+                "Peer worker instance differs from the one selected for this dispatch",
+            ));
+        }
+        self.pins.insert(
+            id,
+            Pin {
+                controller: link.controller.clone(),
+                worker: link.worker.clone(),
+                selected: true,
+            },
+        );
+        Ok(())
+    }
+    /// Consume the pin. A link that is not ready is a transient refusal that
+    /// keeps the pin; a different controller or worker instance than the one
+    /// the reservation was committed for is permanent, so the pin is dropped
+    /// and the committed reservation stays held, never submitted.
+    pub(crate) fn original_submit(&mut self, alias: &str, key: &str) -> Result<()> {
+        let id: (String, String) = (alias.into(), key.into());
+        if self.originals.contains_key(&id) {
+            return Err(Error::other(
+                "Original peer submission already attempted or rehydrated",
+            ));
+        }
+        let pin = self.pins.get(&id).ok_or_else(unavailable)?;
+        let link = self
+            .links
+            .get(alias)
+            .filter(|l| l.ready)
+            .ok_or_else(unavailable)?;
+        if link.controller != pin.controller || link.worker != pin.worker {
+            self.pins.remove(&id);
+            return Err(Error::other(
+                "Peer link was replaced after the original reservation committed",
+            ));
+        }
+        let Pin {
+            controller, worker, ..
+        } = self.pins.remove(&id).ok_or_else(unavailable)?;
         self.originals.insert(
             id,
             Original {
-                controller: link.controller.clone(),
-                worker: link.worker.clone(),
+                controller,
+                worker,
                 binding: None,
                 captured: true,
             },
@@ -484,6 +568,7 @@ mod tests {
         state.install(Box::new(Issuer(confirmed.clone()))).unwrap();
         state.connect("w1", "controller", "worker", true).unwrap();
         state.ready("w1");
+        state.pin_original("w1", "key").unwrap();
         state.original_submit("w1", "key").unwrap();
         state
             .submitted(
@@ -615,6 +700,7 @@ mod tests {
         let (mut state, request, _) = fixture();
         for n in 0..1024 {
             let key = format!("key-{n}");
+            state.pin_original("w1", &key).unwrap();
             state.original_submit("w1", &key).unwrap();
             state
                 .submitted(
@@ -660,6 +746,118 @@ mod tests {
         assert!(restarted.original_submit("w1", "key").is_err());
         request.action = PeerAction::Reserve;
         assert!(restarted.request(request, "n".repeat(32), 0).is_err());
+    }
+    #[test]
+    fn a_pin_binds_one_original_submit_to_the_worker_instance_it_captured() {
+        let mut state = Authority::default();
+        state
+            .install(Box::new(Issuer(Arc::new(AtomicUsize::new(0)))))
+            .unwrap();
+        // No pin, no Submit; a pin needs a ready link.
+        assert!(state.original_submit("w1", "k").is_err());
+        assert!(state.pin_original("w1", "k").is_err());
+        state.connect("w1", "controller", "worker", true).unwrap();
+        assert!(state.pin_original("w1", "k").is_err(), "link not ready");
+        state.ready("w1");
+        assert!(state.original_submit("w1", "k").is_err(), "unpinned");
+        for (controller, worker) in [("controller", "other"), ("other", "worker")] {
+            state.pin_original("w1", "k").unwrap();
+            state.connect("w1", controller, worker, true).unwrap();
+            state.ready("w1");
+            assert!(state.original_submit("w1", "k").is_err());
+            // Permanent: the failed Submit consumed the pin.
+            state.connect("w1", "controller", "worker", true).unwrap();
+            state.ready("w1");
+            assert!(state.original_submit("w1", "k").is_err());
+            assert!(!state.tracked("w1", "k"));
+        }
+        // A transient absence keeps the pin; the same worker may return.
+        state.pin_original("w1", "k").unwrap();
+        state.disconnect("w1");
+        assert!(state.original_submit("w1", "k").is_err());
+        state.connect("w1", "controller", "worker", true).unwrap();
+        state.ready("w1");
+        state.original_submit("w1", "k").unwrap();
+        assert!(state.tracked("w1", "k"));
+        // One pin, one Submit; stop forgets pins.
+        assert!(state.original_submit("w1", "k").is_err());
+        assert!(state.pin_original("w1", "k").is_err());
+        state.pin_original("w1", "j").unwrap();
+        state.stop();
+        assert!(state.pins.is_empty());
+    }
+    fn selected_state(worker: &str) -> Authority {
+        let mut state = Authority::default();
+        state
+            .install(Box::new(Issuer(Arc::new(AtomicUsize::new(0)))))
+            .unwrap();
+        state.connect("w1", "controller", worker, true).unwrap();
+        state.ready("w1");
+        state
+    }
+    #[test]
+    fn a_selected_pin_refuses_a_different_instance_and_stores_nothing() {
+        let mut state = selected_state("worker-b");
+        assert!(state.pin_selected("w1", "k", "worker-a").is_err());
+        assert!(state.pins.is_empty());
+        assert!(state.original_submit("w1", "k").is_err());
+        assert!(!state.tracked("w1", "k"));
+        // No ready link at all refuses too, whatever instance is asked for.
+        assert!(state.pin_selected("w2", "k", "worker-b").is_err());
+        state.connect("w1", "controller", "worker-a", true).unwrap();
+        assert!(
+            state.pin_selected("w1", "k", "worker-a").is_err(),
+            "not ready"
+        );
+        state.ready("w1");
+        state.pin_selected("w1", "k", "worker-a").unwrap();
+        assert_eq!(state.pins.len(), 1);
+        state.original_submit("w1", "k").unwrap();
+        assert!(state.tracked("w1", "k"));
+    }
+    #[test]
+    fn the_same_instance_reconnecting_keeps_a_selected_pin_valid() {
+        let mut state = selected_state("worker-a");
+        state.pin_selected("w1", "k", "worker-a").unwrap();
+        state.connect("w1", "controller", "worker-a", true).unwrap();
+        state.ready("w1");
+        state.original_submit("w1", "k").unwrap();
+        assert!(state.tracked("w1", "k"));
+    }
+    #[test]
+    fn a_replacement_after_a_selected_pin_drops_it_and_never_submits() {
+        let mut state = selected_state("worker-a");
+        state.pin_selected("w1", "k", "worker-a").unwrap();
+        state.connect("w1", "controller", "worker-b", true).unwrap();
+        state.ready("w1");
+        assert!(state.original_submit("w1", "k").is_err());
+        assert!(state.pins.is_empty());
+        assert!(!state.tracked("w1", "k"));
+    }
+    #[test]
+    fn a_legacy_pin_cannot_overwrite_a_selected_pin_but_still_overwrites_its_own() {
+        let mut state = selected_state("worker-a");
+        state.pin_selected("w1", "k", "worker-a").unwrap();
+        state.connect("w1", "controller", "worker-b", true).unwrap();
+        state.ready("w1");
+        assert!(state.pin_original("w1", "k").is_err());
+        assert_eq!(state.pins[&("w1".into(), "k".into())].worker, "worker-a");
+        // Legacy retry loops re-pin one key until their Submit succeeds.
+        state.pin_original("w1", "legacy").unwrap();
+        state.pin_original("w1", "legacy").unwrap();
+        state.original_submit("w1", "legacy").unwrap();
+    }
+    #[test]
+    fn a_selected_pin_is_single_assignment_and_refuses_an_attempted_key() {
+        let mut state = selected_state("worker-a");
+        state.pin_selected("w1", "k", "worker-a").unwrap();
+        assert!(state.pin_selected("w1", "k", "worker-a").is_err());
+        assert_eq!(state.pins.len(), 1);
+        state.original_submit("w1", "k").unwrap();
+        assert!(state.pin_selected("w1", "k", "worker-a").is_err());
+        // A legacy pin on the key refuses a later selected pin as well.
+        state.pin_original("w1", "j").unwrap();
+        assert!(state.pin_selected("w1", "j", "worker-a").is_err());
     }
     #[tokio::test]
     async fn prior_socket_response_and_drop_cannot_confirm_or_revoke_current_link() {

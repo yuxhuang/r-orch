@@ -16,13 +16,13 @@ use orch_core::{
         RemoteRunEvent, RemoteSubmit,
     },
     store::{
-        Caller, Lane, Storage, StorageExt, StoreError,
+        Caller, Lane, Record, Storage, StorageExt, StoreError, UnitOfWork,
         leases::{Lease, restart::*},
     },
 };
 use orch_domain::{RunStatus, SchedulingConfig, TaskStatus};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
 };
 use tokio::{sync::oneshot, task::JoinSet};
@@ -42,6 +42,15 @@ pub(crate) enum Error {
     Association,
     #[error("native peer outcome is not settled")]
     Unknown,
+    /// The elapsed observation stopped at the claim's sample: a stop, not a
+    /// replaced or missing session. Nothing was pinned, written or sent.
+    #[error("elapsed observation stopped")]
+    ElapsedStopped,
+    /// The claim committed and the original Submit was not enqueued. The
+    /// reservation stays held for recovery; nothing is resent and nothing
+    /// is reclaimed or settled on the strength of this.
+    #[error("committed original Submit was not enqueued: {reason}")]
+    Unsent { lease: Box<Lease>, reason: String },
 }
 #[derive(Debug)]
 pub(crate) enum Phase {
@@ -51,7 +60,44 @@ pub(crate) enum Phase {
     CancellationPending,
     Settled,
     AlreadyClosed,
+    /// A remote claim's one claims transaction decided; see [`Claimed`].
+    Claimed(Claimed),
 }
+/// The record of a committed remote claim: the task and Run it moved, the
+/// fenced lease, and the original reservation bound to that lease.
+#[derive(Debug)]
+pub(crate) struct Created {
+    pub task: Record,
+    pub run: Record,
+    pub lease: Lease,
+    pub reservation: PeerReservation,
+}
+/// What a remote claim's claims transaction decided. Only [`Self::Created`]
+/// (a known commit that created the original reservation) permits the one
+/// Submit; every other answer sends nothing and left no claim behind.
+#[derive(Debug)]
+pub(crate) enum Claimed {
+    Created(Box<Created>),
+    Replay(Option<String>),
+    Refused(crate::orchestrator::claim_v2::Refusal),
+    AtCapacity,
+    Exhausted(Record),
+    KeyConflict,
+    /// The live link refused to be pinned. This precedes any commit, so no
+    /// lease or reservation exists for the key; it is a decision, not a fault.
+    LinkRefused(String),
+    /// The native transport refused to carry this request (its encoded Submit
+    /// cannot fit one frame, or it does not answer). Asked before the pin and
+    /// the claims transaction, so no pin, queue entry or durable row exists.
+    Unsendable(String),
+}
+/// The claim's whole durable body, run in one claims transaction with the
+/// session that issued this runtime's reservations. It must create the
+/// original reservation itself, in the same unit, whenever it returns
+/// [`Claimed::Created`].
+pub(crate) type ClaimBody = Box<
+    dyn FnOnce(&mut dyn UnitOfWork, &RestartSession) -> orch_core::store::Result<Claimed> + Send,
+>;
 pub(crate) struct Job(oneshot::Receiver<Arc<Result<Phase>>>);
 impl Job {
     pub(crate) async fn wait(self) -> Result<Arc<Result<Phase>>> {
@@ -85,6 +131,8 @@ pub(crate) struct PeerRuns {
     discovery: Mutex<Option<Vec<PeerDiscovery>>>,
     prepare_gate: tokio::sync::Mutex<()>,
     attempted: Mutex<BTreeMap<(String, String), PeerReservation>>,
+    /// Keys admitted to a claim whose reservation is not yet known.
+    claiming: Mutex<BTreeSet<(String, String)>>,
     streams: Mutex<BTreeMap<(String, String), RetainedStream>>,
     work: Mutex<Work>,
     shutdown_gate: tokio::sync::Mutex<()>,
@@ -111,6 +159,7 @@ impl PeerRuns {
             discovery: Mutex::new(None),
             prepare_gate: tokio::sync::Mutex::new(()),
             attempted: Mutex::new(BTreeMap::new()),
+            claiming: Mutex::new(BTreeSet::new()),
             streams: Mutex::new(BTreeMap::new()),
             shutdown_gate: tokio::sync::Mutex::new(()),
             work: Mutex::new(Work {
@@ -283,6 +332,12 @@ impl PeerRuns {
                     return Ok(Phase::Existing);
                 }
                 owner.authority.sample()?;
+                // Capture the worker on the live link before the reservation
+                // commits: the committed original may be submitted only to it.
+                // A refusal here precedes the commit, so it holds no lease.
+                transport
+                    .authority
+                    .pin_original(&reservation.alias, &reservation.execution_key)?;
                 let session = owner.authority.session.clone();
                 let copy = reservation.clone();
                 let outcome = owner
@@ -311,6 +366,142 @@ impl PeerRuns {
                     })),
                 );
                 Ok(Phase::Submitted)
+            })
+        })
+    }
+    /// The remote claim and its one original Submit. Under the phase's own
+    /// typed elapsed sample, the transport first answers whether it can carry
+    /// the request (`preflight_original`, which also refuses when it does not
+    /// answer). Only then is the key admitted, atomically with the exclusion
+    /// of any other claim or [`Self::submit`] of it, and the link pinned,
+    /// outside the writer, and only if it still holds `worker`, the declared
+    /// instance the dispatch was selected under (a replacement refuses here);
+    /// `body` then commits the task, Run, lease, request key and original
+    /// reservation together; only a known-committed [`Claimed::Created`]
+    /// enqueues the request, once, and success is that enqueue on the pinned
+    /// link, not delivery. A phase that is not admitted, a stop, a refused
+    /// preflight and a refused pin precede the commit and hold no lease and no
+    /// admitted key, so the same key may be claimed again. A failed or unknown
+    /// commit sends nothing more. A refused enqueue after the commit is
+    /// [`Error::Unsent`]. In every one of these the durable reservation stays
+    /// held for recovery and is never submitted again. The key must not have
+    /// been admitted by an earlier claim or [`Self::submit`]; an earlier
+    /// attempt is refused here, and a claim still in flight for the key is
+    /// refused by the phase.
+    pub(crate) fn claim(
+        self: &Arc<Self>,
+        request: RemoteSubmit,
+        worker: String,
+        body: ClaimBody,
+    ) -> Result<Job> {
+        let key = (request.alias.clone(), request.exec_key.clone());
+        if self
+            .attempted
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&key)
+        {
+            return Err(Error::Association);
+        }
+        self.phase(move |owner, transport| {
+            Box::pin(async move {
+                // The typed stop at the phase's own sample, before any claim
+                // state, pin or write. Nothing was admitted, so nothing is
+                // released.
+                if owner.authority.sample_stop().is_err() {
+                    return Err(Error::ElapsedStopped);
+                }
+                // The transport measures the identical native frame first. A
+                // request it cannot enqueue never reaches the pin or the
+                // claims transaction, and a transport that cannot answer
+                // refuses. No key is admitted yet.
+                if let Err(refused) = transport.authority.preflight_original(&request) {
+                    return Ok(Phase::Claimed(Claimed::Unsendable(refused.to_string())));
+                }
+                // The key is admitted here, before the pin, under both locks,
+                // so a concurrent claim or an earlier attempt excludes it.
+                {
+                    let attempted = owner.attempted.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut claiming = owner.claiming.lock().unwrap_or_else(|e| e.into_inner());
+                    if attempted.contains_key(&key) || !claiming.insert(key.clone()) {
+                        return Err(Error::Association);
+                    }
+                }
+                if let Err(refused) =
+                    transport
+                        .authority
+                        .pin_selected(&request.alias, &request.exec_key, &worker)
+                {
+                    // Refused before any commit: the key was never sent.
+                    owner
+                        .claiming
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&key);
+                    return Ok(Phase::Claimed(Claimed::LinkRefused(refused.to_string())));
+                }
+                let session = owner.authority.session.clone();
+                let claimed = owner
+                    .storage
+                    .transaction(owner.caller.clone(), Lane::Claims, move |u| {
+                        body(u, &session)
+                    })
+                    // An error here leaves the key in `claiming` on purpose: an
+                    // unknown commit may have created the reservation, so the key
+                    // is never claimed again by this runtime.
+                    .await?;
+                let Claimed::Created(created) = claimed else {
+                    // Nothing committed under this key; it can never be sent.
+                    owner
+                        .claiming
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&key);
+                    return Ok(Phase::Claimed(claimed));
+                };
+                let valid = created.reservation.valid()
+                    && created.reservation.alias == request.alias
+                    && created.reservation.execution_key == request.exec_key;
+                owner
+                    .attempted
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(key.clone(), created.reservation.clone());
+                owner
+                    .claiming
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&key);
+                if !valid {
+                    return Err(Error::Association);
+                }
+                // Success is a positive enqueue on the pinned link. A refusal
+                // after the commit keeps the fenced reservation held and is
+                // reported as such; it is never resent or reclaimed here.
+                let handle = match transport.authority.submit_original(request) {
+                    Ok(handle) => handle,
+                    Err(refused) => {
+                        return Err(Error::Unsent {
+                            lease: Box::new(created.lease.clone()),
+                            reason: refused.to_string(),
+                        });
+                    }
+                };
+                if handle.pid != 0 {
+                    return Err(Error::Association);
+                }
+                let mut streams = owner.streams.lock().unwrap_or_else(|e| e.into_inner());
+                if streams.contains_key(&key) {
+                    return Err(Error::Association);
+                }
+                streams.insert(
+                    key,
+                    Arc::new(tokio::sync::Mutex::new(Stream {
+                        handle,
+                        terminal_hint: false,
+                    })),
+                );
+                Ok(Phase::Claimed(Claimed::Created(created)))
             })
         })
     }
@@ -597,5 +788,15 @@ pub(crate) mod test_support {
     }
     pub(crate) fn pending(owner: &PeerRuns) -> usize {
         owner.work.lock().unwrap().tasks.len()
+    }
+    /// What the owner still retains for one key: its stream, its original
+    /// attempt, and whether the key is admitted to a claim not yet decided.
+    pub(crate) fn retained(owner: &PeerRuns, alias: &str, key: &str) -> (bool, bool, bool) {
+        let key = (alias.to_owned(), key.to_owned());
+        (
+            owner.streams.lock().unwrap().contains_key(&key),
+            owner.attempted.lock().unwrap().contains_key(&key),
+            owner.claiming.lock().unwrap().contains(&key),
+        )
     }
 }

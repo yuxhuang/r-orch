@@ -60,6 +60,9 @@ pub enum Refusal {
     RetryNotDue {
         due_at: i64,
     },
+    /// A remote claim named an ID that a stored local Agent already owns. The
+    /// projection never replaces or shadows a local executor.
+    LocalCollision,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -168,6 +171,116 @@ pub async fn claim_due_retry(
             reserve(unit, request, Mode::DueRetry)
         })
         .await
+}
+
+/// A remote claim names a directory projection, never a stored Agent. The
+/// controller keeps no Agent row for the worker's agents: the allocation takes
+/// no Agent revision, and nothing here creates, updates or counts one.
+#[derive(Debug, Clone)]
+pub(super) struct RemoteClaimRequest {
+    pub task_id: String,
+    pub task_revision: Revision,
+    /// The canonical `<worker agent id>@<alias>`. The lease table's one active
+    /// lease per agent excludes a second claim of the same remote agent.
+    pub agent_id: String,
+    pub run_id: String,
+    pub now_ms: i64,
+    /// Stored with the Run, as the 1.0 remote run record carried them.
+    pub prompt: String,
+    pub workspace_path: String,
+}
+
+/// The remote counterpart of [`reserve`], for a task and a projected remote
+/// agent. `projection` is the public directory entry the selection saw: it
+/// decides eligibility against the task as read here, but is never stored.
+/// A local Agent row with the same ID refuses the claim, so a projection can
+/// neither shadow nor be confused with a local executor.
+pub(super) fn reserve_remote(
+    unit: &mut dyn UnitOfWork,
+    request: RemoteClaimRequest,
+    projection: &orch_domain::Agent,
+    explicit: bool,
+) -> Result<ClaimResult> {
+    let mode = if explicit {
+        Mode::Explicit
+    } else {
+        Mode::Automatic
+    };
+    let task = selected(
+        unit,
+        EntityKind::Task,
+        &request.task_id,
+        request.task_revision,
+    )?;
+    let Entity::Task(mut task_data) = task.entity else {
+        return Ok(ClaimResult::Refused(Refusal::TaskUnavailable));
+    };
+    if !mode.accepts(task_data.status) || task_data.awaits_approval() {
+        return Ok(ClaimResult::Refused(Refusal::TaskUnavailable));
+    }
+    if projection.id != request.agent_id
+        || unit.get(EntityKind::Agent, &request.agent_id)?.is_some()
+    {
+        return Ok(ClaimResult::Refused(Refusal::LocalCollision));
+    }
+    if mode == Mode::Automatic
+        && task_data.status == TaskStatus::Retrying
+        && let Some(retry) = unit.get_retry(&request.task_id)?
+        && retry.due_at > request.now_ms
+    {
+        return Ok(ClaimResult::Refused(Refusal::RetryNotDue {
+            due_at: retry.due_at,
+        }));
+    }
+    if crate::agent_service::AgentService::find_best_in(&task_data, vec![projection.clone()])
+        .is_none()
+    {
+        return Ok(ClaimResult::Refused(Refusal::AgentUnavailable));
+    }
+    // Only an explicit rerun of a terminal task starts a fresh budget.
+    let spent = if mode == Mode::Explicit
+        && matches!(task_data.status, TaskStatus::Failed | TaskStatus::Cancelled)
+    {
+        0
+    } else {
+        task_data.attempts
+    };
+    let attempt = spent.checked_add(1).ok_or(StoreError::CounterExhausted)?;
+    let now = iso_from_epoch_ms(request.now_ms);
+    let allocation = unit.allocate_claimed_run(
+        Run {
+            id: request.run_id,
+            task_id: request.task_id.clone(),
+            agent_id: request.agent_id.clone(),
+            attempt,
+            status: RunStatus::Preparing,
+            started_at: now.clone(),
+            finished_at: None,
+            workspace_path: request.workspace_path,
+            prompt: request.prompt,
+            pid: None,
+            process_start: None,
+            error: None,
+            error_kind: None,
+            tokens: None,
+        },
+        request.now_ms,
+    )?;
+    let (lease, run) = match allocation {
+        ClaimedRunOutcome::Granted { lease, record } => (lease, record),
+        ClaimedRunOutcome::Held(lease) => return Ok(ClaimResult::Refused(Refusal::Held(lease))),
+    };
+    unit.delete_retry(&request.task_id)?;
+    task_data.status = TaskStatus::InProgress;
+    task_data.assignee = Some(request.agent_id);
+    task_data.attempts = attempt;
+    task_data.updated_at = now;
+    let task = unit.update(Entity::Task(task_data), request.task_revision)?;
+    Ok(ClaimResult::Reserved {
+        task: Box::new(task),
+        run: Box::new(run),
+        lease,
+    })
 }
 
 pub(super) fn selected(

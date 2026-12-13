@@ -268,8 +268,43 @@ pub enum RemoteRecovery {
 /// the correlated original binding before any authority-bearing lease mutation.
 #[async_trait]
 pub trait RemoteExecutionAuthority: Send + Sync {
-    /// The caller commits its fenced unbound reservation before enqueueing.
-    /// A lost acknowledgement keeps that reservation held; never resubmit it.
+    /// Capture the worker instance on the live negotiated link for this key.
+    /// Call before the fenced unbound reservation commits: the matching
+    /// `submit_original` is accepted only while that same controller and
+    /// worker instance holds the link. A replacement worker under the same
+    /// alias is refused, and the committed reservation stays held.
+    fn pin_original(&self, _alias: &str, _key: &str) -> Result<()> {
+        Err(Error::other("Peer execution authority unavailable"))
+    }
+    /// The outbound claim's pin: capture the live link for this key only if
+    /// the worker instance it holds is `worker`, the declared instance the
+    /// dispatch was selected under. In one atomic step this refuses, storing
+    /// nothing, when no ready link holds the alias, the key already has a pin
+    /// or an original, or a different instance holds the link (a replacement
+    /// between selection and pin). The same instance reconnecting is the same
+    /// worker. The pin it makes is never overwritten by [`Self::pin_original`].
+    /// The declared instance is not authenticated.
+    fn pin_selected(&self, _alias: &str, _key: &str, _worker: &str) -> Result<()> {
+        Err(Error::other("Peer execution authority unavailable"))
+    }
+    /// Whether this transport can carry `request` as its one native Submit,
+    /// answered before the caller installs any claim or pin state. It builds
+    /// the identical frame `submit_original` would enqueue and applies the
+    /// same fit rule. `Err` means this request can never be queued. `Ok` says
+    /// only that it fits: the enqueue still refuses for a pin, a stopped link
+    /// or a repeated key. It stores nothing. An implementation that does not
+    /// answer refuses; the default is not "fits".
+    fn preflight_original(&self, _request: &RemoteSubmit) -> Result<()> {
+        Err(Error::other("Peer execution authority unavailable"))
+    }
+    /// The caller commits its fenced unbound reservation before enqueueing,
+    /// after a successful `pin_original` or `pin_selected` for the same key.
+    /// `Ok` means the request was placed on that pinned link's queue, not that
+    /// the worker received it; a native transport returns `Err` for a request
+    /// it did not enqueue, never a terminal stream standing in for one. After
+    /// the caller's commit an `Err` keeps the reservation held for
+    /// reconciliation, and a lost acknowledgement does the same; never
+    /// resubmit it.
     fn submit_original(&self, _request: RemoteSubmit) -> Result<RemoteExecuteHandle> {
         Err(Error::other("Peer execution authority unavailable"))
     }

@@ -30,6 +30,7 @@ pub(crate) struct Inactive {
     pub(crate) lifecycle: Arc<Lifecycle>,
     pub(crate) storage: Arc<SqliteStorage>,
     pub(crate) peer: Arc<crate::peer_facade::runtime::PeerRuns>,
+    pub(crate) outbound: Arc<crate::orchestrator::lifecycle_v2::outbound::Outbound>,
     pub(crate) facade: Arc<native_facade::NativeFacade>,
     adapters: Arc<AdapterRegistry>,
     caller: Caller,
@@ -141,6 +142,9 @@ pub use crate::orchestrator::lifecycle_v2::assembly::{
     Completion as NativeCompletion, Error as NativeDispatchError, Job as NativeJob,
     Request as NativeDispatch,
 };
+pub use crate::orchestrator::lifecycle_v2::outbound::{
+    Dispatched as NativeRemoteOutcome, Error as NativeRemoteError, Request as NativeRemoteDispatch,
+};
 pub use native_facade::NativeFacade;
 
 /// The inactive native runtime as one shared owner. It is kept separate from
@@ -205,6 +209,24 @@ impl NativeRuntime {
         self.0.lifecycle.dispatch(request).await
     }
 
+    /// Dispatch a task to a projected remote agent (`<id>@<alias>`) through
+    /// the claim that binds the request key, Run, lease and original peer
+    /// reservation in one transaction, with no controller Agent row, and the
+    /// one Submit that follows only a known commit. The transport must have
+    /// been installed. `Submitted` reports that Submit's enqueue on the
+    /// pinned link, not its delivery. For a fresh call whose outcome the caller
+    /// received, nothing was queued unless that outcome is `Submitted`; `Held`
+    /// means a claim committed whose Submit the transport refused, its
+    /// reservation kept for recovery and never resent. An error, or an outcome
+    /// the caller never received, says nothing about whether a claim exists:
+    /// replay the key.
+    pub async fn dispatch_remote(
+        &self,
+        request: NativeRemoteDispatch,
+    ) -> std::result::Result<NativeRemoteOutcome, NativeRemoteError> {
+        self.0.outbound.dispatch(request).await
+    }
+
     /// Ask the retained lifecycle to cancel a task. It continues to own reap
     /// and fenced settlement; the boolean reports acceptance, not closure.
     pub async fn cancel(&self, task: &str) -> bool {
@@ -223,6 +245,30 @@ impl NativeRuntime {
     }
 }
 
+/// The persisted remote projection and controller id the outbound entry reads,
+/// injected here so the entry names no concrete store.
+struct PersistedRemote {
+    directory: orch_infra::storage::remote::RemoteAgentDirectory,
+    metadata: orch_infra::storage::remote::FileRemoteStore,
+}
+
+#[async_trait::async_trait]
+impl crate::orchestrator::lifecycle_v2::outbound::RemoteReads for PersistedRemote {
+    async fn observe(&self) -> Result<Vec<(orch_domain::Agent, Option<String>)>> {
+        self.directory.observe().await
+    }
+    async fn roster(&self, limit: usize) -> Result<Option<Vec<orch_domain::Agent>>> {
+        Ok(self
+            .directory
+            .observe_at_most(limit)
+            .await?
+            .map(|rows| rows.into_iter().map(|(agent, _)| agent).collect()))
+    }
+    async fn controller_id(&self) -> Result<String> {
+        self.metadata.peer_id().await
+    }
+}
+
 fn store_error(error: orch_core::store::StoreError) -> Error {
     Error::other(error.to_string())
 }
@@ -237,6 +283,35 @@ pub(crate) async fn build(
     image: PathBuf,
     environment: EnvSnapshot,
     seams: super::EngineSeams,
+) -> Result<Inactive> {
+    build_with(
+        project_root,
+        data,
+        caller,
+        image,
+        environment,
+        seams,
+        ElapsedSeam::default(),
+    )
+    .await
+}
+
+/// How the build begins its elapsed observation: always the real guard, except
+/// that a test may put a scripted byte source below it.
+#[derive(Default)]
+pub(crate) struct ElapsedSeam {
+    #[cfg(test)]
+    pub(crate) source: Option<Box<dyn orch_infra::clock::ElapsedSource>>,
+}
+
+pub(crate) async fn build_with(
+    project_root: PathBuf,
+    data: Arc<DataDir>,
+    caller: Caller,
+    image: PathBuf,
+    environment: EnvSnapshot,
+    seams: super::EngineSeams,
+    elapsed: ElapsedSeam,
 ) -> Result<Inactive> {
     if !matches!(caller.principal, Principal::Owner { .. }) {
         return Err(Error::invalid_arguments(
@@ -295,11 +370,24 @@ pub(crate) async fn build(
         )
         .map_err(|e| Error::other(e.to_string()))?,
     );
-    let authority = Arc::new(
-        super::restart_authority::Authority::begin(storage.clone(), caller.clone())
+    #[cfg(test)]
+    let begun = match elapsed.source {
+        Some(source) => {
+            super::restart_authority::Authority::begin_with_source(
+                storage.clone(),
+                caller.clone(),
+                source,
+            )
             .await
-            .map_err(store_error)?,
-    );
+        }
+        None => super::restart_authority::Authority::begin(storage.clone(), caller.clone()).await,
+    };
+    #[cfg(not(test))]
+    let begun = {
+        let ElapsedSeam {} = elapsed;
+        super::restart_authority::Authority::begin(storage.clone(), caller.clone()).await
+    };
+    let authority = Arc::new(begun.map_err(store_error)?);
     let events = Arc::new(crate::events::EventBus::new());
     // The same inbound owner gates mirror dispatch in the lifecycle and serves
     // the transport's inbound operations; neither can admit a mirror alone.
@@ -326,7 +414,7 @@ pub(crate) async fn build(
                 config: source.clone(),
             }),
             seams.clock,
-            seams.ids,
+            seams.ids.clone(),
             events.clone(),
             spool,
             authority.clone(),
@@ -344,6 +432,22 @@ pub(crate) async fn build(
         .await
         .map_err(|e| Error::other(e.to_string()))?,
     );
+    let outbound = Arc::new(crate::orchestrator::lifecycle_v2::outbound::Outbound::new(
+        storage.clone(),
+        caller.clone(),
+        lifecycle.clone(),
+        peer.clone(),
+        Arc::new(PersistedRemote {
+            directory: orch_infra::storage::remote::RemoteAgentDirectory::new(paths.clone()),
+            metadata: orch_infra::storage::remote::FileRemoteStore::new(paths.clone()),
+        }),
+        Arc::new(orch_infra::template::LiquidTemplateEngine::new()),
+        Arc::new(orch_infra::skills::FileSkillLoader::new()),
+        config.clone(),
+        clock.clone(),
+        seams.ids,
+        events.clone(),
+    ));
     let facade = Arc::new(native_facade::NativeFacade::new(
         storage.clone(),
         caller.clone(),
@@ -361,6 +465,7 @@ pub(crate) async fn build(
     Ok(Inactive {
         facade,
         peer,
+        outbound,
         lifecycle,
         storage,
         adapters,
@@ -397,7 +502,7 @@ mod tests {
             executable: "/synthetic".into(),
         }
     }
-    async fn reacquire(path: &std::path::Path) -> Arc<DataDir> {
+    pub(super) async fn reacquire(path: &std::path::Path) -> Arc<DataDir> {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
                 if let Ok(data) = DataDir::acquire(path, &holder()) {
@@ -1308,6 +1413,9 @@ defaults:
 }
 
 #[cfg(test)]
+mod outbound_tests;
+
+#[cfg(test)]
 mod peer_runtime_tests {
     use crate::{
         container::finish_spool::port::{DecisionContext, FinishPolicy, FinishRecord},
@@ -1343,9 +1451,17 @@ mod peer_runtime_tests {
         gate: std::sync::atomic::AtomicBool,
         entered: tokio::sync::Notify,
         release: tokio::sync::Notify,
+        refuse_pin: std::sync::atomic::AtomicBool,
     }
     #[async_trait]
     impl RemoteExecutionAuthority for Transport {
+        fn pin_original(&self, _: &str, _: &str) -> orch_core::Result<()> {
+            self.calls.lock().unwrap().push("pin");
+            if self.refuse_pin.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(orch_core::Error::other("link unavailable"));
+            }
+            Ok(())
+        }
         fn submit_original(&self, _: RemoteSubmit) -> orch_core::Result<RemoteExecuteHandle> {
             self.calls.lock().unwrap().push("submit");
             let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
@@ -1508,6 +1624,7 @@ mod peer_runtime_tests {
             gate: Default::default(),
             entered: Default::default(),
             release: Default::default(),
+            refuse_pin: Default::default(),
         });
         runs.prepare().await.unwrap();
         runs.install(transport.clone(), transport.clone(), vec![])
@@ -1548,7 +1665,7 @@ mod peer_runtime_tests {
                 .unwrap()
                 .is_err()
         );
-        assert!(transport.calls.lock().unwrap().is_empty());
+        assert_eq!(*transport.calls.lock().unwrap(), ["pin"]);
         assert!(
             matches!(transport.storage.read(caller()).await.unwrap().read_peer_discovery().await.unwrap().as_slice(), [PeerDiscovery::Uncertain(r)] if r == &reservation)
         );
@@ -1561,7 +1678,37 @@ mod peer_runtime_tests {
                 .as_ref(),
             Ok(Phase::Existing)
         ));
-        assert!(transport.calls.lock().unwrap().is_empty());
+        assert_eq!(*transport.calls.lock().unwrap(), ["pin"]);
+        runs.shutdown().await;
+    }
+    #[tokio::test]
+    async fn an_unavailable_link_refuses_before_any_reservation_commits() {
+        let (_temp, runs, transport, _faults, reservation) = fixture().await;
+        transport
+            .refuse_pin
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert!(
+            runs.submit(reservation.clone(), request())
+                .unwrap()
+                .wait()
+                .await
+                .unwrap()
+                .is_err()
+        );
+        // The link was pinned first and refused, so no durable association
+        // exists to hold the lease, and nothing was enqueued.
+        assert_eq!(*transport.calls.lock().unwrap(), ["pin"]);
+        assert!(
+            transport
+                .storage
+                .read(caller())
+                .await
+                .unwrap()
+                .read_peer_reservation(&reservation.alias, &reservation.execution_key)
+                .await
+                .unwrap()
+                .is_none()
+        );
         runs.shutdown().await;
     }
 
@@ -1641,7 +1788,7 @@ mod peer_runtime_tests {
             runs.next("worker", "original").await.unwrap(),
             Some(RemoteRunEvent::Unknown)
         ));
-        assert_eq!(*transport.calls.lock().unwrap(), ["submit"]);
+        assert_eq!(*transport.calls.lock().unwrap(), ["pin", "submit"]);
         assert_eq!(
             transport
                 .storage
@@ -1690,7 +1837,7 @@ mod peer_runtime_tests {
             .as_ref(),
             Err(Error::Unknown)
         ));
-        assert_eq!(*transport.calls.lock().unwrap(), ["submit"]);
+        assert_eq!(*transport.calls.lock().unwrap(), ["pin", "submit"]);
         transport
             .events
             .lock()
@@ -1717,7 +1864,7 @@ mod peer_runtime_tests {
             .await
             .unwrap();
         assert!(matches!(bare.as_ref(), Err(Error::Unknown)), "{bare:?}");
-        assert_eq!(*transport.calls.lock().unwrap(), ["submit"]);
+        assert_eq!(*transport.calls.lock().unwrap(), ["pin", "submit"]);
         signal_finished(&runs, &transport).await;
         assert!(matches!(
             runs.settle(
@@ -1755,7 +1902,10 @@ mod peer_runtime_tests {
             matches!(task.entity, Entity::Task(task) if task.status == orch_domain::TaskStatus::Cancelled)
         );
         drop(view);
-        assert_eq!(*transport.calls.lock().unwrap(), ["submit", "ack", "ack"]);
+        assert_eq!(
+            *transport.calls.lock().unwrap(),
+            ["pin", "submit", "ack", "ack"]
+        );
         assert_eq!(
             transport
                 .storage
@@ -1978,7 +2128,7 @@ mod peer_runtime_tests {
         assert!(matches!(held.as_ref(), Err(Error::Transport(_))));
         let view = transport.storage.read(caller()).await.unwrap();
         assert_eq!(view.read_leases().await.unwrap(), vec![r.lease.clone()]);
-        assert_eq!(*transport.calls.lock().unwrap(), ["submit"]);
+        assert_eq!(*transport.calls.lock().unwrap(), ["pin", "submit"]);
         drop(view);
 
         // A Task cancellation known to the controller survives later worker
@@ -2023,7 +2173,7 @@ mod peer_runtime_tests {
         assert!(transport.events.lock().unwrap().is_none());
         assert_eq!(
             *transport.calls.lock().unwrap(),
-            ["submit", "ack-unavailable"]
+            ["pin", "submit", "ack-unavailable"]
         );
         let view = transport.storage.read(caller()).await.unwrap();
         let task = view.get(EntityKind::Task, "task").await.unwrap().unwrap();
@@ -2067,7 +2217,7 @@ mod peer_runtime_tests {
             .as_ref(),
             Err(Error::Store(_))
         ));
-        assert_eq!(*transport.calls.lock().unwrap(), ["submit"]);
+        assert_eq!(*transport.calls.lock().unwrap(), ["pin", "submit"]);
         assert!(
             transport
                 .storage
@@ -2088,7 +2238,7 @@ mod peer_runtime_tests {
                 .as_ref(),
             Ok(Phase::AlreadyClosed)
         ));
-        assert_eq!(*transport.calls.lock().unwrap(), ["submit", "ack"]);
+        assert_eq!(*transport.calls.lock().unwrap(), ["pin", "submit", "ack"]);
         runs.shutdown().await;
     }
     #[tokio::test]
@@ -2258,6 +2408,7 @@ mod peer_runtime_tests {
             gate: Default::default(),
             entered: Default::default(),
             release: Default::default(),
+            refuse_pin: Default::default(),
         });
         engine.peer.prepare().await.unwrap();
         engine
@@ -2326,7 +2477,7 @@ mod peer_runtime_tests {
                 .as_ref(),
             Ok(Phase::Existing)
         ));
-        assert!(transport.calls.lock().unwrap().is_empty());
+        assert_eq!(*transport.calls.lock().unwrap(), ["pin"]);
         runs.shutdown().await;
     }
 }

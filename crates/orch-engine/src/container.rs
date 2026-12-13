@@ -20,7 +20,8 @@ mod tracked;
 #[cfg(target_os = "linux")]
 pub use assembly::{
     NativeCompletion, NativeDispatch, NativeDispatchError, NativeFacade as NativePeerOwner,
-    NativeJob, NativeRuntime, NativeShutdown,
+    NativeJob, NativeRemoteDispatch, NativeRemoteError, NativeRemoteOutcome, NativeRuntime,
+    NativeShutdown,
 };
 pub use operation::{OperationBoundary, OperationOutcome};
 
