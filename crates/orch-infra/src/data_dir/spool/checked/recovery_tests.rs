@@ -73,6 +73,16 @@ fn pause_at(spool: &mut FinishSpool, at: usize) -> (Receiver<()>, Sender<()>) {
     (parked, release)
 }
 
+/// Releases a parked reader on drop, so any exit from a test body, a panic
+/// included, lets the scoped worker finish instead of stranding the join.
+struct Release<'a>(&'a Sender<()>);
+impl Drop for Release<'_> {
+    fn drop(&mut self) {
+        // The receiver outlives the guard; a dead reader has nothing to release.
+        let _ = self.0.send(());
+    }
+}
+
 /// Faults or kills the `at`th digest read.
 #[derive(Debug)]
 struct Interrupt {
@@ -267,14 +277,27 @@ fn a_concurrent_acknowledgement_of_the_same_record_is_idempotent() {
     let chosen = selected(&spool);
     let (parked, release) = pause_at(&mut spool, 1);
     let spool = &spool;
+    let target = path(&temp, &named("big"));
     std::thread::scope(|scope| {
         let first = scope.spawn(|| spool.acknowledge(&chosen));
+        let release = Release(&release);
         parked.recv().unwrap();
+        // A regression that keeps the lock through the read would make a second
+        // acknowledgement wait for the parked first one: observe, do not wait.
+        let unlocked = free(spool);
         // The second acknowledger runs to completion while the first is parked.
-        spool.acknowledge(&chosen).unwrap();
-        assert!(!path(&temp, &named("big")).exists());
-        release.send(()).unwrap();
-        first.join().unwrap().unwrap();
+        let second = unlocked.then(|| spool.acknowledge(&chosen));
+        let retired = unlocked.then(|| !target.exists());
+        drop(release); // Release before asserting or joining: a failure must not hang.
+        let first = first.join().unwrap();
+        assert!(unlocked, "oversized acknowledgement held the spool lock");
+        second.unwrap().unwrap();
+        assert_eq!(
+            retired,
+            Some(true),
+            "the second acknowledgement kept the file"
+        );
+        first.unwrap();
     });
     assert!(spool.select().unwrap().selected.is_none());
 }
