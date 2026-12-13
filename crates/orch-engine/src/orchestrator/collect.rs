@@ -72,7 +72,6 @@ fn slice_chars(value: &str, max: usize) -> &str {
 #[derive(Default)]
 pub(super) struct Collected {
     tokens: Option<TokenUsage>,
-    failure_tokens: Option<TokenUsage>,
     result_text: Option<String>,
     last_agent_message: Option<String>,
     last_error_kind: Option<AdapterErrorKind>,
@@ -243,7 +242,7 @@ impl Orchestrator {
                         &entry,
                         &error,
                         error_kind,
-                        collected.failure_tokens,
+                        collected.tokens,
                     )
                     .await?;
                 }
@@ -270,7 +269,7 @@ impl Orchestrator {
                                     .finish(
                                         run_id,
                                         RunStatus::Failed,
-                                        collected.failure_tokens,
+                                        collected.tokens,
                                         Some(error.clone()),
                                     )
                                     .await
@@ -451,9 +450,6 @@ impl Orchestrator {
                             });
                         }
                         AgentEventKind::Error => {
-                            if let Some(tokens) = event.tokens {
-                                collected.failure_tokens = Some(tokens);
-                            }
                             if let Some(kind) = event.error_kind {
                                 collected.last_error_kind = Some(kind);
                             }

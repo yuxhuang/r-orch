@@ -31,8 +31,8 @@ use tokio::io::AsyncWriteExt;
 use tokio::runtime::{Handle, RuntimeFlavor};
 
 use super::util::{
-    parse_stream_json_line, probe_version, streaming_events_with_result_failure, system_clock,
-    version_probe_failure,
+    classify, parse_stream_json_line, probe_version, streaming_events_with_result_failure,
+    system_clock, version_probe_failure,
 };
 use crate::process::spawn::{ChildWriter, StderrPolicy, spawn_child};
 
@@ -374,8 +374,34 @@ fn write_prompt(stdin: Option<ChildWriter>, prompt: String) {
     });
 }
 
+/// Longest provider marker the live diagnostic repeats.
+const MAX_REASON_LEN: usize = 64;
+
+/// An allowlisted failure marker for output, or `unrecognized`.
+///
+/// Only a short lowercase identifier is repeated. Anything else a provider
+/// sends in these fields (free text, control characters, an overlong value)
+/// stays in the stored result event and never reaches live logs, retry prompts
+/// or dependent failure reasons.
+fn reason_marker(value: &str) -> &str {
+    let identifier = !value.is_empty()
+        && value.len() <= MAX_REASON_LEN
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'));
+    if identifier { value } else { "unrecognized" }
+}
+
+/// Parse one Claude stdout line, plus the failure a terminal result reports.
+///
+/// A failed result stays a `Done` event: its raw payload and usage are kept
+/// with the run (and out of the retry prompt, which reads only output and error
+/// events), while the returned failure is what the stream raises after the
+/// child exits. That failure carries a bounded diagnostic built from the
+/// allowlisted `terminal_reason` and `subtype` markers only. Its kind is still
+/// classified from the full provider text, which is never displayed.
 fn parse_claude_line(line: &str, clock: &dyn Clock) -> Option<(AgentEvent, Option<AdapterError>)> {
-    let mut event = parse_stream_json_line(line, clock, true)?;
+    let event = parse_stream_json_line(line, clock, true)?;
     if event.kind != AgentEventKind::Done {
         return Some((event, None));
     }
@@ -390,7 +416,14 @@ fn parse_claude_line(line: &str, clock: &dyn Clock) -> Option<(AgentEvent, Optio
         return Some((event, None));
     }
 
-    let details = [
+    let mut message = "Claude reported a failed result".to_owned();
+    for (name, value) in [("terminal_reason", terminal_reason), ("subtype", subtype)] {
+        if let Some(value) = value.filter(|value| !value.trim().is_empty()) {
+            message.push_str(&format!(" ({name}: {})", reason_marker(value)));
+        }
+    }
+
+    let provider_text = [
         terminal_reason,
         subtype,
         result.get("result").and_then(Value::as_str),
@@ -405,18 +438,10 @@ fn parse_claude_line(line: &str, clock: &dyn Clock) -> Option<(AgentEvent, Optio
             .flatten()
             .filter_map(Value::as_str),
     )
-    .filter(|detail| !detail.trim().is_empty())
-    .collect::<Vec<_>>();
-    let mut message = "Claude reported a failed result".to_owned();
-    if !details.is_empty() {
-        message.push_str(": ");
-        message.push_str(&details.join(": "));
-    }
-
-    event.kind = AgentEventKind::Error;
-    let failure = AdapterError::new(message, None);
-    event.error_kind = Some(failure.kind);
-    Some((event, Some(failure)))
+    .collect::<Vec<_>>()
+    .join(": ");
+    let kind = classify(&provider_text);
+    Some((event, Some(AdapterError::with_kind(message, kind, None))))
 }
 
 #[async_trait]

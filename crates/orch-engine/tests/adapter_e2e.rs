@@ -56,12 +56,17 @@ fn only_run(rig: &Rig) -> orch_domain::Run {
 const CLAUDE_TASK: &str = "tsk_claude";
 const CLAUDE_DEPENDENT: &str = "tsk_claude_dependent";
 const CLAUDE_RETRY_DELAY_MS: u64 = 1_234;
+/// Appears only in provider free text and extra result fields, never in an
+/// allowlisted marker, so it must stay out of every live sink.
+const CLAUDE_CANARY: &str = "CANARY-8c41e7";
+const CLAUDE_FAILURE: &str = "Claude reported a failed result \
+    (terminal_reason: max_turns) (subtype: error_max_turns)";
 
-async fn claude_rig(max_attempts: u32, prompt_dir: &std::path::Path) -> Rig {
+async fn claude_rig(max_attempts: u32, retry_delay_ms: u64, prompt_dir: &std::path::Path) -> Rig {
     let processes = ScriptedProcessManager::new(12345);
     let mut config = default_config();
     config.scheduling.poll_interval_ms = 100_000;
-    config.scheduling.retry_base_delay_ms = CLAUDE_RETRY_DELAY_MS;
+    config.scheduling.retry_base_delay_ms = retry_delay_ms;
     let rig = Rig::with_config(
         vec![
             Task {
@@ -96,18 +101,42 @@ async fn finish_claude(rig: &Rig, result: &serde_json::Value, exit_code: i32) {
     rig.processes.exit(exit_code);
 }
 
-async fn check_claude_turn_limit(exit_code: i32, max_attempts: u32) {
-    let prompt_dir = tempfile::tempdir().unwrap();
-    let rig = claude_rig(max_attempts, prompt_dir.path()).await;
-    let result = serde_json::json!({
+fn claude_turn_limit_result() -> serde_json::Value {
+    serde_json::json!({
         "type": "result",
         "subtype": "error_max_turns",
         "is_error": true,
         "terminal_reason": "max_turns",
         "stop_reason": "tool_use",
-        "errors": ["Reached maximum number of turns (10)"],
+        "result": format!("{CLAUDE_CANARY}-result"),
+        "errors": [format!("{CLAUDE_CANARY}-errors")],
+        "session_id": format!("{CLAUDE_CANARY}-session"),
+        "provider_extra": {"secret": format!("{CLAUDE_CANARY}-extra")},
         "usage": {"input_tokens": 11, "output_tokens": 7, "cache_read_input_tokens": 3}
-    });
+    })
+}
+
+/// Everything a live consumer could read: the bus events, the task rows and
+/// the run row. The stored run events are deliberately not in it.
+fn live_surface(rig: &Rig) -> String {
+    format!(
+        "{:?}\n{:?}\n{:?}\n{:?}",
+        rig.events(),
+        rig.task(CLAUDE_TASK),
+        rig.task(CLAUDE_DEPENDENT),
+        rig.runs.snapshot(),
+    )
+}
+
+fn assert_single_line_bounded(text: &str) {
+    assert!(text.len() < 160, "{text}");
+    assert!(!text.chars().any(char::is_control), "{text:?}");
+}
+
+async fn check_claude_turn_limit(exit_code: i32, max_attempts: u32) {
+    let prompt_dir = tempfile::tempdir().unwrap();
+    let rig = claude_rig(max_attempts, CLAUDE_RETRY_DELAY_MS, prompt_dir.path()).await;
+    let result = claude_turn_limit_result();
     finish_claude(&rig, &result, exit_code).await;
     let retrying = max_attempts > 1;
     let expected = if retrying {
@@ -122,21 +151,22 @@ async fn check_claude_turn_limit(exit_code: i32, max_attempts: u32) {
     let run = only_run(&rig);
     assert_eq!(run.attempt, 1);
     assert_eq!(run.status, RunStatus::Failed);
-    let error = run.error.as_deref().expect("persisted provider failure");
-    assert!(error.contains("max_turns"), "{error}");
-    assert!(
-        error.contains("Reached maximum number of turns (10)"),
-        "{error}"
-    );
+    assert_eq!(run.error.as_deref(), Some(CLAUDE_FAILURE));
     let tokens = run.tokens.expect("persisted provider usage");
     assert_eq!((tokens.input, tokens.output, tokens.cache_read), (11, 7, 3));
+
+    // The raw result is evidence of the run and nothing else: retrievable
+    // byte for byte from the run's own events, absent from everything live.
     let events = rig.runs.peek_events(&run.id);
     let [event] = events.as_slice() else {
         panic!("expected one terminal event: {events:?}")
     };
-    assert_eq!(event.event_type, RunEventType::Error);
+    assert_eq!(event.event_type, RunEventType::Done);
     let data: serde_json::Value = serde_json::from_str(event.data.as_str().unwrap()).unwrap();
     assert_eq!(data, result);
+    let live = live_surface(&rig);
+    assert!(!live.contains(CLAUDE_CANARY), "{live}");
+    assert!(live.contains(CLAUDE_FAILURE), "{live}");
     assert_eq!(rig.task(CLAUDE_TASK).status, expected);
 
     let retries: Vec<_> = rig
@@ -159,6 +189,28 @@ async fn check_claude_turn_limit(exit_code: i32, max_attempts: u32) {
         assert!(retries.is_empty());
         assert_eq!(rig.task(CLAUDE_DEPENDENT).status, TaskStatus::Failed);
         assert_eq!(rig.transitions(CLAUDE_DEPENDENT), ["todo→failed"]);
+        // The cascade reason names the prerequisite's diagnostic, not its payload.
+        let cascades: Vec<_> = rig
+            .events()
+            .into_iter()
+            .filter_map(|event| match event {
+                OrchestratorEvent::TaskCascadeFailed {
+                    task_id,
+                    failed_dependency_id,
+                    reason,
+                } => Some((task_id, failed_dependency_id, reason)),
+                _ => None,
+            })
+            .collect();
+        let [(dependent, prerequisite, reason)] = cascades.as_slice() else {
+            panic!("expected one cascade: {cascades:?}")
+        };
+        assert_eq!(
+            (dependent.as_str(), prerequisite.as_str()),
+            (CLAUDE_DEPENDENT, CLAUDE_TASK)
+        );
+        assert!(reason.contains(CLAUDE_FAILURE), "{reason}");
+        assert_single_line_bounded(reason);
     }
     assert_eq!(rig.processes.spawns().len(), 1);
 }
@@ -175,10 +227,96 @@ async fn claude_turn_limit_with_nonzero_exit_obeys_retry_budget() {
     check_claude_turn_limit(1, 1).await;
 }
 
+/// The retry sees the sanitized error and the failed attempt's agent output,
+/// never the raw result envelope.
+#[tokio::test]
+async fn claude_retry_context_excludes_the_failed_result_payload() {
+    let prompt_dir = tempfile::tempdir().unwrap();
+    let rig = claude_rig(2, 0, prompt_dir.path()).await;
+    rig.processes
+        .write_line(r#"{"type":"assistant","message":{"text":"working on it"}}"#)
+        .await;
+    finish_claude(&rig, &claude_turn_limit_result(), 0).await;
+    rig.wait_for_status(CLAUDE_TASK, TaskStatus::Retrying).await;
+    rig.orchestrator.daemon_tick(true).await.unwrap();
+    rig.wait_for("second attempt", |rig| rig.processes.spawns().len() == 2)
+        .await;
+
+    let contexts = rig.templates.contexts();
+    let retry = contexts
+        .iter()
+        .find_map(|context| context.retry.as_ref())
+        .expect("the second attempt carries a retry context");
+    assert_eq!(retry.previous_error, CLAUDE_FAILURE);
+    assert!(
+        retry.previous_output.contains("working on it"),
+        "{}",
+        retry.previous_output
+    );
+    assert!(!retry.previous_output.contains(CLAUDE_CANARY));
+    assert!(!format!("{contexts:?}").contains(CLAUDE_CANARY));
+    // The eco retry prompt sends the agent to the run's `agent_output` and
+    // `error` events for the full previous output; the raw result is neither.
+    let first_run = rig
+        .runs
+        .snapshot()
+        .into_iter()
+        .find(|run| run.attempt == 1)
+        .expect("the failed attempt");
+    let recoverable: Vec<_> = rig
+        .runs
+        .peek_events(&first_run.id)
+        .into_iter()
+        .filter(|event| {
+            matches!(
+                event.event_type,
+                RunEventType::AgentOutput | RunEventType::Error
+            )
+        })
+        .collect();
+    assert!(!format!("{recoverable:?}").contains(CLAUDE_CANARY));
+}
+
+/// Provider markers that are not plain identifiers are replaced, so a hostile
+/// result cannot put control sequences or extra lines into logs.
+#[tokio::test]
+async fn claude_failure_with_hostile_markers_stays_one_clean_line() {
+    let prompt_dir = tempfile::tempdir().unwrap();
+    let rig = claude_rig(1, CLAUDE_RETRY_DELAY_MS, prompt_dir.path()).await;
+    let result = serde_json::json!({
+        "type": "result",
+        "is_error": true,
+        "subtype": format!("error_\u{1b}[31m\nINJECTED {CLAUDE_CANARY}\u{202e}"),
+        "terminal_reason": "x".repeat(8_000),
+        "errors": [format!("\u{7}{CLAUDE_CANARY}\r\n")],
+        "usage": {"input_tokens": 2, "output_tokens": 1}
+    });
+    finish_claude(&rig, &result, 1).await;
+    rig.wait_for_status(CLAUDE_TASK, TaskStatus::Failed).await;
+    rig.orchestrator.daemon_tick(true).await.unwrap();
+
+    let run = only_run(&rig);
+    let error = run.error.as_deref().expect("failure reason");
+    assert_eq!(
+        error,
+        "Claude reported a failed result \
+         (terminal_reason: unrecognized) (subtype: unrecognized)"
+    );
+    assert_single_line_bounded(error);
+    let live = live_surface(&rig);
+    assert!(!live.contains(CLAUDE_CANARY), "{live}");
+    assert!(!live.contains("INJECTED"), "{live}");
+    assert_eq!(run.tokens.expect("usage").total, 3);
+    // Still all retrievable from the run itself.
+    let events = rig.runs.peek_events(&run.id);
+    let stored: serde_json::Value = serde_json::from_str(events[0].data.as_str().unwrap()).unwrap();
+    assert_eq!(stored, result);
+}
+
 #[tokio::test]
 async fn claude_success_releases_the_dependent() {
     let prompt_dir = tempfile::tempdir().unwrap();
-    let rig = claude_rig(2, prompt_dir.path()).await;
+    let rig = claude_rig(2, CLAUDE_RETRY_DELAY_MS, prompt_dir.path()).await;
     finish_claude(
         &rig,
         &serde_json::json!({
