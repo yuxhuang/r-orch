@@ -170,7 +170,11 @@ impl Owner {
         collector: super::collector::Collector,
     ) -> OwnedResult<Disposition> {
         replay::bound_summary(&mut record.result);
-        if record.project != self.caller.project
+        // Only a stored record may lack decision provenance: absence is the
+        // earlier (v2) spool format, which `recover` reads. A finish authored
+        // now names its origin or is refused before it is admitted or spooled.
+        if record.policy.decision.is_none()
+            || record.project != self.caller.project
             || !matches!(self.caller.principal, Principal::Owner { .. })
             || record.policy.completion_override.is_some_and(|status| {
                 !matches!(

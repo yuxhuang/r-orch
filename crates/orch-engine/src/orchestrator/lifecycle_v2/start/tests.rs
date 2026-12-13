@@ -561,7 +561,7 @@ impl Storage for FaultStorage {
             work
         };
         self.inner.write(caller.clone(), lane, work).await?;
-        if matches!(self.mode, 4..=6) {
+        if matches!(self.mode, 4..=6 | 8) {
             let mode = self.mode;
             self.inner
                 .transaction(caller, Lane::Entities, move |u| {
@@ -580,6 +580,17 @@ impl Storage for FaultStorage {
                         };
                         agent.current_task = Some("reassigned".into());
                         u.update(Entity::Agent(agent), row.revision)?;
+                    } else if mode == 8 {
+                        let row = u.get(EntityKind::Task, "task")?.unwrap();
+                        let Entity::Task(mut task) = row.entity else {
+                            panic!("task")
+                        };
+                        assert_eq!(
+                            task.proof.as_ref().unwrap().branch.as_deref(),
+                            Some("orch/task")
+                        );
+                        task.proof.as_mut().unwrap().branch = Some("orch/changed".into());
+                        u.update(Entity::Task(task), row.revision)?;
                     } else {
                         let lease = u.get_lease("task")?.unwrap();
                         u.release_lease(&lease.task, &lease.lineage, lease.epoch)?;
@@ -1164,7 +1175,6 @@ async fn automatic_and_explicit_start_contention_has_one_distinct_agent_winner()
 struct CountClaims {
     inner: Arc<dyn Storage>,
     callbacks: Arc<AtomicUsize>,
-    delay: bool,
     callback_error: bool,
 }
 #[async_trait]
@@ -1179,7 +1189,6 @@ impl Storage for CountClaims {
         work: WriteWork,
     ) -> orch_core::store::Result<()> {
         let callbacks = self.callbacks.clone();
-        let delay = self.delay;
         let callback_error = self.callback_error;
         self.inner
             .write(
@@ -1192,11 +1201,7 @@ impl Storage for CountClaims {
                             return Err(StoreError::Backend(orch_core::Error::other("overloaded")));
                         }
                     }
-                    work(unit)?;
-                    if delay && lane == Lane::Claims {
-                        std::thread::sleep(Duration::from_millis(70));
-                    }
-                    Ok(())
+                    work(unit)
                 }),
             )
             .await
@@ -1240,217 +1245,202 @@ fn classified_loser(
 async fn automatic_and_explicit_start_contention_classifies_the_loser_by_claims_callback_entry() {
     for kind in ["memory", "file", "sqlite"] {
         for explicit in [false, true] {
-            for delay in [false, true] {
-                if delay && kind != "sqlite" {
-                    continue;
-                }
-                let fixture = Fixture::new(kind).await;
-                seed(fixture.storage.as_ref(), TaskStatus::Todo, 0, false).await;
-                fixture
-                    .storage
-                    .transaction(caller(), Lane::Entities, |unit| {
-                        let row = unit.get(EntityKind::Agent, "agent")?.unwrap();
-                        let Entity::Agent(mut agent) = row.entity else {
-                            panic!("agent")
-                        };
-                        agent.id = "agent-other".into();
-                        unit.create(Entity::Agent(agent))?;
-                        Ok(())
-                    })
+            let fixture = Fixture::new(kind).await;
+            seed(fixture.storage.as_ref(), TaskStatus::Todo, 0, false).await;
+            fixture
+                .storage
+                .transaction(caller(), Lane::Entities, |unit| {
+                    let row = unit.get(EntityKind::Agent, "agent")?.unwrap();
+                    let Entity::Agent(mut agent) = row.entity else {
+                        panic!("agent")
+                    };
+                    agent.id = "agent-other".into();
+                    unit.create(Entity::Agent(agent))?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let view = fixture.storage.read(caller()).await.unwrap();
+            let agents = [
+                view.get(EntityKind::Agent, "agent").await.unwrap().unwrap(),
+                view.get(EntityKind::Agent, "agent-other")
                     .await
-                    .unwrap();
-                let view = fixture.storage.read(caller()).await.unwrap();
-                let agents = [
-                    view.get(EntityKind::Agent, "agent").await.unwrap().unwrap(),
-                    view.get(EntityKind::Agent, "agent-other")
-                        .await
-                        .unwrap()
-                        .unwrap(),
-                ];
-                drop(view);
-                let left_count = Arc::new(AtomicUsize::new(0));
-                let right_count = Arc::new(AtomicUsize::new(0));
-                let left_store = CountClaims {
-                    inner: fixture.storage.clone(),
-                    callbacks: left_count.clone(),
-                    delay,
-                    callback_error: false,
-                };
-                let right_store = CountClaims {
-                    inner: fixture.storage.clone(),
-                    callbacks: right_count.clone(),
-                    delay: false,
-                    callback_error: false,
-                };
-                let mut left = request();
-                left.explicit = explicit;
-                let mut right = request();
-                right.explicit = explicit;
-                right.selection.agent_id = "agent-other".into();
-                right.selection.run_id = "run-other".into();
-                right.key = "synthetic-start-2".into();
-                let (a, b) = tokio::join!(
-                    prepare_start(
-                        &left_store,
-                        caller(),
-                        left,
-                        NoopSpawnAdmission.reserve().await,
-                        CancellationToken::new()
-                    ),
-                    prepare_start(
-                        &right_store,
-                        caller(),
-                        right,
-                        NoopSpawnAdmission.reserve().await,
-                        CancellationToken::new()
-                    )
-                );
-                let results = [a, b];
-                let counts = [
-                    left_count.load(Ordering::SeqCst),
-                    right_count.load(Ordering::SeqCst),
-                ];
-                let winner = results
+                    .unwrap()
+                    .unwrap(),
+            ];
+            drop(view);
+            let left_count = Arc::new(AtomicUsize::new(0));
+            let right_count = Arc::new(AtomicUsize::new(0));
+            let left_store = CountClaims {
+                inner: fixture.storage.clone(),
+                callbacks: left_count.clone(),
+                callback_error: false,
+            };
+            let right_store = CountClaims {
+                inner: fixture.storage.clone(),
+                callbacks: right_count.clone(),
+                callback_error: false,
+            };
+            let mut left = request();
+            left.explicit = explicit;
+            let mut right = request();
+            right.explicit = explicit;
+            right.selection.agent_id = "agent-other".into();
+            right.selection.run_id = "run-other".into();
+            right.key = "synthetic-start-2".into();
+            let (a, b) = tokio::join!(
+                prepare_start(
+                    &left_store,
+                    caller(),
+                    left,
+                    NoopSpawnAdmission.reserve().await,
+                    CancellationToken::new()
+                ),
+                prepare_start(
+                    &right_store,
+                    caller(),
+                    right,
+                    NoopSpawnAdmission.reserve().await,
+                    CancellationToken::new()
+                )
+            );
+            let results = [a, b];
+            let counts = [
+                left_count.load(Ordering::SeqCst),
+                right_count.load(Ordering::SeqCst),
+            ];
+            let winner = results
+                .iter()
+                .position(|result| matches!(result, Ok(PrepareOutcome::Prepared(_))))
+                .expect("one winner");
+            let loser = 1 - winner;
+            assert_eq!(
+                results
                     .iter()
-                    .position(|result| matches!(result, Ok(PrepareOutcome::Prepared(_))))
-                    .expect("one winner");
-                let loser = 1 - winner;
-                assert_eq!(
-                    results
-                        .iter()
-                        .filter(|result| matches!(result, Ok(PrepareOutcome::Prepared(_))))
-                        .count(),
-                    1
-                );
-                assert_eq!(counts[winner], 1);
-                assert!(
-                    classified_loser(&results[loser], counts[loser], kind == "sqlite"),
-                    "{kind}/{explicit}/{delay}: counts={counts:?} loser={:?}",
-                    results[loser].as_ref().err()
-                );
-                if delay {
-                    assert_eq!(
-                        counts[loser], 0,
-                        "controlled admitted callback must expose real queued expiry"
-                    );
+                    .filter(|result| matches!(result, Ok(PrepareOutcome::Prepared(_))))
+                    .count(),
+                1
+            );
+            assert_eq!(counts[winner], 1);
+            assert!(
+                classified_loser(&results[loser], counts[loser], kind == "sqlite"),
+                "{kind}/{explicit}: counts={counts:?} loser={:?}",
+                results[loser].as_ref().err()
+            );
+            let Ok(PrepareOutcome::Prepared(prepared)) = &results[winner] else {
+                unreachable!()
+            };
+            let view = fixture.storage.read(caller()).await.unwrap();
+            let leases = view.read_leases().await.unwrap();
+            assert_eq!(leases, vec![prepared.lease.clone()]);
+            let intents = view.read_pending_intents(0, 1000).await.unwrap();
+            assert_eq!(intents, vec![prepared.intent.clone()]);
+            assert_eq!(
+                intents[0].payload,
+                IntentPayload::ProcessStart {
+                    run: prepared.lease.run.clone()
                 }
-                let Ok(PrepareOutcome::Prepared(prepared)) = &results[winner] else {
-                    unreachable!()
-                };
-                let view = fixture.storage.read(caller()).await.unwrap();
-                let leases = view.read_leases().await.unwrap();
-                assert_eq!(leases, vec![prepared.lease.clone()]);
-                let intents = view.read_pending_intents(0, 1000).await.unwrap();
-                assert_eq!(intents, vec![prepared.intent.clone()]);
-                assert_eq!(
-                    intents[0].payload,
-                    IntentPayload::ProcessStart {
-                        run: prepared.lease.run.clone()
-                    }
-                );
-                assert_eq!(
-                    view.get(EntityKind::Task, "task").await.unwrap().as_ref(),
-                    Some(&prepared.task)
-                );
-                assert_eq!(
-                    prepared.task.revision,
-                    orch_core::store::Revision::ONE.next().unwrap()
-                );
-                assert_eq!(
-                    view.get(EntityKind::Agent, &prepared.lease.agent)
-                        .await
-                        .unwrap()
-                        .as_ref(),
-                    Some(&prepared.agent)
-                );
-                assert_eq!(
-                    prepared.agent.revision,
-                    orch_core::store::Revision::ONE.next().unwrap()
-                );
-                assert_eq!(
-                    view.get(EntityKind::Agent, agents[loser].entity.id())
-                        .await
-                        .unwrap()
-                        .as_ref(),
-                    Some(&agents[loser])
-                );
-                assert_eq!(
-                    view.get(EntityKind::Run, &prepared.lease.run)
-                        .await
-                        .unwrap()
-                        .as_ref(),
-                    Some(&prepared.run)
-                );
-                let losing_run = if loser == 0 { "run" } else { "run-other" };
-                assert!(
-                    view.get(EntityKind::Run, losing_run)
-                        .await
-                        .unwrap()
-                        .is_none()
-                );
-                drop(view);
-                // Positive semantic control, admitted separately with the original
-                // stale selection and ordinary budget. No retry loop or waiver.
-                let count = Arc::new(AtomicUsize::new(0));
-                let positive = CountClaims {
-                    inner: fixture.storage.clone(),
-                    callbacks: count.clone(),
-                    delay: false,
-                    callback_error: false,
-                };
-                let mut stale = request();
-                stale.explicit = explicit;
-                stale.selection.agent_id = agents[loser].entity.id().into();
-                stale.selection.run_id = "run-stale-positive".into();
-                stale.key = "synthetic-stale-positive".into();
-                let stale = prepare_start(
-                    &positive,
-                    caller(),
-                    stale,
-                    NoopSpawnAdmission.reserve().await,
-                    CancellationToken::new(),
-                )
-                .await;
-                assert!(classified_loser(
-                    &stale,
-                    count.load(Ordering::SeqCst),
-                    false
-                ));
-                let count = Arc::new(AtomicUsize::new(0));
-                let injected = CountClaims {
-                    inner: fixture.storage.clone(),
-                    callbacks: count.clone(),
-                    delay: false,
-                    callback_error: true,
-                };
-                let mut input = request();
-                input.key = "synthetic-callback-overload".into();
-                let error = prepare_start(
-                    &injected,
-                    caller(),
-                    input,
-                    NoopSpawnAdmission.reserve().await,
-                    CancellationToken::new(),
-                )
-                .await;
-                assert_eq!(count.load(Ordering::SeqCst), 1);
-                assert!(
-                    !classified_loser(&error, 1, true),
-                    "callback overload must not qualify as admission refusal"
-                );
-                assert!(!classified_loser(
-                    &Err(StartError::Store(StoreError::Backend(
-                        orch_core::Error::other("different backend")
-                    ))),
-                    0,
-                    true
-                ));
-                eprintln!(
-                    "I1_CLASSIFIED kind={kind} explicit={explicit} controlled_expiry={delay} callbacks={counts:?} one_winner=true exact_loser_unchanged=true stale_positive=true callback_overload_rejected=true"
-                );
-                if let Some(sql) = fixture.sqlite {
-                    sql.close().await.unwrap();
-                }
+            );
+            assert_eq!(
+                view.get(EntityKind::Task, "task").await.unwrap().as_ref(),
+                Some(&prepared.task)
+            );
+            assert_eq!(
+                prepared.task.revision,
+                orch_core::store::Revision::ONE.next().unwrap()
+            );
+            assert_eq!(
+                view.get(EntityKind::Agent, &prepared.lease.agent)
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                Some(&prepared.agent)
+            );
+            assert_eq!(
+                prepared.agent.revision,
+                orch_core::store::Revision::ONE.next().unwrap()
+            );
+            assert_eq!(
+                view.get(EntityKind::Agent, agents[loser].entity.id())
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                Some(&agents[loser])
+            );
+            assert_eq!(
+                view.get(EntityKind::Run, &prepared.lease.run)
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                Some(&prepared.run)
+            );
+            let losing_run = if loser == 0 { "run" } else { "run-other" };
+            assert!(
+                view.get(EntityKind::Run, losing_run)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            drop(view);
+            // Positive semantic control, admitted separately with the original
+            // stale selection and ordinary budget. No retry loop or waiver.
+            let count = Arc::new(AtomicUsize::new(0));
+            let positive = CountClaims {
+                inner: fixture.storage.clone(),
+                callbacks: count.clone(),
+                callback_error: false,
+            };
+            let mut stale = request();
+            stale.explicit = explicit;
+            stale.selection.agent_id = agents[loser].entity.id().into();
+            stale.selection.run_id = "run-stale-positive".into();
+            stale.key = "synthetic-stale-positive".into();
+            let stale = prepare_start(
+                &positive,
+                caller(),
+                stale,
+                NoopSpawnAdmission.reserve().await,
+                CancellationToken::new(),
+            )
+            .await;
+            assert!(classified_loser(
+                &stale,
+                count.load(Ordering::SeqCst),
+                false
+            ));
+            let count = Arc::new(AtomicUsize::new(0));
+            let injected = CountClaims {
+                inner: fixture.storage.clone(),
+                callbacks: count.clone(),
+                callback_error: true,
+            };
+            let mut input = request();
+            input.key = "synthetic-callback-overload".into();
+            let error = prepare_start(
+                &injected,
+                caller(),
+                input,
+                NoopSpawnAdmission.reserve().await,
+                CancellationToken::new(),
+            )
+            .await;
+            assert_eq!(count.load(Ordering::SeqCst), 1);
+            assert!(
+                !classified_loser(&error, 1, true),
+                "callback overload must not qualify as admission refusal"
+            );
+            assert!(!classified_loser(
+                &Err(StartError::Store(StoreError::Backend(
+                    orch_core::Error::other("different backend")
+                ))),
+                0,
+                true
+            ));
+            eprintln!(
+                "I1_CLASSIFIED kind={kind} explicit={explicit} callbacks={counts:?} one_winner=true exact_loser_unchanged=true stale_positive=true callback_overload_rejected=true"
+            );
+            if let Some(sql) = fixture.sqlite {
+                sql.close().await.unwrap();
             }
         }
     }
@@ -2285,6 +2275,13 @@ async fn native_adapter_receipt_faults_release_only_the_exact_confirmed_child() 
                 let mut supervised = started.supervised;
                 let events = supervised.handle.events.by_ref().collect::<Vec<_>>().await;
                 assert!(events.iter().all(|event| event.is_ok()));
+                let exit =
+                    tokio::time::timeout(Duration::from_secs(5), supervised.wait_original_exit())
+                        .await
+                        .unwrap();
+                assert!(exit.is_affirmed());
+                assert_eq!(exit.code, Some(0));
+                assert_eq!(supervised.original_exit(), Some(exit));
                 supervised.reap().await.unwrap();
                 assert_eq!(std::fs::read(path.join("marker")).unwrap(), b"x");
             } else {
@@ -2307,6 +2304,494 @@ async fn native_adapter_receipt_faults_release_only_the_exact_confirmed_child() 
                 "NATIVE_RECEIPT kind={kind} mode={mode} writes=1 reads=1 marker={} reaped=true",
                 usize::from(mode == 1)
             );
+        }
+    }
+}
+
+#[tokio::test]
+async fn branch_revision_exhaustion_keeps_the_file_claim_and_awaited_abort_error() {
+    let fixture = Fixture::new("file").await;
+    seed(fixture.storage.as_ref(), TaskStatus::Todo, 0, false).await;
+    let path = fixture
+        .root
+        .path()
+        .join("file/p-73796e746865746963/state.json");
+    let mut doc: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let rows = doc["records"].as_array_mut().unwrap();
+    let task = rows
+        .iter_mut()
+        .find(|row| {
+            let record: Record = serde_json::from_value((*row).clone()).unwrap();
+            matches!(record.entity, Entity::Task(_))
+        })
+        .unwrap();
+    task["revision"] = serde_json::json!(u64::MAX - 1);
+    std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+
+    let mut input = request();
+    input.selection.task_revision =
+        serde_json::from_value(serde_json::json!(u64::MAX - 1)).unwrap();
+    let PrepareOutcome::Prepared(mut prepared) = prepare(fixture.storage.as_ref(), input).await
+    else {
+        panic!("file claim at maximum revision")
+    };
+    assert_eq!(prepared.task.revision.get(), u64::MAX);
+    let durable = state(fixture.storage.as_ref()).await;
+    let expected = prepared.identity(caller());
+    drop(prepared.admission.take());
+    let identity = orch_core::process::ProcessIdentity {
+        pid: 4242,
+        start: orch_core::process::ProcessStart::from_recorded("synthetic:1").unwrap(),
+    };
+    let child = HeldChild::new(Box::new(FailingAbort(identity.clone())));
+    let result = commit_held_start(
+        fixture.storage.as_ref(),
+        caller(),
+        *prepared,
+        child,
+        Arc::new(FakeHeldProcessManager::new()),
+        HeldPublication {
+            branch: Some("orch/task".into()),
+            prompt: "p".into(),
+            workspace_display: "d".into(),
+            events: events(),
+        },
+        CancellationToken::new(),
+    )
+    .await;
+    let Err(StartError::AfterClaim(failure)) = result else {
+        panic!("revision exhaustion must return the preparing claim and abort failure")
+    };
+    assert_eq!(failure.phase, StartPhase::Preparing);
+    assert_eq!(failure.claim.task, expected.task);
+    assert_eq!(failure.claim.run, expected.run);
+    assert_eq!(failure.claim.lease, expected.lease);
+    assert_eq!(failure.claim.intent, expected.intent);
+    assert_eq!(failure.claim.process, Some(identity));
+    assert!(matches!(
+        *failure.cause,
+        StartError::Store(StoreError::CounterExhausted)
+    ));
+    assert_eq!(failure.cleanup.unwrap().to_string(), "reap timeout");
+    assert_eq!(state(fixture.storage.as_ref()).await, durable);
+}
+
+#[tokio::test]
+async fn owned_policy_only_enumerates_tasks_for_dependencies_or_scope() {
+    use orch_infra::sqlite::{ConnectionRole, Synchronous, open_connection};
+    for (paused, deps, scope, corrupt) in [
+        (false, false, None, true),
+        (false, false, Some(vec![]), true),
+        (true, true, Some(vec!["src/**".into()]), true),
+        (false, true, None, true),
+        (false, false, Some(vec!["src/**".into()]), true),
+        (false, true, None, false),
+        (false, false, Some(vec!["src/**".into()]), false),
+    ] {
+        let constrained = deps || scope.as_ref().is_some_and(|paths| !paths.is_empty());
+        let (_root, data, storage) = sqlite_fixture();
+        seed(&storage, TaskStatus::Todo, 0, false).await;
+        let revision = storage
+            .transaction(caller(), Lane::Entities, move |unit| {
+                let row = unit.get(EntityKind::Task, "task")?.unwrap();
+                let Entity::Task(mut task) = row.entity else {
+                    panic!("task")
+                };
+                let mut other = task.clone();
+                other.id = "other".into();
+                other.status = TaskStatus::InProgress;
+                other.scope = Some(vec!["src/start.rs".into()]);
+                unit.create(Entity::Task(other))?;
+                task.scope = scope;
+                if deps {
+                    task.depends_on.push("other".into());
+                }
+                if paused {
+                    let goal = serde_json::from_value(serde_json::json!({
+                    "id":"paused", "title":"paused", "description":"", "status":"paused",
+                    "created_at":"1970-01-01T00:00:00.000Z", "updated_at":"1970-01-01T00:00:00.000Z"
+                })).unwrap();
+                    unit.create(Entity::Goal(Box::new(goal)))?;
+                    task.goal_id = Some("paused".into());
+                }
+                Ok(unit.update(Entity::Task(task), row.revision)?.revision)
+            })
+            .await
+            .unwrap();
+        if corrupt {
+            let conn = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal).unwrap();
+            assert_eq!(conn.execute(
+                "UPDATE task_details SET detail_sha256=printf('%064d',0) WHERE project_id='synthetic' AND task_id='other'",
+                [],
+            ).unwrap(), 1);
+        }
+        let mut input = request();
+        input.selection.task_revision = revision;
+        // The damaged row differentiates skipped enumeration from merely
+        // reading the full store and reaching the same policy result.
+        let outcome = prepare_start_mode(
+            &storage,
+            caller(),
+            input,
+            NoopSpawnAdmission.reserve().await,
+            CancellationToken::new(),
+            true,
+        )
+        .await;
+        if paused || !corrupt {
+            assert!(matches!(
+                outcome,
+                Ok(PrepareOutcome::Refused(Refusal::TaskUnavailable))
+            ));
+        } else if constrained {
+            assert!(matches!(outcome, Err(StartError::PrepareUnknown { .. })));
+        } else {
+            assert!(
+                matches!(outcome, Ok(PrepareOutcome::Prepared(_))),
+                "{:?}",
+                outcome.err()
+            );
+        }
+        storage.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn sqlite_claim_expires_after_enqueue_without_entering_its_callback() {
+    use std::{task::Poll, time::Instant};
+    for explicit in [false, true] {
+        let fixture = Fixture::new("sqlite").await;
+        seed(fixture.storage.as_ref(), TaskStatus::Todo, 0, false).await;
+        let before = state(fixture.storage.as_ref()).await;
+        let sql = fixture.sqlite.as_ref().unwrap();
+        let (entered, running) = tokio::sync::oneshot::channel();
+        let (unblock, wait) = std::sync::mpsc::channel();
+        let mut hold = sql.retained_write(caller(), Lane::Claims, None);
+        let blocker = hold.attempt(Box::new(move |_| {
+            entered.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            Ok(())
+        }));
+        let exercise = async {
+            let unblock = unblock;
+            tokio::time::timeout(Duration::from_secs(5), running)
+                .await
+                .unwrap()
+                .unwrap();
+            let callbacks = Arc::new(AtomicUsize::new(0));
+            let counted = CountClaims {
+                inner: fixture.storage.clone(),
+                callbacks: callbacks.clone(),
+                callback_error: false,
+            };
+            let mut req = request();
+            req.explicit = explicit;
+            let mut loser = std::pin::pin!(prepare_start(
+                &counted,
+                caller(),
+                req,
+                NoopSpawnAdmission.reserve().await,
+                CancellationToken::new(),
+            ));
+            // SQLite submits synchronously before the first receipt await. The
+            // occupied writer makes Pending evidence of a queued request.
+            assert!(matches!(futures::poll!(loser.as_mut()), Poll::Pending));
+            let after_enqueue = Instant::now() + Duration::from_millis(50);
+            tokio::time::sleep_until(after_enqueue.into()).await;
+            assert!(Instant::now() >= after_enqueue);
+            unblock.send(()).unwrap();
+            let result = tokio::time::timeout(Duration::from_secs(5), loser)
+                .await
+                .unwrap();
+            assert!(classified_loser(
+                &result,
+                callbacks.load(Ordering::SeqCst),
+                true
+            ));
+            assert_eq!(callbacks.load(Ordering::SeqCst), 0);
+            assert_eq!(state(fixture.storage.as_ref()).await, before);
+        };
+        let (blocker, ()) = tokio::join!(blocker, exercise);
+        blocker.unwrap().result.unwrap();
+        fixture.sqlite.unwrap().close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn owned_preparing_recovery_orders_readback_and_does_not_replay_the_claim() {
+    for kind in ["memory", "file", "sqlite"] {
+        for mode in [1, 2, 3] {
+            let fixture = Fixture::new(kind).await;
+            seed(fixture.storage.as_ref(), TaskStatus::Todo, 0, true).await;
+            let before = state(fixture.storage.as_ref()).await;
+            let storage = FaultStorage {
+                inner: fixture.storage.clone(),
+                mode,
+                writes: AtomicUsize::new(0),
+                reads: AtomicUsize::new(0),
+            };
+            let request = request();
+            let key = request.key.clone();
+            let hash = request.request_sha256.clone();
+            let outcome = prepare_start_mode(
+                &storage,
+                caller(),
+                request,
+                NoopSpawnAdmission.reserve().await,
+                CancellationToken::new(),
+                true,
+            )
+            .await;
+            assert_eq!(storage.writes.load(Ordering::SeqCst), 1);
+            assert_eq!(storage.reads.load(Ordering::SeqCst), 1);
+            let durable = state(fixture.storage.as_ref()).await;
+            let receipt = replay_start(fixture.storage.as_ref(), caller(), key, hash, 1000)
+                .await
+                .unwrap();
+            match (mode, outcome) {
+                (1, Ok(PrepareOutcome::Prepared(prepared))) => {
+                    assert_eq!(durable.0, [prepared.task, prepared.agent, prepared.run]);
+                    assert_eq!(durable.1, [prepared.lease]);
+                    assert_eq!(durable.2, [prepared.intent]);
+                    assert!(durable.3.is_none());
+                    assert!(durable.4.is_empty());
+                    assert_eq!(receipt, Some(Some("run".into())));
+                }
+                (
+                    2,
+                    Err(StartError::PrepareUnknown {
+                        primary,
+                        settlement: None,
+                    }),
+                ) => {
+                    assert_eq!(primary.to_string(), "exact rolled back commit");
+                    assert_eq!(durable, before);
+                    assert_eq!(receipt, None);
+                }
+                (
+                    3,
+                    Err(StartError::PrepareUnknown {
+                        primary,
+                        settlement: Some(settlement),
+                    }),
+                ) => {
+                    assert_eq!(primary.to_string(), "exact lost commit receipt");
+                    assert_eq!(settlement.to_string(), "unreadable fresh snapshot");
+                    assert_eq!(durable.1.len(), 1);
+                    assert_eq!(receipt, Some(Some("run".into())));
+                }
+                (_, outcome) => panic!("{kind}/{mode}: {:?}", outcome.err()),
+            }
+            if let Some(sql) = fixture.sqlite {
+                sql.close().await.unwrap();
+            }
+        }
+    }
+}
+
+struct RunningReceiptGate {
+    inner: Arc<dyn Storage>,
+    settled: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    receipt: tokio::sync::Notify,
+}
+#[async_trait]
+impl Storage for RunningReceiptGate {
+    async fn read(&self, caller: Caller) -> orch_core::store::Result<Box<dyn ReadSnapshot>> {
+        self.inner.read(caller).await
+    }
+    async fn write(
+        &self,
+        caller: Caller,
+        lane: Lane,
+        work: WriteWork,
+    ) -> orch_core::store::Result<()> {
+        self.inner.write(caller, lane, work).await?;
+        let settled = self.settled.lock().unwrap().take();
+        if let Some(settled) = settled {
+            settled.send(()).unwrap();
+            self.receipt.notified().await;
+        }
+        Ok(())
+    }
+    async fn write_daemon_owned(
+        &self,
+        caller: Caller,
+        lane: Lane,
+        work: WriteWork,
+        evidence: Arc<dyn orch_core::store::CommitEvidence>,
+    ) -> orch_core::store::Result<()> {
+        self.inner
+            .write_daemon_owned(caller, lane, work, evidence)
+            .await
+    }
+}
+
+#[tokio::test]
+async fn owned_running_settles_before_cancellation_or_already_committed_revocation_can_return() {
+    for kind in ["memory", "file", "sqlite"] {
+        for cancel in [false, true] {
+            let fixture = Fixture::new(kind).await;
+            seed(fixture.storage.as_ref(), TaskStatus::Todo, 0, false).await;
+            let PrepareOutcome::Prepared(mut prepared) =
+                prepare(fixture.storage.as_ref(), request()).await
+            else {
+                panic!("prepare")
+            };
+            let (send, settled) = tokio::sync::oneshot::channel();
+            let gate = RunningReceiptGate {
+                inner: fixture.storage.clone(),
+                settled: std::sync::Mutex::new(Some(send)),
+                receipt: tokio::sync::Notify::new(),
+            };
+            let token = CancellationToken::new();
+            let manager = Arc::new(FakeHeldProcessManager::new());
+            let child = held(&mut prepared, &manager).await;
+            let identity = child.identity().clone();
+            let lease = prepared.lease.clone();
+            let mut start = std::pin::pin!(commit_held_start_mode(
+                &gate,
+                caller(),
+                *prepared,
+                child,
+                manager.clone(),
+                HeldPublication {
+                    branch: None,
+                    prompt: "p".into(),
+                    workspace_display: "d".into(),
+                    events: events(),
+                },
+                token.clone(),
+                true,
+            ));
+            tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::select! {
+                    _ = &mut start => panic!("returned before Running receipt"),
+                    result = settled => result.unwrap(),
+                }
+            })
+            .await
+            .unwrap();
+            if cancel {
+                token.cancel();
+            } else {
+                let lease = lease.clone();
+                fixture
+                    .storage
+                    .transaction(caller(), Lane::Claims, move |unit| {
+                        unit.release_lease(&lease.task, &lease.lineage, lease.epoch)?;
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+            }
+            assert!(
+                futures::poll!(start.as_mut()).is_pending(),
+                "receipt still held"
+            );
+            assert_eq!(manager.counts(), (1, 0, 0, 0));
+            gate.receipt.notify_one();
+            let Err(StartError::AfterClaim(failure)) =
+                tokio::time::timeout(Duration::from_secs(5), start)
+                    .await
+                    .unwrap()
+            else {
+                panic!("confirmed child was released")
+            };
+            assert_eq!(failure.phase, StartPhase::RunningConfirmed);
+            assert_eq!(failure.claim.lease, lease);
+            assert_eq!(failure.claim.process, Some(identity));
+            if cancel {
+                assert!(matches!(*failure.cause, StartError::Cancelled));
+            } else {
+                assert!(matches!(
+                    *failure.cause,
+                    StartError::Store(StoreError::StaleEpoch)
+                ));
+            }
+            assert!(failure.cleanup.is_none());
+            assert_eq!(manager.counts(), (1, 0, 1, 1));
+            let durable = state(fixture.storage.as_ref()).await;
+            assert_eq!(durable.1.len(), usize::from(cancel));
+            assert!(durable.2.is_empty());
+            assert_eq!(durable.4, events());
+            if let Some(sql) = fixture.sqlite {
+                sql.close().await.unwrap();
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn owned_branch_publication_round_trips_and_mismatched_metadata_blocks_receipt_recovery() {
+    for kind in ["memory", "file", "sqlite"] {
+        for mode in [7, 8] {
+            let fixture = Fixture::new(kind).await;
+            seed(fixture.storage.as_ref(), TaskStatus::Todo, 0, false).await;
+            let PrepareOutcome::Prepared(mut prepared) =
+                prepare(fixture.storage.as_ref(), request()).await
+            else {
+                panic!("prepare")
+            };
+            let manager = Arc::new(FakeHeldProcessManager::new());
+            let child = held(&mut prepared, &manager).await;
+            let before = prepared.task.clone();
+            let fault = FaultStorage {
+                inner: fixture.storage.clone(),
+                mode,
+                writes: AtomicUsize::new(0),
+                reads: AtomicUsize::new(0),
+            };
+            let result = commit_held_start_mode(
+                &fault,
+                caller(),
+                *prepared,
+                child,
+                manager.clone(),
+                HeldPublication {
+                    branch: Some("orch/task".into()),
+                    prompt: "p".into(),
+                    workspace_display: "workspace-display".into(),
+                    events: events(),
+                },
+                CancellationToken::new(),
+                true,
+            )
+            .await;
+            let durable = state(fixture.storage.as_ref()).await;
+            let task = &durable.0[0];
+            let Entity::Task(payload) = &task.entity else {
+                panic!("task")
+            };
+            assert_eq!(payload.workspace.as_deref(), Some("workspace-display"));
+            assert_eq!(
+                payload.proof.as_ref().unwrap().branch.as_deref(),
+                Some(if mode == 7 {
+                    "orch/task"
+                } else {
+                    "orch/changed"
+                }),
+            );
+            assert_eq!(
+                task.revision.get(),
+                before.revision.get() + if mode == 7 { 1 } else { 2 },
+            );
+            assert_eq!(durable.4, events());
+            assert_eq!(fault.reads.load(Ordering::SeqCst), 1);
+            if mode == 7 {
+                let started = result.unwrap();
+                assert_eq!(started.run, durable.0[2]);
+                assert_eq!(manager.counts(), (1, 1, 0, 1));
+            } else {
+                let Err(StartError::AfterClaim(failure)) = result else {
+                    panic!("metadata mismatch")
+                };
+                assert_eq!(failure.phase, StartPhase::CommitUnknown);
+                assert_eq!(manager.counts(), (1, 0, 1, 1));
+            }
+            if let Some(sql) = fixture.sqlite {
+                sql.close().await.unwrap();
+            }
         }
     }
 }

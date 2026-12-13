@@ -1,7 +1,9 @@
 use super::owner::*;
 use super::tests::seed;
 use super::*;
-use crate::container::finish_spool::port::{SelectedFinish, Selection, SpoolError, TraversalStep};
+use crate::container::finish_spool::port::{
+    DecisionContext, SelectedFinish, Selection, SpoolError, TraversalStep,
+};
 use crate::container::{
     diagnostic_fixture::Fixture,
     finish_spool::{
@@ -2678,6 +2680,9 @@ async fn terminal_outcomes_explicit_overrides_accounting_and_cleanup_replay_once
                         r.policy.local_accounting = local;
                         r.policy.remove_workspace = true;
                         r.policy.completion_override = override_status;
+                        // Retained records of the earlier spool format carry no
+                        // decision; only that recovery route may read them.
+                        r.policy.decision = None;
                         let expected =
                             override_status.unwrap_or(if outcome == RunStatus::Succeeded {
                                 TaskStatus::Review
@@ -2752,7 +2757,10 @@ async fn terminal_outcomes_explicit_overrides_accounting_and_cleanup_replay_once
                         assert_eq!(totals.tokens_input, Some(0));
                         assert_eq!(totals.tokens_output, None);
                         drop(view);
-                        assert_eq!(owner.submit(r).await, Ok(Disposition::Committed));
+                        // The same retained record, redelivered, settles once.
+                        sp.persist(r).await.unwrap();
+                        owner.recover().await.unwrap();
+                        assert!(owner.recover().await.unwrap().claims_allowed());
                         let view = f.storage.read(caller()).await.unwrap();
                         assert_eq!(view.read_totals().await.unwrap(), totals);
                         assert_eq!(view.read_pending_intents(0, 100).await.unwrap(), intents);
@@ -3060,6 +3068,7 @@ async fn authorized_override_cannot_escape_stale_or_reassigned_claim_guards() {
                 // A synthetic prior decision authorizes Done only for this exact
                 // project/task/run/attempt. It grants no claim ownership.
                 r.policy.completion_override = Some(TaskStatus::Done);
+                r.policy.decision = Some(DecisionContext::ExplicitOverride);
                 let original_lineage = r.lineage.clone();
                 let old = r.clone();
                 f.storage
@@ -3746,7 +3755,7 @@ async fn native_adapter_start_records_the_real_child_before_release_and_finishes
                 last_event_number: None,
                 event_gaps: vec![],
                 policy: FinishPolicy {
-                    decision: None,
+                    decision: Some(DecisionContext::Ordinary),
                     attempt: 1,
                     max_attempts: 3,
                     task_autonomous: false,
