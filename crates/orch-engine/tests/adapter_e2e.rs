@@ -353,6 +353,232 @@ async fn claude_success_releases_the_dependent() {
     assert_eq!(rig.processes.spawns().len(), 2);
 }
 
+// ── Failed-run usage and terminal classification ──────────────────────────
+//
+// A failed run keeps the usage its provider reported and the error kind of the
+// failure that ended it, whichever event carried them.
+
+const FAILED_TASK: &str = "tsk_failed";
+
+/// One single-attempt task on `adapter`, spawned and waiting for its child.
+async fn failing_rig(
+    adapter: Arc<dyn orch_core::adapter::Adapter>,
+    kind: &str,
+    processes: Arc<ScriptedProcessManager>,
+) -> Rig {
+    let rig = Rig::with_config(
+        vec![Task {
+            max_attempts: 1,
+            ..task(FAILED_TASK, "Fail once")
+        }],
+        vec![agent("agt_failed", "failing-engineer", kind)],
+        adapter,
+        processes,
+        default_config(),
+    );
+    rig.orchestrator.daemon_tick(true).await.unwrap();
+    assert_eq!(rig.task(FAILED_TASK).status, TaskStatus::InProgress);
+    rig
+}
+
+/// Write `lines` to the child's stdout, then end it with `exit_code`.
+async fn script_child(rig: &Rig, lines: &[serde_json::Value], exit_code: i32) {
+    for line in lines {
+        rig.processes.write_line(&line.to_string()).await;
+    }
+    rig.processes.close_stdout();
+    rig.processes.close_stderr();
+    rig.processes.exit(exit_code);
+}
+
+async fn failed_run(rig: &Rig) -> orch_domain::Run {
+    rig.wait_for_status(FAILED_TASK, TaskStatus::Failed).await;
+    let run = only_run(rig);
+    assert_eq!(run.status, RunStatus::Failed);
+    run
+}
+
+fn usage_of(run: &orch_domain::Run) -> Option<(u64, u64)> {
+    run.tokens
+        .as_ref()
+        .map(|tokens| (tokens.input, tokens.output))
+}
+
+#[tokio::test]
+async fn a_failed_codex_turn_keeps_its_usage_on_the_failed_run() {
+    let processes = ScriptedProcessManager::new(12345);
+    let rig = failing_rig(
+        Arc::new(orch_infra::adapters::CodexAdapter::new(processes.clone())),
+        "codex",
+        processes,
+    )
+    .await;
+    script_child(
+        &rig,
+        &[serde_json::json!({
+            "type": "turn.failed",
+            "error": "provider failed",
+            "usage": {"input_tokens": 11, "output_tokens": 7}
+        })],
+        1,
+    )
+    .await;
+
+    let run = failed_run(&rig).await;
+    assert_eq!(run_event_types(&rig, &run.id), [RunEventType::Error]);
+    assert_eq!(usage_of(&run), Some((11, 7)));
+}
+
+#[tokio::test]
+async fn a_failed_opencode_step_keeps_its_usage_on_the_failed_run() {
+    let processes = ScriptedProcessManager::new(12345);
+    let rig = failing_rig(
+        Arc::new(orch_infra::adapters::OpenCodeAdapter::new(
+            processes.clone(),
+        )),
+        "opencode",
+        processes,
+    )
+    .await;
+    script_child(
+        &rig,
+        &[serde_json::json!({
+            "type": "step_finish",
+            "part": {
+                "type": "step-finish",
+                "reason": "error",
+                "error": "model overloaded",
+                "tokens": {"input": 5, "output": 1}
+            }
+        })],
+        1,
+    )
+    .await;
+
+    let run = failed_run(&rig).await;
+    assert_eq!(run_event_types(&rig, &run.id), [RunEventType::Error]);
+    assert_eq!(usage_of(&run), Some((5, 1)));
+}
+
+/// What a success reads is the terminal event's usage, never the usage of an
+/// error the run recovered from.
+#[tokio::test]
+async fn a_recovered_error_does_not_replace_the_usage_of_a_successful_run() {
+    let processes = ScriptedProcessManager::new(12345);
+    let rig = failing_rig(
+        Arc::new(orch_infra::adapters::CodexAdapter::new(processes.clone())),
+        "codex",
+        processes,
+    )
+    .await;
+    script_child(
+        &rig,
+        &[
+            serde_json::json!({
+                "type": "turn.failed",
+                "error": "transient",
+                "usage": {"input_tokens": 90, "output_tokens": 80}
+            }),
+            serde_json::json!({
+                "type": "turn.completed",
+                "usage": {"input_tokens": 3, "output_tokens": 2}
+            }),
+        ],
+        0,
+    )
+    .await;
+
+    rig.wait_for_status(FAILED_TASK, TaskStatus::Done).await;
+    let run = only_run(&rig);
+    assert_eq!(run.status, RunStatus::Succeeded);
+    assert_eq!(usage_of(&run), Some((3, 2)));
+}
+
+/// The result a Claude run ends with decides its error kind, even after an
+/// earlier event of the same run classified differently.
+async fn check_claude_terminal_kind(exit_code: i32) {
+    let prompt_dir = tempfile::tempdir().unwrap();
+    let rig = claude_rig(1, CLAUDE_RETRY_DELAY_MS, prompt_dir.path()).await;
+    rig.processes
+        .write_line(r#"{"type":"error","error":{"message":"401 Unauthorized"}}"#)
+        .await;
+    finish_claude(
+        &rig,
+        &serde_json::json!({
+            "type": "result",
+            "is_error": true,
+            "subtype": "error_during_execution",
+            "errors": ["429 Too Many Requests"],
+            "usage": {"input_tokens": 11, "output_tokens": 7}
+        }),
+        exit_code,
+    )
+    .await;
+    rig.wait_for_status(CLAUDE_TASK, TaskStatus::Failed).await;
+
+    let run = only_run(&rig);
+    assert_eq!(run.status, RunStatus::Failed);
+    assert_eq!(run.error_kind, Some(AdapterErrorKind::RateLimit));
+    assert_eq!(usage_of(&run), Some((11, 7)));
+    assert_eq!(
+        rig.agent("agt_claude")
+            .last_error
+            .expect("agent error")
+            .kind,
+        AdapterErrorKind::RateLimit.as_str(),
+    );
+}
+
+#[tokio::test]
+async fn a_claude_terminal_rate_limit_overrides_an_earlier_auth_error_at_exit_zero() {
+    check_claude_terminal_kind(0).await;
+}
+
+#[tokio::test]
+async fn a_claude_terminal_rate_limit_overrides_an_earlier_auth_error_at_exit_one() {
+    check_claude_terminal_kind(1).await;
+}
+
+/// With no terminal result to classify, the exit code is only a fallback: an
+/// earlier event's classification stands, and without one the exit decides.
+#[tokio::test]
+async fn a_generic_exit_failure_keeps_the_earlier_classification() {
+    let prompt_dir = tempfile::tempdir().unwrap();
+    let rig = claude_rig(1, CLAUDE_RETRY_DELAY_MS, prompt_dir.path()).await;
+    rig.processes
+        .write_line(r#"{"type":"error","error":{"message":"401 Unauthorized"}}"#)
+        .await;
+    rig.processes.close_stdout();
+    rig.processes.close_stderr();
+    rig.processes.exit(1);
+    rig.wait_for_status(CLAUDE_TASK, TaskStatus::Failed).await;
+
+    let run = only_run(&rig);
+    assert_eq!(
+        run.error.as_deref(),
+        Some("Claude process exited with code 1")
+    );
+    assert_eq!(run.error_kind, Some(AdapterErrorKind::AuthFailed));
+}
+
+#[tokio::test]
+async fn a_generic_exit_failure_without_other_evidence_is_a_process_crash() {
+    let prompt_dir = tempfile::tempdir().unwrap();
+    let rig = claude_rig(1, CLAUDE_RETRY_DELAY_MS, prompt_dir.path()).await;
+    rig.processes.close_stdout();
+    rig.processes.close_stderr();
+    rig.processes.exit(1);
+    rig.wait_for_status(CLAUDE_TASK, TaskStatus::Failed).await;
+
+    let run = only_run(&rig);
+    assert_eq!(
+        run.error.as_deref(),
+        Some("Claude process exited with code 1")
+    );
+    assert_eq!(run.error_kind, Some(AdapterErrorKind::ProcessCrash));
+    assert_eq!(run.tokens, None);
+}
+
 // ── Pi ───────────────────────────────────────────────────────────────────
 
 #[tokio::test]

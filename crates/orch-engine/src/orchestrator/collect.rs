@@ -72,9 +72,16 @@ fn slice_chars(value: &str, max: usize) -> &str {
 #[derive(Default)]
 pub(super) struct Collected {
     tokens: Option<TokenUsage>,
+    /// What an `error` event reported. Read only when the run fails, never
+    /// for a success, so an error the run recovered from cannot replace the
+    /// terminal event's usage.
+    failure_tokens: Option<TokenUsage>,
     result_text: Option<String>,
     last_agent_message: Option<String>,
     last_error_kind: Option<AdapterErrorKind>,
+    /// The classification a terminal `done` event carries for a failed result.
+    /// It outranks `last_error_kind`, which an earlier error event may have set.
+    terminal_error_kind: Option<AdapterErrorKind>,
     /// A set, because an agent commonly edits the same file repeatedly.
     files_changed: BTreeSet<String>,
     /// What the adapter supplied about tokens, model and version. `None`
@@ -92,6 +99,23 @@ pub(super) struct UsageSeed {
 struct ObservedUsage {
     adapter: &'static str,
     usage: RunUsage,
+}
+
+impl Collected {
+    /// The usage a failed run keeps: an error event's own, else the terminal
+    /// `done` event's.
+    fn failure_usage(&self) -> Option<TokenUsage> {
+        self.failure_tokens.or(self.tokens)
+    }
+
+    /// The kind a failed run is recorded with. The terminal result's own
+    /// classification wins, then the last error event's; the stream failure's
+    /// kind is the fallback, which is all a bare exit code has.
+    fn failure_kind(&self, stream_kind: AdapterErrorKind) -> Option<AdapterErrorKind> {
+        self.terminal_error_kind
+            .or(self.last_error_kind)
+            .or(Some(stream_kind))
+    }
 }
 
 impl Orchestrator {
@@ -228,7 +252,8 @@ impl Orchestrator {
 
         if let Some(err) = stream_error {
             let error = err.to_string();
-            let error_kind = collected.last_error_kind.or(Some(err.kind));
+            let error_kind = collected.failure_kind(err.kind);
+            let failure_tokens = collected.failure_usage();
             let entry = {
                 let state = self.inner.state.lock().await;
                 state
@@ -242,7 +267,7 @@ impl Orchestrator {
                         &entry,
                         &error,
                         error_kind,
-                        collected.tokens,
+                        failure_tokens,
                     )
                     .await?;
                 }
@@ -269,7 +294,7 @@ impl Orchestrator {
                                     .finish(
                                         run_id,
                                         RunStatus::Failed,
-                                        collected.tokens,
+                                        failure_tokens,
                                         Some(error.clone()),
                                     )
                                     .await
@@ -338,6 +363,9 @@ impl Orchestrator {
                     }
                     match event.kind {
                         AgentEventKind::Done => {
+                            if let Some(kind) = event.error_kind {
+                                collected.terminal_error_kind = Some(kind);
+                            }
                             if let Some(tokens) = event.tokens {
                                 collected.tokens = Some(create_token_usage(
                                     tokens.input,
@@ -450,6 +478,9 @@ impl Orchestrator {
                             });
                         }
                         AgentEventKind::Error => {
+                            if let Some(tokens) = event.tokens {
+                                collected.failure_tokens = Some(tokens);
+                            }
                             if let Some(kind) = event.error_kind {
                                 collected.last_error_kind = Some(kind);
                             }

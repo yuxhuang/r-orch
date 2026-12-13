@@ -586,6 +586,23 @@ async fn the_failure_kind_is_classified_from_the_provider_text() {
     let error = collected.error.as_ref().expect("failed");
     assert_eq!(error.kind, AdapterErrorKind::RateLimit);
     assert!(!error.message.contains("429"), "{}", error.message);
+    // The stored result event carries the same kind, which is how the
+    // collector ranks it above an earlier event's classification.
+    assert_eq!(
+        collected.first().error_kind,
+        Some(AdapterErrorKind::RateLimit)
+    );
+}
+
+/// A result that is not a failure never carries a kind.
+#[tokio::test]
+async fn a_successful_result_carries_no_error_kind() {
+    let collected = run(Script::lines([
+        json!({"type": "result", "subtype": "success", "result": "429 Too Many Requests"})
+            .to_string(),
+    ]))
+    .await;
+    assert_eq!(collected.expect_ok().first().error_kind, None);
 }
 
 /// Shared-parser control: the same marker-bearing result is still `done` for

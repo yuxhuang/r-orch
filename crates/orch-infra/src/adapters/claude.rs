@@ -399,9 +399,10 @@ fn reason_marker(value: &str) -> &str {
 /// events), while the returned failure is what the stream raises after the
 /// child exits. That failure carries a bounded diagnostic built from the
 /// allowlisted `terminal_reason` and `subtype` markers only. Its kind is still
-/// classified from the full provider text, which is never displayed.
+/// classified from the full provider text, which is never displayed, and is
+/// also carried on the `Done` event so the collector can settle the run with it.
 fn parse_claude_line(line: &str, clock: &dyn Clock) -> Option<(AgentEvent, Option<AdapterError>)> {
-    let event = parse_stream_json_line(line, clock, true)?;
+    let mut event = parse_stream_json_line(line, clock, true)?;
     if event.kind != AgentEventKind::Done {
         return Some((event, None));
     }
@@ -441,6 +442,9 @@ fn parse_claude_line(line: &str, clock: &dyn Clock) -> Option<(AgentEvent, Optio
     .collect::<Vec<_>>()
     .join(": ");
     let kind = classify(&provider_text);
+    // The collector ranks this above an earlier event's classification, which
+    // is only a fallback for a bare exit code.
+    event.error_kind = Some(kind);
     Some((event, Some(AdapterError::with_kind(message, kind, None))))
 }
 
