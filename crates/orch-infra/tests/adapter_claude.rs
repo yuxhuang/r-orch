@@ -5,9 +5,9 @@ mod support;
 use std::sync::Arc;
 
 use orch_core::adapter::{Adapter, AgentEventKind};
-use orch_core::process::{DEFAULT_KILL_GRACE, StdioMode};
+use orch_core::process::{DEFAULT_KILL_GRACE, ProcessManager, StdioMode};
 use orch_domain::{AdapterErrorKind, AgentConfig, ReasoningEffort, TokenUsage};
-use orch_infra::adapters::ClaudeAdapter;
+use orch_infra::adapters::{ClaudeAdapter, CodexAdapter, CursorAdapter, PiAdapter};
 use serde_json::json;
 use support::{Script, ScriptedProcessManager, collect, fixed_clock, params, with_system_prompt};
 
@@ -775,4 +775,407 @@ async fn stop_kills_with_the_default_grace() {
     let pm = ScriptedProcessManager::silent();
     adapter(&pm).stop(5555).await.expect("stop");
     assert_eq!(pm.killed_with_grace(), [(5555, DEFAULT_KILL_GRACE)]);
+}
+
+// ── Oversized stdout frames (#761) ───────────────────────────────────────
+//
+// The shared reader used to truncate any line at 16 KiB, which broke a valid
+// result frame into text the parser could not read: a failed result became
+// plain output and the run succeeded. Claude's stdout is now read whole up to
+// a hard limit, and a frame over it fails the run.
+
+/// 1 MiB, written out here so the tests check the number, not the constant.
+const FRAME_LIMIT: usize = 1_048_576;
+const OLD_CAP: usize = 16_384;
+const OVERFLOW: &str = "Claude stdout frame exceeded 1048576 bytes; the run was stopped";
+
+/// A line of exactly `len` bytes (LF excluded) that parses as `base` with an
+/// added `padding` string.
+fn frame_of(len: usize, mut base: serde_json::Value) -> String {
+    base["padding"] = json!("");
+    let bare = base.to_string();
+    let fill = len.checked_sub(bare.len()).expect("base fits the frame");
+    let line = bare.replacen(
+        r#""padding":"""#,
+        &format!(r#""padding":"{}""#, "p".repeat(fill)),
+        1,
+    );
+    assert_eq!(line.len(), len);
+    line
+}
+
+fn failed_result() -> serde_json::Value {
+    json!({
+        "type": "result",
+        "subtype": "error_during_execution",
+        "is_error": true,
+        "errors": ["429 Too Many Requests"],
+        "usage": {"input_tokens": 4, "output_tokens": 2},
+    })
+}
+
+fn success_result() -> serde_json::Value {
+    json!({
+        "type": "result",
+        "subtype": "success",
+        "is_error": false,
+        "result": "all done",
+        "usage": {"input_tokens": 4, "output_tokens": 2},
+    })
+}
+
+/// A failed result bigger than the old cap, up to exactly the limit, is still
+/// the run's failure: reason, kind and usage all survive, at either exit code.
+#[tokio::test]
+async fn a_failed_result_from_above_the_old_cap_to_the_limit_still_fails_the_run() {
+    for len in [OLD_CAP + 1, 100_000, FRAME_LIMIT] {
+        for exit in [0, 1] {
+            let line = frame_of(len, failed_result());
+            let collected = run(Script::lines([&line]).exit(exit)).await;
+            let case = format!("{len} bytes at exit {exit}");
+            assert_eq!(collected.kinds(), [AgentEventKind::Done], "{case}");
+            assert!(
+                !collected.first().data["padding"]
+                    .as_str()
+                    .unwrap()
+                    .is_empty()
+            );
+            let tokens = collected.first().tokens.expect("usage on the result");
+            assert_eq!((tokens.input, tokens.output), (4, 2), "{case}");
+            let error = collected.error.as_ref().expect("failed");
+            assert_eq!(
+                error.message, "Claude reported a failed result (subtype: error_during_execution)",
+                "{case}"
+            );
+            assert_eq!(error.kind, AdapterErrorKind::RateLimit, "{case}");
+            assert_eq!(error.exit_code, Some(exit), "{case}");
+            assert_eq!(
+                collected.first().error_kind,
+                Some(AdapterErrorKind::RateLimit)
+            );
+        }
+    }
+}
+
+/// The same sizes for a success: the summary and usage reach the run intact.
+#[tokio::test]
+async fn a_successful_result_from_above_the_old_cap_to_the_limit_keeps_its_summary_and_usage() {
+    for len in [OLD_CAP + 1, 100_000, FRAME_LIMIT] {
+        for exit in [0, 1] {
+            let mut base = success_result();
+            base["result"] = json!("s".repeat(len / 2));
+            let line = frame_of(len, base.clone());
+            let collected = run(Script::lines([&line]).exit(exit)).await;
+            let case = format!("{len} bytes at exit {exit}");
+            collected.expect_ok();
+            assert_eq!(collected.kinds(), [AgentEventKind::Done], "{case}");
+            assert_eq!(
+                collected.first().data["result"].as_str(),
+                base["result"].as_str(),
+                "{case}"
+            );
+            let tokens = collected.first().tokens.expect("usage on the result");
+            assert_eq!((tokens.input, tokens.output), (4, 2), "{case}");
+        }
+    }
+}
+
+/// Assistant and tool frames above the old cap are parsed, not turned into
+/// raw text.
+#[tokio::test]
+async fn a_large_assistant_frame_is_parsed_whole() {
+    let message =
+        json!({"role": "assistant", "content": [{"type": "text", "text": "w".repeat(200_000)}]});
+    let line = json!({"type": "assistant", "message": message}).to_string();
+    let collected = run(Script::lines([line]).exit(0)).await;
+    collected.expect_ok();
+    assert_eq!(collected.kinds(), [AgentEventKind::Output]);
+    assert_eq!(collected.first().data, message);
+}
+
+/// One byte over: the frame is not parsed, so it cannot be mistaken for
+/// anything, and the run fails at exit 0 and at exit 1. The failure is fixed
+/// text that never repeats the frame.
+#[tokio::test]
+async fn a_frame_one_byte_over_the_limit_fails_the_run_at_either_exit_code() {
+    for (name, base) in [("failed", failed_result()), ("success", success_result())] {
+        for exit in [0, 1] {
+            let line = frame_of(FRAME_LIMIT + 1, base.clone());
+            let collected = run(Script::lines([&line]).exit(exit)).await;
+            let case = format!("{name} result at exit {exit}");
+            assert!(
+                collected.events.is_empty(),
+                "{case}: {:?}",
+                collected.kinds()
+            );
+            let error = collected.error.as_ref().expect("failed");
+            assert_eq!(error.message, OVERFLOW, "{case}");
+            assert_eq!(error.kind, AdapterErrorKind::ProcessCrash, "{case}");
+            assert_eq!(error.exit_code, None, "{case}");
+        }
+    }
+}
+
+/// A manager that runs a fixed `sh` script in place of `claude` through the
+/// production `SystemProcessManager`, so the child is reaped, and can be
+/// signalled, by the real owner of its exit. It records every call that reaches
+/// a child by number: the overflow stop must make none.
+struct OwnedShell {
+    inner: orch_infra::process::SystemProcessManager,
+    script: String,
+    by_number: std::sync::Mutex<Vec<String>>,
+}
+
+impl OwnedShell {
+    fn new(script: &str) -> Arc<Self> {
+        Arc::new(OwnedShell {
+            inner: orch_infra::process::SystemProcessManager::new(),
+            script: script.to_owned(),
+            by_number: std::sync::Mutex::new(Vec::new()),
+        })
+    }
+
+    fn by_number(&self) -> Vec<String> {
+        self.by_number.lock().expect("calls").clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl ProcessManager for OwnedShell {
+    fn is_alive(&self, pid: u32) -> bool {
+        self.inner.is_alive(pid)
+    }
+
+    fn kill(&self, pid: u32, signal: orch_core::process::Signal) {
+        self.by_number
+            .lock()
+            .expect("calls")
+            .push(format!("kill {pid} {signal:?}"));
+        self.inner.kill(pid, signal);
+    }
+
+    async fn kill_with_grace(&self, pid: u32, grace: std::time::Duration) {
+        self.by_number
+            .lock()
+            .expect("calls")
+            .push(format!("kill_with_grace {pid}"));
+        self.inner.kill_with_grace(pid, grace).await;
+    }
+
+    fn spawn(
+        &self,
+        _command: &str,
+        _args: &[String],
+        opts: orch_core::process::SpawnOptions,
+    ) -> orch_core::Result<orch_core::process::SpawnedChild> {
+        self.inner
+            .spawn("/bin/sh", &["-c".to_owned(), self.script.clone()], opts)
+    }
+}
+
+/// `sh` script text: `bytes` of `x` and no LF.
+fn unterminated(bytes: usize) -> String {
+    format!("head -c {bytes} /dev/zero | tr '\\0' x")
+}
+
+/// Run the adapter over `pm`, in a real directory, with its own cancellation.
+fn execute_in(
+    dir: &std::path::Path,
+    pm: &Arc<dyn ProcessManager>,
+) -> (
+    orch_core::adapter::ExecuteHandle,
+    tokio_util::sync::CancellationToken,
+) {
+    let execute_params = support::with_config(
+        params("test prompt", dir.to_str().expect("utf-8 dir")),
+        config(),
+    );
+    let cancel = execute_params.cancel.clone();
+    let handle = ClaudeAdapter::new(Arc::clone(pm))
+        .with_clock(fixed_clock())
+        .execute(execute_params)
+        .expect("execute");
+    (handle, cancel)
+}
+
+/// No LF ever arrives, and the child neither exits nor closes stdout: the
+/// failure is raised as soon as the frame is over the limit, and the child is
+/// stopped by the task that owns it, not by a number that could have been
+/// reused.
+#[tokio::test]
+async fn an_unterminated_overflow_fails_promptly_and_stops_the_child_through_its_owner() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let shell = OwnedShell::new(&format!("{}; exec sleep 60", unterminated(FRAME_LIMIT + 1)));
+    let pm = Arc::clone(&shell) as Arc<dyn ProcessManager>;
+    let (handle, _cancel) = execute_in(dir.path(), &pm);
+    let pid = handle.pid;
+    assert!(shell.is_alive(pid));
+
+    let started = std::time::Instant::now();
+    let collected = collect(handle).await;
+    assert!(started.elapsed() < std::time::Duration::from_secs(15));
+
+    assert!(collected.events.is_empty());
+    assert_eq!(collected.error_message(), OVERFLOW);
+    let error = collected.error.as_ref().expect("failed");
+    assert_eq!(error.kind, AdapterErrorKind::ProcessCrash);
+    assert_eq!(error.exit_code, None);
+    assert_eq!(
+        shell.by_number(),
+        Vec::<String>::new(),
+        "no signal by number"
+    );
+    assert!(!shell.is_alive(pid), "the child outlived its failed run");
+}
+
+/// A child that writes the oversized frame and exits is already gone, or goes
+/// while the stop is asked for: either way it is reported stopped, with
+/// nothing signalled by number.
+#[tokio::test]
+async fn an_overflow_from_a_child_that_exits_on_its_own_is_stopped_without_a_number() {
+    for code in [0, 1] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let shell = OwnedShell::new(&format!("{}; exit {code}", unterminated(FRAME_LIMIT + 1)));
+        let pm = Arc::clone(&shell) as Arc<dyn ProcessManager>;
+        let (handle, _cancel) = execute_in(dir.path(), &pm);
+        let collected = collect(handle).await;
+        assert_eq!(collected.error_message(), OVERFLOW, "exit {code}");
+        assert_eq!(shell.by_number(), Vec::<String>::new(), "exit {code}");
+    }
+}
+
+/// A child with nobody to ask (an exit signal with no owner, as the fakes
+/// give) cannot be stopped without a number, and none is tried: the run fails
+/// with the unconfirmed text once the bounded wait for its exit has passed, and
+/// the child is left alone.
+#[tokio::test]
+async fn an_unowned_live_child_is_not_signalled_by_number_and_the_failure_says_so() {
+    let pm = ScriptedProcessManager::new(
+        Script::new()
+            .stdout(vec![b'x'; FRAME_LIMIT + 1])
+            .sleep_ms(60_000),
+    );
+    let handle = adapter(&pm).execute(run_params()).expect("execute");
+    let pid = handle.pid;
+
+    let started = std::time::Instant::now();
+    let collected = collect(handle).await;
+    // Bounded by the production settle bound, nowhere near a hang.
+    assert!(started.elapsed() < std::time::Duration::from_secs(15));
+
+    assert!(collected.events.is_empty());
+    assert_eq!(
+        collected.error_message(),
+        "Claude stdout frame exceeded 1048576 bytes; the child could not be confirmed stopped"
+    );
+    let error = collected.error.as_ref().expect("failed");
+    assert_eq!(error.kind, AdapterErrorKind::ProcessCrash);
+    assert_eq!(error.exit_code, None);
+    assert!(pm.killed().is_empty(), "{:?}", pm.killed());
+    assert!(pm.killed_with_grace().is_empty());
+    assert!(pm.is_alive(pid), "nothing was entitled to stop it");
+}
+
+/// Exactly at the limit with no LF is a frame like any other: nothing fails
+/// until a byte is over it.
+#[tokio::test]
+async fn an_unterminated_frame_at_the_limit_is_delivered_at_end_of_stream() {
+    let line = frame_of(FRAME_LIMIT, success_result());
+    let collected = run(Script::new().stdout(line.into_bytes())).await;
+    collected.expect_ok();
+    assert_eq!(collected.kinds(), [AgentEventKind::Done]);
+}
+
+/// Frames read before the oversized one are kept; the failure is still the
+/// overflow, because everything after it is unknown.
+#[tokio::test]
+async fn frames_before_an_overflow_are_kept_and_the_overflow_still_fails_the_run() {
+    let script = Script::lines([failed_result().to_string()])
+        .stdout(vec![b'x'; FRAME_LIMIT + 1])
+        .exit(0);
+    let collected = run(script).await;
+    assert_eq!(collected.kinds(), [AgentEventKind::Done]);
+    assert_eq!(collected.error_message(), OVERFLOW);
+}
+
+/// A cancelled run is not reported as an overflow failure.
+#[tokio::test]
+async fn a_cancelled_run_is_not_reported_as_an_overflow() {
+    let pm = ScriptedProcessManager::new(Script::new().stdout(vec![b'x'; FRAME_LIMIT + 1]).exit(0));
+    let execute_params = run_params();
+    execute_params.cancel.cancel();
+    let handle = adapter(&pm).execute(execute_params).expect("execute");
+    collect(handle).await.expect_ok();
+}
+
+/// Only Claude moved to the hard limit. The other adapters that share the
+/// reader still truncate at 16 KiB and still do not fail on an oversized frame.
+#[tokio::test]
+async fn other_adapters_keep_the_shared_reader_and_its_truncation() {
+    let oversized = vec![b'x'; 2 * FRAME_LIMIT];
+    let pm = ScriptedProcessManager::new(Script::new().stdout(oversized.clone()).exit(0));
+    let handle = CursorAdapter::new(Arc::clone(&pm) as Arc<dyn ProcessManager>)
+        .with_clock(fixed_clock())
+        .execute(params("p", "/tmp/cursor-ws"))
+        .expect("execute");
+    let collected = collect(handle).await;
+    collected.expect_ok();
+    assert_eq!(collected.kinds(), [AgentEventKind::Output]);
+    assert_eq!(collected.first().data.as_str().unwrap().len(), OLD_CAP);
+
+    let pm = ScriptedProcessManager::new(Script::new().stdout(oversized).exit(0));
+    let handle = CodexAdapter::new(Arc::clone(&pm) as Arc<dyn ProcessManager>)
+        .with_clock(fixed_clock())
+        .execute(params("p", "/tmp/codex-ws"))
+        .expect("execute");
+    let collected = collect(handle).await;
+    collected.expect_ok();
+    assert_eq!(collected.kinds(), [AgentEventKind::Output]);
+    assert_eq!(collected.first().data.as_str().unwrap().len(), OLD_CAP);
+    assert!(pm.killed_with_grace().is_empty());
+}
+
+/// A Cursor result of the size Claude now accepts is still cut at 16 KiB:
+/// moving the limit is Claude's alone.
+#[tokio::test]
+async fn cursor_still_truncates_a_frame_that_claude_accepts() {
+    let line = frame_of(100_000, success_result());
+    let pm = ScriptedProcessManager::new(Script::lines([&line]).exit(0));
+    let handle = CursorAdapter::new(Arc::clone(&pm) as Arc<dyn ProcessManager>)
+        .with_clock(fixed_clock())
+        .execute(params("p", "/tmp/cursor-ws"))
+        .expect("execute");
+    let collected = collect(handle).await;
+    assert_eq!(collected.kinds(), [AgentEventKind::Output]);
+    assert_eq!(collected.first().data.as_str().unwrap().len(), OLD_CAP);
+}
+
+/// Pi has no frame limit at all: its transcript frame can be larger than
+/// Claude's limit and still arrives whole.
+#[tokio::test]
+async fn pi_still_reads_a_frame_larger_than_claudes_limit_whole() {
+    let text = "x".repeat(FRAME_LIMIT + FRAME_LIMIT / 2);
+    let line = json!({
+        "type": "agent_end",
+        "messages": [{
+            "role": "assistant",
+            "content": [{ "type": "text", "text": text }],
+            "usage": { "input": 10, "output": 4 },
+        }],
+    })
+    .to_string();
+    let pm = ScriptedProcessManager::new(Script::lines([line]));
+    let handle = PiAdapter::new(Arc::clone(&pm) as Arc<dyn ProcessManager>)
+        .with_clock(fixed_clock())
+        .execute(params("p", "/tmp/pi-ws"))
+        .expect("execute");
+    let collected = collect(handle).await;
+    assert_eq!(collected.last().kind, AgentEventKind::Done);
+    assert_eq!(
+        collected.last().data["result"]
+            .as_str()
+            .expect("result")
+            .len(),
+        text.len()
+    );
 }

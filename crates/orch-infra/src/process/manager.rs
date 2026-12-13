@@ -406,8 +406,9 @@ fn spawn_with(
     // the child outlives us exactly as node's `proc.unref()` allows.
     //
     // The task that reaps is also the only one that may signal a workspace
-    // tool's group (see `supervise`); ordinary children are never signalled
-    // through it, and keep their pid-keyed `kill`.
+    // tool's group (see `supervise`). Ordinary children keep their pid-keyed
+    // `kill`, except that Claude's stdout frame-limit overflow stop asks this
+    // task through `ExitSignal::signal_group` (ADR 0030, decision 5 amendment).
     let (owner, exit) = ExitSignal::owned_channel();
     tokio::spawn(async move {
         let _lease = lease;

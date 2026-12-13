@@ -3,15 +3,18 @@
 use std::sync::Arc;
 
 use crate::process::line_reader::{DIAGNOSTIC_OUTPUT_BYTES, read_bounded_output};
-use futures::stream::{BoxStream, StreamExt};
+use futures::stream::{BoxStream, Stream, StreamExt};
 use orch_core::adapter::{AdapterError, AgentEvent, AgentEventKind};
 use orch_core::clock::{Clock, iso_from_epoch_ms};
-use orch_core::process::{ProcessManager, SpawnOptions};
+use orch_core::process::{
+    DEFAULT_KILL_GRACE, ExitSignal, GroupSignal, ProcessManager, Signal, SpawnOptions,
+};
 use orch_domain::{AdapterErrorKind, TokenUsage, TokenUsageOpts, create_token_usage};
 use serde_json::Value;
+use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
-use crate::process::line_reader::read_lines;
+use crate::process::line_reader::{is_frame_too_long, read_bounded_lines, read_lines};
 use crate::process::spawn::ChildIo;
 
 /// The real clock. Adapters mint `AgentEvent.timestamp` at parse time.
@@ -119,6 +122,105 @@ pub fn error_message_of(value: &Value) -> String {
     stringify(value)
 }
 
+/// An opt-in bound on one stdout frame, for an adapter whose terminal frame
+/// must arrive whole.
+///
+/// The shared reader truncates a line at 16 KiB, which turns a valid result
+/// frame into unparseable text, so a failed result can be lost and the run
+/// reported as a success. With this set the reader never truncates: a frame
+/// longer than `max_bytes` (LF excluded) fails the run, and the child is
+/// stopped through its owner (see [`stop_overflowed_child`]).
+pub(super) struct FrameLimit {
+    pub max_bytes: usize,
+    /// How long the owner's answer, and then the leader's exit, may be waited
+    /// for, per step.
+    pub bounds: StopBounds,
+}
+
+impl FrameLimit {
+    pub(super) fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            bounds: StopBounds::default(),
+        }
+    }
+}
+
+/// The waits of [`stop_overflowed_child`]. Every one is a bound, never a
+/// deadline the run depends on: when it passes, the run fails with the
+/// unconfirmed diagnostic instead of waiting on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct StopBounds {
+    /// How long a leader that was sent SIGTERM may take to exit before it is
+    /// sent SIGKILL.
+    pub grace: Duration,
+    /// How long one step may wait for the owner's answer, and, after a SIGKILL
+    /// or when nothing could be signalled, for the leader's exit.
+    pub settle: Duration,
+}
+
+impl Default for StopBounds {
+    fn default() -> Self {
+        Self {
+            grace: DEFAULT_KILL_GRACE,
+            settle: Duration::from_secs(5),
+        }
+    }
+}
+
+/// Stop the child whose stdout broke the frame limit, through its owner and
+/// never by number, and say whether its leader's exit was affirmed.
+///
+/// A pid read from the spawn record, or an exit snapshot taken a moment ago,
+/// is no authority to signal: the child can be reaped in between and its pid
+/// reused. So this asks the one task that holds the unreaped child
+/// ([`ExitSignal::signal_group`]), which signals only while the child is
+/// unreaped and says what it did:
+///
+/// * `Delivered`: a signal was sent. After SIGTERM the leader gets `grace` to
+///   exit before SIGKILL is requested.
+/// * `Failed`: the owner held the child but could not signal it. SIGKILL is
+///   still requested, because the owner's own handle may be able to kill it.
+/// * `Reaped`: nothing was signalled because the child was already gone (it
+///   exited while the frame was being read). Its exit is read below.
+/// * `Unowned`, or no answer within `settle`: nothing was signalled, there is
+///   no owner to ask or it is gone. There is no pid fallback; the leader's own
+///   exit is all that is waited for.
+///
+/// Whatever was answered, the result is `true` only when an affirmed exit of
+/// the leader is observed within the bounds
+/// ([`orch_core::process::ExitOutcome::is_affirmed`]). A lost notifier or an
+/// unaffirmed outcome (a failed reap) proves no exit and gives `false`. Even
+/// `true` is the leader's exit alone: a descendant that inherited the pipe may
+/// remain, and nothing here proves the group empty.
+pub(super) async fn stop_overflowed_child(exit: &ExitSignal, bounds: StopBounds) -> bool {
+    let answer = tokio::time::timeout(bounds.settle, exit.signal_group(Signal::Term).outcome())
+        .await
+        .ok();
+    match answer {
+        Some(GroupSignal::Delivered) => {
+            if let Ok(outcome) = tokio::time::timeout(bounds.grace, exit.wait()).await {
+                return outcome.is_affirmed();
+            }
+        }
+        Some(GroupSignal::Failed) => {}
+        // Nothing was signalled and nothing can be: only the exit evidence is
+        // left to read.
+        Some(GroupSignal::Reaped | GroupSignal::Unowned) | None => {
+            return exited(exit, bounds).await;
+        }
+    }
+    let _ = tokio::time::timeout(bounds.settle, exit.signal_group(Signal::Kill).outcome()).await;
+    exited(exit, bounds).await
+}
+
+/// Whether an affirmed exit is published within `settle`.
+async fn exited(exit: &ExitSignal, bounds: StopBounds) -> bool {
+    tokio::time::timeout(bounds.settle, exit.wait())
+        .await
+        .is_ok_and(|outcome| outcome.is_affirmed())
+}
+
 /// The stream used by claude, codex, cursor and opencode.
 ///
 /// Lifecycle listeners are attached before this is called — the stderr drain
@@ -139,6 +241,7 @@ where
         move |line| parse(line).map(|event| (event, None)),
         adapter_name,
         cancel,
+        None,
     )
 }
 
@@ -149,6 +252,7 @@ pub(super) fn streaming_events_with_result_failure<P>(
     mut parse: P,
     adapter_name: &'static str,
     cancel: CancellationToken,
+    frame_limit: Option<FrameLimit>,
 ) -> BoxStream<'static, std::result::Result<AgentEvent, AdapterError>>
 where
     P: FnMut(&str) -> Option<(AgentEvent, Option<AdapterError>)> + Send + 'static,
@@ -170,7 +274,11 @@ where
         let mut last_error_kind = None;
 
         if let Some(stdout) = stdout {
-            let mut lines = Box::pin(read_lines(stdout));
+            let mut lines: std::pin::Pin<Box<dyn Stream<Item = std::io::Result<String>> + Send>> =
+                match &frame_limit {
+                    Some(limit) => Box::pin(read_bounded_lines(stdout, limit.max_bytes)),
+                    None => Box::pin(read_lines(stdout)),
+                };
             let mut read_error = None;
             while let Some(line) = lines.next().await {
                 if cancel.is_cancelled() {
@@ -203,6 +311,34 @@ where
             // Release the fd immediately rather than waiting for the process
             // to die.
             drop(lines);
+
+            if read_error.as_ref().is_some_and(is_frame_too_long)
+                && let Some(limit) = &frame_limit
+            {
+                // The frame is lost, so nothing after it can be trusted, and
+                // whatever exit the child then reports must not decide the
+                // run. The failure is fixed text: the frame is never echoed.
+                let stopped = stop_overflowed_child(&exit, limit.bounds).await;
+                // Cancellation outranks the overflow, also when it arrives
+                // while the stop is pending: the run was aborted, not failed,
+                // as every other failure here is suppressed once cancelled.
+                if cancel.is_cancelled() {
+                    return;
+                }
+                let outcome = if stopped {
+                    "the run was stopped"
+                } else {
+                    "the child could not be confirmed stopped"
+                };
+                Err(AdapterError::with_kind(
+                    format!(
+                        "{adapter_name} stdout frame exceeded {} bytes; {outcome}",
+                        limit.max_bytes
+                    ),
+                    AdapterErrorKind::ProcessCrash,
+                    None,
+                ))?;
+            }
 
             if let Some(err) = read_error {
                 // A stdout read error propagates straight out of the
@@ -729,6 +865,7 @@ mod tests {
             },
             "Test",
             CancellationToken::new(),
+            None,
         );
         let mut stream = std::pin::pin!(stream);
         let mut error = None;
@@ -781,5 +918,478 @@ mod tests {
             let failure = read_failure_after(&lines).await;
             assert_eq!(failure.kind, AdapterErrorKind::Unknown, "{lines:?}");
         }
+    }
+
+    // ── Overflow cleanup (#761) ─────────────────────────────────────────────
+    //
+    // The child is stopped through its owner or not at all. These drive
+    // `stop_overflowed_child` and the stream around it with owners scripted by
+    // the test, and with one real child, under millisecond bounds. Nothing
+    // here can reach a process by number, and no test waits on the production
+    // bounds (10 s grace, 5 s settle).
+
+    use orch_core::process::{ChildOwner, ExitOutcome, GroupSignal, SpawnOptions};
+    use std::sync::Mutex;
+    use tokio::io::AsyncWriteExt;
+
+    const TIGHT: StopBounds = StopBounds {
+        grace: Duration::from_millis(80),
+        settle: Duration::from_millis(250),
+    };
+    /// Far above any bounded outcome here, far below a hang.
+    const NO_HANG: Duration = Duration::from_secs(20);
+    const TERMINATED: ExitOutcome = ExitOutcome {
+        code: None,
+        signal: Some(15),
+    };
+    const KILLED: ExitOutcome = ExitOutcome {
+        code: None,
+        signal: Some(9),
+    };
+
+    /// What a scripted owner does with one request.
+    #[derive(Clone, Copy)]
+    enum Reply {
+        /// Answer, and publish the exit if there is one.
+        Answer(GroupSignal, Option<ExitOutcome>),
+        /// Keep the request unanswered, as an owner that is slow or stuck.
+        Hold,
+        /// Drop it unserved, publishing nothing.
+        Drop,
+        /// The leader exited first: publish its exit and drop the request
+        /// unserved, as the owner does when it reaps before serving.
+        Reaped(ExitOutcome),
+    }
+
+    /// An owner that records each requested signal and replies by `respond`.
+    /// It runs until every sender is gone, holding what it was told to hold.
+    fn scripted_owner(
+        mut owner: ChildOwner,
+        respond: impl Fn(Signal) -> Reply + Send + 'static,
+    ) -> Arc<Mutex<Vec<Signal>>> {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&seen);
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Some(request) = owner.next_request().await {
+                let signal = request.signal();
+                record.lock().unwrap().push(signal);
+                match respond(signal) {
+                    Reply::Answer(answer, exit) => {
+                        request.answer(answer);
+                        if let Some(outcome) = exit {
+                            owner.notify(outcome);
+                        }
+                    }
+                    Reply::Hold => held.push(request),
+                    Reply::Drop => {}
+                    Reply::Reaped(outcome) => owner.notify(outcome),
+                }
+            }
+        });
+        seen
+    }
+
+    fn seen(signals: &Arc<Mutex<Vec<Signal>>>) -> Vec<Signal> {
+        signals.lock().unwrap().clone()
+    }
+
+    async fn stopped_within(exit: &ExitSignal, bounds: StopBounds) -> (bool, Duration) {
+        let started = std::time::Instant::now();
+        let stopped = tokio::time::timeout(NO_HANG, stop_overflowed_child(exit, bounds))
+            .await
+            .expect("the stop is bounded");
+        (stopped, started.elapsed())
+    }
+
+    #[tokio::test]
+    async fn a_stop_signals_through_the_owner_and_confirms_the_leaders_exit() {
+        let (owner, exit) = ExitSignal::owned_channel();
+        let signals = scripted_owner(owner, |_| {
+            Reply::Answer(GroupSignal::Delivered, Some(TERMINATED))
+        });
+        let (stopped, _) = stopped_within(&exit, TIGHT).await;
+        assert!(stopped);
+        assert_eq!(seen(&signals), [Signal::Term]);
+    }
+
+    /// A leader that ignores SIGTERM gets exactly one SIGKILL after the grace,
+    /// and the stop is confirmed only by the exit that follows it.
+    #[tokio::test]
+    async fn a_leader_that_ignores_sigterm_is_killed_after_the_grace() {
+        let (owner, exit) = ExitSignal::owned_channel();
+        let signals = scripted_owner(owner, |signal| match signal {
+            Signal::Kill => Reply::Answer(GroupSignal::Delivered, Some(KILLED)),
+            _ => Reply::Answer(GroupSignal::Delivered, None),
+        });
+        let (stopped, took) = stopped_within(&exit, TIGHT).await;
+        assert!(stopped);
+        assert_eq!(seen(&signals), [Signal::Term, Signal::Kill]);
+        assert!(took >= TIGHT.grace, "{took:?}: killed before the grace");
+        assert!(took < TIGHT.grace + TIGHT.settle, "{took:?}");
+    }
+
+    /// Refused SIGTERM is no reason to wait out the grace: the owner's own
+    /// handle may still be able to kill the leader.
+    #[tokio::test]
+    async fn a_refused_sigterm_goes_straight_to_the_owners_kill() {
+        let (owner, exit) = ExitSignal::owned_channel();
+        let signals = scripted_owner(owner, |signal| match signal {
+            Signal::Kill => Reply::Answer(GroupSignal::Delivered, Some(KILLED)),
+            _ => Reply::Answer(GroupSignal::Failed, None),
+        });
+        let (stopped, took) = stopped_within(&exit, TIGHT).await;
+        assert!(stopped);
+        assert_eq!(seen(&signals), [Signal::Term, Signal::Kill]);
+        assert!(took < TIGHT.grace, "{took:?}: waited out the grace");
+    }
+
+    /// The leader exits while the request is in flight: the owner reaps it and
+    /// drops the request unserved. Nothing was signalled, and the exit it
+    /// published is what confirms the stop. This is the pid-reuse window of the
+    /// old path, where a number was signalled after the reap.
+    #[tokio::test]
+    async fn a_leader_that_exits_while_the_request_is_pending_is_confirmed_unsignalled() {
+        let (owner, exit) = ExitSignal::owned_channel();
+        let signals = scripted_owner(owner, |_| {
+            Reply::Reaped(ExitOutcome {
+                code: Some(0),
+                signal: None,
+            })
+        });
+        let (stopped, took) = stopped_within(&exit, TIGHT).await;
+        assert!(stopped);
+        assert!(took < TIGHT.settle, "{took:?}");
+        // The request was made, and not served: it was never escalated.
+        assert_eq!(seen(&signals), [Signal::Term]);
+    }
+
+    /// A request the owner drops with no exit published says nothing about the
+    /// child: it is not confirmed, and not signalled again by any other route.
+    #[tokio::test]
+    async fn a_request_dropped_with_no_exit_published_is_not_a_confirmed_stop() {
+        let (owner, exit) = ExitSignal::owned_channel();
+        let signals = scripted_owner(owner, |_| Reply::Drop);
+        let (stopped, took) = stopped_within(&exit, TIGHT).await;
+        assert!(!stopped);
+        assert!(took < 4 * TIGHT.settle, "{took:?}");
+        assert_eq!(seen(&signals), [Signal::Term]);
+    }
+
+    /// Reaped before the request: the owner is gone, but its affirmed exit
+    /// stays published.
+    #[tokio::test]
+    async fn an_already_reaped_leader_is_confirmed_without_any_signal() {
+        let (owner, exit) = ExitSignal::owned_channel();
+        owner.notify(ExitOutcome {
+            code: Some(0),
+            signal: None,
+        });
+        drop(owner);
+        let (stopped, took) = stopped_within(&exit, TIGHT).await;
+        assert!(stopped);
+        assert!(took < TIGHT.settle, "{took:?}");
+        // An owner that answers `Reaped` is the same case.
+        let (owner, exit) = ExitSignal::owned_channel();
+        let signals = scripted_owner(owner, |_| {
+            Reply::Answer(
+                GroupSignal::Reaped,
+                Some(ExitOutcome {
+                    code: Some(1),
+                    signal: None,
+                }),
+            )
+        });
+        let (stopped, _) = stopped_within(&exit, TIGHT).await;
+        assert!(stopped);
+        assert_eq!(seen(&signals), [Signal::Term]);
+    }
+
+    /// Without an owner nothing can be signalled and no number is tried: the
+    /// leader's own exit is all that is waited for, within `settle`.
+    #[tokio::test]
+    async fn an_unowned_child_is_never_signalled_and_the_wait_is_bounded() {
+        let (_notifier, exit) = ExitSignal::channel();
+        let (stopped, took) = stopped_within(&exit, TIGHT).await;
+        assert!(!stopped);
+        assert!(took >= TIGHT.settle, "{took:?}");
+        assert!(took < 4 * TIGHT.settle, "{took:?}: not bounded by `settle`");
+    }
+
+    #[tokio::test]
+    async fn an_unowned_child_that_exits_within_the_bound_is_confirmed() {
+        let (notifier, exit) = ExitSignal::channel();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            notifier.notify(ExitOutcome {
+                code: Some(0),
+                signal: None,
+            });
+        });
+        let (stopped, _) = stopped_within(&exit, TIGHT).await;
+        assert!(stopped);
+    }
+
+    /// An owner that vanished without publishing proves nothing, at once.
+    #[tokio::test]
+    async fn a_lost_exit_is_not_a_confirmed_stop() {
+        let (owner, exit) = ExitSignal::owned_channel();
+        drop(owner);
+        let (stopped, took) = stopped_within(&exit, TIGHT).await;
+        assert!(!stopped);
+        assert!(took < TIGHT.settle, "{took:?}");
+    }
+
+    /// A failed reap publishes an outcome with neither a code nor a signal,
+    /// which is not evidence that the child exited.
+    #[tokio::test]
+    async fn an_unaffirmed_outcome_is_not_a_confirmed_stop() {
+        let (owner, exit) = ExitSignal::owned_channel();
+        let signals = scripted_owner(owner, |_| {
+            Reply::Answer(GroupSignal::Delivered, Some(ExitOutcome::default()))
+        });
+        let (stopped, _) = stopped_within(&exit, TIGHT).await;
+        assert!(!stopped);
+        assert_eq!(seen(&signals), [Signal::Term]);
+    }
+
+    /// A signal that was delivered but never followed by an exit, and an owner
+    /// that never answers: every wait is bounded and the answer is `false`.
+    #[tokio::test]
+    async fn a_stop_that_never_settles_is_bounded_and_unconfirmed() {
+        let (owner, exit) = ExitSignal::owned_channel();
+        let signals = scripted_owner(owner, |_| Reply::Answer(GroupSignal::Delivered, None));
+        let (stopped, took) = stopped_within(&exit, TIGHT).await;
+        assert!(!stopped);
+        assert_eq!(seen(&signals), [Signal::Term, Signal::Kill]);
+        assert!(took < TIGHT.grace + 3 * TIGHT.settle, "{took:?}");
+
+        let (owner, exit) = ExitSignal::owned_channel();
+        let signals = scripted_owner(owner, |_| Reply::Hold);
+        let (stopped, took) = stopped_within(&exit, TIGHT).await;
+        assert!(!stopped);
+        assert!(took < 4 * TIGHT.settle, "{took:?}");
+        // A request nothing answers is unanswered for good: nothing was sent
+        // by number to make up for it.
+        assert_eq!(seen(&signals), [Signal::Term]);
+    }
+
+    // The stream: the same stop, wrapped in a run that overflowed.
+
+    const LIMIT: usize = 64;
+    const STOPPED: &str = "Test stdout frame exceeded 64 bytes; the run was stopped";
+    const UNCONFIRMED: &str =
+        "Test stdout frame exceeded 64 bytes; the child could not be confirmed stopped";
+
+    /// Run the stream over a child whose stdout is `LIMIT + 1` bytes with no
+    /// LF and then stays open, as a live child's would. `cancel` may cancel
+    /// the run, once `cancel_after` has elapsed.
+    async fn overflow(
+        exit: ExitSignal,
+        cancel: CancellationToken,
+        cancel_after: Option<Duration>,
+    ) -> Result<Vec<AgentEvent>, AdapterError> {
+        let (mut child_stdout, stdout) = tokio::io::duplex(4096);
+        child_stdout.write_all(&[b'x'; LIMIT + 1]).await.unwrap();
+        let io = ChildIo {
+            pid: 1,
+            stdout: Some(Box::new(stdout)),
+            stderr: None,
+            stdin: None,
+            exit,
+            stderr_tail: Default::default(),
+        };
+        let stream = streaming_events_with_result_failure(
+            io,
+            |_| None,
+            "Test",
+            cancel.clone(),
+            Some(FrameLimit {
+                max_bytes: LIMIT,
+                bounds: TIGHT,
+            }),
+        );
+        if let Some(delay) = cancel_after {
+            tokio::spawn(async move {
+                tokio::time::sleep(delay).await;
+                cancel.cancel();
+            });
+        }
+        let mut stream = std::pin::pin!(stream);
+        let mut events = Vec::new();
+        let drained = tokio::time::timeout(NO_HANG, async {
+            while let Some(item) = stream.next().await {
+                events.push(item?);
+            }
+            Ok(())
+        })
+        .await
+        .expect("the stream is bounded");
+        // The child's end of stdout stayed open until the stream was done.
+        drop(child_stdout);
+        drained.map(|()| events)
+    }
+
+    #[tokio::test]
+    async fn an_overflow_stops_the_child_through_its_owner_and_says_so() {
+        let (owner, exit) = ExitSignal::owned_channel();
+        let signals = scripted_owner(owner, |_| {
+            Reply::Answer(GroupSignal::Delivered, Some(TERMINATED))
+        });
+        let failure = overflow(exit, CancellationToken::new(), None)
+            .await
+            .expect_err("the run fails");
+        assert_eq!(failure.message, STOPPED);
+        assert_eq!(failure.kind, AdapterErrorKind::ProcessCrash);
+        assert_eq!(failure.exit_code, None);
+        assert_eq!(seen(&signals), [Signal::Term]);
+    }
+
+    /// Whatever the owner could not confirm, the public text says so, fixed and
+    /// without anything the child or the owner reported.
+    #[tokio::test]
+    async fn an_unconfirmed_stop_is_reported_as_such_in_fixed_text() {
+        // An owner that could not signal, one that is gone, and no owner at all
+        // (what the fakes give).
+        let (owner, refusing) = ExitSignal::owned_channel();
+        let _signals = scripted_owner(owner, |_| Reply::Answer(GroupSignal::Failed, None));
+        let (owner, lost) = ExitSignal::owned_channel();
+        drop(owner);
+        let (_notifier, unowned) = ExitSignal::channel();
+        for (name, exit) in [("refused", refusing), ("lost", lost), ("unowned", unowned)] {
+            let failure = overflow(exit, CancellationToken::new(), None)
+                .await
+                .expect_err("the run fails");
+            assert_eq!(failure.message, UNCONFIRMED, "{name}");
+            assert_eq!(failure.kind, AdapterErrorKind::ProcessCrash, "{name}");
+            assert_eq!(failure.exit_code, None, "{name}");
+        }
+    }
+
+    /// A child already gone, or gone while the frame was read, is stopped.
+    #[tokio::test]
+    async fn an_overflow_from_a_child_that_already_exited_is_reported_stopped_without_a_signal() {
+        let (owner, exit) = ExitSignal::owned_channel();
+        owner.notify(ExitOutcome {
+            code: Some(0),
+            signal: None,
+        });
+        // The owner is gone once it has reaped, so nothing can be asked of it.
+        drop(owner);
+        let failure = overflow(exit, CancellationToken::new(), None)
+            .await
+            .expect_err("the run fails");
+        assert_eq!(failure.message, STOPPED);
+        assert_eq!(failure.kind, AdapterErrorKind::ProcessCrash);
+    }
+
+    /// Cancelled while the owner's answer is pending: the run was aborted, not
+    /// failed, so no error is delivered, and the stop still ran to the end.
+    #[tokio::test]
+    async fn a_cancellation_during_the_pending_stop_outranks_the_overflow() {
+        let (owner, exit) = ExitSignal::owned_channel();
+        // Answered only after the cancellation, so the stop is pending when
+        // the token fires.
+        let signals = scripted_owner(owner, |_| Reply::Hold);
+        let cancel = CancellationToken::new();
+        let events = overflow(exit, cancel.clone(), Some(Duration::from_millis(40)))
+            .await
+            .expect("a cancelled run reports no overflow");
+        assert!(events.is_empty());
+        assert!(cancel.is_cancelled());
+        assert_eq!(seen(&signals), [Signal::Term]);
+    }
+
+    /// Cancelled during the grace: the stop is not cut short, it runs to its
+    /// bound (the leader never exits here), and the run still reports nothing.
+    #[tokio::test]
+    async fn a_cancellation_during_the_grace_does_not_cut_the_stop_short() {
+        let (owner, exit) = ExitSignal::owned_channel();
+        let signals = scripted_owner(owner, |_| Reply::Answer(GroupSignal::Delivered, None));
+        let cancel = CancellationToken::new();
+        let events = overflow(exit, cancel.clone(), Some(Duration::from_millis(20)))
+            .await
+            .expect("a cancelled run reports no overflow");
+        assert!(events.is_empty());
+        assert!(cancel.is_cancelled());
+        assert_eq!(seen(&signals), [Signal::Term, Signal::Kill]);
+    }
+
+    /// A cancellation that came before the overflow is read ends the run
+    /// without stopping anything: that is the canceller's.
+    #[tokio::test]
+    async fn a_run_cancelled_before_the_overflow_stops_nothing() {
+        let (owner, exit) = ExitSignal::owned_channel();
+        // The canceller's own stop has ended the child, which is what the
+        // stream's existing exit wait after a cancellation relies on.
+        owner.notify(TERMINATED);
+        let signals = scripted_owner(owner, |_| Reply::Answer(GroupSignal::Delivered, None));
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let events = overflow(exit, cancel, None).await.expect("no failure");
+        assert!(events.is_empty());
+        assert!(seen(&signals).is_empty(), "nothing was asked of the owner");
+    }
+
+    /// The real owner, with a real leader that ignores SIGTERM: the group is
+    /// signalled by its owner, escalated to SIGKILL after the grace, and the
+    /// run's failure says it was stopped. No pid is used by the adapter side.
+    #[tokio::test]
+    async fn a_real_child_that_ignores_sigterm_is_killed_through_its_owner() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Ignore SIGTERM before writing the overflow. Exec keeps the same
+        // leader and trap disposition without leaving a sleeper descendant.
+        // Natural exit must outlast the full test timeout, even if escalation fails.
+        let leader_lifetime = NO_HANG.as_secs() + 10;
+        let script = format!(
+            "trap '' TERM; head -c {} /dev/zero | tr '\\0' x; exec sleep {leader_lifetime}",
+            LIMIT + 1
+        );
+        let child = crate::process::SystemProcessManager::new()
+            .spawn(
+                "/bin/sh",
+                &["-c".to_owned(), script],
+                SpawnOptions {
+                    cwd: dir.path().to_owned(),
+                    ..SpawnOptions::default()
+                },
+            )
+            .expect("spawn");
+        let exit = child.exit.clone();
+        let io = ChildIo {
+            pid: child.pid,
+            stdout: child.stdout,
+            stderr: None,
+            stdin: None,
+            exit: child.exit,
+            stderr_tail: Default::default(),
+        };
+        let stream = streaming_events_with_result_failure(
+            io,
+            |_| None,
+            "Test",
+            CancellationToken::new(),
+            Some(FrameLimit {
+                max_bytes: LIMIT,
+                bounds: StopBounds {
+                    grace: Duration::from_millis(300),
+                    settle: Duration::from_secs(5),
+                },
+            }),
+        );
+        let mut stream = std::pin::pin!(stream);
+        let failure = tokio::time::timeout(NO_HANG, async {
+            while let Some(item) = stream.next().await {
+                if let Err(err) = item {
+                    return err;
+                }
+            }
+            panic!("the run should fail");
+        })
+        .await
+        .expect("bounded");
+        assert_eq!(failure.message, STOPPED);
+        let outcome = exit.try_get().expect("the leader was reaped");
+        assert_eq!(outcome.signal, Some(9), "SIGTERM was ignored: {outcome:?}");
     }
 }

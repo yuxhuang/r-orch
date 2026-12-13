@@ -360,7 +360,10 @@ impl ExitSignal {
     ///
     /// The system process managers create one of these for every child they
     /// spawn, ordinary children included. The channel only makes a request
-    /// possible; nothing in production calls [`ExitSignal::signal_group`] yet.
+    /// possible. Claude's stdout frame-limit overflow stop is the first
+    /// production caller of [`ExitSignal::signal_group`] for an ordinary child
+    /// (ADR 0030, decision 5 amendment); every other ordinary-child stop keeps
+    /// its pid-keyed path.
     pub fn owned_channel() -> (ChildOwner, ExitSignal) {
         let (notifier, mut exit) = Self::channel();
         let (owner, requests) = tokio::sync::mpsc::unbounded_channel();

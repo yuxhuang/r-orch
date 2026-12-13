@@ -31,10 +31,16 @@ use tokio::io::AsyncWriteExt;
 use tokio::runtime::{Handle, RuntimeFlavor};
 
 use super::util::{
-    classify, parse_stream_json_line, probe_version, streaming_events_with_result_failure,
-    system_clock, version_probe_failure,
+    FrameLimit, classify, parse_stream_json_line, probe_version,
+    streaming_events_with_result_failure, system_clock, version_probe_failure,
 };
 use crate::process::spawn::{ChildWriter, StderrPolicy, spawn_child};
+
+/// Longest stdout frame, in bytes and without its LF, that Claude's stream is
+/// read at. A chosen limit, not a measured provider maximum: a legitimate
+/// larger frame fails the run explicitly rather than being truncated into a
+/// line the parser cannot read (#761).
+pub const MAX_STDOUT_FRAME_BYTES: usize = 1_048_576;
 
 const INSTALL_HINT: &str = "Claude Code CLI not found. Install: npm i -g @anthropic-ai/claude-code";
 
@@ -496,6 +502,7 @@ impl Adapter for ClaudeAdapter {
             },
             "Claude",
             params.cancel,
+            Some(FrameLimit::new(MAX_STDOUT_FRAME_BYTES)),
         );
         Ok(ExecuteHandle { pid, events })
     }

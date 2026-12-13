@@ -33,6 +33,7 @@ If you are looking for *what r-orch is* and how to build it, start at the [READM
 | `orch import` exits 1 with `cannot start native writer: …` | [An offline import stops while starting the SQLite writer](#an-offline-import-stops-while-starting-the-sqlite-writer) |
 | Need to see what r-orch is doing internally | [Debugging](#debugging) |
 | `Claude reported a failed result` in a run log | [Claude reports a failed result](#claude-reports-a-failed-result) |
+| `Claude stdout frame exceeded 1048576 bytes` in a run log | [Claude stdout frame exceeds the limit](#claude-stdout-frame-exceeds-the-limit) |
 | Agent processes still running after a cancel | [Stray agent subprocesses](#stray-agent-subprocesses-after-a-cancel) |
 | An agent has run for hours and nothing stopped it | [`timeout_ms` is not a timeout](#timeout_ms-is-not-a-timeout) |
 | Running r-orch from inside a Claude Code session | [Nested agent sessions](#nested-agent-sessions) |
@@ -823,7 +824,55 @@ escapes, in up to 80 UTF-16 code units. A character that would cross that bounda
 Use `orch --json logs <run-id>` to read the stored events in the log window, which defaults to the
 last 50 events. For storage, orch reserializes the parsed result, keeping up to 8,192 Unicode scalar
 values and appending an ellipsis if truncated. The run records reported token usage separately. A
-configured peer can also forward the result event through its separate event stream.
+configured peer can also forward a [bounded copy of the result event](#mirrored-claude-progress-is-shortened)
+through its separate event stream.
+
+---
+
+## Claude stdout frame exceeds the limit
+
+Run `orch logs <run-id>` and look for either terminal diagnostic.
+
+```text
+Claude stdout frame exceeded 1048576 bytes; the run was stopped
+Claude stdout frame exceeded 1048576 bytes; the child could not be confirmed stopped
+```
+
+Claude stdout frames can contain up to 1,048,576 raw bytes. The terminating LF is excluded and a CR
+counts toward the limit. The reader rejects a frame as soon as it exceeds the limit, even without a
+terminating LF. The overflow diagnostic contains no frame content or child exit code. The adapter
+reports `ProcessCrash`. The recorded failure kind can come from an earlier error event.
+
+For this overflow, orch closes stdout and asks the child owner to signal the group while the leader
+is unreaped. The owner handles SIGTERM and, if needed, SIGKILL. There is no fallback that signals
+by recorded PID. Cleanup can wait up to 25 seconds across the 10-second SIGTERM grace period and
+three five-second waits for the owner replies and final exit. Cancellation observed before
+reporting takes precedence, including cancellation during cleanup. Cleanup runs within its bounds
+before the adapter checks cancellation again.
+
+The first message confirms the leader exited. Descendants can survive either outcome, including
+processes that inherited the pipes. With the second message, check for the leader as well as any
+descendants on the machine where the run executed. Use the process listing in
+[Stray agent subprocesses after a cancel](#stray-agent-subprocesses-after-a-cancel) and verify current
+process identity before taking cleanup action. A recorded PID alone is insufficient.
+
+Reduce the amount of text the task asks Claude to return in a single result or tool event. For
+example, split the work into smaller tasks or ask for a short summary with large output written
+to a file. Check the task's status before retrying. If it is already `retrying`, it has a scheduled
+attempt. If it is `failed`, use `orch task retry <id>` after correcting the task or output source.
+
+### Mirrored Claude progress is shortened
+
+For Claude runs on a peer worker, each forwarded event's `data` is limited to 32,768 serialized
+JSON bytes, 1,024 JSON values and a maximum depth of 32 (root at depth zero). To fit an oversized
+copy, orch tries shortening long string values to a UTF-8 prefix of up to 4,096 bytes and appending
+`…`. If the copy still exceeds the limits, `data` is replaced with
+`{"truncated":true,"message":"event too large for remote frame"}`.
+
+The worker's replay ring holds up to 1,000 events per execution. That is at most 31.25 MiB of
+serialized event data for a Claude run, plus event metadata. Heap use also includes parsed JSON
+and allocation overhead. Check the worker's own run log for more detail. Its existing storage
+limit still applies, and terminal outcomes travel separately from the forwarded progress.
 
 ---
 

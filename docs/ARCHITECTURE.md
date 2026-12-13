@@ -1066,8 +1066,11 @@ Implementation requirements:
   tool is gone only after an affirmed exit of its leader and independent proof that its group is empty.
   `ExitSignal::state()` reads the exit evidence without waiting and is never authority to signal.
   `SystemProcessManager` and `SnapshotEnvProcessManager` create every child they spawn, ordinary children included, with
-  such an owner; `kill` and `kill_with_grace` keep their pid-keyed behaviour for ordinary children. No production
-  code requests a signal or reads `state` yet.
+  such an owner. Claude's stdout frame-limit overflow is the first production use of `signal_group` for an
+  ordinary child. It requests SIGTERM through the owner, then SIGKILL if the owner reports failure or the grace
+  period expires. Waits are bounded and there is no pid-keyed fallback. Only an affirmed leader exit confirms
+  the stop. The caller rechecks cancellation after the stop and suppresses the overflow error if cancelled.
+  Other ordinary-child stops keep their existing paths, including pid-keyed `kill` and `kill_with_grace`.
 
 ### 5.6 Injected seams for determinism — a deliberate addition
 
