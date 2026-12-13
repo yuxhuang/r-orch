@@ -2139,6 +2139,126 @@ async fn an_operation_queued_before_shutdown_is_refused_when_it_is_let_in() {
 }
 
 #[tokio::test]
+async fn a_queued_hold_is_refused_after_workspace_shutdown() {
+    let repo = Repo::new().await;
+    let pm = Arc::new(TestProcessManager::real());
+    let manager = GitWorkspaceManager::new_checked(
+        repo.root.clone(),
+        repo.root.join(".orchestry"),
+        pm.clone(),
+    );
+    let project = manager.project().unwrap();
+
+    let first = project.hold().await.unwrap();
+    let mut queued = Box::pin(project.hold());
+    // This poll passes the initial open check and parks on the serial lock.
+    assert!(futures::poll!(queued.as_mut()).is_pending());
+
+    assert_eq!(manager.shutdown_custody().await, Vec::<String>::new());
+    drop(first);
+    let error = queued.await.unwrap_err().to_string();
+    assert!(
+        error.contains("workspace custody: project mutation refused; workspace shut down"),
+        "{error}"
+    );
+    assert_eq!(pm.calls(), []);
+}
+
+#[tokio::test]
+async fn a_queued_hold_is_admitted_when_the_workspace_stays_open() {
+    let repo = Repo::new().await;
+    let pm = Arc::new(TestProcessManager::real());
+    let manager = GitWorkspaceManager::new_checked(
+        repo.root.clone(),
+        repo.root.join(".orchestry"),
+        pm.clone(),
+    );
+    let project = manager.project().unwrap();
+
+    let first = project.hold().await.unwrap();
+    let mut queued = Box::pin(project.hold());
+    assert!(futures::poll!(queued.as_mut()).is_pending());
+
+    drop(first);
+    drop(queued.await.unwrap());
+    assert_eq!(pm.calls(), []);
+}
+
+#[tokio::test]
+async fn a_queued_hold_is_refused_when_the_previous_holder_leaves_an_unsettled_duty() {
+    let repo = Repo::new().await;
+    let pm = Arc::new(TestProcessManager::real());
+    let manager = GitWorkspaceManager::new_checked(
+        repo.root.clone(),
+        repo.root.join(".orchestry"),
+        pm.clone(),
+    );
+    let project = manager.project().unwrap();
+    let pid = gone_leader().await;
+
+    let first = project.hold().await.unwrap();
+    let mut queued = Box::pin(project.hold());
+    assert!(futures::poll!(queued.as_mut()).is_pending());
+
+    let (owner, exit) = ExitSignal::owned_channel();
+    let mut settlement = Settlement::begin(Arc::clone(&project.custody), pid, exit);
+    drop(first);
+    // Observe the result while the owner still presents a pending exit.
+    let result = queued.await.map(drop);
+
+    // Discharge the duty even if the queued hold unexpectedly succeeded.
+    owner.notify(ExitOutcome {
+        code: Some(0),
+        signal: None,
+    });
+    settlement.settle(false).await.unwrap();
+    assert!(!project.custody.is_open());
+
+    let error = result.unwrap_err().to_string();
+    assert!(
+        error.contains(&format!(
+            "workspace custody: project mutation refused; settlement unverified for tool process group {pid} (leader unreaped)"
+        )),
+        "{error}"
+    );
+    assert_eq!(pm.calls(), []);
+}
+
+#[tokio::test]
+async fn a_queued_hold_is_admitted_after_the_duty_has_an_affirmed_exit() {
+    let repo = Repo::new().await;
+    let pm = Arc::new(TestProcessManager::real());
+    let manager = GitWorkspaceManager::new_checked(
+        repo.root.clone(),
+        repo.root.join(".orchestry"),
+        pm.clone(),
+    );
+    let project = manager.project().unwrap();
+    let pid = gone_leader().await;
+
+    let first = project.hold().await.unwrap();
+    let mut queued = Box::pin(project.hold());
+    assert!(futures::poll!(queued.as_mut()).is_pending());
+
+    let (owner, exit) = ExitSignal::owned_channel();
+    let mut settlement = Settlement::begin(Arc::clone(&project.custody), pid, exit);
+    owner.notify(ExitOutcome {
+        code: Some(0),
+        signal: None,
+    });
+    drop(first);
+    let result = queued.await.map(drop);
+    let duty_open = project.custody.is_open();
+    // Finish the fixture's settlement even if admission already removed the duty.
+    settlement.settle(false).await.unwrap();
+
+    result.unwrap();
+    assert!(!duty_open);
+    drop(project.hold().await.unwrap());
+    assert_eq!(pm.calls(), []);
+}
+
+#[tokio::test]
 async fn shutdown_closes_every_manager_for_the_root() {
     let repo = Repo::new().await;
     let first_pm = Arc::new(TestProcessManager::real());
