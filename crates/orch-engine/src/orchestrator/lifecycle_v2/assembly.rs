@@ -100,6 +100,7 @@ pub(crate) struct Report(
     Vec<crate::peer_facade::runtime::JoinedPhase>,
     Vec<crate::container::assembly::native_facade::JoinedMessage>,
     Vec<Arc<crate::peer_facade::PeerWorkerCleanupFailure>>,
+    Vec<String>,
 );
 impl Report {
     pub(crate) fn include_cleanup(
@@ -116,6 +117,12 @@ impl Report {
         messages: Vec<crate::container::assembly::native_facade::JoinedMessage>,
     ) {
         self.2.extend(messages);
+    }
+    pub(crate) fn workspace_pending(outstanding: Vec<String>) -> Self {
+        Self(Default::default(), vec![], vec![], vec![], outstanding)
+    }
+    pub(crate) fn into_workspace_outstanding(self) -> Vec<String> {
+        self.4
     }
     pub(crate) fn failed(&self) -> usize {
         self.0.failed
@@ -228,10 +235,10 @@ impl Lifecycle {
         self.inner.live_events(task, run)
     }
     pub(crate) async fn drain(&self) -> Report {
-        Report(self.inner.drain().await, vec![], vec![], vec![])
+        Report(self.inner.drain().await, vec![], vec![], vec![], vec![])
     }
     pub(crate) async fn shutdown(&self) -> Report {
-        Report(self.inner.shutdown().await, vec![], vec![], vec![])
+        Report(self.inner.shutdown().await, vec![], vec![], vec![], vec![])
     }
     pub(crate) async fn take_errors(&self) -> Vec<Completion> {
         self.inner

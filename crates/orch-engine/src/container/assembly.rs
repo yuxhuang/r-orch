@@ -20,6 +20,7 @@ use orch_infra::{
     },
     sqlite::{SqliteStorage, StorageOptions},
     storage::{FileConfigStore, Paths},
+    workspace::GitWorkspaceManager,
 };
 
 use crate::orchestrator::lifecycle_v2::assembly::{Lifecycle, Report, TrustedNormalSource};
@@ -37,6 +38,7 @@ pub(crate) struct Inactive {
     source: Arc<dyn ConfigStore>,
     scratch: Arc<super::RetryDiagnosticScratch>,
     work: Arc<SpawnWork>,
+    workspace: Arc<GitWorkspaceManager>,
 }
 
 impl Inactive {
@@ -92,8 +94,19 @@ impl Inactive {
         Ok(crate::orchestrator::lifecycle_v2::assembly::effective_agent_config(&agent, &config))
     }
 
-    pub(crate) async fn shutdown(&self) -> Report {
+    async fn stop_workspace(&self) -> Vec<String> {
         self.work.seal();
+        // Settle workspace tools while lifecycle jobs can still finish.
+        self.workspace.shutdown_custody().await
+    }
+
+    #[cfg(test)]
+    async fn shutdown(&self) -> Report {
+        assert!(self.stop_workspace().await.is_empty());
+        self.drain_shutdown().await
+    }
+
+    async fn drain_shutdown(&self) -> Report {
         // Inbound admission stops here whether or not a transport still serves
         // it. The owner drains the transport cleanups it retained; the worker's
         // own shutdown callback must not.
@@ -128,7 +141,7 @@ impl Drop for Inactive {
 }
 
 /// What the native owner's shutdown settled, for whoever called it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeShutdown {
     /// Lifecycle jobs that completed with a result.
     pub completed: usize,
@@ -136,6 +149,8 @@ pub struct NativeShutdown {
     pub failed: usize,
     /// Prior leases whose recovery this owner could not settle.
     pub restart_remaining: usize,
+    /// Workspace duties still outstanding at the custody shutdown bound.
+    pub workspace_outstanding: Vec<String>,
 }
 pub use crate::orchestrator::lifecycle_v2::assembly::{
     Completion as NativeCompletion, Error as NativeDispatchError, Job as NativeJob,
@@ -148,7 +163,10 @@ pub use native_facade::NativeFacade;
 /// here binds a socket, starts a link or calls file-daemon dispatch. A peer
 /// transport, if any, is prepared by the caller from [`Self::owner`] and is
 /// shut down before this owner.
-pub struct NativeRuntime(Arc<Inactive>);
+pub struct NativeRuntime {
+    inner: Arc<Inactive>,
+    retained_drain: tokio::sync::Mutex<Option<tokio::task::JoinHandle<Report>>>,
+}
 
 impl NativeRuntime {
     /// Normal compiled construction. The caller already holds the exact
@@ -164,17 +182,20 @@ impl NativeRuntime {
     ) -> Result<Self> {
         build(project_root, data, caller, image, environment, seams)
             .await
-            .map(|inner| Self(Arc::new(inner)))
+            .map(|inner| Self {
+                inner: Arc::new(inner),
+                retained_drain: Default::default(),
+            })
     }
 
     /// The one owner arc that supplies both peer ports to the transport.
     pub fn owner(&self) -> Arc<native_facade::NativeFacade> {
-        self.0.facade.clone()
+        self.inner.facade.clone()
     }
 
     /// Hand the reserved peer issuer to the transport, once, before it starts.
     pub fn take_issuer(&self) -> Result<Box<dyn PeerAuthority>> {
-        self.0
+        self.inner
             .peer
             .take_issuer()
             .map_err(|e| Error::other(e.to_string()))
@@ -189,7 +210,7 @@ impl NativeRuntime {
         authority: Arc<dyn RemoteExecutionAuthority>,
         recovered: Vec<RemoteExecuteHandle>,
     ) -> Result<()> {
-        self.0
+        self.inner
             .peer
             .install(bridge, authority, recovered)
             .map_err(|e| Error::other(e.to_string()))
@@ -202,23 +223,51 @@ impl NativeRuntime {
         &self,
         request: NativeDispatch,
     ) -> std::result::Result<NativeJob, NativeDispatchError> {
-        self.0.lifecycle.dispatch(request).await
+        self.inner.lifecycle.dispatch(request).await
     }
 
     /// Ask the retained lifecycle to cancel a task. It continues to own reap
     /// and fenced settlement; the boolean reports acceptance, not closure.
     pub async fn cancel(&self, task: &str) -> bool {
-        self.0.lifecycle.cancel(task).await
+        self.inner.lifecycle.cancel(task).await
     }
 
-    /// Stop admission and drain every owner-held phase. Call it only after the
-    /// transport has shut down.
+    /// Stop admission after the transport has shut down. Outstanding workspace
+    /// duties are returned before waiting for the remaining drain. In that
+    /// case the counts are still unpopulated and an owned task keeps draining,
+    /// even if the caller drops the runtime. A later call can collect the
+    /// drained result once workspace custody is settled. The caller releases
+    /// its own runtime and storage handles separately.
     pub async fn shutdown(&self) -> NativeShutdown {
-        let report = self.0.shutdown().await;
+        let mut drain = self.retained_drain.lock().await;
+        let outstanding = if drain.is_some() {
+            self.inner.workspace.outstanding_duties()
+        } else {
+            self.inner.stop_workspace().await
+        };
+        let report = if !outstanding.is_empty() {
+            drain.get_or_insert_with(|| {
+                let owner = self.inner.clone();
+                tokio::spawn(async move {
+                    let report = owner.drain_shutdown().await;
+                    owner.workspace.wait_for_custody().await;
+                    report
+                })
+            });
+            Report::workspace_pending(outstanding)
+        } else if let Some(task) = drain.as_mut() {
+            // Await by reference so cancellation leaves the join with the owner.
+            let result = task.await;
+            *drain = None;
+            result.expect("retained native shutdown task panicked")
+        } else {
+            self.inner.drain_shutdown().await
+        };
         NativeShutdown {
             completed: report.completed(),
             failed: report.failed(),
             restart_remaining: report.restart_remaining(),
+            workspace_outstanding: report.into_workspace_outstanding(),
         }
     }
 }
@@ -276,7 +325,7 @@ pub(crate) async fn build(
         capacity,
     )?);
     let workspace = Arc::new(
-        orch_infra::workspace::GitWorkspaceManager::new(project_root, paths.root(), process)
+        GitWorkspaceManager::new_checked(project_root, paths.root(), process)
             .with_spawn_domain(domain.clone()),
     );
     let scratch = super::RetryDiagnosticScratch::new(data.clone())
@@ -320,7 +369,7 @@ pub(crate) async fn build(
             held,
             factory,
             Arc::new(TrackedSpawnAdmission::new(domain, work.clone())),
-            workspace,
+            workspace.clone(),
             config.clone(),
             Arc::new(TrustedNormalSource {
                 config: source.clone(),
@@ -369,16 +418,300 @@ pub(crate) async fn build(
         source,
         scratch,
         work,
+        workspace,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use orch_core::process::{
+        ExitSignal, GroupSignal, Signal, SpawnOptions, SpawnedChild, StdioMode, WorkspaceTool,
+    };
     use orch_core::store::{Caller, Entity, EntityKind, Lane, Principal, Storage, StorageExt};
     use orch_domain::{AgentStatus, TaskStatus, WorkspaceMode};
     use orch_infra::data_dir::{DataDir, Holder, LockKind};
-    use std::{path::PathBuf, sync::Arc};
+    use std::{path::PathBuf, sync::Arc, time::Duration};
+
+    const SHUTDOWN_TASK: &str = "tsk_asm0001";
+    const SHUTDOWN_BRANCH: &str = "orchestry/tsk_asm0001/synthetic";
+
+    async fn shutdown_runtime(root: &std::path::Path) -> NativeRuntime {
+        std::fs::create_dir(root.join(".orchestry")).unwrap();
+        let data = Arc::new(DataDir::acquire(&root.join("data"), &holder()).unwrap());
+        NativeRuntime::build(
+            root.to_path_buf(),
+            data,
+            caller(),
+            image(root),
+            environment(root),
+            seams(root),
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn normal_assembly_keeps_the_checked_construction_refusal() {
+        let root = fixture_root();
+        let runtime = shutdown_runtime(root.path()).await;
+        let workspace = &runtime.inner.workspace;
+        let refused = workspace
+            .changed_files_for_task(SHUTDOWN_TASK, SHUTDOWN_BRANCH)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("workspace construction:"), "{refused}");
+
+        // A fresh open could now bind this directory and reach the layout check.
+        let git = root.path().join(".git");
+        std::fs::create_dir(&git).unwrap();
+        std::fs::write(git.join("commondir"), b".\n").unwrap();
+        assert_eq!(
+            workspace
+                .changed_files_for_task(SHUTDOWN_TASK, SHUTDOWN_BRANCH)
+                .await
+                .unwrap_err()
+                .to_string(),
+            refused
+        );
+        assert!(runtime.shutdown().await.workspace_outstanding.is_empty());
+    }
+
+    #[tokio::test]
+    async fn normal_assembly_closes_checked_custody_and_reports_a_clean_stop() {
+        let root = fixture_root();
+        let git = root.path().join(".git");
+        std::fs::create_dir(&git).unwrap();
+        // Layout rejects the synthetic redirect before a tool can launch.
+        std::fs::write(git.join("commondir"), b".\n").unwrap();
+        let runtime = shutdown_runtime(root.path()).await;
+        let workspace = &runtime.inner.workspace;
+        let before = workspace
+            .changed_files_for_task(SHUTDOWN_TASK, SHUTDOWN_BRANCH)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            before.contains("workspace preflight: redirected common repository is unsupported"),
+            "{before}"
+        );
+
+        let report = runtime.shutdown().await;
+        assert_eq!(report.failed, 0);
+        assert!(report.workspace_outstanding.is_empty());
+        let after = workspace
+            .changed_files_for_task(SHUTDOWN_TASK, SHUTDOWN_BRANCH)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            after.contains("workspace custody: project mutation refused; workspace shut down"),
+            "{after}"
+        );
+        let data = root.path().join("data");
+        assert!(DataDir::acquire(&data, &holder()).is_err());
+        drop(runtime);
+        reacquire(&data).await;
+    }
+
+    struct ShutdownWorkspaceTool {
+        exit: ExitSignal,
+        process: SnapshotEnvProcessManager,
+        child: std::sync::Mutex<Option<SpawnedChild>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ProcessManager for ShutdownWorkspaceTool {
+        fn is_alive(&self, _: u32) -> bool {
+            panic!("synthetic workspace tool has no process to probe")
+        }
+
+        fn kill(&self, _: u32, _: Signal) {
+            panic!("workspace shutdown must ask the tool owner")
+        }
+
+        async fn kill_with_grace(&self, _: u32, _: Duration) {
+            panic!("workspace shutdown must ask the tool owner")
+        }
+
+        fn spawn(&self, _: &str, _: &[String], _: SpawnOptions) -> Result<SpawnedChild> {
+            panic!("fixture admits only the typed workspace tool")
+        }
+
+        fn spawn_workspace_tool(
+            &self,
+            tool: WorkspaceTool,
+            args: &[String],
+            mut options: SpawnOptions,
+        ) -> Result<SpawnedChild> {
+            assert!(matches!(tool, WorkspaceTool::Git));
+            assert_eq!(
+                args,
+                ["config", "--local", "--get", "extensions.refStorage"]
+            );
+            // Keep a harmless typed tool blocked on stdin and use the native
+            // reaper and work lease. The fixture owns only the custody signal
+            // response, so it can refuse a stop until the caller sees the duty.
+            options.stdin = StdioMode::Pipe;
+            let child = self.process.spawn_workspace_tool(
+                tool,
+                &["hash-object".into(), "--stdin".into()],
+                options,
+            )?;
+            let pid = child.pid;
+            assert!(self.child.lock().unwrap().replace(child).is_none());
+            Ok(SpawnedChild {
+                pid,
+                stdout: None,
+                stderr: None,
+                stdin: None,
+                exit: self.exit.clone(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn normal_assembly_reports_a_tracked_duty_before_drain_and_retains_storage() {
+        let root = fixture_root();
+        let git = root.path().join(".git");
+        std::fs::create_dir(&git).unwrap();
+        std::fs::write(git.join("config"), b"").unwrap();
+        let runtime = shutdown_runtime(root.path()).await;
+        let (mut owner, exit) = ExitSignal::owned_channel();
+        let work = runtime.inner.work.clone();
+        let tool = Arc::new(ShutdownWorkspaceTool {
+            exit,
+            process: SnapshotEnvProcessManager::new(environment(root.path()))
+                .with_spawn_work(work.clone()),
+            child: Default::default(),
+        });
+        let sibling = GitWorkspaceManager::new_checked(
+            root.path().to_path_buf(),
+            root.path().join(".orchestry"),
+            tool.clone(),
+        );
+        let operation = sibling.changed_files_for_task(SHUTDOWN_TASK, SHUTDOWN_BRANCH);
+        tokio::pin!(operation);
+        // Drive the operation through ordinary spawn admission before observing
+        // its duty. Admission may yield while another test holds a reservation.
+        let expected = tokio::time::timeout(
+            Duration::from_secs(5),
+            std::future::poll_fn(|cx| {
+                assert!(
+                    operation.as_mut().poll(cx).is_pending(),
+                    "layout probe ended before custody registered its duty"
+                );
+                let duties = sibling.outstanding_duties();
+                if duties.is_empty() {
+                    std::task::Poll::Pending
+                } else {
+                    std::task::Poll::Ready(duties)
+                }
+            }),
+        )
+        .await
+        .expect("workspace custody must register the synthetic tool");
+        let child = tool.child.lock().unwrap().take().unwrap();
+        assert_eq!(
+            expected,
+            [format!(
+                "tool process group {} (leader unreaped)",
+                child.pid
+            )]
+        );
+        assert!(!work.is_idle(), "native reaper must own a work lease");
+
+        let observe_custody = async {
+            let signal = owner.next_request().await?;
+            let sealed = runtime.inner.work.is_sealed();
+            // A fresh request has no replay or seeded task. It reaches lifecycle
+            // admission without spawning and resolves as blocked while custody waits.
+            let lifecycle_open = match runtime.dispatch(request("custody-order")).await {
+                Ok(job) => job
+                    .wait()
+                    .await
+                    .is_ok_and(|completion| completion.blocked()),
+                Err(_) => false,
+            };
+            let signal_kind = signal.signal();
+            signal.answer(GroupSignal::Failed);
+            Some((sealed, lifecycle_open, signal_kind))
+        };
+        let (report, observation) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(15), runtime.shutdown()),
+            tokio::time::timeout(Duration::from_secs(5), observe_custody)
+        );
+
+        let repeated = if report.is_ok() {
+            Some(tokio::time::timeout(Duration::from_secs(2), runtime.shutdown()).await)
+        } else {
+            None
+        };
+        let idle_at_report = work.is_idle();
+        let exit_at_report = child.exit.state();
+        let data = root.path().join("data");
+        let retained = Arc::downgrade(&runtime.inner);
+        drop(runtime);
+        let owner_retained = retained.upgrade().is_some();
+        let storage_locked = DataDir::acquire(&data, &holder()).is_err();
+
+        // Release and reap the tool even if the shutdown result was late.
+        drop(child.stdin);
+        let outcome = tokio::time::timeout(Duration::from_secs(5), child.exit.wait())
+            .await
+            .expect("tracked tool must reap after EOF");
+        assert!(outcome.success(), "{outcome:?}");
+        tokio::time::timeout(Duration::from_secs(5), work.wait_idle())
+            .await
+            .expect("native reaper must release the work lease");
+        let locked_without_exit_evidence = DataDir::acquire(&data, &holder()).is_err();
+        owner.notify(outcome);
+        let finished = tokio::time::timeout(Duration::from_secs(5), &mut operation)
+            .await
+            .expect("synthetic layout probe must finish")
+            .unwrap_err()
+            .to_string();
+
+        let (sealed_at_custody, lifecycle_open_at_custody, signal_kind) = observation
+            .expect("shutdown must reach custody while lifecycle admission remains open")
+            .expect("workspace owner must receive a request");
+        let report =
+            report.expect("shutdown must deliver the tracked duty before waiting for idle");
+        assert!(!idle_at_report);
+        assert!(matches!(
+            exit_at_report,
+            orch_core::process::ExitState::Pending
+        ));
+        assert!(owner_retained, "the drain must keep the runtime alive");
+        assert!(
+            storage_locked,
+            "storage must remain locked during the drain"
+        );
+        assert!(
+            locked_without_exit_evidence,
+            "idle work alone cannot release storage with an outstanding duty"
+        );
+        assert_eq!(
+            repeated.unwrap().expect("repeat must reuse the drain"),
+            report
+        );
+        reacquire(&data).await;
+        assert!(retained.upgrade().is_none());
+        assert!(sealed_at_custody, "seal must precede the custody request");
+        assert!(
+            lifecycle_open_at_custody,
+            "custody must precede lifecycle shutdown"
+        );
+        assert!(matches!(signal_kind, Signal::Kill));
+        assert_eq!(report.failed, 0);
+        assert_eq!(report.workspace_outstanding, expected);
+        assert!(
+            finished.contains("unsupported reference storage"),
+            "{finished}"
+        );
+        assert!(sibling.outstanding_duties().is_empty());
+    }
 
     fn caller() -> Caller {
         Caller {
@@ -4705,6 +5038,7 @@ mod inbound_tests {
                 completed: 0,
                 failed: 0,
                 restart_remaining: 0,
+                workspace_outstanding: vec![],
             }
         );
     }
