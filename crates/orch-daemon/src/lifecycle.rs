@@ -6,8 +6,12 @@
 //! explicit start → agent-context gate → root, euid, endpoint
 //!  → owner guard → legacy PID lock → engine + recovery + index rebuild
 //!  → context expiry → private run/ dir → stale-socket check → bind (0600)
-//!  → runtime .gitignore entries → daemon.json → `listening <socket>`
-//!  → READY (dispatch OFF unless --dispatch on)
+//!  → [last look for a stop] → runtime .gitignore entries → daemon.json
+//!  → accept, maintenance, heartbeat and dispatch loops, peer admission
+//!  → `listening <socket>` → READY (dispatch OFF unless --dispatch on)
+//! TERM / INT / HUP before READY (foreground; handlers are installed first):
+//!  engine build abandoned, or recovery and preparation finished → none of
+//!  the loops, no record, no `listening` → the same release as below
 //! stop intent / daemon.stop / TERM / INT / HUP → STOPPING: admission and
 //!  dispatch off, agents killed with grace and reconciled → sessions answer
 //!  and close → own socket and daemon.json removed → PID lock → guard LAST
@@ -26,7 +30,8 @@ use orch_proto::ops::Request;
 use orch_proto::ops::args::{DaemonStopArgs, DispatchSetArgs, DispatchSwitch};
 use orch_proto::ops::results::{DaemonStatus, DispatchState, OwnershipStatus, StopOutcome};
 use orch_proto::path::WirePath;
-use std::io::Write;
+use std::fs::File;
+use std::io::{self, Write};
 use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -175,22 +180,44 @@ impl PreparedStart {
         // Dropped last, on every path: drains the log before the exit.
         let mut log = self.log.take();
         let socket = self.socket.clone();
-        let running = Running::bring_up(self.bring_up()).await?;
-
+        // Before the first resource: bring-up takes the owner guard, the PID
+        // lock and the socket, and a stop signal that arrives meanwhile meets
+        // the default disposition, which ends the process with its PID file
+        // (and, once bound, its socket) left on disk; the guard's lock goes
+        // with the process, its file stays. Installed first, the signal is
+        // held (a tokio signal stream sees every delivery after its creation)
+        // and start-up decides what to do with it at its interruption points
+        // (`StartInterrupt`).
         let mut signals = Signals::install()?;
-        {
-            let mut out = std::io::stdout().lock();
-            let _ = writeln!(out, "listening {}", socket.display());
-            let _ = writeln!(
-                out,
-                "dispatch {}",
-                dispatch_word(running.handler.dispatch_state())
-            );
-            let _ = out.flush();
-        }
-        if let Some(log) = log.as_mut() {
-            log.release_readiness_pipe();
-        }
+        let started = Running::start(
+            self.bring_up(),
+            StartInterrupt::signals(&mut signals),
+            |running| {
+                // READY is the last step of activation.
+                let mut out = std::io::stdout().lock();
+                let _ = writeln!(out, "listening {}", socket.display());
+                let _ = writeln!(
+                    out,
+                    "dispatch {}",
+                    dispatch_word(running.handler.dispatch_state())
+                );
+                let _ = out.flush();
+                if let Some(log) = log.as_mut() {
+                    log.release_readiness_pipe();
+                }
+            },
+        )
+        .await?;
+        let running = match started {
+            Start::Ready(running) => *running,
+            Start::Interrupted { reason, at, exit } => {
+                // A detached parent sees no readiness line and reports the
+                // failure; a foreground caller sees a plain stop.
+                tracing::info!(reason, ?at, "stopped before ready");
+                drop(log);
+                return Ok(exit);
+            }
+        };
 
         let reason = running.wait_for_stop(Some(&mut signals)).await;
         tracing::info!(reason, "stopping");
@@ -257,6 +284,147 @@ impl Signals {
             _ = self.hup.recv() => "SIGHUP",
         }
     }
+
+    /// The signal already delivered since installation, if any, without
+    /// waiting for one: a synchronous look at the same streams `recv` waits on.
+    fn try_recv(&mut self) -> Option<&'static str> {
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        [
+            (&mut self.term, "SIGTERM"),
+            (&mut self.int, "SIGINT"),
+            (&mut self.hup, "SIGHUP"),
+        ]
+        .into_iter()
+        .find_map(|(stream, name)| match stream.poll_recv(&mut cx) {
+            std::task::Poll::Ready(Some(())) => Some(name),
+            _ => None,
+        })
+    }
+}
+
+/// Where start-up looks for a stop that was asked for while it ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Checkpoint {
+    /// Before the first resource is taken.
+    Ownership,
+    /// Before and during the read-only engine build, so before recovery
+    /// writes anything.
+    Recovery,
+    /// After recovery, before the peer runtime is prepared: its link and
+    /// expiry tasks start the moment it is.
+    Peer,
+    /// Before and during staging of the private discovery record.
+    Discovery,
+    /// After everything is prepared, before publication, admission, dispatch and READY.
+    Activation,
+}
+
+/// How a start ended.
+pub(crate) enum Start {
+    Ready(Box<Running>),
+    /// A stop won before READY: nothing was admitted, dispatched or announced,
+    /// and every resource taken is released (`exit` says whether cleanup was
+    /// complete).
+    Interrupted {
+        reason: &'static str,
+        at: Checkpoint,
+        exit: DaemonExit,
+    },
+}
+
+impl Start {
+    /// For a start that nothing can interrupt (the harness).
+    #[cfg_attr(
+        not(feature = "testing"),
+        allow(dead_code, reason = "used by the testing harness only")
+    )]
+    pub(crate) fn into_running(self) -> Running {
+        match self {
+            Start::Ready(running) => *running,
+            Start::Interrupted { .. } => unreachable!("a start without an interrupt source"),
+        }
+    }
+}
+
+/// The stop signals a start can be interrupted by. The first stop seen is kept:
+/// TERM, INT and HUP all ask for the same clean stop.
+pub(crate) struct StartInterrupt<'a> {
+    signals: Option<&'a mut Signals>,
+    latched: Option<&'static str>,
+    #[cfg(test)]
+    fire_at: Option<Checkpoint>,
+}
+
+impl<'a> StartInterrupt<'a> {
+    /// No source: the start can only end READY or failed.
+    #[cfg_attr(
+        not(feature = "testing"),
+        allow(dead_code, reason = "used by the testing harness only")
+    )]
+    pub(crate) fn inert() -> StartInterrupt<'static> {
+        StartInterrupt {
+            signals: None,
+            latched: None,
+            #[cfg(test)]
+            fire_at: None,
+        }
+    }
+
+    fn signals(signals: &'a mut Signals) -> StartInterrupt<'a> {
+        StartInterrupt {
+            signals: Some(signals),
+            latched: None,
+            #[cfg(test)]
+            fire_at: None,
+        }
+    }
+
+    /// A stop that is pending when `at` is reached, so a test can place one at
+    /// an exact boundary instead of racing a real signal to it.
+    #[cfg(test)]
+    pub(crate) fn firing_at(at: Checkpoint) -> StartInterrupt<'static> {
+        StartInterrupt {
+            fire_at: Some(at),
+            ..StartInterrupt::inert()
+        }
+    }
+
+    /// Whether a stop is pending, observed now and without waiting.
+    fn pending(&mut self, at: Checkpoint) -> Option<&'static str> {
+        #[cfg(test)]
+        if self.fire_at == Some(at) {
+            self.latched.get_or_insert("test stop");
+        }
+        let _ = at;
+        if self.latched.is_none() {
+            self.latched = self.signals.as_deref_mut().and_then(Signals::try_recv);
+        }
+        self.latched
+    }
+
+    /// Run `work`, giving it up for a stop that is pending or arrives first.
+    /// Only for work that is safe to drop at an await point.
+    async fn interruptible<T>(
+        &mut self,
+        at: Checkpoint,
+        work: impl Future<Output = T>,
+    ) -> Result<T, &'static str> {
+        if let Some(reason) = self.pending(at) {
+            return Err(reason);
+        }
+        let Some(signals) = self.signals.as_deref_mut() else {
+            return Ok(work.await);
+        };
+        let outcome = tokio::select! {
+            biased;
+            reason = signals.recv() => Err(reason),
+            output = work => Ok(output),
+        };
+        if let Err(reason) = outcome {
+            self.latched = Some(reason);
+        }
+        outcome
+    }
 }
 
 /// What [`Running::bring_up`] needs; production and the harness differ only
@@ -280,6 +448,151 @@ struct Endpoint {
     path: PathBuf,
     dev: u64,
     ino: u64,
+}
+
+/// What building the daemon produced.
+enum Built {
+    Ready(Box<Prepared>),
+    /// A stop won before the daemon was fully prepared.
+    Interrupted {
+        reason: &'static str,
+        at: Checkpoint,
+    },
+}
+
+/// A daemon that is built and recovered but not yet visible: no discovery
+/// record, no accept loop, no maintenance, heartbeat or dispatch loop, no peer
+/// admission. [`Prepared::finish_start`] decides whether to activate it.
+struct Prepared {
+    running: Running,
+    listener: Option<tokio::net::UnixListener>,
+    record: Option<orch_proto::discovery::DaemonRecord>,
+    maintenance_timer: bool,
+}
+
+impl Prepared {
+    async fn finish_start(
+        mut self,
+        interrupt: &mut StartInterrupt<'_>,
+        sync_discovery: impl FnOnce(&File) -> io::Result<()> + Send + 'static,
+        announce: impl FnOnce(&Running),
+    ) -> Result<Start, DaemonError> {
+        let mut staged = None;
+        if let Some(record) = self.record.take() {
+            if let Some(reason) = interrupt.pending(Checkpoint::Discovery) {
+                return self.interrupted(reason, Checkpoint::Discovery, None).await;
+            }
+            let stage = match discovery::StagedRecord::create(&self.running.project_root) {
+                Ok(stage) => stage,
+                Err(error) => {
+                    let _ = self.shutdown().await;
+                    return Err(error);
+                }
+            };
+            let file = stage.writer();
+            match interrupt
+                .interruptible(Checkpoint::Discovery, async move {
+                    tokio::task::spawn_blocking(move || {
+                        discovery::write_stage(&file, &record, sync_discovery)
+                    })
+                    .await
+                    .map_err(|error| {
+                        discovery::io_error("stage discovery record", io::Error::other(error))
+                    })?
+                })
+                .await
+            {
+                Ok(Ok(())) => staged = Some(stage),
+                Ok(Err(error)) => {
+                    let cleanup = stage.discard();
+                    let _ = self.shutdown().await;
+                    cleanup?;
+                    return Err(error);
+                }
+                Err(reason) => {
+                    return self
+                        .interrupted(reason, Checkpoint::Discovery, Some(stage))
+                        .await;
+                }
+            }
+        }
+        // A stop observed here skips publication, admission, dispatch and
+        // READY. Activation can serve clients before it announces READY.
+        if let Some(reason) = interrupt.pending(Checkpoint::Activation) {
+            return self
+                .interrupted(reason, Checkpoint::Activation, staged)
+                .await;
+        }
+        if let Some(stage) = staged
+            && let Err(error) = stage.publish()
+        {
+            let _ = self.shutdown().await;
+            return Err(error);
+        }
+        Ok(Start::Ready(Box::new(self.activate(announce))))
+    }
+
+    async fn interrupted(
+        self,
+        reason: &'static str,
+        at: Checkpoint,
+        staged: Option<discovery::StagedRecord>,
+    ) -> Result<Start, DaemonError> {
+        let cleanup = staged.map_or(Ok(()), discovery::StagedRecord::discard);
+        let exit = self.shutdown().await;
+        cleanup?;
+        Ok(Start::Interrupted { reason, at, exit })
+    }
+
+    async fn shutdown(self) -> DaemonExit {
+        let Prepared {
+            running, listener, ..
+        } = self;
+        drop(listener);
+        running.shutdown().await
+    }
+
+    /// Start serving, dispatching and admitting peers, then announce READY.
+    fn activate(self, announce: impl FnOnce(&Running)) -> Running {
+        let Prepared {
+            mut running,
+            listener,
+            maintenance_timer,
+            ..
+        } = self;
+        let server = Arc::clone(&running.server);
+        let handler = running.handler.clone();
+        if let Some(listener) = listener {
+            running
+                .loops
+                .push(tokio::spawn(crate::listener::accept_loop(
+                    listener,
+                    Arc::clone(&server),
+                )));
+        }
+        // Maintenance (expiry, transfer sweeps) runs whatever the dispatch
+        // switch says; it ends itself once admission stops.
+        if maintenance_timer {
+            let maintenance = handler.clone();
+            running.loops.push(tokio::spawn(
+                async move { maintenance.run_maintenance().await },
+            ));
+        }
+        running.loops.push(tokio::spawn(heartbeat(
+            Arc::clone(&running.pid_lock),
+            handler.clone(),
+            running.quit.subscribe(),
+        )));
+        running.loops.push(tokio::spawn(crate::dispatch::run_loop(
+            handler,
+            running.quit.subscribe(),
+        )));
+        if let Some(peer) = running.peer.as_mut() {
+            peer.open();
+        }
+        announce(&running);
+        running
+    }
 }
 
 /// A READY daemon: everything shutdown must undo, in order.
@@ -307,11 +620,13 @@ pub(crate) struct Running {
 }
 
 impl Running {
+    #[cfg(test)]
     pub(crate) async fn bring_up(spec: BringUp) -> Result<Running, DaemonError> {
         Self::bring_up_with_maintenance_timer(spec, true).await
     }
 
     /// The harness may disable periodic expiry and transfer sweeps.
+    #[cfg(test)]
     pub(crate) async fn bring_up_with_maintenance_timer(
         spec: BringUp,
         maintenance_timer: bool,
@@ -322,16 +637,59 @@ impl Running {
     /// Synthetic domains require a ProcessManager that never forks. The
     /// fail-closed check covers crate-internal real builders only; external
     /// direct Command builders must never opt in.
+    #[cfg_attr(
+        not(feature = "testing"),
+        allow(dead_code, reason = "used by the testing harness only")
+    )]
     pub(crate) async fn bring_up_with_spawn_domain(
         spec: BringUp,
         maintenance_timer: bool,
         spawn_domain: Option<orch_infra::process::gate::SpawnDomain>,
     ) -> Result<Running, DaemonError> {
+        Self::start_with(
+            spec,
+            maintenance_timer,
+            spawn_domain,
+            StartInterrupt::inert(),
+            File::sync_all,
+            |_| {},
+        )
+        .await
+        .map(Start::into_running)
+    }
+
+    /// The foreground start: [`Running::bring_up`] that a stop can win. A stop
+    /// that is pending when start-up reaches a [`Checkpoint`] ends it there,
+    /// with everything it took released and `announce` (READY) never called;
+    /// otherwise `announce` runs as the last step of activation.
+    pub(crate) async fn start(
+        spec: BringUp,
+        interrupt: StartInterrupt<'_>,
+        announce: impl FnOnce(&Running),
+    ) -> Result<Start, DaemonError> {
+        Self::start_with(spec, true, None, interrupt, File::sync_all, announce).await
+    }
+
+    async fn start_with(
+        spec: BringUp,
+        maintenance_timer: bool,
+        spawn_domain: Option<orch_infra::process::gate::SpawnDomain>,
+        mut interrupt: StartInterrupt<'_>,
+        sync_discovery: impl FnOnce(&File) -> io::Result<()> + Send + 'static,
+        announce: impl FnOnce(&Running),
+    ) -> Result<Start, DaemonError> {
         let root = spec.project_root.clone();
         let state_dir = root.join(".orchestry");
         let (project_id, meta) = discovery::project_identity(&root)?;
         discovery::check_state_dir_owner(&root, &meta)?;
 
+        if let Some(reason) = interrupt.pending(Checkpoint::Ownership) {
+            return Ok(Start::Interrupted {
+                reason,
+                at: Checkpoint::Ownership,
+                exit: DaemonExit::CLEAN,
+            });
+        }
         // Ownership first: the kernel lock decides a start race, then the
         // legacy PID file keeps v0.13 orchestrators out.
         let guard = OwnerGuard::acquire(&state_dir).await?;
@@ -340,18 +698,32 @@ impl Running {
         );
         match Self::build(
             root,
-            state_dir,
             project_id,
             spec,
             Arc::clone(&pid_lock),
             maintenance_timer,
             spawn_domain,
+            &mut interrupt,
         )
         .await
         {
-            Ok(mut running) => {
-                running.guard = Some(guard);
-                Ok(running)
+            Ok(Built::Ready(mut prepared)) => {
+                prepared.running.guard = Some(guard);
+                prepared
+                    .finish_start(&mut interrupt, sync_discovery, announce)
+                    .await
+            }
+            Ok(Built::Interrupted { reason, at }) => {
+                // Nothing is serving, dispatching or announced, and only
+                // recovery (complete or not begun) has written: released as a
+                // start that failed at this point is.
+                pid_lock.release();
+                drop(guard);
+                Ok(Start::Interrupted {
+                    reason,
+                    at,
+                    exit: DaemonExit::CLEAN,
+                })
             }
             Err(error) => {
                 pid_lock.release();
@@ -363,13 +735,14 @@ impl Running {
 
     async fn build(
         root: PathBuf,
-        state_dir: PathBuf,
         project_id: ProjectId,
         spec: BringUp,
         pid_lock: Arc<PidLock>,
         maintenance_timer: bool,
         spawn_domain: Option<orch_infra::process::gate::SpawnDomain>,
-    ) -> Result<Running, DaemonError> {
+        interrupt: &mut StartInterrupt<'_>,
+    ) -> Result<Built, DaemonError> {
+        let state_dir = root.join(".orchestry");
         let child_env = orch_infra::process::EnvSnapshot {
             base: spec.snapshot.base.clone(),
             forced: crate::env::forced(&root, spec.socket.as_deref()),
@@ -389,17 +762,32 @@ impl Running {
             listen: spec.listen,
         };
         let spawn_domain = spawn_domain.unwrap_or_default();
-        let engine = Arc::new(
-            orch_engine::container::build_full_with_children_and_spawn_domain(
-                root.clone(),
-                spec.seams,
-                peer,
-                processes,
-                command_runner,
-                spawn_domain.clone(),
+        // The engine build reads configuration and constructs stores without
+        // writing, so dropping it mid-read leaves nothing half-done.
+        // Recovery below commits, so it is never dropped, and a stop that
+        // arrives during it wins at the next checkpoint instead.
+        let engine = interrupt
+            .interruptible(
+                Checkpoint::Recovery,
+                orch_engine::container::build_full_with_children_and_spawn_domain(
+                    root.clone(),
+                    spec.seams,
+                    peer,
+                    processes,
+                    command_runner,
+                    spawn_domain.clone(),
+                ),
             )
-            .await?,
-        );
+            .await;
+        let engine = match engine {
+            Ok(engine) => Arc::new(engine?),
+            Err(reason) => {
+                return Ok(Built::Interrupted {
+                    reason,
+                    at: Checkpoint::Recovery,
+                });
+            }
+        };
         engine.orchestrator.set_spawn_admission(Arc::new(
             orch_infra::process::gate::TrackedSpawnAdmission::new(
                 spawn_domain,
@@ -419,12 +807,20 @@ impl Running {
             tracing::warn!(code = ?error.code, "startup context expiry failed");
         }
 
+        // The peer runtime starts its link and expiry tasks as it is prepared,
+        // so a stop that is already pending is honoured before it, not after.
+        if let Some(reason) = interrupt.pending(Checkpoint::Peer) {
+            return Ok(Built::Interrupted {
+                reason,
+                at: Checkpoint::Peer,
+            });
+        }
         // Before anything is served and before the first link: the runtime
         // re-registers remote runs recovery left registered (R19).
         let peer = Some(crate::peer::HostedPeer::prepare(Arc::clone(&engine)).await?);
 
         // `.orchestry/run` is the private home of the default socket and of
-        // transfer staging, whichever endpoint is used.
+        // transfer and discovery staging, whichever endpoint is used.
         discovery::prepare_private_dir(&state_dir.join(discovery::RUN_DIR))?;
         if let Err(error) = handler.cleanup_stale_transfers() {
             tracing::warn!(code = ?error.code, "stale transfer cleanup failed");
@@ -536,7 +932,7 @@ impl Running {
 
         let server = Server::new(config, handler.clone());
         let (quit, _) = watch::channel(false);
-        let mut running = Running {
+        let running = Running {
             engine,
             handler: handler.clone(),
             server: Arc::clone(&server),
@@ -552,13 +948,8 @@ impl Running {
             guard: None,
             peer,
         };
-        if let Some(path) = &spec.socket {
-            // Keep the runtime files out of a project that tracks parts of
-            // `.orchestry` (R2). Hygiene: its failure never blocks READY.
-            if let Err(error) = crate::gitignore::ensure_runtime_gitignore(&root) {
-                tracing::warn!(op = error.op, code = ?error.code, "runtime .gitignore entries not ensured");
-            }
-            let record = orch_proto::discovery::DaemonRecord {
+        let record = match &spec.socket {
+            Some(path) => Some(orch_proto::discovery::DaemonRecord {
                 schema: orch_proto::discovery::DISCOVERY_SCHEMA,
                 project_root: wire(&root)?,
                 project_id,
@@ -569,42 +960,15 @@ impl Running {
                 executable: wire(&executable)?,
                 started_at: bounded_id(&started_at)?,
                 instance: bounded_id(&instance)?,
-            };
-            if let Err(error) = discovery::publish(&root, &record) {
-                running.remove_endpoint();
-                return Err(error);
-            }
-        }
-
-        if let Some(listener) = listener {
-            running
-                .loops
-                .push(tokio::spawn(crate::listener::accept_loop(
-                    listener,
-                    Arc::clone(&server),
-                )));
-        }
-        // Maintenance (expiry, transfer sweeps) runs whatever the dispatch
-        // switch says; it ends itself once admission stops.
-        if maintenance_timer {
-            let maintenance = handler.clone();
-            running.loops.push(tokio::spawn(
-                async move { maintenance.run_maintenance().await },
-            ));
-        }
-        running.loops.push(tokio::spawn(heartbeat(
-            pid_lock,
-            handler.clone(),
-            running.quit.subscribe(),
-        )));
-        running.loops.push(tokio::spawn(crate::dispatch::run_loop(
-            handler,
-            running.quit.subscribe(),
-        )));
-        if let Some(peer) = running.peer.as_mut() {
-            peer.open();
-        }
-        Ok(running)
+            }),
+            None => None,
+        };
+        Ok(Built::Ready(Box::new(Prepared {
+            running,
+            listener,
+            record,
+            maintenance_timer,
+        })))
     }
 
     /// Block until a stop intent, `daemon.stop`, or (foreground) a signal.
@@ -1253,6 +1617,502 @@ mod tests {
         assert_eq!(spec.peer_name.as_deref(), Some("worker"));
         assert_eq!(spec.listen.as_deref(), Some("127.0.0.1:0"));
         assert_eq!(spec.dispatch, DispatchMode::Off);
+    }
+
+    /// What a start that was interrupted must have left: no endpoint, no
+    /// discovery record, no PID lock, and the owner guard free again.
+    async fn assert_nothing_left(root: &Path, scratch: &Path) {
+        let state = root.join(".orchestry");
+        assert!(
+            !scratch.join("s").try_exists().unwrap(),
+            "the socket outlived the start"
+        );
+        assert!(
+            !discovery::discovery_path(root).try_exists().unwrap(),
+            "a discovery record was published"
+        );
+        assert!(
+            !state.join("orchestry.lock").try_exists().unwrap(),
+            "the PID lock outlived the start"
+        );
+        drop(
+            OwnerGuard::acquire(&state)
+                .await
+                .expect("the owner guard is free"),
+        );
+    }
+
+    /// An interrupted start never announces READY.
+    async fn interrupted_start(at: Checkpoint) -> (tempfile::TempDir, tempfile::TempDir, Start) {
+        let project = project();
+        let scratch = scratch();
+        let announced = std::cell::Cell::new(false);
+        let started = Running::start(
+            spec(project.path(), scratch.path(), true, None),
+            StartInterrupt::firing_at(at),
+            |_| announced.set(true),
+        )
+        .await
+        .unwrap();
+        assert!(!announced.get(), "READY was announced to a stopped start");
+        (project, scratch, started)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_pending_at_the_first_checkpoint_takes_no_ownership() {
+        let (project, scratch, started) = interrupted_start(Checkpoint::Ownership).await;
+        let Start::Interrupted { at, exit, .. } = started else {
+            panic!("the start went READY with a stop pending");
+        };
+        assert_eq!((at, exit), (Checkpoint::Ownership, DaemonExit::CLEAN));
+        let root = project.path().canonicalize().unwrap();
+        assert!(
+            !root
+                .join(".orchestry")
+                .join(crate::guard::GUARD_FILE)
+                .exists(),
+            "the guard file was created before the stop was looked for"
+        );
+        assert_nothing_left(&root, scratch.path()).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_before_recovery_releases_ownership_and_writes_nothing() {
+        let (project, scratch, started) = interrupted_start(Checkpoint::Recovery).await;
+        let Start::Interrupted { at, exit, .. } = started else {
+            panic!("the start went READY with a stop pending");
+        };
+        assert_eq!((at, exit), (Checkpoint::Recovery, DaemonExit::CLEAN));
+        let root = project.path().canonicalize().unwrap();
+        assert_nothing_left(&root, scratch.path()).await;
+        assert!(
+            !root.join(".orchestry/run").exists(),
+            "recovery or the private run directory ran after the stop"
+        );
+    }
+
+    /// The peer runtime's tasks start as it is prepared, and its preparation
+    /// withdraws what a previous owner published (`_listener.json`). A stop
+    /// pending after recovery must therefore end the start before it, while
+    /// one pending at activation finds it prepared and tears it down.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_after_recovery_starts_no_peer_runtime() {
+        for (at, peer_prepared) in [(Checkpoint::Peer, false), (Checkpoint::Activation, true)] {
+            let project = project();
+            let scratch = scratch();
+            let remotes = project.path().join(".orchestry/remotes");
+            std::fs::create_dir_all(&remotes).unwrap();
+            let stale = remotes.join("_listener.json");
+            std::fs::write(&stale, br#"{"pid":1}"#).unwrap();
+            let started = Running::start(
+                spec(project.path(), scratch.path(), true, None),
+                StartInterrupt::firing_at(at),
+                |_| panic!("READY was announced to a stopped start"),
+            )
+            .await
+            .unwrap();
+            let Start::Interrupted {
+                at: ended, exit, ..
+            } = started
+            else {
+                panic!("the start went READY with a stop pending");
+            };
+            assert_eq!((ended, exit), (at, DaemonExit::CLEAN));
+            assert_eq!(
+                !stale.exists(),
+                peer_prepared,
+                "the peer runtime was prepared at {at:?}: {peer_prepared}"
+            );
+            let root = project.path().canonicalize().unwrap();
+            assert_nothing_left(&root, scratch.path()).await;
+        }
+    }
+
+    /// The boundary between "prepared" and "serving": a stop pending there
+    /// admits no session, runs no dispatch, opens no peer, publishes no record
+    /// and announces nothing, and ownership is released through the one clean
+    /// shutdown.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_at_the_activation_boundary_admits_and_announces_nothing() {
+        let (project, scratch, started) = interrupted_start(Checkpoint::Activation).await;
+        let Start::Interrupted { at, exit, .. } = started else {
+            panic!("the start went READY with a stop pending");
+        };
+        assert_eq!((at, exit), (Checkpoint::Activation, DaemonExit::CLEAN));
+        let root = project.path().canonicalize().unwrap();
+        assert_nothing_left(&root, scratch.path()).await;
+        assert!(staged_discovery_paths(&root).is_empty());
+    }
+
+    /// Control for the three tests above, and the invariant they rely on: until
+    /// activation the daemon is built and recovered but invisible, and an
+    /// uninterrupted start activates exactly once and announces READY.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_prepared_daemon_is_invisible_until_activation() {
+        let project = project();
+        let scratch = scratch();
+        let root = project.path().canonicalize().unwrap();
+        let state_dir = root.join(".orchestry");
+        let (project_id, _) = discovery::project_identity(&root).unwrap();
+        let guard = OwnerGuard::acquire(&state_dir).await.unwrap();
+        let pid_lock = Arc::new(
+            PidLock::acquire(orch_infra::storage::paths::Paths::new(&root).lock_path())
+                .await
+                .unwrap(),
+        );
+        let built = Running::build(
+            root.clone(),
+            project_id,
+            spec(&root, scratch.path(), true, None),
+            pid_lock,
+            true,
+            None,
+            &mut StartInterrupt::inert(),
+        )
+        .await
+        .unwrap();
+        let Built::Ready(mut prepared) = built else {
+            panic!("an uninterrupted build is ready");
+        };
+        prepared.running.guard = Some(guard);
+        assert!(
+            prepared.running.loops.is_empty(),
+            "a loop runs before activation"
+        );
+        assert!(
+            discovery::read_record(&root).unwrap().is_none(),
+            "the daemon is discoverable before activation"
+        );
+        let announced = std::cell::Cell::new(0);
+        let running = prepared
+            .finish_start(&mut StartInterrupt::inert(), File::sync_all, |_| {
+                announced.set(announced.get() + 1);
+            })
+            .await
+            .unwrap()
+            .into_running();
+        assert_eq!(announced.get(), 1, "READY is announced exactly once");
+        assert!(!running.loops.is_empty());
+        assert!(discovery::read_record(&root).unwrap().is_some());
+        assert_eq!(running.shutdown().await, DaemonExit::CLEAN);
+    }
+
+    /// Stall at the file sync after the private record has been written.
+    struct DiscoveryGate {
+        entered: tokio::sync::oneshot::Receiver<()>,
+        release: std::sync::mpsc::Sender<()>,
+        finished: tokio::sync::oneshot::Receiver<()>,
+    }
+
+    impl DiscoveryGate {
+        fn new() -> (Self, impl FnOnce(&File) -> io::Result<()> + Send + 'static) {
+            let (enter, entered) = tokio::sync::oneshot::channel();
+            let (release, released) = std::sync::mpsc::channel();
+            let (finish, finished) = tokio::sync::oneshot::channel();
+            let sync = move |file: &File| {
+                enter
+                    .send(())
+                    .map_err(|()| io::Error::other("discovery sync witness dropped"))?;
+                released.recv().map_err(io::Error::other)?;
+                let result = file.sync_all();
+                let _ = finish.send(());
+                result
+            };
+            (
+                Self {
+                    entered,
+                    release,
+                    finished,
+                },
+                sync,
+            )
+        }
+    }
+
+    async fn hello_to_stalled_daemon(root: &Path, socket: &Path) -> tokio::net::UnixStream {
+        use orch_proto::handshake::{Hello, HelloFrame};
+        use tokio::io::AsyncWriteExt;
+
+        assert!(discovery::read_record(root).unwrap().is_none());
+        let mut stream = tokio::net::UnixStream::connect(socket).await.unwrap();
+        let hello = Hello::session(
+            WirePath::new(root).unwrap(),
+            discovery::project_identity(root).unwrap().0,
+            &Caller {
+                kind: CallerKind::Cli,
+                agent_id: None,
+                pid: None,
+            },
+            SessionMode::Normal,
+        );
+        let mut frame = serde_json::to_vec(&HelloFrame { hello }).unwrap();
+        frame.push(b'\n');
+        stream.write_all(&frame).await.unwrap();
+        stream
+    }
+
+    fn staged_discovery_paths(root: &Path) -> Vec<PathBuf> {
+        let state = root.join(".orchestry");
+        [state.clone(), state.join(discovery::RUN_DIR)]
+            .into_iter()
+            .flat_map(|dir| std::fs::read_dir(dir).unwrap())
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                let name = path.file_name().unwrap().as_encoded_bytes();
+                name.starts_with(b"daemon.json.") || name.starts_with(b".daemon.json.")
+            })
+            .collect()
+    }
+
+    // Run in the only test that raises a process-wide shutdown signal.
+    async fn discovery_stop_wins_while_sync_is_still_held() {
+        use tokio::io::AsyncReadExt;
+
+        let project = project();
+        let scratch = scratch();
+        let root = project.path().canonicalize().unwrap();
+        let state_path = root.join(".orchestry/state.json");
+        let mut initial = orch_domain::default_state();
+        initial.claimed.insert("tsk_stale".to_owned());
+        initial.stats.total_runs = 3;
+        std::fs::write(&state_path, serde_json::to_vec(&initial).unwrap()).unwrap();
+        let assert_recovered = || {
+            let recovered: orch_domain::OrchestratorState =
+                serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+            assert!(
+                recovered.claimed.is_empty(),
+                "recovery did not clear the stale claim"
+            );
+            assert_eq!(recovered.stats, initial.stats);
+        };
+
+        let (gate, sync) = DiscoveryGate::new();
+        let mut signals = Signals::install().unwrap();
+        let start = Running::start_with(
+            spec(&root, scratch.path(), true, None),
+            true,
+            None,
+            StartInterrupt::signals(&mut signals),
+            sync,
+            |_| panic!("READY was announced to a stopped start"),
+        );
+        let mut start = std::pin::pin!(start);
+        let mut client = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::select! {
+                biased;
+                result = &mut start => {
+                    panic!("discovery returned before its sync gate: {}", result.is_ok());
+                }
+                () = async { gate.entered.await.unwrap() } => {
+                    assert_recovered();
+                    hello_to_stalled_daemon(&root, &scratch.path().join("s")).await
+                }
+            }
+        })
+        .await
+        .expect("startup reached discovery sync");
+        let stages = staged_discovery_paths(&root);
+        let run = root.join(".orchestry/run");
+        assert_eq!(stages.len(), 1);
+        assert_eq!(stages[0].parent(), Some(run.as_path()));
+        assert_eq!(std::fs::metadata(run).unwrap().mode() & 0o777, 0o700);
+        nix::sys::signal::raise(nix::sys::signal::Signal::SIGHUP).unwrap();
+        let started = tokio::time::timeout(Duration::from_secs(2), start)
+            .await
+            .expect("lifecycle must return while the sync gate is still held");
+        let Start::Interrupted { reason, at, exit } = started.unwrap() else {
+            panic!("the daemon activated with a held stop");
+        };
+        assert_eq!(
+            (reason, at, exit),
+            ("SIGHUP", Checkpoint::Discovery, DaemonExit::CLEAN)
+        );
+        assert_nothing_left(&root, scratch.path()).await;
+        assert_recovered();
+        let mut byte = [0];
+        match tokio::time::timeout(Duration::from_secs(2), client.read(&mut byte))
+            .await
+            .expect("the queued connection was closed")
+        {
+            Ok(0) => {}
+            Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {}
+            other => panic!("a queued hello received a reply: {other:?}"),
+        }
+        assert!(
+            staged_discovery_paths(&root).is_empty(),
+            "clean stop must unlink the stage before releasing the blocked worker"
+        );
+
+        // A successor can acquire the project while the retired worker still
+        // holds the unlinked inode.
+        let successor = Running::bring_up(spec(&root, scratch.path(), true, None))
+            .await
+            .unwrap();
+        let path = discovery::discovery_path(&root);
+        let successor_bytes = std::fs::read(&path).unwrap();
+        gate.release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), gate.finished)
+            .await
+            .expect("the retired worker finished its sync")
+            .unwrap();
+        assert!(staged_discovery_paths(&root).is_empty());
+        assert_eq!(std::fs::read(path).unwrap(), successor_bytes);
+        assert_eq!(successor.shutdown().await, DaemonExit::CLEAN);
+        assert_nothing_left(&root, scratch.path()).await;
+        assert_recovered();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn releasing_discovery_sync_without_a_stop_publishes_and_admits() {
+        use orch_proto::handshake::{HandshakeReply, Reply};
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let project = project();
+        let scratch = scratch();
+        let root = project.path().canonicalize().unwrap();
+        let ignore = root.join(".orchestry/.gitignore");
+        assert!(!ignore.exists());
+        let (gate, sync) = DiscoveryGate::new();
+        let announced = std::cell::Cell::new(0);
+        let start = Running::start_with(
+            spec(&root, scratch.path(), true, None),
+            true,
+            None,
+            StartInterrupt::inert(),
+            sync,
+            |running| {
+                let record = discovery::read_record(&root).unwrap().unwrap();
+                assert_eq!(record.instance.as_str(), running.instance);
+                announced.set(announced.get() + 1);
+            },
+        );
+        let (started, reply) = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(start, async {
+                gate.entered.await.unwrap();
+                assert!(
+                    std::fs::read_to_string(&ignore)
+                        .unwrap()
+                        .lines()
+                        .any(|line| line == "run/")
+                );
+                assert_eq!(announced.get(), 0);
+                let client = hello_to_stalled_daemon(&root, &scratch.path().join("s")).await;
+                gate.release.send(()).unwrap();
+                let mut line = String::new();
+                BufReader::new(client).read_line(&mut line).await.unwrap();
+                serde_json::from_str::<HandshakeReply>(&line)
+                    .unwrap()
+                    .into_reply()
+            })
+        })
+        .await
+        .expect("the released start announced and admitted the waiting hello");
+        let running = started.unwrap().into_running();
+        assert!(matches!(reply, Some(Reply::Welcome(_))));
+        assert_eq!(announced.get(), 1);
+        assert!(staged_discovery_paths(&root).is_empty());
+        assert_eq!(running.shutdown().await, DaemonExit::CLEAN);
+        assert_nothing_left(&root, scratch.path()).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_discovery_sync_error_releases_ownership_and_discards_the_stage() {
+        let project = project();
+        let scratch = scratch();
+        let root = project.path().canonicalize().unwrap();
+        let result = Running::start_with(
+            spec(&root, scratch.path(), true, None),
+            true,
+            None,
+            StartInterrupt::inert(),
+            |_| Err(io::Error::other("injected discovery sync error")),
+            |_| panic!("READY was announced after a failed sync"),
+        )
+        .await;
+        let Err(error) = result else {
+            panic!("discovery sync failure did not fail startup");
+        };
+        assert!(error.to_string().contains("injected discovery sync error"));
+        assert!(staged_discovery_paths(&root).is_empty());
+        assert_nothing_left(&root, scratch.path()).await;
+    }
+
+    /// A signal wins over a start that is stalled in work it can give up, and
+    /// one the runtime has already observed is a pending stop that ends a start
+    /// at its first look.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_signal_wins_over_a_stalled_start_whether_it_arrives_during_or_before() {
+        let mut waiting = Signals::install().unwrap();
+        let mut before_work = Signals::install().unwrap();
+        let mut witness = Signals::install().unwrap();
+
+        // The work announces its first poll, then stays stalled.
+        let (entered, stalled_work) = tokio::sync::oneshot::channel();
+        let mut interrupt = StartInterrupt::signals(&mut waiting);
+        let (stalled, ()) = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(
+                interrupt.interruptible(Checkpoint::Recovery, async {
+                    entered.send(()).unwrap();
+                    std::future::pending::<()>().await;
+                }),
+                async {
+                    stalled_work.await.unwrap();
+                    nix::sys::signal::raise(nix::sys::signal::Signal::SIGHUP).unwrap();
+                }
+            )
+        })
+        .await
+        .expect("a stalled start gave up its stalled work when a stop arrived");
+        assert_eq!(stalled, Err("SIGHUP"));
+        assert_eq!(interrupt.pending(Checkpoint::Activation), Some("SIGHUP"));
+
+        // Before: the runtime delivers a signal to every stream at once, so one
+        // that has seen it proves the others hold it too.
+        let seen = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if let Some(name) = witness.try_recv() {
+                    break name;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the signal is delivered");
+        assert_eq!(seen, "SIGHUP");
+        let project = project();
+        let scratch = scratch();
+        let announced = std::cell::Cell::new(false);
+        let started = Running::start(
+            spec(project.path(), scratch.path(), true, None),
+            StartInterrupt::signals(&mut before_work),
+            |_| announced.set(true),
+        )
+        .await
+        .unwrap();
+        assert!(!announced.get());
+        let Start::Interrupted { reason, at, exit } = started else {
+            panic!("a start with a delivered stop went READY");
+        };
+        assert_eq!(
+            (reason, at, exit),
+            ("SIGHUP", Checkpoint::Ownership, DaemonExit::CLEAN)
+        );
+        let root = project.path().canonicalize().unwrap();
+        assert_nothing_left(&root, scratch.path()).await;
+        discovery_stop_wins_while_sync_is_still_held().await;
+    }
+
+    /// Control: nothing pending, the work is neither skipped nor cut short.
+    #[tokio::test]
+    async fn work_runs_to_its_end_when_no_stop_is_pending() {
+        let mut interrupt = StartInterrupt::inert();
+        assert_eq!(interrupt.pending(Checkpoint::Ownership), None);
+        assert_eq!(
+            interrupt
+                .interruptible(Checkpoint::Recovery, async { 7 })
+                .await,
+            Ok(7)
+        );
     }
 
     #[test]

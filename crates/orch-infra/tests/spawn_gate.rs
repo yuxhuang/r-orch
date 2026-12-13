@@ -34,8 +34,9 @@ const EXCEPTIONS: &[(&str, usize, &str)] = &[
     ),
     (
         "orch-daemon/src/discovery.rs",
-        1,
-        "cfg(test) reaped stale-socket fixture; listener never enters the test runner",
+        2,
+        "cfg(test) current_exe stale-socket child is reaped without passing its listener \
+         to the test runner; Git checks stage visibility in a disposable repository with a cleared environment",
     ),
     (
         "orch-daemon/src/import.rs",

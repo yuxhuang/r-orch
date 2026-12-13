@@ -88,6 +88,10 @@ fn refused_in_agent_context(agent_context: bool, args: &StartArgs) -> bool {
     agent_context && !args.from_agent
 }
 
+/// How long a stopped daemon start waits for blocking work its start-up
+/// abandoned before the process exits regardless.
+const START_RUNTIME_SHUTDOWN: std::time::Duration = std::time::Duration::from_secs(2);
+
 pub fn run(cli: &crate::tree::Cli, args: &DaemonCmd, cwd: &std::path::Path) -> ExitCode {
     let config = match ClientConfig::from_env(cwd.to_path_buf())
         .and_then(|cfg| cfg.with_agent(cli.agent.as_deref()))
@@ -150,7 +154,12 @@ pub fn run(cli: &crate::tree::Cli, args: &DaemonCmd, cwd: &std::path::Path) -> E
         }
     };
     if let Some(prepared) = prepared {
-        return lifecycle_result(runtime.block_on(prepared.run()));
+        let result = runtime.block_on(prepared.run());
+        // A stop that won while start-up was stalled in a read abandoned the
+        // blocking thread the kernel has not returned; dropping the runtime
+        // would wait for it for ever, long after ownership was released.
+        runtime.shutdown_timeout(START_RUNTIME_SHUTDOWN);
+        return lifecycle_result(result);
     }
     let result = runtime.block_on(control(cli, &args.command, &config));
     match result {
