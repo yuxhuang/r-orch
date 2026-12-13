@@ -41,6 +41,35 @@ use crate::protocol::{Frame, PROTOCOL, SyncItem};
 use crate::{AbortOnDrop, Context};
 
 const RING_CAPACITY: usize = 1000;
+/// The most bytes one execution's replay ring may charge. Each entry is
+/// charged the encoded length of its `event` frame (JSON escaping included,
+/// measured at the widest sequence number) plus [`RING_ENTRY_OVERHEAD`].
+///
+/// This is an accounting unit over encoded frames, not a memory ceiling. A
+/// retained event is a decoded `AgentEvent` whose nested values can occupy more
+/// than their text; a replay clones what it sends, replaced sessions can still
+/// hold earlier snapshots, and the live broadcast channel is a separate
+/// buffer. None of that is measured or bounded here.
+///
+/// Why 16 MiB: the count limit alone allowed 1,000 frames of up to
+/// [`crate::codec::MAX_FRAME_BYTES`] (1 MiB) to be charged, about 1,000 MiB of
+/// encoded frames for one execution. 16 MiB admits 15 maximum-size frames, so a
+/// run of oversize events keeps its newest 15, not one. For small events the
+/// count binds: 1,000 entries fit while their charges sum to at most
+/// 16,777,216, an average of 16,777 B each (about 16,265 B of frame). Entries
+/// charged 16,896 B, a 16 KiB frame plus the allowance, are limited by bytes
+/// instead: 992 fit (992 x 16,896 = 16,760,832) and a 993rd evicts the
+/// oldest (993 x 16,896 = 16,777,728, which is 512 over).
+const RING_BYTES: usize = 16 * 1024 * 1024;
+/// What an entry is charged beyond its encoded frame: a flat allowance for the
+/// queue slot and the `AgentEvent` and `serde_json::Value` headers. It is not
+/// a measurement, and a decoded nested value can exceed it by far; it only
+/// keeps thousands of tiny events from being free. 512 B per entry adds at
+/// most 0.5 MiB to the charge at the 1,000-entry count limit.
+const RING_ENTRY_OVERHEAD: usize = 512;
+// Any frame the worker admits (at most the wire limit) must be retainable on
+// its own, or one oversize event could empty the ring and still not fit.
+const _: () = assert!(crate::codec::MAX_FRAME_BYTES + RING_ENTRY_OVERHEAD <= RING_BYTES);
 const DEAD_AFTER: Duration = Duration::from_secs(15);
 const PING_EVERY: Duration = Duration::from_secs(5);
 // Includes the controller and replaced sessions still shutting down. Admission
@@ -72,28 +101,96 @@ const MAX_CONTROLLER_NAME_BYTES: usize = 64;
 /// the map is bounded; the least recently seen makes way.
 const MAX_REMEMBERED_CONTROLLERS: usize = 256;
 
+/// The recent events of one execution, kept so a reconnecting controller can
+/// catch up.
+///
+/// Sequence numbers are assigned to every event before anything is evicted,
+/// so they are gapless in the order the worker produced them. The ring keeps
+/// the newest entries under two limits, whichever is reached first:
+/// [`RING_CAPACITY`] entries and [`RING_BYTES`] charged bytes (an accounting
+/// of encoded frames, see there). At either limit the oldest entries are
+/// dropped, one at a time, until the new one fits; the new event is always
+/// kept (it is bounded by the frame limit, see the `RING_BYTES` assertion). The
+/// live stream is unaffected: only replay loses what the ring dropped.
+///
+/// A third limit is the frame limit. An event whose frame exceeds it has its
+/// `data` replaced by a marker first; one that still cannot be framed is
+/// neither retained nor sent, and its sequence number is spent all the same.
+///
+/// The loss needs no new frame. A replay carries events in increasing `seq`
+/// order, so a first replayed `seq` greater than `after_seq + 1` (or, when
+/// everything asked for was dropped, the `seq` of the next live event) is a
+/// jump. The controller's link turns a jump into a missing-progress notice for
+/// the caller before it forwards the next event; it does not guess the cause.
+/// When the run ends before another event arrives there is no next event to
+/// carry the notice. The `Gap` frame that ends every replay is unchanged. The
+/// worker also logs the count ([`Replay::missed`]).
 #[derive(Default)]
 struct EventRing {
     seq: u64,
-    events: VecDeque<(u64, AgentEvent)>,
+    events: VecDeque<RingEntry>,
+    /// Sum of `charge` over `events`.
+    bytes: usize,
+}
+
+struct RingEntry {
+    seq: u64,
+    event: AgentEvent,
+    charge: usize,
+}
+
+/// What [`EventRing::after`] found.
+struct Replay {
+    events: Vec<(u64, AgentEvent)>,
+    /// How many events after the requested sequence the ring no longer holds,
+    /// evicted by either limit. Zero when replay is complete.
+    missed: u64,
 }
 
 impl EventRing {
-    fn push(&mut self, event: AgentEvent) -> u64 {
-        self.seq += 1;
-        if self.events.len() == RING_CAPACITY {
-            self.events.pop_front();
+    /// Retain `event`, whose encoded `event` frame is `frame_len` bytes (from
+    /// [`crate::codec::bounded_event_len`]), and return its sequence number.
+    fn push(&mut self, event: AgentEvent, frame_len: usize) -> u64 {
+        let seq = self.spend();
+        let charge = frame_len.saturating_add(RING_ENTRY_OVERHEAD);
+        if charge > RING_BYTES {
+            // Unreachable for an admitted frame. Dropping the newcomer, not
+            // emptying the ring for an entry that cannot stay, keeps what
+            // replay still has; the sequence number is already spent, so the
+            // loss shows as a gap.
+            return seq;
         }
-        self.events.push_back((self.seq, event));
+        while self.events.len() >= RING_CAPACITY || self.bytes + charge > RING_BYTES {
+            let Some(oldest) = self.events.pop_front() else {
+                break;
+            };
+            self.bytes -= oldest.charge;
+        }
+        self.bytes += charge;
+        self.events.push_back(RingEntry { seq, event, charge });
+        seq
+    }
+
+    /// Take the next sequence number without retaining anything, for an event
+    /// that cannot be framed. Numbering stays gapless; the loss is a jump.
+    fn spend(&mut self) -> u64 {
+        self.seq += 1;
         self.seq
     }
 
-    fn after(&self, seq: u64) -> Vec<(u64, AgentEvent)> {
-        self.events
+    /// The retained events strictly after `seq`, cloned.
+    fn after(&self, seq: u64) -> Replay {
+        let events: Vec<(u64, AgentEvent)> = self
+            .events
             .iter()
-            .filter(|(n, _)| *n > seq)
-            .cloned()
-            .collect()
+            .filter(|entry| entry.seq > seq)
+            .map(|entry| (entry.seq, entry.event.clone()))
+            .collect();
+        // `seq` counts every event ever pushed, so what is missing is exactly
+        // the events produced after `seq` minus the ones replayed. A
+        // controller ahead of the worker (`seq` too high) misses nothing.
+        let missed = self.seq.saturating_sub(seq) - events.len() as u64;
+        Replay { events, missed }
     }
 }
 
@@ -1756,12 +1853,18 @@ impl Worker {
                 {
                     let tap = self.tap.lock().expect("worker event ring poisoned");
                     if let Some(ring) = tap.rings.get(&exec_key) {
-                        replay.extend(ring.after(after_seq).into_iter().map(|(seq, event)| {
-                            Frame::Event {
-                                exec_key: exec_key.clone(),
-                                seq,
-                                event,
-                            }
+                        let found = ring.after(after_seq);
+                        if found.missed > 0 {
+                            tracing::warn!(
+                                missed = found.missed,
+                                after_seq,
+                                "Peer replay no longer holds some events; the controller sees a sequence gap"
+                            );
+                        }
+                        replay.extend(found.events.into_iter().map(|(seq, event)| Frame::Event {
+                            exec_key: exec_key.clone(),
+                            seq,
+                            event,
                         }));
                     }
                 }
@@ -2123,12 +2226,16 @@ impl RunEventTap for Worker {
         let Some((key, controller)) = tap.tasks.get(task_id).cloned() else {
             return;
         };
-        let event = crate::codec::bounded_event(&key, event.clone());
-        let seq = tap
-            .rings
-            .entry(key.clone())
-            .or_default()
-            .push(event.clone());
+        let ring = tap.rings.entry(key.clone()).or_default();
+        let Some((event, frame_len)) = crate::codec::bounded_event_len(&key, event.clone()) else {
+            // Not even the truncated event has a valid frame (its envelope is
+            // oversize). Nothing to charge, replay or send; the number is
+            // spent so a controller sees the jump.
+            let seq = ring.spend();
+            tracing::warn!(seq, "Peer event has no valid frame; not retained or sent");
+            return;
+        };
+        let seq = ring.push(event.clone(), frame_len);
         let _ = self.events.send((
             controller,
             Frame::Event {
@@ -2495,6 +2602,28 @@ mod tests {
         assert!(slot.is_current(second));
     }
 
+    /// An `Output` event carrying `len` bytes of text.
+    fn sized_event(label: &str, len: usize) -> AgentEvent {
+        AgentEvent::new(
+            AgentEventKind::Output,
+            label,
+            serde_json::json!("x".repeat(len)),
+        )
+    }
+
+    fn seqs(replay: &Replay) -> Vec<u64> {
+        replay.events.iter().map(|(seq, _)| *seq).collect()
+    }
+
+    /// The ring's byte total is the sum of its entries' charges, whatever was
+    /// evicted on the way, and never passes either limit.
+    fn assert_ring_consistent(ring: &EventRing) {
+        let charged: usize = ring.events.iter().map(|entry| entry.charge).sum();
+        assert_eq!(ring.bytes, charged);
+        assert!(ring.bytes <= RING_BYTES);
+        assert!(ring.events.len() <= RING_CAPACITY);
+    }
+
     #[test]
     fn ring_keeps_last_thousand_full_events_and_replays_strictly_after_sequence() {
         let mut ring = EventRing::default();
@@ -2509,16 +2638,496 @@ mod tests {
                 total: 7,
                 ..Default::default()
             });
-            assert_eq!(ring.push(event), n + 1);
+            let (event, frame_len) = crate::codec::bounded_event_len("key", event).unwrap();
+            assert_eq!(ring.push(event, frame_len), n + 1);
         }
+        // 9 KiB events are well inside the byte budget, so the count binds.
         assert_eq!(ring.events.len(), 1000);
-        assert_eq!(ring.events.front().unwrap().0, 3);
+        assert_eq!(ring.events.front().unwrap().seq, 3);
+        assert_ring_consistent(&ring);
         let replay = ring.after(1000);
-        assert_eq!(replay.len(), 2);
-        assert_eq!(replay[0].0, 1001);
-        assert_eq!(replay[0].1.data.as_str(), Some(payload.as_str()));
-        assert_eq!(replay[0].1.tokens.unwrap().total, 7);
-        assert!(ring.after(1002).is_empty());
+        assert_eq!(seqs(&replay), [1001, 1002]);
+        assert_eq!(replay.missed, 0);
+        assert_eq!(replay.events[0].1.data.as_str(), Some(payload.as_str()));
+        assert_eq!(replay.events[0].1.tokens.unwrap().total, 7);
+        assert!(ring.after(1002).events.is_empty());
+    }
+
+    /// The arithmetic the budget's documentation states, checked here so the
+    /// words cannot drift from the constants.
+    #[test]
+    fn ring_budget_arithmetic_matches_what_the_constants_document() {
+        assert_eq!(RING_BYTES, 16_777_216);
+        assert_eq!(RING_ENTRY_OVERHEAD, 512);
+        // 1,000 entries of a 16 KiB frame (charged 16,896 B) do not fit.
+        let charge = 16 * 1024 + RING_ENTRY_OVERHEAD;
+        assert_eq!(charge, 16_896);
+        assert_eq!(RING_CAPACITY * charge, 16_896_000);
+        assert!(RING_CAPACITY * charge > RING_BYTES);
+        // Only 992 do, and the 993rd is over by exactly the allowance.
+        assert_eq!(992 * charge, 16_760_832);
+        assert!(992 * charge <= RING_BYTES);
+        assert_eq!(993 * charge, 16_777_728);
+        assert_eq!(993 * charge - RING_BYTES, RING_ENTRY_OVERHEAD);
+        let mut ring = EventRing::default();
+        for _ in 0..992 {
+            ring.push(sized_event("e", 1), 16 * 1024);
+        }
+        assert_eq!((ring.events.len(), ring.bytes), (992, 16_760_832));
+        assert_eq!(ring.push(sized_event("e", 1), 16 * 1024), 993);
+        assert_eq!(ring.events.len(), 992, "the 993rd evicts the oldest");
+        assert_eq!(ring.events.front().unwrap().seq, 2);
+        assert_ring_consistent(&ring);
+
+        // The count binds at an average charge of 16,777 B or less.
+        let mut ring = EventRing::default();
+        for _ in 0..1001 {
+            ring.push(sized_event("e", 1), 16_777 - RING_ENTRY_OVERHEAD);
+        }
+        assert_eq!(ring.events.len(), RING_CAPACITY);
+        assert_eq!(ring.bytes, 16_777_000);
+        // One byte more per entry and bytes bind first: 999 fit, not 1,000.
+        let mut ring = EventRing::default();
+        for _ in 0..1001 {
+            ring.push(sized_event("e", 1), 16_778 - RING_ENTRY_OVERHEAD);
+        }
+        assert_eq!(ring.events.len(), 999);
+        assert_ring_consistent(&ring);
+        // Maximum frames: 15 fit, the 16th evicts one.
+        let mut ring = EventRing::default();
+        for _ in 0..16 {
+            ring.push(sized_event("e", 1), crate::codec::MAX_FRAME_BYTES);
+        }
+        assert_eq!(ring.events.len(), 15);
+    }
+
+    /// The charge is the encoded frame plus the flat allowance, whatever the
+    /// shape of `data`. It is not the decoded size: a parsed nested value
+    /// occupies more than its text, so this accounting says nothing about it.
+    #[test]
+    fn ring_charges_encoded_frames_not_decoded_storage() {
+        let shapes = [
+            serde_json::json!(vec![serde_json::Value::Null; 1024]),
+            serde_json::json!(
+                (0..200)
+                    .map(|n| serde_json::json!({"k": n}))
+                    .collect::<Vec<_>>()
+            ),
+            serde_json::json!({"a": {"b": {"c": [[], [[]], {"d": "e"}]}}}),
+        ];
+        for data in shapes {
+            let event = AgentEvent::new(AgentEventKind::Output, "now", data.clone());
+            let (event, frame_len) = crate::codec::bounded_event_len("key", event).unwrap();
+            let encoded = serde_json::to_vec(&Frame::Event {
+                exec_key: "key".into(),
+                seq: u64::MAX,
+                event: event.clone(),
+            })
+            .unwrap()
+            .len();
+            assert_eq!(frame_len, encoded);
+            let mut ring = EventRing::default();
+            ring.push(event, frame_len);
+            assert_eq!(ring.bytes, encoded + RING_ENTRY_OVERHEAD);
+        }
+        // Why the words matter: 1,024 nulls encode as 5,121 B, yet their
+        // decoded slots alone are several times that.
+        let slots = std::mem::size_of::<serde_json::Value>() * 1024;
+        assert!(slots > 4 * (5121 + RING_ENTRY_OVERHEAD), "{slots}");
+    }
+
+    #[test]
+    fn ring_count_eviction_reports_missed_events_and_leaves_bytes_consistent() {
+        let mut ring = EventRing::default();
+        for n in 0..1001u64 {
+            assert_eq!(ring.push(sized_event("e", 1), 100), n + 1);
+        }
+        assert_eq!(ring.events.len(), RING_CAPACITY);
+        assert_eq!(ring.bytes, RING_CAPACITY * (100 + RING_ENTRY_OVERHEAD));
+        assert_ring_consistent(&ring);
+        // Exactly one event (seq 1) is gone: asking from the start misses it,
+        // asking from just after it misses nothing.
+        let from_start = ring.after(0);
+        assert_eq!((from_start.events.len(), from_start.missed), (1000, 1));
+        assert_eq!(from_start.events[0].0, 2);
+        let caught_up = ring.after(1);
+        assert_eq!((caught_up.events.len(), caught_up.missed), (1000, 0));
+    }
+
+    #[test]
+    fn ring_byte_budget_is_exact_at_the_boundary_and_evicts_one_over_it() {
+        // Four entries that charge exactly a quarter of the budget each.
+        let quarter = RING_BYTES / 4;
+        let exact = quarter - RING_ENTRY_OVERHEAD;
+        let mut ring = EventRing::default();
+        for n in 1..=4u64 {
+            assert_eq!(ring.push(sized_event("e", 1), exact), n);
+        }
+        assert_eq!(ring.bytes, RING_BYTES, "four exact entries fill the budget");
+        assert_eq!(seqs(&ring.after(0)), [1, 2, 3, 4]);
+        assert_eq!(ring.after(0).missed, 0);
+
+        // One byte more per entry: the fourth no longer fits beside three,
+        // so exactly the oldest goes, not the whole ring.
+        let mut ring = EventRing::default();
+        for n in 1..=4u64 {
+            assert_eq!(ring.push(sized_event("e", 1), exact + 1), n);
+        }
+        assert_eq!(seqs(&ring.after(0)), [2, 3, 4]);
+        assert_eq!(ring.after(0).missed, 1);
+        assert_ring_consistent(&ring);
+
+        // Over by one byte in total, not per entry, is already too much.
+        let mut ring = EventRing::default();
+        for _ in 0..3 {
+            ring.push(sized_event("e", 1), exact);
+        }
+        assert_eq!(ring.push(sized_event("e", 1), exact + 1), 4);
+        assert_eq!(seqs(&ring.after(0)), [2, 3, 4]);
+        assert_eq!(ring.bytes, 3 * quarter + 1);
+
+        // A fifth exact entry on a full exact ring evicts only the oldest.
+        let mut ring = EventRing::default();
+        for _ in 0..5 {
+            ring.push(sized_event("e", 1), exact);
+        }
+        assert_eq!(seqs(&ring.after(0)), [2, 3, 4, 5]);
+        assert_eq!(ring.bytes, RING_BYTES);
+    }
+
+    #[test]
+    fn ring_mixed_sizes_evict_oldest_first_until_the_newest_fits() {
+        let mut ring = EventRing::default();
+        // 200 small entries, then frames of the largest admitted size.
+        for _ in 0..200 {
+            ring.push(sized_event("s", 1), 5_000);
+        }
+        let big = crate::codec::MAX_FRAME_BYTES;
+        for _ in 0..14 {
+            ring.push(sized_event("b", 1), big);
+        }
+        assert_ring_consistent(&ring);
+        assert_eq!(ring.events.len(), 200 + 14, "everything still fits");
+        // The 15th maximum frame forces small entries out, oldest first, only
+        // as many as it takes; no large entry is evicted while a small one
+        // remains.
+        let before = ring.bytes;
+        ring.push(sized_event("b", 1), big);
+        assert_ring_consistent(&ring);
+        let needed = before + big + RING_ENTRY_OVERHEAD - RING_BYTES;
+        let evicted = needed.div_ceil(5_000 + RING_ENTRY_OVERHEAD);
+        assert!(evicted > 0, "fixture sanity");
+        let first = ring.events.front().unwrap().seq;
+        assert_eq!(first, 1 + evicted as u64);
+        assert!(first <= 200, "only small entries were evicted");
+        assert_eq!(ring.after(0).missed, evicted as u64);
+        // Maximum-size frames alone: as many as the budget holds, and the
+        // newest is always among them.
+        let mut ring = EventRing::default();
+        for _ in 0..40 {
+            ring.push(sized_event("b", 1), big);
+        }
+        let held = RING_BYTES / (big + RING_ENTRY_OVERHEAD);
+        assert_eq!(ring.events.len(), held);
+        assert!(held > 1, "the budget retains more than one maximum frame");
+        assert_eq!(ring.events.back().unwrap().seq, 40);
+        assert_eq!(ring.after(0).missed, 40 - held as u64);
+        assert_ring_consistent(&ring);
+    }
+
+    #[test]
+    fn ring_never_retains_an_entry_larger_than_the_budget_and_keeps_the_rest() {
+        let mut ring = EventRing::default();
+        ring.push(sized_event("a", 1), 1_000);
+        ring.push(sized_event("b", 1), 1_000);
+        let before = ring.bytes;
+        // Unreachable for a frame the codec admitted; the ring still must not
+        // empty itself for an entry that cannot stay.
+        assert_eq!(ring.push(sized_event("huge", 1), RING_BYTES), 3);
+        assert_eq!(ring.push(sized_event("huge", 1), usize::MAX), 4);
+        assert_eq!(ring.bytes, before);
+        let replay = ring.after(0);
+        assert_eq!(seqs(&replay), [1, 2]);
+        assert_eq!(replay.missed, 2);
+        // The next normal event keeps counting from the spent sequence.
+        assert_eq!(ring.push(sized_event("c", 1), 1_000), 5);
+        assert_eq!(ring.after(2).missed, 2);
+    }
+
+    #[test]
+    fn ring_replay_reports_gaps_for_every_reconnect_position() {
+        let mut ring = EventRing::default();
+        let quarter = RING_BYTES / 4 - RING_ENTRY_OVERHEAD + 1;
+        for _ in 0..6 {
+            ring.push(sized_event("e", 1), quarter);
+        }
+        // Three fit, so seqs 4..=6 remain and 1..=3 are gone.
+        assert_eq!(seqs(&ring.after(0)), [4, 5, 6]);
+        for (after, replayed, missed) in [
+            (0, 3, 3),
+            (2, 3, 1),
+            (3, 3, 0),
+            (4, 2, 0),
+            (6, 0, 0),
+            // A controller ahead of the worker, e.g. after a worker restart,
+            // is not told it missed anything.
+            (60, 0, 0),
+        ] {
+            let replay = ring.after(after);
+            assert_eq!(
+                (replay.events.len(), replay.missed),
+                (replayed, missed),
+                "after_seq {after}"
+            );
+        }
+        // An entry that could not stay leaves a hole inside the replay, not
+        // only at its front, and it is counted.
+        let mut ring = EventRing::default();
+        for _ in 0..3 {
+            ring.push(sized_event("e", 1), 10);
+        }
+        ring.push(sized_event("e", 1), RING_BYTES);
+        assert_eq!(ring.push(sized_event("e", 1), 10), 5);
+        let replay = ring.after(1);
+        assert_eq!((seqs(&replay), replay.missed), (vec![2, 3, 5], 1));
+    }
+
+    /// Feed every replayed `event` frame to a controller's hub, as the link's
+    /// frame handler does, and return what its caller then sees: `E<seq>` for
+    /// worker progress (the event label is its sequence number), `H<n>` for a
+    /// notice that `n` events are missing.
+    async fn caller_view(
+        hub: &crate::link::LinkHub,
+        handle: &mut orch_core::remote::RemoteExecuteHandle,
+        frames: &[Frame],
+    ) -> Vec<String> {
+        use futures::StreamExt;
+        for frame in frames {
+            if let Frame::Event { seq, event, .. } = frame {
+                hub.event("w1", "key", *seq, event.clone());
+            }
+        }
+        let mut seen = Vec::new();
+        while let Ok(Some(event)) =
+            tokio::time::timeout(Duration::from_millis(5), handle.events.next()).await
+        {
+            seen.push(match event {
+                orch_core::remote::RemoteRunEvent::Event(event) => {
+                    format!("E{}", event.data["text"].as_str().unwrap())
+                }
+                orch_core::remote::RemoteRunEvent::Hint(event) => {
+                    format!("H{}", event.data["missing_events"])
+                }
+                other => panic!("unexpected {other:?}"),
+            });
+        }
+        seen
+    }
+
+    #[tokio::test]
+    async fn a_reconnecting_controller_caller_learns_of_events_the_ring_dropped() {
+        use orch_core::remote::RemoteBridge;
+        let (_temp, worker, agent) = fixture().await;
+        worker
+            .handle("controller", "C", submit("key", &agent))
+            .await
+            .unwrap();
+        let task = mirror(&worker, "key").await;
+        let hub =
+            crate::link::LinkHub::new(Arc::new(orch_core::test_support::FakeMessageStore::new()));
+        let mut handle = hub
+            .submit(orch_core::remote::RemoteSubmit {
+                alias: "w1".into(),
+                exec_key: "key".into(),
+                agent_id: "a".into(),
+                from: "cli".into(),
+                prompt: "p".into(),
+                title: "t".into(),
+                priority: 2,
+                review_criteria: vec![],
+                goal_id: None,
+            })
+            .unwrap();
+        // The text of each event is its own sequence number, behind a payload
+        // that makes 30 of them overrun the byte budget.
+        let labelled = |n: u64| {
+            AgentEvent::new(
+                AgentEventKind::Output,
+                "now",
+                serde_json::json!({"text": n.to_string(), "pad": "x".repeat(1000 * 1024)}),
+            )
+        };
+        for n in 1..=30 {
+            worker.record(&task.id, "run", &labelled(n));
+        }
+        let attach = |after_seq| Frame::Attach {
+            exec_key: "key".into(),
+            after_seq,
+            authority_challenge: None,
+        };
+        let replay = |after_seq| {
+            let worker = worker.clone();
+            async move {
+                worker
+                    .handle("controller", "C", attach(after_seq))
+                    .await
+                    .unwrap()
+            }
+        };
+        let first = match &replay(0).await[0] {
+            Frame::Event { seq, .. } => *seq,
+            other => panic!("expected a replayed event, got {other:?}"),
+        };
+        assert!(first > 4, "the byte budget dropped the oldest events");
+
+        // Live, the controller received events 1 to 3 and then lost the link.
+        let live: Vec<Frame> = (1..=3)
+            .map(|n| Frame::Event {
+                exec_key: "key".into(),
+                seq: n,
+                event: labelled(n),
+            })
+            .collect();
+        assert_eq!(
+            caller_view(&hub, &mut handle, &live).await,
+            ["E1", "E2", "E3"]
+        );
+
+        // Reattaching from 3: the caller is told, once, how many events it
+        // missed, before the first one it gets, and then sees a contiguous
+        // stream up to the newest event.
+        let missing = first - 4;
+        let expected: Vec<String> = std::iter::once(format!("H{missing}"))
+            .chain((first..=30).map(|n| format!("E{n}")))
+            .collect();
+        assert_eq!(
+            caller_view(&hub, &mut handle, &replay(3).await).await,
+            expected
+        );
+
+        // A second reconnect right away replays only what is held, all of it
+        // already seen: no duplicates and no new notice. Live events go on.
+        assert_eq!(
+            caller_view(&hub, &mut handle, &replay(30).await).await,
+            [] as [String; 0]
+        );
+        let held = replay(first - 1).await;
+        assert_eq!(
+            caller_view(&hub, &mut handle, &held).await,
+            [] as [String; 0]
+        );
+        worker.record(&task.id, "run", &labelled(31));
+        let after = replay(30).await;
+        assert_eq!(caller_view(&hub, &mut handle, &after).await, ["E31"]);
+    }
+
+    #[tokio::test]
+    async fn an_event_with_no_valid_frame_is_not_admitted_and_its_number_is_spent() {
+        let (_temp, worker, agent) = fixture().await;
+        worker
+            .handle("controller", "C", submit("key", &agent))
+            .await
+            .unwrap();
+        let task = mirror(&worker, "key").await;
+        let mut events = worker.events.subscribe();
+        // Truncating `data` cannot save an envelope that is oversize itself.
+        let mut unframeable = sized_event("1", 10);
+        unframeable.timestamp = "t".repeat(crate::codec::MAX_FRAME_BYTES);
+        worker.record(&task.id, "run", &unframeable);
+        worker.record(&task.id, "run", &sized_event("2", 10));
+        let attach = Frame::Attach {
+            exec_key: "key".into(),
+            after_seq: 0,
+            authority_challenge: None,
+        };
+        let replay = worker.handle("controller", "C", attach).await.unwrap();
+        // Only the second event is replayed, under its own number: the first
+        // was charged and retained nowhere, and its number is not reused.
+        assert!(
+            matches!(
+                replay.as_slice(),
+                [Frame::Event { seq: 2, .. }, Frame::Gap { .. }]
+            ),
+            "{replay:?}"
+        );
+        let ring_bytes = {
+            let tap = worker.tap.lock().unwrap();
+            let ring = &tap.rings["key"];
+            assert_ring_consistent(ring);
+            ring.bytes
+        };
+        assert!(ring_bytes < 2048, "{ring_bytes}");
+        // Nothing was sent live for the first either.
+        let (_, live) = events.recv().await.unwrap();
+        assert!(matches!(live, Frame::Event { seq: 2, .. }), "{live:?}");
+    }
+
+    #[tokio::test]
+    async fn attach_after_byte_eviction_replays_a_bounded_tail_then_the_unchanged_gap() {
+        let (_temp, worker, agent) = fixture().await;
+        worker
+            .handle("controller", "C", submit("key", &agent))
+            .await
+            .unwrap();
+        let task = mirror(&worker, "key").await;
+        // 20 events of about 900 KiB, each under the 1 MiB frame limit, 18 MB
+        // in all: more than the budget, far fewer than the count limit.
+        let payload = 900 * 1024;
+        for n in 0..20 {
+            worker.record(&task.id, "run", &sized_event(&n.to_string(), payload));
+        }
+        let attach = |after_seq| Frame::Attach {
+            exec_key: "key".into(),
+            after_seq,
+            authority_challenge: None,
+        };
+        let replay = worker.handle("controller", "C", attach(0)).await.unwrap();
+        let (gap, events) = replay.split_last().unwrap();
+        assert!(
+            matches!(gap, Frame::Gap { .. }),
+            "the replay still ends in Gap"
+        );
+        let held = RING_BYTES / (payload + RING_ENTRY_OVERHEAD + 128);
+        assert!((10..20).contains(&held), "fixture sanity");
+        let replayed: Vec<u64> = events
+            .iter()
+            .map(|frame| match frame {
+                Frame::Event { seq, .. } => *seq,
+                other => panic!("unexpected replay frame {other:?}"),
+            })
+            .collect();
+        // Contiguous up to the newest event, starting past the evicted prefix.
+        let first = replayed[0];
+        assert!(first > 1, "the oldest events were evicted by bytes");
+        assert_eq!(replayed, (first..=20).collect::<Vec<_>>());
+        assert!(replayed.len() < 20);
+        let total: usize = events
+            .iter()
+            .map(|frame| {
+                assert!(crate::codec::fits(frame), "a replayed frame fits the wire");
+                serde_json::to_vec(frame).unwrap().len() + RING_ENTRY_OVERHEAD
+            })
+            .sum();
+        assert!(total <= RING_BYTES, "{total} bytes charged");
+        // A reconnect that already holds everything from `first - 1` sees no
+        // discontinuity; one that stopped earlier sees the jump to `first`.
+        let caught_up = worker
+            .handle("controller", "C", attach(first - 1))
+            .await
+            .unwrap();
+        assert_eq!(caught_up.len(), replayed.len() + 1);
+        let behind = worker
+            .handle("controller", "C", attach(first - 3))
+            .await
+            .unwrap();
+        assert!(matches!(&behind[0], Frame::Event { seq, .. } if *seq == first));
+        // Live recording keeps counting without a reset.
+        worker.record(&task.id, "run", &sized_event("21", 10));
+        let after = worker.handle("controller", "C", attach(20)).await.unwrap();
+        assert!(matches!(
+            after.as_slice(),
+            [Frame::Event { seq: 21, .. }, Frame::Gap { .. }]
+        ));
     }
 
     #[tokio::test]

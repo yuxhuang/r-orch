@@ -45,7 +45,7 @@ struct Execution {
     /// `None` for a rehydrated execution: there is nothing left to send, the
     /// worker already has the request.
     submit: Option<Frame>,
-    events: mpsc::Sender<RemoteRunEvent>,
+    events: mpsc::Sender<QueuedRunEvent>,
     attempted: bool,
     seq: u64,
     terminal: Option<RemoteRunEvent>,
@@ -54,7 +54,19 @@ struct Execution {
     /// The last phase handed to the collector, so a worker that repeats a
     /// state every tick does not repeat a state write on this side.
     reported: Option<RemotePhaseUpdate>,
+    /// Events the worker numbered that never arrived, not yet told to the
+    /// collector. Cleared when their notice and a progress event are admitted.
+    missing: u64,
 }
+enum QueuedRunEvent {
+    Single(RemoteRunEvent),
+    WithMissing {
+        event: orch_core::adapter::AgentEvent,
+        missing: u64,
+        seq: u64,
+    },
+}
+
 enum RecoveredExecution {
     Legacy,
     Uncertain,
@@ -508,7 +520,7 @@ impl LinkHub {
         if !e.delivered
             && let Some(event) = &e.terminal
         {
-            match e.events.try_send(event.clone()) {
+            match e.events.try_send(QueuedRunEvent::Single(event.clone())) {
                 Ok(()) => e.delivered = true,
                 Err(mpsc::error::TrySendError::Closed(_)) => e.delivered = true,
                 Err(mpsc::error::TrySendError::Full(_)) => {}
@@ -549,17 +561,40 @@ impl LinkHub {
             });
         }
     }
-    fn event(&self, alias: &str, key: &str, seq: u64, event: orch_core::adapter::AgentEvent) {
+    pub(crate) fn event(
+        &self,
+        alias: &str,
+        key: &str,
+        seq: u64,
+        event: orch_core::adapter::AgentEvent,
+    ) {
         if let Some(e) = self
             .queues()
             .get_mut(alias)
             .and_then(|q| q.executions.get_mut(key))
             && seq > e.seq
         {
+            // The worker numbers its events without gaps, so a sequence that
+            // skips ahead is progress that did not reach us (a reconnect
+            // replay no longer holds it, or a frame never made it). Say so
+            // before the event that follows, whatever the cause: the sequence
+            // alone does not tell which it was.
+            e.missing = e.missing.saturating_add(seq - e.seq - 1);
             e.seq = seq;
-            // Progress is best effort. Preserve bounded memory even if a
-            // collector stalls; terminal envelopes use the separate retry slot.
-            let _ = e.events.try_send(RemoteRunEvent::Event(event));
+            let entry = if e.missing == 0 {
+                QueuedRunEvent::Single(RemoteRunEvent::Event(event))
+            } else {
+                QueuedRunEvent::WithMissing {
+                    event,
+                    missing: e.missing,
+                    seq,
+                }
+            };
+            // A notice shares the event's slot, so it cannot displace progress.
+            // On saturation keep the missing count for the next admitted event.
+            if e.events.try_send(entry).is_ok() {
+                e.missing = 0;
+            }
         }
     }
     fn hint(&self, alias: &str, key: &str, state: &str, timestamp: String) {
@@ -580,7 +615,9 @@ impl LinkHub {
                 timestamp,
                 serde_json::json!({"text": text, "remote_state": state}),
             );
-            let _ = e.events.try_send(RemoteRunEvent::Hint(event));
+            let _ = e
+                .events
+                .try_send(QueuedRunEvent::Single(RemoteRunEvent::Hint(event)));
         }
     }
 
@@ -609,7 +646,9 @@ impl LinkHub {
             return;
         }
         e.reported = Some(update.clone());
-        let _ = e.events.try_send(RemoteRunEvent::Phase(update));
+        let _ = e
+            .events
+            .try_send(QueuedRunEvent::Single(RemoteRunEvent::Phase(update)));
     }
 
     /// `Submitted`: the worker owns the mirror from here on, whatever happens
@@ -646,6 +685,51 @@ impl LinkHub {
             .unwrap_or_else(|e| e.into_inner())
             .disconnect(alias);
         self.queues().remove(alias);
+    }
+}
+
+/// The collector's notice that peer progress is missing. Like the queued
+/// hint it is the controller speaking about its own link, never the worker's
+/// progress, and it names no cause.
+fn missing_notice(
+    missing: u64,
+    before_seq: u64,
+    timestamp: &str,
+) -> orch_core::adapter::AgentEvent {
+    let noun = if missing == 1 { "event" } else { "events" };
+    orch_core::adapter::AgentEvent::new(
+        orch_core::adapter::AgentEventKind::Output,
+        timestamp,
+        serde_json::json!({
+            "text": format!(
+                "peer progress: {missing} {noun} missing before sequence {before_seq}"
+            ),
+            "missing_events": missing,
+            "before_seq": before_seq,
+        }),
+    )
+}
+
+fn execution_handle(rx: mpsc::Receiver<QueuedRunEvent>) -> RemoteExecuteHandle {
+    RemoteExecuteHandle {
+        pid: 0,
+        events: Box::pin(stream::unfold((rx, None), |(mut rx, pending)| async move {
+            // Finish expanding the entry before reading later progress or a terminal.
+            if let Some(event) = pending {
+                return Some((RemoteRunEvent::Event(event), (rx, None)));
+            }
+            match rx.recv().await? {
+                QueuedRunEvent::Single(event) => Some((event, (rx, None))),
+                QueuedRunEvent::WithMissing {
+                    event,
+                    missing,
+                    seq,
+                } => {
+                    let notice = missing_notice(missing, seq, &event.timestamp);
+                    Some((RemoteRunEvent::Hint(notice), (rx, Some(event))))
+                }
+            }
+        })),
     }
 }
 
@@ -719,14 +803,10 @@ impl LinkHub {
                 delivered: false,
                 hint: None,
                 reported: None,
+                missing: 0,
             },
         );
-        Ok(RemoteExecuteHandle {
-            pid: 0,
-            events: Box::pin(stream::unfold(rx, |mut rx| async move {
-                rx.recv().await.map(|e| (e, rx))
-            })),
-        })
+        Ok(execution_handle(rx))
     }
 }
 
@@ -776,14 +856,10 @@ impl LinkHub {
                 delivered: false,
                 hint: None,
                 reported: None,
+                missing: 0,
             },
         );
-        Ok(RemoteExecuteHandle {
-            pid: 0,
-            events: Box::pin(stream::unfold(rx, |mut rx| async move {
-                rx.recv().await.map(|e| (e, rx))
-            })),
-        })
+        Ok(execution_handle(rx))
     }
 }
 
@@ -2309,6 +2385,170 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    fn progress(text: &str) -> orch_core::adapter::AgentEvent {
+        orch_core::adapter::AgentEvent::new(
+            orch_core::adapter::AgentEventKind::Output,
+            "now",
+            serde_json::json!({"text": text}),
+        )
+    }
+
+    /// What the collector sees for the given worker sequence numbers, each
+    /// delivered as one `event` frame, in order. `Event` is `E<n>` where `n`
+    /// is the text, `Hint` is `H<missing>`.
+    async fn collected(handle: &mut RemoteExecuteHandle) -> Vec<String> {
+        let mut seen = Vec::new();
+        while let Ok(Some(event)) =
+            tokio::time::timeout(Duration::from_millis(5), handle.events.next()).await
+        {
+            seen.push(match event {
+                RemoteRunEvent::Event(event) => {
+                    format!("E{}", event.data["text"].as_str().unwrap())
+                }
+                RemoteRunEvent::Hint(event) => format!("H{}", event.data["missing_events"]),
+                other => panic!("unexpected {other:?}"),
+            });
+        }
+        seen
+    }
+
+    #[tokio::test]
+    async fn a_sequence_jump_reaches_the_caller_before_the_next_event() {
+        let hub = LinkHub::new(Arc::new(FakeMessageStore::new()));
+        let mut handle = hub.submit(request()).unwrap();
+        hub.event("w1", "run1", 1, progress("1"));
+        hub.event("w1", "run1", 2, progress("2"));
+        // Events 3 to 6 are not coming; 7 is the next the worker still has.
+        hub.event("w1", "run1", 7, progress("7"));
+        hub.event("w1", "run1", 8, progress("8"));
+        assert_eq!(collected(&mut handle).await, ["E1", "E2", "H4", "E7", "E8"]);
+        // A reconnect resumes after the newest event seen, not the lost ones.
+        assert!(matches!(
+            &hub.attachments("w1")[..],
+            [Frame::Attach { after_seq: 8, .. }]
+        ));
+    }
+
+    #[tokio::test]
+    async fn the_notice_names_missing_progress_without_naming_a_cause() {
+        let hub = LinkHub::new(Arc::new(FakeMessageStore::new()));
+        let mut handle = hub.submit(request()).unwrap();
+        // Nothing replayed at all before the first event that arrives.
+        hub.event("w1", "run1", 4, progress("4"));
+        match handle.events.next().await.unwrap() {
+            RemoteRunEvent::Hint(event) => {
+                assert!(
+                    matches!(event.kind, orch_core::adapter::AgentEventKind::Output),
+                    "{event:?}"
+                );
+                assert_eq!(event.data["missing_events"], 3);
+                assert_eq!(event.data["before_seq"], 4);
+                let text = event.data["text"].as_str().unwrap();
+                assert!(text.contains("3 events missing"), "{text}");
+                for cause in ["evict", "budget", "limit", "overflow", "lag", "restart"] {
+                    assert!(!text.contains(cause), "{text} names a cause");
+                }
+                // Controller talking, not worker progress.
+                assert!(event.data.get("remote_state").is_none());
+            }
+            other => panic!("expected the missing-progress notice, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn contiguous_duplicate_and_replayed_events_report_no_loss() {
+        let hub = LinkHub::new(Arc::new(FakeMessageStore::new()));
+        let mut handle = hub.submit(request()).unwrap();
+        for seq in 1..=3 {
+            hub.event("w1", "run1", seq, progress(&seq.to_string()));
+        }
+        // A reconnect replays what the controller already has, then goes on.
+        for seq in [2, 3, 3, 1] {
+            hub.event("w1", "run1", seq, progress(&format!("dup{seq}")));
+        }
+        hub.event("w1", "run1", 4, progress("4"));
+        assert_eq!(collected(&mut handle).await, ["E1", "E2", "E3", "E4"]);
+        assert!(matches!(
+            &hub.attachments("w1")[..],
+            [Frame::Attach { after_seq: 4, .. }]
+        ));
+    }
+
+    #[tokio::test]
+    async fn one_free_progress_slot_delivers_the_notice_and_event_before_terminal() {
+        let hub = LinkHub::new(Arc::new(FakeMessageStore::new()));
+        let mut handle = hub.submit(request()).unwrap();
+        for seq in 1..=1023 {
+            hub.event("w1", "run1", seq, progress("fill"));
+        }
+        hub.event("w1", "run1", 1029, progress("kept"));
+        hub.event("w1", "run1", 1029, progress("duplicate"));
+        assert!(matches!(
+            &hub.attachments("w1")[..],
+            [Frame::Attach {
+                after_seq: 1029,
+                ..
+            }]
+        ));
+        assert!(hub.terminal("w1", "run1", RemoteRunEvent::Unknown));
+        assert_eq!(hub.active("w1"), vec!["run1"]);
+
+        for _ in 0..1023 {
+            assert!(matches!(
+                handle.events.next().await,
+                Some(RemoteRunEvent::Event(event)) if event.data["text"] == "fill"
+            ));
+        }
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), handle.events.next())
+                .await
+                .unwrap(),
+            Some(RemoteRunEvent::Hint(event))
+                if event.data["missing_events"] == 5
+                    && event.data["before_seq"] == 1029
+                    && event.data.get("remote_state").is_none()
+        ));
+        hub.flush("w1");
+        assert!(hub.active("w1").is_empty());
+        let next = handle.events.next().await;
+        assert!(
+            matches!(&next, Some(RemoteRunEvent::Event(event)) if event.data["text"] == "kept"),
+            "expected sequence 1029 immediately after its notice, got {next:?}"
+        );
+        assert!(matches!(
+            handle.events.next().await,
+            Some(RemoteRunEvent::Unknown)
+        ));
+        assert!(handle.events.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_jump_is_reported_once_and_losses_accumulate_until_it_can_be() {
+        let hub = LinkHub::new(Arc::new(FakeMessageStore::new()));
+        let mut handle = hub.submit(request()).unwrap();
+        // Fill the queue so a notice has no room.
+        for seq in 1..=1024 {
+            hub.event("w1", "run1", seq, progress("fill"));
+        }
+        hub.event("w1", "run1", 1030, progress("dropped"));
+        for _ in 0..1024 {
+            handle.events.next().await.unwrap();
+        }
+        // The next event that does get through carries the whole account:
+        // 5 missing before the dropped one, 2 more before this one.
+        hub.event("w1", "run1", 1033, progress("kept"));
+        match handle.events.next().await.unwrap() {
+            RemoteRunEvent::Hint(event) => assert_eq!(event.data["missing_events"], 7),
+            other => panic!("expected the pending notice first, got {other:?}"),
+        }
+        assert!(matches!(
+            handle.events.next().await.unwrap(),
+            RemoteRunEvent::Event(event) if event.data["text"] == "kept"
+        ));
+        hub.event("w1", "run1", 1034, progress("next"));
+        assert_eq!(collected(&mut handle).await, ["Enext"]);
     }
 
     fn phase(event: Option<RemoteRunEvent>) -> RemotePhaseUpdate {

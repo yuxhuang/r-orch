@@ -1,0 +1,1 @@
+Workers cap reconnect replay per execution at 1,000 events and 16 MiB of charged encoded frame size, dropping the oldest at either limit. The built-in controller reports sequence gaps before the next progress event it can deliver, even with just one slot free in its progress queue.

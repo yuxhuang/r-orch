@@ -43,26 +43,67 @@ pub async fn read_frame<R: AsyncBufRead + Unpin>(reader: &mut R) -> io::Result<O
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
+/// The encoded size of `frame`, including JSON escaping, or `None` if it will
+/// not serialize.
+fn encoded_len(frame: &Frame) -> Option<usize> {
+    serde_json::to_vec(frame).ok().map(|bytes| bytes.len())
+}
+
 /// Check the encoded size, including JSON escaping, before enqueueing data.
 pub(crate) fn fits(frame: &Frame) -> bool {
-    serde_json::to_vec(frame).is_ok_and(|bytes| bytes.len() <= MAX_FRAME_BYTES)
+    encoded_len(frame).is_some_and(|len| len <= MAX_FRAME_BYTES)
 }
 
 /// Event progress is best effort. Keep the marker in the ring as well as on
 /// the live stream so an attachment cannot replay the original oversize data.
 pub(crate) fn bounded_event(
     exec_key: &str,
-    mut event: orch_core::adapter::AgentEvent,
+    event: orch_core::adapter::AgentEvent,
 ) -> orch_core::adapter::AgentEvent {
-    if !fits(&Frame::Event {
-        exec_key: exec_key.into(),
-        seq: u64::MAX,
-        event: event.clone(),
-    }) {
-        event.data =
-            serde_json::json!({"truncated": true, "message": "event too large for remote frame"});
+    shrink(exec_key, event).0
+}
+
+/// [`bounded_event`] plus the encoded length of the `event` frame that carries
+/// the result, or `None` when no frame for this event can fit.
+///
+/// The length is measured with the widest sequence number (`u64::MAX`), so it
+/// bounds the frame at any real sequence and never exceeds
+/// [`MAX_FRAME_BYTES`]. The worker's replay ring charges it per entry.
+///
+/// Only the event's `data` is replaced by the truncation marker. The rest of
+/// the envelope (`exec_key`, `timestamp`) is local, minted or bounded by the
+/// worker, and is expected to fit on its own; when it does not, there is no
+/// valid frame to retain or send, and the caller must not admit the event
+/// (see `Worker::record`).
+pub(crate) fn bounded_event_len(
+    exec_key: &str,
+    event: orch_core::adapter::AgentEvent,
+) -> Option<(orch_core::adapter::AgentEvent, usize)> {
+    let (event, len) = shrink(exec_key, event);
+    len.map(|len| (event, len))
+}
+
+/// The event with its data replaced by the marker if its frame was too large,
+/// and the measured frame length if the result fits.
+fn shrink(
+    exec_key: &str,
+    mut event: orch_core::adapter::AgentEvent,
+) -> (orch_core::adapter::AgentEvent, Option<usize>) {
+    let measure = |event: &orch_core::adapter::AgentEvent| {
+        encoded_len(&Frame::Event {
+            exec_key: exec_key.into(),
+            seq: u64::MAX,
+            event: event.clone(),
+        })
+        .filter(|len| *len <= MAX_FRAME_BYTES)
+    };
+    if let Some(len) = measure(&event) {
+        return (event, Some(len));
     }
-    event
+    event.data =
+        serde_json::json!({"truncated": true, "message": "event too large for remote frame"});
+    let len = measure(&event);
+    (event, len)
 }
 
 fn bounded_outcome(outcome: &orch_core::remote::RemoteOutcome) -> orch_core::remote::RemoteOutcome {
@@ -170,6 +211,82 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, frame: &Frame) -
 mod tests {
     use super::*;
     use tokio::io::{BufReader, duplex};
+
+    fn output(data: String) -> orch_core::adapter::AgentEvent {
+        orch_core::adapter::AgentEvent::new(
+            orch_core::adapter::AgentEventKind::Output,
+            "now",
+            serde_json::json!(data),
+        )
+    }
+
+    /// The replay ring charges this length, so it must be the real encoded
+    /// frame at the widest sequence, and the frame limit must hold at the
+    /// byte.
+    #[test]
+    fn bounded_event_len_is_the_widest_encoded_frame_and_the_limit_is_exact() {
+        let frame = |event: &orch_core::adapter::AgentEvent, seq| Frame::Event {
+            exec_key: "key".into(),
+            seq,
+            event: event.clone(),
+        };
+        let small = output("hello".into());
+        let (kept, len) = bounded_event_len("key", small.clone()).unwrap();
+        assert_eq!(kept, small);
+        assert_eq!(
+            len,
+            serde_json::to_vec(&frame(&small, u64::MAX)).unwrap().len()
+        );
+        assert!(len > serde_json::to_vec(&frame(&small, 1)).unwrap().len());
+
+        // Pad to a frame of exactly the limit, then one byte over.
+        let base = serde_json::to_vec(&frame(&output(String::new()), u64::MAX))
+            .unwrap()
+            .len();
+        let exact = output("x".repeat(MAX_FRAME_BYTES - base));
+        let (kept, len) = bounded_event_len("key", exact.clone()).unwrap();
+        assert_eq!((kept, len), (exact, MAX_FRAME_BYTES));
+        let over = output("x".repeat(MAX_FRAME_BYTES - base + 1));
+        let (kept, len) = bounded_event_len("key", over).unwrap();
+        assert_eq!(
+            kept.data,
+            serde_json::json!({"truncated": true, "message": "event too large for remote frame"})
+        );
+        assert!(
+            len < 1024,
+            "the marker is what is charged, not the original"
+        );
+        assert_eq!(
+            len,
+            serde_json::to_vec(&frame(&kept, u64::MAX)).unwrap().len()
+        );
+        // The legacy entry point keeps its behaviour.
+        assert_eq!(
+            bounded_event("key", output("x".repeat(MAX_FRAME_BYTES))),
+            kept
+        );
+    }
+
+    /// An envelope that is oversize on its own cannot be saved by truncating
+    /// `data`: no frame fits, so the helper reports that instead of charging a
+    /// length nobody measured.
+    #[test]
+    fn bounded_event_len_refuses_an_event_whose_envelope_cannot_fit() {
+        let mut huge_timestamp = output("small".into());
+        huge_timestamp.timestamp = "t".repeat(MAX_FRAME_BYTES);
+        assert!(bounded_event_len("key", huge_timestamp.clone()).is_none());
+        // The legacy entry point still returns the marker, as before.
+        assert_eq!(
+            bounded_event("key", huge_timestamp).data,
+            serde_json::json!({"truncated": true, "message": "event too large for remote frame"})
+        );
+        assert!(bounded_event_len(&"k".repeat(MAX_FRAME_BYTES), output("small".into())).is_none());
+        // Just inside: a large but legal timestamp keeps the event, truncated.
+        let mut wide = output("x".repeat(MAX_FRAME_BYTES));
+        wide.timestamp = "t".repeat(MAX_FRAME_BYTES / 2);
+        let (kept, len) = bounded_event_len("key", wide).unwrap();
+        assert!(kept.data["truncated"] == true && len <= MAX_FRAME_BYTES);
+    }
 
     #[tokio::test]
     async fn round_trip_multiple_frames() {
