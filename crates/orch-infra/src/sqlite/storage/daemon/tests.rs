@@ -1328,16 +1328,27 @@ fn sqlite_daemon_write_a_queued_receipt_wait_is_lost_only_when_the_runtime_stops
     let data = Arc::new(data);
     let (committed, committed_read) = oneshot::channel();
     let mut committed = Some(committed);
+    // Fires on the runtime thread once the receipt wait has been handed to the
+    // blocking pool. Its only thread is held below, so the wait stays queued.
+    let (queued, queued_read) = oneshot::channel();
+    let queued = Mutex::new(Some(queued));
     let storage = SqliteStorage::open(
         data.clone(),
         StorageOptions {
             writer_commit_probe: Some(Box::new(move |tx| {
                 if let Some(committed) = committed.take() {
                     tx.execute_batch("COMMIT").unwrap();
+                    // The signal precedes the injected error, so it proves only
+                    // the commit. The writer registers its retry afterward.
                     committed.send(()).unwrap();
                     Some(Err(sql(10)))
                 } else {
                     None
+                }
+            })),
+            write_submitted_probe: Some(Arc::new(move || {
+                if let Some(queued) = queued.lock().unwrap().take() {
+                    queued.send(()).unwrap();
                 }
             })),
             ..Default::default()
@@ -1374,7 +1385,19 @@ fn sqlite_daemon_write_a_queued_receipt_wait_is_lost_only_when_the_runtime_stops
             )
             .await
     });
+    // Drive the runtime until the write has been submitted and its receipt wait
+    // queued, then until the injected commit has happened.
+    runtime.block_on(bounded(queued_read)).unwrap();
     runtime.block_on(bounded(committed_read)).unwrap();
+    // The commit signal precedes the injected error, so the writer may not have
+    // registered the unknown commit yet. Once the worker has made a complete
+    // queue-selection pass after the signal, its failed job has returned. The
+    // blocking pool is full, so wait on this thread, not through the runtime.
+    storage.owner.writer.wait_for_park_test();
+    assert!(
+        storage.failure_state().claims_suppressed(),
+        "the unknown commit holds the claims lane"
+    );
     assert!(
         !writing.is_finished(),
         "a live wait cannot return a lost receipt"
@@ -1384,7 +1407,6 @@ fn sqlite_daemon_write_a_queued_receipt_wait_is_lost_only_when_the_runtime_stops
         0,
         "the sole receipt task has not started"
     );
-    assert!(storage.failure_state().claims_suppressed());
     // Only shutdown may cancel a not-yet-started spawn_blocking receipt. The
     // already-running blocker is explicitly released and joined afterward.
     runtime.shutdown_timeout(Duration::from_millis(50));
