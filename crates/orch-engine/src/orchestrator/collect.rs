@@ -79,8 +79,10 @@ pub(super) struct Collected {
     result_text: Option<String>,
     last_agent_message: Option<String>,
     last_error_kind: Option<AdapterErrorKind>,
-    /// The classification a terminal `done` event carries for a failed result.
-    /// It outranks `last_error_kind`, which an earlier error event may have set.
+    /// The classification the first failed `done` event carries. The adapter
+    /// raises its diagnostic from that same first result, so a later result
+    /// never replaces it, even one the first left unclassified. It outranks
+    /// `last_error_kind`, which an earlier error event may have set.
     terminal_error_kind: Option<AdapterErrorKind>,
     /// A set, because an agent commonly edits the same file repeatedly.
     files_changed: BTreeSet<String>,
@@ -108,11 +110,22 @@ impl Collected {
         self.failure_tokens.or(self.tokens)
     }
 
-    /// The kind a failed run is recorded with. The terminal result's own
-    /// classification wins, then the last error event's; the stream failure's
+    /// Remember a failed result's classification, unless an earlier failed
+    /// result already set it.
+    fn note_terminal_kind(&mut self, kind: AdapterErrorKind) {
+        self.terminal_error_kind.get_or_insert(kind);
+    }
+
+    /// The kind a failed run is recorded with, which must describe the same
+    /// failure as the diagnostic. The first failed result's classification
+    /// wins while the stream failure is that result's: then the two kinds
+    /// agree. Any other stream failure (a read error after the result, say)
+    /// carries its own diagnostic, so the result's kind does not apply. Then
+    /// the last error event's kind is preferred, and the stream failure's
     /// kind is the fallback, which is all a bare exit code has.
     fn failure_kind(&self, stream_kind: AdapterErrorKind) -> Option<AdapterErrorKind> {
         self.terminal_error_kind
+            .filter(|kind| *kind == stream_kind)
             .or(self.last_error_kind)
             .or(Some(stream_kind))
     }
@@ -364,7 +377,7 @@ impl Orchestrator {
                     match event.kind {
                         AgentEventKind::Done => {
                             if let Some(kind) = event.error_kind {
-                                collected.terminal_error_kind = Some(kind);
+                                collected.note_terminal_kind(kind);
                             }
                             if let Some(tokens) = event.tokens {
                                 collected.tokens = Some(create_token_usage(
@@ -1167,4 +1180,58 @@ fn write_tool_file_path(data: &serde_json::Value) -> Option<String> {
     WRITE_TOOLS
         .contains(&name.to_lowercase().as_str())
         .then(|| file_path.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use AdapterErrorKind::{AuthFailed, ProcessCrash, RateLimit, Unknown};
+
+    fn noted(kinds: &[AdapterErrorKind]) -> Collected {
+        let mut collected = Collected::default();
+        for kind in kinds {
+            collected.note_terminal_kind(*kind);
+        }
+        collected
+    }
+
+    #[test]
+    fn the_first_failed_result_decides_the_terminal_kind() {
+        assert_eq!(
+            noted(&[RateLimit, AuthFailed]).terminal_error_kind,
+            Some(RateLimit)
+        );
+        // An unclassified first result is still a result.
+        assert_eq!(
+            noted(&[Unknown, RateLimit]).terminal_error_kind,
+            Some(Unknown)
+        );
+        assert_eq!(noted(&[]).terminal_error_kind, None);
+    }
+
+    #[test]
+    fn a_result_failure_is_settled_with_its_own_kind_over_earlier_events() {
+        let mut collected = noted(&[Unknown, RateLimit]);
+        collected.last_error_kind = Some(AuthFailed);
+        assert_eq!(collected.failure_kind(Unknown), Some(Unknown));
+    }
+
+    #[test]
+    fn another_stream_failure_keeps_its_own_diagnostic_and_classification() {
+        // A failed result, then a read error that classified differently.
+        let mut collected = noted(&[RateLimit]);
+        assert_eq!(collected.failure_kind(Unknown), Some(Unknown));
+        // An earlier error event is the fallback ahead of the stream's kind.
+        collected.last_error_kind = Some(AuthFailed);
+        assert_eq!(collected.failure_kind(Unknown), Some(AuthFailed));
+    }
+
+    #[test]
+    fn without_a_result_the_earlier_event_then_the_exit_decide() {
+        let mut collected = noted(&[]);
+        assert_eq!(collected.failure_kind(ProcessCrash), Some(ProcessCrash));
+        collected.last_error_kind = Some(AuthFailed);
+        assert_eq!(collected.failure_kind(ProcessCrash), Some(AuthFailed));
+    }
 }

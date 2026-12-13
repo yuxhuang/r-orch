@@ -20,6 +20,10 @@ dependencies, and optionally a file scope). The orchestrator matches tasks to id
 workspace, renders a prompt, spawns the agent, streams its output to an append-only log, and moves the task
 through `todo → in_progress → review → done` with retries and backoff on failure.
 
+When the local Claude adapter parses a result that reports failure, orch marks the run failed even if Claude
+exits with status 0. The task follows its retry budget, and tasks that depend on it stay blocked while it
+waits to retry. See [Claude reports a failed result](docs/RUNBOOK.md#claude-reports-a-failed-result).
+
 Beyond that: **goals** that drive autonomous agents, **teams** with a lead, inter-agent **messaging**, a
 shared **context** store, git **worktree** isolation per task with automatic merge-back, and automatic
 review criteria (`typecheck`, `lint`, `test_pass`). An opt-in **eco** prompt mode sends each agent a shorter

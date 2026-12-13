@@ -1,6 +1,7 @@
 //! Real adapter, real `AdapterRegistry`, real `Orchestrator`, real state
-//! machine and real run-event path; only the child process is scripted. Each
-//! case drives one task the whole way — `todo → in_progress → review → done`
+//! machine and real run-event path, with scripted child processes. A fake
+//! adapter injects a stream failure for the collector fallback case. Success
+//! cases drive one task the whole way — `todo → in_progress → review → done`
 //! (auto-approve, because the shared agent factory sets
 //! `approval_policy: auto`) — and asserts on the argv, the parsed event
 //! sequence, the run record and the agent's stats.
@@ -11,7 +12,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::{Rig, ScriptedProcessManager, adapter_fixture};
-use orch_core::test_support::{make_agent, make_task};
+use orch_core::adapter::AdapterError;
+use orch_core::test_support::{FakeAdapter, done_event, error_event, make_agent, make_task};
 use orch_domain::{
     AdapterErrorKind, Agent, AgentStatus, OrchestratorEvent, RunEventType, RunStatus, Task,
     TaskStatus, TokenUsage, default_config,
@@ -577,6 +579,195 @@ async fn a_generic_exit_failure_without_other_evidence_is_a_process_crash() {
     );
     assert_eq!(run.error_kind, Some(AdapterErrorKind::ProcessCrash));
     assert_eq!(run.tokens, None);
+}
+
+/// One Claude run whose child prints `lines` and exits with `exit_code`; the
+/// run's error and kind must come from the same result.
+async fn claude_failed_run(
+    before: &[&str],
+    lines: &[serde_json::Value],
+    exit_code: i32,
+) -> (orch_domain::Run, orch_domain::Agent) {
+    let prompt_dir = tempfile::tempdir().unwrap();
+    let rig = claude_rig(1, CLAUDE_RETRY_DELAY_MS, prompt_dir.path()).await;
+    for line in before {
+        rig.processes.write_line(line).await;
+    }
+    script_child(&rig, lines, exit_code).await;
+    rig.wait_for_status(CLAUDE_TASK, TaskStatus::Failed).await;
+    let run = only_run(&rig);
+    assert_eq!(run.status, RunStatus::Failed);
+    (run, rig.agent("agt_claude"))
+}
+
+fn failed_result(subtype: &str, error: &str) -> serde_json::Value {
+    serde_json::json!({"type": "result", "is_error": true, "subtype": subtype, "errors": [error]})
+}
+
+fn diagnostic(subtype: &str) -> String {
+    format!("Claude reported a failed result (subtype: {subtype})")
+}
+
+#[tokio::test]
+async fn conflicting_failed_results_keep_the_first_classification_at_exit_zero() {
+    let (run, agent) = claude_failed_run(
+        &[],
+        &[
+            failed_result("error_first", "401 Unauthorized"),
+            failed_result("error_second", "429 Too Many Requests"),
+        ],
+        0,
+    )
+    .await;
+    assert_eq!(
+        run.error.as_deref(),
+        Some(diagnostic("error_first").as_str())
+    );
+    assert_eq!(run.error_kind, Some(AdapterErrorKind::AuthFailed));
+    assert_eq!(
+        agent.last_error.expect("agent error").kind,
+        AdapterErrorKind::AuthFailed.as_str()
+    );
+}
+
+#[tokio::test]
+async fn an_unclassified_first_result_is_not_replaced_by_a_later_classified_one() {
+    let (run, _) = claude_failed_run(
+        &[],
+        &[
+            failed_result("error_first", "something odd happened"),
+            failed_result("error_second", "429 Too Many Requests"),
+        ],
+        0,
+    )
+    .await;
+    assert_eq!(
+        run.error.as_deref(),
+        Some(diagnostic("error_first").as_str())
+    );
+    assert_eq!(run.error_kind, Some(AdapterErrorKind::Unknown));
+}
+
+#[tokio::test]
+async fn an_unclassified_first_result_outranks_an_earlier_event_and_a_later_result() {
+    let (run, _) = claude_failed_run(
+        &[r#"{"type":"error","error":{"message":"401 Unauthorized"}}"#],
+        &[
+            failed_result("error_first", "something odd happened"),
+            failed_result("error_second", "429 Too Many Requests"),
+        ],
+        1,
+    )
+    .await;
+    assert_eq!(
+        run.error.as_deref(),
+        Some(diagnostic("error_first").as_str())
+    );
+    assert_eq!(run.error_kind, Some(AdapterErrorKind::Unknown));
+}
+
+#[tokio::test]
+async fn a_classified_first_result_is_not_replaced_by_a_later_unclassified_one() {
+    let (run, _) = claude_failed_run(
+        &[],
+        &[
+            failed_result("error_first", "401 Unauthorized"),
+            failed_result("error_second", "something odd happened"),
+        ],
+        0,
+    )
+    .await;
+    assert_eq!(
+        run.error.as_deref(),
+        Some(diagnostic("error_first").as_str())
+    );
+    assert_eq!(run.error_kind, Some(AdapterErrorKind::AuthFailed));
+}
+
+/// A result that is not a failure never claims the terminal slot, so the
+/// failure after it still classifies its own run.
+#[tokio::test]
+async fn a_successful_result_before_the_failed_one_does_not_decide_the_kind() {
+    let (run, _) = claude_failed_run(
+        &[r#"{"type":"error","error":{"message":"401 Unauthorized"}}"#],
+        &[
+            serde_json::json!({"type": "result", "is_error": false, "result": "partial"}),
+            failed_result("error_late", "429 Too Many Requests"),
+        ],
+        0,
+    )
+    .await;
+    assert_eq!(
+        run.error.as_deref(),
+        Some(diagnostic("error_late").as_str())
+    );
+    assert_eq!(run.error_kind, Some(AdapterErrorKind::RateLimit));
+}
+
+#[tokio::test]
+async fn first_claude_failure_keeps_the_kind_of_its_diagnostic() {
+    let prompt_dir = tempfile::tempdir().unwrap();
+    let rig = claude_rig(1, CLAUDE_RETRY_DELAY_MS, prompt_dir.path()).await;
+    script_child(
+        &rig,
+        &[
+            serde_json::json!({
+                "type": "result",
+                "is_error": true,
+                "subtype": "error_first",
+                "errors": ["429 Too Many Requests"]
+            }),
+            serde_json::json!({
+                "type": "result",
+                "is_error": true,
+                "subtype": "error_second",
+                "errors": ["401 Unauthorized"]
+            }),
+        ],
+        1,
+    )
+    .await;
+    rig.wait_for_status(CLAUDE_TASK, TaskStatus::Failed).await;
+
+    let run = only_run(&rig);
+    assert_eq!(run.status, RunStatus::Failed);
+    assert_eq!(
+        (run.error.as_deref(), run.error_kind),
+        (
+            Some("Claude reported a failed result (subtype: error_first)"),
+            Some(AdapterErrorKind::RateLimit),
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_stream_failure_after_a_failed_result_uses_the_nonresult_fallback() {
+    const TIMESTAMP: &str = "2026-01-01T00:00:00.000Z";
+    const DIAGNOSTIC: &str = "could not read child stdout";
+
+    for earlier_error in [None, Some(AdapterErrorKind::AuthFailed)] {
+        let mut result = done_event(TIMESTAMP);
+        result.error_kind = Some(AdapterErrorKind::RateLimit);
+        let events = earlier_error
+            .map(|kind| error_event(TIMESTAMP, "401 Unauthorized", kind))
+            .into_iter()
+            .chain([result]);
+        let adapter = FakeAdapter::failing_after(events, AdapterError::new(DIAGNOSTIC, None))
+            .with_kind("claude")
+            .with_pid(12345);
+        let rig = failing_rig(
+            Arc::new(adapter),
+            "claude",
+            ScriptedProcessManager::new(12345),
+        )
+        .await;
+        let run = failed_run(&rig).await;
+        assert_eq!(run.error.as_deref(), Some(DIAGNOSTIC));
+        assert_eq!(
+            run.error_kind,
+            Some(earlier_error.unwrap_or(AdapterErrorKind::Unknown))
+        );
+    }
 }
 
 // ── Pi ───────────────────────────────────────────────────────────────────

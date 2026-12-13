@@ -377,12 +377,8 @@ fn write_prompt(stdin: Option<ChildWriter>, prompt: String) {
 /// Longest provider marker the live diagnostic repeats.
 const MAX_REASON_LEN: usize = 64;
 
-/// An allowlisted failure marker for output, or `unrecognized`.
-///
-/// Only a short lowercase identifier is repeated. Anything else a provider
-/// sends in these fields (free text, control characters, an overlong value)
-/// stays in the stored result event and never reaches live logs, retry prompts
-/// or dependent failure reasons.
+/// A short lowercase identifier for the terminal diagnostic. Other values
+/// use the fixed label `unrecognized`.
 fn reason_marker(value: &str) -> &str {
     let identifier = !value.is_empty()
         && value.len() <= MAX_REASON_LEN
@@ -394,13 +390,12 @@ fn reason_marker(value: &str) -> &str {
 
 /// Parse one Claude stdout line, plus the failure a terminal result reports.
 ///
-/// A failed result stays a `Done` event: its raw payload and usage are kept
-/// with the run (and out of the retry prompt, which reads only output and error
-/// events), while the returned failure is what the stream raises after the
-/// child exits. That failure carries a bounded diagnostic built from the
-/// allowlisted `terminal_reason` and `subtype` markers only. Its kind is still
-/// classified from the full provider text, which is never displayed, and is
-/// also carried on the `Done` event so the collector can settle the run with it.
+/// A failed result stays a `Done` event for run evidence and usage. The first
+/// failed result supplies the diagnostic raised after the child exits. That
+/// diagnostic uses only allowlisted markers. Selected provider text is used
+/// to classify the failure, and the kind travels on the event so the collector
+/// can match it to the diagnostic. Explicit evidence views and peer streams
+/// can still carry the result payload.
 fn parse_claude_line(line: &str, clock: &dyn Clock) -> Option<(AgentEvent, Option<AdapterError>)> {
     let mut event = parse_stream_json_line(line, clock, true)?;
     if event.kind != AgentEventKind::Done {
