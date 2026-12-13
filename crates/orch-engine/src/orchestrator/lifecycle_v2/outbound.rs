@@ -1,0 +1,630 @@
+//! Native outbound dispatch of a task to a projected remote agent (option 1).
+//!
+//! The controller keeps no Agent row for a worker's agents. The directory
+//! projects them from the peer's advertisement; a dispatch names one by its
+//! canonical `<worker agent id>@<alias>` and the claims transaction binds the
+//! request key, retry transition, task, Run, fenced lease and the original
+//! peer reservation together, with no Agent revision and no Agent write. Link
+//! observation (directory reads and the link pin) happens outside the SQLite
+//! writer. Only the committed original `Created` reservation sends one Submit;
+//! `PeerRuns::claim` owns that order. Cached advertisement fields choose among
+//! candidates; they never authorize anything the receiving worker decides for
+//! itself (its own agent configuration and approval policy).
+//!
+//! Not here: custody, restart/orphan policy, the event collector and its
+//! spool, metadata/liveness publication for a native daemon, cancellation.
+//! A claim that cannot send leaves its reservation held, and nothing submits
+//! it again.
+use std::sync::Arc;
+
+use orch_core::{
+    clock::Clock,
+    ids::IdGenerator,
+    remote::RemoteSubmit,
+    store::{
+        Caller, Entity, EntityKind, Filter, Storage, StoreError, UnitOfWork,
+        leases::restart::{PeerReservation, RestartSession},
+        request_keys::{KeyCheck, RequestScope},
+    },
+};
+use orch_domain::{Agent, OrchestratorConfig, Task, TaskStatus};
+
+use super::{
+    assembly::Lifecycle,
+    coordinator::{self, Blocked},
+    permanent_failure,
+    start::{self, StartError},
+};
+use crate::{
+    orchestrator::claim_v2::{self, ClaimResult, Mode, Refusal, RemoteClaimRequest},
+    peer_facade::runtime::{self, Claimed, Created, PeerRuns, Phase},
+};
+
+/// A native outbound dispatch: stored task, remote agent and request key.
+#[derive(Debug, Clone)]
+pub struct Request {
+    pub task: String,
+    /// The canonical `<id>@<alias>`, or a display name that resolves to
+    /// exactly one projected remote agent. Resolved once, here.
+    pub agent: String,
+    pub key: String,
+    pub explicit: bool,
+}
+
+/// What an outbound dispatch decided. [`Self::Submitted`] and [`Self::Held`]
+/// are the only outcomes that left a lease and a reservation. Every other
+/// outcome sent nothing and holds neither ([`Self::Exhausted`] records the
+/// task's final failure). A caller that got an error instead has learned
+/// nothing about whether a claim exists (an unknown commit, a stop, a lost
+/// waiter): replay the same request key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Dispatched {
+    /// Committed, and its one original Submit placed on the pinned link's
+    /// queue. This reports the enqueue, not delivery: the worker may not have
+    /// received it yet, and a later link loss is the lease's recovery to
+    /// settle, never a reason to submit again.
+    Submitted {
+        task: String,
+        run: String,
+        agent: String,
+        alias: String,
+        epoch: u64,
+    },
+    /// Committed, but the transport refused to enqueue the original Submit
+    /// (the link was replaced or lost after the pin, or the transport
+    /// stopped). The fenced original reservation stays held for
+    /// reconciliation. Nothing was sent, and nothing is resent, reclaimed or
+    /// settled here.
+    Held {
+        task: String,
+        run: String,
+        agent: String,
+        alias: String,
+        epoch: u64,
+        reason: String,
+    },
+    /// The native transport cannot carry this request: its Submit exceeds one
+    /// frame, the remote roster in its prompt is over the bound, or the
+    /// transport does not answer. Refused before any pin, claim or send.
+    Unsendable(String),
+    /// The request key already ran; this is its receipt, never a new claim.
+    Replay(Option<String>),
+    Blocked(&'static str),
+    Refused(Refusal),
+    AtCapacity,
+    /// The retry budget was exhausted and recorded as a final failure (R39).
+    Exhausted(usize),
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub struct Error(#[from] coordinator::Error);
+impl From<StoreError> for Error {
+    fn from(error: StoreError) -> Self {
+        Self(error.into())
+    }
+}
+impl From<StartError> for Error {
+    fn from(error: StartError) -> Self {
+        Self(coordinator::Error::Start(Box::new(error)))
+    }
+}
+type Result<T> = std::result::Result<T, Error>;
+
+fn remote(error: orch_core::Error) -> Error {
+    Error(coordinator::Error::Remote(error.to_string()))
+}
+/// An elapsed stop keeps its type outward; everything else is a phase failure.
+fn peer(error: runtime::Error) -> Error {
+    Error(match error {
+        runtime::Error::ElapsedStopped => coordinator::Error::elapsed_stopped(None, None),
+        other => coordinator::Error::Peer(other.to_string()),
+    })
+}
+
+/// Most projected remote agents rendered into one outbound prompt. Past it the
+/// dispatch refuses; it never drops agents silently, which could change what
+/// the worker's roster says about the selection.
+const MAX_REMOTE_ROSTER: usize = 64;
+
+/// The persisted remote reads a dispatch makes outside the SQLite writer.
+/// Assembly injects the file-backed implementation, so this module names no
+/// concrete store.
+#[async_trait::async_trait]
+pub(crate) trait RemoteReads: Send + Sync {
+    /// Every configured alias's projected agents, each paired with the
+    /// declared worker instance of the status record it was projected from.
+    /// `None` means no handshake completed.
+    async fn observe(&self) -> orch_core::Result<Vec<(Agent, Option<String>)>>;
+    /// The same projection for a prompt roster, gathered under `limit`:
+    /// `None` once more than `limit` agents exist. The collection itself stops
+    /// there, so an over-large directory is never materialized to be counted.
+    async fn roster(&self, limit: usize) -> orch_core::Result<Option<Vec<Agent>>>;
+    /// This controller's own peer id.
+    async fn controller_id(&self) -> orch_core::Result<String>;
+}
+
+/// The native outbound entry. Constructed beside the lifecycle it shares its
+/// admission gate, storage and caller with.
+pub(crate) struct Outbound {
+    storage: Arc<dyn Storage>,
+    caller: Caller,
+    lifecycle: Arc<Lifecycle>,
+    peer: Arc<PeerRuns>,
+    remote: Arc<dyn RemoteReads>,
+    templates: Arc<dyn orch_core::template::TemplateEngine>,
+    skills: Arc<dyn orch_core::skills::SkillLoader>,
+    config: OrchestratorConfig,
+    clock: Arc<dyn Clock>,
+    ids: Arc<dyn IdGenerator>,
+    events: Arc<crate::events::EventBus>,
+}
+
+impl Outbound {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "same-owner assembly injects existing services"
+    )]
+    pub(crate) fn new(
+        storage: Arc<dyn Storage>,
+        caller: Caller,
+        lifecycle: Arc<Lifecycle>,
+        peer: Arc<PeerRuns>,
+        remote: Arc<dyn RemoteReads>,
+        templates: Arc<dyn orch_core::template::TemplateEngine>,
+        skills: Arc<dyn orch_core::skills::SkillLoader>,
+        config: OrchestratorConfig,
+        clock: Arc<dyn Clock>,
+        ids: Arc<dyn IdGenerator>,
+        events: Arc<crate::events::EventBus>,
+    ) -> Self {
+        Self {
+            storage,
+            caller,
+            lifecycle,
+            peer,
+            remote,
+            templates,
+            skills,
+            config,
+            clock,
+            ids,
+            events,
+        }
+    }
+
+    pub(crate) async fn dispatch(&self, request: Request) -> Result<Dispatched> {
+        start::dispatcher(&self.caller)?;
+        let hash = request_hash(&request)?;
+        let _gate = match enter(
+            self.storage.as_ref(),
+            &self.caller,
+            &request.key,
+            &hash,
+            self.clock.as_ref(),
+            async { self.lifecycle.admit_claim().await.map_err(Error) },
+        )
+        .await?
+        {
+            Entry::Admitted(gate) => gate,
+            Entry::Replay(receipt) => return Ok(Dispatched::Replay(receipt)),
+            Entry::Blocked(reason) => return Ok(Dispatched::Blocked(reason)),
+        };
+        let view = self.storage.read(self.caller.clone()).await?;
+        let Some(task_row) = view.get(EntityKind::Task, &request.task).await? else {
+            return blocked(Blocked::Unavailable);
+        };
+        let Entity::Task(task) = &task_row.entity else {
+            return blocked(Blocked::Unavailable);
+        };
+        let mode = if request.explicit {
+            Mode::Explicit
+        } else {
+            Mode::Automatic
+        };
+        if task.awaits_approval() {
+            return blocked(Blocked::Approval);
+        }
+        if !mode.accepts(task.status) {
+            return blocked(Blocked::Unavailable);
+        }
+        // A remote-controlled task is an inbound mirror; it is never relayed.
+        if crate::peer_facade::inbound::controller_of(task).is_some() {
+            return blocked(Blocked::Remote);
+        }
+        if let Err(reason) = coordinator::task_blocker(view.as_ref(), task)
+            .await
+            .map_err(Error)?
+        {
+            return blocked(reason);
+        }
+        let (projection, instance) = match self.resolve(task, &request.agent).await? {
+            Ok(selected) => selected,
+            Err(reason) => return blocked(reason),
+        };
+        // A stored Agent with the projected ID is a collision, never a target.
+        if view.get(EntityKind::Agent, &projection.id).await?.is_some() {
+            return blocked(Blocked::Unavailable);
+        }
+        let Some(remote_ref) = projection.remote.clone() else {
+            return blocked(Blocked::Unavailable);
+        };
+        let Some((worker_agent, _)) = projection.id.rsplit_once('@') else {
+            return blocked(Blocked::Unavailable);
+        };
+        let worker_agent = worker_agent.to_owned();
+        let remote_alias = remote_ref.alias.clone();
+        let workspace = format!("remote:{remote_alias}");
+        let mut agents = Vec::new();
+        for row in coordinator::rows(view.as_ref(), Filter::Agents)
+            .await
+            .map_err(Error)?
+        {
+            if let Entity::Agent(agent) = row.entity {
+                agents.push(*agent);
+            }
+        }
+        let Some(roster) = self
+            .remote
+            .roster(MAX_REMOTE_ROSTER)
+            .await
+            .map_err(remote)?
+        else {
+            return Ok(Dispatched::Unsendable(format!(
+                "remote roster exceeds the {MAX_REMOTE_ROSTER} agents a prompt carries"
+            )));
+        };
+        agents.extend(roster);
+        let (prompt, _system) = crate::orchestrator::dispatch::render_local_prompt(
+            self.templates.as_ref(),
+            self.skills.as_ref(),
+            task,
+            &projection,
+            &self.config,
+            &workspace,
+            &agents,
+        )
+        .await
+        .map_err(|e| {
+            Error(coordinator::Error::Process(orch_core::Error::other(
+                e.to_string(),
+            )))
+        })?;
+        drop(view);
+        // Last look before the claim: the directory and link may have changed
+        // while the prompt rendered. The pin inside the claim is the link
+        // check, and it holds the worker instance selected here.
+        if self.recheck(task, &projection, &instance).await?.is_err() {
+            return blocked(Blocked::Unavailable);
+        }
+        let controller = self.remote.controller_id().await.map_err(remote)?;
+        let run_id = self.ids.generate("run");
+        let now_ms = self.clock.now_ms();
+        let submit = RemoteSubmit {
+            alias: remote_alias.clone(),
+            exec_key: run_id.clone(),
+            agent_id: worker_agent,
+            from: task
+                .labels
+                .iter()
+                .find_map(|label| label.strip_prefix("remote-from:"))
+                .unwrap_or("cli")
+                .to_owned(),
+            prompt: prompt.clone(),
+            title: task.title.clone(),
+            priority: task.priority,
+            review_criteria: task.review_criteria.clone().unwrap_or_default(),
+            goal_id: task.goal_id.clone(),
+        };
+        let input = ClaimInput {
+            selection: RemoteClaimRequest {
+                task_id: request.task.clone(),
+                task_revision: task_row.revision,
+                agent_id: projection.id.clone(),
+                run_id: run_id.clone(),
+                now_ms,
+                prompt,
+                workspace_path: workspace,
+            },
+            projection,
+            explicit: request.explicit,
+            key: request.key,
+            hash,
+            controller,
+            alias: remote_alias.clone(),
+        };
+        let job = self
+            .peer
+            .claim(
+                submit,
+                instance,
+                Box::new(move |unit, session| reserve_remote_start(unit, session, input)),
+            )
+            .map_err(peer)?;
+        let phase = job.wait().await.map_err(peer)?;
+        match phase.as_ref() {
+            Ok(Phase::Claimed(Claimed::Created(created))) => Ok(submitted(created)),
+            Ok(Phase::Claimed(Claimed::Replay(receipt))) => Ok(Dispatched::Replay(receipt.clone())),
+            Ok(Phase::Claimed(Claimed::Refused(reason))) => Ok(Dispatched::Refused(reason.clone())),
+            Ok(Phase::Claimed(Claimed::AtCapacity)) => Ok(Dispatched::AtCapacity),
+            Ok(Phase::Claimed(Claimed::KeyConflict)) => Err(StartError::RequestKeyConflict.into()),
+            Ok(Phase::Claimed(Claimed::Exhausted(row))) => {
+                let events = permanent_failure::exhausted(
+                    self.storage.as_ref(),
+                    self.caller.clone(),
+                    row.clone(),
+                    "retry budget exhausted".into(),
+                    self.clock.now_ms(),
+                )
+                .await?;
+                let affected = events
+                    .iter()
+                    .filter(|event| {
+                        matches!(
+                            event,
+                            orch_domain::OrchestratorEvent::TaskStatusChanged { .. }
+                        )
+                    })
+                    .count();
+                for event in events {
+                    self.events.emit(event);
+                }
+                Ok(Dispatched::Exhausted(affected))
+            }
+            // The link refused its pin before anything committed.
+            Ok(Phase::Claimed(Claimed::LinkRefused(_))) => blocked(Blocked::Remote),
+            // The transport would not carry the request: nothing committed.
+            Ok(Phase::Claimed(Claimed::Unsendable(reason))) => {
+                Ok(Dispatched::Unsendable(reason.clone()))
+            }
+            // Committed, then refused at the enqueue: held, not sent.
+            Err(runtime::Error::Unsent { lease, reason }) => Ok(Dispatched::Held {
+                task: lease.task.clone(),
+                run: lease.run.clone(),
+                agent: lease.agent.clone(),
+                alias: remote_alias,
+                epoch: lease.epoch,
+                reason: reason.clone(),
+            }),
+            Err(runtime::Error::ElapsedStopped) => {
+                Err(Error(coordinator::Error::elapsed_stopped(None, None)))
+            }
+            Err(error) => Err(Error(coordinator::Error::Peer(error.to_string()))),
+            Ok(other) => Err(Error(coordinator::Error::Peer(format!(
+                "unexpected claim phase {other:?}"
+            )))),
+        }
+    }
+
+    /// Resolve the request's agent to exactly one eligible, online projection,
+    /// with the worker instance declared by the record it was projected from.
+    async fn resolve(
+        &self,
+        task: &Task,
+        requested: &str,
+    ) -> Result<std::result::Result<(Agent, String), Blocked>> {
+        let observed = self.remote.observe().await.map_err(remote)?;
+        Ok(select(&observed, task, requested))
+    }
+
+    /// The selected projection must still be the one the directory shows:
+    /// same ID, alias, availability, eligibility and declared worker instance.
+    async fn recheck(
+        &self,
+        task: &Task,
+        selected: &Agent,
+        instance: &str,
+    ) -> Result<std::result::Result<(), ()>> {
+        let observed = self.remote.observe().await.map_err(remote)?;
+        Ok(if still_selected(&observed, task, selected, instance) {
+            Ok(())
+        } else {
+            Err(())
+        })
+    }
+}
+
+/// The directory's remote agents, each with the instance its record declares.
+type Observed = [(Agent, Option<String>)];
+
+/// An exact ID wins; a display name is accepted only when it names exactly
+/// one projected agent. Anything else is refused, not guessed. A record with
+/// no declared instance has completed no handshake, so it is unavailable.
+fn select(
+    observed: &Observed,
+    task: &Task,
+    requested: &str,
+) -> std::result::Result<(Agent, String), Blocked> {
+    let mut named: Vec<_> = observed.iter().filter(|(a, _)| a.id == requested).collect();
+    if named.is_empty() {
+        named = observed
+            .iter()
+            .filter(|(a, _)| a.name == requested)
+            .collect();
+    }
+    let [(agent, Some(instance))] = named.as_slice() else {
+        return Err(Blocked::Unavailable);
+    };
+    if eligible(task, agent) {
+        Ok((agent.clone(), instance.clone()))
+    } else {
+        Err(Blocked::Unavailable)
+    }
+}
+
+/// The selection still holds: one projection with the selected ID, unchanged
+/// remote reference and name, still eligible, declared by the same instance.
+fn still_selected(observed: &Observed, task: &Task, selected: &Agent, instance: &str) -> bool {
+    let mut same = observed.iter().filter(|(a, _)| a.id == selected.id);
+    matches!(
+        (same.next(), same.next()),
+        (Some((now, Some(declared))), None)
+            if now.remote == selected.remote
+                && now.name == selected.name
+                && eligible(task, now)
+                && declared == instance
+    )
+}
+
+/// How a dispatch got past its entry checks.
+enum Entry<G> {
+    /// The key already ran. Its stored receipt answers, whatever state the
+    /// claim gate is in.
+    Replay(Option<String>),
+    /// A fresh key, and the gate refuses new claims.
+    Blocked(&'static str),
+    /// A fresh key and the claim gate; the holder may start a claim.
+    Admitted(G),
+}
+
+/// The stored receipt for the request key comes before the claim gate: a
+/// claim that committed but whose reply was lost leaves an unresolved lease
+/// that blocks every fresh claim until recovery settles it, and its owner must
+/// still get the original answer (or the conflict for a changed body), never
+/// `Blocked`. A fresh key stays blocked. Dispatcher authorization comes first
+/// of all; the lookup refuses any other principal. The lookup repeats once
+/// the gate is held so that a same-key request which committed while this one
+/// waited replays before it pins a link; the claims transaction still repeats
+/// the check for the writer. Each lookup reads the clock itself: a key that
+/// expires while this request waits for the gate is no longer a receipt, and a
+/// retained row past its expiry must not supply a replay or a conflict.
+async fn enter<G>(
+    storage: &dyn Storage,
+    caller: &Caller,
+    key: &str,
+    hash: &str,
+    clock: &dyn Clock,
+    gate: impl std::future::Future<Output = Result<std::result::Result<G, Blocked>>>,
+) -> Result<Entry<G>> {
+    let replay = || {
+        start::replay_start(
+            storage,
+            caller.clone(),
+            key.to_owned(),
+            hash.to_owned(),
+            clock.now_ms(),
+        )
+    };
+    if let Some(receipt) = replay().await? {
+        return Ok(Entry::Replay(receipt));
+    }
+    let gate = match gate.await? {
+        Ok(gate) => gate,
+        Err(blocked) => return Ok(Entry::Blocked(blocked.as_str())),
+    };
+    Ok(match replay().await? {
+        Some(receipt) => Entry::Replay(receipt),
+        None => Entry::Admitted(gate),
+    })
+}
+
+fn eligible(task: &Task, agent: &Agent) -> bool {
+    agent.remote.as_ref().is_some_and(|remote| remote.online)
+        && crate::scheduler::agent_eligible(task, agent)
+        && crate::agent_service::AgentService::find_best_in(task, vec![agent.clone()]).is_some()
+}
+
+fn blocked(reason: Blocked) -> Result<Dispatched> {
+    Ok(Dispatched::Blocked(reason.as_str()))
+}
+
+fn submitted(created: &Created) -> Dispatched {
+    Dispatched::Submitted {
+        task: created.lease.task.clone(),
+        run: created.lease.run.clone(),
+        agent: created.lease.agent.clone(),
+        alias: created.reservation.alias.clone(),
+        epoch: created.lease.epoch,
+    }
+}
+
+fn request_hash(request: &Request) -> Result<String> {
+    let body = serde_json::to_vec(&("run.start", &request.task, &request.agent, request.explicit))
+        .map_err(|_| StoreError::Unrepresentable)?;
+    Ok(crate::container::held_launch::request_hash(&body))
+}
+
+pub(crate) struct ClaimInput {
+    selection: RemoteClaimRequest,
+    projection: Agent,
+    explicit: bool,
+    key: String,
+    hash: String,
+    controller: String,
+    alias: String,
+}
+
+/// The one claims transaction of a remote dispatch. A refusal returns before
+/// any write; an error rolls the whole unit back, so a refused or failed
+/// claim leaves no Run, lease, task change, retry removal, request key or
+/// reservation.
+fn reserve_remote_start(
+    unit: &mut dyn UnitOfWork,
+    session: &RestartSession,
+    input: ClaimInput,
+) -> orch_core::store::Result<Claimed> {
+    let now = input.selection.now_ms;
+    let scope = RequestScope::of(unit.caller(), &input.key)?;
+    match unit.check_request_key(&scope, "run.start", &input.hash, now)? {
+        KeyCheck::Replay(result) => return Ok(Claimed::Replay(Some(result))),
+        KeyCheck::ReplayWithoutResult => return Ok(Claimed::Replay(None)),
+        KeyCheck::Mismatch => return Ok(Claimed::KeyConflict),
+        KeyCheck::New => {}
+    }
+    let row = claim_v2::selected(
+        unit,
+        EntityKind::Task,
+        &input.selection.task_id,
+        input.selection.task_revision,
+    )?;
+    let Entity::Task(task) = &row.entity else {
+        return Ok(Claimed::Refused(Refusal::TaskUnavailable));
+    };
+    let mode = if input.explicit {
+        Mode::Explicit
+    } else {
+        Mode::Automatic
+    };
+    if !mode.accepts(task.status) || task.awaits_approval() || !start::dispatch_policy(unit, task)?
+    {
+        return Ok(Claimed::Refused(Refusal::TaskUnavailable));
+    }
+    if task.status == TaskStatus::Retrying && task.attempts >= task.max_attempts {
+        return Ok(Claimed::Exhausted(row));
+    }
+    if let Some(cap) = start::project_run_cap(unit)?
+        && unit.list_leases()?.len() >= cap
+    {
+        return Ok(Claimed::AtCapacity);
+    }
+    let (task, run, lease) =
+        match claim_v2::reserve_remote(unit, input.selection, &input.projection, input.explicit)? {
+            ClaimResult::Reserved { task, run, lease } => (task, run, lease),
+            ClaimResult::Refused(reason) => return Ok(Claimed::Refused(reason)),
+        };
+    let reservation = PeerReservation {
+        lease: lease.clone(),
+        session: session.sequence,
+        controller_id: input.controller,
+        alias: input.alias,
+        execution_key: lease.run.clone(),
+    };
+    // A fresh run ID cannot have an association already; if one exists the
+    // store is damaged, and the whole claim rolls back rather than commit.
+    match unit.reserve_peer(session, &reservation)? {
+        orch_core::store::leases::restart::ReservationOutcome::Created => {}
+        orch_core::store::leases::restart::ReservationOutcome::Existing => {
+            return Err(StoreError::Unrepresentable);
+        }
+    }
+    unit.store_request_key(&scope, "run.start", &input.hash, &lease.run, now)?;
+    Ok(Claimed::Created(Box::new(Created {
+        task: *task,
+        run: *run,
+        lease,
+        reservation,
+    })))
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

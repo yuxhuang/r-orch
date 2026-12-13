@@ -144,6 +144,16 @@ const ENGINE_INFRA_SITES: &[(&str, &str)] = &[
          ElapsedSource and real SQLite storage",
     ),
     (
+        "orchestrator/lifecycle_v2/outbound/tests.rs",
+        "cfg(test) claim fixtures open the concrete SQLite backend, with its commit-fault control, \
+         under a data lock",
+    ),
+    (
+        "container/assembly/outbound_tests.rs",
+        "cfg(test) entry fixtures publish remote metadata through FileRemoteStore beside the real \
+         inactive composition",
+    ),
+    (
         "orchestrator/lifecycle_v2/coordinator/tests/regressions.rs",
         "cfg(test) native lifecycle regressions observe child exit and assemble FileConfigStore \
          with Paths for launched-mail fault fixtures",

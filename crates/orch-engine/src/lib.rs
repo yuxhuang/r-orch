@@ -129,7 +129,7 @@ pub use container::{
 #[cfg(target_os = "linux")]
 pub use container::{
     NativeCompletion, NativeDispatch, NativeDispatchError, NativeJob, NativePeerOwner,
-    NativeRuntime, NativeShutdown,
+    NativeRemoteDispatch, NativeRemoteError, NativeRemoteOutcome, NativeRuntime, NativeShutdown,
 };
 pub use doctor_service::{CheckStatus, DoctorCheck, DoctorReport, DoctorService};
 pub use events::{EventBus, EventHandler, EventSubscription, Unsubscribe};

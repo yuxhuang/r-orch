@@ -27,8 +27,10 @@ pub struct PeerStartup {
 /// must return only the public agent projection and validate local recipients.
 ///
 /// The runtime supplies its own same-owner PeerAuthority to transport prepare.
-/// It commits reserve before submit_original, binds only the correlated original
-/// acknowledgement, and commits fenced finish/closure before ack_finished.
+/// It pins the live link's worker instance, commits reserve, then calls
+/// submit_original, which only that pinned worker instance may receive; a
+/// replaced link leaves the committed reservation held and never submitted. It
+/// binds only the correlated original acknowledgement, and commits fenced finish/closure before ack_finished.
 /// Unknown and lost acknowledgements retain their durable reservation and must
 /// never cause resubmission. The runtime consumes every recovered event stream;
 /// discovery does not replace stream supervision or durable closure.

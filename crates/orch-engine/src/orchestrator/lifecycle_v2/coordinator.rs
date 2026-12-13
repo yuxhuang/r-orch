@@ -184,6 +184,10 @@ pub(super) enum Error {
         primary: Box<StoreError>,
         cleanup: Option<orch_core::Error>,
     },
+    #[error("native peer phase failed: {0}")]
+    Peer(String),
+    #[error("remote directory or link: {0}")]
+    Remote(String),
     #[error("lifecycle stopped or full")]
     Stopped,
     #[error("lifecycle worker lost")]
@@ -208,7 +212,10 @@ pub(super) struct ElapsedStop {
     pub start: Option<Box<StartError>>,
 }
 impl Error {
-    fn elapsed_stopped(adapter: Option<String>, cleanup: Option<orch_core::Error>) -> Self {
+    pub(super) fn elapsed_stopped(
+        adapter: Option<String>,
+        cleanup: Option<orch_core::Error>,
+    ) -> Self {
         Self::ElapsedStopped(Box::new(ElapsedStop {
             adapter,
             cleanup,
@@ -610,6 +617,28 @@ impl Runtime {
             }
         }
     }
+    /// Admission for a claim that launches no local child: the same serial
+    /// gate, restart-recovery and finish-replay refusals as a local dispatch.
+    /// The caller holds the guard through its claim transaction.
+    pub(super) async fn admit_claim(
+        &self,
+    ) -> Result<std::result::Result<tokio::sync::OwnedMutexGuard<()>, Blocked>> {
+        if self.closed.load(Ordering::Acquire) || self.failed.load(Ordering::Acquire) {
+            return Err(Error::Stopped);
+        }
+        let gate = self.serial.clone().lock_owned().await;
+        if self.restart_remaining.load(Ordering::Acquire) != 0 {
+            return Ok(Err(Blocked::Recovery));
+        }
+        if let Some(authority) = &self.authority {
+            // The admission sample is the typed stop (E148), not StaleEpoch.
+            sampled(authority)?;
+        }
+        if !replay(&self.finish).await?.claims_allowed() {
+            return Ok(Err(Blocked::Recovery));
+        }
+        Ok(Ok(gate))
+    }
     pub(super) async fn cancel(&self, task: &str) -> bool {
         let cancels = self.cancels.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(token) = cancels.get(task) {
@@ -684,7 +713,10 @@ struct Selected {
     agents: Vec<Agent>,
     preapproval: bool,
 }
-async fn rows(view: &dyn orch_core::store::ReadSnapshot, filter: Filter) -> Result<Vec<Record>> {
+pub(super) async fn rows(
+    view: &dyn orch_core::store::ReadSnapshot,
+    filter: Filter,
+) -> Result<Vec<Record>> {
     let mut request = PageRequest::default();
     let mut records = Vec::new();
     loop {
@@ -732,8 +764,46 @@ async fn select(
     {
         return Ok(Err(Blocked::Remote));
     }
+    let tasks = match task_blocker(view.as_ref(), t).await? {
+        Ok(tasks) => tasks,
+        Err(blocked) => return Ok(Err(blocked)),
+    };
+    let preapproval = match view.get(EntityKind::Config, "preapproval").await? {
+        Some(Record {
+            entity: Entity::Config(entry),
+            ..
+        }) => {
+            serde_json::from_str::<bool>(&entry.value).map_err(|_| StoreError::Unrepresentable)?
+        }
+        _ => false,
+    };
+    let agents = rows(view.as_ref(), Filter::Agents)
+        .await?
+        .into_iter()
+        .filter_map(|r| {
+            if let Entity::Agent(a) = r.entity {
+                Some(*a)
+            } else {
+                None
+            }
+        })
+        .collect();
+    Ok(Ok(Selected {
+        task,
+        agent,
+        tasks,
+        agents,
+        preapproval,
+    }))
+}
+/// What keeps a task from starting on any agent: an unmet dependency, an
+/// overlapping scope or a paused goal. Returns every task on success.
+pub(super) async fn task_blocker(
+    view: &dyn orch_core::store::ReadSnapshot,
+    t: &Task,
+) -> Result<std::result::Result<Vec<Task>, Blocked>> {
     let tasks: Vec<_> = rows(
-        view.as_ref(),
+        view,
         Filter::Tasks {
             status: None,
             goal: None,
@@ -765,33 +835,7 @@ async fn select(
     {
         return Ok(Err(Blocked::Goal));
     }
-    let preapproval = match view.get(EntityKind::Config, "preapproval").await? {
-        Some(Record {
-            entity: Entity::Config(entry),
-            ..
-        }) => {
-            serde_json::from_str::<bool>(&entry.value).map_err(|_| StoreError::Unrepresentable)?
-        }
-        _ => false,
-    };
-    let agents = rows(view.as_ref(), Filter::Agents)
-        .await?
-        .into_iter()
-        .filter_map(|r| {
-            if let Entity::Agent(a) = r.entity {
-                Some(*a)
-            } else {
-                None
-            }
-        })
-        .collect();
-    Ok(Ok(Selected {
-        task,
-        agent,
-        tasks,
-        agents,
-        preapproval,
-    }))
+    Ok(Ok(tasks))
 }
 async fn replay(finish: &Arc<Owner>) -> Result<FinishReport> {
     loop {

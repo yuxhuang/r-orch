@@ -13,6 +13,12 @@ mod criteria;
 mod exhaustion_tests;
 mod finish;
 pub(crate) use finish::evaluate as evaluate_finish;
+#[cfg(target_os = "linux")]
+#[allow(
+    dead_code,
+    reason = "inactive T12 outbound entry awaits full acceptance"
+)]
+pub(crate) mod outbound;
 mod permanent_failure;
 mod session;
 #[allow(

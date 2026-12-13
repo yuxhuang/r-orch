@@ -1074,11 +1074,41 @@ impl RemoteAgentDirectory {
     }
 
     pub async fn list(&self, mut local: Vec<Agent>) -> Result<Vec<Agent>> {
+        local.extend(self.observe().await?.into_iter().map(|(agent, _)| agent));
+        Ok(local)
+    }
+
+    /// The projected remote agents, each paired with the declared worker
+    /// instance of the very status record it was projected from. One read per
+    /// alias, so an agent and its instance can never come from two handshakes.
+    /// `None` means the record carries no instance (no handshake completed).
+    pub async fn observe(&self) -> Result<Vec<(Agent, Option<String>)>> {
+        Ok(self.collect(None).await?.unwrap_or_default())
+    }
+
+    /// The same projection, bounded while it is gathered: `None` as soon as
+    /// more than `limit` agents exist across every alias, so the agents past
+    /// the limit are never projected or collected, and no later alias's
+    /// status is read. Selection reads the whole directory with
+    /// [`Self::observe`]; this is only for a prompt roster that refuses at
+    /// overflow instead of truncating.
+    pub async fn observe_at_most(
+        &self,
+        limit: usize,
+    ) -> Result<Option<Vec<(Agent, Option<String>)>>> {
+        self.collect(Some(limit)).await
+    }
+
+    async fn collect(&self, limit: Option<usize>) -> Result<Option<Vec<(Agent, Option<String>)>>> {
+        let mut observed = Vec::new();
         for config in self.store.list().await? {
             let Some(status) = self.store.read_status(&config.alias).await? else {
                 continue;
             };
             for mut agent in status.agents {
+                if limit.is_some_and(|limit| observed.len() >= limit) {
+                    return Ok(None);
+                }
                 agent.id = format!("{}@{}", agent.id, config.alias);
                 agent.name = format!("{}@{}", agent.name, config.alias);
                 agent.adapter = "remote".into();
@@ -1090,10 +1120,10 @@ impl RemoteAgentDirectory {
                 if !status.online {
                     agent.status = AgentStatus::Offline;
                 }
-                local.push(agent);
+                observed.push((agent, status.instance_id.clone()));
             }
         }
-        Ok(local)
+        Ok(Some(observed))
     }
 
     pub async fn resolve(&self, id: &str, local: Vec<Agent>) -> Result<Option<Agent>> {
@@ -1680,6 +1710,108 @@ mod tests {
         assert_eq!(
             directory.resolve("agt_test1@w1", vec![]).await.unwrap(),
             Some(remote.clone())
+        );
+    }
+
+    /// The observation pairs each projected agent with the instance of the
+    /// same status record, and `list` is exactly that projection without it.
+    #[tokio::test]
+    async fn observation_pairs_each_agent_with_its_records_instance_and_list_is_unchanged() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(temp.path());
+        let store = FileRemoteStore::new(paths.clone());
+        store.add(config("w1")).await.unwrap();
+        store.add(config("w2")).await.unwrap();
+        let mut first = status("w1");
+        first.instance_id = Some("inst-a".into());
+        store.write_status(&first).await.unwrap();
+        store.write_status(&status("w2")).await.unwrap();
+        assert!(acquire_lock(&paths.lock_path()).await.unwrap().acquired);
+        let directory = RemoteAgentDirectory::new(paths);
+        let local = make_agent();
+        let observed = directory.observe().await.unwrap();
+        let ids: Vec<_> = observed
+            .iter()
+            .map(|(agent, instance)| (agent.id.as_str(), instance.as_deref()))
+            .collect();
+        assert_eq!(
+            ids,
+            [("agt_test1@w1", Some("inst-a")), ("agt_test1@w2", None)]
+        );
+        let listed = directory.list(vec![local.clone()]).await.unwrap();
+        let mut expected = vec![local];
+        expected.extend(observed.into_iter().map(|(agent, _)| agent));
+        assert_eq!(listed, expected);
+    }
+
+    /// A status carrying `count` advertised agents, ids unique to `alias`.
+    fn advertising(alias: &str, count: usize) -> RemoteStatus {
+        let mut record = status(alias);
+        record.agents = (0..count)
+            .map(|index| {
+                let mut agent = make_agent();
+                agent.id = format!("agent-{index}");
+                agent.name = format!("Agent{index}");
+                agent
+            })
+            .collect();
+        record
+    }
+
+    /// The bounded read refuses past its limit across every alias and stops
+    /// there: the second alias's status is unreadable, so a read that went on
+    /// to it, or that gathered everything and counted afterwards, would fail
+    /// instead of reporting the overflow. Selection's full read still sees it.
+    #[tokio::test]
+    async fn a_bounded_observation_stops_at_the_first_agent_past_its_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(temp.path());
+        let store = FileRemoteStore::new(paths.clone());
+        for alias in ["w1", "w2"] {
+            store.add(config(alias)).await.unwrap();
+        }
+        store.write_status(&advertising("w1", 3)).await.unwrap();
+        tokio::fs::write(paths.remotes_dir().join("w2.json"), b"not json")
+            .await
+            .unwrap();
+        assert!(acquire_lock(&paths.lock_path()).await.unwrap().acquired);
+        let directory = RemoteAgentDirectory::new(paths.clone());
+        assert!(
+            directory.observe().await.is_err(),
+            "the full read reaches w2"
+        );
+        assert_eq!(directory.observe_at_most(2).await.unwrap(), None);
+        // At the limit exactly nothing is past it yet, so the read must go on
+        // to w2, which it cannot read.
+        assert!(directory.observe_at_most(3).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_bounded_observation_counts_across_aliases_and_matches_the_full_read() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(temp.path());
+        let store = FileRemoteStore::new(paths.clone());
+        for alias in ["w1", "w2"] {
+            store.add(config(alias)).await.unwrap();
+        }
+        store.write_status(&advertising("w1", 2)).await.unwrap();
+        store.write_status(&advertising("w2", 2)).await.unwrap();
+        assert!(acquire_lock(&paths.lock_path()).await.unwrap().acquired);
+        let directory = RemoteAgentDirectory::new(paths);
+        // Two aliases of two agents each: four fit exactly, three do not,
+        // although neither alias alone exceeds three.
+        let full = directory.observe().await.unwrap();
+        assert_eq!(full.len(), 4);
+        assert_eq!(directory.observe_at_most(4).await.unwrap(), Some(full));
+        assert_eq!(directory.observe_at_most(3).await.unwrap(), None);
+        assert_eq!(directory.observe_at_most(0).await.unwrap(), None);
+        assert_eq!(
+            directory
+                .observe_at_most(usize::MAX)
+                .await
+                .unwrap()
+                .map(|r| r.len()),
+            Some(4)
         );
     }
 

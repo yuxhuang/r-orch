@@ -214,6 +214,15 @@ impl Lifecycle {
     pub(crate) async fn cancel(&self, task: &str) -> bool {
         self.inner.cancel(task).await
     }
+    /// The serial claim gate for the outbound path; see the coordinator's `admit_claim`.
+    pub(super) async fn admit_claim(
+        &self,
+    ) -> Result<
+        std::result::Result<tokio::sync::OwnedMutexGuard<()>, coordinator::Blocked>,
+        coordinator::Error,
+    > {
+        self.inner.admit_claim().await
+    }
     /// What this lifecycle supervises for `task` right now: none before its
     /// child is released, once a cancel has been asked, after the child is
     /// reaped, and always for a child this lifecycle did not launch.
