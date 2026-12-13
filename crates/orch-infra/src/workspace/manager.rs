@@ -45,10 +45,9 @@ const CHECKED_UNBOUND: &str =
     "checked workspace not bound: the manager was built by the legacy constructor";
 
 impl GitWorkspaceManager {
-    /// The legacy constructor, the only one the product calls. It does no checked
-    /// initialization: it opens no descriptor, reads no identity and touches no
-    /// shared custody, so it is free of I/O. Every checked operation of the
-    /// manager refuses with [`CHECKED_UNBOUND`].
+    /// The legacy file-engine constructor. It opens no descriptor, reads no
+    /// checked identity and touches no shared custody. Every checked operation
+    /// of this manager refuses with [`CHECKED_UNBOUND`].
     pub fn new(
         project_root: PathBuf,
         orchestry_dir: PathBuf,
@@ -64,11 +63,7 @@ impl GitWorkspaceManager {
 
     /// Explicit checked construction: opens the trusted project root and its
     /// `.git`, binds their identity and joins the root's shared custody. A failed
-    /// open stays failed and is the refusal of every checked operation. Only the
-    /// fixtures that exercise the checked workspace build a manager this way: it
-    /// is compiled out of the product (no `test-support` feature, no `cfg(test)`)
-    /// until a separately admitted consumer replaces this gate.
-    #[cfg(any(test, feature = "test-support"))]
+    /// open stays failed and is the refusal of every checked operation.
     pub fn new_checked(
         project_root: PathBuf,
         orchestry_dir: PathBuf,
@@ -188,6 +183,14 @@ impl GitWorkspaceManager {
         match self.checked.as_ref() {
             Ok(project) => project.shutdown().await,
             Err(_) => Vec::new(),
+        }
+    }
+
+    /// Wait for late settlement after [Self::shutdown_custody] closes admission.
+    /// This may stay pending when reap or group exit cannot be verified.
+    pub async fn wait_for_custody(&self) {
+        if let Ok(project) = &self.checked {
+            project.wait_for_custody().await;
         }
     }
 

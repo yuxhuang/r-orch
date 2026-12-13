@@ -5,9 +5,9 @@
 //!
 //! A checked project is bound only by `GitWorkspaceManager::new_checked`, which
 //! opens the trusted root and `.git`, binds their identity and joins the root's
-//! shared custody. That constructor is compiled for tests only. The legacy
-//! `GitWorkspaceManager::new`, the one the product calls, does none of this and
-//! every checked operation of its manager refuses.
+//! shared custody. The inactive SQLite composition uses this constructor. The
+//! file engine uses `GitWorkspaceManager::new`, which binds no project and
+//! refuses every checked operation.
 //!
 //! # Mutation custody and settlement (E130-W3)
 //!
@@ -682,8 +682,7 @@ impl Drop for Settlement {
     }
 }
 
-/// Opened once at explicit checked construction (`GitWorkspaceManager::new_checked`,
-/// test-only until a consumer is admitted); a failed construction stays failed.
+/// Opened once by `GitWorkspaceManager::new_checked`. A failed construction stays failed.
 /// The legacy constructor never opens one. Shared mode does not use these handles.
 /// A second manager for the same root shares its lock.
 pub(super) struct Project {
@@ -692,13 +691,6 @@ pub(super) struct Project {
     custody: Arc<Custody>,
 }
 impl Project {
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "only checked construction opens it, and that is test-only until a consumer is admitted"
-        )
-    )]
     pub(super) fn open(root: &Path, state: &Path) -> std::result::Result<Self, String> {
         (|| -> Result<Self> {
             if !root.is_absolute()
@@ -771,6 +763,13 @@ impl Project {
             );
         }
         outstanding
+    }
+    /// Observe late settlement after shutdown has closed admission. This
+    /// retains uncertain duties and sends no further stop requests.
+    pub(super) async fn wait_for_custody(&self) {
+        while self.custody.unsettled().is_some() {
+            tokio::time::sleep(SETTLE_POLL).await;
+        }
     }
     fn prefix_if_present(&self) -> Result<Option<Prefix>> {
         self.recheck()?;
