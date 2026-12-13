@@ -177,12 +177,18 @@ impl ScriptedProcessManager {
 
     /// Resolve the child's exit, as a real process close would.
     pub fn exit(&self, code: i32) {
+        self.exit_with(ExitOutcome {
+            code: Some(code),
+            signal: None,
+        });
+    }
+
+    /// Resolve the child's exit with any outcome: a terminating signal has no
+    /// code, and a failed reap has neither.
+    pub fn exit_with(&self, outcome: ExitOutcome) {
         *Self::lock(&self.alive) = false;
         if let Some(child) = Self::lock(&self.children).last() {
-            child.exit.notify(ExitOutcome {
-                code: Some(code),
-                signal: None,
-            });
+            child.exit.notify(outcome);
         }
     }
 }

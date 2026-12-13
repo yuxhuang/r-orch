@@ -163,6 +163,11 @@ where
     Box::pin(async_stream::try_stream! {
         let mut got_done_event = false;
         let mut result_failure = None;
+        // What a read error needs to be settled here, not by whoever consumes
+        // the stream: the kind a failed result carries, and the last kind an
+        // error event carried.
+        let mut failed_result_seen = false;
+        let mut last_error_kind = None;
 
         if let Some(stdout) = stdout {
             let mut lines = Box::pin(read_lines(stdout));
@@ -182,8 +187,15 @@ where
                     if result_failure.is_none() {
                         result_failure = failure;
                     }
-                    if event.kind == AgentEventKind::Done {
-                        got_done_event = true;
+                    match event.kind {
+                        AgentEventKind::Done => {
+                            got_done_event = true;
+                            failed_result_seen |= event.error_kind.is_some();
+                        }
+                        AgentEventKind::Error => {
+                            last_error_kind = event.error_kind.or(last_error_kind);
+                        }
+                        _ => {}
                     }
                     yield event;
                 }
@@ -197,7 +209,18 @@ where
                 // generator, with neither the stderr tail nor an `errorKind`;
                 // `AdapterError::new` classifies it from the message, which is
                 // what the orchestrator would otherwise do.
-                Err(AdapterError::new(err.to_string(), None))?;
+                let mut failure = AdapterError::new(err.to_string(), None);
+                // After a failed result, a consumer takes a stream error of
+                // the result's kind to be the result's own failure, and that
+                // kind outranks an error event's. This failure is not the
+                // result's, and the error alone cannot say so. Settling it as
+                // an independent error is the last error event's kind, else
+                // its own, which keeps it from passing for the result's
+                // whenever that event's kind differs.
+                if failed_result_seen && let Some(kind) = last_error_kind {
+                    failure.kind = kind;
+                }
+                Err(failure)?;
             }
         }
 
@@ -630,6 +653,133 @@ mod tests {
                 assert!(error.contains("STDERR_CANARY"));
                 assert!(error.len() < 66 * 1024, "retained {} bytes", error.len());
             }
+        }
+    }
+
+    /// A child's stdout that yields `lines`, then fails with EIO where it
+    /// would have ended.
+    struct EioAfter {
+        bytes: std::io::Cursor<Vec<u8>>,
+    }
+
+    impl tokio::io::AsyncRead for EioAfter {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            let before = buf.filled().len();
+            match std::pin::Pin::new(&mut self.bytes).poll_read(cx, buf) {
+                std::task::Poll::Ready(Ok(())) if buf.filled().len() == before => {
+                    std::task::Poll::Ready(Err(std::io::Error::from_raw_os_error(5)))
+                }
+                other => other,
+            }
+        }
+    }
+
+    /// The error a stream raises when its stdout fails with EIO after `lines`.
+    /// A line `error:<kind>` is an error event of that kind, `failed:<kind>` a
+    /// failed result's `done` event carrying it, `ok` a successful one.
+    async fn read_failure_after(lines: &[&str]) -> AdapterError {
+        let bytes = lines
+            .iter()
+            .map(|line| format!("{line}\n"))
+            .collect::<String>();
+        let (notifier, exit) = orch_core::process::ExitSignal::channel();
+        notifier.notify(orch_core::process::ExitOutcome {
+            code: Some(1),
+            signal: None,
+        });
+        let io = ChildIo {
+            pid: 1,
+            stdout: Some(Box::new(EioAfter {
+                bytes: std::io::Cursor::new(bytes.into_bytes()),
+            })),
+            stderr: None,
+            stdin: None,
+            exit,
+            stderr_tail: Default::default(),
+        };
+        let kind = |name: &str| -> AdapterErrorKind {
+            [
+                AdapterErrorKind::AuthFailed,
+                AdapterErrorKind::RateLimit,
+                AdapterErrorKind::Unknown,
+            ]
+            .into_iter()
+            .find(|kind| kind.as_str() == name)
+            .expect("a kind")
+        };
+        let stream = streaming_events_with_result_failure(
+            io,
+            move |line| {
+                let event = match line.split_once(':') {
+                    Some(("error", name)) => {
+                        AgentEvent::new(AgentEventKind::Error, "t", serde_json::json!({}))
+                            .with_error_kind(kind(name))
+                    }
+                    Some(("failed", name)) => {
+                        AgentEvent::new(AgentEventKind::Done, "t", serde_json::json!({}))
+                            .with_error_kind(kind(name))
+                    }
+                    _ => AgentEvent::new(AgentEventKind::Done, "t", serde_json::json!({})),
+                };
+                Some((event, None))
+            },
+            "Test",
+            CancellationToken::new(),
+        );
+        let mut stream = std::pin::pin!(stream);
+        let mut error = None;
+        while let Some(item) = stream.next().await {
+            if let Err(err) = item {
+                error = Some(err);
+            }
+        }
+        error.expect("the stream fails")
+    }
+
+    /// A read error is not the failed result's, so its kind is settled from the
+    /// error events, whatever the result's kind was and whichever came first.
+    #[tokio::test]
+    async fn a_read_error_after_a_failed_result_takes_the_last_error_events_kind() {
+        for lines in [
+            ["error:auth_failed", "failed:unknown"],
+            ["error:auth_failed", "failed:rate_limit"],
+            ["failed:unknown", "error:auth_failed"],
+        ] {
+            let failure = read_failure_after(&lines).await;
+            assert_eq!(failure.kind, AdapterErrorKind::AuthFailed, "{lines:?}");
+            assert_eq!(failure.exit_code, None, "{lines:?}");
+            assert_eq!(failure.message, "Input/output error (os error 5)");
+        }
+        // The last error event wins.
+        let failure =
+            read_failure_after(&["error:rate_limit", "error:auth_failed", "failed:unknown"]).await;
+        assert_eq!(failure.kind, AdapterErrorKind::AuthFailed);
+    }
+
+    #[tokio::test]
+    async fn a_read_error_after_a_failed_result_without_an_error_event_keeps_its_own_kind() {
+        for result in ["failed:unknown", "failed:rate_limit", "failed:auth_failed"] {
+            let failure = read_failure_after(&[result]).await;
+            assert_eq!(failure.kind, AdapterErrorKind::Unknown, "{result}");
+        }
+    }
+
+    /// Shared behaviour for every adapter on this stream: with no failed
+    /// result there is nothing to take the error for, so it keeps the kind it
+    /// classified as. The consumer applies the earlier event's kind itself.
+    #[tokio::test]
+    async fn a_read_error_without_a_failed_result_keeps_its_own_kind() {
+        for lines in [
+            vec!["error:auth_failed"],
+            vec!["error:auth_failed", "ok"],
+            vec![],
+        ] {
+            let failure = read_failure_after(&lines).await;
+            assert_eq!(failure.kind, AdapterErrorKind::Unknown, "{lines:?}");
         }
     }
 }

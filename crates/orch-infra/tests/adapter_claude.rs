@@ -594,6 +594,53 @@ async fn the_failure_kind_is_classified_from_the_provider_text() {
     );
 }
 
+/// The failure a failed result raises carries the result's kind however the
+/// child ended, and the exit code only when it had one. Nothing in the error
+/// but its kind says it came from the result, so the kind must not depend on
+/// the ending, nor on an earlier event's.
+#[tokio::test]
+async fn the_failed_results_failure_keeps_its_kind_whatever_ended_the_child() {
+    let result = json!({
+        "type": "result",
+        "subtype": "error_during_execution",
+        "is_error": true,
+        "errors": ["429 Too Many Requests"],
+    });
+    let earlier = r#"{"type":"error","error":{"message":"401 Unauthorized"}}"#;
+    for (name, script, exit_code) in [
+        (
+            "exit 0",
+            Script::lines([earlier.to_owned(), result.to_string()]).exit(0),
+            Some(0),
+        ),
+        (
+            "exit 1",
+            Script::lines([earlier.to_owned(), result.to_string()]).exit(1),
+            Some(1),
+        ),
+        (
+            "signal",
+            Script::lines([earlier.to_owned(), result.to_string()]).killed_by(15),
+            None,
+        ),
+    ] {
+        let collected = run(script).await;
+        let error = collected.error.as_ref().expect(name);
+        assert_eq!(error.kind, AdapterErrorKind::RateLimit, "{name}");
+        assert_eq!(error.exit_code, exit_code, "{name}");
+        assert_eq!(
+            collected.kinds(),
+            [AgentEventKind::Error, AgentEventKind::Done],
+            "{name}"
+        );
+        assert_eq!(
+            collected.last().error_kind,
+            Some(AdapterErrorKind::RateLimit),
+            "{name}"
+        );
+    }
+}
+
 /// A result that is not a failure never carries a kind.
 #[tokio::test]
 async fn a_successful_result_carries_no_error_kind() {

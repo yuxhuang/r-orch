@@ -394,9 +394,10 @@ fn reason_marker(value: &str) -> &str {
 /// failed result supplies the diagnostic raised after the child exits. That
 /// diagnostic uses only allowlisted markers. Selected provider text is used
 /// to classify the failure, and the kind travels on the event so the collector
-/// can apply it to the failure the result itself raises, not to an
-/// independent stream error. Explicit evidence views and peer streams can
-/// still carry the result payload.
+/// can apply it to the failure the result itself raises. The collector cannot
+/// tell that failure from another one of the same kind, so the stream settles
+/// an independent failure's kind first (see `streaming_events_with_result_failure`).
+/// Explicit evidence views and peer streams can still carry the result payload.
 fn parse_claude_line(line: &str, clock: &dyn Clock) -> Option<(AgentEvent, Option<AdapterError>)> {
     let mut event = parse_stream_json_line(line, clock, true)?;
     if event.kind != AgentEventKind::Done {
