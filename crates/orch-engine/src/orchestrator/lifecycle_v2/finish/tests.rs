@@ -1,6 +1,6 @@
 use super::*;
 use crate::container::diagnostic_fixture::Fixture;
-use crate::container::finish_spool::port::{FinishPolicy, RetryObservation};
+use crate::container::finish_spool::port::{DecisionContext, FinishPolicy, RetryObservation};
 use orch_core::{
     RunUsage,
     store::{leases::ClaimedRunOutcome, *},
@@ -72,7 +72,7 @@ pub(super) async fn seed_named(storage: &dyn Storage, project: &str, run_id: &st
                 last_event_number: None,
                 event_gaps: vec![],
                 policy: FinishPolicy {
-                    decision: None,
+                    decision: Some(DecisionContext::Ordinary),
                     attempt: 1,
                     max_attempts: 3,
                     task_autonomous: false,

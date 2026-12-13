@@ -509,7 +509,12 @@ async fn commit_held_start_mode(
         };
         task.workspace = Some(workspace_display);
         task.proof.get_or_insert_with(Default::default).branch = Some(branch);
-        expected_task.revision = expected_task.revision.next()?;
+        expected_task.revision = match expected_task.revision.next() {
+            Ok(revision) => revision,
+            Err(error) => {
+                return Err(abort_held(child, &claim, StartPhase::Preparing, error.into()).await);
+            }
+        };
     }
     let task = prepared.task.clone();
     let task_write = expected_task.clone();
@@ -559,7 +564,7 @@ async fn commit_held_start_mode(
         Err(ref error) if matches!(error, StoreError::Backend(_)) => {
             // A new snapshot, never the pre-write one. No retry of the callback.
             let reconcile = async {
-                match storage.read(caller).await {
+                match storage.read(caller.clone()).await {
                     Ok(view) => {
                         let run = view.get(EntityKind::Run, &prepared.lease.run).await;
                         let lease = view.read_lease(&prepared.lease.task).await;
@@ -583,30 +588,6 @@ async fn commit_held_start_mode(
         }
         Err(_) => false,
     };
-    let confirmed = if confirmed {
-        if let Some(restart) = &restart {
-            let session = restart.session.clone();
-            let evidence = restart.evidence.clone();
-            let expected_lease = prepared.lease.clone();
-            storage
-                .transaction(claim.caller.clone(), Lane::Entities, move |unit| {
-                    Ok(unit.get_restart_session()?.as_ref() == Some(&session)
-                        && unit
-                            .get_restart_binding(&expected_lease.task)?
-                            .is_some_and(|binding| {
-                                binding.session == session.sequence
-                                    && binding.evidence == evidence
-                                    && same_lease(&binding.lease, &expected_lease)
-                            }))
-                })
-                .await
-                .unwrap_or(false)
-        } else {
-            true
-        }
-    } else {
-        false
-    };
     if !confirmed || cancellation.is_cancelled() {
         let phase = if confirmed {
             StartPhase::RunningConfirmed
@@ -625,6 +606,63 @@ async fn commit_held_start_mode(
         };
         return Err(abort_held(child, &claim, phase, cause).await);
     }
+    let checked = if let Some(binding) = restart.clone() {
+        let lease = prepared.lease.clone();
+        let expected_run = expected.clone();
+        storage
+            .transaction(caller, Lane::Entities, move |unit| {
+                fence(unit, &lease)?;
+                if unit.get(EntityKind::Run, &lease.run)?.as_ref() != Some(&expected_run)
+                    || unit.get_restart_session()?.as_ref() != Some(&binding.session)
+                    || !unit
+                        .get_restart_binding(&lease.task)?
+                        .is_some_and(|current| {
+                            current.session == binding.session.sequence
+                                && current.evidence == binding.evidence
+                                && same_lease(&current.lease, &lease)
+                        })
+                {
+                    return Err(StoreError::StaleEpoch);
+                }
+                Ok(())
+            })
+            .await
+    } else if owned && receipt.is_ok() {
+        // For a lost receipt the reconciliation snapshot already checked the
+        // live lease and exact Running row. A direct receipt needs that read
+        // as well: a revocation can commit before the receipt reaches us.
+        async {
+            let view = storage.read(caller.clone()).await?;
+            let lease = &prepared.lease;
+            if view.caller() != &caller
+                || !view
+                    .read_lease(&lease.task)
+                    .await?
+                    .is_some_and(|current| same_lease(&current, lease))
+                || view.get(EntityKind::Run, &lease.run).await?.as_ref() != Some(&expected)
+            {
+                return Err(StoreError::StaleEpoch);
+            }
+            Ok(())
+        }
+        .await
+    } else {
+        Ok(())
+    };
+    if let Err(error) = checked {
+        return Err(abort_held(child, &claim, StartPhase::RunningConfirmed, error.into()).await);
+    }
+    if cancellation.is_cancelled() {
+        return Err(abort_held(
+            child,
+            &claim,
+            StartPhase::RunningConfirmed,
+            StartError::Cancelled,
+        )
+        .await);
+    }
+    // The check orders the observed fence. The first-use supervisor must
+    // also order physical release with subsequent revocation.
     // The latch and the physical release are ordered by one lock, so a stop
     // that wins refuses the release (the readback above is no authority for a
     // transition it does not cover). The guard is gone before the abort below.
@@ -884,6 +922,9 @@ fn dispatch_policy(
         && matches!(row.entity,Entity::Goal(g) if g.status==orch_domain::GoalStatus::Paused)
     {
         return Ok(false);
+    }
+    if task.depends_on.is_empty() && task.scope.as_ref().is_none_or(Vec::is_empty) {
+        return Ok(true);
     }
     let mut page = orch_core::store::PageRequest::default();
     let mut tasks = Vec::new();

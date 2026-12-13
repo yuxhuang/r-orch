@@ -55,20 +55,11 @@ async fn finish_attempt_guarded(
             Box::new(move |unit| {
                 let outcome = match evaluate(unit, &record) {
                     Ok(mut finish) => {
-                        if runtime_policy && record.policy.decision.is_none() && record.policy.approval_policy==Some(orch_domain::ApprovalPolicy::Auto)
-                            && record.outcome.status==RunStatus::Succeeded
-                            && record.policy.completion_override.is_none()
-                            && matches!(unit.get(EntityKind::Task,&record.task)?,Some(orch_core::store::Record{entity:Entity::Task(task),..}) if task.status==TaskStatus::InProgress)
-                        {
-                            let enabled=match unit.get(EntityKind::Config,"preapproval")? {
-                                Some(orch_core::store::Record{entity:Entity::Config(entry),..})=>serde_json::from_str::<bool>(&entry.value).map_err(|_|StoreError::Backend(orch_core::Error::other("project preapproval is not a boolean")))?,
-                                _=>false,
-                            };
-                            if let Some(task)=&mut finish.task {task.next.status=if enabled {TaskStatus::Done}else{TaskStatus::Review};}
-                            if !enabled {finish.remove_workspace=false;}
+                        if runtime_policy {
+                            historical_auto(unit, &record, &mut finish)?;
                         }
                         unit.finish_run(&finish, record.policy.now_ms)?
-                    },
+                    }
                     Err(error) => {
                         // A policy failure cannot outrank the adapter's lineage
                         // classification. This probe has no related writes; if it
@@ -140,6 +131,50 @@ async fn finish_attempt_guarded(
             "finish writer returned without its callback",
         ))
     })
+}
+/// A finish recorded without a decision under the Auto policy takes its outcome
+/// from the current project setting. Only the write that transitions this
+/// claim's in-progress task may read it: a settled or superseded record, which
+/// `evaluate` leaves without a task write, never depends on the setting.
+fn historical_auto(unit: &dyn UnitOfWork, r: &FinishRecord, finish: &mut RunFinish) -> Result<()> {
+    let Some(next) = finish.task.as_mut().map(|task| &mut task.next) else {
+        return Ok(());
+    };
+    if r.policy.decision.is_some()
+        || r.policy.approval_policy != Some(orch_domain::ApprovalPolicy::Auto)
+        || r.outcome.status != RunStatus::Succeeded
+        || r.policy.completion_override.is_some()
+    {
+        return Ok(());
+    }
+    let in_progress = matches!(
+        unit.get(EntityKind::Task, &r.task)?,
+        Some(orch_core::store::Record { entity: Entity::Task(task), .. })
+            if task.status == TaskStatus::InProgress
+    );
+    if !in_progress {
+        return Ok(());
+    }
+    let enabled = match unit.get(EntityKind::Config, "preapproval")? {
+        Some(orch_core::store::Record {
+            entity: Entity::Config(entry),
+            ..
+        }) => serde_json::from_str::<bool>(&entry.value).map_err(|_| {
+            StoreError::Backend(orch_core::Error::other(
+                "project preapproval is not a boolean",
+            ))
+        })?,
+        _ => false,
+    };
+    next.status = if enabled {
+        TaskStatus::Done
+    } else {
+        TaskStatus::Review
+    };
+    if !enabled {
+        finish.remove_workspace = false;
+    }
+    Ok(())
 }
 fn run_evidence(unit: &dyn UnitOfWork, id: &str) -> Result<Staged> {
     let row = unit
