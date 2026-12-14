@@ -2579,6 +2579,9 @@ fn incomplete_callback_options(hide_rollback: bool) -> StorageOptions {
                 )
                 .unwrap();
         })),
+        // The normal write port only seeds the lease here. Expiring that claim
+        // would stop the test before it exercises the retained event callback.
+        write_admission: Some(Arc::new(|_, _| None)),
         ..Default::default()
     }
 }
