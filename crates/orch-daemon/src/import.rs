@@ -2110,6 +2110,12 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
             let window = storage_window.clone();
             let codec = _storage_working.clone();
             tokio::task::spawn_blocking(move || {
+                #[cfg(test)]
+                let _verifier_done = native_tests::verifier_done(&path);
+                // Move the captures into locals that drop before the marker on unwind.
+                #[cfg(test)]
+                let (held, path, id, selected, window, codec) =
+                    (held, path, id, selected, window, codec);
                 // This worker may outlive its async caller and all storage
                 // clients. Retain the original codec ledger until hydration ends.
                 let _codec = codec;
@@ -2356,6 +2362,215 @@ fn read_pointer(root: &ConfinedDir) -> Result<Option<String>, ()> {
 #[cfg(test)]
 mod native_tests {
     use super::*;
+    use std::io::Write;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::time::Duration;
+    use tokio::sync::oneshot;
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub(super) enum VerifierExit {
+        Finished,
+        Unwound,
+    }
+
+    pub(super) struct VerifierDone(Option<oneshot::Sender<VerifierExit>>);
+
+    impl Drop for VerifierDone {
+        fn drop(&mut self) {
+            let exit = if std::thread::panicking() {
+                VerifierExit::Unwound
+            } else {
+                VerifierExit::Finished
+            };
+            let _ = self.0.take().unwrap().send(exit);
+        }
+    }
+
+    type ReportRetention = Box<dyn Fn(&Path) -> std::io::Result<()>>;
+
+    // The constructor arms exactly one verifier. Only a signal from that
+    // worker authorizes normal TempDir cleanup.
+    struct VerifierFixture {
+        root: Option<tempfile::TempDir>,
+        completion: oneshot::Receiver<VerifierExit>,
+        confirmed: bool,
+        report_retention: ReportRetention,
+    }
+
+    impl VerifierFixture {
+        fn new() -> (Self, oneshot::Sender<VerifierExit>) {
+            Self::with_report(|path| {
+                writeln!(
+                    std::io::stderr().lock(),
+                    "cleanup unresolved: verifier fixture retained at {path:?}"
+                )
+            })
+        }
+
+        fn with_report(
+            report_retention: impl Fn(&Path) -> std::io::Result<()> + 'static,
+        ) -> (Self, oneshot::Sender<VerifierExit>) {
+            let (finished, completion) = oneshot::channel();
+            (
+                Self {
+                    root: Some(tempfile::tempdir().unwrap()),
+                    completion,
+                    confirmed: false,
+                    report_retention: Box::new(report_retention),
+                },
+                finished,
+            )
+        }
+
+        fn path(&self) -> &Path {
+            self.root.as_ref().unwrap().path()
+        }
+
+        async fn confirm(&mut self, bound: Duration) -> Option<VerifierExit> {
+            let exit = tokio::time::timeout(bound, &mut self.completion)
+                .await
+                .ok()?
+                .ok()?;
+            self.confirmed = true;
+            Some(exit)
+        }
+    }
+
+    impl Drop for VerifierFixture {
+        fn drop(&mut self) {
+            if !self.confirmed {
+                let kept = self.root.take().unwrap().keep();
+                if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
+                    let _ = (self.report_retention)(&kept);
+                })) {
+                    // Even a panic payload's destructor must not interrupt unwind.
+                    std::mem::forget(payload);
+                }
+            }
+        }
+    }
+
+    type VerifierRegistration = (PathBuf, oneshot::Sender<VerifierExit>);
+    static VERIFIER_DONE: std::sync::Mutex<Option<VerifierRegistration>> =
+        std::sync::Mutex::new(None);
+
+    pub(super) fn verifier_done(destination: &Path) -> Option<VerifierDone> {
+        let mut slot = VERIFIER_DONE.lock().unwrap();
+        if slot.as_ref().is_some_and(|(path, _)| path == destination) {
+            return slot.take().map(|(_, sender)| VerifierDone(Some(sender)));
+        }
+        None
+    }
+
+    #[tokio::test]
+    async fn verifier_fixture_waits_for_delayed_completion_after_codec_release() {
+        let (mut fixture, finished) = VerifierFixture::new();
+        let path = fixture.path().to_path_buf();
+        let probe = path.join("probe");
+        std::fs::write(&probe, b"synthetic").unwrap();
+        let codec = Arc::new(());
+        let weak_codec = Arc::downgrade(&codec);
+        let (released_codec, codec_released) = oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let worker = tokio::task::spawn_blocking(move || {
+            let _done = VerifierDone(Some(finished));
+            drop(codec);
+            released_codec.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(10)).unwrap();
+            std::fs::read(probe).unwrap()
+        });
+
+        tokio::time::timeout(Duration::from_secs(10), codec_released)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(weak_codec.upgrade().is_none());
+        {
+            let mut completion = std::pin::pin!(fixture.confirm(Duration::from_secs(10)));
+            std::future::poll_fn(|cx| {
+                assert!(completion.as_mut().poll(cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            release.send(()).unwrap();
+            assert_eq!(completion.await, Some(VerifierExit::Finished));
+        }
+        assert_eq!(worker.await.unwrap(), b"synthetic");
+        drop(fixture);
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn verifier_fixture_is_retained_after_completion_timeout() {
+        let (mut fixture, finished) = VerifierFixture::new();
+        let path = fixture.path().to_path_buf();
+        let probe = path.join("probe");
+        std::fs::write(&probe, b"synthetic").unwrap();
+        let (release, wait) = std::sync::mpsc::channel();
+        let worker = tokio::task::spawn_blocking(move || {
+            let _done = VerifierDone(Some(finished));
+            wait.recv_timeout(Duration::from_secs(10)).unwrap();
+            std::fs::read(probe).unwrap()
+        });
+
+        assert_eq!(fixture.confirm(Duration::ZERO).await, None);
+        drop(fixture);
+        release.send(()).unwrap();
+        assert_eq!(worker.await.unwrap(), b"synthetic");
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn verifier_fixture_is_retained_when_the_worker_never_claims_the_signal() {
+        let (mut fixture, unclaimed) = VerifierFixture::new();
+        let path = fixture.path().to_path_buf();
+        drop(unclaimed);
+        assert_eq!(fixture.confirm(Duration::from_secs(10)).await, None);
+        drop(fixture);
+        assert!(path.is_dir());
+        std::fs::remove_dir(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn verifier_fixture_observes_worker_unwind_before_cleanup() {
+        let (mut fixture, finished) = VerifierFixture::new();
+        let path = fixture.path().to_path_buf();
+        let worker = tokio::task::spawn_blocking(move || {
+            let _done = VerifierDone(Some(finished));
+            panic!("synthetic verifier failure");
+        });
+        assert_eq!(
+            fixture.confirm(Duration::from_secs(10)).await,
+            Some(VerifierExit::Unwound)
+        );
+        assert!(worker.await.unwrap_err().is_panic());
+        drop(fixture);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn verifier_fixture_retains_root_and_original_panic_when_reporting_fails() {
+        for panic_in_report in [false, true] {
+            let reported = std::rc::Rc::new(std::cell::Cell::new(false));
+            let report_observed = reported.clone();
+            let (fixture, _unconfirmed) = VerifierFixture::with_report(move |_| {
+                report_observed.set(true);
+                assert!(!panic_in_report, "synthetic reporter panic");
+                Err(std::io::Error::other("synthetic reporter failure"))
+            });
+            let path = fixture.path().to_path_buf();
+            let panic = catch_unwind(AssertUnwindSafe(move || {
+                let _fixture = fixture;
+                panic!("original assertion");
+            }))
+            .unwrap_err();
+            assert_eq!(panic.downcast_ref::<&str>(), Some(&"original assertion"));
+            assert!(reported.get());
+            assert!(path.is_dir());
+            std::fs::remove_dir(path).unwrap();
+        }
+    }
+
     type CodecWeak = std::sync::Weak<orch_infra::import::memory::Reservation>;
     type CodecObserver = (std::path::PathBuf, tokio::sync::oneshot::Sender<CodecWeak>);
     static CODEC_OBSERVER: std::sync::Mutex<Option<CodecObserver>> = std::sync::Mutex::new(None);
@@ -2375,7 +2590,7 @@ mod native_tests {
 
     #[tokio::test]
     async fn abandoned_terminal_worker_keeps_the_original_codec_custody() {
-        let root = tempfile::tempdir().unwrap();
+        let (mut root, finished) = VerifierFixture::new();
         let source = root.path().join("source");
         std::fs::create_dir_all(source.join(".orchestry/templates")).unwrap();
         std::fs::write(source.join(".orchestry/templates/probe.md"), "small").unwrap();
@@ -2389,8 +2604,10 @@ mod native_tests {
             entered,
             release: wait,
         });
+        *VERIFIER_DONE.lock().unwrap() = Some((destination.clone(), finished));
         let (send_codec, codec) = tokio::sync::oneshot::channel();
         *CODEC_OBSERVER.lock().unwrap() = Some((destination.clone(), send_codec));
+        let cancel = Arc::new(AtomicBool::new(false));
         let importing = tokio::spawn(execute(
             ImportRequest {
                 source: source.clone(),
@@ -2404,7 +2621,7 @@ mod native_tests {
                 assume_stopped: vec![],
                 memory_limit: None,
             },
-            Arc::new(AtomicBool::new(false)),
+            cancel.clone(),
         ));
         let codec = tokio::time::timeout(std::time::Duration::from_secs(10), codec)
             .await
@@ -2414,6 +2631,7 @@ mod native_tests {
             .await
             .unwrap()
             .unwrap();
+        cancel.store(true, Ordering::Relaxed);
         importing.abort();
         assert!(matches!(importing.await, Err(error) if error.is_cancelled()));
         // Allow the ordinary storage workers to drain, leaving the actual
@@ -2432,6 +2650,11 @@ mod native_tests {
             "codec released while abandoned terminal worker can still hydrate"
         );
         assert!(!source.join(".orch-project").exists());
+        assert_eq!(
+            root.confirm(Duration::from_secs(10)).await,
+            Some(VerifierExit::Finished),
+            "verifier did not confirm normal completion"
+        );
     }
 
     struct CompletionPause {
