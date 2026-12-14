@@ -2,6 +2,9 @@
 //! held. A selection grants no write authority: its owner must evaluate R36 in
 //! a fresh fenced transaction before acknowledging it. Dropping it does nothing.
 use super::*;
+#[cfg(test)]
+#[path = "checked/recovery_tests.rs"]
+mod recovery_tests;
 mod v3;
 use orch_domain::{AdapterErrorKind, ApprovalPolicy, TaskStatus, TokenUsage};
 pub use v3::{
@@ -327,6 +330,22 @@ impl From<std::fs::Metadata> for FileStamp {
     }
 }
 
+/// Bytes per read while an oversized record is hashed. Each read is one
+/// [`Step::Digest`], the unit at which tests pause or fault recovery.
+const DIGEST_CHUNK_BYTES: usize = 64 * 1024;
+
+/// A record over the ceiling: opened and prefix-checked, tail not yet read.
+struct Oversized {
+    name: String,
+    file: File,
+    prefix: Vec<u8>,
+    stamp: FileStamp,
+}
+enum Loaded {
+    Ready(SelectedFinish),
+    Oversized(Oversized),
+}
+
 #[derive(Deserialize)]
 struct Version {
     #[serde(rename = "version")]
@@ -524,8 +543,8 @@ impl FinishSpool {
         let _guard = self.lock_mutation()?;
         self.verify_error(finish)?;
         let name = finish_file_name(&finish.project, &finish.run);
-        match self.load_selected(&name) {
-            Ok(existing)
+        match self.load_prefix(&name) {
+            Ok(Loaded::Ready(existing))
                 if existing.byte_len == bytes.len() as u64
                     && existing.content_hash == BlobHash::of(&bytes).to_string() =>
             {
@@ -536,6 +555,7 @@ impl FinishSpool {
                 self.temporary.sync()?;
                 return Ok(());
             }
+            // An oversized file cannot equal an encoded record.
             Ok(_) => return Err(SpoolError::Conflict),
             Err(SpoolError::Confined(e)) if absent(&e) => {}
             // No invalid, unsupported or incomplete existing file is replaceable.
@@ -576,20 +596,25 @@ impl FinishSpool {
     /// Select at most one owned, bounded record and release serialization before
     /// returning. Verify full error bytes without buffering them into selection.
     pub fn select(&self) -> Result<CheckedFinish, SpoolError> {
-        let _guard = self.serial.lock().map_err(|_| SpoolError::Unavailable)?;
+        let guard = self.serial.lock().map_err(|_| SpoolError::Unavailable)?;
         let mut checked = CheckedFinish {
             selected: None,
             unrecognized: Vec::new(),
         };
+        let mut loaded = None;
         for name in self.finish.list()? {
             if let Some(name) = name.to_str().filter(|n| n.parse::<BlobHash>().is_ok()) {
-                if checked.selected.is_none() {
-                    checked.selected = Some(self.load_selected(name)?);
+                if loaded.is_none() {
+                    loaded = Some(self.load_prefix(name)?);
                 }
             } else {
                 checked.unrecognized.push(name);
             }
         }
+        // An oversized record's digest reads its whole tail. Do that without
+        // the serialization lock so unrelated persists are never behind it.
+        drop(guard);
+        checked.selected = loaded.map(|l| self.complete(l)).transpose()?;
         Ok(checked)
     }
 
@@ -634,23 +659,29 @@ impl FinishSpool {
             next.changed |= current.as_ref().ok() != Some(stamp);
         }
         let pending = inventory.len();
-        let entry = if let Some((name, _)) = original.get(next.position) {
+        let loaded = if let Some((name, _)) = original.get(next.position) {
             // Inventoried names are recognized UTF-8, never caller paths.
-            let selected = self.load_selected(name.to_str().ok_or(SpoolError::Unavailable)?);
-            let facts = selected.as_ref().ok().and_then(|s| match s.finish() {
-                StoredFinish::V2(f) => Some(f.as_ref()),
-                StoredFinish::V3(f) => Some(&f.facts),
-                _ => None,
+            let loaded = self.load_prefix(name.to_str().ok_or(SpoolError::Unavailable)?);
+            let facts = loaded.as_ref().ok().and_then(|l| match l {
+                Loaded::Ready(s) => match s.finish() {
+                    StoredFinish::V2(f) => Some(f.as_ref()),
+                    StoredFinish::V3(f) => Some(&f.facts),
+                    _ => None,
+                },
+                Loaded::Oversized(_) => None,
             });
             if let Some(blob) = facts.and_then(|f| f.error.as_ref()) {
                 let stamp = FileStamp::from(self.open_error(blob)?.metadata()?);
                 next.blobs.push((blob.clone(), stamp));
             }
             next.position += 1;
-            Some(selected)
+            Some(loaded)
         } else {
             None
         };
+        // The cursor is final; hash an oversized record's tail unlocked.
+        drop(guard);
+        let entry = loaded.map(|loaded| loaded.and_then(|l| self.complete(l)));
         Ok(TraversalStep {
             unexamined: inventory
                 .iter()
@@ -694,8 +725,8 @@ impl FinishSpool {
     ) -> Result<Option<SelectedFinish>, SpoolError> {
         let _guard = self.serial.lock().map_err(|_| SpoolError::Unavailable)?;
         let name = finish_file_name(&expected.project, &expected.run);
-        let selected = match self.load_selected(&name) {
-            Ok(selected) => selected,
+        let loaded = match self.load_prefix(&name) {
+            Ok(loaded) => loaded,
             Err(SpoolError::Confined(e)) if absent(&e) => {
                 // A committed finish need not fit the spool envelope. Only the
                 // confined lookup and durability barrier can prove its absence.
@@ -706,12 +737,16 @@ impl FinishSpool {
             Err(e) => return Err(e),
         };
         let bytes = encode()?;
-        if selected.byte_len == bytes.len() as u64
-            && selected.content_hash == BlobHash::of(&bytes).to_string()
-        {
-            Ok(Some(selected))
-        } else {
-            Err(SpoolError::Conflict)
+        // An encoded record never exceeds the ceiling, so an oversized file is
+        // a conflict without reading its tail.
+        match loaded {
+            Loaded::Ready(selected)
+                if selected.byte_len == bytes.len() as u64
+                    && selected.content_hash == BlobHash::of(&bytes).to_string() =>
+            {
+                Ok(Some(selected))
+            }
+            _ => Err(SpoolError::Conflict),
         }
     }
 
@@ -719,15 +754,42 @@ impl FinishSpool {
     /// Replacements, including damage, conflict; a missing file is idempotent.
     /// Blobs stay pinned. This never invokes a callback or a database operation.
     pub fn acknowledge(&self, selected: &SelectedFinish) -> Result<(), SpoolError> {
-        let _guard = self.lock_mutation()?;
-        match self.load_selected(&selected.name) {
-            Ok(current)
+        let guard = self.lock_mutation()?;
+        match self.load_prefix(&selected.name) {
+            Ok(Loaded::Ready(current))
                 if current.byte_len == selected.byte_len
                     && current.content_hash == selected.content_hash =>
             {
                 self.remove(&selected.name)
             }
-            Ok(_) => Err(SpoolError::Conflict),
+            Ok(Loaded::Ready(_)) => Err(SpoolError::Conflict),
+            Ok(Loaded::Oversized(big)) => {
+                if big.stamp.bytes != selected.byte_len {
+                    return Err(SpoolError::Conflict);
+                }
+                // Check the complete content without the lock, then retire only
+                // the exact file that was checked: any change meanwhile (or a
+                // replacement under the name) is a conflict and keeps it.
+                drop(guard);
+                let digested = self.digest_oversized(big);
+                let _guard = self.lock_mutation()?;
+                let open = self.finish.open_file(&selected.name, FileAccess::Untrusted);
+                if matches!(&open, Err(e) if absent(e)) {
+                    // Another acknowledgement retired it while this one read.
+                    return self.sync_removal();
+                }
+                let (current, stamp) = digested?;
+                match open {
+                    Ok(file)
+                        if current.content_hash == selected.content_hash
+                            && FileStamp::from(file.metadata()?) == stamp =>
+                    {
+                        self.remove(&selected.name)
+                    }
+                    Ok(_) => Err(SpoolError::Conflict),
+                    Err(e) => Err(e.into()),
+                }
+            }
             Err(SpoolError::Confined(e)) if absent(&e) => self
                 .hooks
                 .run(Step::SyncRemoval, &mut || Ok(self.finish.sync()?)),
@@ -735,8 +797,13 @@ impl FinishSpool {
         }
     }
 
-    fn load_selected(&self, name: &str) -> Result<SelectedFinish, SpoolError> {
+    /// Read at most the bounded prefix. An oversized record is returned open,
+    /// unhashed: `complete` or `digest_oversized` finishes it, so the caller
+    /// chooses whether the lock is held (it must not be) for the long read.
+    fn load_prefix(&self, name: &str) -> Result<Loaded, SpoolError> {
         let mut file = self.finish.open_file(name, FileAccess::Untrusted)?;
+        // Before the first byte, so a later change shows in the final check.
+        let stamp = FileStamp::from(file.metadata()?);
         let mut bytes = Vec::new();
         (&mut file)
             .take(MAX_FINISH_BYTES as u64 + 1)
@@ -745,17 +812,12 @@ impl FinishSpool {
         // bytes, so acknowledgement still checks its complete content.
         if bytes.len() > MAX_FINISH_BYTES {
             oversized_version_for(&bytes, 3)?;
-            let mut hash = HashWriter(Sha256::new());
-            hash.write_all(&bytes)?;
-            let rest = io::copy(&mut file, &mut hash)?;
-            return Ok(SelectedFinish {
+            return Ok(Loaded::Oversized(Oversized {
                 name: name.to_owned(),
-                content_hash: format!("{:x}", hash.0.finalize()),
-                byte_len: (bytes.len() as u64)
-                    .checked_add(rest)
-                    .ok_or(SpoolError::TooLarge)?,
-                finish: StoredFinish::Damaged,
-            });
+                file,
+                prefix: bytes,
+                stamp,
+            }));
         }
         let finish = match version(&bytes)? {
             Some(1) => match serde_json::from_slice::<Envelope>(&bytes) {
@@ -794,12 +856,69 @@ impl FinishSpool {
             Some(_) => return Err(SpoolError::UnsupportedVersion),
             None => StoredFinish::Damaged,
         };
-        Ok(SelectedFinish {
+        Ok(Loaded::Ready(SelectedFinish {
             name: name.to_owned(),
             content_hash: BlobHash::of(&bytes).to_string(),
             byte_len: bytes.len() as u64,
             finish,
-        })
+        }))
+    }
+
+    fn sync_removal(&self) -> Result<(), SpoolError> {
+        self.hooks
+            .run(Step::SyncRemoval, &mut || Ok(self.finish.sync()?))
+    }
+
+    fn complete(&self, loaded: Loaded) -> Result<SelectedFinish, SpoolError> {
+        match loaded {
+            Loaded::Ready(selected) => Ok(selected),
+            Loaded::Oversized(big) => Ok(self.digest_oversized(big)?.0),
+        }
+    }
+
+    /// Hash an oversized record in bounded reads. Takes no lock and must not be
+    /// called with one held. Fail closed if the file changed while it was read:
+    /// a digest of torn content never becomes a capability.
+    fn digest_oversized(&self, big: Oversized) -> Result<(SelectedFinish, FileStamp), SpoolError> {
+        let Oversized {
+            name,
+            mut file,
+            prefix,
+            stamp,
+        } = big;
+        let mut hash = Sha256::new();
+        hash.update(&prefix);
+        let mut total = prefix.len() as u64;
+        let mut chunk = vec![0u8; DIGEST_CHUNK_BYTES];
+        loop {
+            let mut read = 0;
+            self.hooks.run(Step::Digest, &mut || {
+                read = loop {
+                    match file.read(&mut chunk) {
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                        result => break result?,
+                    }
+                };
+                Ok(())
+            })?;
+            if read == 0 {
+                break;
+            }
+            hash.update(&chunk[..read]);
+            total = total.checked_add(read as u64).ok_or(SpoolError::TooLarge)?;
+        }
+        if total != stamp.bytes || FileStamp::from(file.metadata()?) != stamp {
+            return Err(SpoolError::Conflict);
+        }
+        Ok((
+            SelectedFinish {
+                name,
+                content_hash: format!("{:x}", hash.finalize()),
+                byte_len: total,
+                finish: StoredFinish::Damaged,
+            },
+            stamp,
+        ))
     }
 }
 
@@ -848,7 +967,7 @@ fn verify_text(file: &mut File, blob: &ErrorBlob) -> Result<(), SpoolError> {
 mod tests {
     use super::*;
 
-    fn fixture() -> (tempfile::TempDir, ConfinedDir, FinishSpool) {
+    pub(super) fn fixture() -> (tempfile::TempDir, ConfinedDir, FinishSpool) {
         let temp = tempfile::tempdir().unwrap();
         orch_core::test_support::assert_hermetic(temp.path());
         let root = ConfinedDir::open(temp.path()).unwrap();
@@ -860,7 +979,7 @@ mod tests {
         let spool = FinishSpool::open(&root).unwrap();
         (temp, root, spool)
     }
-    fn record() -> FinishRecordV2 {
+    pub(super) fn record() -> FinishRecordV2 {
         FinishRecordV2 {
             project: "project".into(),
             run: "run".into(),
@@ -902,10 +1021,10 @@ mod tests {
             },
         }
     }
-    fn selected(spool: &FinishSpool) -> SelectedFinish {
+    pub(super) fn selected(spool: &FinishSpool) -> SelectedFinish {
         spool.select().unwrap().selected.unwrap()
     }
-    fn path(temp: &tempfile::TempDir, f: &FinishRecordV2) -> std::path::PathBuf {
+    pub(super) fn path(temp: &tempfile::TempDir, f: &FinishRecordV2) -> std::path::PathBuf {
         temp.path()
             .join("spool/finish")
             .join(finish_file_name(&f.project, &f.run))
