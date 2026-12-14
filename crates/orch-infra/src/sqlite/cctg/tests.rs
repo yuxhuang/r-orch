@@ -1539,6 +1539,60 @@ fn a_failed_step_leaves_the_old_row_and_references_readable_even_when_caught() {
 }
 
 #[test]
+fn a_caught_cleanup_unwind_refuses_later_work_on_the_unit_while_its_transaction_is_still_active() {
+    let (_temp, data) = crate::sqlite::test_data();
+    let disk = DiskBlobStore::open(data.root()).unwrap();
+    let mut conn = conn();
+    let tx = conn.transaction().unwrap();
+    let who = owner();
+    let mut db = sql(&tx, &disk, &who);
+    db.create(cfg("kept", "x")).unwrap();
+    // The operation releases its own savepoint and then fails, so the cleanup
+    // `ROLLBACK TO cctg_entity` has nothing to roll back to. That error leaves
+    // the outer transaction open: only the unit's own latch can refuse now.
+    let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        db.atomic(|inner| {
+            inner.tx().execute_batch("RELEASE cctg_entity")?;
+            Err::<(), _>(NativeError::Encoding)
+        })
+    }))
+    .unwrap_err();
+    let unwind = unwind
+        .downcast::<crate::sqlite::writer::contain::CleanupUnwind>()
+        .expect("typed cleanup unwind");
+    assert!(matches!(
+        unwind.error(),
+        crate::sqlite::SqliteError::OperationRollback {
+            operation,
+            rollback: rusqlite::Error::SqliteFailure(..),
+        } if matches!(**operation, crate::sqlite::SqliteError::Unrepresentable(_))
+    ));
+    // The refusal below is not the autocommit refusal of a transaction that ended.
+    assert!(!tx.is_autocommit());
+    // A second, otherwise valid operation on the same unit is refused whole.
+    assert!(matches!(
+        db.create(cfg("after", "x")),
+        Err(NativeError::Aborted)
+    ));
+    assert!(matches!(
+        db.get(Family::Config, "kept"),
+        Err(NativeError::Aborted)
+    ));
+    assert!(matches!(db.ensure_committable(), Err(NativeError::Aborted)));
+    // Nothing the refused call named was written, and the earlier work is
+    // still in the open transaction rather than lost to an ended one.
+    assert!(!tx.is_autocommit());
+    assert_eq!(
+        one::<i64>(&tx, "SELECT count(*) FROM project_config WHERE key='after'"),
+        0
+    );
+    assert_eq!(
+        one::<i64>(&tx, "SELECT count(*) FROM project_config WHERE key='kept'"),
+        1
+    );
+}
+
+#[test]
 fn snapshot_and_unit_of_work_hydrate_one_state() {
     let (temp, data) = crate::sqlite::test_data();
     let disk = DiskBlobStore::open(data.root()).unwrap();
