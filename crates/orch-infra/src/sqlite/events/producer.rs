@@ -571,6 +571,18 @@ impl EventProducer {
         (queue.pending.len(), queue.events, queue.bytes)
     }
 
+    /// Observe the charge from an inline receipt waker, which may run under
+    /// the queue lock if a regression moves the send.
+    #[cfg(test)]
+    pub(super) fn try_retained(&self) -> Option<(usize, usize, usize)> {
+        let queue = match self.shared.queue.try_lock() {
+            Ok(queue) => queue,
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        Some((queue.pending.len(), queue.events, queue.bytes))
+    }
+
     fn stop(&self) {
         let mut queue = self.shared.queue();
         queue
