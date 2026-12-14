@@ -304,3 +304,89 @@ fn an_armed_fence_never_outlives_its_request() {
     assert_eq!(episode.snapshot().0, WriteOutcome::Committed);
     assert!(!failed.refused() && !unwound.refused());
 }
+
+/// Whether this thread's fence slot holds an armed fence. The writer thread's
+/// slot is the only state `FenceScope` manages, so this reads it directly
+/// rather than inferring it from a later request's behaviour: a later request
+/// clears the slot on entry and would mask a missing clear on exit.
+fn slot_armed() -> bool {
+    COMMIT_FENCE.with(|slot| slot.borrow().is_some())
+}
+
+#[test]
+fn a_callback_that_unwinds_after_arming_leaves_the_slot_clear_before_any_new_request() {
+    let (_root, data) = test_data();
+    let mut connection = connection_with_table(&data);
+    let gate = Gate::install(&mut connection).unwrap();
+    let state = FailureState::new();
+    let episode = Episode::new(state.clone(), None);
+    let fence = Fence::new(false);
+    let armed_before = slot_armed();
+    let armed_in_callback = Cell::new(false);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = execute_episode(
+            &mut connection,
+            &gate,
+            &state,
+            &episode,
+            &Instant::now,
+            &|_| {},
+            |tx| -> Result<()> {
+                tx.execute("INSERT INTO fenced VALUES(1)", [])?;
+                fence.arm();
+                armed_in_callback.set(slot_armed());
+                panic!("callback unwinds after arming");
+            },
+        );
+    }));
+    // Observed on this same thread straight after the unwind: no request has
+    // started since, so only the scope's exit can have cleared the slot.
+    let armed_after = slot_armed();
+    assert!(!armed_before, "the slot started empty");
+    assert!(armed_in_callback.get(), "the callback armed the slot");
+    let payload = result.expect_err("the callback's panic reaches the caller");
+    assert_eq!(
+        payload.downcast_ref::<&str>(),
+        Some(&"callback unwinds after arming"),
+        "the unwind came from the callback"
+    );
+    assert!(!armed_after, "an unwound request left its fence armed");
+}
+
+#[test]
+fn a_stale_fence_seeded_before_a_request_is_cleared_inside_its_callback() {
+    let (_root, data) = test_data();
+    let mut connection = connection_with_table(&data);
+    let gate = Gate::install(&mut connection).unwrap();
+    let state = FailureState::new();
+    let episode = Episode::new(state.clone(), None);
+    // A fence left by an earlier request, latch set: were it still armed at
+    // COMMIT it would refuse the request below.
+    let stale = Fence::new(true);
+    stale.arm();
+    let armed_before = slot_armed();
+    let armed_in_callback = Cell::new(true);
+    let result = execute_episode(
+        &mut connection,
+        &gate,
+        &state,
+        &episode,
+        &Instant::now,
+        &|_| {},
+        |tx| {
+            // The first thing the callback sees, before its own work and before
+            // the request's exit could clear anything.
+            armed_in_callback.set(slot_armed());
+            tx.execute("INSERT INTO fenced VALUES(1)", [])?;
+            Ok(())
+        },
+    );
+    assert!(armed_before, "the stale fence was armed before entry");
+    assert!(
+        !armed_in_callback.get(),
+        "a stale fence was still armed when the callback ran"
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert!(!stale.refused(), "the stale fence never reached COMMIT");
+    assert_eq!(rows(&connection), 1);
+}
