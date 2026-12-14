@@ -1,7 +1,7 @@
 //! Synthetic public-port bounded diagnostic recovery; no production caller.
 use orch_core::store::retries::stream::*;
 use orch_core::store::retries::{Retry, RetryCursor};
-use orch_core::store::{Caller, Lane, Principal, ReadSnapshot, Storage, StorageExt};
+use orch_core::store::{Caller, Lane, Principal, ReadSnapshot, Storage, StorageExt, StoreError};
 use orch_infra::{
     blob::{BlobHash, DiskBlobStore, MAX_BLOB_BYTES},
     data_dir::{DataDir, Holder, LockKind, confined::ConfinedDir},
@@ -847,10 +847,35 @@ struct LargeInlineSeen {
     bytes: u64,
     admission: Option<RetryStreamAdmission>,
 }
+// What an attempt's sink injects from the first `write` of the row after the
+// `rows_before` completed ones, so the failed page already holds provisional
+// payload from earlier rows when the failure arrives.
+#[derive(Clone, Copy, Debug)]
+enum Fault {
+    Resource,
+    Backend,
+    Corrupt,
+    // Not returned by the sink: it cancels the caller's token and the adapter
+    // must observe that on its own.
+    Cancel,
+}
+#[derive(Clone, Copy, Debug)]
+struct Injection {
+    fault: Fault,
+    rows_before: usize,
+}
+impl Injection {
+    const RESOURCE: Self = Self {
+        fault: Fault::Resource,
+        rows_before: 0,
+    };
+}
+const BACKEND_DETAIL: &str = "synthetic backend detail";
 struct LargeInlineSink {
     first: usize,
     seen: Arc<Mutex<LargeInlineSeen>>,
-    refuse: bool,
+    refuse: Option<Injection>,
+    cancel: CancellationToken,
 }
 impl RetryTextSink for LargeInlineSink {
     fn begin(&mut self, row: RetryTextRow<'_>, admission: &RetryStreamAdmission) -> Result<()> {
@@ -879,10 +904,20 @@ impl RetryTextSink for LargeInlineSink {
         seen.row_bytes += bytes.len();
         seen.bytes += bytes.len() as u64;
         assert!(admission.used_bytes() <= 64 * 1024 * 1024);
-        if self.refuse {
-            return Err(RetryStreamError::Resource);
+        match self.refuse {
+            Some(injection) if seen.rows > injection.rows_before => match injection.fault {
+                Fault::Resource => Err(RetryStreamError::Resource),
+                Fault::Backend => Err(RetryStreamError::Store(StoreError::Backend(
+                    orch_core::Error::other(BACKEND_DETAIL),
+                ))),
+                Fault::Corrupt => Err(RetryStreamError::Corrupt),
+                Fault::Cancel => {
+                    self.cancel.cancel();
+                    Ok(())
+                }
+            },
+            _ => Ok(()),
         }
-        Ok(())
     }
 }
 
@@ -892,18 +927,32 @@ struct RecoveryTrace {
     discarded_bytes: u64,
 }
 // Resource alone reduces the limit; the snapshot and committed cursor never
-// change on failure. Every attempt owns fresh provisional state.
+// change on failure. Every attempt owns fresh provisional state. Any other
+// error is final: it is returned as received after one call at the original
+// cursor and limit, and the failed page is discarded unpublished.
 async fn recover_inline_page(
     snapshot: &dyn ReadSnapshot,
     after: Option<&RetryCursor>,
     first: usize,
     mut limit: usize,
     mut refused_attempts: usize,
+    injection: Injection,
     trace: &mut RecoveryTrace,
 ) -> Result<RetryTextPage> {
+    // Halving from `limit` reaches 1 in `ilog2 + 1` attempts. A broken terminal
+    // rule, or any retry beyond that, fails here instead of looping to a timeout.
+    let max_attempts = limit.max(1).ilog2() as usize + 1;
+    let mut attempts = 0;
     loop {
+        attempts += 1;
+        assert!(
+            attempts <= max_attempts,
+            "attempt {attempts} exceeds the {max_attempts} attempts that halve to limit 1: {:?}",
+            trace.limits
+        );
         trace.limits.push(limit);
         let seen = Arc::new(Mutex::new(LargeInlineSeen::default()));
+        let cancel = CancellationToken::new();
         let result = snapshot
             .read_retry_text(
                 after,
@@ -911,9 +960,10 @@ async fn recover_inline_page(
                 Box::new(LargeInlineSink {
                     first,
                     seen: seen.clone(),
-                    refuse: refused_attempts > 0,
+                    refuse: (refused_attempts > 0).then_some(injection),
+                    cancel: cancel.clone(),
                 }),
-                CancellationToken::new(),
+                cancel,
             )
             .await;
         refused_attempts = refused_attempts.saturating_sub(1);
@@ -935,7 +985,10 @@ async fn recover_inline_page(
                 }
                 limit = (limit / 2).max(1);
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                trace.discarded_bytes += provisional.bytes;
+                return Err(error);
+            }
         }
         // No provisional counters or payload survive into the next attempt.
     }
@@ -976,6 +1029,7 @@ async fn all_adapters_limit_1000_large_inline_bounded_resource_recovery() {
                 accepted,
                 limit,
                 0,
+                Injection::RESOURCE,
                 &mut trace,
             )
             .await
@@ -1025,9 +1079,17 @@ async fn all_adapters_resource_recovery_discards_provisional_page_and_stops_at_o
             due_at: 0,
         };
         let mut trace = RecoveryTrace::default();
-        let page = recover_inline_page(snapshot.as_ref(), Some(&cursor), 1, 8, 1, &mut trace)
-            .await
-            .unwrap();
+        let page = recover_inline_page(
+            snapshot.as_ref(),
+            Some(&cursor),
+            1,
+            8,
+            1,
+            Injection::RESOURCE,
+            &mut trace,
+        )
+        .await
+        .unwrap();
         assert_eq!(trace.limits, [8, 4]);
         assert!(trace.discarded_bytes > 0);
         assert_eq!((page.rows, page.bytes), (4, 4 * 65_536));
@@ -1046,6 +1108,7 @@ async fn all_adapters_resource_recovery_discards_provisional_page_and_stops_at_o
                 1,
                 1000,
                 usize::MAX,
+                Injection::RESOURCE,
                 &mut terminal,
             )
             .await,
@@ -1055,9 +1118,17 @@ async fn all_adapters_resource_recovery_discards_provisional_page_and_stops_at_o
         assert!(terminal.discarded_bytes > 0);
         // The failed page did not advance the cursor or poison the snapshot.
         let mut recovered = RecoveryTrace::default();
-        let page = recover_inline_page(snapshot.as_ref(), Some(&cursor), 1, 1, 0, &mut recovered)
-            .await
-            .unwrap();
+        let page = recover_inline_page(
+            snapshot.as_ref(),
+            Some(&cursor),
+            1,
+            1,
+            0,
+            Injection::RESOURCE,
+            &mut recovered,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             page.next,
             Some(RetryCursor {
@@ -1066,6 +1137,170 @@ async fn all_adapters_resource_recovery_discards_provisional_page_and_stops_at_o
             })
         );
         assert_eq!((page.rows, page.bytes), (1, 65_536));
+        drop(snapshot);
+        rig.close().await;
+    }
+}
+
+fn assert_final_error_unchanged(error: &RetryStreamError, fault: Fault, label: &str) {
+    match fault {
+        Fault::Backend => {
+            assert!(
+                matches!(
+                    error,
+                    RetryStreamError::Store(StoreError::Backend(inner))
+                        if inner.to_string() == BACKEND_DETAIL
+                ),
+                "{label}: {error:?}"
+            );
+            assert_eq!(error.to_string(), BACKEND_DETAIL, "{label}");
+        }
+        Fault::Corrupt => {
+            assert!(
+                matches!(error, RetryStreamError::Corrupt),
+                "{label}: {error:?}"
+            );
+            assert_eq!(error.to_string(), "stored retry text is corrupt", "{label}");
+        }
+        Fault::Cancel => {
+            assert!(
+                matches!(error, RetryStreamError::Cancelled),
+                "{label}: {error:?}"
+            );
+            assert_eq!(error.to_string(), "retry text read cancelled", "{label}");
+        }
+        Fault::Resource => unreachable!("Resource is the only recoverable error"),
+    }
+}
+
+#[tokio::test]
+async fn all_adapters_non_resource_failure_after_provisional_rows_is_final_without_retry() {
+    for kind in ["memory", "backed", "file", "sqlite"] {
+        let rig = Fixture::new(kind);
+        put_large_inline(&rig, 9).await;
+        let snapshot = rig.snapshot().await;
+        let cursor = RetryCursor {
+            task: "inline-0000".into(),
+            due_at: 0,
+        };
+        // (limit, rows accepted before the failure): a multi-row page that fails
+        // in its second row, and the terminal limit that fails in its only row.
+        for (limit, rows_before) in [(8, 1), (1, 0)] {
+            for fault in [Fault::Backend, Fault::Corrupt, Fault::Cancel] {
+                let label = format!("{kind} limit {limit} {fault:?}");
+                let mut trace = RecoveryTrace::default();
+                // One refused attempt: a retry of any kind would then succeed, so
+                // the failure to stop shows as a returned page, not a hang.
+                let error = recover_inline_page(
+                    snapshot.as_ref(),
+                    Some(&cursor),
+                    1,
+                    limit,
+                    1,
+                    Injection { fault, rows_before },
+                    &mut trace,
+                )
+                .await
+                .expect_err(&label);
+                assert_final_error_unchanged(&error, fault, &label);
+                // Exactly one call, at the original limit and (checked by the
+                // sink's row identities) the original cursor.
+                assert_eq!(trace.limits, [limit], "{label}");
+                // The failed page held provisional payload, all of it discarded.
+                assert_eq!(
+                    trace.discarded_bytes,
+                    (rows_before as u64 + 1) * 65_536,
+                    "{label}"
+                );
+            }
+        }
+        // The failures advanced nothing and left the snapshot usable.
+        let mut recovered = RecoveryTrace::default();
+        let page = recover_inline_page(
+            snapshot.as_ref(),
+            Some(&cursor),
+            1,
+            2,
+            0,
+            Injection::RESOURCE,
+            &mut recovered,
+        )
+        .await
+        .unwrap();
+        assert_eq!((recovered.limits, page.rows), (vec![2], 2), "{kind}");
+        drop(snapshot);
+        rig.close().await;
+    }
+}
+
+#[tokio::test]
+async fn all_adapters_adapter_originated_resource_halves_to_one_then_stops() {
+    struct Capture(Arc<Mutex<Option<RetryStreamAdmission>>>);
+    impl RetryTextSink for Capture {
+        fn begin(&mut self, _: RetryTextRow<'_>, admission: &RetryStreamAdmission) -> Result<()> {
+            *self.0.lock().unwrap() = Some(admission.clone());
+            Ok(())
+        }
+        fn write(&mut self, _: &[u8], _: &RetryStreamAdmission) -> Result<()> {
+            Ok(())
+        }
+    }
+    for kind in ["memory", "backed", "file", "sqlite"] {
+        let rig = Fixture::new(kind);
+        put_large_inline(&rig, 9).await;
+        let snapshot = rig.snapshot().await;
+        let cursor = RetryCursor {
+            task: "inline-0000".into(),
+            due_at: 0,
+        };
+        let captured = Arc::new(Mutex::new(None));
+        snapshot
+            .read_retry_text(
+                Some(&cursor),
+                1,
+                Box::new(Capture(captured.clone())),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let admission = captured.lock().unwrap().take().unwrap();
+        // Another reader holds the adapter's whole shared budget, so the adapter
+        // itself refuses; the sink injects nothing.
+        let held = admission
+            .reserve(64 * 1024 * 1024 - admission.used_bytes())
+            .unwrap();
+        let mut trace = RecoveryTrace::default();
+        let error = recover_inline_page(
+            snapshot.as_ref(),
+            Some(&cursor),
+            1,
+            8,
+            0,
+            Injection::RESOURCE,
+            &mut trace,
+        )
+        .await
+        .expect_err(kind);
+        assert!(
+            matches!(error, RetryStreamError::Resource),
+            "{kind}: {error:?}"
+        );
+        assert_eq!(trace.limits, [8, 4, 2, 1], "{kind}");
+        drop(held);
+        let mut recovered = RecoveryTrace::default();
+        let page = recover_inline_page(
+            snapshot.as_ref(),
+            Some(&cursor),
+            1,
+            8,
+            0,
+            Injection::RESOURCE,
+            &mut recovered,
+        )
+        .await
+        .unwrap();
+        assert_eq!(recovered.limits[0], 8, "{kind}");
+        assert!(page.rows > 0, "{kind}");
         drop(snapshot);
         rig.close().await;
     }
