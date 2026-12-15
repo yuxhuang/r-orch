@@ -13,7 +13,8 @@
 //! caller's). Children and discovery get an immutable private HOME, TMPDIR,
 //! global config path and empty executable directory on PATH. Tests may replace
 //! that environment explicitly. The scratch directory, including a bound socket
-//! at a short path under `/tmp`, is retained until accepted work drains. Nothing
+//! under the process temp root (or `/tmp` when the socket would exceed its byte
+//! limit), is retained until accepted work drains. Nothing
 //! here dials a daemon the harness did not start.
 
 mod output;
@@ -199,7 +200,8 @@ impl HarnessBuilder {
                 .create(root.join(".orchestry"))
                 .map_err(|source| crate::discovery::io_error("create .orchestry", source))?;
         }
-        self.launch(root, Some(project)).await
+        self.launch(root, Some(project), &std::env::temp_dir())
+            .await
     }
 
     /// Start on a project the test pre-seeded.
@@ -207,13 +209,14 @@ impl HarnessBuilder {
         let root = project_root
             .canonicalize()
             .map_err(|_| DaemonError::NotInitialized)?;
-        self.launch(root, None).await
+        self.launch(root, None, &std::env::temp_dir()).await
     }
 
     async fn launch(
         self,
         root: PathBuf,
         project: Option<tempfile::TempDir>,
+        tmp: &Path,
     ) -> Result<DaemonHarness, DaemonError> {
         if self.without_peer_runtime && self.listen.is_some() {
             return Err(DaemonError::InvalidArguments(
@@ -230,13 +233,9 @@ impl HarnessBuilder {
             .then(orch_infra::process::gate::SpawnDomain::for_synthetic_processes);
         // Short, private and retained through the drain: the socket (when
         // bound), default global.yml and the child environment directories.
-        let scratch = tempfile::Builder::new()
-            .prefix("od-")
-            .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
-            .tempdir_in("/tmp")
-            .map_err(|source| {
-                crate::discovery::io_error("create the harness scratch dir", source)
-            })?;
+        let scratch = harness_scratch(tmp, self.on_socket).map_err(|source| {
+            crate::discovery::io_error("create the harness scratch dir", source)
+        })?;
         let socket = self.on_socket.then(|| scratch.path().join("s"));
         let global_config_path = self
             .global_config_path
@@ -308,6 +307,33 @@ impl HarnessBuilder {
             project,
         })
     }
+}
+
+#[allow(
+    clippy::print_stderr,
+    reason = "test runners may have no tracing subscriber"
+)]
+fn harness_scratch(tmp: &Path, on_socket: bool) -> std::io::Result<tempfile::TempDir> {
+    use orch_proto::discovery::MAX_SOCKET_PATH_BYTES;
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = std::path::absolute(tmp)?;
+    // The probe includes the random characters and the socket basename.
+    let bytes = tmp.join("od-XXXXXX").join("s").as_os_str().len();
+    let root = if on_socket && bytes > MAX_SOCKET_PATH_BYTES {
+        eprintln!(
+            "harness socket under TMPDIR would use {bytes} bytes (limit {MAX_SOCKET_PATH_BYTES}); using a private directory under /tmp"
+        );
+        Path::new("/tmp")
+    } else {
+        &tmp
+    };
+    tempfile::Builder::new()
+        .prefix("od-")
+        .rand_bytes(6)
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(root)
+        .map_err(|error| std::io::Error::from(error.kind()))
 }
 
 /// The harness's stand-in for [`crate::start`]'s wait: one task owns the
@@ -658,6 +684,63 @@ mod tests {
         orch_engine::container::build_light(quiesced.project_root())
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn socket_harness_uses_custom_root_until_full_path_exceeds_byte_limit() {
+        use std::fs;
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+        let tmp = std::path::absolute(std::env::temp_dir()).unwrap();
+        let root = if tmp.as_os_str().len() <= 60 {
+            &tmp
+        } else {
+            Path::new("/tmp")
+        };
+        let test_root = tempfile::tempdir_in(root).unwrap();
+        let root = test_root.path();
+        let boundary_name_bytes = 100 - root.as_os_str().len() - "/".len() - "/od-XXXXXX/s".len();
+        let boundary = "a".repeat(boundary_name_bytes);
+        let project = root.join("project");
+        fs::create_dir(&project).unwrap();
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(project.join(".orchestry"))
+            .unwrap();
+        for (name, in_custom_root) in [
+            ("custom".into(), true),
+            (boundary.clone(), true),
+            (format!("{boundary}a"), false),
+            (format!("{}é", &boundary[1..]), false),
+        ] {
+            let custom = root.join(name);
+            fs::create_dir(&custom).unwrap();
+            let harness = DaemonHarness::builder()
+                .on_socket()
+                .launch(project.clone(), None, &custom)
+                .await
+                .unwrap();
+            let socket = harness.socket().unwrap();
+            let scratch = socket.parent().unwrap().to_path_buf();
+            let expected = if in_custom_root {
+                &custom
+            } else {
+                Path::new("/tmp")
+            };
+            assert_eq!(scratch.parent(), Some(expected), "socket scratch placement");
+            assert!(socket.as_os_str().len() <= 100);
+            if custom.file_name().unwrap() == boundary.as_str() {
+                assert_eq!(socket.as_os_str().len(), 100);
+            }
+            assert_eq!(
+                scratch.metadata().unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(roundtrip(&harness).await["id"], 1);
+            harness.shutdown().await.unwrap();
+            assert!(!scratch.exists());
+            assert!(custom.exists());
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -73,7 +73,22 @@ fn the_socket_is_a_short_private_path_under_tmp() {
     let daemon = fx.start();
     let socket = daemon.socket().to_string_lossy().into_owned();
     assert!(socket.len() <= 100, "{socket} is {} bytes", socket.len());
-    assert!(socket.starts_with("/tmp/otd-"), "{socket}");
+    let tmp = std::path::absolute(std::env::temp_dir()).unwrap();
+    let expected_parent = if tmp.join("otd-000000/s").as_os_str().len() <= 100 {
+        tmp.as_path()
+    } else {
+        std::path::Path::new("/tmp")
+    };
+    let socket_dir = daemon.socket().parent().unwrap();
+    assert_eq!(socket_dir.parent(), Some(expected_parent));
+    assert!(
+        socket_dir
+            .file_name()
+            .unwrap()
+            .as_encoded_bytes()
+            .starts_with(b"otd-"),
+        "{socket}"
+    );
     let mode = std::os::unix::fs::PermissionsExt::mode(
         &std::fs::metadata(daemon.socket_dir())
             .unwrap()
