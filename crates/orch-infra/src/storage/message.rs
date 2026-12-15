@@ -790,6 +790,16 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_stores_preserve_valid_messages_during_expiry_and_acknowledgement() {
+        // The final mutation error of a worker, with the worker's synthetic
+        // index, the operation and the original error. A worker that panics
+        // or is cancelled surfaces separately as a join error.
+        #[derive(Debug)]
+        struct MutationFailure {
+            worker: usize,
+            operation: String,
+            source: Error,
+        }
+
         let temp = tempfile::tempdir().unwrap();
         let (store, clock) = store(temp.path());
         for n in 0..16 {
@@ -817,7 +827,11 @@ mod tests {
                     let msg = message(&format!("msg_new{n}"), Some("cli@offline"), "t");
                     retry_contended_mutation(&lock_path, || other.save(&msg))
                         .await
-                        .expect("concurrent save must make progress");
+                        .map_err(|source| MutationFailure {
+                            worker: n,
+                            operation: format!("save {}", msg.id),
+                            source,
+                        })
                 });
             }
             for n in 0..16 {
@@ -827,20 +841,66 @@ mod tests {
                     let id = format!("msg_ack{n}");
                     retry_contended_mutation(&lock_path, || other.mark_delivered(&id))
                         .await
-                        .expect("concurrent acknowledgement must make progress");
+                        .map_err(|source| MutationFailure {
+                            worker: n,
+                            operation: format!("mark_delivered {id}"),
+                            source,
+                        })?;
                     retry_contended_mutation(&lock_path, || other.purge_expired())
                         .await
-                        .expect("concurrent expiry must make progress");
+                        .map(|_| ())
+                        .map_err(|source| MutationFailure {
+                            worker: n,
+                            operation: format!("purge_expired after mark_delivered {id}"),
+                            source,
+                        })
                 });
             }
-            while let Some(result) = tasks.join_next().await {
-                result.unwrap();
+            while let Some(joined) = tasks.join_next().await {
+                match joined {
+                    Ok(Ok(())) => {}
+                    Ok(Err(failure)) => panic!(
+                        "concurrent mutation failed in worker {} during {}: {:?}",
+                        failure.worker, failure.operation, failure.source
+                    ),
+                    Err(join) => panic!(
+                        "concurrent mutation worker did not complete (panicked: {}, cancelled: {}): {join}",
+                        join.is_panic(),
+                        join.is_cancelled()
+                    ),
+                }
             }
         })
         .await
         .expect("concurrent mutations must finish within 45 seconds");
         let messages = store.list().await.unwrap();
         assert_eq!(messages.len(), 48);
+        // Exact unordered inventory: every new message is still pending and
+        // exactly the acknowledged ones are delivered, none lost or duplicated.
+        let ids_with_status = |status: MessageStatus| {
+            let mut found: Vec<String> = messages
+                .iter()
+                .filter(|m| m.status == status)
+                .map(|m| m.id.clone())
+                .collect();
+            found.sort();
+            found
+        };
+        let expected_ids = |prefix: &str, count: usize| {
+            let mut expected: Vec<String> = (0..count).map(|n| format!("{prefix}{n}")).collect();
+            expected.sort();
+            expected
+        };
+        assert_eq!(
+            ids_with_status(MessageStatus::Pending),
+            expected_ids("msg_new", 32),
+            "pending inventory"
+        );
+        assert_eq!(
+            ids_with_status(MessageStatus::Delivered),
+            expected_ids("msg_ack", 16),
+            "delivered inventory"
+        );
         for m in messages {
             assert_eq!(store.get(&m.id).await.unwrap().as_ref(), Some(&m));
             if m.id.starts_with("msg_ack") {
