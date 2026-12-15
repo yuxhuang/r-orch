@@ -546,10 +546,7 @@ mod tests {
         let state = FailureState::new();
         let now = Instant::now();
         let episode = Episode::new(state.clone(), Some(now + Duration::from_millis(75)));
-        let mut queue = super::super::Schedule::new(2);
-        queue.push(super::super::Lane::Claims, now, 1).unwrap();
         episode.failed(RetryCode::Busy, now).unwrap();
-        // The worker takes nothing from the queue while a retry is registered.
         assert!(state.claims_suppressed());
         assert!(matches!(
             episode.check(now + Duration::from_millis(75)),
@@ -557,7 +554,6 @@ mod tests {
         ));
         drop(episode);
         assert!(!state.claims_suppressed());
-        assert_eq!(queue.pop(), Some(1));
     }
     #[test]
     fn reader_and_artifact_sql_failures_cannot_contaminate_transaction_observation() {

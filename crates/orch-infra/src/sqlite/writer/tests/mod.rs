@@ -1884,7 +1884,10 @@ fn a_second_retained_rebuild_is_refused_until_the_continuation_slot_is_taken() {
     let state = FailureState::new();
     let (writer, handle) =
         Writer::open_with_state(&data, Synchronous::Normal, 8, state.clone()).unwrap();
-    // Both episodes failed at the same instant: each must stay its own episode.
+    // This test covers continuation-slot contention and resubmission. Episode
+    // identity at the same instant is checked in writer::policy by
+    // episodes_that_first_fail_at_the_same_instant_end_independently and
+    // a_withdrawn_episode_leaves_the_same_instant_registration_of_another.
     let now = Instant::now();
     let first = Episode::new(state.clone(), None);
     let second = Episode::new(state.clone(), None);
