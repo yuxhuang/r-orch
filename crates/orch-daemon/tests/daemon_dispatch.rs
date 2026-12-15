@@ -121,14 +121,131 @@ async fn run_task_observes_one_task_to_its_terminal_state() {
 /// same engine (no second orchestrator).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn run_all_runs_every_currently_eligible_task_and_reports_once() {
-    let daemon = DaemonHarness::start().await.unwrap();
+    use orch_core::process::{
+        ExitNotifier, ExitOutcome, ExitSignal, ProcessManager, Signal, SpawnOptions, SpawnedChild,
+    };
+    use std::collections::BTreeSet;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    // Script the process boundary so completion can follow the start event
+    // deterministically, independent of shell process startup and reaping.
+    const FIRST_PID: u32 = 50_000;
+
+    #[derive(Default)]
+    struct Children(Mutex<Vec<(String, Option<ExitNotifier>)>>);
+
+    impl Children {
+        fn finish(&self, task_id: &str) {
+            let mut children = self.0.lock().unwrap();
+            let notifier = children
+                .iter_mut()
+                .find(|(id, _)| id == task_id)
+                .and_then(|(_, exit)| exit.take())
+                .expect("a started task has a held exit");
+            notifier.notify(ExitOutcome {
+                code: Some(0),
+                signal: None,
+            });
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ProcessManager for Children {
+        fn is_alive(&self, pid: u32) -> bool {
+            self.0
+                .lock()
+                .unwrap()
+                .iter()
+                .enumerate()
+                .any(|(i, (_, exit))| {
+                    FIRST_PID + u32::try_from(i).unwrap() == pid && exit.is_some()
+                })
+        }
+
+        fn kill(&self, pid: u32, _: Signal) {
+            let mut children = self.0.lock().unwrap();
+            if let Some(index) = pid.checked_sub(FIRST_PID)
+                && let Some((_, exit)) = children.get_mut(index as usize)
+                && let Some(notifier) = exit.take()
+            {
+                notifier.notify(ExitOutcome {
+                    code: None,
+                    signal: Some(15),
+                });
+            }
+        }
+
+        async fn kill_with_grace(&self, pid: u32, _: Duration) {
+            self.kill(pid, Signal::Term);
+        }
+
+        fn spawn(
+            &self,
+            _: &str,
+            _: &[String],
+            opts: SpawnOptions,
+        ) -> orch_core::Result<SpawnedChild> {
+            let task_id = opts
+                .env
+                .get("ORCH_TASK_ID")
+                .ok_or_else(|| orch_core::Error::other("only task spawns are scripted"))?;
+            let mut children = self.0.lock().unwrap();
+            let pid = FIRST_PID + u32::try_from(children.len()).unwrap();
+            let (notifier, exit) = ExitSignal::channel();
+            children.push((task_id.clone(), Some(notifier)));
+            Ok(SpawnedChild {
+                pid,
+                stdout: Some(Box::new(std::io::Cursor::new(Vec::new()))),
+                stderr: None,
+                stdin: None,
+                exit,
+            })
+        }
+    }
+
+    let children = Arc::new(Children::default());
+    let daemon = DaemonHarness::builder()
+        .processes(children.clone())
+        .isolated_fake_spawns()
+        .start()
+        .await
+        .unwrap();
     let mut raw = Raw::session(&daemon, "cli", "normal").await;
     let a = quick_agent(&mut raw, &daemon, "a", 0).await;
     let b = quick_agent(&mut raw, &daemon, "b", 0).await;
     let t1 = task(&mut raw, "one", json!({"assignee": a})).await;
     let t2 = task(&mut raw, "two", json!({"assignee": b})).await;
 
-    let reply = raw.request(1, "dispatch.run_all", json!({})).await;
+    raw.send(&json!({"id": 1, "req": {"op": "dispatch.run_all", "args": {}}}))
+        .await;
+    let mut pending = BTreeSet::from([t1.as_str(), t2.as_str()]);
+    let reply = tokio::time::timeout(support::DEADLINE, async {
+        loop {
+            let frame = raw
+                .recv()
+                .await
+                .expect("connection closed before run-all reply");
+            if frame["id"] != 1 {
+                continue;
+            }
+            if frame.get("ok").is_some() || frame.get("err").is_some() {
+                break frame;
+            }
+            let event = &frame["part"]["data"];
+            if event["type"] == "agent:started" {
+                let id = event["taskId"].as_str().expect("started task id");
+                assert!(pending.remove(id), "unexpected run-all start: {event}");
+                children.finish(id);
+            } else if event["type"] == "agent:completed" {
+                assert_eq!(event["success"], true, "run-all task failed: {event}");
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!("timed out waiting for run-all reply; starts still pending: {pending:?}")
+    });
     assert_eq!(ok(&reply)["exit_code"], 0, "{reply}");
     let mut ids: Vec<&str> = ok(&reply)["tasks"]
         .as_array()
@@ -140,6 +257,7 @@ async fn run_all_runs_every_currently_eligible_task_and_reports_once() {
     let mut want = [t1.as_str(), t2.as_str()];
     want.sort();
     assert_eq!(ids, want, "{reply}");
+    assert!(pending.is_empty(), "run-all omitted starts: {pending:?}");
     assert_eq!(
         dispatch_state(&mut raw).await,
         (false, false),
