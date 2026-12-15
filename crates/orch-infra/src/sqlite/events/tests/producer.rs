@@ -15,12 +15,15 @@ use super::super::producer::{
 };
 use super::{event, owner};
 use crate::sqlite::{SqliteStorage, StorageOptions};
+use futures::FutureExt;
 use orch_core::store::events::{AppendResult, SequencedEvent};
 use orch_core::store::leases::{ClaimOutcome, NewLease};
 use orch_core::store::{Caller, Lane, Storage, StorageExt, StoreError};
 use orch_domain::{RunEvent, RunEventType};
+use std::future::Future;
+use std::panic::{AssertUnwindSafe, resume_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 const SAFETY: Duration = Duration::from_secs(20);
@@ -2213,6 +2216,139 @@ async fn an_answered_encoded_batch_has_already_returned_its_exact_budget() {
         );
     }
     producer.close().await;
+}
+
+/// Records what the producer still holds at the instant its receipt is sent. The
+/// receipt's `Sender::send` wakes the waker that polled the `Submission`, on the
+/// sending thread and before it returns, so this runs at exactly the point of
+/// the send and no timing decides what it sees.
+struct AtReceipt {
+    producer: Weak<EventProducer>,
+    held: tokio::sync::mpsc::Sender<Option<(usize, usize, usize)>>,
+}
+
+impl std::task::Wake for AtReceipt {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        if let Some(producer) = self.producer.upgrade() {
+            let _ = self.held.try_send(producer.try_retained());
+        }
+    }
+}
+
+/// One batch, answered with a known outcome, must have returned its exact
+/// capacity before its receipt exists (issues 436 and 439). The queue holds one
+/// batch's bytes, so a refund that comes after the receipt, or comes short, shows
+/// at once. The writer is stalled until the receipt's waker is in place, so the
+/// send cannot come first.
+async fn assert_receipt_follows_refund(refused: bool) {
+    let mut fx = fixture();
+    let mut batch = fx.batch("p", "run-a", 1..=1).await;
+    if refused {
+        // An invalid sequence refuses the whole batch and is a known answer.
+        batch.events[0].seq = 0;
+    }
+    let next = fx.batch("p", "run-b", 1..=1).await;
+    let held = accounted_bytes(&batch);
+    assert_eq!(held, accounted_bytes(&next), "the refill is the same size");
+    fx.options.byte_limit = held;
+    let producer = Arc::new(fx.producer());
+    let expected = next.clone();
+    let result = AssertUnwindSafe(async {
+        let stall = tokio::time::timeout(SAFETY, fx.stall())
+            .await
+            .expect("writer did not stall");
+        let mut submission = producer.submit(batch).unwrap();
+        let initial_charge = producer.retained();
+        let rejected = producer.submit(next);
+
+        let (held_tx, mut at_receipt) = tokio::sync::mpsc::channel(1);
+        let waker = std::task::Waker::from(Arc::new(AtReceipt {
+            producer: Arc::downgrade(&producer),
+            held: held_tx,
+        }));
+        let pending = std::pin::Pin::new(&mut submission)
+            .poll(&mut std::task::Context::from_waker(&waker))
+            .is_pending();
+        tokio::time::timeout(SAFETY, stall.end())
+            .await
+            .expect("writer stall did not end");
+
+        assert!(pending, "nothing is answered while the writer is stalled");
+        assert_eq!(initial_charge, (1, 1, held), "the batch holds its bytes");
+        let Err(Rejected::Full(returned)) = rejected else {
+            panic!("the held bytes must leave no room for the refill");
+        };
+        same_batch(&returned, &expected);
+        assert_eq!(
+            accounted_bytes(&returned),
+            held,
+            "the returned batch still fills the byte limit"
+        );
+
+        let at_receipt = tokio::time::timeout(SAFETY, at_receipt.recv())
+            .await
+            .expect("no receipt was sent")
+            .expect("the receipt was dropped unsent")
+            .expect("queue lock was held when the receipt was sent");
+        assert_eq!(
+            at_receipt,
+            (0, 0, 0),
+            "the receipt exists before the batch's exact capacity returned"
+        );
+        match answered(submission).await {
+            Ok(result) if !refused => assert_eq!(result, counts(1, 0)),
+            Err(failure) if refused => {
+                assert!(
+                    matches!(failure.error, StoreError::InvalidEvents(_)),
+                    "{failure:?}"
+                );
+                assert_eq!(
+                    (
+                        failure.committed,
+                        failure.not_stored,
+                        failure.outcome_unknown
+                    ),
+                    (counts(0, 0), 1, false)
+                );
+            }
+            other => panic!("unexpected answer for refused={refused}: {other:?}"),
+        }
+        assert_eq!(
+            answered(producer.submit(*returned).unwrap()).await.unwrap(),
+            counts(1, 0),
+            "the receipt's capacity is exactly the batch that was returned to its caller"
+        );
+        let stored = tokio::time::timeout(SAFETY, fx.stored("p", "run-a"))
+            .await
+            .expect("stored events were not read");
+        assert_eq!(stored.len(), usize::from(!refused));
+    })
+    .catch_unwind()
+    .await;
+
+    // Keep the fixture alive until the producer has stopped, even if an
+    // assertion fails. The waker's weak reference cannot keep intake open.
+    let producer = Arc::into_inner(producer).expect("nothing but the test owns the producer");
+    tokio::time::timeout(SAFETY, producer.close())
+        .await
+        .expect("event producer did not stop");
+    if let Err(panic) = result {
+        resume_unwind(panic);
+    }
+}
+
+#[tokio::test]
+async fn a_known_success_receipt_is_sent_only_after_its_capacity_returned() {
+    assert_receipt_follows_refund(false).await;
+}
+
+#[tokio::test]
+async fn a_known_refusal_receipt_is_sent_only_after_its_capacity_returned() {
+    assert_receipt_follows_refund(true).await;
 }
 
 #[tokio::test]
