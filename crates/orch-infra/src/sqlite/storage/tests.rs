@@ -1504,9 +1504,43 @@ async fn logical_refusal_after_fresh_fatal_retires_the_snapshot() {
         storage.failure_state().failure().unwrap().source,
         FailureSource::Checkpoint
     );
+    // #494: the failing call is answered from `retired_reply`, before the worker
+    // drops the command receiver. Until it does, the next call is still admitted
+    // and is answered as a fresh-fatal sibling, `storage_unavailable`. Wait for
+    // the receiver itself to go: a witness job that never runs is dropped either
+    // with the receiver (queued) or with the refusal (already disconnected).
+    let ran = Arc::new(AtomicBool::new(false));
+    let (gone, disconnected) = mpsc::channel();
+    let signal = DropSignal(gone);
+    let seen = ran.clone();
+    let witness: ReadJob = Box::new(move |_, _| {
+        let _signal = signal;
+        seen.store(true, Ordering::SeqCst);
+        Ok(())
+    });
+    match snapshot.commands.try_send(witness) {
+        Ok(()) => {}
+        Err(mpsc::TrySendError::Disconnected(witness)) => drop(witness),
+        Err(mpsc::TrySendError::Full(_)) => panic!("one witness cannot fill the queue"),
+    }
+    disconnected
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the retired view never dropped its command receiver");
+    assert!(
+        !ran.load(Ordering::SeqCst),
+        "a retired view must not run a job queued after its refusal"
+    );
     let later = snapshot.call(|_| Ok(())).await.unwrap_err();
     assert!(later.to_string().contains("snapshot_expired"), "{later}");
     storage.close().await.unwrap();
+}
+
+/// Reports, by being dropped, that the job holding it was dropped or finished.
+struct DropSignal(mpsc::Sender<()>);
+impl Drop for DropSignal {
+    fn drop(&mut self) {
+        let _ = self.0.send(());
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]
