@@ -98,6 +98,8 @@ pub(crate) struct LinkHub {
     changed: Notify,
     reservation_lookups: Mutex<BTreeMap<String, BTreeMap<String, bool>>>,
     authority: Mutex<crate::authority::Authority>,
+    #[cfg(test)]
+    state_witness: tests::StateWitness,
 }
 impl LinkHub {
     pub(crate) fn new(messages: Arc<dyn MessageStore>) -> Self {
@@ -109,6 +111,8 @@ impl LinkHub {
             changed: Notify::new(),
             reservation_lookups: Default::default(),
             authority: Mutex::new(crate::authority::Authority::default()),
+            #[cfg(test)]
+            state_witness: Default::default(),
         }
     }
     pub(crate) fn native(owner: Arc<dyn orch_engine::peer_facade::PeerFacade>) -> Self {
@@ -120,6 +124,8 @@ impl LinkHub {
             changed: Notify::new(),
             reservation_lookups: Default::default(),
             authority: Default::default(),
+            #[cfg(test)]
+            state_witness: Default::default(),
         }
     }
     pub(crate) fn stop_native(&self) {
@@ -1651,6 +1657,9 @@ async fn handle_frame(
                     },
                 );
             }
+            #[cfg(test)]
+            hub.state_witness
+                .record(authority_generation, &config.alias, &exec_key, &state);
         }
         Frame::CancelAck { exec_key } => hub.cancel_ack(&config.alias, &exec_key),
         // The worker owns the mirror from here on: the request is no longer
