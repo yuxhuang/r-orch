@@ -115,6 +115,81 @@ fn elapsed_work_alone_counts_one_indivisible_transaction_across_busy_commits() {
 }
 
 #[test]
+fn busy_commit_wait_is_excluded_from_one_row_transaction_work() {
+    let (_root, data) = test_data();
+    let mut connection =
+        open_connection(&data, ConnectionRole::Writer, Synchronous::Normal).unwrap();
+    // In rollback-journal mode a reader can allow BEGIN IMMEDIATE and the
+    // insert, then prevent COMMIT from acquiring its exclusive lock.
+    connection
+        .execute_batch(
+            "PRAGMA journal_mode = DELETE; CREATE TABLE sample(id INTEGER PRIMARY KEY) STRICT",
+        )
+        .unwrap();
+    connection.busy_timeout(Duration::ZERO).unwrap();
+    let reader = rusqlite::Connection::open_with_flags(
+        data.database_path(),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    assert_eq!(count(&reader), 0);
+    let gate = Gate::install(&mut connection).unwrap();
+
+    let state = FailureState::new();
+    let episode = Episode::new(state.clone(), None);
+    let start = Instant::now();
+    let retry_time = Cell::new(start);
+    let calls = Cell::new(0);
+    let waited = Cell::new(false);
+    let active_work = Duration::from_millis(2);
+
+    let elapsed = accounting_clock::with_time(start, || {
+        let elapsed_start = accounting_clock::Instant::now();
+        execute_episode(
+            &mut connection,
+            &gate,
+            &state,
+            &episode,
+            &|| retry_time.get(),
+            &|piece| {
+                assert_eq!(calls.get(), 1, "retry must follow the insert");
+                assert!(episode.commit_attempted());
+                assert_eq!(episode.snapshot().1, Some(RetryCode::Busy));
+                assert!(!waited.replace(true), "expected one COMMIT retry wait");
+                assert_eq!(count(&reader), 0, "insert is still uncommitted");
+                reader.execute_batch("ROLLBACK").unwrap();
+                retry_time.set(retry_time.get() + piece);
+                accounting_clock::advance(piece);
+            },
+            |tx| {
+                calls.set(calls.get() + 1);
+                tx.execute("INSERT INTO sample VALUES(1)", [])?;
+                accounting_clock::advance(active_work);
+                Ok(())
+            },
+        )
+        .unwrap();
+        elapsed_start.elapsed()
+    });
+
+    let (outcome, _, accounting) = episode.snapshot();
+    assert_eq!(outcome, WriteOutcome::Committed);
+    assert_eq!(calls.get(), 1);
+    assert!(waited.get());
+    assert_eq!(count(&reader), 1);
+    assert_eq!(accounting.rows, 1);
+    assert!(elapsed > Duration::from_millis(20), "{elapsed:?}");
+    assert_eq!(
+        state.writer_txn_over_bound_total(),
+        0,
+        "COMMIT retry wait was charged as work: {accounting:?}, elapsed {elapsed:?}"
+    );
+    assert!(!accounting.over_bound);
+    assert_eq!(accounting.work, active_work);
+}
+
+#[test]
 fn idle_worker_retires_live_settled_token_at_its_original_deadline() {
     if !in_scenario_child(
         "sqlite::writer::tests::retained_bounds::idle_worker_retires_live_settled_token_at_its_original_deadline",
