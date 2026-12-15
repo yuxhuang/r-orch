@@ -5,6 +5,8 @@
 #[path = "common/daemon.rs"]
 mod daemon;
 
+use std::ffi::OsString;
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::process::CommandExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
@@ -71,8 +73,16 @@ fn alive(pid: u32) -> bool {
 fn the_socket_is_a_short_private_path_under_tmp() {
     let fx = Fixture::new();
     let daemon = fx.start();
-    let socket = daemon.socket().to_string_lossy().into_owned();
-    assert!(socket.len() <= 100, "{socket} is {} bytes", socket.len());
+    assert_short_private_socket(&daemon);
+}
+
+fn assert_short_private_socket(daemon: &TestDaemon) {
+    assert!(
+        daemon.socket().as_os_str().len() <= 100,
+        "{} is {} bytes",
+        daemon.socket().to_string_lossy(),
+        daemon.socket().as_os_str().len()
+    );
     let tmp = std::path::absolute(std::env::temp_dir()).unwrap();
     let expected_parent = if tmp.join("otd-000000/s").as_os_str().len() <= 100 {
         tmp.as_path()
@@ -87,7 +97,8 @@ fn the_socket_is_a_short_private_path_under_tmp() {
             .unwrap()
             .as_encoded_bytes()
             .starts_with(b"otd-"),
-        "{socket}"
+        "{}",
+        daemon.socket().to_string_lossy()
     );
     let mode = std::os::unix::fs::PermissionsExt::mode(
         &std::fs::metadata(daemon.socket_dir())
@@ -95,6 +106,52 @@ fn the_socket_is_a_short_private_path_under_tmp() {
             .permissions(),
     );
     assert_eq!(mode & 0o777, 0o700, "socket dir must be private");
+}
+
+#[test]
+fn a_non_utf8_tmpdir_can_use_all_100_socket_bytes() {
+    const FIXTURE_DIR: &str = "FIXTURE_DAEMON_BOUNDARY_PROJECT";
+    if let Some(fixture_dir) = std::env::var_os(FIXTURE_DIR) {
+        let fixture_dir = PathBuf::from(fixture_dir);
+        let daemon = TestDaemon::start(&fixture_dir.join("p"), &fixture_dir.join("home"));
+        assert_eq!(daemon.socket().as_os_str().len(), 100);
+        assert!(daemon.socket().to_string_lossy().len() > 100);
+        assert_short_private_socket(&daemon);
+        return;
+    }
+
+    let fx = Fixture::new();
+    let tmp = std::path::absolute(std::env::temp_dir()).unwrap();
+    let root = if tmp.as_os_str().len() <= 60 {
+        tmp.as_path()
+    } else {
+        std::path::Path::new("/tmp")
+    };
+    let scratch = tempfile::tempdir_in(root).unwrap();
+    let name_len = 100 - scratch.path().join("otd-000000/s").as_os_str().len() - 1;
+    let mut name = vec![b'a'; name_len];
+    name[0] = 0xff;
+    let raw_tmpdir = scratch.path().join(OsString::from_vec(name));
+    std::fs::create_dir(&raw_tmpdir).unwrap();
+
+    // Override TMPDIR only in the child test process.
+    let output = Command::new(std::env::current_exe().unwrap())
+        .env_clear()
+        .env(FIXTURE_DIR, fx.dir.path())
+        .env("TMPDIR", &raw_tmpdir)
+        .args(["--exact", "a_non_utf8_tmpdir_can_use_all_100_socket_bytes"])
+        .output()
+        .expect("run socket boundary case");
+    assert!(
+        output.status.success(),
+        "socket boundary case failed:\n{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "child must run the boundary case"
+    );
 }
 
 #[test]
