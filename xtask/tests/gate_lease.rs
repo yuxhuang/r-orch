@@ -1178,9 +1178,37 @@ fn live_marker_or_lease_loss_reaps_direct_writer_and_exports_kept_unfinished_tar
         };
         let saved = sandbox.temporary.join("saved-owned-lock");
         fs::rename(&path, &saved).unwrap();
+        // TERM can be dispatched without the writer being scheduled to acknowledge it.
+        // Wait for its channel to close, then check the actual reap and gate result below.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let shutdown = (|| -> std::io::Result<()> {
+            let mut frame = [0; 32];
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(std::io::ErrorKind::TimedOut.into());
+                }
+                writer.input.get_ref().set_read_timeout(Some(remaining))?;
+                if std::io::Read::read(&mut writer.input, &mut frame)? == 0 {
+                    return Ok(());
+                }
+            }
+        })();
+        if let Err(error) = shutdown {
+            let status = holder.child.try_wait();
+            panic!(
+                "{lost} loss: writer shutdown observation failed: {error}; gate status: {status:?}; {}",
+                holder.diagnostic()
+            );
+        }
         let output = holder.finish(Duration::from_secs(10));
         require_process_gone(&sandbox, writer.ready["pid"].as_u64().unwrap());
-        output.code(1);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{lost} loss: {}",
+            output.text()
+        );
         let record = sandbox.result();
         assert!(field(&record, "target").starts_with("kept ("), "{record}");
         assert_eq!(field(&record, "target-finished"), "no");
