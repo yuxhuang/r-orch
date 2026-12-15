@@ -114,6 +114,10 @@ impl Read {
 // because the public port hides both errors behind the same refusal.
 #[tokio::test]
 async fn composed_mixed_retry_pages_refuse_partial_results() {
+    if nix::unistd::geteuid().is_root() {
+        return; // root can read the mode-000 blob, so there is no EACCES to observe
+    }
+
     for read in [Read::Due, Read::Page, Read::Continuation] {
         for due in [5, 15] {
             let env = Env::new();
