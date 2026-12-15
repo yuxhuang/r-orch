@@ -271,6 +271,48 @@ type WriteCompletionProbe = Arc<dyn Fn(&rusqlite::Transaction<'_>) + Send + Sync
 type WriteAdmission = Arc<dyn Fn(Instant, Option<Instant>) -> Option<Instant> + Send + Sync>;
 #[cfg(test)]
 type ReaderSetup = Box<dyn Fn(&mut rusqlite::Connection) + Send>;
+/// Test control of one snapshot's idle bound. The read worker reads the idle time
+/// from here instead of its clock, so a test decides when the zero-remaining
+/// branch runs with no sleep and no shorter bound. A control belongs to exactly
+/// one snapshot: [`SqliteStorage::arm_idle_control`] hands it to the next one that
+/// is requested, and the worker finds it by that snapshot's `expired` flag.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct IdleControl {
+    elapsed_nanos: std::sync::atomic::AtomicU64,
+    reached: std::sync::atomic::AtomicUsize,
+    expired_at_branch: AtomicBool,
+}
+#[cfg(test)]
+impl IdleControl {
+    /// Sets the idle time the worker sees; the bound itself is unchanged.
+    pub(crate) fn set_elapsed(&self, elapsed: Duration) {
+        let nanos = u64::try_from(elapsed.as_nanos()).expect("idle time fits u64 nanoseconds");
+        self.elapsed_nanos.store(nanos, Ordering::SeqCst);
+    }
+    /// How many times the worker found no idle time remaining and ended the view.
+    pub(crate) fn reached(&self) -> usize {
+        self.reached.load(Ordering::SeqCst)
+    }
+    /// Whether the snapshot's `expired` flag was already set when the branch ran.
+    pub(crate) fn expired_at_branch(&self) -> bool {
+        self.expired_at_branch.load(Ordering::SeqCst)
+    }
+    fn elapsed(&self) -> Duration {
+        Duration::from_nanos(self.elapsed_nanos.load(Ordering::SeqCst))
+    }
+    fn record_branch(&self, expired: &AtomicBool) {
+        self.expired_at_branch
+            .store(expired.load(Ordering::SeqCst), Ordering::SeqCst);
+        self.reached.fetch_add(1, Ordering::SeqCst);
+    }
+}
+#[cfg(test)]
+#[derive(Default)]
+struct IdleControls {
+    armed: Option<Arc<IdleControl>>,
+    bound: Vec<(Arc<AtomicBool>, Arc<IdleControl>)>,
+}
 #[cfg(test)]
 type WriterSetup = Box<dyn FnOnce(&mut rusqlite::Connection) + Send>;
 impl Default for StorageOptions {
@@ -334,6 +376,8 @@ struct Shared {
     interrupts: Mutex<Vec<Option<rusqlite::InterruptHandle>>>,
     idle: Duration,
     active_reads: Arc<super::read_pool::ActiveReads>,
+    #[cfg(test)]
+    idle_controls: Mutex<IdleControls>,
     #[cfg(test)]
     completion_probe: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
@@ -622,6 +666,8 @@ impl SqliteStorage {
                     interrupts: Mutex::new((0..options.read_connections).map(|_| None).collect()),
                     idle: options.snapshot_idle,
                     active_reads: Arc::new(super::read_pool::ActiveReads::default()),
+                    #[cfg(test)]
+                    idle_controls: Mutex::default(),
                     #[cfg(test)]
                     completion_probe: options.completion_probe,
                     #[cfg(test)]
@@ -977,6 +1023,8 @@ fn read_worker(
             commands,
             ready,
         } = request;
+        #[cfg(test)]
+        let idle_control = shared.take_idle_control(&snapshot_expired);
         // Cancellation and stale admission must not enter the pool, pin a
         // snapshot, or retire a healthy connection at an overloaded boundary.
         if ready.is_closed() {
@@ -1030,7 +1078,15 @@ fn read_worker(
                     break;
                 }
                 let remaining = shared.idle.saturating_sub(idle.elapsed());
+                #[cfg(test)]
+                let remaining = idle_control.as_ref().map_or(remaining, |control| {
+                    shared.idle.saturating_sub(control.elapsed())
+                });
                 if remaining.is_zero() {
+                    #[cfg(test)]
+                    if let Some(control) = &idle_control {
+                        control.record_branch(&snapshot_expired);
+                    }
                     break;
                 }
                 match commands.recv_timeout(remaining.min(Duration::from_millis(50))) {
@@ -1064,6 +1120,8 @@ impl SqliteStorage {
         let (ready, answer) = oneshot::channel();
         let deadline = Instant::now() + Duration::from_millis(200);
         let expired = Arc::new(AtomicBool::new(false));
+        #[cfg(test)]
+        self.owner.shared.bind_armed_idle_control(&expired);
         let request = OpenRead {
             expired: expired.clone(),
             caller: caller.clone(),
@@ -1097,6 +1155,47 @@ impl SqliteStorage {
             capacity: Arc::new(Semaphore::new(SNAPSHOT_CALL_CAPACITY)),
             observed,
         })
+    }
+}
+#[cfg(test)]
+impl Shared {
+    fn bind_armed_idle_control(&self, expired: &Arc<AtomicBool>) {
+        let mut controls = self
+            .idle_controls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(control) = controls.armed.take() {
+            controls.bound.push((expired.clone(), control));
+        }
+    }
+    fn take_idle_control(&self, expired: &Arc<AtomicBool>) -> Option<Arc<IdleControl>> {
+        let mut controls = self
+            .idle_controls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let at = controls
+            .bound
+            .iter()
+            .position(|(flag, _)| Arc::ptr_eq(flag, expired))?;
+        Some(controls.bound.swap_remove(at).1)
+    }
+}
+#[cfg(test)]
+impl SqliteStorage {
+    /// Controls the idle bound of the next snapshot this storage opens, and only
+    /// that one.
+    pub(crate) fn arm_idle_control(&self) -> Arc<IdleControl> {
+        let control = Arc::new(IdleControl::default());
+        let previous = self
+            .owner
+            .shared
+            .idle_controls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .armed
+            .replace(control.clone());
+        assert!(previous.is_none(), "an idle control is already armed");
+        control
     }
 }
 #[async_trait]
