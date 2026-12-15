@@ -409,16 +409,38 @@ mod tests {
             let index = Arc::clone(&index);
             handles.push(tokio::spawn(async move {
                 let id = format!("item-{n}");
+                // The update result travels out of the task so the joiner can
+                // tell an `update_index` failure from a failed join.
                 index
                     .update_index(move |items| replace_at_end(items, item(&id, n), |i| &i.id))
                     .await
-                    .unwrap();
             }));
         }
-        for handle in handles {
-            handle.await.unwrap();
+        for (n, handle) in handles.into_iter().enumerate() {
+            let update = handle.await.unwrap_or_else(|error| {
+                panic!(
+                    "synthetic writer {n}: joining its task failed (not an update error): {error:?}"
+                )
+            });
+            update.unwrap_or_else(|error| {
+                panic!("synthetic writer {n}: update_index failed: {error:?}")
+            });
         }
-        assert_eq!(index.read_index().await.unwrap().len(), 16);
+        let actual = index.read_index().await.unwrap();
+        assert_eq!(actual.len(), 16);
+
+        // Whole-content check, independent of scheduler order: every writer's
+        // own id/value pair is present, once. Equal counts alone would pass a
+        // wrong or duplicated value.
+        let mut actual: Vec<(String, u32)> = actual.into_iter().map(|i| (i.id, i.value)).collect();
+        actual.sort();
+        let mut expected: Vec<(String, u32)> =
+            (0..16u32).map(|n| (format!("item-{n}"), n)).collect();
+        expected.sort();
+        assert_eq!(
+            actual, expected,
+            "the 16 stored id/value pairs differ from the 16 written, compared unordered"
+        );
     }
 
     #[tokio::test]
