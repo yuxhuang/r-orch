@@ -160,21 +160,77 @@ pub async fn the_limit_is_one_to_one_thousand(fixture: Fixture) {
     );
 }
 
+/// The 1,200 synthetic rows both 1,200-row cases commit before anything reads.
+fn bulk_rows() -> Vec<Retry> {
+    (0..1_200)
+        .map(|i| retry(&format!("t{i:04}"), 1, i64::from(i)))
+        .collect()
+}
+
+/// Commits `bulk_rows` in one unit of work. Its panic names the write, so a
+/// refused write cannot be mistaken for a refused read that follows it.
+async fn commit_bulk_rows(s: &dyn Storage) {
+    let rows = bulk_rows();
+    s.transaction(caller(P), Lane::Entities, move |u| {
+        for row in &rows {
+            u.put_retry(row)?;
+        }
+        Ok(())
+    })
+    .await
+    .unwrap_or_else(|e| panic!("stage write: committing the 1,200 rows failed: {e}"));
+}
+
+/// Opens one read snapshot. Its panic names `stage` and says the open itself
+/// was refused, apart from any lookup or assertion made on the snapshot.
+async fn open_snapshot(s: &dyn Storage, stage: &str) -> Box<dyn ReadSnapshot> {
+    match s.read(caller(P)).await {
+        Ok(snap) => snap,
+        Err(e) => panic!("stage {stage}: opening the read snapshot failed: {e:?}: {e}"),
+    }
+}
+
+/// One due read on a snapshot opened for it alone, as `due` does, with the open
+/// and the read told apart in the panic.
+async fn due_at_stage(s: &dyn Storage, stage: &str) -> Vec<Retry> {
+    let snap = open_snapshot(s, &format!("{stage} snapshot open")).await;
+    let read = snap.read_due_retries(i64::MAX, MAX_DUE_RETRIES).await;
+    read.unwrap_or_else(|e| panic!("stage {stage} read: the due read failed: {e:?}: {e}"))
+}
+
+/// Admission of the first read snapshot after the 1,200-row write (issue 512),
+/// with no lookup, no row assertion and no second snapshot in the case.
+pub async fn the_first_snapshot_opens_after_1200_committed_retry_rows(fixture: Fixture) {
+    let s = fixture.storage.clone();
+    commit_bulk_rows(s.as_ref()).await;
+    let _first = open_snapshot(s.as_ref(), "isolated first snapshot open").await;
+}
+
 pub async fn no_row_is_dropped_for_lack_of_room(fixture: Fixture) {
     let s = fixture.storage.clone();
     // 1.0 kept 100 and dropped the oldest; there is no cap here.
-    let rows: Vec<_> = (0..1_200)
-        .map(|i| retry(&format!("t{i:04}"), 1, i64::from(i)))
-        .collect();
-    put(s.as_ref(), P, rows).await;
+    commit_bulk_rows(s.as_ref()).await;
+    // The first snapshot ends with the first lookup, as `get` always ended it.
+    let looked_up = {
+        let snap = open_snapshot(s.as_ref(), "first snapshot open").await;
+        let read = snap.read_retry("t0000").await;
+        read.unwrap_or_else(|e| panic!("stage first lookup: reading t0000 failed: {e:?}: {e}"))
+    };
     assert_eq!(
-        get(s.as_ref(), P, "t0000").await,
-        Some(retry("t0000", 1, 0))
+        looked_up,
+        Some(retry("t0000", 1, 0)),
+        "stage first lookup: t0000 is not the row written"
     );
-    let first = due(s.as_ref(), P, i64::MAX, MAX_DUE_RETRIES).await;
-    assert_eq!(first.len(), 1_000);
-    assert_eq!(first[0].task, "t0000");
-    assert_eq!(first[999].task, "t0999");
+    let first = due_at_stage(s.as_ref(), "first due").await;
+    assert_eq!(first.len(), 1_000, "stage first due retention: row count");
+    assert_eq!(
+        first[0].task, "t0000",
+        "stage first due retention: first row"
+    );
+    assert_eq!(
+        first[999].task, "t0999",
+        "stage first due retention: last row"
+    );
     let doomed: Vec<_> = first.iter().map(|r| r.task.clone()).collect();
     s.transaction(caller(P), Lane::Entities, move |u| {
         for task in &doomed {
@@ -183,11 +239,14 @@ pub async fn no_row_is_dropped_for_lack_of_room(fixture: Fixture) {
         Ok(())
     })
     .await
-    .unwrap();
-    let rest = due(s.as_ref(), P, i64::MAX, MAX_DUE_RETRIES).await;
-    assert_eq!(rest.len(), 200);
-    assert_eq!(rest[0].task, "t1000");
-    assert_eq!(rest[199].task, "t1199");
+    .unwrap_or_else(|e| panic!("stage delete: deleting the first 1,000 rows failed: {e}"));
+    let rest = due_at_stage(s.as_ref(), "rest due").await;
+    assert_eq!(rest.len(), 200, "stage rest due retention: row count");
+    assert_eq!(rest[0].task, "t1000", "stage rest due retention: first row");
+    assert_eq!(
+        rest[199].task, "t1199",
+        "stage rest due retention: last row"
+    );
 }
 
 pub async fn delete_reports_whether_a_row_existed_and_is_repeatable(fixture: Fixture) {
@@ -877,6 +936,7 @@ macro_rules! retry_suite {
             case!(due_rows_are_ordered_by_deadline_then_task_and_bounded);
             case!(the_limit_is_one_to_one_thousand);
             case!(no_row_is_dropped_for_lack_of_room);
+            case!(the_first_snapshot_opens_after_1200_committed_retry_rows);
             case!(delete_reports_whether_a_row_existed_and_is_repeatable);
             case!(a_failed_unit_of_work_changes_no_retry_row);
             case!(a_refused_row_changes_nothing_even_when_the_caller_commits);
