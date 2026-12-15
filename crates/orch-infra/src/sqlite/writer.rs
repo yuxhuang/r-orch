@@ -383,6 +383,48 @@ fn execute<T>(
     )
 }
 
+// The retry clock governs policy. Tests can separately control the elapsed
+// stamps used for work accounting on this thread.
+#[cfg(test)]
+mod accounting_clock {
+    use std::cell::Cell;
+    use std::time::{Duration, Instant as StdInstant};
+
+    thread_local! {
+        static TIME: Cell<Option<StdInstant>> = const { Cell::new(None) };
+    }
+
+    pub(super) struct Instant(StdInstant);
+
+    impl Instant {
+        pub(super) fn now() -> Self {
+            Self(TIME.get().unwrap_or_else(StdInstant::now))
+        }
+
+        pub(super) fn elapsed(&self) -> Duration {
+            Self::now().0.saturating_duration_since(self.0)
+        }
+    }
+
+    pub(super) fn with_time<T>(start: StdInstant, run: impl FnOnce() -> T) -> T {
+        struct Restore(Option<StdInstant>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                TIME.set(self.0);
+            }
+        }
+
+        let _restore = Restore(TIME.replace(Some(start)));
+        run()
+    }
+
+    pub(super) fn advance(duration: Duration) {
+        TIME.set(Some(
+            TIME.get().expect("accounting clock is active") + duration,
+        ));
+    }
+}
+
 fn execute_episode<T>(
     connection: &mut ConnectionHandle<'_>,
     gate: &Gate,
@@ -392,6 +434,9 @@ fn execute_episode<T>(
     wait: &dyn Fn(Duration),
     work: impl FnOnce(&Transaction<'_>) -> Result<T>,
 ) -> Result<T> {
+    #[cfg(test)]
+    use accounting_clock::Instant;
+
     let _fence_scope = FenceScope::new();
     episode.outcome(WriteOutcome::NotStarted, None);
     episode.before_attempt(now, wait)?;
