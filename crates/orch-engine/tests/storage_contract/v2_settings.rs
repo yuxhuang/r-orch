@@ -504,15 +504,22 @@ pub async fn text_over_64_kib_round_trips_through_the_blob_store(b: Backend) {
         .unwrap();
         // The text comes back whole by `get` and by `list`, and the row beside
         // it is unchanged, for every family that carries text.
-        let snapshot = s.read(owner("p")).await.unwrap();
+        let snapshot = s
+            .read(owner("p"))
+            .await
+            .unwrap_or_else(|e| panic!("{name}: stage initial snapshot open after create: {e:?}"));
         for (kind, row) in kinds.iter().copied().zip(&rows) {
-            let got = snapshot.get(kind, "row").await.unwrap().unwrap();
+            let got = snapshot
+                .get(kind, "row")
+                .await
+                .unwrap_or_else(|e| panic!("{name}: {kind:?} stage same-handle get: {e:?}"))
+                .unwrap_or_else(|| panic!("{name}: {kind:?} stage same-handle get: no row"));
             assert_eq!(&got.entity, row, "{name}: {kind:?} by get");
             assert_eq!(text_of(&got.entity), text, "{name}: {kind:?} text");
             let page = snapshot
                 .list(&filter_of(kind), &PageRequest::default())
                 .await
-                .unwrap();
+                .unwrap_or_else(|e| panic!("{name}: {kind:?} stage same-handle list: {e:?}"));
             assert_eq!(page.items.len(), 1, "{name}: {kind:?} by list");
             assert_eq!(&page.items[0].entity, row, "{name}: {kind:?} by list");
         }
@@ -540,7 +547,11 @@ pub async fn text_over_64_kib_round_trips_through_the_blob_store(b: Backend) {
             let now = get(s, owner("p"), *kind, "row").await.unwrap();
             assert_eq!(text_of(&now.entity), other, "{name}: {kind:?} after update");
             assert_eq!(now.revision.get(), 2, "{name}: {kind:?}");
-            let before = snapshot.get(*kind, "row").await.unwrap().unwrap();
+            let before = snapshot
+                .get(*kind, "row")
+                .await
+                .unwrap_or_else(|e| panic!("{name}: {kind:?} stage old-snapshot read: {e:?}"))
+                .unwrap_or_else(|| panic!("{name}: {kind:?} stage old-snapshot read: no row"));
             assert_eq!(
                 text_of(&before.entity),
                 text,
