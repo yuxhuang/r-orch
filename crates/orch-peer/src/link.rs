@@ -98,7 +98,7 @@ pub(crate) struct LinkHub {
     changed: Notify,
     reservation_lookups: Mutex<BTreeMap<String, BTreeMap<String, bool>>>,
     authority: Mutex<crate::authority::Authority>,
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     state_witness: tests::StateWitness,
 }
 impl LinkHub {
@@ -111,7 +111,7 @@ impl LinkHub {
             changed: Notify::new(),
             reservation_lookups: Default::default(),
             authority: Mutex::new(crate::authority::Authority::default()),
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "linux"))]
             state_witness: Default::default(),
         }
     }
@@ -124,7 +124,7 @@ impl LinkHub {
             changed: Notify::new(),
             reservation_lookups: Default::default(),
             authority: Default::default(),
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "linux"))]
             state_witness: Default::default(),
         }
     }
@@ -1657,7 +1657,7 @@ async fn handle_frame(
                     },
                 );
             }
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "linux"))]
             hub.state_witness
                 .record(authority_generation, &config.alias, &exec_key, &state);
         }
