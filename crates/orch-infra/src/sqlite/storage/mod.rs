@@ -990,10 +990,12 @@ impl Snapshot {
     /// the worker left the snapshot with it still queued. A fatal result is
     /// classified and its connection retired before the worker drops the
     /// channel, so a fatal observation since the snapshot was requested is
-    /// visible here and every sibling answers as the failing call did (spec,
-    /// "A pooled read after a writer latch"). Otherwise the view only ended (idle
-    /// or checkpoint expiry, or close). A call made after the view ended is
-    /// refused at `try_send` and always answers `snapshot_expired`.
+    /// visible here (spec, "A pooled read after a writer latch"). This returns
+    /// `storage_unavailable` for a fresh fatal observation and `snapshot_expired`
+    /// otherwise. The worker can send the failing call's `retired_reply` before
+    /// dropping the command receiver, so a follow-up call can still be admitted
+    /// and reach this path. Once the receiver disconnects, a failed `try_send`
+    /// is mapped to `snapshot_expired`.
     fn dropped(&self) -> StoreError {
         port(self.owner.shared.refuse_fresh_fatal(self.observed))
             .err()
