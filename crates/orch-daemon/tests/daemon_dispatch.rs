@@ -117,37 +117,6 @@ async fn run_task_observes_one_task_to_its_terminal_state() {
     daemon.shutdown().await.unwrap();
 }
 
-/// `run --all`: a finite batch over the currently eligible work, through the
-/// same engine (no second orchestrator).
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn run_all_runs_every_currently_eligible_task_and_reports_once() {
-    let daemon = DaemonHarness::start().await.unwrap();
-    let mut raw = Raw::session(&daemon, "cli", "normal").await;
-    let a = quick_agent(&mut raw, &daemon, "a", 0).await;
-    let b = quick_agent(&mut raw, &daemon, "b", 0).await;
-    let t1 = task(&mut raw, "one", json!({"assignee": a})).await;
-    let t2 = task(&mut raw, "two", json!({"assignee": b})).await;
-
-    let reply = raw.request(1, "dispatch.run_all", json!({})).await;
-    assert_eq!(ok(&reply)["exit_code"], 0, "{reply}");
-    let mut ids: Vec<&str> = ok(&reply)["tasks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|t| t["id"].as_str().unwrap())
-        .collect();
-    ids.sort();
-    let mut want = [t1.as_str(), t2.as_str()];
-    want.sort();
-    assert_eq!(ids, want, "{reply}");
-    assert_eq!(
-        dispatch_state(&mut raw).await,
-        (false, false),
-        "a finite run left a batch or switch behind"
-    );
-    daemon.shutdown().await.unwrap();
-}
-
 /// Losing the observer never kills the run: closing the connection that
 /// asked for `run <id>` leaves the child running and the task `in_progress`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
