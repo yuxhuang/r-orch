@@ -420,6 +420,139 @@ async fn queued_siblings_of_an_expired_snapshot_keep_answering_snapshot_expired(
     storage.close().await.unwrap();
 }
 
+// Issue 461. A latch that predates a snapshot is no fatal observation "since the
+// snapshot was requested": when the view ends because its idle time ran out, the
+// calls still queued answer `snapshot_expired`, not `storage_unavailable` for the
+// old latch. They reach `Snapshot::dropped` because the worker leaves the view
+// with their jobs unanswered and drops the receiver.
+//
+// The expiry is the worker's own: the snapshot's `IdleControl` supplies the idle
+// time it measures (no sleep, and the bound stays what it was), the first job
+// uses all of it, and the worker's zero-remaining branch ends the view while every
+// sibling is queued. Nothing sets the snapshot's `expired` flag; the checkpoint,
+// which sets it, is refused once the state is latched (R128).
+#[tokio::test]
+async fn queued_siblings_of_a_snapshot_opened_after_a_latch_answer_snapshot_expired_when_its_idle_time_runs_out()
+ {
+    let (_temp, _data, storage) = seeded().await;
+    latch(&storage);
+    let state = storage.failure_state();
+    let latched = state.failure();
+    let counted = state.fatal_observations();
+    assert!(latched.is_some(), "the latch predates the snapshot");
+    let bound = storage.owner.shared.idle;
+    let idle = storage.arm_idle_control();
+    let snapshot = storage.snapshot(owner()).await.unwrap();
+    assert_eq!(idle.reached(), 0, "an idle view has not expired");
+    let ran = Arc::new(AtomicUsize::new(0));
+    let flag = snapshot.expired.clone();
+    let capacity = snapshot.capacity.clone();
+    // What the control reported when the first job ran, on the worker's thread.
+    let reached_in_first_job = Arc::new(AtomicUsize::new(usize::MAX));
+    let (held, siblings) = first_and_queued_siblings(
+        &snapshot,
+        {
+            let idle = idle.clone();
+            let seen = reached_in_first_job.clone();
+            move || {
+                seen.store(idle.reached(), Ordering::SeqCst);
+                // The job used up the whole idle bound: the worker finds nothing
+                // left when it next looks, with every sibling still queued.
+                idle.set_elapsed(bound);
+                Ok(())
+            }
+        },
+        &ran,
+        {
+            let idle = idle.clone();
+            let flag = flag.clone();
+            move || {
+                // The failing call and every sibling hold a permit: all were
+                // admitted, and the view has neither expired nor been told to,
+                // before the idle time is used up.
+                assert_eq!(
+                    capacity.available_permits(),
+                    SNAPSHOT_CALL_CAPACITY - (SIBLINGS + 1),
+                    "every call is admitted before the view ends"
+                );
+                assert!(!flag.load(Ordering::SeqCst), "not expired before");
+                assert_eq!(idle.reached(), 0, "the idle branch has not run yet");
+            }
+        },
+    )
+    .await;
+    assert_eq!(
+        reached_in_first_job.load(Ordering::SeqCst),
+        0,
+        "the first job ran before the idle branch"
+    );
+    held.expect("the call that was running when the idle time ran out completes");
+    assert_eq!(siblings.len(), SIBLINGS);
+    for (n, answer) in siblings.into_iter().enumerate() {
+        let error = answer.unwrap_err().to_string();
+        assert!(error.contains("snapshot_expired"), "sibling {n}: {error}");
+    }
+    assert_eq!(
+        ran.load(Ordering::SeqCst),
+        0,
+        "no sibling ran on an expired view"
+    );
+    assert_eq!(idle.reached(), 1, "the worker's idle branch ended the view");
+    assert!(
+        !idle.expired_at_branch() && !flag.load(Ordering::SeqCst),
+        "the flag was never set: the idle branch, not an interruption, ended the view"
+    );
+    // The receiver is gone: a later call is refused at the channel.
+    let later = snapshot.call(|_| Ok(())).await.unwrap_err();
+    assert!(later.to_string().contains("snapshot_expired"), "{later}");
+    assert_eq!(ran.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        state.fatal_observations(),
+        counted,
+        "expiry observes nothing"
+    );
+    assert_eq!(state.failure(), latched, "the prior latch is unchanged");
+    drop(snapshot);
+    storage.close().await.unwrap();
+}
+
+// The opposite of the test above, on the same prior latch: a fatal observation
+// made since the snapshot was requested still refuses the queued siblings, so the
+// answer depends on the observation count and not on the latch.
+#[tokio::test]
+async fn queued_siblings_of_a_fresh_fatal_read_after_a_prior_latch_answer_storage_unavailable() {
+    let (_temp, _data, storage) = seeded().await;
+    latch(&storage);
+    let state = storage.failure_state();
+    let latched = state.failure();
+    let counted = state.fatal_observations();
+    let snapshot = storage.snapshot(owner()).await.unwrap();
+    let ran = Arc::new(AtomicUsize::new(0));
+    let (held, siblings) =
+        first_and_queued_siblings(&snapshot, || Err(fatal_sql()), &ran, || {}).await;
+    assert!(unavailable(held), "the failing call itself");
+    assert_eq!(siblings.len(), SIBLINGS);
+    for (n, sibling) in siblings.into_iter().enumerate() {
+        assert!(unavailable(sibling), "sibling {n} answered something else");
+    }
+    assert_eq!(
+        ran.load(Ordering::SeqCst),
+        0,
+        "no sibling ran on a retired view"
+    );
+    assert!(
+        state.fatal_observations() > counted,
+        "the fresh fatal counts"
+    );
+    assert_eq!(
+        state.failure(),
+        latched,
+        "the first failure stays the latch"
+    );
+    drop(snapshot);
+    storage.close().await.unwrap();
+}
+
 #[tokio::test]
 async fn queued_calls_of_a_snapshot_opened_after_a_latch_are_all_served() {
     let (_temp, _data, storage) = seeded().await;
