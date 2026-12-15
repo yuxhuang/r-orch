@@ -1,3 +1,97 @@
+/// One controller `State` frame after its handling in the session loop.
+type HandledState = (u64, String, String, String);
+
+/// Per-hub witness of the `State` frames the controller has finished handling.
+/// Handling one revokes any observation for its key, so a fixture that must
+/// not race that revocation waits for the frame itself.
+#[derive(Default)]
+pub(super) struct StateWitness {
+    handled: std::sync::Mutex<Vec<HandledState>>,
+    changed: tokio::sync::Notify,
+}
+
+impl StateWitness {
+    pub(super) fn record(&self, session: u64, alias: &str, key: &str, state: &str) {
+        self.handled
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((session, alias.into(), key.into(), state.into()));
+        self.changed.notify_waiters();
+    }
+
+    fn snapshot(&self) -> Vec<HandledState> {
+        self.handled
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// The first session newer than `after` in which the controller has
+    /// handled `reports` frames of this state for this key, waiting if needed.
+    async fn handled(
+        &self,
+        alias: &str,
+        key: &str,
+        state: &str,
+        after: u64,
+        reports: usize,
+    ) -> u64 {
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let handled = self.snapshot();
+            let found = handled
+                .iter()
+                .map(|(session, ..)| *session)
+                .filter(|session| *session > after)
+                .find(|session| {
+                    handled
+                        .iter()
+                        .filter(|(s, a, k, st)| {
+                            s == session && a == alias && k == key && st == state
+                        })
+                        .count()
+                        >= reports
+                });
+            if let Some(session) = found {
+                return session;
+            }
+            changed.await;
+        }
+    }
+}
+
+/// Wait until the controller has handled the worker's last report that the
+/// original execution is running, in a session newer than `after`, and return
+/// that session. The worker reports a mirror's state when it changes and again
+/// on each new session: a new session sends it in the `Sync` reply, before the
+/// link is ready, and once more on its first tick, because the session's own
+/// record of what it sent starts empty. That second report is handled after an
+/// observation can be requested, and revokes it. A later tick sends nothing new.
+async fn original_running_state_handled(hub: &LinkHub, after: u64, reports: usize) -> u64 {
+    let witness = &hub.state_witness;
+    let session = tokio::time::timeout(
+        Duration::from_secs(20),
+        witness.handled("w1", "run1", "running", after, reports),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "the controller never handled {reports} running report(s) for the original \
+             execution after session {after}: {:?}",
+            witness.snapshot()
+        )
+    });
+    assert!(session > after, "stale session identity");
+    assert_eq!(
+        hub.authority.lock().unwrap().generation("w1"),
+        Some(session),
+        "the running state came from a superseded session"
+    );
+    session
+}
+
 fn authority_caller() -> orch_core::store::Caller {
     orch_core::store::Caller {
         project: "p".into(),
@@ -139,6 +233,10 @@ async fn fresh_observation_of_original_execution_allows_one_transition() {
         .daemon_tick(true)
         .await
         .unwrap();
+    // The mirror started running after this session's Sync, so the worker
+    // reports it once, on a tick; handled after an observation is requested,
+    // that report would revoke the observation.
+    let launch_session = original_running_state_handled(&hub, 0, 1).await;
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             if hub.observe(transition.clone()).await.is_ok() {
@@ -281,6 +379,8 @@ async fn fresh_observation_of_original_execution_allows_one_transition() {
     assert!(authority_apply(&storage, transition.clone()).await.is_err());
     assert!(hub.submits("w1").is_empty());
     connection = spawn_session(ctx.clone(), hub.clone(), config.clone());
+    let reconnect_session = original_running_state_handled(&hub, launch_session, 2).await;
+    assert_ne!(reconnect_session, launch_session);
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             if hub.observe(transition.clone()).await.is_ok() {
@@ -360,6 +460,8 @@ async fn fresh_observation_of_original_execution_allows_one_transition() {
     transition.action = PeerAction::Reattach;
     assert!(hub.submits("w1").is_empty());
     connection = spawn_session(ctx.clone(), hub.clone(), config.clone());
+    // This hub is new, so its witness holds no report from an earlier session.
+    original_running_state_handled(&hub, 0, 2).await;
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             if hub.observe(transition.clone()).await.is_ok() {
