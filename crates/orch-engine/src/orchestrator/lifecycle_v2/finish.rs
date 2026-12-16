@@ -526,7 +526,32 @@ fn close_unit(u: &mut dyn UnitOfWork, r: &FinishRecord) -> Result<Staged> {
 }
 
 #[cfg(test)]
+pub(super) async fn assert_b2_late_retry(
+    storage: &dyn Storage,
+    caller: Caller,
+    record: FinishRecord,
+) {
+    use orch_core::store::finish::RunOnlyWrite;
+    assert!(matches!(
+        finish_once(storage, caller, record).await.unwrap(),
+        FinishOutcome::RunOnly {
+            wrote: RunOnlyWrite::Nothing,
+            ..
+        }
+    ));
+}
+
+#[cfg(test)]
 mod owner_tests;
 
 #[cfg(test)]
 mod decision_tests;
+
+#[cfg(test)]
+pub(super) use {
+    owner_tests::{
+        CommitControl, CommitFault, assert_b2_writer_exclusions, assert_skipped_landing,
+        check_joined_h2, spool as disposal_test_spool, synthetic_sqlite,
+    },
+    tests::{seed as disposal_test_record, seed_for as disposal_record_for},
+};

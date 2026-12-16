@@ -2795,3 +2795,73 @@ async fn owned_branch_publication_round_trips_and_mismatched_metadata_blocks_rec
         }
     }
 }
+
+#[tokio::test]
+async fn join_retry_due_boundary_and_budget_are_typed_on_both_ports() {
+    for kind in ["sqlite", "file"] {
+        for (attempts, now, explicit) in [
+            (1, 9_999, false),
+            (1, 10_000, false),
+            (1, 9_999, true),
+            (3, 10_000, false),
+            (3, 10_000, true),
+        ] {
+            let fixture = Fixture::new(kind).await;
+            let storage = fixture.storage.as_ref();
+            seed(storage, TaskStatus::Retrying, attempts, true).await;
+            let before = state(storage).await;
+            let mut req = request();
+            req.selection.now_ms = now;
+            req.explicit = explicit;
+            let mut replay = request();
+            replay.selection.now_ms = now;
+            replay.explicit = explicit;
+            let outcome = prepare(storage, req).await;
+            match (attempts, now, explicit, outcome) {
+                (3, _, _, PrepareOutcome::Exhausted(row)) => {
+                    assert_eq!(row, before.0[0]);
+                    assert_eq!(state(storage).await, before);
+                }
+                (_, 9_999, false, PrepareOutcome::Refused(Refusal::RetryNotDue { due_at })) => {
+                    assert_eq!(due_at, 10_000);
+                    assert_eq!(state(storage).await, before);
+                }
+                (1, 10_000, _, PrepareOutcome::Prepared(prepared))
+                | (1, 9_999, true, PrepareOutcome::Prepared(prepared)) => {
+                    assert!(matches!(&prepared.run.entity, Entity::Run(run) if run.attempt == 2));
+                    let after = state(storage).await;
+                    assert!(matches!(&after.0[0].entity, Entity::Task(task) if task.attempts == 2));
+                    assert_eq!(after.1.as_slice(), std::slice::from_ref(&prepared.lease));
+                    assert!(after.3.is_none());
+                    assert!(matches!(
+                        prepare(storage, replay).await,
+                        PrepareOutcome::Replay(Some(run)) if run == prepared.lease.run
+                    ));
+                    let mut changed = request();
+                    changed.selection.now_ms = now;
+                    changed.explicit = !explicit;
+                    changed.request_sha256 = "b".repeat(64);
+                    assert!(matches!(
+                        prepare_start(
+                            storage,
+                            caller(),
+                            changed,
+                            NoopSpawnAdmission.reserve().await,
+                            CancellationToken::new()
+                        )
+                        .await,
+                        Err(StartError::RequestKeyConflict)
+                    ));
+                    assert_eq!(state(storage).await, after);
+                }
+                _ => panic!(
+                    "retry admission classification: {kind} attempts={attempts} now={now} explicit={explicit}"
+                ),
+            }
+            eprintln!("{kind}: typed retry attempts={attempts} now={now} explicit={explicit}");
+            if let Some(sql) = fixture.sqlite {
+                sql.close().await.unwrap();
+            }
+        }
+    }
+}

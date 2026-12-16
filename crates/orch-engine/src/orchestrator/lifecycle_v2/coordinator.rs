@@ -11,12 +11,16 @@ use super::{
         StartPhase,
     },
 };
+#[cfg(test)]
+use crate::container::held_launch::LaunchRecord;
 use crate::container::{
     RetryDiagnosticScratch,
     finish_spool::port::{FinishPolicy, FinishRecord, FinishSpool, RetryObservation},
-    held_launch::Factory,
+    held_launch::{Factory, LaunchRefused, LaunchSettlement, ReapUnresolved, classify_shell_exit},
     restart_authority::RenewError,
 };
+mod disposal;
+use disposal::{Disposals, PendingDisposal};
 use futures::StreamExt;
 use orch_core::{
     adapter::{AgentEventKind, ExecuteParams},
@@ -184,6 +188,10 @@ pub(super) enum Error {
         primary: Box<StoreError>,
         cleanup: Option<orch_core::Error>,
     },
+    #[error("native peer phase failed: {0}")]
+    Peer(String),
+    #[error("remote directory or link: {0}")]
+    Remote(String),
     #[error("lifecycle stopped or full")]
     Stopped,
     #[error("lifecycle worker lost")]
@@ -191,6 +199,89 @@ pub(super) enum Error {
     #[error("process or workspace failure: {0}")]
     Process(#[from] orch_core::Error),
 }
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "criterion aborted before release; authority: {}; child: {}; continuation: {}",
+    bounded_debug(.authority),
+    bounded_debug(.child),
+    bounded_debug(.continuation)
+)]
+pub(super) struct CriterionAbort {
+    pub authority: Option<Error>,
+    pub child: Option<orch_core::Error>,
+    pub continuation: Option<orch_core::Error>,
+}
+
+/// Worker exits that retain native custody do not consume the coordinator's
+/// failure budget. A retained error can still carry an independent fatal cause.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorkerFailure {
+    CustodyOnly,
+    ParkedDisposal,
+    Fatal,
+}
+
+fn classify_worker_failure(error: &Error, disposal_parked: bool) -> WorkerFailure {
+    if disposal_parked {
+        return WorkerFailure::ParkedDisposal;
+    }
+    let typed_reap = |error: &orch_core::Error| ReapUnresolved::of(error).is_some();
+    let custody_only = match error {
+        Error::Reap { cleanup, .. } => {
+            let abort = match cleanup {
+                orch_core::Error::Io { source, .. } => source
+                    .get_ref()
+                    .and_then(|cause| cause.downcast_ref::<CriterionAbort>()),
+                _ => None,
+            };
+            match abort {
+                Some(abort) => {
+                    abort.authority.is_none()
+                        && [&abort.child, &abort.continuation]
+                            .into_iter()
+                            .flatten()
+                            .any(typed_reap)
+                }
+                None => typed_reap(cleanup) || start::retained_launch(cleanup).is_some(),
+            }
+        }
+        Error::Start(start) if let StartError::AfterClaim(failure) = start.as_ref() => {
+            let native_only = match failure.cause.as_ref() {
+                StartError::Cancelled => true,
+                // These RunningConfirmed process errors come from release or
+                // delivery. Storage and authority failures keep their own variants.
+                StartError::Process(cause) => {
+                    typed_reap(cause)
+                        || failure.launch_unconfirmed()
+                        || failure.phase == StartPhase::RunningConfirmed
+                }
+                _ => false,
+            };
+            native_only && (failure.launch_unconfirmed() || failure.native_errors().any(typed_reap))
+        }
+        // Each wrapper has its own primary. A native cleanup error cannot
+        // override a renewal, authority stop or failed mail acknowledgement.
+        Error::RenewalReap { .. }
+        | Error::ElapsedStopped(_)
+        | Error::Mail { .. }
+        | Error::Store(_)
+        | Error::Start(_)
+        | Error::Finish { .. }
+        | Error::Completion { .. }
+        | Error::UnconfirmedStart { .. }
+        | Error::Peer(_)
+        | Error::Remote(_)
+        | Error::Stopped
+        | Error::WorkerLost
+        | Error::Process(_) => false,
+    };
+    if custody_only {
+        WorkerFailure::CustodyOnly
+    } else {
+        WorkerFailure::Fatal
+    }
+}
+
 /// What accompanies a stop: the adapter's own error when the child ended
 /// differently, the owned cleanup that is still unresolved when the reap
 /// failed, which is kept typed and never compensated, and the start failure a
@@ -208,7 +299,10 @@ pub(super) struct ElapsedStop {
     pub start: Option<Box<StartError>>,
 }
 impl Error {
-    fn elapsed_stopped(adapter: Option<String>, cleanup: Option<orch_core::Error>) -> Self {
+    pub(super) fn elapsed_stopped(
+        adapter: Option<String>,
+        cleanup: Option<orch_core::Error>,
+    ) -> Self {
         Self::ElapsedStopped(Box::new(ElapsedStop {
             adapter,
             cleanup,
@@ -267,24 +361,45 @@ pub(super) enum Outcome {
 pub(super) struct Report {
     pub completed: usize,
     pub failed: usize,
+    #[cfg(test)]
+    cancelled_joins: usize,
     pub blocked: usize,
     pub active: usize,
     pub stopping: bool,
     pub restart_remaining: usize,
+    pub pending_disposals: usize,
     pub finish: FinishReport,
 }
 type Completion = Arc<Result<Outcome>>;
+enum Joined {
+    Run {
+        task: String,
+        result: Completion,
+        failure: Option<WorkerFailure>,
+    },
+    Disposal,
+}
 struct Workers {
-    tasks: JoinSet<(String, Completion)>,
+    tasks: JoinSet<Joined>,
     retained: Vec<Completion>,
     report: Report,
 }
 pub(super) struct Job {
     response: oneshot::Receiver<Completion>,
+    #[cfg(test)]
+    worker: Option<tokio::task::AbortHandle>,
 }
 impl Job {
     pub(super) async fn wait(self) -> Result<Completion> {
         self.response.await.map_err(|_| Error::WorkerLost)
+    }
+}
+pub(super) struct DisposalJob {
+    response: oneshot::Receiver<Result<()>>,
+}
+impl DisposalJob {
+    pub(super) async fn wait(self) -> Result<()> {
+        self.response.await.map_err(|_| Error::WorkerLost)?
     }
 }
 #[derive(Clone, Copy)]
@@ -295,6 +410,7 @@ enum ControlPhase {
 }
 pub(super) struct Control {
     token: CancellationToken,
+    disposal_failed: AtomicBool,
     phase: std::sync::Mutex<ControlPhase>,
     /// The original child while this lifecycle holds it: set when the child is
     /// released, cleared as soon as it is reaped. It is in memory only, so a
@@ -306,6 +422,28 @@ pub(super) struct Control {
     seams: Seams,
 }
 
+#[cfg(test)]
+type StartBarrier = std::sync::Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>;
+
+#[cfg(test)]
+type ProofWitness = (Lease, orch_core::Result<tests::OriginalProof>);
+#[cfg(test)]
+type WorkerWitness = Box<dyn FnOnce(&Result<Outcome>) + Send>;
+
+#[cfg(test)]
+pub(super) enum CriterionStream {
+    Eof,
+    Error(orch_core::adapter::AdapterError),
+}
+
+#[cfg(test)]
+type CriterionPhysicalObservation = (
+    tokio::time::Instant,
+    bool,
+    bool,
+    Option<orch_core::process::ExitOutcome>,
+);
+
 /// Test pins inside the settlement of a failed start. Each runs once, holding
 /// no lock of its own: `classified` after the start is classified and before
 /// its terminal is chosen, `ordered` once the completion is admitted and before
@@ -313,8 +451,72 @@ pub(super) struct Control {
 #[cfg(test)]
 #[derive(Default)]
 pub(super) struct Seams {
+    original_proof: std::sync::Mutex<Option<oneshot::Sender<ProofWitness>>>,
+    worker_outcome: std::sync::Mutex<Option<WorkerWitness>>,
     pub(super) classified: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub(super) ordered: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    pub(super) start_before_hold: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    pub(super) criteria_before_run: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    pub(super) criterion_before_hold: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    pub(super) criterion_physical_observation:
+        std::sync::Mutex<Option<oneshot::Sender<CriterionPhysicalObservation>>>,
+    pub(super) criterion_before_release: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    pub(super) criterion_before_delivery: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    pub(super) criterion_capture_error: std::sync::Mutex<Option<StoreError>>,
+    pub(super) criterion_collector_sequence: std::sync::Mutex<Option<u64>>,
+    ordinary_unconfirmed_exit: std::sync::Mutex<Option<AdvisoryObserver>>,
+    after_advisory: std::sync::Mutex<Option<oneshot::Receiver<AdvisoryStop>>>,
+    advisory_stop: std::sync::Mutex<Option<oneshot::Sender<AdvisoryStop>>>,
+    pub(super) ordinary_stream_failure:
+        std::sync::Mutex<Option<oneshot::Receiver<orch_core::adapter::AdapterError>>>,
+    pub(super) ordinary_collector_sequence: std::sync::Mutex<Option<u64>>,
+    pub(super) criterion_stream: std::sync::Mutex<Option<CriterionStream>>,
+    pub(super) criterion_output_exceeded: AtomicBool,
+    pub(super) criterion_timeout: std::sync::Mutex<Option<std::time::Duration>>,
+    /// What this dispatch's live renewals and its reap observed, for a test.
+    pub(super) renewal: Arc<crate::container::restart_authority::renewal_witness::RenewalWitness>,
+    pub(super) finish_submissions: std::sync::atomic::AtomicUsize,
+    pub(super) before_hold: StartBarrier,
+    pub(super) after_hold: StartBarrier,
+    pub(super) ordinary_factory: std::sync::Mutex<Option<Arc<Factory>>>,
+    pub(super) after_criterion_hold: StartBarrier,
+    pub(super) before_criterion_hold: StartBarrier,
+    pub(super) cancelled_launch_recheck: StartBarrier,
+    pub(super) before_release: StartBarrier,
+    completed_b2_aborts: std::sync::Mutex<Vec<orch_core::process::ProcessIdentity>>,
+    x6_start: std::sync::Mutex<Option<Arc<start::X6Start>>>,
+    pub(super) before_delivery: StartBarrier,
+    pub(super) after_delivery: StartBarrier,
+    pub(super) before_criterion_delivery: StartBarrier,
+    pub(super) after_criterion_delivery: StartBarrier,
+    pub(super) launch_observer:
+        std::sync::Mutex<Option<oneshot::Sender<(LaunchRecord, CancellationToken)>>>,
+}
+
+#[cfg(test)]
+type AdvisoryObserver = Box<
+    dyn FnOnce(
+            &Lease,
+            &orch_core::process::ProcessIdentity,
+            Option<orch_core::process::ExitOutcome>,
+        ) + Send,
+>;
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum AdvisoryStop {
+    Cancel,
+    Deadline,
+    Stall,
+}
+
+#[cfg(test)]
+impl Control {
+    fn observe_advisory_stop(&self, stop: AdvisoryStop) {
+        if let Some(observer) = self.seams.advisory_stop.lock().unwrap().take() {
+            let _ = observer.send(stop);
+        }
+    }
 }
 
 /// A non-authoritative tail of the actual collector, using its own sequence
@@ -366,6 +568,7 @@ impl Control {
     fn new() -> Self {
         Self {
             token: CancellationToken::new(),
+            disposal_failed: AtomicBool::new(false),
             phase: std::sync::Mutex::new(ControlPhase::Open),
             supervision: std::sync::Mutex::new(None),
             live: std::sync::Mutex::new(LiveEvents::default()),
@@ -373,8 +576,64 @@ impl Control {
             seams: Seams::default(),
         }
     }
+    pub(super) fn cancellation(&self) -> &CancellationToken {
+        &self.token
+    }
+
     #[cfg(test)]
-    fn seam(
+    pub(super) fn observe_criterion_release(
+        &self,
+        token: &CancellationToken,
+        advisory: Option<orch_core::process::ExitOutcome>,
+    ) {
+        if let Some(send) = self
+            .seams
+            .criterion_physical_observation
+            .lock()
+            .unwrap()
+            .take()
+        {
+            let _ = send.send((
+                tokio::time::Instant::now(),
+                self.token.is_cancelled(),
+                token.is_cancelled(),
+                advisory,
+            ));
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn criterion_collector_sequence(&self) -> Option<u64> {
+        self.seams
+            .criterion_collector_sequence
+            .lock()
+            .unwrap()
+            .take()
+    }
+
+    #[cfg(test)]
+    pub(super) fn observe_criterion_output_limit(&self, exceeded: bool) {
+        self.seams
+            .criterion_output_exceeded
+            .store(exceeded, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(super) fn criterion_stream(&self) -> Option<CriterionStream> {
+        self.seams.criterion_stream.lock().unwrap().take()
+    }
+
+    #[cfg(test)]
+    pub(super) fn criterion_timeout(&self, default: std::time::Duration) -> std::time::Duration {
+        self.seams
+            .criterion_timeout
+            .lock()
+            .unwrap()
+            .unwrap_or(default)
+    }
+
+    #[cfg(test)]
+    pub(super) fn seam(
         &self,
         which: impl FnOnce(&Seams) -> &std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     ) {
@@ -400,6 +659,82 @@ impl Control {
             }
         }
     }
+    /// Order an accepted cancel (including shutdown) with physical release.
+    /// Release leaves the run cancellable so its supervisor can stop and reap it.
+    pub(super) fn release(
+        &self,
+        child: orch_core::process::HeldChild,
+    ) -> std::result::Result<
+        orch_core::Result<orch_core::process::SpawnedChild>,
+        orch_core::process::HeldChild,
+    > {
+        let _phase = self.phase.lock().unwrap_or_else(|error| error.into_inner());
+        if self.token.is_cancelled() {
+            return Err(child);
+        }
+        Ok(child.release())
+    }
+
+    #[cfg(test)]
+    pub(super) fn take_x6_start(&self) -> Option<Arc<start::X6Start>> {
+        self.seams.x6_start.lock().unwrap().take()
+    }
+
+    #[cfg(test)]
+    pub(super) async fn before_release(&self) {
+        Self::start_barrier(&self.seams.before_release).await;
+    }
+
+    #[cfg(test)]
+    pub(super) fn record_b2_abort(&self, child: orch_core::process::ProcessIdentity) {
+        self.seams.completed_b2_aborts.lock().unwrap().push(child);
+    }
+
+    #[cfg(test)]
+    pub(super) async fn before_delivery(&self) {
+        Self::start_barrier(&self.seams.before_delivery).await;
+    }
+
+    #[cfg(test)]
+    pub(super) async fn after_delivery(&self) {
+        Self::start_barrier(&self.seams.after_delivery).await;
+    }
+
+    #[cfg(test)]
+    pub(super) async fn before_criterion_delivery(&self) {
+        Self::start_barrier(&self.seams.before_criterion_delivery).await;
+    }
+
+    #[cfg(test)]
+    pub(super) async fn after_criterion_delivery(&self) {
+        Self::start_barrier(&self.seams.after_criterion_delivery).await;
+    }
+
+    #[cfg(test)]
+    pub(super) async fn after_criterion_hold(&self) {
+        Self::start_barrier(&self.seams.after_criterion_hold).await;
+    }
+
+    #[cfg(test)]
+    pub(super) async fn before_criterion_hold(&self) {
+        Self::start_barrier(&self.seams.before_criterion_hold).await;
+    }
+
+    #[cfg(test)]
+    async fn start_barrier(seam: &StartBarrier) {
+        let barrier = seam.lock().unwrap().take();
+        if let Some((reached, proceed)) = barrier {
+            reached.send(()).unwrap();
+            proceed.await.unwrap();
+        }
+    }
+    #[cfg(test)]
+    pub(super) fn observe_launch(&self, record: &LaunchRecord, token: &CancellationToken) {
+        if let Some(observer) = self.seams.launch_observer.lock().unwrap().take() {
+            let _ = observer.send((record.clone(), token.clone()));
+        }
+    }
+
     /// Atomic with cancel: once an irreversible completion is admitted, callers
     /// cannot report that they cancelled it. Its owner waits for settlement.
     pub(super) fn admit_completion(&self) -> bool {
@@ -449,7 +784,15 @@ impl Drop for Supervising {
         *self.0.supervision.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
+#[cfg(test)]
+tokio::task_local! {
+    static BOUND_TEST: Arc<tests::BoundProbe>;
+}
+
 pub(super) struct Runtime {
+    #[cfg(test)]
+    bound_test: Option<Arc<tests::BoundProbe>>,
+
     deps: Arc<Dependencies>,
     finish: Arc<Owner>,
     serial: Arc<Mutex<()>>,
@@ -458,7 +801,12 @@ pub(super) struct Runtime {
     cancels: std::sync::Mutex<BTreeMap<String, Arc<Control>>>,
     workers: Mutex<Workers>,
     authority: Option<Arc<crate::container::restart_authority::Authority>>,
-    restart_remaining: Arc<std::sync::atomic::AtomicUsize>,
+    continuations: Arc<Continuations>,
+}
+#[derive(Default)]
+struct Continuations {
+    restart_remaining: std::sync::atomic::AtomicUsize,
+    disposals: Disposals,
 }
 impl Runtime {
     #[cfg(test)]
@@ -477,8 +825,10 @@ impl Runtime {
         }
         let finish = Owner::new_runtime(deps.storage.clone(), spool, deps.caller.clone(), lineage);
         Ok(Self {
+            #[cfg(test)]
+            bound_test: None,
             authority: None,
-            restart_remaining: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            continuations: Arc::new(Continuations::default()),
             deps: Arc::new(deps),
             finish,
             serial: Arc::new(Mutex::new(())),
@@ -500,8 +850,18 @@ impl Runtime {
         authority: Arc<crate::container::restart_authority::Authority>,
     ) -> Result<Self> {
         deps.storage = authority.storage(&deps.caller)?;
+        #[cfg(test)]
+        let (spool, probe) = match BOUND_TEST.try_with(Arc::clone) {
+            Ok(probe) => (probe.install(&mut deps, spool), Some(probe)),
+            Err(_) => (spool, None),
+        };
         let mut runtime = Self::assemble(deps, spool, authority.session.lineage.clone())?;
         runtime.authority = Some(authority);
+        #[cfg(test)]
+        if let Some(probe) = probe {
+            probe.observe(&runtime);
+            runtime.bound_test = Some(probe);
+        }
         runtime.recover_startup().await?;
         Ok(runtime)
     }
@@ -509,6 +869,9 @@ impl Runtime {
     /// prior lease and refuse new admission until its actual recovery settles.
     pub(super) async fn recover_startup(&self) -> Result<Report> {
         let _gate = self.serial.lock().await;
+        if self.continuations.disposals.pending() {
+            return Err(Error::Stopped);
+        }
         if !self
             .cancels
             .lock()
@@ -523,7 +886,9 @@ impl Runtime {
         let finish = replay(&self.finish).await?;
         let view = self.deps.storage.read(self.deps.caller.clone()).await?;
         let remaining = view.read_leases().await?.len();
-        self.restart_remaining.store(remaining, Ordering::Release);
+        self.continuations
+            .restart_remaining
+            .store(remaining, Ordering::Release);
         Ok(Report {
             restart_remaining: remaining,
             finish,
@@ -531,6 +896,17 @@ impl Runtime {
         })
     }
     pub(super) async fn dispatch(&self, request: Dispatch) -> Result<Job> {
+        #[cfg(test)]
+        if let Some(command) = self
+            .bound_test
+            .as_ref()
+            .and_then(|probe| probe.take_command(&request))
+        {
+            command(self).await;
+            // A carrier performs no start admission and owns no start receipt.
+            return Err(Error::Stopped);
+        }
+
         if let Some(receipt) = start::replay_start(
             self.deps.storage.as_ref(),
             self.deps.caller.clone(),
@@ -541,9 +917,16 @@ impl Runtime {
         .await
         .map_err(|error| Error::Start(Box::new(error)))?
         {
+            if let Some(run) = &receipt {
+                self.continuations.disposals.offer(run);
+            }
             let (send, response) = oneshot::channel();
             let _ = send.send(Arc::new(Ok(Outcome::Replay(receipt))));
-            return Ok(Job { response });
+            return Ok(Job {
+                response,
+                #[cfg(test)]
+                worker: None,
+            });
         }
 
         let mut workers = self.workers.try_lock().map_err(|_| Error::Stopped)?;
@@ -552,43 +935,97 @@ impl Runtime {
         }
         let mut cancels = self.cancels.lock().unwrap_or_else(|e| e.into_inner());
         if self.closed.load(Ordering::Acquire)
-            || workers.report.failed > 0
-            || self.failed.load(Ordering::Acquire)
+            || self.admission_failed()
             || cancels.contains_key(&request.task)
             || workers.tasks.len() >= self.deps.config.scheduling.max_concurrent_agents
         {
             return Err(Error::Stopped);
         }
         let control = Arc::new(Control::new());
+        #[cfg(test)]
+        if let Some(probe) = &self.bound_test {
+            probe.prepare_control(&request, &control);
+        }
         cancels.insert(request.task.clone(), control.clone());
         let deps = self.deps.clone();
         let finish = self.finish.clone();
         let serial = self.serial.clone();
         let failed = self.failed.clone();
         let authority = self.authority.clone();
-        let remaining = self.restart_remaining.clone();
+        let continuations = self.continuations.clone();
         let (send, response) = oneshot::channel();
-        workers.tasks.spawn(async move {
+        let _worker = workers.tasks.spawn(async move {
             let id = request.task.clone();
-            let result =
-                execute(deps, finish, serial, request, control, authority, remaining).await;
-            let ok = result.is_ok();
-            if !ok {
+            let result = execute(
+                deps,
+                finish,
+                serial,
+                request,
+                control.clone(),
+                authority,
+                continuations,
+            )
+            .await;
+            #[cfg(test)]
+            if let Some(observe) = control.seams.worker_outcome.lock().unwrap().take() {
+                observe(&result);
+            }
+            let failure = result.as_ref().err().map(|error| {
+                classify_worker_failure(error, control.disposal_failed.load(Ordering::Acquire))
+            });
+            if failure == Some(WorkerFailure::Fatal) {
                 failed.store(true, Ordering::Release);
             }
             let result = Arc::new(result);
             let _ = send.send(result.clone());
-            (id, result)
+            Joined::Run {
+                task: id,
+                result,
+                failure,
+            }
         });
-        Ok(Job { response })
+        Ok(Job {
+            response,
+            #[cfg(test)]
+            worker: Some(_worker),
+        })
     }
+    /// One explicit resolution attempt for an already parked removal. The
+    /// worker holds the same admission gate even if the response is dropped.
+    pub(super) async fn resolve_disposal(&self, run: &str, intent: u64) -> Result<DisposalJob> {
+        let mut workers = self.workers.lock().await;
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Error::Stopped);
+        }
+        let permit = self.continuations.disposals.reserve(run, intent)?;
+        let serial = self.serial.clone();
+        let continuations = self.continuations.clone();
+        let deps = self.deps.clone();
+        let finish = self.finish.clone();
+        let (send, response) = oneshot::channel();
+        workers.tasks.spawn(async move {
+            let _gate = serial.lock().await;
+            let result = continuations
+                .disposals
+                .resolve(&deps, &finish, permit)
+                .await;
+            let _ = send.send(result.map_err(disposal_error));
+            Joined::Disposal
+        });
+        Ok(DisposalJob { response })
+    }
+
     fn joined(
         &self,
         workers: &mut Workers,
-        result: std::result::Result<(String, Completion), tokio::task::JoinError>,
+        result: std::result::Result<Joined, tokio::task::JoinError>,
     ) {
         match result {
-            Ok((task, result)) => {
+            Ok(Joined::Run {
+                task,
+                result,
+                failure,
+            }) => {
                 self.cancels
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -596,7 +1033,8 @@ impl Runtime {
                 match result.as_ref() {
                     Ok(Outcome::Blocked(_)) => workers.report.blocked += 1,
                     Ok(_) => workers.report.completed += 1,
-                    Err(_) => workers.report.failed += 1,
+                    Err(_) if failure == Some(WorkerFailure::Fatal) => workers.report.failed += 1,
+                    Err(_) => {}
                 }
                 // Preserve typed primary and secondary errors even when the
                 // response receiver disappeared. The owner drains this inventory.
@@ -604,11 +1042,51 @@ impl Runtime {
                     workers.retained.push(result);
                 }
             }
-            Err(_) => {
+            Ok(Joined::Disposal) => {}
+            Err(_error) => {
+                #[cfg(test)]
+                if _error.is_cancelled() {
+                    workers.report.cancelled_joins += 1;
+                }
                 workers.report.failed += 1;
                 self.failed.store(true, Ordering::Release);
             }
         }
+    }
+    fn admission_failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
+
+    /// Admission for a claim that launches no local child: the same serial
+    /// gate, restart-recovery and finish-replay refusals as a local dispatch.
+    /// The caller holds the guard through its claim transaction.
+    pub(super) async fn admit_claim(
+        &self,
+    ) -> Result<std::result::Result<tokio::sync::OwnedMutexGuard<()>, Blocked>> {
+        if self.closed.load(Ordering::Acquire) || self.admission_failed() {
+            return Err(Error::Stopped);
+        }
+        #[cfg(test)]
+        if let Some(probe) = &self.bound_test {
+            probe.observe_claim_wait();
+        }
+        let gate = self.serial.clone().lock_owned().await;
+        if self.closed.load(Ordering::Acquire) || self.admission_failed() {
+            return Err(Error::Stopped);
+        }
+        if self.continuations.restart_remaining.load(Ordering::Acquire) != 0
+            || self.continuations.disposals.pending()
+        {
+            return Ok(Err(Blocked::Recovery));
+        }
+        if let Some(authority) = &self.authority {
+            // The admission sample is the typed stop (E148), not StaleEpoch.
+            sampled(authority)?;
+        }
+        if !replay(&self.finish).await?.claims_allowed() {
+            return Ok(Err(Blocked::Recovery));
+        }
+        Ok(Ok(gate))
     }
     pub(super) async fn cancel(&self, task: &str) -> bool {
         let cancels = self.cancels.lock().unwrap_or_else(|e| e.into_inner());
@@ -652,7 +1130,9 @@ impl Runtime {
         while let Some(result) = workers.tasks.join_next().await {
             self.joined(&mut workers, result);
         }
-        workers.report.restart_remaining = self.restart_remaining.load(Ordering::Acquire);
+        workers.report.restart_remaining =
+            self.continuations.restart_remaining.load(Ordering::Acquire);
+        workers.report.pending_disposals = self.continuations.disposals.len();
         workers.report.finish = self.finish.report().await;
         workers.report.clone()
     }
@@ -662,6 +1142,7 @@ impl Runtime {
     }
     pub(super) async fn shutdown(&self) -> Report {
         self.closed.store(true, Ordering::Release);
+        self.continuations.disposals.stop();
         {
             let cancels = self.cancels.lock().unwrap_or_else(|e| e.into_inner());
             for token in cancels.values() {
@@ -684,7 +1165,10 @@ struct Selected {
     agents: Vec<Agent>,
     preapproval: bool,
 }
-async fn rows(view: &dyn orch_core::store::ReadSnapshot, filter: Filter) -> Result<Vec<Record>> {
+pub(super) async fn rows(
+    view: &dyn orch_core::store::ReadSnapshot,
+    filter: Filter,
+) -> Result<Vec<Record>> {
     let mut request = PageRequest::default();
     let mut records = Vec::new();
     loop {
@@ -732,8 +1216,46 @@ async fn select(
     {
         return Ok(Err(Blocked::Remote));
     }
+    let tasks = match task_blocker(view.as_ref(), t).await? {
+        Ok(tasks) => tasks,
+        Err(blocked) => return Ok(Err(blocked)),
+    };
+    let preapproval = match view.get(EntityKind::Config, "preapproval").await? {
+        Some(Record {
+            entity: Entity::Config(entry),
+            ..
+        }) => {
+            serde_json::from_str::<bool>(&entry.value).map_err(|_| StoreError::Unrepresentable)?
+        }
+        _ => false,
+    };
+    let agents = rows(view.as_ref(), Filter::Agents)
+        .await?
+        .into_iter()
+        .filter_map(|r| {
+            if let Entity::Agent(a) = r.entity {
+                Some(*a)
+            } else {
+                None
+            }
+        })
+        .collect();
+    Ok(Ok(Selected {
+        task,
+        agent,
+        tasks,
+        agents,
+        preapproval,
+    }))
+}
+/// What keeps a task from starting on any agent: an unmet dependency, an
+/// overlapping scope or a paused goal. Returns every task on success.
+pub(super) async fn task_blocker(
+    view: &dyn orch_core::store::ReadSnapshot,
+    t: &Task,
+) -> Result<std::result::Result<Vec<Task>, Blocked>> {
     let tasks: Vec<_> = rows(
-        view.as_ref(),
+        view,
         Filter::Tasks {
             status: None,
             goal: None,
@@ -765,33 +1287,7 @@ async fn select(
     {
         return Ok(Err(Blocked::Goal));
     }
-    let preapproval = match view.get(EntityKind::Config, "preapproval").await? {
-        Some(Record {
-            entity: Entity::Config(entry),
-            ..
-        }) => {
-            serde_json::from_str::<bool>(&entry.value).map_err(|_| StoreError::Unrepresentable)?
-        }
-        _ => false,
-    };
-    let agents = rows(view.as_ref(), Filter::Agents)
-        .await?
-        .into_iter()
-        .filter_map(|r| {
-            if let Entity::Agent(a) = r.entity {
-                Some(*a)
-            } else {
-                None
-            }
-        })
-        .collect();
-    Ok(Ok(Selected {
-        task,
-        agent,
-        tasks,
-        agents,
-        preapproval,
-    }))
+    Ok(Ok(tasks))
 }
 async fn replay(finish: &Arc<Owner>) -> Result<FinishReport> {
     loop {
@@ -820,11 +1316,13 @@ async fn execute(
     request: Dispatch,
     control: Arc<Control>,
     authority: Option<Arc<crate::container::restart_authority::Authority>>,
-    remaining: Arc<std::sync::atomic::AtomicUsize>,
+    continuations: Arc<Continuations>,
 ) -> Result<Outcome> {
     let token = control.token.clone();
     let gate = serial.lock().await;
-    if remaining.load(Ordering::Acquire) != 0 {
+    if continuations.restart_remaining.load(Ordering::Acquire) != 0
+        || continuations.disposals.pending()
+    {
         return Ok(Outcome::Blocked(Blocked::Recovery));
     }
     if let Some(authority) = &authority {
@@ -911,6 +1409,7 @@ async fn execute(
             let authority = authority.clone();
             let deps = deps.clone();
             let token = token.clone();
+            let control = control.clone();
             async move {
                 let (Entity::Task(task), Entity::Agent(agent)) =
                     (&prepared.task.entity, &prepared.agent.entity)
@@ -951,9 +1450,17 @@ async fn execute(
                     env,
                     inherit_env: EnvInheritance::Full,
                     config: prompt.config,
+                    #[cfg(not(test))]
                     cancel: token,
+                    #[cfg(test)]
+                    cancel: token.clone(),
                 };
-                let pending = deps.factory.start(
+                let factory = &deps.factory;
+                #[cfg(test)]
+                let target = control.seams.ordinary_factory.lock().unwrap().take();
+                #[cfg(test)]
+                let factory = target.as_ref().unwrap_or(factory);
+                let pending = factory.start(
                     &agent.adapter,
                     params,
                     prepared.admission.take().ok_or(StartError::Admission)?,
@@ -966,8 +1473,23 @@ async fn execute(
                         HeldEntry::SharedRoot(project_root)
                     }
                 };
-                let launch = pending.hold(entry).await?;
+                #[cfg(test)]
+                {
+                    Control::start_barrier(&control.seams.before_hold).await;
+                    control.seam(|seams| &seams.start_before_hold);
+                }
+                let record = pending.launch_record();
+                #[cfg(test)]
+                control.observe_launch(&record, &token);
+                prepared.retain_launch(record);
+                let launch = pending
+                    .hold_evidenced(entry)
+                    .await
+                    .map_err(LaunchRefused::into_cause)?;
+                #[cfg(test)]
+                Control::start_barrier(&control.seams.after_hold).await;
                 prepared.restart = authority;
+                prepared.control = Some(control);
                 *prepared_capability
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = Some(workspace);
@@ -1054,6 +1576,10 @@ async fn execute(
     // Custody a controller may be told about exists only from here, with the
     // child released, until the reaper below has run. A lease claimed for a
     // child that never got this far was never custody.
+    #[cfg(test)]
+    if let Some(send) = control.seams.original_proof.lock().unwrap().take() {
+        let _ = send.send((lease.clone(), supervised.original_completion()));
+    }
     let supervision = control.supervise(super::assembly::Supervision {
         run: running.id.clone(),
         lease: lease.clone(),
@@ -1088,6 +1614,26 @@ async fn execute(
         });
     }
     let mut collector = Collector::default();
+    #[cfg(test)]
+    if let Some(sequence) = control
+        .seams
+        .ordinary_collector_sequence
+        .lock()
+        .unwrap()
+        .take()
+    {
+        collector = Collector::after(sequence);
+    }
+    #[cfg(test)]
+    {
+        let mock = control.seams.ordinary_stream_failure.lock().unwrap().take();
+        if let Some(mock) = mock {
+            supervised.handle.events = Box::pin(
+                futures::stream::once(mock)
+                    .filter_map(|observation| async move { observation.ok().map(Err) }),
+            );
+        }
+    }
     let mut usage = orch_core::RunUsage::new(agent.config.model.as_deref(), None);
     let mut error = None;
     let mut result = None;
@@ -1114,6 +1660,7 @@ async fn execute(
     let stalled = tokio::time::sleep_until(supervision_started + stall_duration);
     tokio::pin!(deadline, stalled);
     let mut deadline_status = None;
+    let mut unconfirmed_exit = false;
     loop {
         let item = tokio::select! {
             biased;
@@ -1133,7 +1680,10 @@ async fn execute(
                 let Some(evidence) = evidence.clone() else {
                     renewal_failure = Some(StoreError::StaleEpoch.into()); break;
                 };
-                match renew_supervised(&deps, authority, &mut supervised, &run, &lease, &evidence).await {
+                let renewed = renew_supervised(&deps, authority, &mut supervised, &run, &lease, &evidence);
+                #[cfg(test)]
+                let renewed = control.seams.renewal.scope(renewed);
+                match renewed.await {
                     Ok(live) => renewing = live,
                     Err(error) => {
                         renewal_failure = Some(error);
@@ -1146,6 +1696,35 @@ async fn execute(
         };
         let Some(item) = item else { break };
         match item {
+            Err(cause) if cause.is_unconfirmed_exit() => {
+                unconfirmed_exit = true;
+                #[cfg(test)]
+                {
+                    let observer = control
+                        .seams
+                        .ordinary_unconfirmed_exit
+                        .lock()
+                        .unwrap()
+                        .take();
+                    let barrier = control.seams.after_advisory.lock().unwrap().take();
+                    if let Some(observer) = observer {
+                        let proof = supervised.original_completion().expect("original child");
+                        observer(&lease, proof.identity(), supervised.original_exit());
+                    }
+                    if let Some(barrier) = barrier {
+                        match barrier.await {
+                            Ok(AdvisoryStop::Deadline) => {
+                                deadline.as_mut().reset(tokio::time::Instant::now());
+                            }
+                            Ok(AdvisoryStop::Stall) => {
+                                stalled.as_mut().reset(tokio::time::Instant::now());
+                            }
+                            Ok(AdvisoryStop::Cancel) | Err(_) => {}
+                        }
+                    }
+                }
+                break;
+            }
             Err(cause) => {
                 error_kind = error_kind.or(Some(cause.kind));
                 error = Some(cause.to_string());
@@ -1192,7 +1771,55 @@ async fn execute(
             }
         }
     }
-    let reaped = supervised.reap().await;
+    // Even an empty or dropped advisory must go through the original reaper.
+    // Keep its bounded wait running through deadline or cancellation.
+    #[cfg(test)]
+    if let Ok(proof) = supervised.original_completion() {
+        control.seams.renewal.reap_started(
+            proof.identity(),
+            proof.state(),
+            renewal_failure.as_ref(),
+            token.is_cancelled(),
+            deadline_status.is_some(),
+            error.is_some(),
+            unconfirmed_exit,
+        );
+    }
+    let reap = supervised.reap_outcome();
+    tokio::pin!(reap);
+    let reaped = tokio::select! {
+        biased;
+        _ = token.cancelled(), if unconfirmed_exit => {
+            #[cfg(test)]
+            control.observe_advisory_stop(AdvisoryStop::Cancel);
+            reap.await
+        },
+        _ = &mut deadline, if unconfirmed_exit => {
+            #[cfg(test)]
+            control.observe_advisory_stop(AdvisoryStop::Deadline);
+            deadline_status = Some(RunStatus::TimedOut);
+            error = Some("Agent execution timed out".into());
+            error_kind = Some(orch_domain::AdapterErrorKind::Timeout);
+            reap.await
+        }
+        _ = &mut stalled, if unconfirmed_exit => {
+            #[cfg(test)]
+            control.observe_advisory_stop(AdvisoryStop::Stall);
+            error = Some("Agent stalled (no events)".into());
+            reap.await
+        }
+        reaped = &mut reap => reaped,
+    };
+    let reaped = reaped.map(|outcome| {
+        if unconfirmed_exit
+            && !token.is_cancelled()
+            && error.is_none()
+            && let Some(cause) = classify_shell_exit(outcome)
+        {
+            error_kind = error_kind.or(Some(cause.kind));
+            error = Some(cause.message);
+        }
+    });
     // Live custody ends with the reap attempt, before completion can wait.
     drop(supervision);
     // An exit that no renewal confirmed (EOF, a stream error, cancel, deadline
@@ -1243,14 +1870,24 @@ async fn execute(
     // Capture the complete configured sequence before command execution, even
     // when a later observation fails or only a fail-fast prefix is produced.
     let captured = if status == RunStatus::Succeeded {
-        super::completion::authorized(&deps, &run, &lease)
-            .await
-            .map(|row| {
-                let Entity::Task(task) = row.entity else {
-                    unreachable!()
-                };
-                task.review_criteria.unwrap_or_default()
-            })
+        async {
+            #[cfg(test)]
+            {
+                let fault = control.seams.criterion_capture_error.lock().unwrap().take();
+                if let Some(error) = fault {
+                    return Err(Error::Store(error));
+                }
+            }
+            super::completion::authorized(&deps, &run, &lease)
+                .await
+                .map(|row| {
+                    let Entity::Task(task) = row.entity else {
+                        unreachable!()
+                    };
+                    task.review_criteria.unwrap_or_default()
+                })
+        }
+        .await
     } else {
         Ok(vec![])
     };
@@ -1266,12 +1903,14 @@ async fn execute(
     let criteria = if let Some(error) = capture_error {
         Err(error)
     } else if status == RunStatus::Succeeded {
+        #[cfg(test)]
+        control.seam(|seams| &seams.criteria_before_run);
         super::criteria::run(
             &deps,
             &run,
             &lease,
             workspace.as_ref(),
-            token.clone(),
+            &control,
             &mut collector,
             &configuration,
         )
@@ -1391,7 +2030,69 @@ async fn execute(
             }
         });
     }
-    let disposition = match finish.submit_collected(record, collector).await {
+    let lease_task = lease.task.clone();
+    #[cfg(test)]
+    control
+        .seams
+        .finish_submissions
+        .fetch_add(1, Ordering::Relaxed);
+    let result = settle_completed(
+        &deps,
+        &finish,
+        &continuations.disposals,
+        lease,
+        effects,
+        record,
+        collector,
+    )
+    .await;
+    if result.is_err() && continuations.disposals.contains_task(&lease_task) {
+        control.disposal_failed.store(true, Ordering::Release);
+    }
+    result
+}
+
+async fn settle_completed(
+    deps: &Dependencies,
+    finish: &Arc<Owner>,
+    disposals: &Disposals,
+    lease: Lease,
+    effects: Result<super::completion::Effects>,
+    record: FinishRecord,
+    collector: Collector,
+) -> Result<Outcome> {
+    let record_removes_workspace = record.policy.remove_workspace;
+    #[cfg(test)]
+    let submitted = record.clone();
+    let settled = finish.submit_collected(record, collector).await;
+    #[cfg(test)]
+    finish.observe_finish(|| {
+        super::finish::owner::FinishEvent::CoordinatorReturn(submitted, settled)
+    });
+    if record_removes_workspace && let Some(intent) = finish.workspace_intent(&lease.run).await {
+        let effects = effects.expect("workspace removal requires successful completion effects");
+        let ack_pending = match settled {
+            Ok(Disposition::Committed) => false,
+            Err(FinishFailure::Spool(_)) => true,
+            Err(failure) => {
+                return Err(Error::Finish {
+                    failure,
+                    primary: None,
+                });
+            }
+            Ok(disposition) => return Ok(Outcome::Finished(disposition)),
+        };
+        disposals
+            .run(
+                deps,
+                finish,
+                PendingDisposal::new(lease, effects, intent, ack_pending),
+            )
+            .await
+            .map_err(disposal_error)?;
+        return Ok(Outcome::Finished(Disposition::Committed));
+    }
+    let disposition = match settled {
         Ok(disposition) => disposition,
         Err(failure) => {
             return Err(Error::Finish {
@@ -1400,28 +2101,21 @@ async fn execute(
             });
         }
     };
-    match effects {
-        Ok(effects) => {
-            if disposition == Disposition::Committed {
-                let intent = finish.workspace_intent(&lease.run).await;
-                let id = intent.as_ref().map(|i| i.id);
-                if intent.is_some() {
-                    super::completion::cleanup(&deps, &lease, &effects, intent).await?;
-                    if let Some(id) = id {
-                        finish.forget_workspace_intent(&lease.run, id).await;
-                    }
-                }
-            }
-        }
-        Err(primary) => {
-            return Err(Error::Completion {
-                primary: Box::new(primary),
-                finish: disposition,
-                cleanup: None,
-            });
-        }
+    if let Err(primary) = effects {
+        return Err(Error::Completion {
+            primary: Box::new(primary),
+            finish: disposition,
+            cleanup: None,
+        });
     }
     Ok(Outcome::Finished(disposition))
+}
+fn disposal_error(error: Error) -> Error {
+    Error::Completion {
+        primary: Box::new(error),
+        finish: Disposition::Committed,
+        cleanup: None,
+    }
 }
 /// A terminal original reaper result ends live renewal, but never replaces the
 /// current session/run/lease fences. Expiry alone may have changed on wake.
@@ -1497,7 +2191,13 @@ async fn renew_supervised(
                 .await
                 .map_err(|_| StoreError::StaleEpoch)?
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                #[cfg(test)]
+                crate::container::restart_authority::renewal_witness::refused(
+                    lease, evidence, &error,
+                );
+                return Err(error);
+            }
         }
     };
     if exit.code.is_none() && exit.signal.is_none() {
@@ -1591,9 +2291,29 @@ async fn settle_failed_start(
     task: &Task,
     agent: &Agent,
     started: Instant,
-    failure: Box<start::ClaimFailure>,
+    mut failure: Box<start::ClaimFailure>,
 ) -> Result<Outcome> {
-    let unresolved = failure.cleanup.is_some() || failure.delivery_cleanup.is_some();
+    // The caller has released the serial claim guard. A cancelled preparation
+    // can settle if the original owner confirms no launch or reap within its
+    // return bound, including when shutdown is already draining that child.
+    if matches!(failure.cause.as_ref(), StartError::Cancelled)
+        && let Some(record) = failure.cleanup.as_ref().and_then(start::retained_launch)
+    {
+        #[cfg(test)]
+        Control::start_barrier(&control.seams.cancelled_launch_recheck).await;
+        let proof = record.settle_within(deps.factory.reap_return_bound()).await;
+        if matches!(
+            proof,
+            LaunchSettlement::NoLaunch | LaunchSettlement::Reaped(_)
+        ) {
+            failure.cleanup = None;
+        }
+    }
+    let unresolved = failure.cleanup.is_some()
+        || failure.delivery_cleanup.is_some()
+        || failure
+            .native_errors()
+            .any(|error| ReapUnresolved::of(error).is_some());
     let decision = claim_stop(
         authority.is_some(),
         failure.phase,
@@ -1660,6 +2380,11 @@ async fn settle_failed_start(
         },
         None,
     )?;
+    #[cfg(test)]
+    control
+        .seams
+        .finish_submissions
+        .fetch_add(1, Ordering::Relaxed);
     if let Err(finish_failure) = finish.submit(record).await {
         return Err(Error::Finish {
             failure: finish_failure,

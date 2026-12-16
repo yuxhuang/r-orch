@@ -6,6 +6,11 @@
 //! by their ports; a held child is the only accepted second-transaction input.
 use std::{sync::Arc, time::Duration};
 
+#[cfg(target_os = "linux")]
+use crate::container::held_launch::{LaunchRecord, LaunchSettlement};
+#[cfg(target_os = "linux")]
+use std::sync::Mutex;
+
 use orch_core::{
     process::{HeldChild, HeldProcessManager, SpawnReservation, SpawnedChild},
     store::{
@@ -50,6 +55,15 @@ pub(super) enum StartError {
 }
 type Result<T> = std::result::Result<T, StartError>;
 
+#[cfg(test)]
+pub(super) struct X6Start {
+    pub(super) process: orch_core::process::ProcessIdentity,
+    pub(super) claim: Lease,
+    pub(super) writer: crate::container::assembly::CommitControl,
+    pub(super) readback: tokio::sync::Notify,
+    pub(super) confirm: tokio::sync::Semaphore,
+}
+
 /// Durable identity only: this is never admission or release authority.
 #[derive(Debug, Clone)]
 pub(super) struct ClaimedStart {
@@ -82,6 +96,73 @@ pub(super) struct ClaimFailure {
     pub(super) cause: Box<StartError>,
     pub(super) cleanup: Option<orch_core::Error>,
     pub(super) delivery_cleanup: Option<orch_core::Error>,
+}
+
+/// Keeps the original launch's evidence available after preparation drops.
+#[cfg(target_os = "linux")]
+#[derive(Debug, thiserror::Error)]
+#[error("held launch may have created a child before preparation ended")]
+struct LaunchUnconfirmed {
+    record: LaunchRecord,
+    #[source]
+    cause: Option<orch_core::Error>,
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn unconfirmed_launch(record: LaunchRecord) -> orch_core::Error {
+    launch_custody_error(record, None)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn unconfirmed_launch_after(
+    record: LaunchRecord,
+    cause: orch_core::Error,
+) -> orch_core::Error {
+    launch_custody_error(record, Some(cause))
+}
+
+#[cfg(target_os = "linux")]
+fn launch_custody_error(record: LaunchRecord, cause: Option<orch_core::Error>) -> orch_core::Error {
+    orch_core::Error::Io {
+        context: "held launch custody".into(),
+        path: None,
+        source: std::io::Error::other(LaunchUnconfirmed { record, cause }),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn launch_custody(error: &orch_core::Error) -> Option<&LaunchUnconfirmed> {
+    let orch_core::Error::Io { source, .. } = error else {
+        return None;
+    };
+    source.get_ref()?.downcast_ref::<LaunchUnconfirmed>()
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn retained_launch(error: &orch_core::Error) -> Option<&LaunchRecord> {
+    launch_custody(error).map(|pending| &pending.record)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn retained_launch_cause(error: &orch_core::Error) -> Option<&orch_core::Error> {
+    launch_custody(error)?.cause.as_ref()
+}
+
+impl ClaimFailure {
+    #[cfg(target_os = "linux")]
+    pub(super) fn launch_unconfirmed(&self) -> bool {
+        self.cleanup.as_ref().and_then(retained_launch).is_some()
+    }
+
+    pub(super) fn native_errors(&self) -> impl Iterator<Item = &orch_core::Error> {
+        self.cleanup
+            .iter()
+            .chain(&self.delivery_cleanup)
+            .chain(match self.cause.as_ref() {
+                StartError::Process(error) => Some(error),
+                _ => None,
+            })
+    }
 }
 
 impl PreparedStart {
@@ -144,12 +225,23 @@ pub(super) struct RestartStart {
 pub(super) struct PreparedStart {
     #[cfg(target_os = "linux")]
     pub(super) restart: Option<Arc<crate::container::restart_authority::Authority>>,
+    pub(super) control: Option<Arc<super::coordinator::Control>>,
+    #[cfg(target_os = "linux")]
+    launch_record: Arc<Mutex<Option<LaunchRecord>>>,
+    delivery_owns_cleanup: bool,
     pub(super) task: Record,
     pub(super) agent: Record,
     pub(super) run: Record,
     pub(super) lease: Lease,
     pub(super) intent: Intent,
     pub(super) admission: Option<Box<dyn SpawnReservation>>,
+}
+
+#[cfg(target_os = "linux")]
+impl PreparedStart {
+    pub(super) fn retain_launch(&self, record: LaunchRecord) {
+        *self.launch_record.lock().unwrap_or_else(|e| e.into_inner()) = Some(record);
+    }
 }
 
 pub(super) enum PrepareOutcome {
@@ -237,15 +329,26 @@ where
         outcome => return Ok(LifecycleOutcome::NotStarted(outcome)),
     };
     let claim = prepared.identity(context.caller.clone());
+    // Keep the native record outside the preparation future cancellation can drop.
+    #[cfg(target_os = "linux")]
+    let launch_record = prepared.launch_record.clone();
     let launch = tokio::select! {
         biased;
-        _ = context.cancellation.cancelled() => {
-            return Err(StartError::Cancelled.after_claim(&claim, StartPhase::Preparing, None));
-        }
-        result = prepare(prepared) => result.map_err(|cause| {
-            cause.after_claim(&claim, StartPhase::Preparing, None)
-        })?,
+        _ = context.cancellation.cancelled() => Err(StartError::Cancelled),
+        result = prepare(prepared) => result,
     };
+    let launch = launch.map_err(|cause| {
+        #[cfg(target_os = "linux")]
+        let cleanup = launch_record
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .filter(|record| matches!(record.settlement(), LaunchSettlement::Uncertain { .. }))
+            .map(unconfirmed_launch);
+        #[cfg(not(target_os = "linux"))]
+        let cleanup = None;
+        cause.after_claim(&claim, StartPhase::Preparing, cleanup)
+    })?;
     let started = commit_held_start_mode(
         context.storage,
         context.caller,
@@ -260,7 +363,7 @@ where
     Ok(LifecycleOutcome::Released(Box::new(started)))
 }
 
-fn dispatcher(caller: &Caller) -> orch_core::store::Result<()> {
+pub(super) fn dispatcher(caller: &Caller) -> orch_core::store::Result<()> {
     match caller.principal {
         Principal::Owner { .. } => Ok(()),
         // A task's authenticated lease is never dispatcher reservation authority.
@@ -309,6 +412,10 @@ async fn prepare_start_mode(
             PrepareOutcome::Prepared(Box::new(PreparedStart {
                 #[cfg(target_os = "linux")]
                 restart: None,
+                control: None,
+                #[cfg(target_os = "linux")]
+                launch_record: Arc::new(Mutex::new(None)),
+                delivery_owns_cleanup: false,
                 task,
                 agent,
                 run,
@@ -520,7 +627,39 @@ async fn commit_held_start_mode(
     let task_write = expected_task.clone();
     let agent = prepared.agent.clone();
     let written_restart = restart.clone();
+    #[cfg(test)]
+    let x6 = prepared
+        .control
+        .as_ref()
+        .and_then(|control| control.take_x6_start());
+    #[cfg(test)]
+    let x6_writer = x6.clone().map(|probe| {
+        (
+            probe,
+            identity.clone(),
+            prepared.run.clone(),
+            expected.clone(),
+            expected_task.clone(),
+        )
+    });
     let write = storage.transaction(caller.clone(), Lane::Claims, move |unit| {
+        #[cfg(test)]
+        if let Some((x6, selected, preparing, _, _)) = &x6_writer {
+            assert_eq!(x6.claim, lease);
+            assert_eq!(&x6.process, selected);
+            assert_eq!(
+                unit.get(EntityKind::Run, &lease.run)?.as_ref(),
+                Some(preparing)
+            );
+            assert_eq!(
+                unit.get(EntityKind::Task, &lease.task)?.as_ref(),
+                Some(&task)
+            );
+            assert_eq!(
+                unit.get(EntityKind::Agent, &lease.agent)?.as_ref(),
+                Some(&agent)
+            );
+        }
         fence(unit, &lease)?;
         claim_v2::selected(unit, EntityKind::Task, &lease.task, task.revision)?;
         claim_v2::selected(unit, EntityKind::Agent, &lease.agent, agent.revision)?;
@@ -545,6 +684,25 @@ async fn commit_held_start_mode(
         // The inactive API has only the claim's logical clock. Completion and
         // reconciliation use that same timestamp until the caller supplies one.
         unit.finish_intent(intent.id, intent.created_at)?;
+        #[cfg(test)]
+        if let Some((x6, _, _, running, next_task)) = &x6_writer {
+            let mut done = intent.clone();
+            done.done_at = Some(intent.created_at);
+            assert_eq!(&record, running);
+            assert_eq!(
+                unit.get(EntityKind::Task, &lease.task)?.as_ref(),
+                Some(next_task)
+            );
+            assert_eq!(
+                unit.get(EntityKind::Agent, &lease.agent)?.as_ref(),
+                Some(&agent)
+            );
+            assert_eq!(unit.get_intent(intent.id)?.as_ref(), Some(&done));
+            assert_eq!(unit.get_lease(&lease.task)?.as_ref(), Some(&lease));
+            x6.writer
+                .arm(crate::container::assembly::CommitFault::CommittedUnknown)
+                .unwrap();
+        }
         Ok(record)
     });
     let receipt = if owned {
@@ -564,6 +722,11 @@ async fn commit_held_start_mode(
         Err(ref error) if matches!(error, StoreError::Backend(_)) => {
             // A new snapshot, never the pre-write one. No retry of the callback.
             let reconcile = async {
+                #[cfg(test)]
+                if let Some(x6) = &x6 {
+                    x6.readback.notify_one();
+                    x6.confirm.acquire().await.unwrap().forget();
+                }
                 match storage.read(caller.clone()).await {
                     Ok(view) => {
                         let run = view.get(EntityKind::Run, &prepared.lease.run).await;
@@ -652,50 +815,62 @@ async fn commit_held_start_mode(
     if let Err(error) = checked {
         return Err(abort_held(child, &claim, StartPhase::RunningConfirmed, error.into()).await);
     }
-    if cancellation.is_cancelled() {
-        return Err(abort_held(
-            child,
-            &claim,
-            StartPhase::RunningConfirmed,
-            StartError::Cancelled,
-        )
-        .await);
+    #[cfg(test)]
+    if let Some(control) = &prepared.control {
+        control.before_release().await;
     }
-    // The check orders the observed fence. The first-use supervisor must
-    // also order physical release with subsequent revocation.
-    // The latch and the physical release are ordered by one lock, so a stop
-    // that wins refuses the release (the readback above is no authority for a
-    // transition it does not cover). The guard is gone before the abort below.
+    let release = |child: HeldChild| match &prepared.control {
+        Some(control) => control
+            .release(child)
+            .map_err(|child| (child, StartError::Cancelled)),
+        None if cancellation.is_cancelled() => Err((child, StartError::Cancelled)),
+        None => Ok(child.release()),
+    };
+    // Match the failed-start order: publication lock, then the cancel lock.
+    // Neither guard stays held when the original child is aborted and reaped.
     #[cfg(target_os = "linux")]
     let released = match prepared.restart.as_deref() {
-        Some(authority) => match authority.release(child) {
-            crate::container::restart_authority::Release::Done(released) => released,
-            crate::container::restart_authority::Release::Refused(child) => {
-                // The committed Running row, binding and exact lease stay for
-                // R41. The original owner reaps; never a PID alone.
-                return Err(abort_held(
-                    child,
-                    &claim,
-                    StartPhase::RunningConfirmed,
-                    StartError::ReleaseRefused,
-                )
-                .await);
+        Some(authority) => authority.ordered_with_stop(|latched| {
+            if latched {
+                Err((child, StartError::ReleaseRefused))
+            } else {
+                release(child)
             }
-        },
-        None => child.release(),
+        }),
+        None => release(child),
     };
     #[cfg(not(target_os = "linux"))]
-    let released = child.release();
+    let released = release(child);
+    let released = match released {
+        Ok(result) => result,
+        Err((child, cause)) => {
+            #[cfg(test)]
+            if let Some(control) = &prepared.control {
+                let aborted = child.identity().clone();
+                let failure = abort_held(child, &claim, StartPhase::RunningConfirmed, cause).await;
+                if matches!(&failure, StartError::AfterClaim(witness) if witness.cleanup.is_none())
+                {
+                    control.record_b2_abort(aborted);
+                }
+                return Err(failure);
+            }
+            return Err(abort_held(child, &claim, StartPhase::RunningConfirmed, cause).await);
+        }
+    };
     let child = match released {
         Ok(child) => child,
         Err(error) => {
-            // Never retry release or launch a replacement. R36/R41 must close
-            // the committed row; the process owner retains reap responsibility.
-            const FAILED_RELEASE_GRACE: Duration = Duration::from_secs(3);
-            let cleanup = process
-                .stop_identified(&identity, FAILED_RELEASE_GRACE)
-                .await
-                .err();
+            // The adapter continuation already owns the original child.
+            // Return the release failure so it can drive definitive cleanup.
+            let cleanup = if prepared.delivery_owns_cleanup {
+                None
+            } else {
+                const FAILED_RELEASE_GRACE: Duration = Duration::from_secs(3);
+                process
+                    .stop_identified(&identity, FAILED_RELEASE_GRACE)
+                    .await
+                    .err()
+            };
             return Err(StartError::Process(error).after_claim(
                 &claim,
                 StartPhase::RunningConfirmed,
@@ -755,17 +930,26 @@ where
     let caller = context.caller.clone();
     let mut continuation = None;
     let slot = &mut continuation;
+    #[cfg(test)]
+    let mut delivery_control = None;
+    #[cfg(test)]
+    let delivery_control_slot = &mut delivery_control;
     let result = start_lifecycle(
         context,
         request,
         admission,
         consume,
         move |prepared| async move {
-            let launch = prepare(prepared).await?;
+            let mut launch = prepare(prepared).await?;
+            #[cfg(test)]
+            {
+                *delivery_control_slot = launch.prepared.control.clone();
+            }
             let mut claim = launch.prepared.identity(caller);
             let (child, delivery) = launch.launch.into_parts()?;
             claim.process = Some(child.identity().clone());
             *slot = Some((delivery, claim));
+            launch.prepared.delivery_owns_cleanup = true;
             Ok(PreparedLaunch {
                 prepared: launch.prepared,
                 child,
@@ -782,6 +966,14 @@ where
                 // The start entry has already retained the original primary
                 // and held-child cleanup. Keep delivery cleanup separately.
                 if let StartError::AfterClaim(failure) = &mut error {
+                    if cleanup.is_none()
+                        && failure.cleanup.as_ref().is_some_and(|error| {
+                            crate::container::held_launch::ReapUnresolved::of(error).is_some()
+                        })
+                    {
+                        // The continuation has now proved the original reap.
+                        failure.cleanup = None;
+                    }
                     failure.delivery_cleanup = cleanup;
                 }
             }
@@ -792,6 +984,10 @@ where
         }
         Ok(LifecycleOutcome::Released(started)) => {
             let (delivery, claim) = continuation.expect("prepared adapter owns continuation");
+            #[cfg(test)]
+            if let Some(control) = &delivery_control {
+                control.before_delivery().await;
+            }
             let delivered = delivery.deliver(started.child).await.map_err(|error| {
                 let mut failure = StartError::Process(error.cause).after_claim(
                     &claim,
@@ -803,6 +999,10 @@ where
                 }
                 failure
             })?;
+            #[cfg(test)]
+            if let Some(control) = &delivery_control {
+                control.after_delivery().await;
+            }
             Ok(AdapterLifecycleOutcome::Released(Box::new(AdapterStart {
                 restart: started.restart,
                 run: started.run,
@@ -861,14 +1061,7 @@ fn reserve_start(
     // The daemon's worker bound is a resource limit. The owner's optional
     // project cap is separate and is read again on this claim's writer.
     let run_cap = if runtime_policy {
-        match unit.get(EntityKind::Config, "run_cap")? {
-            Some(Record {
-                entity: Entity::Config(entry),
-                ..
-            }) => serde_json::from_str::<Option<usize>>(&entry.value)
-                .map_err(|_| StoreError::Unrepresentable)?,
-            _ => None,
-        }
+        project_run_cap(unit)?
     } else {
         request.run_cap
     };
@@ -911,9 +1104,21 @@ fn reserve_start(
     ))))
 }
 
+/// The owner's optional project run cap, read on the claiming writer.
+pub(super) fn project_run_cap(unit: &dyn UnitOfWork) -> orch_core::store::Result<Option<usize>> {
+    match unit.get(EntityKind::Config, "run_cap")? {
+        Some(Record {
+            entity: Entity::Config(entry),
+            ..
+        }) => serde_json::from_str::<Option<usize>>(&entry.value)
+            .map_err(|_| StoreError::Unrepresentable),
+        _ => Ok(None),
+    }
+}
+
 // Selection is advisory; dependency, goal and competing scope can change
 // without changing the selected Task or Agent revision.
-fn dispatch_policy(
+pub(super) fn dispatch_policy(
     unit: &dyn UnitOfWork,
     task: &orch_domain::Task,
 ) -> orch_core::store::Result<bool> {

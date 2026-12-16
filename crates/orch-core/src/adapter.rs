@@ -217,14 +217,22 @@ impl std::fmt::Debug for ExecuteHandle {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AdapterErrorOrigin {
+    Failure,
+    UnconfirmedExit,
+}
+
 /// An adapter failure, carrying the classification the orchestrator records on
-/// the agent and surfaces in `agent:error`.
+/// the agent and surfaces in `agent:error`. The stream also uses this envelope
+/// to report a missing exit observation to a caller that owns reap evidence.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{message}")]
 pub struct AdapterError {
     pub message: String,
     pub kind: AdapterErrorKind,
     pub exit_code: Option<i32>,
+    origin: AdapterErrorOrigin,
 }
 
 impl AdapterError {
@@ -233,11 +241,7 @@ impl AdapterError {
     pub fn new(message: impl Into<String>, exit_code: Option<i32>) -> Self {
         let message = message.into();
         let kind = orch_domain::classify_adapter_error(&message, exit_code);
-        AdapterError {
-            message,
-            kind,
-            exit_code,
-        }
+        Self::with_kind(message, kind, exit_code)
     }
 
     /// Use a pre-determined kind rather than re-classifying.
@@ -250,7 +254,20 @@ impl AdapterError {
             message: message.into(),
             kind,
             exit_code,
+            origin: AdapterErrorOrigin::Failure,
         }
+    }
+
+    /// A provisional exit channel ended without an exit code or signal.
+    pub fn unconfirmed_exit(message: impl Into<String>) -> Self {
+        Self {
+            origin: AdapterErrorOrigin::UnconfirmedExit,
+            ..Self::with_kind(message, AdapterErrorKind::Unknown, None)
+        }
+    }
+
+    pub fn is_unconfirmed_exit(&self) -> bool {
+        self.origin == AdapterErrorOrigin::UnconfirmedExit
     }
 }
 

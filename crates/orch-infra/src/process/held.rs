@@ -24,13 +24,19 @@ use orch_core::process::{
     SpawnReservation, SpawnedChild, StdioMode, secret_env_names,
 };
 use orch_core::process::{ProcessManager, Signal};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
 
 use super::gate::{SpawnWork, work::WorkLease};
 use super::manager::EnvSnapshot;
 
 const DEADLINE: Duration = Duration::from_secs(10);
 const TICK: Duration = Duration::from_millis(5);
+/// How long a consuming abort waits for the reaper's proof before it returns
+/// [`ReapUnresolved`] to its caller. It bounds the caller's return only, never
+/// the child: elapsing is not proof, and the native reaper keeps the child and
+/// its admission until its own `wait` succeeds, so the same attempt can be
+/// asked again.
+const REAP_RETURN: Duration = Duration::from_secs(10);
 type Registry = Arc<Mutex<BTreeMap<u32, Weak<Control>>>>;
 
 /// Explicitly supplied installed image and launch budget. No PATH discovery or
@@ -42,6 +48,13 @@ pub struct LinuxHeldProcessManager {
     slots: Arc<Semaphore>,
     children: Registry,
     capacity: usize,
+    reap_return: Duration,
+    /// The test seam for a launch's whole-reply deadline, independent of the
+    /// production bootstrap windows.
+    #[cfg(any(test, feature = "test-support"))]
+    launch_deadline: Option<Duration>,
+    #[cfg(any(test, feature = "test-support"))]
+    faults: Arc<ReapFaults>,
     #[cfg(test)]
     hooks: Arc<Hooks>,
 }
@@ -68,10 +81,37 @@ impl LinuxHeldProcessManager {
         }
         Ok(control)
     }
+    /// A cleanup guard for this exact child. It can be taken again for as long
+    /// as the native reaper owns the child, so a caller that was told the reap
+    /// is unresolved can ask again for the same attempt.
     pub fn retain_child(&self, identity: &ProcessIdentity) -> Result<ReleasedChildGuard> {
         Ok(ReleasedChildGuard {
             control: Some(self.owned_control(identity)?),
+            identity: identity.clone(),
         })
+    }
+
+    /// The original children whose consuming abort returned [`ReapUnresolved`]
+    /// and whose reaper still has no proof. Each is still owned, with its
+    /// admission, by its native reaper, and [`Self::retain_child`] takes it up
+    /// again. Never a statement that a child is gone.
+    pub fn unresolved_reaps(&self) -> Vec<ProcessIdentity> {
+        let children = self.children.lock().unwrap_or_else(|e| e.into_inner());
+        children
+            .values()
+            .filter_map(Weak::upgrade)
+            .filter(|control| {
+                control.unresolved.load(Ordering::SeqCst)
+                    && matches!(*control.completion.borrow(), Completion::Pending)
+            })
+            .filter_map(|control| {
+                control
+                    .identity
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+            })
+            .collect()
     }
 
     /// Bind before release; the capability retains the original native worker,
@@ -128,9 +168,885 @@ impl LinuxHeldProcessManager {
             slots: Arc::new(Semaphore::new(capacity)),
             children: Arc::default(),
             capacity,
+            reap_return: REAP_RETURN,
+            #[cfg(any(test, feature = "test-support"))]
+            launch_deadline: None,
+            #[cfg(any(test, feature = "test-support"))]
+            faults: Arc::default(),
             #[cfg(test)]
             hooks: Arc::default(),
         })
+    }
+
+    /// How long a caller waits for the native reaper's proof before it is
+    /// returned [`ReapUnresolved`]. Every wait this manager offers a caller is
+    /// bounded by it (plus the stop grace where the caller asked for one).
+    pub fn return_bound(&self) -> Duration {
+        self.reap_return
+    }
+
+    /// A shorter caller return for fixtures. It bounds the return of a
+    /// consuming abort only, never what counts as proof.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn with_reap_return(mut self, bound: Duration) -> Self {
+        self.reap_return = bound;
+        self
+    }
+
+    /// How long a native launch may take, from its first poll, to answer its
+    /// caller: three bootstrap exchange windows ([`DEADLINE`] each) and the
+    /// return bound as slack for scheduling and admission. It bounds the
+    /// caller's wait for the reply only: past it the caller is returned a
+    /// refusal and the launch's record, and the native thread keeps whatever it
+    /// created.
+    pub fn launch_bound(&self) -> Duration {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(bound) = self.launch_deadline {
+            return bound;
+        }
+        DEADLINE.saturating_mul(3).saturating_add(self.reap_return)
+    }
+
+    /// A shorter reply deadline for fixtures, independent of the bootstrap
+    /// exchange windows, so a test can hold the native sender open past it.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn with_launch_bound(mut self, bound: Duration) -> Self {
+        self.launch_deadline = Some(bound);
+        self
+    }
+
+    /// Hold every work slot a launch could wait on, so the next launch queues
+    /// at its work admission before any native thread exists. Dropping the
+    /// result releases them.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn saturate_work(&self) -> WorkSaturation {
+        let mut held = Vec::new();
+        while let Ok(Some(lease)) = tokio::time::timeout(Duration::ZERO, self.work.enter()).await {
+            held.push(lease);
+        }
+        WorkSaturation { held }
+    }
+
+    /// The deterministic reaper faults of this manager's children.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn reap_faults(&self) -> Arc<ReapFaults> {
+        self.faults.clone()
+    }
+
+    /// Read the exact held owner's advisory without waiting or signaling it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn held_advisory_state(
+        &self,
+        identity: &ProcessIdentity,
+    ) -> Result<orch_core::process::ExitState> {
+        self.owned_control(identity).map(|owner| owner.exit.state())
+    }
+}
+
+/// The work slots [`LinuxHeldProcessManager::saturate_work`] holds.
+#[cfg(any(test, feature = "test-support"))]
+pub struct WorkSaturation {
+    held: Vec<WorkLease>,
+}
+#[cfg(any(test, feature = "test-support"))]
+impl WorkSaturation {
+    pub fn slots(&self) -> usize {
+        self.held.len()
+    }
+}
+
+/// What is known of one original held child's definitive reap. It is the
+/// native reaper's own evidence, separate from the advisory [`ExitSignal`]:
+/// that signal keeps its first outcome, including an empty one published by an
+/// inconclusive wait, and reads as empty when its notifier is dropped. This
+/// evidence is published once, only after the reaper's `wait` returned the
+/// child's status and its admission was returned. Silence, a timeout, a
+/// cancelled request or a replacement child that reuses the number are never
+/// proof (ADR 0030 keeps the advisory signal's first outcome).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Completion {
+    /// No proof yet. A failed `wait` that the reaper retries stays here.
+    Pending,
+    /// The reaper reaped this child. The outcome is affirmed.
+    Reaped(ExitOutcome),
+    /// The reaper ended without proving anything. This is not evidence that
+    /// the child is gone, and the caller keeps whatever it holds.
+    Lost,
+}
+
+/// A handle on the definitive completion of exactly one held child, bound to
+/// its identity. Each child has its own channel, so another child that reuses
+/// the number can never prove it.
+#[derive(Debug, Clone)]
+pub struct OriginalCompletion {
+    identity: ProcessIdentity,
+    rx: watch::Receiver<Completion>,
+}
+impl OriginalCompletion {
+    pub fn identity(&self) -> &ProcessIdentity {
+        &self.identity
+    }
+
+    /// The evidence as it stands, read without waiting. A reaper that ended
+    /// without publishing is [`Completion::Lost`], never `Pending`.
+    pub fn state(&self) -> Completion {
+        proof_state(&self.rx)
+    }
+
+    /// Wait for the proof for at most `bound`. It returns
+    /// [`Completion::Reaped`] or [`Completion::Lost`] as soon as either is the
+    /// evidence, however many reap observations fail first, and at the bound
+    /// whatever the evidence is then (`Pending` unless it just changed). No
+    /// wait on the proof is unbounded for a caller. Dropping the future leaves
+    /// the evidence unchanged, and the bound is for the caller's return only:
+    /// it is never a reason to think the child is gone.
+    pub async fn wait_within(&self, bound: Duration) -> Completion {
+        self.wait_until(tokio::time::Instant::now() + bound).await
+    }
+
+    async fn wait_until(&self, deadline: tokio::time::Instant) -> Completion {
+        match tokio::time::timeout_at(deadline, proof_wait(&self.rx)).await {
+            Ok(state) => state,
+            Err(_) => self.state(),
+        }
+    }
+}
+
+/// The proof as it stands. Closed first: a reaper that publishes and then ends
+/// between the two reads is seen as having published, and one that ended
+/// without publishing is `Lost`, never `Pending`.
+fn proof_state(rx: &watch::Receiver<Completion>) -> Completion {
+    let closed = rx.has_changed().is_err();
+    match *rx.borrow() {
+        Completion::Pending if closed => Completion::Lost,
+        state => state,
+    }
+}
+
+/// Wait for a decisive proof ([`Completion::Reaped`] or [`Completion::Lost`]).
+/// It never times out by itself, so it stays private: every caller bounds it.
+async fn proof_wait(rx: &watch::Receiver<Completion>) -> Completion {
+    let mut rx = rx.clone();
+    loop {
+        match *rx.borrow_and_update() {
+            Completion::Pending => {}
+            state => return state,
+        }
+        if rx.changed().await.is_err() {
+            return proof_state(&rx);
+        }
+    }
+}
+
+/// A caller was returned without the definitive proof of an original child.
+/// It is never evidence either way. [`Completion::Pending`]: the reaper still
+/// owns the unreaped child and its admission and keeps retrying its own
+/// `wait`; the caller keeps whatever it holds, writes nothing terminal, and may
+/// ask again for the same attempt.
+/// [`Completion::Lost`]: the reaper ended without proof, so there is nothing
+/// left to ask.
+///
+/// It carries the original child's proof capability, so a consuming return
+/// loses nothing: the reaper may finish, return its admission, publish and drop
+/// its registry entry before the caller asks again, and
+/// [`Self::prove_within`] still gets that definitive proof, or the definitive
+/// refusal if the reaper ended without any. The capability belongs to this
+/// native attempt only; it is neither the durable run lease nor a settlement.
+#[derive(Debug, Clone)]
+pub struct ReapUnresolved {
+    pub identity: ProcessIdentity,
+    pub state: Completion,
+    completion: OriginalCompletion,
+    /// The refusal this unresolved reap followed, when there was one.
+    refusal: Option<Arc<str>>,
+}
+impl PartialEq for ReapUnresolved {
+    fn eq(&self, other: &Self) -> bool {
+        self.identity == other.identity && self.state == other.state
+    }
+}
+impl Eq for ReapUnresolved {}
+impl ReapUnresolved {
+    fn new(completion: OriginalCompletion, state: Completion) -> Self {
+        Self {
+            identity: completion.identity.clone(),
+            state,
+            completion,
+            refusal: None,
+        }
+    }
+
+    /// This unresolved reap as an [`Error`] that also keeps `cause`, the
+    /// refusal that made the caller abort the child. The typed capability is
+    /// unchanged ([`Self::of`] finds it) and the refusal is not lost behind it.
+    pub fn after(mut self, cause: &Error) -> Error {
+        self.refusal = Some(cause.to_string().into());
+        self.into()
+    }
+
+    /// The refusal this unresolved reap followed, if it kept one.
+    pub fn refusal(&self) -> Option<&str> {
+        self.refusal.as_deref()
+    }
+
+    /// The unresolved result inside an [`Error`], if that is what it is.
+    pub fn of(error: &Error) -> Option<&Self> {
+        match error {
+            Error::Io { source, .. } => source.get_ref()?.downcast_ref::<Self>(),
+            _ => None,
+        }
+    }
+
+    /// The original child's proof capability, retained across the consuming
+    /// return and the native registry's removal of the child.
+    pub fn completion(&self) -> &OriginalCompletion {
+        &self.completion
+    }
+
+    /// Ask again, for at most `bound`, whether this exact child's reaper has
+    /// the proof. Proof that arrived after the consuming return is returned as
+    /// it stands, with no registry lookup and no signal. At the bound, or if
+    /// the reaper ended without proof, the result is a fresh
+    /// [`ReapUnresolved`] for the same child: never a reap.
+    pub async fn prove_within(&self, bound: Duration) -> Result<ExitOutcome> {
+        match self.completion.wait_within(bound).await {
+            Completion::Reaped(outcome) => Ok(outcome),
+            state => Err(Self {
+                refusal: self.refusal.clone(),
+                ..Self::new(self.completion.clone(), state)
+            }
+            .into()),
+        }
+    }
+}
+impl std::fmt::Display for ReapUnresolved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.state {
+            Completion::Lost => {
+                write!(f, "child reap unavailable: the reaper ended without proof")?
+            }
+            _ => write!(f, "child reap unresolved; custody and admission retained")?,
+        }
+        match &self.refusal {
+            Some(refusal) => write!(f, " (after refusal: {refusal})"),
+            None => Ok(()),
+        }
+    }
+}
+impl std::error::Error for ReapUnresolved {}
+impl From<ReapUnresolved> for Error {
+    fn from(unresolved: ReapUnresolved) -> Self {
+        let kind = match unresolved.state {
+            Completion::Lost => std::io::ErrorKind::Other,
+            _ => std::io::ErrorKind::TimedOut,
+        };
+        Error::Io {
+            context: unresolved.to_string(),
+            path: None,
+            source: std::io::Error::new(kind, unresolved),
+        }
+    }
+}
+
+/// What a failed held launch proves about the child it may have created. A
+/// failure with neither proof carries no evidence at all: a launch may have
+/// happened and the caller keeps whatever custody it holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchEvidence {
+    /// No child process was created and none can exist: the failure came
+    /// before the process was spawned, or the spawn itself failed.
+    NeverLaunched,
+    /// A child was created, then killed, and its definitive reap proof was
+    /// published (and its admission returned) before the failure was returned.
+    LaunchedAndReaped,
+}
+
+/// A failed held launch together with what it proves. The unmarked error is the
+/// port's own; [`Self::into_error`] marks it for a caller that must tell the
+/// demonstrably pre-spawn failure from one where a launch is possible.
+#[derive(Debug)]
+pub struct LaunchFailure {
+    pub error: Error,
+    pub evidence: Option<LaunchEvidence>,
+}
+impl LaunchFailure {
+    fn never(error: Error) -> Self {
+        Self {
+            error,
+            evidence: Some(LaunchEvidence::NeverLaunched),
+        }
+    }
+
+    fn reaped(error: Error) -> Self {
+        Self {
+            error,
+            evidence: Some(LaunchEvidence::LaunchedAndReaped),
+        }
+    }
+
+    fn unknown(error: Error) -> Self {
+        Self {
+            error,
+            evidence: None,
+        }
+    }
+
+    /// The error a caller outside this crate's port receives: marked with
+    /// [`LaunchRefused`] exactly when the evidence is proven, otherwise the
+    /// bare error, which means a launch may have happened.
+    pub fn into_error(self) -> Error {
+        match self.evidence {
+            Some(evidence) => LaunchRefused::mark(evidence, self.error),
+            None => self.error,
+        }
+    }
+}
+
+/// The marker of a failed launch whose state is proven ([`LaunchEvidence`]),
+/// carried inside an [`Error`] like [`ReapUnresolved`]. It reads exactly as its
+/// cause and is no evidence about anything else: an error without it says
+/// nothing, and a caller must then assume a child may exist.
+#[derive(Debug)]
+pub struct LaunchRefused {
+    pub evidence: LaunchEvidence,
+    cause: Error,
+}
+impl LaunchRefused {
+    /// Mark `cause` as a launch failure with `evidence`. Used by the layers
+    /// that can prove it; the display text is the cause's.
+    pub fn mark(evidence: LaunchEvidence, cause: Error) -> Error {
+        Error::Io {
+            context: cause.to_string(),
+            path: None,
+            source: std::io::Error::other(Self { evidence, cause }),
+        }
+    }
+
+    /// The marker inside an [`Error`], if that is what it is.
+    pub fn of(error: &Error) -> Option<&Self> {
+        match error {
+            Error::Io { source, .. } => source.get_ref()?.downcast_ref::<Self>(),
+            _ => None,
+        }
+    }
+
+    /// The original error, in its original variant.
+    pub fn cause(&self) -> &Error {
+        &self.cause
+    }
+
+    /// `error` as it was before it was marked, or itself when it is not marked.
+    pub fn into_cause(error: Error) -> Error {
+        match error {
+            Error::Io {
+                context,
+                path,
+                source,
+            } => {
+                match source
+                    .get_ref()
+                    .is_some_and(|inner| inner.downcast_ref::<Self>().is_some())
+                {
+                    true => match source.into_inner().map(|inner| inner.downcast::<Self>()) {
+                        Some(Ok(marker)) => marker.cause,
+                        _ => unreachable!("checked to be a marker"),
+                    },
+                    false => Error::Io {
+                        context,
+                        path,
+                        source,
+                    },
+                }
+            }
+            other => other,
+        }
+    }
+}
+impl std::fmt::Display for LaunchRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.cause, f)
+    }
+}
+impl std::error::Error for LaunchRefused {}
+
+/// What is known of one held launch attempt at a moment. It only ever moves
+/// forward: `Unpolled`, `Possible`, then `NeverLaunched` or `Launched`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchState {
+    /// The launch future was never polled, so no child can exist.
+    Unpolled,
+    /// The launch was polled and has not answered. A child may exist, and
+    /// nothing is proven either way.
+    Possible,
+    /// No child was created and none can exist: the failure came before the
+    /// process was spawned, or the spawn itself failed.
+    NeverLaunched,
+    /// A child was created. `proof` is its own reaper's evidence as it stands.
+    Launched { pid: u32, proof: Completion },
+}
+
+/// What a caller may do with a launch attempt, read by [`LaunchRecord::settle_within`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchSettlement {
+    /// Positively no child: the launch was never polled or never launched.
+    NoLaunch,
+    /// The original child's reaper proved its definitive reap.
+    Reaped(ExitOutcome),
+    /// Nothing is proven. The launch may have created a child, or the child it
+    /// created has no definitive proof yet (`Pending`) or its reaper ended
+    /// without any (`Lost`). The caller keeps whatever custody it holds and may
+    /// ask again; a bound elapsing, silence or absence is never proof.
+    Uncertain { pid: Option<u32>, state: Completion },
+}
+
+#[derive(Debug, Clone)]
+enum LaunchPhase {
+    Unpolled,
+    Possible,
+    NeverLaunched,
+    Launched {
+        pid: u32,
+        proof: watch::Receiver<Completion>,
+    },
+}
+
+/// The record of one held launch attempt, owned by whoever holds a clone and
+/// written by the native launch thread. A launch future that is cancelled or
+/// dropped at any await therefore loses nothing: the native thread still
+/// resolves the record when it knows whether it created a child, and when the
+/// child's own reaper publishes its proof. It is armed (`Possible`) at the
+/// first poll of the launch, before any early check, so every later exit
+/// defaults to "a launch may have happened".
+#[derive(Debug, Clone)]
+pub struct LaunchRecord {
+    phase: Arc<watch::Sender<LaunchPhase>>,
+}
+impl Default for LaunchRecord {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl LaunchRecord {
+    pub fn new() -> Self {
+        Self {
+            phase: Arc::new(watch::channel(LaunchPhase::Unpolled).0),
+        }
+    }
+
+    fn arm(&self) {
+        self.phase.send_if_modified(|phase| {
+            matches!(phase, LaunchPhase::Unpolled)
+                .then(|| *phase = LaunchPhase::Possible)
+                .is_some()
+        });
+    }
+
+    fn never_launched(&self) {
+        self.phase.send_if_modified(|phase| {
+            matches!(phase, LaunchPhase::Unpolled | LaunchPhase::Possible)
+                .then(|| *phase = LaunchPhase::NeverLaunched)
+                .is_some()
+        });
+    }
+
+    fn launched(&self, pid: u32, proof: watch::Receiver<Completion>) {
+        self.phase.send_if_modified(|phase| {
+            matches!(phase, LaunchPhase::Unpolled | LaunchPhase::Possible)
+                .then(|| *phase = LaunchPhase::Launched { pid, proof })
+                .is_some()
+        });
+    }
+
+    /// Whether `other` is a clone of this very record: the same attempt, never
+    /// one that merely reads the same.
+    pub fn same_attempt(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.phase, &other.phase)
+    }
+
+    /// The record as it stands, read without waiting.
+    pub fn state(&self) -> LaunchState {
+        match &*self.phase.borrow() {
+            LaunchPhase::Unpolled => LaunchState::Unpolled,
+            LaunchPhase::Possible => LaunchState::Possible,
+            LaunchPhase::NeverLaunched => LaunchState::NeverLaunched,
+            LaunchPhase::Launched { pid, proof } => LaunchState::Launched {
+                pid: *pid,
+                proof: proof_state(proof),
+            },
+        }
+    }
+
+    /// Wait for at most `bound` for a decisive answer. It sends no signal and
+    /// never infers anything: the answer is the native thread's own record and
+    /// the child's own reaper's proof. Dropping the future changes nothing, and
+    /// asking again is how an uncertain attempt is retried. Call it once the
+    /// launch future is gone; while that future is unpolled and alive the
+    /// answer is only a snapshot.
+    pub async fn settle_within(&self, bound: Duration) -> LaunchSettlement {
+        let deadline = tokio::time::Instant::now() + bound;
+        let mut phase = self.phase.subscribe();
+        loop {
+            let current = phase.borrow_and_update().clone();
+            match current {
+                LaunchPhase::Unpolled | LaunchPhase::NeverLaunched => {
+                    return LaunchSettlement::NoLaunch;
+                }
+                LaunchPhase::Possible => {
+                    // The sender lives in this record, so a change is the only
+                    // way out besides the bound.
+                    if !matches!(
+                        tokio::time::timeout_at(deadline, phase.changed()).await,
+                        Ok(Ok(()))
+                    ) {
+                        return self.settlement();
+                    }
+                }
+                LaunchPhase::Launched { pid, proof } => {
+                    let state = match tokio::time::timeout_at(deadline, proof_wait(&proof)).await {
+                        Ok(state) => state,
+                        Err(_) => proof_state(&proof),
+                    };
+                    return match state {
+                        Completion::Reaped(outcome) => LaunchSettlement::Reaped(outcome),
+                        state => LaunchSettlement::Uncertain {
+                            pid: Some(pid),
+                            state,
+                        },
+                    };
+                }
+            }
+        }
+    }
+
+    /// Read the evidence without waiting, after the launch future has ended.
+    pub fn settlement(&self) -> LaunchSettlement {
+        match self.state() {
+            LaunchState::Unpolled | LaunchState::NeverLaunched => LaunchSettlement::NoLaunch,
+            LaunchState::Possible => LaunchSettlement::Uncertain {
+                pid: None,
+                state: Completion::Pending,
+            },
+            LaunchState::Launched {
+                proof: Completion::Reaped(outcome),
+                ..
+            } => LaunchSettlement::Reaped(outcome),
+            LaunchState::Launched { pid, proof } => LaunchSettlement::Uncertain {
+                pid: Some(pid),
+                state: proof,
+            },
+        }
+    }
+}
+
+/// Deterministic faults for the native reaper, for tests and cross-crate
+/// fixtures only. Each is armed from outside and consumed by the next reap.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Default)]
+pub struct ReapFaults {
+    fail_wait: AtomicBool,
+    wait_failed: AtomicBool,
+    resume: AtomicBool,
+    drop_advisory: AtomicBool,
+    drop_advisory_early: AtomicBool,
+    /// The held children whose advisory notifier the reaper dropped before the
+    /// proof barrier, by exact identity, in order.
+    advisory_lost_early: Mutex<Vec<ProcessIdentity>>,
+    lose_proof: AtomicBool,
+    lose_reply: AtomicBool,
+    refuse_setup: AtomicBool,
+    /// Launches waiting at their work admission, before any native thread.
+    work_waiters: std::sync::atomic::AtomicUsize,
+    /// Native launch threads that have started.
+    threads: std::sync::atomic::AtomicUsize,
+    latch: Mutex<Option<Arc<LatchState>>>,
+    signals: std::sync::atomic::AtomicUsize,
+    settle_arm: std::sync::atomic::AtomicU8,
+    settle_reached: std::sync::atomic::AtomicU8,
+    proofs: Mutex<Vec<OriginalCompletion>>,
+    bootstrap_input: Mutex<Option<oneshot::Sender<File>>>,
+    lost: std::sync::atomic::AtomicUsize,
+    /// Every release frame a held owner attempted to write, by exact identity.
+    frames: Mutex<Vec<ProcessIdentity>>,
+}
+/// The points inside the reaper where a fixture can stop it and look. While
+/// the child is live, supervised and not yet stopped; and in its final
+/// publication: admission already returned and nothing published yet, then the
+/// definitive proof published and the advisory outcome not yet.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettleStage {
+    BeforeProof = 1,
+    AfterProof = 2,
+    /// The supervising loop, with the original child live. Nothing is sent to
+    /// the child, and nothing it is asked is acted on, until the barrier is
+    /// released.
+    WhileLive = 3,
+    /// The launch thread, the instant after the child was created and before
+    /// any exchange with it or any answer to the launch future. Nothing is
+    /// sent to the child until the barrier is released.
+    AfterSpawn = 4,
+    /// The launch thread, as soon as it exists and before it has done anything
+    /// that could create a child. Nothing has been spawned until the barrier
+    /// is released.
+    BeforeSpawn = 5,
+}
+#[cfg(any(test, feature = "test-support"))]
+impl ReapFaults {
+    /// Make the next reap observation inconclusive: the reaper publishes the
+    /// advisory empty outcome, holds at the barrier and retries `wait`.
+    pub fn inject_inconclusive_wait(&self) {
+        self.fail_wait.store(true, Ordering::SeqCst);
+    }
+    /// Whether that inconclusive observation has happened and the reaper is at
+    /// (or past) the barrier.
+    pub fn inconclusive_wait_seen(&self) -> bool {
+        self.wait_failed.load(Ordering::SeqCst)
+    }
+    /// Make the next definitive reap end its reaper without publishing the
+    /// proof, as a reaper that died would: the child is reaped and the advisory
+    /// outcome is published, but the evidence reads [`Completion::Lost`].
+    pub fn lose_proof(&self) {
+        self.lose_proof.store(true, Ordering::SeqCst);
+    }
+    /// Make the next launch lose its answer after the child exists and is held:
+    /// the native thread drops the held child (which cancels it, so its own
+    /// reaper still stops and proves it) and never answers the launch future,
+    /// which then fails with no evidence at all.
+    pub fn lose_reply(&self) {
+        self.lose_reply.store(true, Ordering::SeqCst);
+    }
+    /// Make the next launch refuse its own setup after its child exists: the
+    /// native thread has spawned the child, and answers with a workspace refusal
+    /// of the same form as the real setup check before any usable owner or
+    /// identity exists. It then stops the child and reaps it as it does for any
+    /// post-spawn setup failure. One shot.
+    pub fn refuse_setup_once(&self) {
+        self.refuse_setup.store(true, Ordering::SeqCst);
+    }
+    /// How many launches are queued at their work admission: polled, armed
+    /// `Possible`, and with no native thread yet. A saturated work set
+    /// ([`LinuxHeldProcessManager::saturate_work`]) holds them there.
+    pub fn launches_awaiting_work(&self) -> usize {
+        self.work_waiters.load(Ordering::SeqCst)
+    }
+    /// How many native launch threads have started. A launch that never got
+    /// past its work admission, or its deadline, adds none.
+    pub fn launch_threads_started(&self) -> usize {
+        self.threads.load(Ordering::SeqCst)
+    }
+    /// Arm the publication latch of the next launch to be polled. That launch's
+    /// reaper stops after its admission is returned and before it publishes its
+    /// definitive proof, whatever the path (a setup refusal or a supervised
+    /// child), until [`PublicationLatch::release`]. It is independent of
+    /// [`Self::resume_reap`], so a fixture's own teardown cannot let it go. One
+    /// shot: arm it only once the launches before it have finished.
+    pub fn arm_publication_latch(&self) -> PublicationLatch {
+        self.arm_publication_latch_for(LATCH_WATCHDOG)
+    }
+    /// [`Self::arm_publication_latch`] with the watchdog this long, to witness
+    /// that its expiry publishes nothing.
+    pub fn arm_publication_latch_for(&self, watchdog: Duration) -> PublicationLatch {
+        let state = Arc::new(LatchState {
+            arrived: AtomicBool::new(false),
+            released: AtomicBool::new(false),
+            expired: AtomicBool::new(false),
+            watchdog,
+        });
+        *self.latch.lock().unwrap_or_else(|e| e.into_inner()) = Some(state.clone());
+        PublicationLatch(state)
+    }
+    /// Release every barrier of this manager, the inconclusive wait and the
+    /// settle stage alike. The reaper also leaves each by itself after a bound.
+    pub fn resume_reap(&self) {
+        self.resume.store(true, Ordering::SeqCst);
+    }
+    /// Stop the reaper's final publication at `stage` the next time it gets
+    /// there, until [`Self::resume_reap`].
+    pub fn pause_settle(&self, stage: SettleStage) {
+        self.settle_arm.store(stage as u8, Ordering::SeqCst);
+    }
+    /// Duplicate the next held helper's input for a liveness witness. Holding
+    /// the duplicate across abort prevents EOF from ending the helper while
+    /// its reaper is paused. The fixture must never write to this descriptor.
+    pub fn keep_next_bootstrap_open(&self) -> oneshot::Receiver<File> {
+        let (send, receive) = oneshot::channel();
+        assert!(
+            self.bootstrap_input
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .replace(send)
+                .is_none()
+        );
+        receive
+    }
+    /// The stage the reaper is stopped at, if it got there.
+    pub fn settle_paused_at(&self) -> Option<SettleStage> {
+        match self.settle_reached.load(Ordering::SeqCst) {
+            1 => Some(SettleStage::BeforeProof),
+            2 => Some(SettleStage::AfterProof),
+            3 => Some(SettleStage::WhileLive),
+            4 => Some(SettleStage::AfterSpawn),
+            5 => Some(SettleStage::BeforeSpawn),
+            _ => None,
+        }
+    }
+    /// Every child this manager handed out whose definitive proof is not
+    /// published, by identity. Empty means each one was affirmatively reaped:
+    /// a fixture that is about to remove its scratch root asks this, rather
+    /// than infer the reap from idle admission or an absent number. The one
+    /// exception is a proof the fixture itself made the reaper lose
+    /// ([`Self::lose_proof`]): that child counts once its exact identity,
+    /// number and start time, is gone from the kernel.
+    pub fn unproved(&self) -> Vec<ProcessIdentity> {
+        self.proofs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|proof| match proof.state() {
+                Completion::Reaped(_) => false,
+                Completion::Lost if self.lost.load(Ordering::SeqCst) > 0 => {
+                    let identity = proof.identity();
+                    kernel_start(identity.pid)
+                        .map(|start| start.as_ref() == Some(&identity.start))
+                        .unwrap_or(true)
+                }
+                _ => true,
+            })
+            .map(|proof| proof.identity().clone())
+            .collect()
+    }
+    fn record(&self, proof: OriginalCompletion) {
+        self.proofs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(proof);
+    }
+    /// The identities of the held children whose release frame this manager's
+    /// owners attempted to write, in order. The record is made immediately
+    /// before the write, so a write that fails or is partial still counts, and
+    /// a release refused before the frame block never appears. It observes the
+    /// frame boundary only: the child's own command, and so any marker it
+    /// writes, comes later and is not evidence of the frame.
+    pub fn release_frames(&self) -> Vec<ProcessIdentity> {
+        self.frames
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+    /// How many numeric signals the reapers of this manager have sent. A reap
+    /// that stays unresolved must not raise it.
+    pub fn signals_sent(&self) -> usize {
+        self.signals.load(Ordering::SeqCst)
+    }
+    fn pause(&self, stage: SettleStage) {
+        if self.settle_arm.load(Ordering::SeqCst) != stage as u8 {
+            return;
+        }
+        self.settle_arm.store(0, Ordering::SeqCst);
+        self.settle_reached.store(stage as u8, Ordering::SeqCst);
+        let end = Instant::now() + FAULT_WATCHDOG;
+        while !self.resume.load(Ordering::SeqCst) && Instant::now() < end {
+            std::thread::sleep(TICK);
+        }
+    }
+    /// Drop the advisory notifier without publishing at the next definitive
+    /// reap, after the definitive evidence is published.
+    pub fn drop_advisory_notifier(&self) {
+        self.drop_advisory.store(true, Ordering::SeqCst);
+    }
+    /// Injected early loss: drop the advisory notifier without publishing at
+    /// the next definitive reap of an owned held child, as soon as the child is
+    /// reaped and before [`SettleStage::BeforeProof`], so the advisory reads
+    /// lost while the definitive proof is still unpublished. The native order
+    /// never does this: it drops the notifier only after the proof (see
+    /// [`Self::drop_advisory_notifier`]). Pair it with
+    /// [`Self::pause_settle`] at `BeforeProof` to hold the proof under the
+    /// fixture's control. One shot, off unless armed.
+    pub fn drop_advisory_notifier_before_proof(&self) {
+        self.drop_advisory_early.store(true, Ordering::SeqCst);
+    }
+    /// The held children, by exact identity and in order, whose advisory
+    /// notifier [`Self::drop_advisory_notifier_before_proof`] dropped. It is
+    /// recorded after the drop and before the proof barrier, so a fixture that
+    /// sees the identity here knows that child's advisory is already lost.
+    pub fn advisory_dropped_before_proof(&self) -> Vec<ProcessIdentity> {
+        self.advisory_lost_early
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
+/// Bound on the injected barrier, so a fixture that never resumes cannot
+/// strand the reaper thread.
+#[cfg(any(test, feature = "test-support"))]
+const FAULT_WATCHDOG: Duration = Duration::from_secs(30);
+/// Bound on the publication latch. It is longer than any fixture's teardown, so
+/// an expiry is the failure of a harness that never released it.
+#[cfg(any(test, feature = "test-support"))]
+const LATCH_WATCHDOG: Duration = Duration::from_secs(120);
+
+#[cfg(any(test, feature = "test-support"))]
+struct LatchState {
+    arrived: AtomicBool,
+    released: AtomicBool,
+    expired: AtomicBool,
+    watchdog: Duration,
+}
+
+/// The test-owned half of a one-shot publication latch
+/// ([`ReapFaults::arm_publication_latch`]). The reaper half is moved into the
+/// launch thread, so releasing is the harness's alone.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Clone)]
+pub struct PublicationLatch(Arc<LatchState>);
+#[cfg(any(test, feature = "test-support"))]
+impl PublicationLatch {
+    /// Whether the reaper is parked at its publication point: its child is
+    /// reaped and its admission returned, and nothing is published.
+    pub fn arrived(&self) -> bool {
+        self.0.arrived.load(Ordering::SeqCst)
+    }
+    /// Let the reaper publish.
+    pub fn release(&self) {
+        self.0.released.store(true, Ordering::SeqCst);
+    }
+    /// Whether the watchdog gave up before a release. The reaper then ends
+    /// without publishing, so the proof reads [`Completion::Lost`]: a late
+    /// publication can never stand in for the release.
+    pub fn expired(&self) -> bool {
+        self.0.expired.load(Ordering::SeqCst)
+    }
+    /// A guard that releases the latch when it drops, so a failing harness
+    /// cannot strand the reaper.
+    #[must_use]
+    pub fn release_on_drop(&self) -> ReleaseLatchOnDrop {
+        ReleaseLatchOnDrop(self.clone())
+    }
+}
+#[cfg(any(test, feature = "test-support"))]
+pub struct ReleaseLatchOnDrop(PublicationLatch);
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for ReleaseLatchOnDrop {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+#[cfg(any(test, feature = "test-support"))]
+impl LatchState {
+    /// Park until released. `false` when the watchdog expired first.
+    fn park(&self) -> bool {
+        self.arrived.store(true, Ordering::SeqCst);
+        let end = Instant::now() + self.watchdog;
+        while !self.released.load(Ordering::SeqCst) {
+            if Instant::now() >= end {
+                self.expired.store(true, Ordering::SeqCst);
+                return false;
+            }
+            std::thread::sleep(TICK);
+        }
+        true
     }
 }
 
@@ -143,9 +1059,6 @@ struct Hooks {
     reaped: Mutex<Option<ExitOutcome>>,
     duplicate: Mutex<Option<File>>,
     keep_duplicate: bool,
-    fail_wait: AtomicBool,
-    wait_failed: AtomicBool,
-    resume_reap: AtomicBool,
     wrong_cwd: bool,
     pause_supervision: AtomicBool,
 }
@@ -158,7 +1071,12 @@ struct Control {
     aborted: AtomicBool,
     released: AtomicBool,
     exit: ExitSignal,
+    completion: watch::Receiver<Completion>,
     identity: Mutex<Option<ProcessIdentity>>,
+    reap_return: Duration,
+    /// Set when a caller was returned [`ReapUnresolved`]. It is never cleared:
+    /// the registry entry goes when the reaper has its proof.
+    unresolved: AtomicBool,
 }
 impl Control {
     fn request_signal(&self, signal: Signal) -> bool {
@@ -216,45 +1134,121 @@ impl Drop for CancelOnDrop {
 impl HeldProcessManager for LinuxHeldProcessManager {
     async fn spawn_held(
         &self,
-        mut admission: Box<dyn SpawnReservation>,
+        admission: Box<dyn SpawnReservation>,
         request: HeldSpawn<'_>,
     ) -> Result<HeldChild> {
-        let mut token = [0; 16];
-        File::open("/dev/urandom")
-            .map_err(io_error)?
-            .read_exact(&mut token)
-            .map_err(io_error)?;
-        let (payload, envc) = encode(&request, self.environment.as_ref(), token)?;
-        let argc = request.args.len();
-        if !admission.try_admit() || self.work.is_sealed() {
-            return Err(Error::other("held launch admission closed"));
-        }
-        let slot = self
-            .slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Error::other("held launch capacity exhausted"))?;
-        let owned_work = self
-            .work
-            .enter()
+        self.spawn_held_evidenced(admission, request)
             .await
-            .ok_or_else(|| Error::other("held launch admission closed"))?;
-        let directory = match request.entry {
-            HeldEntry::Directory(directory) => directory
-                .checked_file()?
-                .try_clone()
-                .map_err(workspace_error)?,
-            HeldEntry::SharedRoot(root) => File::open(root).map_err(workspace_error)?,
-        };
-        if !directory.metadata().map_err(workspace_error)?.is_dir() {
-            return Err(workspace_error("held entry is not a directory"));
+            .map_err(|failure| failure.error)
+    }
+
+    fn observe(&self, pid: u32) -> Result<Option<ProcessStart>> {
+        kernel_start(pid)
+    }
+
+    async fn stop_identified(
+        &self,
+        identity: &ProcessIdentity,
+        grace: Duration,
+    ) -> Result<IdentifiedStop> {
+        self.stop_identified_inner(identity, grace).await
+    }
+}
+
+impl LinuxHeldProcessManager {
+    /// [`HeldProcessManager::spawn_held`], with what a failure proves about
+    /// the child it may have created ([`LaunchFailure`]). Success, cancellation
+    /// and every other behaviour are the port's.
+    pub async fn spawn_held_evidenced(
+        &self,
+        admission: Box<dyn SpawnReservation>,
+        request: HeldSpawn<'_>,
+    ) -> std::result::Result<HeldChild, LaunchFailure> {
+        self.spawn_held_recorded(admission, request, &LaunchRecord::new())
+            .await
+    }
+
+    /// [`Self::spawn_held_evidenced`] that also keeps `record`, which the
+    /// caller holds outside this future. The record is armed at the first poll
+    /// and resolved by the native launch thread, so what the launch learned
+    /// survives this future being cancelled or dropped at any await.
+    pub async fn spawn_held_recorded(
+        &self,
+        mut admission: Box<dyn SpawnReservation>,
+        request: HeldSpawn<'_>,
+        record: &LaunchRecord,
+    ) -> std::result::Result<HeldChild, LaunchFailure> {
+        record.arm();
+        // Until the launch thread is authorised nothing can have created a
+        // child, so a future that is dropped or refused here is positive
+        // evidence of no launch. The guard is the only thing that says so, and
+        // it is disarmed immediately before the thread exists.
+        let mut prethread = Prethread(Some(record.clone()));
+        // One absolute deadline from the first poll bounds the work admission
+        // and the reply alike.
+        let deadline = tokio::time::Instant::now() + self.launch_bound();
+        #[cfg(any(test, feature = "test-support"))]
+        let latch = self
+            .faults
+            .latch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        // Everything before the launch thread exists cannot have created a
+        // child: no process is spawned until that thread runs its setup.
+        let early: Result<_> = async {
+            let mut token = [0; 16];
+            File::open("/dev/urandom")
+                .map_err(io_error)?
+                .read_exact(&mut token)
+                .map_err(io_error)?;
+            let (payload, envc) = encode(&request, self.environment.as_ref(), token)?;
+            let argc = request.args.len();
+            if !admission.try_admit() || self.work.is_sealed() {
+                return Err(Error::other("held launch admission closed"));
+            }
+            let slot = self
+                .slots
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| Error::other("held launch capacity exhausted"))?;
+            let owned_work = {
+                #[cfg(any(test, feature = "test-support"))]
+                let _queued = Queued::new(&self.faults);
+                tokio::time::timeout_at(deadline, self.work.enter())
+                    .await
+                    .map_err(|_| Error::other("held launch admission deadline elapsed"))?
+                    .ok_or_else(|| Error::other("held launch admission closed"))?
+            };
+            let directory = match request.entry {
+                HeldEntry::Directory(directory) => directory
+                    .checked_file()?
+                    .try_clone()
+                    .map_err(workspace_error)?,
+                HeldEntry::SharedRoot(root) => File::open(root).map_err(workspace_error)?,
+            };
+            if !directory.metadata().map_err(workspace_error)?.is_dir() {
+                return Err(workspace_error("held entry is not a directory"));
+            }
+            let expected = directory.metadata().map_err(workspace_error)?;
+            let expected = (expected.dev(), expected.ino());
+            // The synchronous preparation above is outside the timer's reach:
+            // look at the clock again before a thread is started.
+            if tokio::time::Instant::now() >= deadline {
+                return Err(Error::other("held launch admission deadline elapsed"));
+            }
+            Ok((
+                token, payload, envc, argc, slot, owned_work, directory, expected,
+            ))
         }
-        let expected = directory.metadata().map_err(workspace_error)?;
-        let expected = (expected.dev(), expected.ino());
+        .await;
+        let (token, payload, envc, argc, slot, owned_work, directory, expected) =
+            early.map_err(LaunchFailure::never)?;
         let image = self.image.clone();
         let work = self.work.clone();
         let children = self.children.clone();
         let (notify, exit) = ExitSignal::channel();
+        let (proof, completion) = watch::channel(Completion::Pending);
         let control = Arc::new(Control {
             transition: Mutex::new(()),
             stop: Mutex::new(None),
@@ -263,24 +1257,38 @@ impl HeldProcessManager for LinuxHeldProcessManager {
             aborted: AtomicBool::new(false),
             released: AtomicBool::new(false),
             exit,
+            completion,
             identity: Mutex::new(None),
+            reap_return: self.reap_return,
+            unresolved: AtomicBool::new(false),
         });
         let mut cancel = CancelOnDrop(Some(control.clone()));
-        let (send, receive) = oneshot::channel();
+        let (send, receive) = oneshot::channel::<LaunchReply>();
         let handle = tokio::runtime::Handle::current();
         let thread_control = control.clone();
+        let thread_record = record.clone();
         #[cfg(test)]
         let hooks = self.hooks.clone();
+        #[cfg(any(test, feature = "test-support"))]
+        let faults = self.faults.clone();
+        // From here the native thread owns the right to say what the launch
+        // created. There is no await between this and the thread's creation, so
+        // the future cannot be dropped in between.
+        prethread.0.take();
         // Library-first exemption: the frozen installed-image exchange and its
         // ownership phases are specific to this port; std owns spawn and wait.
         std::thread::Builder::new()
             .name("held-launch".into())
             .spawn(move || {
                 let _context = handle.enter();
+                #[cfg(any(test, feature = "test-support"))]
+                faults.threads.fetch_add(1, Ordering::SeqCst);
                 let mut resources = Resources {
                     slot: Some(slot),
                     lease: Some(owned_work),
                 };
+                #[cfg(any(test, feature = "test-support"))]
+                faults.pause(SettleStage::BeforeSpawn);
                 let setup = (|| -> Result<(Child, Instant)> {
                     thread_control.check(&work)?;
                     let _scope = admission.enter();
@@ -310,12 +1318,21 @@ impl HeldProcessManager for LinuxHeldProcessManager {
                 let (mut child, spawned) = match setup {
                     Ok(child) => child,
                     Err(error) => {
+                        // No process was spawned: every step of the setup
+                        // that can fail comes before, or is, the spawn.
                         drop(resources);
-                        let _ = send.send(Err(error));
+                        thread_record.never_launched();
+                        let _ = send.send(LaunchReply::NeverLaunched(error));
                         return;
                     }
                 };
                 let pid = child.id();
+                // The child exists. The record says so before any exchange with
+                // it, so a launch future that is gone still learns where the
+                // child's own proof will appear.
+                thread_record.launched(pid, thread_control.completion.clone());
+                #[cfg(any(test, feature = "test-support"))]
+                faults.pause(SettleStage::AfterSpawn);
                 #[cfg(test)]
                 {
                     if hooks.keep_duplicate {
@@ -358,53 +1375,112 @@ impl HeldProcessManager for LinuxHeldProcessManager {
                 } else {
                     expected
                 };
-                let prepared = prepare(
-                    &mut child,
-                    Launch {
-                        token,
-                        payload,
-                        argc,
-                        envc,
-                        expected,
-                        ready_deadline: spawned + DEADLINE,
-                    },
-                    &thread_control,
-                    &work,
-                    #[cfg(test)]
-                    &hooks,
-                );
+                #[cfg(any(test, feature = "test-support"))]
+                let refused = faults.refuse_setup.swap(false, Ordering::SeqCst);
+                #[cfg(not(any(test, feature = "test-support")))]
+                let refused = false;
+                let prepared = if refused {
+                    Err(workspace_error("injected setup refusal"))
+                } else {
+                    prepare(
+                        &mut child,
+                        Launch {
+                            token,
+                            payload,
+                            argc,
+                            envc,
+                            expected,
+                            ready_deadline: spawned + DEADLINE,
+                        },
+                        &thread_control,
+                        &work,
+                        #[cfg(test)]
+                        &hooks,
+                    )
+                };
                 match prepared {
                     Ok(owner) => {
+                        #[cfg(any(test, feature = "test-support"))]
+                        let mut owner = owner;
+                        #[cfg(any(test, feature = "test-support"))]
+                        {
+                            owner.faults = Some(faults.clone());
+                            if let Some(send) = faults
+                                .bootstrap_input
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .take()
+                                && let Some(input) = &owner.input
+                                && let Ok(input) = input.as_fd().try_clone_to_owned()
+                            {
+                                let _ = send.send(File::from(input));
+                            }
+                            faults.record(OriginalCompletion {
+                                identity: owner.identity.clone(),
+                                rx: thread_control.completion.clone(),
+                            });
+                        }
                         children
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .insert(pid, Arc::downgrade(&thread_control));
-                        let _ = send.send(Ok(HeldChild::new(Box::new(owner))));
+                        #[cfg(any(test, feature = "test-support"))]
+                        if faults.lose_reply.swap(false, Ordering::SeqCst) {
+                            // The held child goes with its cancellation; the
+                            // launch future is never answered.
+                            drop(owner);
+                            drop(send);
+                        } else {
+                            let _ = send.send(LaunchReply::Held(HeldChild::new(Box::new(owner))));
+                        }
+                        #[cfg(not(any(test, feature = "test-support")))]
+                        let _ = send.send(LaunchReply::Held(HeldChild::new(Box::new(owner))));
                     }
                     Err(error) => {
+                        // Refuse any further stop or signal, then answer at
+                        // once: the caller's reply never depends on this
+                        // thread's reap. The send is nonblocking and its loss
+                        // changes nothing below, so the child is killed and
+                        // waited for exactly as before, and the same Child,
+                        // permit and work lease are held until that wait
+                        // returns.
                         thread_control.signal_closed.store(true, Ordering::SeqCst);
-                        kill_owned(&mut child);
+                        let _ = send.send(LaunchReply::SetupRefused(error));
+                        kill_owned(
+                            &mut child,
+                            #[cfg(any(test, feature = "test-support"))]
+                            &faults,
+                        );
                         let status = definitive_wait(
                             &mut child,
                             None,
                             &notify,
-                            #[cfg(test)]
-                            &hooks,
+                            #[cfg(any(test, feature = "test-support"))]
+                            &faults,
                         );
                         drop(resources);
+                        #[cfg(test)]
                         {
-                            #[cfg(test)]
-                            {
-                                *hooks.reaped.lock().unwrap() = Some(outcome(status));
-                            }
-                            notify.notify(outcome(status));
+                            *hooks.reaped.lock().unwrap() = Some(outcome(status));
                         }
-                        let _ = send.send(Err(error));
+                        settle(
+                            &proof,
+                            notify,
+                            status,
+                            #[cfg(any(test, feature = "test-support"))]
+                            &faults,
+                            #[cfg(any(test, feature = "test-support"))]
+                            latch.as_deref(),
+                            #[cfg(any(test, feature = "test-support"))]
+                            None,
+                        );
                         return;
                     }
                 }
                 let mut term_deadline = None;
                 let status = loop {
+                    #[cfg(any(test, feature = "test-support"))]
+                    faults.pause(SettleStage::WhileLive);
                     #[cfg(test)]
                     while hooks.pause_supervision.load(Ordering::SeqCst)
                         && thread_control.check(&work).is_ok()
@@ -417,7 +1493,12 @@ impl HeldProcessManager for LinuxHeldProcessManager {
                         .unwrap_or_else(|e| e.into_inner())
                         .take()
                     {
-                        signal_child(&child, signal);
+                        signal_child(
+                            &child,
+                            signal,
+                            #[cfg(any(test, feature = "test-support"))]
+                            &faults,
+                        );
                     }
                     if let Some(grace) = thread_control
                         .stop
@@ -425,7 +1506,12 @@ impl HeldProcessManager for LinuxHeldProcessManager {
                         .unwrap_or_else(|e| e.into_inner())
                         .take()
                     {
-                        signal_child(&child, Signal::Term);
+                        signal_child(
+                            &child,
+                            Signal::Term,
+                            #[cfg(any(test, feature = "test-support"))]
+                            &faults,
+                        );
                         let end = Instant::now() + grace;
                         term_deadline =
                             Some(term_deadline.map_or(end, |old: Instant| old.min(end)));
@@ -441,7 +1527,11 @@ impl HeldProcessManager for LinuxHeldProcessManager {
                                 .unwrap_or_else(|e| e.into_inner());
                             thread_control.signal_closed.store(true, Ordering::SeqCst);
                         }
-                        kill_owned(&mut child);
+                        kill_owned(
+                            &mut child,
+                            #[cfg(any(test, feature = "test-support"))]
+                            &faults,
+                        );
                         break child.wait();
                     }
                     let waited = {
@@ -470,8 +1560,8 @@ impl HeldProcessManager for LinuxHeldProcessManager {
                     &mut child,
                     Some(status),
                     &notify,
-                    #[cfg(test)]
-                    &hooks,
+                    #[cfg(any(test, feature = "test-support"))]
+                    &faults,
                 );
                 {
                     let mut registry = children.lock().unwrap_or_else(|e| e.into_inner());
@@ -489,24 +1579,74 @@ impl HeldProcessManager for LinuxHeldProcessManager {
                     {
                         *hooks.reaped.lock().unwrap() = Some(outcome(status));
                     }
-                    notify.notify(outcome(status));
+                    settle(
+                        &proof,
+                        notify,
+                        status,
+                        #[cfg(any(test, feature = "test-support"))]
+                        &faults,
+                        #[cfg(any(test, feature = "test-support"))]
+                        latch.as_deref(),
+                        #[cfg(any(test, feature = "test-support"))]
+                        thread_control
+                            .identity
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone(),
+                    );
                 }
             })
-            .map_err(io_error)?;
-        let result = receive
-            .await
-            .map_err(|_| Error::other("held worker exited"))?;
-        if result.is_ok() {
-            cancel.0.take();
-        } // ownership moves to HeldOwner
-        result
+            .map_err(|error| {
+                record.never_launched();
+                LaunchFailure::never(io_error(error))
+            })?;
+        // The thread exists and may have spawned: a result that never comes
+        // proves nothing. The wait is bounded by the same absolute deadline as
+        // the admission, and a reply that is ready at the boundary wins.
+        let reply = match tokio::time::timeout_at(deadline, receive).await {
+            Ok(Ok(reply)) => reply,
+            Ok(Err(_)) => {
+                return Err(LaunchFailure::unknown(Error::other("held worker exited")));
+            }
+            Err(_) => {
+                // The receiver is dropped with this return, so a reply that
+                // arrives later is dropped by the thread that sends it, and a
+                // held child in it is cancelled by its own drop. Only the
+                // record may say more than "a launch may have happened".
+                let error = Error::other("held launch reply deadline elapsed");
+                return Err(match record.settlement() {
+                    LaunchSettlement::NoLaunch => LaunchFailure::never(error),
+                    LaunchSettlement::Reaped(_) => LaunchFailure::reaped(error),
+                    LaunchSettlement::Uncertain { .. } => LaunchFailure::unknown(error),
+                });
+            }
+        };
+        match reply {
+            LaunchReply::Held(held) => {
+                cancel.0.take(); // ownership moves to HeldOwner
+                Ok(held)
+            }
+            LaunchReply::NeverLaunched(error) => Err(LaunchFailure::never(error)),
+            LaunchReply::SetupRefused(error) => {
+                // The refusal is real and is what the caller gets. Whether the
+                // child it refused is also reaped is the record's evidence: a
+                // reap that is already proven, or that proves within the lesser
+                // of the return bound and what is left of the deadline,
+                // marks it. Pending or lost leaves it unmarked, and the record
+                // is the caller's to ask again. Nothing is read from a number,
+                // and nothing is signalled here.
+                let bound = self
+                    .reap_return
+                    .min(deadline.saturating_duration_since(tokio::time::Instant::now()));
+                Err(match record.settle_within(bound).await {
+                    LaunchSettlement::Reaped(_) => LaunchFailure::reaped(error),
+                    _ => LaunchFailure::unknown(error),
+                })
+            }
+        }
     }
 
-    fn observe(&self, pid: u32) -> Result<Option<ProcessStart>> {
-        kernel_start(pid)
-    }
-
-    async fn stop_identified(
+    async fn stop_identified_inner(
         &self,
         identity: &ProcessIdentity,
         grace: Duration,
@@ -541,11 +1681,51 @@ impl HeldProcessManager for LinuxHeldProcessManager {
             return Ok(IdentifiedStop::Replaced);
         }
         control.request_stop(grace);
-        let status = control.exit.wait().await;
-        if status.code.is_none() && status.signal.is_none() {
-            return Err(Error::other("child reap unresolved; admission retained"));
+        // The stop asks for at most `grace` before the reaper kills, so the
+        // caller waits that and the return bound, and no longer.
+        match definitive_within(
+            &control,
+            identity,
+            grace.saturating_add(control.reap_return),
+        )
+        .await
+        {
+            Ok(_) => Ok(IdentifiedStop::Stopped),
+            Err(unresolved) => Err(unresolved.into()),
         }
-        Ok(IdentifiedStop::Stopped)
+    }
+}
+
+/// What a caller that asked for a stop is told, within `bound` and no longer.
+/// Only the original reaper's definitive proof is [`Ok`]: an affirmed advisory
+/// is not enough (the reaper may have ended without publishing, which reads
+/// [`Completion::Lost`]), an empty or dropped advisory is answered at once with
+/// what the proof is then, and silence through the bound is [`ReapUnresolved`]
+/// for this exact child. The reaper keeps the child and its admission, and
+/// nothing is signalled here.
+async fn definitive_within(
+    control: &Arc<Control>,
+    identity: &ProcessIdentity,
+    bound: Duration,
+) -> std::result::Result<ExitOutcome, ReapUnresolved> {
+    let completion = OriginalCompletion {
+        identity: identity.clone(),
+        rx: control.completion.clone(),
+    };
+    let deadline = tokio::time::Instant::now() + bound;
+    let state = match tokio::time::timeout_at(deadline, control.exit.wait()).await {
+        // Affirmed: the definitive proof is published before it, or never.
+        Ok(advisory) if advisory.code.is_some() || advisory.signal.is_some() => {
+            completion.wait_until(deadline).await
+        }
+        _ => completion.state(),
+    };
+    match state {
+        Completion::Reaped(outcome) => Ok(outcome),
+        state => {
+            control.unresolved.store(true, Ordering::SeqCst);
+            Err(ReapUnresolved::new(completion, state))
+        }
     }
 }
 
@@ -553,24 +1733,75 @@ impl HeldProcessManager for LinuxHeldProcessManager {
 /// Drop wakes the independent native reaper; it needs no async runtime to kill.
 pub struct ReleasedChildGuard {
     control: Option<Arc<Control>>,
+    identity: ProcessIdentity,
 }
 impl ReleasedChildGuard {
     pub fn disarm(mut self) {
         self.control.take();
     }
-    pub async fn abort(self) -> Result<()> {
-        let exit = self
-            .control
+
+    fn control(&self) -> Result<&Arc<Control>> {
+        self.control
             .as_ref()
-            .ok_or_else(|| Error::other("child guard disarmed"))?
-            .exit
-            .clone();
-        drop(self);
-        let status = exit.wait().await;
-        if status.code.is_none() && status.signal.is_none() {
-            return Err(Error::other("child reap unavailable"));
+            .ok_or_else(|| Error::other("child guard disarmed"))
+    }
+
+    /// The definitive completion of this exact child. Its evidence is the
+    /// native reaper's, never a reread of the number.
+    pub fn completion(&self) -> Result<OriginalCompletion> {
+        Ok(OriginalCompletion {
+            identity: self.identity.clone(),
+            rx: self.control()?.completion.clone(),
+        })
+    }
+
+    /// Ask the native reaper to stop the child, then wait for its definitive
+    /// proof through any number of failed reap observations. This guard stays
+    /// with the caller, so a caller that bounds the wait keeps its custody and
+    /// may ask again. [`Error`] only when the reaper ended without proof, which
+    /// says nothing about whether the child is gone.
+    async fn prove_reap(&self) -> Result<ExitOutcome> {
+        let completion = self.completion()?;
+        self.control()?.cancel();
+        match proof_wait(&completion.rx).await {
+            Completion::Reaped(outcome) => Ok(outcome),
+            state => Err(ReapUnresolved::new(completion, state).into()),
         }
-        Ok(())
+    }
+
+    /// [`Self::prove_reap`] with a bound on how long the caller waits. At the
+    /// bound it returns [`ReapUnresolved`] and nothing else changes: the guard
+    /// stays with the caller, the native reaper keeps the child and its
+    /// admission, and no further signal is sent. The bound is for the caller's
+    /// return, never a reason to think the child is gone.
+    pub async fn prove_reap_within(&self, bound: Duration) -> Result<ExitOutcome> {
+        match tokio::time::timeout(bound, self.prove_reap()).await {
+            Ok(result) => result,
+            Err(_) => {
+                self.control()?.unresolved.store(true, Ordering::SeqCst);
+                let completion = self.completion()?;
+                match completion.state() {
+                    Completion::Reaped(outcome) => Ok(outcome),
+                    state => Err(ReapUnresolved::new(completion, state).into()),
+                }
+            }
+        }
+    }
+
+    /// The bound a consuming abort applies for its caller.
+    pub fn return_bound(&self) -> Duration {
+        self.control
+            .as_ref()
+            .map_or(REAP_RETURN, |control| control.reap_return)
+    }
+
+    /// Stop the child and wait for its proof for at most [`Self::return_bound`].
+    /// Past it the caller gets [`ReapUnresolved`]: the guard is gone but the
+    /// reaper still owns the child and its admission, the exact attempt is
+    /// listed by [`LinuxHeldProcessManager::unresolved_reaps`], and
+    /// [`LinuxHeldProcessManager::retain_child`] asks again.
+    pub async fn abort(self) -> Result<()> {
+        self.prove_reap_within(self.return_bound()).await.map(drop)
     }
 }
 impl Drop for ReleasedChildGuard {
@@ -600,9 +1831,9 @@ impl ProcessManager for BoundSupervisor {
             return;
         }
         self.control.request_stop(grace);
-        let status = self.control.exit.wait().await;
-        if status.code.is_none() && status.signal.is_none() {
-            tracing::error!(pid, "owned stop unresolved; admission retained");
+        let bound = grace.saturating_add(self.control.reap_return);
+        if let Err(unresolved) = definitive_within(&self.control, &self.identity, bound).await {
+            tracing::error!(pid, state = ?unresolved.state, "owned stop unresolved; admission retained");
         }
     }
     fn spawn(
@@ -614,7 +1845,13 @@ impl ProcessManager for BoundSupervisor {
         Err(Error::other("a bound supervisor cannot spawn"))
     }
 }
-fn signal_child(child: &Child, signal: Signal) {
+fn signal_child(
+    child: &Child,
+    signal: Signal,
+    #[cfg(any(test, feature = "test-support"))] faults: &ReapFaults,
+) {
+    #[cfg(any(test, feature = "test-support"))]
+    faults.signals.fetch_add(1, Ordering::SeqCst);
     let signal = match signal {
         Signal::Term => nix::sys::signal::Signal::SIGTERM,
         Signal::Kill => nix::sys::signal::Signal::SIGKILL,
@@ -624,6 +1861,47 @@ fn signal_child(child: &Child, signal: Signal) {
     let pid = child.id() as i32;
     if nix::sys::signal::kill(nix::unistd::Pid::from_raw(-pid), signal).is_err() {
         let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), signal);
+    }
+}
+
+/// The answer of a native launch thread to its caller.
+enum LaunchReply {
+    /// The child is created, set up and held.
+    Held(HeldChild),
+    /// The thread proved no child exists: the failure came before the spawn, or
+    /// the spawn failed.
+    NeverLaunched(Error),
+    /// The child exists and its setup was refused. The thread now kills and
+    /// waits for it, without any caller waiting on that.
+    SetupRefused(Error),
+}
+
+/// Says the launch never created a child, unless it is disarmed first. Held by
+/// the launch future from its first poll until its thread is authorised, so a
+/// future dropped or refused in between is the only exit that may claim it.
+struct Prethread(Option<LaunchRecord>);
+impl Drop for Prethread {
+    fn drop(&mut self) {
+        if let Some(record) = self.0.take() {
+            record.never_launched();
+        }
+    }
+}
+
+/// A launch counted while it waits at its work admission.
+#[cfg(any(test, feature = "test-support"))]
+struct Queued<'a>(&'a ReapFaults);
+#[cfg(any(test, feature = "test-support"))]
+impl<'a> Queued<'a> {
+    fn new(faults: &'a ReapFaults) -> Self {
+        faults.work_waiters.fetch_add(1, Ordering::SeqCst);
+        Self(faults)
+    }
+}
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for Queued<'_> {
+    fn drop(&mut self) {
+        self.0.work_waiters.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -649,11 +1927,11 @@ fn definitive_wait(
     child: &mut Child,
     initial: Option<std::io::Result<std::process::ExitStatus>>,
     notifier: &orch_core::process::ExitNotifier,
-    #[cfg(test)] hooks: &Hooks,
+    #[cfg(any(test, feature = "test-support"))] faults: &ReapFaults,
 ) -> std::process::ExitStatus {
     let mut status = initial.unwrap_or_else(|| child.wait());
-    #[cfg(test)]
-    if hooks.fail_wait.swap(false, Ordering::SeqCst) {
+    #[cfg(any(test, feature = "test-support"))]
+    if faults.fail_wait.swap(false, Ordering::SeqCst) {
         status = Err(std::io::Error::other("injected wait failure"));
     }
     loop {
@@ -662,13 +1940,16 @@ fn definitive_wait(
             Err(error) => {
                 // An inconclusive wait never discharges ownership or admission.
                 // Do not signal this numeric PID again: an outside reaper may
-                // have consumed it. Retain the Child and retry only wait.
+                // have consumed it. Retain the Child and retry only wait. The
+                // advisory signal keeps this empty first outcome; the
+                // definitive proof is published only when a wait succeeds.
                 tracing::error!(pid=child.id(),error=%error,"child reap unresolved; retaining admission");
                 notifier.notify(ExitOutcome::default());
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 {
-                    hooks.wait_failed.store(true, Ordering::SeqCst);
-                    while !hooks.resume_reap.load(Ordering::SeqCst) {
+                    faults.wait_failed.store(true, Ordering::SeqCst);
+                    let end = Instant::now() + FAULT_WATCHDOG;
+                    while !faults.resume.load(Ordering::SeqCst) && Instant::now() < end {
                         std::thread::sleep(TICK);
                     }
                 }
@@ -679,13 +1960,79 @@ fn definitive_wait(
     }
 }
 
+/// Publish the reaper's result once the child is reaped and its admission is
+/// returned. The definitive proof goes first, so an affirmed advisory outcome is
+/// never seen without it.
+fn settle(
+    proof: &watch::Sender<Completion>,
+    advisory: orch_core::process::ExitNotifier,
+    status: std::process::ExitStatus,
+    #[cfg(any(test, feature = "test-support"))] faults: &ReapFaults,
+    #[cfg(any(test, feature = "test-support"))] latch: Option<&LatchState>,
+    #[cfg(any(test, feature = "test-support"))] identity: Option<ProcessIdentity>,
+) {
+    let outcome = outcome(status);
+    // Injected early loss: the advisory is gone before anything is published
+    // and before the barrier that holds the proof.
+    #[cfg(any(test, feature = "test-support"))]
+    let advisory = match identity {
+        Some(identity) if faults.drop_advisory_early.swap(false, Ordering::SeqCst) => {
+            drop(advisory);
+            faults
+                .advisory_lost_early
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(identity);
+            None
+        }
+        _ => Some(advisory),
+    };
+    #[cfg(any(test, feature = "test-support"))]
+    faults.pause(SettleStage::BeforeProof);
+    #[cfg(any(test, feature = "test-support"))]
+    let lost = faults.lose_proof.swap(false, Ordering::SeqCst);
+    #[cfg(any(test, feature = "test-support"))]
+    if lost {
+        faults.lost.fetch_add(1, Ordering::SeqCst);
+    }
+    // The child is reaped and its admission is returned. A harness that holds
+    // this latch holds the publication, and nothing here lets it go: a watchdog
+    // expiry ends the reaper without a proof rather than publishing one late.
+    #[cfg(any(test, feature = "test-support"))]
+    if latch.is_some_and(|latch| !latch.park()) {
+        // The harness made this reaper lose its proof, as `lose_proof` does.
+        faults.lost.fetch_add(1, Ordering::SeqCst);
+        return;
+    }
+    #[cfg(not(any(test, feature = "test-support")))]
+    let lost = false;
+    if outcome.is_affirmed() && !lost {
+        proof.send_replace(Completion::Reaped(outcome));
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    faults.pause(SettleStage::AfterProof);
+    #[cfg(any(test, feature = "test-support"))]
+    if faults.drop_advisory.swap(false, Ordering::SeqCst) {
+        drop(advisory);
+        return;
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(advisory) = advisory {
+        advisory.notify(outcome);
+    }
+    #[cfg(not(any(test, feature = "test-support")))]
+    advisory.notify(outcome);
+}
+
 fn outcome(status: std::process::ExitStatus) -> ExitOutcome {
     ExitOutcome {
         code: status.code(),
         signal: status.signal(),
     }
 }
-fn kill_owned(child: &mut Child) {
+fn kill_owned(child: &mut Child, #[cfg(any(test, feature = "test-support"))] faults: &ReapFaults) {
+    #[cfg(any(test, feature = "test-support"))]
+    faults.signals.fetch_add(1, Ordering::SeqCst);
     // The worker owns the unreaped Child. Its PID cannot be reused before wait.
     let pid = child.id() as i32;
     let _ = nix::sys::signal::kill(
@@ -705,6 +2052,10 @@ struct Owner {
     pipe: bool,
     released: bool,
     work: Arc<SpawnWork>,
+    /// The manager's reaper faults, set once the setup succeeded, so the
+    /// release frame can be observed. Production builds carry none of it.
+    #[cfg(any(test, feature = "test-support"))]
+    faults: Option<Arc<ReapFaults>>,
 }
 impl Drop for Owner {
     fn drop(&mut self) {
@@ -745,6 +2096,14 @@ impl HeldOwner for Owner {
         payload.extend(self.identity.pid.to_le_bytes());
         payload.extend(std::process::id().to_le_bytes());
         let frame = frame(5, &payload);
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(faults) = &self.faults {
+            faults
+                .frames
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(self.identity.clone());
+        }
         if nix::unistd::write(
             self.input
                 .as_ref()
@@ -766,15 +2125,24 @@ impl HeldOwner for Owner {
             self.control.exit.clone(),
         ))
     }
+    /// Ask the native reaper to stop the held child and wait for its
+    /// definitive proof for at most the manager's return bound. The bound is
+    /// for the caller's return only: the reaper keeps the child and its
+    /// admission, and is asked nothing more. Without that proof by then (an
+    /// empty or dropped advisory, silence through the bound, or a reaper that
+    /// ended without proof, even after an affirmed advisory) the result is
+    /// [`ReapUnresolved`] for this exact child,
+    /// carrying its proof capability, so the caller can still drive its own
+    /// cleanup and ask again. Never evidence that the child is gone.
     async fn abort(self: Box<Self>) -> Result<()> {
         self.control.cancel();
-        let exit = self.control.exit.clone();
+        let control = self.control.clone();
+        let identity = self.identity.clone();
         drop(self);
-        let result = exit.wait().await;
-        if result.code.is_none() && result.signal.is_none() {
-            return Err(Error::other("held reap not confirmed"));
-        }
-        Ok(())
+        definitive_within(&control, &identity, control.reap_return)
+            .await
+            .map(drop)
+            .map_err(Error::from)
     }
 }
 fn empty(fd: &impl AsFd) -> Result<()> {
@@ -951,6 +2319,8 @@ fn prepare(
         pipe: payload[16] == 1,
         released: false,
         work: work.clone(),
+        #[cfg(any(test, feature = "test-support"))]
+        faults: None,
     })
 }
 fn kernel_start(pid: u32) -> Result<Option<ProcessStart>> {
@@ -1141,10 +2511,131 @@ mod tests {
         assert_eq!(slots.available_permits(), 1);
     }
 
-    struct ReapOnFailure(Arc<SpawnWork>);
-    impl Drop for ReapOnFailure {
+    /// How long a fixture's teardown waits for its original children to be
+    /// reaped and their admission returned before it names the failure.
+    const TEARDOWN: Duration = Duration::from_secs(20);
+
+    /// What a fixture's teardown owes before its scratch root may be removed:
+    /// every injected barrier released, the work sealed, every original child
+    /// affirmatively reaped (its definitive proof published, not merely its
+    /// admission idle or its number absent) and its admission returned, all
+    /// within `bound`. Otherwise the unresolved children are named.
+    fn bounded_teardown(
+        work: &SpawnWork,
+        faults: Option<&ReapFaults>,
+        bound: Duration,
+    ) -> std::result::Result<(), String> {
+        if let Some(faults) = faults {
+            faults.resume_reap();
+        }
+        work.seal();
+        let end = Instant::now() + bound;
+        let unproved = || faults.map(ReapFaults::unproved).unwrap_or_default();
+        while !work.is_idle() || !unproved().is_empty() {
+            if Instant::now() >= end {
+                return Err(format!(
+                    "original-child cleanup unresolved: within {bound:?} the reaper had not \
+                     returned its admission (idle: {}) or published the proof of {:?}; a child \
+                     of this fixture may still be running",
+                    work.is_idle(),
+                    unproved(),
+                ));
+            }
+            std::thread::sleep(TICK);
+        }
+        Ok(())
+    }
+
+    /// Disable TempDir deletion before trying to rename an unconfirmed root.
+    fn retain_root(
+        root: &mut tempfile::TempDir,
+        rename: impl Fn(&Path, &Path) -> std::io::Result<()>,
+    ) -> String {
+        root.disable_cleanup(true);
+        let root = root.path();
+        let mut kept = root.to_owned().into_os_string();
+        kept.push(".retained-unresolved");
+        let kept = std::path::PathBuf::from(kept);
+        match rename(root, &kept) {
+            Ok(()) => format!("root persisted at {kept:?}"),
+            Err(error) => {
+                format!("root {root:?} retained in place: renaming it to {kept:?} failed ({error})")
+            }
+        }
+    }
+
+    /// Reaps before the caller's temporary directory is removed. If cleanup
+    /// cannot be confirmed, takes away its permission to remove itself.
+    struct ReapOnFailure<'a> {
+        work: Arc<SpawnWork>,
+        faults: Mutex<Option<Arc<ReapFaults>>>,
+        root: Option<&'a mut tempfile::TempDir>,
+    }
+    impl<'a> ReapOnFailure<'a> {
+        fn new(work: &Arc<SpawnWork>, root: &'a mut tempfile::TempDir) -> Self {
+            Self {
+                work: work.clone(),
+                faults: Mutex::new(None),
+                root: Some(root),
+            }
+        }
+        /// A fixture whose root belongs to another process.
+        fn unrooted(work: &Arc<SpawnWork>) -> Self {
+            Self {
+                work: work.clone(),
+                faults: Mutex::new(None),
+                root: None,
+            }
+        }
+        fn root(&self) -> &tempfile::TempDir {
+            self.root.as_deref().expect("rooted fixture")
+        }
+        /// Own the original children of this manager: its barriers are released
+        /// and each child's proof is required before the root goes.
+        fn watch(&self, manager: &LinuxHeldProcessManager) {
+            *self.faults.lock().unwrap() = Some(manager.reap_faults());
+        }
+        /// Keep an unconfirmed fixture's root: out of the way of its removal,
+        /// or, when that fails, unremovable where it is.
+        fn persist_root(&mut self) -> String {
+            let Some(root) = self.root.as_deref_mut() else {
+                return "no root of its own".into();
+            };
+            retain_root(root, |from, to| std::fs::rename(from, to))
+        }
+    }
+    impl Drop for ReapOnFailure<'_> {
         fn drop(&mut self) {
-            self.0.seal();
+            let faults = self
+                .faults
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Err(message) = bounded_teardown(&self.work, faults.as_deref(), TEARDOWN) {
+                let message = format!("{message}; {}", self.persist_root());
+                if std::thread::panicking() {
+                    eprintln!("{message}");
+                } else {
+                    panic!("{message}");
+                }
+            }
+        }
+    }
+
+    /// Declared after the manager and before [`ReapOnFailure`] is dropped, so
+    /// every injected barrier is released before the teardown waits.
+    struct ReleaseOnFailure(Arc<ReapFaults>);
+    impl Drop for ReleaseOnFailure {
+        fn drop(&mut self) {
+            self.0.resume_reap();
+        }
+    }
+
+    /// Await `what` for at most [`TEARDOWN`] and name it when it does not return.
+    async fn within<T>(what: &str, future: impl std::future::Future<Output = T>) -> T {
+        match tokio::time::timeout(TEARDOWN, future).await {
+            Ok(value) => value,
+            Err(_) => panic!("bounded wait for {what} elapsed"),
         }
     }
 
@@ -1172,10 +2663,12 @@ mod tests {
 
     #[tokio::test]
     async fn timely_hello_holds_marker_until_release_and_reaps_same_pid() {
-        let root = tempfile::tempdir().unwrap();
+        let mut root = tempfile::tempdir().unwrap();
         let work = std::sync::Arc::new(super::super::gate::SpawnWork::default());
-        let _cleanup = ReapOnFailure(work.clone());
+        let cleanup = ReapOnFailure::new(&work, &mut root);
+        let root = cleanup.root();
         let manager = LinuxHeldProcessManager::new(&fixture(), None, work.clone(), 1).unwrap();
+        cleanup.watch(&manager);
         let args = vec!["-c".into(), "printf marker > marker; printf '%s' $$".into()];
         let held = manager
             .spawn_held(
@@ -1234,15 +2727,17 @@ mod tests {
     async fn observation_preserves_owned_identity_after_opaque_comm_change() {
         use tokio::io::AsyncWriteExt;
 
-        let root = tempfile::tempdir().unwrap();
+        let mut root = tempfile::tempdir().unwrap();
         let work = Arc::new(SpawnWork::default());
-        let _cleanup = ReapOnFailure(work.clone());
+        let cleanup = ReapOnFailure::new(&work, &mut root);
+        let root = cleanup.root();
         let snapshot = EnvSnapshot {
             base: Vec::new(),
             forced: Vec::new(),
         };
         let manager =
             LinuxHeldProcessManager::new(&fixture(), Some(snapshot), work.clone(), 1).unwrap();
+        cleanup.watch(&manager);
         let script = r#"import os,sys
 os.write(1,b'A')
 assert sys.stdin.buffer.read(1)==b'R'
@@ -1298,10 +2793,12 @@ sys.stdin.buffer.read(1)
 
     #[tokio::test]
     async fn stalled_hello_returns_error_after_definitive_reap_without_launch_or_admission() {
-        let root = tempfile::tempdir().unwrap();
+        let mut root = tempfile::tempdir().unwrap();
         let work = Arc::new(SpawnWork::default());
-        let _cleanup = ReapOnFailure(work.clone());
+        let cleanup = ReapOnFailure::new(&work, &mut root);
+        let root = cleanup.root();
         let mut manager = LinuxHeldProcessManager::new(&fixture(), None, work.clone(), 1).unwrap();
+        cleanup.watch(&manager);
         manager.hooks = Arc::new(Hooks {
             delay: Duration::from_millis(1300),
             ..Default::default()
@@ -1325,10 +2822,12 @@ sys.stdin.buffer.read(1)
 
     #[tokio::test]
     async fn drop_abort_and_shutdown_reap_before_returning_admission() {
-        let root = tempfile::tempdir().unwrap();
+        let mut root = tempfile::tempdir().unwrap();
         let work = Arc::new(SpawnWork::default());
-        let _cleanup = ReapOnFailure(work.clone());
+        let cleanup = ReapOnFailure::new(&work, &mut root);
+        let root = cleanup.root();
         let manager = LinuxHeldProcessManager::new(&fixture(), None, work.clone(), 1).unwrap();
+        cleanup.watch(&manager);
         for abort in [false, true] {
             let held = spawn(&manager, root.path(), "/bin/true", &[], StdioMode::Ignore)
                 .await
@@ -1368,12 +2867,14 @@ sys.stdin.buffer.read(1)
 
     #[tokio::test]
     async fn long_failed_exec_stderr_is_drained_through_definitive_exit() {
-        let root = tempfile::tempdir().unwrap();
+        let mut root = tempfile::tempdir().unwrap();
         let work = Arc::new(SpawnWork::default());
-        let _cleanup = ReapOnFailure(work.clone());
+        let cleanup = ReapOnFailure::new(&work, &mut root);
+        let root = cleanup.root();
         let manager =
             LinuxHeldProcessManager::new(&fixture(), Some(EnvSnapshot::default()), work.clone(), 1)
                 .unwrap();
+        cleanup.watch(&manager);
         let program = format!("/missing/{}", "x".repeat(100_000));
         let held = spawn(&manager, root.path(), &program, &[], StdioMode::Ignore)
             .await
@@ -1406,7 +2907,7 @@ sys.stdin.buffer.read(1)
     async fn descriptor_entry_survives_replacement_with_identity_environment_and_stdin() {
         use orch_core::workspace::WorkspaceDirectory;
         use tokio::io::AsyncWriteExt;
-        let root = tempfile::tempdir().unwrap();
+        let mut root = tempfile::tempdir().unwrap();
         let original = root.path().join("task");
         let moved = root.path().join("moved");
         let outside = root.path().join("outside");
@@ -1446,7 +2947,7 @@ sys.stdin.buffer.read(1)
             }
         });
         let work = Arc::new(SpawnWork::default());
-        let _cleanup = ReapOnFailure(work.clone());
+        let cleanup = ReapOnFailure::new(&work, &mut root);
         let snapshot = EnvSnapshot {
             base: vec![
                 ("PATH".into(), "/usr/bin:/bin".into()),
@@ -1457,6 +2958,7 @@ sys.stdin.buffer.read(1)
         };
         let manager =
             LinuxHeldProcessManager::new(&fixture(), Some(snapshot), work.clone(), 1).unwrap();
+        cleanup.watch(&manager);
         let script = r#"import os,json,sys
 fds=[]
 for fd in os.listdir('/proc/self/fd'):
@@ -1537,10 +3039,12 @@ open('marker','w').write('one')"#;
 
     #[tokio::test]
     async fn cancellation_during_outstanding_setup_keeps_charge_until_reap() {
-        let root = tempfile::tempdir().unwrap();
+        let mut root = tempfile::tempdir().unwrap();
         let work = Arc::new(SpawnWork::default());
-        let _cleanup = ReapOnFailure(work.clone());
+        let cleanup = ReapOnFailure::new(&work, &mut root);
+        let root = cleanup.root();
         let mut manager = LinuxHeldProcessManager::new(&fixture(), None, work.clone(), 1).unwrap();
+        cleanup.watch(&manager);
         manager.hooks = Arc::new(Hooks {
             delay: Duration::from_millis(1300),
             ..Default::default()
@@ -1570,10 +3074,12 @@ open('marker','w').write('one')"#;
 
     #[tokio::test]
     async fn held_output_refuses_release_and_reaps_and_identity_stop_refuses_reuse() {
-        let root = tempfile::tempdir().unwrap();
+        let mut root = tempfile::tempdir().unwrap();
         let work = Arc::new(SpawnWork::default());
-        let _cleanup = ReapOnFailure(work.clone());
+        let cleanup = ReapOnFailure::new(&work, &mut root);
+        let root = cleanup.root();
         let manager = LinuxHeldProcessManager::new(&fixture(), None, work.clone(), 1).unwrap();
+        cleanup.watch(&manager);
         let held = spawn(&manager, root.path(), "/bin/true", &[], StdioMode::Ignore)
             .await
             .unwrap();
@@ -1622,12 +3128,16 @@ open('marker','w').write('one')"#;
         let root = std::path::PathBuf::from(root);
         let phase = std::env::var("ORCH_HELD_FIXTURE_PHASE").unwrap();
         let work = Arc::new(SpawnWork::default());
-        let _cleanup = ReapOnFailure(work.clone());
+        let cleanup = ReapOnFailure::unrooted(&work);
         let mut manager = LinuxHeldProcessManager::new(&fixture(), None, work, 1).unwrap();
+        cleanup.watch(&manager);
         manager.hooks = Arc::new(Hooks {
             keep_duplicate: true,
+            // The setup barrier stays open until the controller kills this parent.
+            // A short delay would let a loaded host finish setup first and turn
+            // the setup case into the held case without any assertion noticing.
             delay: if phase == "setup" {
-                Duration::from_millis(1300)
+                Duration::from_secs(PARENT_LOSS_OUTER_SECS)
             } else {
                 Duration::ZERO
             },
@@ -1650,7 +3160,9 @@ open('marker','w').write('one')"#;
             }
         });
         let held = if phase == "setup" {
-            tokio::time::timeout(Duration::from_secs(5), async {
+            // The signal is the published child pid. The bound only keeps a hung
+            // fixture from living forever; it is never a measurement.
+            tokio::time::timeout(Duration::from_secs(PARENT_LOSS_OUTER_SECS), async {
                 while manager.hooks.pid.load(Ordering::SeqCst) == 0 {
                     tokio::task::yield_now().await;
                 }
@@ -1663,7 +3175,7 @@ open('marker','w').write('one')"#;
         };
         let duplicate = manager.hooks.duplicate.lock().unwrap().take().unwrap();
         let mut holder = Command::new("/bin/sleep")
-            .arg("15")
+            .arg(PARENT_LOSS_OUTER_SECS.to_string())
             .stdin(Stdio::from(duplicate))
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -1681,34 +3193,48 @@ open('marker','w').write('one')"#;
         std::fs::write(root.join("state.tmp"), record.to_string()).unwrap();
         std::fs::rename(root.join("state.tmp"), root.join("state.json")).unwrap();
         // The controller kills this fixture parent. Even failure is bounded.
-        tokio::time::sleep(Duration::from_secs(10)).await;
+        tokio::time::sleep(Duration::from_secs(PARENT_LOSS_OUTER_SECS)).await;
         drop(held);
         let _ = holder.kill();
         let _ = holder.wait();
     }
 
+    /// Upper bound, in seconds, on every wait in the parent-loss witness and on
+    /// the lifetime of its fixture processes. It is a hang guard only: each wait
+    /// ends on an observable condition (state file published, child reaped), and
+    /// the assertions check what happened, never how long it took.
+    const PARENT_LOSS_OUTER_SECS: u64 = 120;
+
+    /// Signals and ordering: the fixture parent publishes `state.json` only after
+    /// it holds the duplicate writer and has recorded the child pid (setup phase:
+    /// the setup barrier is still open; held and recorded phases: the barriers
+    /// have returned). The controller waits for that file, kills the parent, then
+    /// waits for the adopted child to be reaped (its exit status is the proof),
+    /// and only then checks the duplicate writer is alive and no marker exists.
     #[test]
     fn native_parent_loss_reaps_with_duplicate_writer_during_setup_and_held_barriers() {
         let root = tempfile::tempdir().unwrap();
         let script = r#"import ctypes,json,os,signal,subprocess,sys,time
 assert ctypes.CDLL(None,use_errno=True).prctl(36,1,0,0,0)==0
-exe,base=sys.argv[1:]
+exe,base,outer=sys.argv[1:]
+outer=float(outer)
 for phase in ['setup','held','recorded']:
  path=os.path.join(base,phase);os.mkdir(path)
  env=dict(ORCH_HELD_FIXTURE_ROOT=path,ORCH_HELD_FIXTURE_PHASE=phase,TMPDIR=path)
  parent=subprocess.Popen([exe,'--exact','process::held::tests::native_parent_fixture','--nocapture'],env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
  record=None
  try:
-  end=time.monotonic()+8
+  end=time.monotonic()+outer
   while not os.path.exists(os.path.join(path,'state.json')):
-   assert time.monotonic()<end, ('fixture setup timed out',parent.poll())
+   assert parent.poll() is None, ('fixture parent exited before publishing state',phase,parent.poll())
+   assert time.monotonic()<end, ('fixture setup timed out',phase,parent.poll())
    time.sleep(.005)
   record=json.load(open(os.path.join(path,'state.json')))
-  parent.kill();parent.communicate(timeout=3)
-  start=time.monotonic();status=None
-  while time.monotonic()-start<2:
+  parent.kill();parent.communicate(timeout=outer)
+  end=time.monotonic()+outer;status=None
+  while True:
    pid,status=os.waitpid(record['child'],os.WNOHANG)
-   if pid: break
+   if pid or time.monotonic()>=end: break
    time.sleep(.005)
   assert pid==record['child'], ('not definitively reaped',phase)
   assert os.WIFEXITED(status) and os.WEXITSTATUS(status) in [22,23],status
@@ -1731,6 +3257,7 @@ for phase in ['setup','held','recorded']:
             .args(["-I", "-S", "-c", script])
             .arg(std::env::current_exe().unwrap())
             .arg(root.path())
+            .arg(PARENT_LOSS_OUTER_SECS.to_string())
             .env_clear()
             .current_dir(root.path())
             .output()
@@ -1752,10 +3279,12 @@ for phase in ['setup','held','recorded']:
 
     #[tokio::test]
     async fn workspace_failures_keep_their_category_and_reap_after_readiness() {
-        let root = tempfile::tempdir().unwrap();
+        let mut root = tempfile::tempdir().unwrap();
         let work = Arc::new(SpawnWork::default());
-        let _cleanup = ReapOnFailure(work.clone());
+        let cleanup = ReapOnFailure::new(&work, &mut root);
+        let root = cleanup.root();
         let mut manager = LinuxHeldProcessManager::new(&fixture(), None, work.clone(), 1).unwrap();
+        cleanup.watch(&manager);
         let file = root.path().join("file");
         std::fs::write(&file, b"not a directory").unwrap();
         let error = match spawn(&manager, &file, "/bin/true", &[], StdioMode::Ignore).await {
@@ -1787,15 +3316,17 @@ for phase in ['setup','held','recorded']:
 
     #[tokio::test]
     async fn inconclusive_wait_is_never_stopped_and_keeps_admission_until_definitive_wait() {
-        let root = tempfile::tempdir().unwrap();
+        let mut root = tempfile::tempdir().unwrap();
         let work = Arc::new(SpawnWork::default());
-        let _cleanup = ReapOnFailure(work.clone());
+        let cleanup = ReapOnFailure::new(&work, &mut root);
+        let root = cleanup.root();
         let manager = LinuxHeldProcessManager::new(&fixture(), None, work.clone(), 1).unwrap();
+        cleanup.watch(&manager);
         let held = spawn(&manager, root.path(), "/bin/true", &[], StdioMode::Ignore)
             .await
             .unwrap();
         let identity = held.identity().clone();
-        manager.hooks.fail_wait.store(true, Ordering::SeqCst);
+        manager.reap_faults().inject_inconclusive_wait();
         assert!(
             tokio::time::timeout(
                 Duration::from_secs(3),
@@ -1805,7 +3336,7 @@ for phase in ['setup','held','recorded']:
             .unwrap()
             .is_err()
         );
-        assert!(manager.hooks.wait_failed.load(Ordering::SeqCst));
+        assert!(manager.reap_faults().inconclusive_wait_seen());
         assert!(
             manager
                 .stop_identified(&identity, Duration::ZERO)
@@ -1823,19 +3354,875 @@ for phase in ['setup','held','recorded']:
                 .and_then(Weak::upgrade)
                 .is_some()
         );
-        manager.hooks.resume_reap.store(true, Ordering::SeqCst);
+        manager.reap_faults().resume_reap();
         tokio::time::timeout(Duration::from_secs(3), work.wait_idle())
             .await
             .unwrap();
         assert_eq!(manager.slots.available_permits(), 1);
         drop(held);
     }
+    /// A released, disposable child that sleeps for a bounded time, with the
+    /// guard that retains its native reaper and the manager's admission.
+    async fn released_sleeper(
+        manager: &LinuxHeldProcessManager,
+        root: &Path,
+        script: &str,
+    ) -> (ReleasedChildGuard, orch_core::process::SpawnedChild) {
+        let held = spawn(
+            manager,
+            root,
+            "/bin/sh",
+            &["-c".into(), script.into()],
+            StdioMode::Ignore,
+        )
+        .await
+        .unwrap();
+        let guard = manager.retain_child(held.identity()).unwrap();
+        let child = held.release().unwrap();
+        (guard, child)
+    }
+
+    async fn until(what: &str, mut done: impl FnMut() -> bool) {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < end, "bounded wait for {what}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_normal_exit_is_proved_for_its_own_child_only_after_admission_returns() {
+        let mut root = tempfile::tempdir().unwrap();
+        let work = Arc::new(SpawnWork::default());
+        let cleanup = ReapOnFailure::new(&work, &mut root);
+        let root = cleanup.root();
+        let manager = LinuxHeldProcessManager::new(&fixture(), None, work.clone(), 2).unwrap();
+        cleanup.watch(&manager);
+        let (guard, child) = released_sleeper(&manager, root.path(), "exit 3").await;
+        let (other, other_child) = released_sleeper(&manager, root.path(), "exec sleep 20").await;
+        let proof = guard.completion().unwrap();
+        let sibling = other.completion().unwrap();
+        assert_eq!(proof.identity().pid, child.pid);
+        assert_ne!(proof.identity(), sibling.identity());
+        let outcome = tokio::time::timeout(Duration::from_secs(10), child.exit.wait())
+            .await
+            .unwrap();
+        assert_eq!(outcome.code, Some(3));
+        // An affirmed advisory outcome is never seen without the proof, which
+        // is published first, and the two say the same thing here.
+        assert_eq!(proof.state(), Completion::Reaped(outcome));
+        assert_eq!(
+            within("the proof", proof.wait_within(Duration::from_secs(30))).await,
+            Completion::Reaped(outcome)
+        );
+        // Admission came back before the proof: one slot is free again, the
+        // other child still holds its own.
+        assert_eq!(manager.slots.available_permits(), 1);
+        assert!(!work.is_idle());
+        assert!(manager.observe(proof.identity().pid).unwrap().is_none());
+        // Another child never proves this one, nor this one that child.
+        assert_eq!(sibling.state(), Completion::Pending);
+        assert_eq!(
+            other_child.exit.state(),
+            orch_core::process::ExitState::Pending
+        );
+        let stopped = tokio::time::timeout(Duration::from_secs(10), other.prove_reap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stopped.signal, Some(9));
+        assert_eq!(sibling.state(), Completion::Reaped(stopped));
+        assert_eq!(proof.state(), Completion::Reaped(outcome));
+        within("admission to return", work.wait_idle()).await;
+        assert_eq!(manager.slots.available_permits(), 2);
+        drop(guard);
+    }
+
+    #[tokio::test]
+    async fn an_inconclusive_wait_leaves_the_advisory_empty_and_the_proof_pending_until_reaped() {
+        let mut root = tempfile::tempdir().unwrap();
+        let work = Arc::new(SpawnWork::default());
+        let cleanup = ReapOnFailure::new(&work, &mut root);
+        let root = cleanup.root();
+        let manager = LinuxHeldProcessManager::new(&fixture(), None, work.clone(), 1).unwrap();
+        cleanup.watch(&manager);
+        let faults = manager.reap_faults();
+        let _release = ReleaseOnFailure(faults.clone());
+        let (guard, child) = released_sleeper(&manager, root.path(), "exec sleep 20").await;
+        let proof = guard.completion().unwrap();
+        faults.inject_inconclusive_wait();
+        // A bounded wait for the proof elapses: that is not an error, not a
+        // proof, and it leaves custody with the caller.
+        let first = tokio::time::timeout(Duration::from_millis(400), guard.prove_reap()).await;
+        assert!(first.is_err(), "no proof while the wait stays inconclusive");
+        until("the inconclusive observation", || {
+            faults.inconclusive_wait_seen()
+        })
+        .await;
+        // First outcome wins (ADR 0030): the advisory signal stays empty for
+        // good, and says nothing about the child.
+        assert_eq!(child.exit.try_get(), Some(ExitOutcome::default()));
+        assert_eq!(proof.state(), Completion::Pending);
+        assert_eq!(
+            proof.wait_within(Duration::from_millis(200)).await,
+            Completion::Pending
+        );
+        assert!(!work.is_idle());
+        assert_eq!(manager.slots.available_permits(), 0);
+        faults.resume_reap();
+        // The same guard, asked again, gets the proof of the original child.
+        let outcome = tokio::time::timeout(Duration::from_secs(10), guard.prove_reap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome.signal, Some(9));
+        assert_eq!(proof.state(), Completion::Reaped(outcome));
+        assert_eq!(child.exit.try_get(), Some(ExitOutcome::default()));
+        within("admission to return", work.wait_idle()).await;
+        assert_eq!(manager.slots.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_advisory_notifier_does_not_hide_the_definitive_proof() {
+        let mut root = tempfile::tempdir().unwrap();
+        let work = Arc::new(SpawnWork::default());
+        let cleanup = ReapOnFailure::new(&work, &mut root);
+        let root = cleanup.root();
+        let manager = LinuxHeldProcessManager::new(&fixture(), None, work.clone(), 1).unwrap();
+        cleanup.watch(&manager);
+        let faults = manager.reap_faults();
+        let _release = ReleaseOnFailure(faults.clone());
+        faults.drop_advisory_notifier();
+        let (guard, child) = released_sleeper(&manager, root.path(), "exec sleep 20").await;
+        let proof = guard.completion().unwrap();
+        let outcome = within("the proof", guard.prove_reap()).await.unwrap();
+        assert_eq!(outcome.signal, Some(9));
+        assert_eq!(proof.state(), Completion::Reaped(outcome));
+        // The proof is published before the reaper drops the advisory notifier,
+        // so the proof alone says nothing yet about the advisory signal. Wait
+        // for its empty answer first: that is the notifier dropping, and a
+        // nonempty answer would be an advisory outcome nobody injected.
+        assert_eq!(
+            within("the advisory notifier to drop", child.exit.wait()).await,
+            ExitOutcome::default()
+        );
+        // The advisory signal lost its notifier without an outcome: it reads
+        // as empty, which no caller may take for an exit or for its absence.
+        assert_eq!(child.exit.state(), orch_core::process::ExitState::Lost);
+        within("admission to return", work.wait_idle()).await;
+        assert_eq!(manager.slots.available_permits(), 1);
+    }
+
+    /// The native order, separate from the injected early loss below: the
+    /// reaper's `BeforeProof` barrier holds the proof and the advisory
+    /// notifier together, so an armed native drop has not happened at the
+    /// barrier. The advisory is still pending and only drops after the proof.
+    #[tokio::test]
+    async fn a_native_dropped_advisory_is_still_pending_while_the_proof_is_withheld() {
+        let mut root = tempfile::tempdir().unwrap();
+        let work = Arc::new(SpawnWork::default());
+        let cleanup = ReapOnFailure::new(&work, &mut root);
+        let root = cleanup.root();
+        let manager = LinuxHeldProcessManager::new(&fixture(), None, work.clone(), 1).unwrap();
+        cleanup.watch(&manager);
+        let faults = manager.reap_faults();
+        let _release = ReleaseOnFailure(faults.clone());
+        faults.drop_advisory_notifier();
+        let (guard, child) = released_sleeper(&manager, root.path(), "exec sleep 20").await;
+        let proof = guard.completion().unwrap();
+        stopped_at(&faults, &guard, SettleStage::BeforeProof).await;
+        assert_eq!(proof.state(), Completion::Pending);
+        assert_eq!(child.exit.state(), orch_core::process::ExitState::Pending);
+        assert!(faults.advisory_dropped_before_proof().is_empty());
+        faults.resume_reap();
+        let outcome = within("the proof", guard.prove_reap()).await.unwrap();
+        assert_eq!(proof.state(), Completion::Reaped(outcome));
+        assert_eq!(
+            within("the advisory notifier to drop", child.exit.wait()).await,
+            ExitOutcome::default()
+        );
+        assert_eq!(child.exit.state(), orch_core::process::ExitState::Lost);
+        assert!(faults.advisory_dropped_before_proof().is_empty());
+        within("admission to return", work.wait_idle()).await;
+    }
+
+    /// Injected early loss, labelled apart from the native order: the advisory
+    /// notifier is gone while the same child's proof is still withheld at
+    /// `BeforeProof`, and the exact identity is recorded for it. Nothing is
+    /// signalled by the observation, and the proof still arrives for that
+    /// child after the barrier is released.
+    #[tokio::test]
+    async fn an_injected_early_dropped_advisory_is_lost_while_the_proof_is_withheld() {
+        let mut root = tempfile::tempdir().unwrap();
+        let work = Arc::new(SpawnWork::default());
+        let cleanup = ReapOnFailure::new(&work, &mut root);
+        let root = cleanup.root();
+        let manager = LinuxHeldProcessManager::new(&fixture(), None, work.clone(), 1).unwrap();
+        cleanup.watch(&manager);
+        let faults = manager.reap_faults();
+        let _release = ReleaseOnFailure(faults.clone());
+        faults.drop_advisory_notifier_before_proof();
+        let (guard, child) = released_sleeper(&manager, root.path(), "exec sleep 20").await;
+        let proof = guard.completion().unwrap();
+        let identity = proof.identity().clone();
+        stopped_at(&faults, &guard, SettleStage::BeforeProof).await;
+        assert_eq!(child.exit.state(), orch_core::process::ExitState::Lost);
+        assert_eq!(child.exit.try_get(), None);
+        assert_eq!(proof.state(), Completion::Pending);
+        assert_eq!(
+            proof.wait_within(Duration::from_millis(200)).await,
+            Completion::Pending
+        );
+        assert_eq!(
+            faults.advisory_dropped_before_proof(),
+            vec![identity.clone()]
+        );
+        assert_eq!(faults.unproved(), vec![identity.clone()]);
+        let sent = faults.signals_sent();
+        faults.resume_reap();
+        let outcome = within("the proof", guard.prove_reap()).await.unwrap();
+        assert_eq!(outcome.signal, Some(9));
+        assert_eq!(proof.state(), Completion::Reaped(outcome));
+        assert_eq!(faults.signals_sent(), sent);
+        assert_eq!(child.exit.state(), orch_core::process::ExitState::Lost);
+        assert_eq!(faults.unproved(), Vec::<ProcessIdentity>::new());
+        assert_eq!(faults.advisory_dropped_before_proof(), vec![identity]);
+        within("admission to return", work.wait_idle()).await;
+    }
+
+    /// The consuming abort through the original child's capability with the
+    /// advisory already lost and the proof withheld: it answers at once, typed
+    /// and unresolved, for that exact child, without a second signal; the same
+    /// capability then gets the original child's proof after release.
+    #[tokio::test]
+    async fn an_early_lost_advisory_with_the_proof_withheld_returns_unresolved_and_keeps_the_child()
+    {
+        let mut root = tempfile::tempdir().unwrap();
+        let work = Arc::new(SpawnWork::default());
+        let cleanup = ReapOnFailure::new(&work, &mut root);
+        let root = cleanup.root();
+        let manager = LinuxHeldProcessManager::new(&fixture(), None, work.clone(), 1)
+            .unwrap()
+            .with_reap_return(Duration::from_secs(8));
+        cleanup.watch(&manager);
+        let faults = manager.reap_faults();
+        let _release = ReleaseOnFailure(faults.clone());
+        faults.drop_advisory_notifier_before_proof();
+        faults.pause_settle(SettleStage::BeforeProof);
+        let held = spawn(
+            &manager,
+            root.path(),
+            "/bin/sh",
+            &["-c".into(), "exec sleep 20".into()],
+            StdioMode::Ignore,
+        )
+        .await
+        .unwrap();
+        let identity = held.identity().clone();
+        let started = Instant::now();
+        let error = within("the abort with a lost advisory", held.abort())
+            .await
+            .unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(6),
+            "a lost advisory does not wait for the bound"
+        );
+        let unresolved = ReapUnresolved::of(&error).expect("typed unresolved");
+        assert_eq!(unresolved.state, Completion::Pending);
+        assert_eq!(unresolved.identity, identity);
+        assert_eq!(faults.settle_paused_at(), Some(SettleStage::BeforeProof));
+        assert_eq!(
+            faults.advisory_dropped_before_proof(),
+            vec![identity.clone()]
+        );
+        assert_eq!(faults.unproved(), vec![identity.clone()]);
+        let sent = faults.signals_sent();
+        faults.resume_reap();
+        let outcome = within(
+            "the proof",
+            unresolved.prove_within(Duration::from_secs(10)),
+        )
+        .await
+        .expect("the same child is proved reaped after the consuming return");
+        assert!(outcome.is_affirmed());
+        assert_eq!(faults.signals_sent(), sent);
+        assert_eq!(faults.unproved(), Vec::<ProcessIdentity>::new());
+        work.wait_idle().await;
+    }
+
+    #[tokio::test]
+    async fn absence_a_timeout_and_a_replacement_child_are_never_proof() {
+        let mut root = tempfile::tempdir().unwrap();
+        let work = Arc::new(SpawnWork::default());
+        let cleanup = ReapOnFailure::new(&work, &mut root);
+        let root = cleanup.root();
+        let manager = LinuxHeldProcessManager::new(&fixture(), None, work.clone(), 2).unwrap();
+        cleanup.watch(&manager);
+        let faults = manager.reap_faults();
+        let _release = ReleaseOnFailure(faults.clone());
+        let (guard, _child) = released_sleeper(&manager, root.path(), "exec sleep 20").await;
+        let proof = guard.completion().unwrap();
+        faults.inject_inconclusive_wait();
+        let _ = tokio::time::timeout(Duration::from_millis(100), guard.prove_reap()).await;
+        until("the inconclusive observation", || {
+            faults.inconclusive_wait_seen()
+        })
+        .await;
+        // The kernel already reaped the child for the reaper's own wait, so the
+        // number is absent. The proof is withheld all the same.
+        assert!(manager.observe(proof.identity().pid).unwrap().is_none());
+        assert_eq!(proof.state(), Completion::Pending);
+        assert_eq!(
+            proof.wait_within(Duration::from_millis(300)).await,
+            Completion::Pending
+        );
+        // A replacement child that settles normally proves itself only.
+        let (next, _next_child) = released_sleeper(&manager, root.path(), "exit 0").await;
+        let replacement = next.completion().unwrap();
+        let settled = replacement.wait_within(Duration::from_secs(10)).await;
+        assert!(matches!(settled, Completion::Reaped(_)));
+        assert_ne!(replacement.identity(), proof.identity());
+        assert_eq!(proof.state(), Completion::Pending);
+        assert!(!work.is_idle());
+        faults.resume_reap();
+        assert!(matches!(
+            proof.wait_within(Duration::from_secs(10)).await,
+            Completion::Reaped(_)
+        ));
+        drop(next);
+    }
+
+    #[tokio::test]
+    async fn a_guard_whose_reaper_ended_without_proof_refuses_and_is_never_a_reap() {
+        let pid = std::process::id();
+        let identity = ProcessIdentity {
+            pid,
+            start: kernel_start(pid).unwrap().unwrap(),
+        };
+        let (_notify, exit) = ExitSignal::channel();
+        // The reaper's end of the evidence is gone and published nothing.
+        let (sender, completion) = watch::channel(Completion::Pending);
+        drop(sender);
+        let control = Arc::new(Control {
+            transition: Mutex::new(()),
+            stop: Mutex::new(None),
+            signal: Mutex::new(None),
+            signal_closed: AtomicBool::new(false),
+            aborted: AtomicBool::new(false),
+            released: AtomicBool::new(true),
+            exit,
+            completion,
+            identity: Mutex::new(Some(identity.clone())),
+            reap_return: Duration::from_millis(200),
+            unresolved: AtomicBool::new(false),
+        });
+        let guard = ReleasedChildGuard {
+            control: Some(control.clone()),
+            identity,
+        };
+        assert_eq!(guard.completion().unwrap().state(), Completion::Lost);
+        // The advisory sender above stays open on purpose: a refusal that
+        // waited for the advisory outcome would hang, so each form is bounded
+        // and must answer with the typed refusal.
+        let expected = guard.identity.clone();
+        let lost = |error: Error| {
+            let unresolved = ReapUnresolved::of(&error)
+                .unwrap_or_else(|| panic!("an untyped refusal: {error}"))
+                .clone();
+            assert_eq!(unresolved.state, Completion::Lost);
+            assert_eq!(unresolved.identity, expected);
+        };
+        lost(
+            within("a lost reaper to refuse prove_reap", guard.prove_reap())
+                .await
+                .unwrap_err(),
+        );
+        // The request to stop was still made, and the guard still holds its
+        // custody for the caller to keep or retry.
+        assert!(control.aborted.load(Ordering::SeqCst));
+        lost(
+            within("a lost reaper to refuse prove_reap_within", {
+                guard.prove_reap_within(Duration::from_secs(5))
+            })
+            .await
+            .unwrap_err(),
+        );
+        lost(
+            within("a lost reaper to refuse abort", guard.abort())
+                .await
+                .unwrap_err(),
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reaper_that_ends_without_proof_is_lost_never_reaped() {
+        let pid = std::process::id();
+        let identity = ProcessIdentity {
+            pid,
+            start: kernel_start(pid).unwrap().unwrap(),
+        };
+        let (sender, receiver) = watch::channel(Completion::Pending);
+        let proof = OriginalCompletion {
+            identity: identity.clone(),
+            rx: receiver,
+        };
+        assert_eq!(proof.state(), Completion::Pending);
+        drop(sender);
+        assert_eq!(proof.state(), Completion::Lost);
+        assert_eq!(
+            within("a closed proof", proof.wait_within(Duration::from_secs(30))).await,
+            Completion::Lost
+        );
+        // Proof published and the reaper gone before the read is still proof.
+        let (sender, receiver) = watch::channel(Completion::Pending);
+        let proof = OriginalCompletion {
+            identity,
+            rx: receiver,
+        };
+        let outcome = ExitOutcome {
+            code: Some(0),
+            signal: None,
+        };
+        sender.send_replace(Completion::Reaped(outcome));
+        drop(sender);
+        assert_eq!(proof.state(), Completion::Reaped(outcome));
+        assert_eq!(
+            within(
+                "a published proof",
+                proof.wait_within(Duration::from_secs(30))
+            )
+            .await,
+            Completion::Reaped(outcome)
+        );
+    }
+
+    /// Make the reaper's final publication stop at `stage`, then start the
+    /// child's stop and wait until the reaper is there.
+    async fn stopped_at(faults: &ReapFaults, guard: &ReleasedChildGuard, stage: SettleStage) {
+        faults.pause_settle(stage);
+        let _ = tokio::time::timeout(Duration::from_millis(50), guard.prove_reap()).await;
+        until("the reaper to reach the settle stage", || {
+            faults.settle_paused_at() == Some(stage)
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn admission_is_returned_before_the_proof_is_published() {
+        let mut root = tempfile::tempdir().unwrap();
+        let work = Arc::new(SpawnWork::default());
+        let cleanup = ReapOnFailure::new(&work, &mut root);
+        let root = cleanup.root();
+        let manager = LinuxHeldProcessManager::new(&fixture(), None, work.clone(), 1).unwrap();
+        cleanup.watch(&manager);
+        let faults = manager.reap_faults();
+        let _release = ReleaseOnFailure(faults.clone());
+        let (guard, child) = released_sleeper(&manager, root.path(), "exec sleep 20").await;
+        let proof = guard.completion().unwrap();
+        stopped_at(&faults, &guard, SettleStage::BeforeProof).await;
+        // Stopped exactly between returning admission and publishing anything:
+        // the slot and the work lease are back, and neither the proof nor the
+        // advisory outcome exists yet.
+        assert_eq!(manager.slots.available_permits(), 1);
+        assert!(work.is_idle());
+        assert_eq!(proof.state(), Completion::Pending);
+        assert_eq!(child.exit.try_get(), None);
+        faults.resume_reap();
+        let outcome = within("the proof", guard.prove_reap()).await.unwrap();
+        assert_eq!(proof.state(), Completion::Reaped(outcome));
+        assert_eq!(within("the advisory", child.exit.wait()).await, outcome);
+    }
+
+    #[tokio::test]
+    async fn the_proof_is_published_before_the_advisory_outcome() {
+        let mut root = tempfile::tempdir().unwrap();
+        let work = Arc::new(SpawnWork::default());
+        let cleanup = ReapOnFailure::new(&work, &mut root);
+        let root = cleanup.root();
+        let manager = LinuxHeldProcessManager::new(&fixture(), None, work.clone(), 1).unwrap();
+        cleanup.watch(&manager);
+        let faults = manager.reap_faults();
+        let _release = ReleaseOnFailure(faults.clone());
+        let (guard, child) = released_sleeper(&manager, root.path(), "exec sleep 20").await;
+        let proof = guard.completion().unwrap();
+        stopped_at(&faults, &guard, SettleStage::AfterProof).await;
+        // Stopped exactly between the two publications: the proof is there and
+        // the advisory outcome is not, so an affirmed advisory outcome is never
+        // seen without the proof behind it.
+        let Completion::Reaped(outcome) = proof.state() else {
+            panic!("the proof must be published first, got {:?}", proof.state())
+        };
+        assert_eq!(child.exit.try_get(), None);
+        assert!(work.is_idle());
+        faults.resume_reap();
+        assert_eq!(within("the advisory", child.exit.wait()).await, outcome);
+    }
+
+    #[tokio::test]
+    async fn a_consuming_abort_returns_unresolved_while_the_reaper_keeps_the_original_child() {
+        let mut root = tempfile::tempdir().unwrap();
+        let work = Arc::new(SpawnWork::default());
+        let cleanup = ReapOnFailure::new(&work, &mut root);
+        let root = cleanup.root();
+        let manager = LinuxHeldProcessManager::new(&fixture(), None, work.clone(), 1)
+            .unwrap()
+            .with_reap_return(Duration::from_millis(300));
+        cleanup.watch(&manager);
+        let faults = manager.reap_faults();
+        let _release = ReleaseOnFailure(faults.clone());
+        let (guard, child) = released_sleeper(&manager, root.path(), "exec sleep 20").await;
+        let identity = guard.identity.clone();
+        let proof = guard.completion().unwrap();
+        faults.inject_inconclusive_wait();
+        // The consuming form returns at the bound with the typed result, and the
+        // guard it consumed is gone.
+        let started = Instant::now();
+        let error = within("the bounded return", guard.abort())
+            .await
+            .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(10));
+        let unresolved = ReapUnresolved::of(&error).expect("typed unresolved");
+        assert_eq!(unresolved.state, Completion::Pending);
+        assert_eq!(unresolved.identity, identity);
+        until("the inconclusive observation", || {
+            faults.inconclusive_wait_seen()
+        })
+        .await;
+        // Nothing settled: no proof, the advisory keeps its empty first outcome,
+        // the exact child and both admissions stay with its reaper, and exactly
+        // one numeric kill was ever sent.
+        assert_eq!(proof.state(), Completion::Pending);
+        assert_eq!(child.exit.try_get(), Some(ExitOutcome::default()));
+        assert!(!work.is_idle());
+        assert_eq!(manager.slots.available_permits(), 0);
+        assert_eq!(faults.signals_sent(), 1);
+        assert_eq!(manager.unresolved_reaps(), vec![identity.clone()]);
+        // Persistent: the same exact attempt can be asked again, from a guard
+        // taken up after the consumed one is gone, and again stays unresolved
+        // without a further signal or any inference from the silence.
+        for _ in 0..2 {
+            let again = manager.retain_child(&identity).unwrap();
+            let error = within("the retry's bounded return", {
+                again.prove_reap_within(Duration::from_millis(150))
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(
+                ReapUnresolved::of(&error).unwrap().state,
+                Completion::Pending
+            );
+            assert_eq!(proof.state(), Completion::Pending);
+            assert_eq!(faults.signals_sent(), 1);
+            assert!(!work.is_idle());
+        }
+        // Recovery: the reaper's own wait succeeds and the retry proves the same
+        // child, after which its admission is back and nothing is unresolved.
+        faults.resume_reap();
+        let guard = manager.retain_child(&identity).unwrap();
+        let outcome = within("the proof of the same child", guard.prove_reap())
+            .await
+            .unwrap();
+        assert_eq!(outcome.signal, Some(9));
+        assert_eq!(proof.state(), Completion::Reaped(outcome));
+        within("admission to return", work.wait_idle()).await;
+        assert_eq!(manager.slots.available_permits(), 1);
+        assert!(manager.unresolved_reaps().is_empty());
+        assert_eq!(faults.signals_sent(), 1);
+        assert!(manager.observe(identity.pid).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_teardown_that_cannot_confirm_the_reap_is_a_named_failure() {
+        let work = Arc::new(SpawnWork::default());
+        let lease = work.track().unwrap();
+        let message = bounded_teardown(&work, None, Duration::from_millis(100)).unwrap_err();
+        assert!(
+            message.contains("original-child cleanup unresolved"),
+            "{message}"
+        );
+        drop(lease);
+        bounded_teardown(&work, None, Duration::from_millis(100)).unwrap();
+    }
+
+    /// Idle admission is not proof. A child whose reaper published nothing is
+    /// named, and the root that child may still be working in is persisted,
+    /// not removed.
+    #[test]
+    fn a_teardown_without_the_proof_names_the_child_and_persists_the_root() {
+        let pid = std::process::id();
+        let identity = ProcessIdentity {
+            pid,
+            start: kernel_start(pid).unwrap().unwrap(),
+        };
+        let faults = ReapFaults::default();
+        let (_sender, receiver) = watch::channel(Completion::Pending);
+        faults.record(OriginalCompletion {
+            identity: identity.clone(),
+            rx: receiver,
+        });
+        let work = SpawnWork::default();
+        assert!(work.is_idle());
+        let message =
+            bounded_teardown(&work, Some(&faults), Duration::from_millis(100)).unwrap_err();
+        assert!(
+            message.contains("original-child cleanup unresolved"),
+            "{message}"
+        );
+        assert!(message.contains(&format!("{}", identity.pid)), "{message}");
+        assert!(message.contains("idle: true"), "{message}");
+
+        // The real directory guard gives up cleanup before renaming the root.
+        let parent = tempfile::tempdir().unwrap();
+        let mut root = tempfile::tempdir_in(parent.path()).unwrap();
+        let original = root.path().to_owned();
+        std::fs::write(original.join("child-cwd-marker"), b"").unwrap();
+        let work = Arc::new(SpawnWork::default());
+        let mut cleanup = ReapOnFailure::new(&work, &mut root);
+        let kept = cleanup.persist_root();
+        assert!(kept.contains("retained-unresolved"), "{kept}");
+        drop(cleanup);
+        drop(root);
+        assert!(!original.exists());
+        let moved = format!("{}.retained-unresolved", original.display());
+        assert!(Path::new(&moved).join("child-cwd-marker").is_file());
+    }
+
+    /// Everything a failing fixture's unwind leaves behind, read at the point
+    /// where its scratch root would be removed.
+    #[derive(Default)]
+    struct AtRootRemoval {
+        paused_live: bool,
+        idle: bool,
+        unproved: Option<Vec<ProcessIdentity>>,
+        root_present: bool,
+    }
+
+    /// Dropped where the scratch root is removed: after the teardown.
+    struct RootRemoval {
+        work: Arc<SpawnWork>,
+        faults: Arc<Mutex<Option<Arc<ReapFaults>>>>,
+        root: std::path::PathBuf,
+        seen: Arc<Mutex<AtRootRemoval>>,
+    }
+    impl Drop for RootRemoval {
+        fn drop(&mut self) {
+            let faults = self
+                .faults
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+            seen.idle = self.work.is_idle();
+            seen.unproved = faults.map(|faults| faults.unproved());
+            seen.root_present = self.root.exists();
+        }
+    }
+
+    /// The marker of the one failure this fixture forces.
+    const FORCED: &str = "forced fixture failure with the original child live at the pause";
+
+    /// A fixture whose assertion fails while the barrier is armed and the
+    /// original child is still live and supervised. The body is the failing
+    /// fixture, run as its own task so its unwind is observed from outside: the
+    /// failure is the forced one (never a barrier wait or a teardown failure),
+    /// the barrier was reached with the child live, and when the scratch root
+    /// would be removed the barrier is released, the live child stopped and
+    /// affirmatively proved reaped, its admission returned and nothing of it
+    /// left in the kernel.
+    #[tokio::test]
+    async fn a_failed_fixture_with_the_child_live_at_the_pause_is_torn_down_before_its_root_goes() {
+        let work = Arc::new(SpawnWork::default());
+        let seen = Arc::new(Mutex::new(AtRootRemoval::default()));
+        let identity = Arc::new(Mutex::new(None));
+        let faults_slot = Arc::new(Mutex::new(None));
+        let body = tokio::spawn({
+            let (work, seen, identity, faults_slot) = (
+                work.clone(),
+                seen.clone(),
+                identity.clone(),
+                faults_slot.clone(),
+            );
+            async move {
+                let mut root = tempfile::tempdir().unwrap();
+                let _removal = RootRemoval {
+                    work: work.clone(),
+                    faults: faults_slot.clone(),
+                    root: root.path().to_owned(),
+                    seen: seen.clone(),
+                };
+                let cleanup = ReapOnFailure::new(&work, &mut root);
+                let root = cleanup.root();
+                let manager =
+                    LinuxHeldProcessManager::new(&fixture(), None, work.clone(), 1).unwrap();
+                cleanup.watch(&manager);
+                let faults = manager.reap_faults();
+                *faults_slot.lock().unwrap() = Some(faults.clone());
+                let (guard, _child) =
+                    released_sleeper(&manager, root.path(), "exec sleep 20").await;
+                let proof = guard.completion().unwrap();
+                *identity.lock().unwrap() = Some(guard.identity.clone());
+                // Arm the barrier in the supervising loop: it stops there with
+                // the child live and nothing asked of it.
+                faults.pause_settle(SettleStage::WhileLive);
+                until("the reaper to stop at the barrier", || {
+                    faults.settle_paused_at() == Some(SettleStage::WhileLive)
+                })
+                .await;
+                seen.lock().unwrap().paused_live = proof.state() == Completion::Pending
+                    && kernel_start(guard.identity.pid).unwrap().as_ref()
+                        == Some(&guard.identity.start);
+                panic!("{}", FORCED);
+            }
+        });
+        let failure = within("the forced fixture failure", body)
+            .await
+            .unwrap_err()
+            .try_into_panic()
+            .expect("the fixture must fail by panicking");
+        assert_eq!(
+            failure.downcast_ref::<String>().map(String::as_str),
+            Some(FORCED),
+            "the failure is the forced one, not a barrier wait or a teardown failure"
+        );
+        let seen = seen.lock().unwrap();
+        assert!(seen.paused_live, "the armed barrier held a live child");
+        assert!(seen.root_present, "the root outlives the teardown");
+        assert!(seen.idle, "admission was returned before the root went");
+        assert_eq!(
+            seen.unproved,
+            Some(Vec::new()),
+            "the original child's proof was published before the root went"
+        );
+        let identity = identity.lock().unwrap().clone().unwrap();
+        assert!(
+            kernel_start(identity.pid)
+                .unwrap()
+                .is_none_or(|start| start != identity.start),
+            "no survivor of the original child"
+        );
+        assert!(work.is_idle());
+    }
+
+    /// The first ask after the reaper finished. The consuming return loses
+    /// nothing: the reaper reaps, returns admission, publishes and drops its
+    /// registry entry, all before the caller asks, and the capability the
+    /// error carries still gets that child's definitive proof, with no registry
+    /// lookup and no durable lease involved.
+    #[tokio::test]
+    async fn the_first_retry_after_publication_gets_the_original_proof_from_the_returned_error() {
+        let mut root = tempfile::tempdir().unwrap();
+        let work = Arc::new(SpawnWork::default());
+        let cleanup = ReapOnFailure::new(&work, &mut root);
+        let root = cleanup.root();
+        let manager = LinuxHeldProcessManager::new(&fixture(), None, work.clone(), 1)
+            .unwrap()
+            .with_reap_return(Duration::from_millis(300));
+        cleanup.watch(&manager);
+        let faults = manager.reap_faults();
+        let (guard, child) = released_sleeper(&manager, root.path(), "exec sleep 20").await;
+        let identity = guard.identity.clone();
+        let observer = guard.completion().unwrap();
+        faults.inject_inconclusive_wait();
+        let error = within("the bounded return", guard.abort())
+            .await
+            .unwrap_err();
+        let unresolved = ReapUnresolved::of(&error).expect("typed unresolved");
+        assert_eq!(unresolved.state, Completion::Pending);
+        assert_eq!(unresolved.identity, identity);
+        until("the inconclusive observation", || {
+            faults.inconclusive_wait_seen()
+        })
+        .await;
+        // The consumed guard is gone and a persistent inconclusive wait stays
+        // unresolved on the capability too, without a signal.
+        let sent = faults.signals_sent();
+        let again = within(
+            "the capability's bounded wait",
+            unresolved.prove_within(Duration::from_millis(150)),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            ReapUnresolved::of(&again).unwrap().state,
+            Completion::Pending
+        );
+        assert_eq!(faults.signals_sent(), sent);
+        // The reaper finishes before anyone asks again. Each step is observed
+        // from outside, none through the capability being tested.
+        faults.resume_reap();
+        within("admission to return", work.wait_idle()).await;
+        let Completion::Reaped(published) = within(
+            "the publication",
+            observer.wait_within(Duration::from_secs(30)),
+        )
+        .await
+        else {
+            panic!("the reaper must publish the proof")
+        };
+        until("the registry to drop the child", || {
+            manager.unresolved_reaps().is_empty()
+        })
+        .await;
+        assert!(
+            manager.retain_child(&identity).is_err(),
+            "the registry entry is gone: a lookup can no longer find the child"
+        );
+        // The advisory keeps its empty first outcome (ADR 0030): the proof is
+        // the only definitive evidence, and it is the retained one that is asked.
+        assert_eq!(child.exit.try_get(), Some(ExitOutcome::default()));
+        // The first ask after publication: the retained proof, for this child.
+        let proved = within(
+            "the retained proof",
+            unresolved.prove_within(Duration::from_secs(5)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(proved, published);
+        assert_eq!(proved.signal, Some(9));
+        assert_eq!(faults.signals_sent(), sent);
+        assert!(faults.unproved().is_empty());
+    }
+
+    /// A reaper that ended without proof stays a definitive refusal on the
+    /// retained capability; absence of the child is never read as a reap.
+    #[tokio::test]
+    async fn a_lost_reaper_stays_a_definitive_refusal_on_the_returned_error() {
+        let mut root = tempfile::tempdir().unwrap();
+        let work = Arc::new(SpawnWork::default());
+        let cleanup = ReapOnFailure::new(&work, &mut root);
+        let root = cleanup.root();
+        let manager = LinuxHeldProcessManager::new(&fixture(), None, work.clone(), 1)
+            .unwrap()
+            .with_reap_return(Duration::from_millis(300));
+        cleanup.watch(&manager);
+        let faults = manager.reap_faults();
+        let (guard, _child) = released_sleeper(&manager, root.path(), "exec sleep 20").await;
+        let identity = guard.identity.clone();
+        faults.lose_proof();
+        let error = within("the lost return", guard.abort()).await.unwrap_err();
+        let unresolved = ReapUnresolved::of(&error).expect("typed unresolved");
+        assert_eq!(unresolved.state, Completion::Lost);
+        within("admission to return", work.wait_idle()).await;
+        assert!(manager.retain_child(&identity).is_err());
+        let refusal = within(
+            "the retained refusal",
+            unresolved.prove_within(Duration::from_secs(5)),
+        )
+        .await
+        .unwrap_err();
+        let refusal = ReapUnresolved::of(&refusal).expect("typed refusal");
+        assert_eq!(refusal.state, Completion::Lost);
+        assert_eq!(refusal.identity, identity);
+    }
+
     #[tokio::test]
     async fn cancelled_abort_future_keeps_native_reap_ownership() {
-        let root = tempfile::tempdir().unwrap();
+        let mut root = tempfile::tempdir().unwrap();
         let work = Arc::new(SpawnWork::default());
-        let _cleanup = ReapOnFailure(work.clone());
+        let cleanup = ReapOnFailure::new(&work, &mut root);
+        let root = cleanup.root();
         let manager = LinuxHeldProcessManager::new(&fixture(), None, work.clone(), 1).unwrap();
+        cleanup.watch(&manager);
         let held = spawn(&manager, root.path(), "/bin/true", &[], StdioMode::Ignore)
             .await
             .unwrap();
@@ -1854,9 +4241,10 @@ for phase in ['setup','held','recorded']:
 
     #[tokio::test]
     async fn invalid_requests_create_no_child_and_unqualified_image_is_reaped() {
-        let root = tempfile::tempdir().unwrap();
+        let mut root = tempfile::tempdir().unwrap();
         let work = Arc::new(SpawnWork::default());
-        let _cleanup = ReapOnFailure(work.clone());
+        let cleanup = ReapOnFailure::new(&work, &mut root);
+        let root = cleanup.root();
         let manager =
             LinuxHeldProcessManager::new(&fixture(), Some(EnvSnapshot::default()), work.clone(), 1)
                 .unwrap();
@@ -1887,6 +4275,7 @@ for phase in ['setup','held','recorded']:
         .unwrap();
         let image = image.into_temp_path();
         let unqualified = LinuxHeldProcessManager::new(&image, None, work.clone(), 1).unwrap();
+        cleanup.watch(&unqualified);
         assert!(
             spawn(
                 &unqualified,
@@ -1908,10 +4297,12 @@ for phase in ['setup','held','recorded']:
     #[tokio::test]
     async fn bound_worker_signals_are_bounded_group_scoped_and_stale_controls_leave_canary_alive() {
         use tokio::io::{AsyncBufReadExt, BufReader};
-        let root = tempfile::tempdir().unwrap();
+        let mut root = tempfile::tempdir().unwrap();
         let work = Arc::new(SpawnWork::default());
-        let _cleanup = ReapOnFailure(work.clone());
+        let cleanup = ReapOnFailure::new(&work, &mut root);
+        let root = cleanup.root();
         let manager = LinuxHeldProcessManager::new(&fixture(), None, work.clone(), 2).unwrap();
+        cleanup.watch(&manager);
         manager
             .hooks
             .pause_supervision
@@ -1995,10 +4386,12 @@ for phase in ['setup','held','recorded']:
 
     #[tokio::test]
     async fn queued_signal_racing_definitive_reap_cannot_reselect_another_child() {
-        let root = tempfile::tempdir().unwrap();
+        let mut root = tempfile::tempdir().unwrap();
         let work = Arc::new(SpawnWork::default());
-        let _cleanup = ReapOnFailure(work.clone());
+        let cleanup = ReapOnFailure::new(&work, &mut root);
+        let root = cleanup.root();
         let manager = LinuxHeldProcessManager::new(&fixture(), None, work.clone(), 2).unwrap();
+        cleanup.watch(&manager);
         manager
             .hooks
             .pause_supervision
@@ -2041,5 +4434,1049 @@ for phase in ['setup','held','recorded']:
         );
         canary.abort().await.unwrap();
         work.wait_idle().await;
+    }
+
+    /// The first, pre-release abort with the reaper's advisory withheld: the
+    /// child is live and supervised and the barrier holds the reaper in its
+    /// loop, so no outcome is ever published while the caller waits. The
+    /// abort returns at the bound with the typed unresolved result and the
+    /// original child's capability, sends no signal of its own, and leaves the
+    /// child, its admission and its registry entry with the native reaper.
+    /// Releasing the barrier then publishes the proof, and the capability
+    /// returned earlier gets it after the consuming return.
+    #[tokio::test]
+    async fn a_first_abort_with_the_advisory_withheld_returns_unresolved_at_the_bound_and_keeps_the_child()
+     {
+        let mut root = tempfile::tempdir().unwrap();
+        let work = Arc::new(SpawnWork::default());
+        let cleanup = ReapOnFailure::new(&work, &mut root);
+        let root = cleanup.root();
+        let manager = LinuxHeldProcessManager::new(&fixture(), None, work.clone(), 1)
+            .unwrap()
+            .with_reap_return(Duration::from_millis(300));
+        cleanup.watch(&manager);
+        let faults = manager.reap_faults();
+        // The reaper stops in its supervising loop once it has the child.
+        faults.pause_settle(SettleStage::WhileLive);
+        let held = spawn(
+            &manager,
+            root.path(),
+            "/bin/sh",
+            &["-c".into(), "exec sleep 20".into()],
+            StdioMode::Ignore,
+        )
+        .await
+        .unwrap();
+        let identity = held.identity().clone();
+        until("the reaper to stop at the barrier", || {
+            faults.settle_paused_at() == Some(SettleStage::WhileLive)
+        })
+        .await;
+        let observer = manager
+            .retain_child(&identity)
+            .unwrap()
+            .completion()
+            .unwrap();
+        let started = Instant::now();
+        let error = within("the first abort's bound", held.abort())
+            .await
+            .unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(250) && elapsed < Duration::from_secs(5),
+            "the abort returned at its bound, not early and not unbounded: {elapsed:?}"
+        );
+        let unresolved = ReapUnresolved::of(&error).expect("typed unresolved, not an opaque error");
+        assert_eq!(unresolved.state, Completion::Pending);
+        assert_eq!(unresolved.identity, identity);
+        // Nothing was published and nothing was signalled: the child is the
+        // same live one, with its admission and its registry entry.
+        assert_eq!(observer.state(), Completion::Pending);
+        assert_eq!(faults.signals_sent(), 0);
+        // The reaper has not reaped: admission is still charged and the
+        // registry still lists the exact child as unresolved (the child's own
+        // pipes closed with the consumed owner, so it may already be a zombie).
+        assert!(!work.is_idle());
+        assert_eq!(manager.slots.available_permits(), 0);
+        assert_eq!(manager.unresolved_reaps(), vec![identity.clone()]);
+        let retained = manager.retain_child(&identity).unwrap();
+        // The same attempt, asked again while the advisory is still silent.
+        let again = within(
+            "the capability's bounded wait",
+            unresolved.prove_within(Duration::from_millis(100)),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            ReapUnresolved::of(&again).unwrap().state,
+            Completion::Pending
+        );
+        assert_eq!(faults.signals_sent(), 0);
+        // Publication, then the retry through the returned capability.
+        faults.resume_reap();
+        let outcome = within(
+            "the proof",
+            unresolved.prove_within(Duration::from_secs(10)),
+        )
+        .await
+        .expect("the proof reaches the capability after the consuming return");
+        assert!(outcome.is_affirmed());
+        assert_eq!(observer.state(), Completion::Reaped(outcome));
+        assert!(
+            kernel_start(identity.pid)
+                .unwrap()
+                .is_none_or(|start| start != identity.start)
+        );
+        work.wait_idle().await;
+        drop(retained);
+    }
+
+    /// An inconclusive reap observation publishes the empty advisory at once:
+    /// the first abort answers without waiting for its bound, typed and with
+    /// the capability, and a definitive proof that arrives while the advisory
+    /// is empty is not reported as unresolved.
+    #[tokio::test]
+    async fn a_first_abort_with_an_empty_advisory_is_typed_at_once_and_a_published_proof_is_not_unresolved()
+     {
+        let mut root = tempfile::tempdir().unwrap();
+        let work = Arc::new(SpawnWork::default());
+        let cleanup = ReapOnFailure::new(&work, &mut root);
+        let root = cleanup.root();
+        let manager = LinuxHeldProcessManager::new(&fixture(), None, work.clone(), 2)
+            .unwrap()
+            .with_reap_return(Duration::from_secs(8));
+        cleanup.watch(&manager);
+        let faults = manager.reap_faults();
+        let held = spawn(
+            &manager,
+            root.path(),
+            "/bin/sh",
+            &["-c".into(), "exec sleep 20".into()],
+            StdioMode::Ignore,
+        )
+        .await
+        .unwrap();
+        let identity = held.identity().clone();
+        faults.inject_inconclusive_wait();
+        let started = Instant::now();
+        let error = within("the empty-advisory abort", held.abort())
+            .await
+            .unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(6),
+            "an empty advisory does not wait for the bound"
+        );
+        let unresolved = ReapUnresolved::of(&error).expect("typed unresolved");
+        assert_eq!(unresolved.state, Completion::Pending);
+        assert_eq!(unresolved.identity, identity);
+        until("the inconclusive observation", || {
+            faults.inconclusive_wait_seen()
+        })
+        .await;
+        faults.resume_reap();
+        within(
+            "the proof",
+            unresolved.prove_within(Duration::from_secs(10)),
+        )
+        .await
+        .expect("the same child is proved reaped after the consuming return");
+        // The advisory notifier is dropped without an outcome, but the
+        // definitive proof is published first: that is a reap, not a doubt.
+        faults.drop_advisory_notifier();
+        let held = spawn(
+            &manager,
+            root.path(),
+            "/bin/sh",
+            &["-c".into(), "exec sleep 20".into()],
+            StdioMode::Ignore,
+        )
+        .await
+        .unwrap();
+        within("an abort whose advisory is dropped", held.abort())
+            .await
+            .expect("the published proof settles the first abort");
+        work.wait_idle().await;
+    }
+
+    /// [`spawn`] through the evidenced entry point.
+    async fn spawn_evidenced(
+        manager: &LinuxHeldProcessManager,
+        root: &Path,
+    ) -> std::result::Result<HeldChild, LaunchFailure> {
+        manager
+            .spawn_held_evidenced(
+                NoopSpawnAdmission.reserve().await,
+                HeldSpawn {
+                    command: "/bin/true",
+                    args: &[],
+                    entry: HeldEntry::SharedRoot(root),
+                    env: Default::default(),
+                    stdin: StdioMode::Ignore,
+                    inherit_env: EnvInheritance::Full,
+                },
+            )
+            .await
+    }
+
+    /// Launch evidence: what a failed launch proves about its child is told
+    /// from what it does not, and the port's own error is unchanged.
+    #[tokio::test]
+    async fn a_failed_launch_proves_no_child_or_a_reaped_one_and_otherwise_says_nothing() {
+        let mut root = tempfile::tempdir().unwrap();
+        let work = Arc::new(SpawnWork::default());
+        let cleanup = ReapOnFailure::new(&work, &mut root);
+        let root = cleanup.root();
+        let mut manager = LinuxHeldProcessManager::new(&fixture(), None, work.clone(), 1).unwrap();
+        cleanup.watch(&manager);
+        // Refused before any process: not a directory.
+        let file = root.path().join("file");
+        std::fs::write(&file, b"not a directory").unwrap();
+        let failure = match spawn_evidenced(&manager, &file).await {
+            Err(failure) => failure,
+            Ok(_) => panic!("accepted non-directory"),
+        };
+        assert_eq!(failure.evidence, Some(LaunchEvidence::NeverLaunched));
+        assert_eq!(manager.hooks.pid.load(Ordering::SeqCst), 0);
+        // The port's error keeps its variant and exit code ...
+        assert!(matches!(
+            failure.error,
+            Error::Domain(orch_domain::DomainError::Workspace { .. })
+        ));
+        // ... and the marked form reads the same and gives the cause back.
+        let shown = failure.error.to_string();
+        let marked = failure.into_error();
+        assert_eq!(marked.to_string(), shown);
+        let marker = LaunchRefused::of(&marked).expect("marked");
+        assert_eq!(marker.evidence, LaunchEvidence::NeverLaunched);
+        assert!(matches!(
+            marker.cause(),
+            Error::Domain(orch_domain::DomainError::Workspace { .. })
+        ));
+        assert!(matches!(
+            LaunchRefused::into_cause(marked),
+            Error::Domain(orch_domain::DomainError::Workspace { .. })
+        ));
+        assert!(LaunchRefused::of(&Error::other("plain")).is_none());
+        assert!(matches!(
+            LaunchRefused::into_cause(Error::other("plain")),
+            Error::Domain(orch_domain::DomainError::Other(_))
+        ));
+        // Closed admission: no process either.
+        work.seal();
+        let failure = match spawn_evidenced(&manager, root.path()).await {
+            Err(failure) => failure,
+            Ok(_) => panic!("accepted after the work was sealed"),
+        };
+        assert_eq!(failure.evidence, Some(LaunchEvidence::NeverLaunched));
+        // The spawn itself fails (an image that no longer executes): the
+        // standard library reaped what it forked, so no child exists.
+        let image = fixture();
+        let fresh = Arc::new(SpawnWork::default());
+        let broken = LinuxHeldProcessManager::new(&image, None, fresh.clone(), 1).unwrap();
+        std::fs::write(&image, b"").unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let failure = match spawn_evidenced(&broken, root.path()).await {
+            Err(failure) => failure,
+            Ok(_) => panic!("an empty image must not launch"),
+        };
+        assert_eq!(failure.evidence, Some(LaunchEvidence::NeverLaunched));
+        assert_eq!(broken.slots.available_permits(), 1);
+        assert!(fresh.is_idle());
+        drop(cleanup);
+        // A child that was created, killed and reaped before the failure came
+        // back: the wrong working directory is refused after the spawn.
+        let mut root = tempfile::tempdir().unwrap();
+        let work = Arc::new(SpawnWork::default());
+        let cleanup = ReapOnFailure::new(&work, &mut root);
+        let root = cleanup.root();
+        manager = LinuxHeldProcessManager::new(&fixture(), None, work.clone(), 1).unwrap();
+        cleanup.watch(&manager);
+        manager.hooks = Arc::new(Hooks {
+            wrong_cwd: true,
+            ..Default::default()
+        });
+        let failure = match spawn_evidenced(&manager, root.path()).await {
+            Err(failure) => failure,
+            Ok(_) => panic!("accepted wrong cwd"),
+        };
+        assert_eq!(failure.evidence, Some(LaunchEvidence::LaunchedAndReaped));
+        assert_ne!(
+            manager.hooks.pid.load(Ordering::SeqCst),
+            0,
+            "a child existed"
+        );
+        // What the evidence claims is already true when the error returns.
+        assert!(manager.hooks.reaped.lock().unwrap().is_some());
+        assert!(work.is_idle());
+        assert_eq!(manager.slots.available_permits(), 1);
+        let marked = failure.into_error();
+        assert_eq!(
+            LaunchRefused::of(&marked).unwrap().evidence,
+            LaunchEvidence::LaunchedAndReaped
+        );
+        // No answer, no evidence: a launch may have happened.
+        let silent = LaunchFailure::unknown(Error::other("held worker exited"));
+        let bare = silent.into_error();
+        assert!(LaunchRefused::of(&bare).is_none());
+    }
+
+    #[tokio::test]
+    async fn setup_refusal_after_spawn_requires_definitive_reap_evidence() {
+        let root = tempfile::tempdir().unwrap();
+        let work = Arc::new(SpawnWork::default());
+        let mut manager = LinuxHeldProcessManager::new(&fixture(), None, work.clone(), 1).unwrap();
+        manager.hooks = Arc::new(Hooks {
+            wrong_cwd: true,
+            ..Default::default()
+        });
+        manager.reap_faults().lose_proof();
+        let record = LaunchRecord::new();
+        let failure = match spawn_recorded(&manager, root.path(), &record).await {
+            Err(failure) => failure,
+            Ok(_) => panic!("accepted wrong cwd"),
+        };
+        assert!(LaunchRefused::of(&failure.into_error()).is_none());
+        assert!(matches!(
+            record.settle_within(Duration::from_secs(1)).await,
+            LaunchSettlement::Uncertain {
+                pid: Some(_),
+                state: Completion::Lost,
+            }
+        ));
+        assert!(work.is_idle());
+    }
+
+    /// An affirmed advisory beside a lost proof is not a reap: the reaper
+    /// reaped the child and told the advisory, but ended without publishing
+    /// its definitive proof. A consuming abort and a stop of the exact child
+    /// both keep that as the definitive refusal, never `Ok` or `Stopped`, and
+    /// the same fault without the loss is the reap it always was.
+    #[tokio::test]
+    async fn a_lost_proof_defeats_an_affirmed_advisory_on_abort_and_on_stop() {
+        let mut root = tempfile::tempdir().unwrap();
+        let work = Arc::new(SpawnWork::default());
+        let cleanup = ReapOnFailure::new(&work, &mut root);
+        let root = cleanup.root();
+        let manager = LinuxHeldProcessManager::new(&fixture(), None, work.clone(), 2)
+            .unwrap()
+            .with_reap_return(Duration::from_secs(8));
+        cleanup.watch(&manager);
+        let faults = manager.reap_faults();
+        let args = ["-c".to_string(), "exec sleep 20".to_string()];
+        let sleeper = || spawn(&manager, root.path(), "/bin/sh", &args, StdioMode::Ignore);
+        // The unfaulted abort is the reap.
+        within("a plain abort", sleeper().await.unwrap().abort())
+            .await
+            .expect("a published proof is a reap");
+        // Abort: the advisory is affirmed, the proof is lost.
+        faults.lose_proof();
+        let held = sleeper().await.unwrap();
+        let identity = held.identity().clone();
+        let error = within("the lost abort", held.abort()).await.unwrap_err();
+        let unresolved = ReapUnresolved::of(&error).expect("typed refusal");
+        assert_eq!(unresolved.state, Completion::Lost);
+        assert_eq!(unresolved.identity, identity);
+        assert_eq!(
+            unresolved.completion().state(),
+            Completion::Lost,
+            "the evidence the capability holds is the definitive refusal"
+        );
+        // Stop of the exact child: the same.
+        faults.lose_proof();
+        let held = sleeper().await.unwrap();
+        let identity = held.identity().clone();
+        let error = within(
+            "the lost stop",
+            manager.stop_identified(&identity, Duration::from_millis(100)),
+        )
+        .await
+        .unwrap_err();
+        let unresolved = ReapUnresolved::of(&error).expect("typed refusal, not text");
+        assert_eq!(unresolved.state, Completion::Lost);
+        assert_eq!(unresolved.identity, identity);
+        drop(held);
+        // The stop without the loss is a stop.
+        let held = sleeper().await.unwrap();
+        let identity = held.identity().clone();
+        assert_eq!(
+            within(
+                "the stop",
+                manager.stop_identified(&identity, Duration::from_millis(100))
+            )
+            .await
+            .unwrap(),
+            IdentifiedStop::Stopped
+        );
+        drop(held);
+        work.wait_idle().await;
+    }
+
+    /// A stop or a bound supervisor's `kill_with_grace` with the advisory
+    /// withheld returns at `grace` plus the return bound, typed and with the
+    /// child's capability, instead of waiting for an advisory that never comes.
+    /// Nothing is signalled beyond the one stop request, and the same child is
+    /// proved once the reaper publishes.
+    #[tokio::test]
+    async fn a_stop_with_the_advisory_withheld_is_bounded_typed_and_keeps_the_child() {
+        let mut root = tempfile::tempdir().unwrap();
+        let work = Arc::new(SpawnWork::default());
+        let cleanup = ReapOnFailure::new(&work, &mut root);
+        let root = cleanup.root();
+        let manager = LinuxHeldProcessManager::new(&fixture(), None, work.clone(), 1)
+            .unwrap()
+            .with_reap_return(Duration::from_millis(300));
+        cleanup.watch(&manager);
+        let faults = manager.reap_faults();
+        faults.pause_settle(SettleStage::WhileLive);
+        let held = spawn(
+            &manager,
+            root.path(),
+            "/bin/sh",
+            &["-c".into(), "exec sleep 20".into()],
+            StdioMode::Ignore,
+        )
+        .await
+        .unwrap();
+        let identity = held.identity().clone();
+        until("the reaper to stop at the barrier", || {
+            faults.settle_paused_at() == Some(SettleStage::WhileLive)
+        })
+        .await;
+        let supervisor = manager.supervisor_for(&identity).unwrap();
+        let started = Instant::now();
+        within(
+            "the bounded kill_with_grace",
+            supervisor.kill_with_grace(identity.pid, Duration::from_millis(100)),
+        )
+        .await;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(350) && elapsed < Duration::from_secs(5),
+            "grace plus the return bound, not forever: {elapsed:?}"
+        );
+        let started = Instant::now();
+        let error = within(
+            "the bounded stop",
+            manager.stop_identified(&identity, Duration::from_millis(100)),
+        )
+        .await
+        .unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(350) && elapsed < Duration::from_secs(5),
+            "grace plus the return bound, not forever: {elapsed:?}"
+        );
+        let unresolved = ReapUnresolved::of(&error).expect("typed unresolved");
+        assert_eq!(unresolved.state, Completion::Pending);
+        assert_eq!(unresolved.identity, identity);
+        assert_eq!(faults.signals_sent(), 0, "no numeric signal was sent");
+        assert!(!work.is_idle(), "the reaper still owns the admission");
+        assert_eq!(manager.unresolved_reaps(), vec![identity.clone()]);
+        faults.resume_reap();
+        within(
+            "the proof",
+            unresolved.prove_within(Duration::from_secs(10)),
+        )
+        .await
+        .expect("the capability gets the same child's proof");
+        work.wait_idle().await;
+        drop(held);
+    }
+
+    async fn spawn_recorded(
+        manager: &LinuxHeldProcessManager,
+        root: &Path,
+        record: &LaunchRecord,
+    ) -> std::result::Result<HeldChild, LaunchFailure> {
+        manager
+            .spawn_held_recorded(
+                NoopSpawnAdmission.reserve().await,
+                HeldSpawn {
+                    command: "/bin/sh",
+                    args: &["-c".into(), "exec sleep 20".into()],
+                    entry: HeldEntry::SharedRoot(root),
+                    env: Default::default(),
+                    stdin: StdioMode::Ignore,
+                    inherit_env: EnvInheritance::Full,
+                },
+                record,
+            )
+            .await
+    }
+
+    /// Poll a launch until the native thread has created its child and stopped
+    /// at the `AfterSpawn` barrier, then drop the future unanswered, as a
+    /// cancelled or abandoned caller does.
+    async fn drop_the_launch_after_the_child_exists(
+        manager: &LinuxHeldProcessManager,
+        root: &Path,
+        record: &LaunchRecord,
+    ) {
+        let faults = manager.reap_faults();
+        faults.pause_settle(SettleStage::AfterSpawn);
+        let mut launch = Box::pin(spawn_recorded(manager, root, record));
+        let reached = async {
+            while faults.settle_paused_at() != Some(SettleStage::AfterSpawn) {
+                tokio::time::sleep(TICK).await;
+            }
+        };
+        tokio::select! {
+            _ = &mut launch => panic!("a paused launch must not answer"),
+            _ = within("the launch to create its child", reached) => {}
+        }
+    }
+
+    /// The evidence of a launch survives the launch future. Created and never
+    /// polled it proves no child; polled, it is armed and nothing is proven
+    /// until the native thread says so; and a future dropped after the child
+    /// exists leaves the record naming that child, uncertain with no proof or
+    /// a lost one, and the reap of that same child once its reaper proves it.
+    #[tokio::test]
+    async fn a_dropped_launch_leaves_its_record_to_prove_or_to_stay_uncertain() {
+        let mut root = tempfile::tempdir().unwrap();
+        let work = Arc::new(SpawnWork::default());
+        let cleanup = ReapOnFailure::new(&work, &mut root);
+        let root = cleanup.root();
+        let manager = LinuxHeldProcessManager::new(&fixture(), None, work.clone(), 2).unwrap();
+        cleanup.watch(&manager);
+        let faults = manager.reap_faults();
+        // Never polled: no child can exist, and the record says so.
+        let unpolled = LaunchRecord::new();
+        assert_eq!(unpolled.state(), LaunchState::Unpolled);
+        assert_eq!(
+            unpolled.settle_within(Duration::from_millis(50)).await,
+            LaunchSettlement::NoLaunch
+        );
+        // Dropped with the child created: uncertain, naming the number, no
+        // proof, and nothing inferred while the native thread is stopped.
+        let record = LaunchRecord::new();
+        drop_the_launch_after_the_child_exists(&manager, root.path(), &record).await;
+        let LaunchState::Launched { pid, proof } = record.state() else {
+            panic!("the thread recorded the child before anything else")
+        };
+        assert_eq!(proof, Completion::Pending);
+        assert_eq!(
+            record.settle_within(Duration::from_millis(200)).await,
+            LaunchSettlement::Uncertain {
+                pid: Some(pid),
+                state: Completion::Pending
+            }
+        );
+        // The dropped launch asked its thread to stop; released, the same
+        // child is reaped and its own proof settles the record.
+        faults.resume_reap();
+        let LaunchSettlement::Reaped(outcome) =
+            within("the record", record.settle_within(Duration::from_secs(20))).await
+        else {
+            panic!("the child's own reaper proves it")
+        };
+        assert!(outcome.is_affirmed());
+        work.wait_idle().await;
+    }
+
+    /// The same, with the reaper losing its proof: a definitive refusal,
+    /// never a reap and never retried into one.
+    #[tokio::test]
+    async fn a_dropped_launch_whose_reaper_loses_its_proof_stays_uncertain_for_good() {
+        let mut root = tempfile::tempdir().unwrap();
+        let work = Arc::new(SpawnWork::default());
+        let cleanup = ReapOnFailure::new(&work, &mut root);
+        let root = cleanup.root();
+        let manager = LinuxHeldProcessManager::new(&fixture(), None, work.clone(), 1).unwrap();
+        cleanup.watch(&manager);
+        let faults = manager.reap_faults();
+        let lost = LaunchRecord::new();
+        faults.lose_proof();
+        drop_the_launch_after_the_child_exists(&manager, root.path(), &lost).await;
+        faults.resume_reap();
+        let settled = within(
+            "the lost record",
+            lost.settle_within(Duration::from_secs(20)),
+        )
+        .await;
+        assert!(
+            matches!(
+                settled,
+                LaunchSettlement::Uncertain {
+                    pid: Some(_),
+                    state: Completion::Lost
+                }
+            ),
+            "{settled:?}"
+        );
+        assert_eq!(
+            lost.settle_within(Duration::from_millis(50)).await,
+            settled,
+            "asking again changes nothing"
+        );
+        work.wait_idle().await;
+    }
+
+    /// A launch future dropped after the native thread exists and before it
+    /// spawned anything is still `Possible`: the default is that a child may
+    /// exist. Only when the thread itself proves it did not spawn is that
+    /// `NeverLaunched`.
+    #[tokio::test]
+    async fn a_dropped_launch_before_the_spawn_is_uncertain_until_the_thread_proves_no_launch() {
+        let mut root = tempfile::tempdir().unwrap();
+        let work = Arc::new(SpawnWork::default());
+        let cleanup = ReapOnFailure::new(&work, &mut root);
+        let root = cleanup.root();
+        let manager = LinuxHeldProcessManager::new(&fixture(), None, work.clone(), 1).unwrap();
+        cleanup.watch(&manager);
+        let faults = manager.reap_faults();
+        faults.pause_settle(SettleStage::BeforeSpawn);
+        let record = LaunchRecord::new();
+        {
+            let mut launch = Box::pin(spawn_recorded(&manager, root.path(), &record));
+            tokio::select! {
+                _ = &mut launch => panic!("a paused launch must not answer"),
+                _ = until("the thread to stop before it spawns", || {
+                    faults.settle_paused_at() == Some(SettleStage::BeforeSpawn)
+                }) => {}
+            }
+            assert_eq!(record.state(), LaunchState::Possible);
+        }
+        assert_eq!(record.state(), LaunchState::Possible);
+        assert_eq!(
+            record.settle_within(Duration::from_millis(200)).await,
+            LaunchSettlement::Uncertain {
+                pid: None,
+                state: Completion::Pending
+            },
+            "nothing is proven while the native thread has not answered"
+        );
+        faults.resume_reap();
+        assert_eq!(
+            within(
+                "the thread's own proof",
+                record.settle_within(Duration::from_secs(20))
+            )
+            .await,
+            LaunchSettlement::NoLaunch,
+            "the dropped launch cancelled the thread before it spawned"
+        );
+        assert_eq!(manager.hooks.pid.load(Ordering::SeqCst), 0);
+        work.wait_idle().await;
+    }
+
+    /// A launch that fails before the spawn is `NeverLaunched` in its record,
+    /// and an answered launch leaves the record naming the delivered child.
+    #[tokio::test]
+    async fn a_launch_record_tells_no_child_from_a_delivered_one() {
+        let mut root = tempfile::tempdir().unwrap();
+        let work = Arc::new(SpawnWork::default());
+        let cleanup = ReapOnFailure::new(&work, &mut root);
+        let root = cleanup.root();
+        let manager = LinuxHeldProcessManager::new(&fixture(), None, work.clone(), 1).unwrap();
+        cleanup.watch(&manager);
+        let file = root.path().join("file");
+        std::fs::write(&file, b"not a directory").unwrap();
+        let refused = LaunchRecord::new();
+        assert!(spawn_recorded(&manager, &file, &refused).await.is_err());
+        assert_eq!(refused.state(), LaunchState::NeverLaunched);
+        assert_eq!(
+            refused.settle_within(Duration::from_millis(50)).await,
+            LaunchSettlement::NoLaunch
+        );
+        let delivered = LaunchRecord::new();
+        let held = spawn_recorded(&manager, root.path(), &delivered)
+            .await
+            .unwrap();
+        let LaunchState::Launched { pid, .. } = delivered.state() else {
+            panic!("a delivered child is recorded")
+        };
+        assert_eq!(pid, held.identity().pid);
+        within("the abort", held.abort()).await.unwrap();
+        assert!(matches!(
+            within(
+                "the delivered record",
+                delivered.settle_within(Duration::from_secs(10))
+            )
+            .await,
+            LaunchSettlement::Reaped(_)
+        ));
+        work.wait_idle().await;
+    }
+
+    /// The launch future's answer never waits for the reap of a child whose
+    /// setup it refused. The reaper is held at an inconclusive wait, so the
+    /// original proof stays Pending, nothing cancels the launch, and the
+    /// refusal still comes back, bounded, with the record naming the same child.
+    #[tokio::test]
+    async fn native_setup_refusal_returns_while_its_original_proof_is_pending() {
+        let mut root = tempfile::tempdir().unwrap();
+        let work = Arc::new(SpawnWork::default());
+        let cleanup = ReapOnFailure::new(&work, &mut root);
+        let root = cleanup.root();
+        let manager = LinuxHeldProcessManager::new(&fixture(), None, work.clone(), 1)
+            .unwrap()
+            .with_reap_return(Duration::from_millis(300));
+        cleanup.watch(&manager);
+        let faults = manager.reap_faults();
+        faults.refuse_setup_once();
+        faults.inject_inconclusive_wait();
+        let record = LaunchRecord::new();
+        let started = Instant::now();
+        let failure = tokio::time::timeout(
+            Duration::from_secs(5),
+            spawn_recorded(&manager, root.path(), &record),
+        )
+        .await
+        .expect("the refusal returns while the reaper is still held")
+        .err()
+        .expect("the setup was refused");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        // The real refusal, in its own variant, and no claim about the child.
+        assert!(
+            matches!(
+                &failure.error,
+                Error::Domain(orch_domain::DomainError::Workspace { message, .. })
+                    if message.contains("injected setup refusal")
+            ),
+            "{:?}",
+            failure.error
+        );
+        assert_eq!(failure.evidence, None);
+        assert!(LaunchRefused::of(&failure.into_error()).is_none());
+        // The same child: named by the record, proof Pending, its admission
+        // still held, and one native stop request so far.
+        let LaunchState::Launched { pid, proof } = record.state() else {
+            panic!("the thread recorded the child before it refused it")
+        };
+        assert_eq!(proof, Completion::Pending);
+        until("the reaper's inconclusive wait", || {
+            faults.inconclusive_wait_seen()
+        })
+        .await;
+        assert!(!work.is_idle());
+        assert_eq!(manager.slots.available_permits(), 0);
+        assert_eq!(faults.signals_sent(), 1);
+        assert_eq!(
+            record.settlement(),
+            LaunchSettlement::Uncertain {
+                pid: Some(pid),
+                state: Completion::Pending
+            }
+        );
+        // Only after the return is the reaper let go: the same record proves
+        // the same child, admission comes back, and nothing signals again.
+        faults.resume_reap();
+        let LaunchSettlement::Reaped(outcome) =
+            within("the record", record.settle_within(Duration::from_secs(20))).await
+        else {
+            panic!("the original reaper proves the original child")
+        };
+        assert!(outcome.is_affirmed());
+        for _ in 0..2 {
+            assert!(matches!(
+                record.settle_within(Duration::from_millis(50)).await,
+                LaunchSettlement::Reaped(_)
+            ));
+        }
+        work.wait_idle().await;
+        assert_eq!(manager.slots.available_permits(), 1);
+        assert_eq!(faults.signals_sent(), 1, "a retry sends no signal");
+    }
+
+    /// A refusal whose reap is already proven when it is read is marked, and a
+    /// lost proof is not: the reply order changed, the evidence did not.
+    #[tokio::test]
+    async fn native_setup_refusal_is_marked_reaped_only_on_the_proof() {
+        for lose in [false, true] {
+            let mut root = tempfile::tempdir().unwrap();
+            let work = Arc::new(SpawnWork::default());
+            let cleanup = ReapOnFailure::new(&work, &mut root);
+            let root = cleanup.root();
+            let manager = LinuxHeldProcessManager::new(&fixture(), None, work.clone(), 1)
+                .unwrap()
+                .with_reap_return(Duration::from_secs(8));
+            cleanup.watch(&manager);
+            let faults = manager.reap_faults();
+            faults.refuse_setup_once();
+            if lose {
+                faults.lose_proof();
+            }
+            let record = LaunchRecord::new();
+            let failure = within(
+                "the refusal",
+                spawn_recorded(&manager, root.path(), &record),
+            )
+            .await
+            .err()
+            .expect("refused");
+            if lose {
+                assert_eq!(failure.evidence, None);
+                assert!(matches!(
+                    record.settlement(),
+                    LaunchSettlement::Uncertain {
+                        pid: Some(_),
+                        state: Completion::Lost
+                    }
+                ));
+            } else {
+                assert_eq!(failure.evidence, Some(LaunchEvidence::LaunchedAndReaped));
+                assert!(matches!(record.settlement(), LaunchSettlement::Reaped(_)));
+                assert!(work.is_idle(), "the proof is published after admission");
+            }
+        }
+    }
+
+    /// With the native sender alive and the thread parked before it spawns
+    /// anything, the caller's answer is its own deadline. The record is
+    /// Possible until the thread says otherwise, and the thread, let go after
+    /// the caller has returned, proves that it launched nothing.
+    #[tokio::test]
+    async fn native_open_pre_spawn_reply_times_out_and_record_resolves() {
+        let mut root = tempfile::tempdir().unwrap();
+        let work = Arc::new(SpawnWork::default());
+        let cleanup = ReapOnFailure::new(&work, &mut root);
+        let root = cleanup.root();
+        let manager = LinuxHeldProcessManager::new(&fixture(), None, work.clone(), 1)
+            .unwrap()
+            .with_launch_bound(Duration::from_millis(400));
+        cleanup.watch(&manager);
+        let faults = manager.reap_faults();
+        faults.pause_settle(SettleStage::BeforeSpawn);
+        let record = LaunchRecord::new();
+        let failure = tokio::time::timeout(
+            Duration::from_secs(5),
+            spawn_recorded(&manager, root.path(), &record),
+        )
+        .await
+        .expect("the reply deadline bounds the launch")
+        .err()
+        .expect("no reply came");
+        assert_eq!(faults.settle_paused_at(), Some(SettleStage::BeforeSpawn));
+        assert!(failure.error.to_string().contains("reply deadline"));
+        assert_eq!(failure.evidence, None, "a launch may still happen");
+        assert_eq!(record.state(), LaunchState::Possible);
+        assert_eq!(faults.launch_threads_started(), 1);
+        assert_eq!(manager.hooks.pid.load(Ordering::SeqCst), 0);
+        faults.resume_reap();
+        assert_eq!(
+            within(
+                "the thread's proof",
+                record.settle_within(Duration::from_secs(20))
+            )
+            .await,
+            LaunchSettlement::NoLaunch,
+            "the thread refused to spawn for a caller that had gone"
+        );
+        assert_eq!(manager.hooks.pid.load(Ordering::SeqCst), 0);
+        work.wait_idle().await;
+        assert_eq!(manager.slots.available_permits(), 1);
+    }
+
+    /// The same deadline after the child exists, the native sender still alive:
+    /// the record names the original child with its proof Pending, and the
+    /// caller that went away asked its thread to stop it, so the same proof
+    /// arrives.
+    #[tokio::test]
+    async fn native_open_after_spawn_reply_times_out_retaining_original_proof() {
+        let mut root = tempfile::tempdir().unwrap();
+        let work = Arc::new(SpawnWork::default());
+        let cleanup = ReapOnFailure::new(&work, &mut root);
+        let root = cleanup.root();
+        let manager = LinuxHeldProcessManager::new(&fixture(), None, work.clone(), 1)
+            .unwrap()
+            .with_launch_bound(Duration::from_millis(400));
+        cleanup.watch(&manager);
+        let faults = manager.reap_faults();
+        faults.pause_settle(SettleStage::AfterSpawn);
+        let record = LaunchRecord::new();
+        let failure = tokio::time::timeout(
+            Duration::from_secs(5),
+            spawn_recorded(&manager, root.path(), &record),
+        )
+        .await
+        .expect("the reply deadline bounds the launch")
+        .err()
+        .expect("no reply came");
+        assert_eq!(faults.settle_paused_at(), Some(SettleStage::AfterSpawn));
+        assert!(failure.error.to_string().contains("reply deadline"));
+        assert_eq!(failure.evidence, None);
+        let LaunchState::Launched { pid, proof } = record.state() else {
+            panic!("the child exists and is recorded")
+        };
+        assert_eq!(proof, Completion::Pending);
+        assert!(!work.is_idle());
+        faults.resume_reap();
+        let LaunchSettlement::Reaped(_) =
+            within("the record", record.settle_within(Duration::from_secs(20))).await
+        else {
+            panic!("the original child is reaped by its own reaper")
+        };
+        assert_eq!(manager.hooks.pid.load(Ordering::SeqCst), pid);
+        work.wait_idle().await;
+    }
+
+    /// A launch queued at its work admission has no thread and no sender. Drop
+    /// is the only thing that can end it, and it is positive evidence of no
+    /// launch, with its capacity returned; the deadline is the same evidence.
+    #[tokio::test]
+    async fn native_work_admission_drop_and_deadline_prove_no_launch_before_any_thread() {
+        let mut root = tempfile::tempdir().unwrap();
+        let work = Arc::new(SpawnWork::default());
+        let cleanup = ReapOnFailure::new(&work, &mut root);
+        let root = cleanup.root();
+        let manager = LinuxHeldProcessManager::new(&fixture(), None, work.clone(), 1)
+            .unwrap()
+            .with_launch_bound(Duration::from_millis(400));
+        cleanup.watch(&manager);
+        let faults = manager.reap_faults();
+        let saturation = manager.saturate_work().await;
+        assert!(saturation.slots() > 0);
+        // Dropped while queued.
+        let record = LaunchRecord::new();
+        {
+            let mut launch = Box::pin(spawn_recorded(&manager, root.path(), &record));
+            tokio::select! {
+                _ = &mut launch => panic!("a saturated launch must not answer"),
+                _ = until("the launch to queue at its work admission", || {
+                    faults.launches_awaiting_work() == 1
+                }) => {}
+            }
+            assert_eq!(record.state(), LaunchState::Possible);
+            assert_eq!(faults.launch_threads_started(), 0);
+            assert_eq!(manager.slots.available_permits(), 0);
+        }
+        assert_eq!(record.state(), LaunchState::NeverLaunched);
+        assert_eq!(faults.launches_awaiting_work(), 0);
+        assert_eq!(faults.launch_threads_started(), 0);
+        assert_eq!(manager.slots.available_permits(), 1);
+        // Timed out while queued, the token of nothing open: the deadline.
+        let record = LaunchRecord::new();
+        let failure = tokio::time::timeout(
+            Duration::from_secs(5),
+            spawn_recorded(&manager, root.path(), &record),
+        )
+        .await
+        .expect("the admission deadline bounds the queue")
+        .err()
+        .expect("never admitted");
+        assert!(failure.error.to_string().contains("admission deadline"));
+        assert_eq!(failure.evidence, Some(LaunchEvidence::NeverLaunched));
+        assert_eq!(record.state(), LaunchState::NeverLaunched);
+        assert_eq!(faults.launch_threads_started(), 0);
+        assert_eq!(manager.hooks.pid.load(Ordering::SeqCst), 0);
+        assert_eq!(manager.slots.available_permits(), 1);
+        drop(saturation);
+        work.wait_idle().await;
+    }
+
+    /// The publication latch holds the original proof Pending through the last
+    /// owner of the test, whichever path settles: the admission is already
+    /// returned, nothing resumes it but the harness, and its watchdog expiring
+    /// is a lost proof, never a late reap.
+    #[tokio::test]
+    async fn a_publication_latch_holds_the_proof_after_admission_returns_until_released() {
+        let mut root = tempfile::tempdir().unwrap();
+        let work = Arc::new(SpawnWork::default());
+        let cleanup = ReapOnFailure::new(&work, &mut root);
+        let root = cleanup.root();
+        let manager = LinuxHeldProcessManager::new(&fixture(), None, work.clone(), 1)
+            .unwrap()
+            .with_reap_return(Duration::from_millis(300));
+        cleanup.watch(&manager);
+        let faults = manager.reap_faults();
+        // The setup refusal path.
+        let latch = faults.arm_publication_latch();
+        let _unwind = latch.release_on_drop();
+        faults.refuse_setup_once();
+        let record = LaunchRecord::new();
+        let failure = within(
+            "the refusal",
+            spawn_recorded(&manager, root.path(), &record),
+        )
+        .await
+        .err()
+        .expect("refused");
+        assert_eq!(failure.evidence, None);
+        until("the reaper to reach the latch", || latch.arrived()).await;
+        faults.resume_reap(); // the resume flag is not the latch
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(work.is_idle(), "admission returned before the publication");
+        assert_eq!(manager.slots.available_permits(), 1);
+        assert!(matches!(
+            record.settlement(),
+            LaunchSettlement::Uncertain {
+                state: Completion::Pending,
+                ..
+            }
+        ));
+        latch.release();
+        assert!(matches!(
+            within("the record", record.settle_within(Duration::from_secs(20))).await,
+            LaunchSettlement::Reaped(_)
+        ));
+        // The supervised path.
+        let latch = faults.arm_publication_latch();
+        let _unwind = latch.release_on_drop();
+        let held = spawn(
+            &manager,
+            root.path(),
+            "/bin/sh",
+            &["-c".into(), "exec sleep 20".into()],
+            StdioMode::Ignore,
+        )
+        .await
+        .unwrap();
+        let identity = held.identity().clone();
+        let error = within("the abort", held.abort()).await.unwrap_err();
+        let unresolved = ReapUnresolved::of(&error).expect("typed unresolved");
+        assert_eq!(unresolved.state, Completion::Pending);
+        until("the supervised reaper to reach the latch", || {
+            latch.arrived()
+        })
+        .await;
+        assert!(work.is_idle());
+        assert_eq!(unresolved.completion().state(), Completion::Pending);
+        latch.release();
+        let outcome = unresolved
+            .prove_within(Duration::from_secs(20))
+            .await
+            .expect("the same child's proof");
+        assert!(outcome.is_affirmed());
+        assert_eq!(identity, *unresolved.completion().identity());
+        // A watchdog that gives up publishes nothing.
+        let latch = faults.arm_publication_latch_for(Duration::from_millis(200));
+        let held = spawn(
+            &manager,
+            root.path(),
+            "/bin/sh",
+            &["-c".into(), "exec sleep 20".into()],
+            StdioMode::Ignore,
+        )
+        .await
+        .unwrap();
+        let error = within("the abort", held.abort()).await.unwrap_err();
+        let unresolved = ReapUnresolved::of(&error).expect("typed unresolved");
+        until("the watchdog", || latch.expired()).await;
+        let late = unresolved
+            .prove_within(Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            ReapUnresolved::of(&late).expect("typed").state,
+            Completion::Lost,
+            "an expired latch is a lost proof, never a late reap"
+        );
+    }
+
+    /// A root that cannot be confirmed stays, named, whatever its rename does.
+    #[test]
+    fn an_unconfirmed_root_is_retained_when_its_rename_fails() {
+        let parent = tempfile::tempdir().unwrap();
+        let mut root = tempfile::tempdir_in(parent.path()).unwrap();
+        let original = root.path().to_owned();
+        std::fs::write(original.join("child-cwd-marker"), b"").unwrap();
+        let message = retain_root(&mut root, |_, _| {
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        });
+        assert!(message.contains("retained in place"), "{message}");
+        assert!(message.contains(&format!("{original:?}")), "{message}");
+        drop(root);
+        assert!(original.join("child-cwd-marker").is_file());
     }
 }
