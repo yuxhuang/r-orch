@@ -34,8 +34,9 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, ExitStatus, Output, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -181,6 +182,16 @@ impl Sandbox {
 /// Run to completion under `RUN_BUDGET`, feeding `stdin` (closed immediately
 /// when `None`); a hang kills the child and fails the test.
 fn run_bounded(command: &mut Command, stdin: Option<Vec<u8>>) -> Output {
+    run_bounded_with_timeout(command, stdin, |command| {
+        format!("orch outlived its {RUN_BUDGET:?} budget: {command:?}")
+    })
+}
+
+fn run_bounded_with_timeout(
+    command: &mut Command,
+    stdin: Option<Vec<u8>>,
+    timeout_message: impl FnOnce(&Command) -> String,
+) -> Output {
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -214,7 +225,7 @@ fn run_bounded(command: &mut Command, stdin: Option<Vec<u8>>) -> Output {
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            panic!("orch outlived its {RUN_BUDGET:?} budget: {command:?}");
+            panic!("{}", timeout_message(command));
         }
         std::thread::sleep(Duration::from_millis(10));
     };
@@ -3372,6 +3383,78 @@ fn concurrent_patches_of_the_same_key_leave_exactly_one_winners_value() {
     );
 }
 
+#[derive(Clone, Copy)]
+enum PublicationCall {
+    Patch { writer: usize, round: usize },
+    Read { read: usize },
+}
+
+impl std::fmt::Display for PublicationCall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Patch { writer, round } => write!(f, "writer {writer} round {round}"),
+            Self::Read { read } => write!(f, "read {read}"),
+        }
+    }
+}
+
+impl PublicationCall {
+    fn run(self, sb: &Sandbox, args: &[&str], stdin: Option<Vec<u8>>) -> Output {
+        run_bounded_with_timeout(sb.command().args(args), stdin, self.timeout_message())
+    }
+
+    fn timeout_message(self) -> impl FnOnce(&Command) -> String {
+        move |_| format!("{self}: orch outlived its {RUN_BUDGET:?} budget")
+    }
+
+    fn failure(self, output: &Output) -> Option<String> {
+        if output.status.success() {
+            return None;
+        }
+        let status = match (output.status.code(), output.status.signal()) {
+            (Some(code), _) => format!("exit {code}"),
+            (None, Some(signal)) => format!("signal {signal}"),
+            (None, None) => "status unavailable".to_owned(),
+        };
+        // Match fixed diagnostic text in a bounded prefix. Child output never
+        // enters the assertion, even when the diagnostic is unfamiliar.
+        let prefix = &output.stderr[..output.stderr.len().min(256)];
+        let category = if prefix.is_empty() {
+            "empty"
+        } else if prefix
+            .windows(b"Template I/O at ".len())
+            .any(|bytes| bytes == b"Template I/O at ")
+        {
+            "template I/O"
+        } else {
+            "other"
+        };
+        Some(format!("{self}: {status}; stderr: {category}"))
+    }
+}
+
+fn first_publication_patch_failure(
+    writer: usize,
+    mut patch: impl FnMut(PublicationCall, usize) -> Output,
+) -> Option<String> {
+    (0..15).find_map(|round| {
+        let call = PublicationCall::Patch {
+            writer: writer + 1,
+            round: round + 1,
+        };
+        call.failure(&patch(call, round))
+    })
+}
+
+fn assert_publication_succeeded(writers: Vec<String>, reads: Vec<String>) {
+    let failures: Vec<_> = writers.into_iter().chain(reads).collect();
+    assert!(
+        failures.is_empty(),
+        "commands failed during publication:\n{}",
+        failures.join("\n"),
+    );
+}
+
 /// Readers take no lock (decision D11), so a read during a write must either
 /// succeed or see a consistent bundle; it must never error on a writer's own
 /// temporary file. `RawSnapshot::capture` lists `agents/` and a writer may
@@ -3382,47 +3465,128 @@ fn concurrent_patches_of_the_same_key_leave_exactly_one_winners_value() {
 fn a_reader_never_sees_a_truncated_member_while_writers_publish() {
     let sb = sandbox();
     let root = small_team(&sb, "atomic");
-    let failures: Vec<String> = std::thread::scope(|scope| {
+    let (writer_failures, read_failures) = std::thread::scope(|scope| {
         let writers: Vec<_> = (0..6)
             .map(|i| {
                 let (sb, root) = (&sb, &root);
                 scope.spawn(move || {
-                    (0..15).all(|round| {
-                        patch_agent(
-                            sb,
-                            root,
-                            "worker",
-                            &json!({"description": "y".repeat(2000 + i * 10 + round)}),
-                        )
-                        .status
-                        .success()
+                    first_publication_patch_failure(i, |call, round| {
+                        let doc = json!({"description": "y".repeat(2000 + i * 10 + round)});
+                        let mut args = vec!["org", "template", "agent", "patch"];
+                        args.extend(agent_sel(root, "worker"));
+                        args.extend(["-f", "-", "--json"]);
+                        call.run(sb, &args, Some(doc.to_string().into_bytes()))
                     })
                 })
             })
             .collect();
-        let mut failures = Vec::new();
-        for _ in 0..80 {
-            let output = sb.run(&[
-                "org",
-                "template",
-                "show",
-                "--template-dir",
-                path_arg(&root),
-                "--json",
-            ]);
-            if !output.status.success() {
-                failures.push(transcript(&output));
-            }
+        let mut read_failures = Vec::new();
+        for read in 1..=80 {
+            let call = PublicationCall::Read { read };
+            let output = call.run(
+                &sb,
+                &[
+                    "org",
+                    "template",
+                    "show",
+                    "--template-dir",
+                    path_arg(&root),
+                    "--json",
+                ],
+                None,
+            );
+            read_failures.extend(call.failure(&output));
         }
-        for writer in writers {
-            assert!(writer.join().unwrap(), "a writer failed");
-        }
-        failures
+        let writer_failures = writers
+            .into_iter()
+            .filter_map(|writer| writer.join().unwrap())
+            .collect();
+        (writer_failures, read_failures)
     });
-    assert!(
-        failures.is_empty(),
-        "readers failed during publication: {failures:#?}"
+    assert_publication_succeeded(writer_failures, read_failures);
+}
+
+fn publication_control_output(raw_status: i32, stderr: &[u8]) -> Output {
+    Output {
+        status: ExitStatus::from_raw(raw_status),
+        stdout: b"PUBLICATION_STDOUT_CANARY".to_vec(),
+        stderr: stderr.to_vec(),
+    }
+}
+
+fn publication_panic_text(panic: Box<dyn std::any::Any + Send>) -> String {
+    *panic.downcast::<String>().expect("formatted panic message")
+}
+
+#[test]
+fn publication_diagnostics_report_first_patch_failures_and_every_failed_read() {
+    let first = first_publication_patch_failure(1, |_, round| match round {
+        0 => publication_control_output(0, b"PUBLICATION_CLEAN_CANARY"),
+        1 => publication_control_output(2 << 8, b"error: Template I/O at /PUBLICATION_PATH_CANARY"),
+        _ => panic!("writer continued after failure"),
+    })
+    .expect("first patch failed");
+    let second = first_publication_patch_failure(4, |_, round| {
+        assert_eq!(round, 0);
+        publication_control_output(9, b"PUBLICATION_SIGNAL_CANARY")
+    })
+    .expect("second writer failed");
+    let reads = [
+        PublicationCall::Read { read: 2 }.failure(&publication_control_output(1 << 8, b"")),
+        PublicationCall::Read { read: 3 }
+            .failure(&publication_control_output(0, b"PUBLICATION_CLEAN_CANARY")),
+        PublicationCall::Read { read: 7 }.failure(&publication_control_output(
+            3 << 8,
+            b"PUBLICATION_STDERR_CANARY",
+        )),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+
+    let panic =
+        std::panic::catch_unwind(|| assert_publication_succeeded(vec![first, second], reads))
+            .expect_err("publication failures must fail the test");
+    let expected = [
+        "commands failed during publication:",
+        "writer 2 round 2: exit 2; stderr: template I/O",
+        "writer 5 round 1: signal 9; stderr: other",
+        "read 2: exit 1; stderr: empty",
+        "read 7: exit 3; stderr: other",
+    ]
+    .join("\n");
+    assert_eq!(publication_panic_text(panic), expected);
+}
+
+#[test]
+fn publication_timeout_diagnostics_keep_command_arguments_private() {
+    let panic = std::panic::catch_unwind(|| {
+        let mut command = Command::new("/PUBLICATION_PROGRAM_CANARY");
+        command.arg("PUBLICATION_ARG_CANARY");
+        let call = PublicationCall::Patch {
+            writer: 3,
+            round: 4,
+        };
+        panic!("{}", call.timeout_message()(&command));
+    })
+    .expect_err("timeout must panic");
+    assert_eq!(
+        publication_panic_text(panic),
+        "writer 3 round 4: orch outlived its 60s budget"
     );
+}
+
+#[test]
+fn publication_diagnostics_accept_clean_outcomes() {
+    let mut rounds = 0;
+    let writer = first_publication_patch_failure(0, |_, round| {
+        assert_eq!(round, rounds);
+        rounds += 1;
+        publication_control_output(0, b"PUBLICATION_CLEAN_CANARY")
+    });
+    let read = PublicationCall::Read { read: 1 }.failure(&publication_control_output(0, b""));
+    assert_publication_succeeded(writer.into_iter().collect(), read.into_iter().collect());
+    assert_eq!(rounds, 15);
 }
 
 /// Restores permissions on drop so a failed assertion cannot leave an
