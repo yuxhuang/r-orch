@@ -11065,7 +11065,12 @@ impl BoundFixture {
         for args in [
             &["init", "-b", "main"][..],
             &["config", "--local", "user.name", "Synthetic"][..],
-            &["config", "--local", "user.email", "synthetic@example.invalid"][..],
+            &[
+                "config",
+                "--local",
+                "user.email",
+                "synthetic@example.invalid",
+            ][..],
             &["commit", "--allow-empty", "-m", "base"][..],
         ] {
             git(self.root.path(), args);
