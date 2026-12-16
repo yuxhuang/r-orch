@@ -11064,16 +11064,9 @@ impl BoundFixture {
     pub(super) fn init_git(&self) {
         for args in [
             &["init", "-b", "main"][..],
-            &[
-                "-c",
-                "user.name=Synthetic",
-                "-c",
-                "user.email=synthetic@example.invalid",
-                "commit",
-                "--allow-empty",
-                "-m",
-                "base",
-            ][..],
+            &["config", "--local", "user.name", "Synthetic"][..],
+            &["config", "--local", "user.email", "synthetic@example.invalid"][..],
+            &["commit", "--allow-empty", "-m", "base"][..],
         ] {
             git(self.root.path(), args);
         }
