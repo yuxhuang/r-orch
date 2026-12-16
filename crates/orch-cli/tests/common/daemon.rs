@@ -7,10 +7,8 @@
 //! # Socket-path scheme
 //!
 //! * The socket lives at `<short>/s`, where `<short>` is a fresh `0700`
-//!   directory `/tmp/otd-XXXXXX` (`mkdtemp`-style, 11 characters after
-//!   `/tmp/`), so the full path is ≈ 19 bytes — far under the 100-byte
-//!   budget (macOS `sun_path` is 104). The project directory is *not* used:
-//!   `$TMPDIR` on macOS (`/var/folders/…`) plus a project path overflows it.
+//!   directory under `TMPDIR`. If the full path would exceed 100 bytes,
+//!   the fixture creates its private directory under `/tmp` instead.
 //! * `ORCH_SOCKET=<short>/s` is the only endpoint the daemon binds and the
 //!   clients dial. `ORCH_TEST_SOCKET_ROOT=<short>` makes the client refuse any
 //!   socket outside that directory, so a stray environment cannot send a
@@ -465,27 +463,90 @@ impl Drop for OwnedDir {
     }
 }
 
-/// A fresh `0700` directory under `/tmp` (`/tmp/otd-XXXXXX`) and the `<dir>/s`
-/// socket path inside it, short enough for macOS's 104-byte `sun_path` even
-/// once joined to a long `$TMPDIR` project path (see the module docs).
+/// A fresh private directory and its socket path within the 100-byte budget.
 ///
 /// For a fixture that starts its *own* foreground `orch serve` / `orch run
 /// --watch` (itself a daemon start, so it must not go through
 /// [`TestDaemon::start`], which would spawn a second, separate daemon): apply
 /// the returned socket with [`apply_env`] to that one command instead.
 pub fn short_socket() -> (tempfile::TempDir, PathBuf) {
+    short_socket_in(&std::env::temp_dir()).expect("create the private test socket directory")
+}
+
+fn short_socket_in(tmp: &Path) -> std::io::Result<(tempfile::TempDir, PathBuf)> {
+    let tmp = std::path::absolute(tmp)?;
+    // The probe includes the random characters and the socket basename.
+    let bytes = tmp.join("otd-XXXXXX").join("s").as_os_str().len();
+    let root = if bytes > MAX_SOCKET_BYTES {
+        eprintln!(
+            "test socket under TMPDIR would use {bytes} bytes (limit {MAX_SOCKET_BYTES}); using a private directory under /tmp"
+        );
+        Path::new("/tmp")
+    } else {
+        &tmp
+    };
     let short = tempfile::Builder::new()
         .prefix("otd-")
+        .rand_bytes(6)
         .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir_in("/tmp")
-        .expect("short socket dir under /tmp");
+        .tempdir_in(root)
+        .map_err(|error| std::io::Error::from(error.kind()))?;
     let socket = short.path().join("s");
-    assert!(
-        socket.as_os_str().len() <= MAX_SOCKET_BYTES,
-        "socket path {} exceeds {MAX_SOCKET_BYTES} bytes",
-        socket.display()
-    );
-    (short, socket)
+    assert!(socket.as_os_str().len() <= MAX_SOCKET_BYTES);
+    Ok((short, socket))
+}
+
+#[cfg(test)]
+mod socket_tests {
+    use super::*;
+
+    #[test]
+    fn short_socket_uses_custom_root_until_full_path_exceeds_byte_limit() {
+        let tmp = std::path::absolute(std::env::temp_dir()).unwrap();
+        let root = if tmp.as_os_str().len() <= 60 {
+            &tmp
+        } else {
+            Path::new("/tmp")
+        };
+        let test_root = tempfile::tempdir_in(root).unwrap();
+        let root = test_root.path();
+        let boundary_name_bytes = 100 - root.as_os_str().len() - "/".len() - "/otd-XXXXXX/s".len();
+        let boundary = "a".repeat(boundary_name_bytes);
+        for (name, in_custom_root) in [
+            ("custom".into(), true),
+            (boundary.clone(), true),
+            (format!("{boundary}a"), false),
+            (format!("{}é", &boundary[1..]), false),
+        ] {
+            let custom = root.join(name);
+            fs::create_dir(&custom).unwrap();
+            let (directory, socket) = short_socket_in(&custom).unwrap();
+            let expected = if in_custom_root {
+                &custom
+            } else {
+                Path::new("/tmp")
+            };
+            assert_eq!(
+                directory.path().parent(),
+                Some(expected),
+                "socket scratch placement"
+            );
+            assert!(socket.as_os_str().len() <= 100);
+            if custom.file_name().unwrap() == boundary.as_str() {
+                assert_eq!(socket.as_os_str().len(), 100);
+            }
+            assert_eq!(
+                directory.path().metadata().unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+            let scratch = directory.path().to_path_buf();
+            drop(listener);
+            drop(directory);
+            assert!(!scratch.exists());
+            assert!(custom.exists());
+        }
+    }
 }
 
 /// Set the two variables that aim a command at `socket`. Free-standing so a
