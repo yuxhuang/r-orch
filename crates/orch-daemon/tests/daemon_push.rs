@@ -32,11 +32,13 @@ use orch_core::process::{
 use orch_daemon::testing::DaemonHarness;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
+use std::future::Future;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, ReadHalf, WriteHalf};
 use tokio::net::UnixStream;
+use tokio::sync::oneshot;
 
 #[macro_use]
 mod support;
@@ -833,23 +835,48 @@ async fn big_events_overflow_the_byte_budget_before_the_count_cap_and_control_st
     daemon.shutdown().await.unwrap();
 }
 
-/// One budget for the whole healthy stream, including producer scheduling.
-/// Unlike 1,200 per-event guards, this also bounds a trickling broken stream.
-/// The 180 s cap leaves over 4x margin on a 40.714 s hosted pass and over
-/// 2x on a historical 70.42 s failed run, while still bounding missing events.
+// Local #474 timeouts saw delivery and write acknowledgments at the same
+// counts (987/1,200 and 415/1,200). The paused-clock control below shows how
+// slow production alone can outlast a reader deadline armed at startup.
+// The daemon's queue cap is separate from bytes already buffered on the wire.
 const HEALTHY_DELIVERY_GUARD: Duration = Duration::from_secs(180);
+const PRODUCTION_AND_DRAIN_GUARD: Duration = Duration::from_secs(300);
+
+async fn produce_and_drain(
+    healthy: &mut Wire,
+    sub: &Sub,
+    total: u64,
+    acknowledged: &AtomicU32,
+    produce: impl Future<Output = u64>,
+) -> Result<(u64, u64), tokio::time::error::Elapsed> {
+    let (done, produced) = oneshot::channel();
+    let producer = async move {
+        let last = produce.await;
+        // Delivery can finish before the last write is acknowledged.
+        let _ = done.send(());
+        last
+    };
+    let reader = healthy_delivery(healthy, sub, total, acknowledged, produced);
+    // Both futures are owned by this timeout. Expiry drops them together,
+    // including a pending send, reply loop, or partial frame read.
+    tokio::time::timeout(PRODUCTION_AND_DRAIN_GUARD, async {
+        tokio::join!(producer, reader)
+    })
+    .await
+}
 
 async fn healthy_delivery(
     healthy: &mut Wire,
     sub: &Sub,
     total: u64,
     acknowledged: &AtomicU32,
+    produced: oneshot::Receiver<()>,
 ) -> u64 {
     let mut received = 0;
     let mut last = 0;
     // Keep each read alive until a whole line arrives. On timeout the caller
     // fails and drops this wire; it never retries a cancelled partial frame.
-    tokio::time::timeout(HEALTHY_DELIVERY_GUARD, async {
+    let delivered = async {
         for expected in 1..=total {
             let event = healthy.event_without_deadline().await;
             assert!(
@@ -861,19 +888,32 @@ async fn healthy_delivery(
             last = event["commit_seq"].as_u64().unwrap();
             received = expected;
         }
-    })
-    .await
-    .unwrap_or_else(|_| {
-        panic!(
-            "healthy delivery timed out after {HEALTHY_DELIVERY_GUARD:?}: \
+    };
+    // Start the drain budget once, after the final acknowledgment.
+    let budget = async {
+        produced
+            .await
+            .expect("writer dropped the completion signal");
+        tokio::time::sleep(HEALTHY_DELIVERY_GUARD).await;
+    };
+    tokio::select! {
+        () = delivered => last,
+        () = budget => panic!(
+            "healthy delivery timed out {HEALTHY_DELIVERY_GUARD:?} after the last write: \
              received {received}/{total}, next seq {}, last commit {last}, \
              writes acknowledged {} (subscription {})",
             received + 1,
             acknowledged.load(Ordering::SeqCst),
             sub.id,
-        )
-    });
-    last
+        ),
+    }
+}
+
+/// A production signal that has already fired: the budget starts at once.
+fn produced_already() -> oneshot::Receiver<()> {
+    let (done, produced) = oneshot::channel();
+    done.send(()).unwrap();
+    produced
 }
 
 /// A socket-only fixture: no daemon, filesystem or real-time delays.
@@ -900,7 +940,7 @@ fn healthy_wire_pair() -> (Wire, UnixStream, Sub) {
 async fn healthy_delivery_keeps_a_partial_frame_across_the_old_event_and_stream_deadlines() {
     let (mut wire, mut peer, sub) = healthy_wire_pair();
     let acknowledged = AtomicU32::new(1);
-    let delivery = healthy_delivery(&mut wire, &sub, 1, &acknowledged);
+    let delivery = healthy_delivery(&mut wire, &sub, 1, &acknowledged, produced_already());
     let producer = async {
         peer.write_all(b"{\"ev\":{\"subscription\":1,")
             .await
@@ -921,8 +961,9 @@ async fn healthy_delivery_reports_missing_progress_within_one_total_budget() {
     wire.events
         .push_back(json!({"subscription": 1, "seq": 1, "commit_seq": 42}));
     let start = tokio::time::Instant::now();
-    let reader =
-        tokio::spawn(async move { healthy_delivery(&mut wire, &sub, 2, &AtomicU32::new(2)).await });
+    let reader = tokio::spawn(async move {
+        healthy_delivery(&mut wire, &sub, 2, &AtomicU32::new(2), produced_already()).await
+    });
     let error = reader.await.expect_err("missing delivery must fail");
     assert_eq!(start.elapsed(), HEALTHY_DELIVERY_GUARD);
     let panic = error.into_panic();
@@ -931,6 +972,87 @@ async fn healthy_delivery_reports_missing_progress_within_one_total_budget() {
         message.contains("received 1/2, next seq 2, last commit 42, writes acknowledged 2"),
         "{message}"
     );
+}
+
+fn healthy_frame(seq: u64) -> Vec<u8> {
+    format!(
+        "{{\"ev\":{{\"subscription\":1,\"seq\":{seq},\"commit_seq\":{}}}}}\n",
+        seq + 10
+    )
+    .into_bytes()
+}
+
+#[tokio::test(start_paused = true)]
+async fn healthy_delivery_outlasts_a_slow_producer_that_keeps_making_progress() {
+    let (mut wire, mut peer, sub) = healthy_wire_pair();
+    let acknowledged = AtomicU32::new(0);
+    let producer = async {
+        peer.write_all(&healthy_frame(1)).await.unwrap();
+        acknowledged.store(1, Ordering::SeqCst);
+        tokio::time::advance(HEALTHY_DELIVERY_GUARD + Duration::from_secs(20)).await;
+        tokio::task::yield_now().await;
+        peer.write_all(&healthy_frame(2)).await.unwrap();
+        acknowledged.store(2, Ordering::SeqCst);
+        12
+    };
+    let (written, delivered) = produce_and_drain(&mut wire, &sub, 2, &acknowledged, producer)
+        .await
+        .unwrap();
+    assert_eq!((written, delivered), (12, 12));
+}
+
+#[tokio::test(start_paused = true)]
+async fn healthy_delivery_fails_one_budget_after_the_last_write_when_the_stream_stops() {
+    let (mut wire, _peer, sub) = healthy_wire_pair();
+    for seq in 1..=3 {
+        wire.events
+            .push_back(json!({"subscription": 1, "seq": seq, "commit_seq": seq + 10}));
+    }
+    let production_time = Duration::from_secs(80);
+    let start = tokio::time::Instant::now();
+    let reader = tokio::spawn(async move {
+        let producer = async {
+            tokio::time::advance(production_time).await;
+            15
+        };
+        produce_and_drain(&mut wire, &sub, 5, &AtomicU32::new(5), producer).await
+    });
+    let error = reader.await.expect_err("a stopped stream must fail");
+    assert_eq!(start.elapsed(), production_time + HEALTHY_DELIVERY_GUARD);
+    let panic = error.into_panic();
+    let message = panic.downcast_ref::<String>().expect("timeout diagnostic");
+    assert!(
+        message.contains("received 3/5, next seq 4, last commit 13, writes acknowledged 5"),
+        "{message}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn healthy_delivery_cancels_a_stuck_writer_at_the_total_deadline() {
+    let (mut wire, _peer, sub) = healthy_wire_pair();
+    let (writer_alive, mut writer_dropped) = oneshot::channel::<()>();
+    let producer = async move {
+        let _writer_alive = writer_alive;
+        std::future::pending::<u64>().await
+    };
+    let start = tokio::time::Instant::now();
+    // A separate control watchdog makes a missing fixture deadline fail
+    // deterministically instead of hanging the negative control.
+    let result = tokio::time::timeout(
+        Duration::from_secs(301),
+        produce_and_drain(&mut wire, &sub, 1, &AtomicU32::new(0), producer),
+    )
+    .await
+    .expect("fixture did not time out before the 301 s control watchdog");
+    let error = result.expect_err("stuck writer must reach the total deadline");
+    let elapsed = start.elapsed();
+    assert_eq!(elapsed, Duration::from_secs(300));
+    assert_eq!(
+        writer_dropped.try_recv(),
+        Err(oneshot::error::TryRecvError::Closed),
+        "the timed-out writer must already have been dropped"
+    );
+    eprintln!("stuck writer: {error} after {elapsed:?}; writer dropped");
 }
 
 /// A subscriber that never reads must not slow a responsive session down, and
@@ -946,25 +1068,39 @@ async fn a_stalled_subscriber_never_blocks_writers_or_other_subscribers_or_shutd
 
     // The healthy reader consumes concurrently; only the stalled one is
     // allowed to lag. D5's write deadline also applies below the count cap.
-    let acknowledged = Arc::new(AtomicU32::new(0));
-    let reader_acknowledged = Arc::clone(&acknowledged);
-    let reader = tokio::spawn(async move {
-        healthy_delivery(&mut healthy, &sub, 1_200, &reader_acknowledged).await
+    let acknowledged = AtomicU32::new(0);
+    let producer = async {
+        let mut last = 0;
+        for n in 0..1_200 {
+            last = writer
+                .commit(
+                    "context.set",
+                    json!({"key": "busy", "value": format!("{n}")}),
+                )
+                .await
+                .1;
+            acknowledged.store(n + 1, Ordering::SeqCst);
+        }
+        last
+    };
+    let (written, delivered) = produce_and_drain(
+        &mut healthy,
+        &sub,
+        1_200,
+        &acknowledged,
+        producer,
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "production and healthy delivery timed out after {PRODUCTION_AND_DRAIN_GUARD:?}: \
+                 writes acknowledged {} (subscription {})",
+            acknowledged.load(Ordering::SeqCst),
+            sub.id,
+        )
     });
-    let mut last = 0;
-    for n in 0..1_200 {
-        last = writer
-            .commit(
-                "context.set",
-                json!({"key": "busy", "value": format!("{n}")}),
-            )
-            .await
-            .1;
-        acknowledged.store(n + 1, Ordering::SeqCst);
-    }
     assert_eq!(
-        reader.await.unwrap(),
-        last,
+        delivered, written,
         "healthy reader reaches the final commit"
     );
     let status = writer.call("daemon.status", json!({})).await;
