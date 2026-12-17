@@ -2068,6 +2068,8 @@ pub(crate) mod restart_authority {
             leases::{Lease, restart::*},
         },
     };
+    #[cfg(test)]
+    use orch_infra::storage::v2::FileStorage;
     use std::sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -2076,6 +2078,8 @@ pub(crate) mod restart_authority {
     /// The elapsed observation and its sticky stop. Shared with the writer
     /// closures that must sample on the writer thread.
     struct Guard {
+        #[cfg(test)]
+        file: bool,
         elapsed: Mutex<orch_infra::clock::RestartElapsed>,
         /// Sticky: set by the first failed sample, never cleared. The elapsed
         /// guard is permanent for this lifetime, and this is the engine's
@@ -2089,9 +2093,43 @@ pub(crate) mod restart_authority {
     }
     impl Guard {
         fn sample(&self) -> Result<(), Stopped> {
+            // Nextest captures this journal separately for each selected trace.
+            // Record the guard's decision even when no source read took place.
+            #[cfg(test)]
+            let journal = |accepted: Option<(u64, u64)>| {
+                if std::env::var_os("ORCH_TEST_GUARD_SAMPLE_JOURNAL").as_deref()
+                    != Some(std::ffi::OsStr::new("1"))
+                {
+                    return;
+                }
+                let thread = std::thread::current();
+                let guard = std::ptr::from_ref(self);
+                let thread_id = thread.id();
+                let name = thread.name().unwrap_or_default();
+                match accepted {
+                    Some((millis, delta)) => eprintln!(
+                        "guard-sample {guard:p} {thread_id:?} {name:?} accepted {millis} {delta}"
+                    ),
+                    None => eprintln!("guard-sample {guard:p} {thread_id:?} {name:?} stopped"),
+                }
+            };
             let sampled = match self.elapsed.lock() {
-                Ok(mut elapsed) => elapsed.sample().map(|_| ()).map_err(|_| ()),
-                Err(_) => Err(()),
+                Ok(mut elapsed) => {
+                    let sampled = elapsed.sample();
+                    #[cfg(test)]
+                    journal(
+                        sampled
+                            .as_ref()
+                            .ok()
+                            .map(|(sample, delta)| (sample.millis, *delta)),
+                    );
+                    sampled.map(|_| ()).map_err(|_| ())
+                }
+                Err(_) => {
+                    #[cfg(test)]
+                    journal(None);
+                    Err(())
+                }
             };
             if sampled.is_err() {
                 // Published under the commit fence, so no armed COMMIT is
@@ -2167,6 +2205,15 @@ pub(crate) mod restart_authority {
             // Last act: order this request's COMMIT, every attempt of it, with
             // the publication of a latch. A COMMIT that the latch refuses sets
             // `refused` and rolls the request back.
+            #[cfg(test)]
+            if guard.file {
+                FileStorage::arm_commit_fence(
+                    guard.publish.clone(),
+                    guard.stopped.clone(),
+                    refused,
+                );
+                return Ok(value);
+            }
             orch_infra::sqlite::SqliteStorage::arm_commit_fence(
                 guard.publish.clone(),
                 guard.stopped.clone(),
@@ -2259,6 +2306,37 @@ pub(crate) mod restart_authority {
                 .await?;
             Ok(Self::bound(storage, caller, session, elapsed))
         }
+        #[cfg(test)]
+        pub(crate) async fn begin_file(
+            storage: Arc<FileStorage>,
+            caller: Caller,
+            source: Option<Box<dyn orch_infra::clock::ElapsedSource>>,
+        ) -> orch_core::store::Result<Self> {
+            let session = storage
+                .transaction(caller.clone(), Lane::Entities, |unit| {
+                    unit.begin_restart_session()
+                })
+                .await?;
+            let elapsed = match source {
+                Some(source) => {
+                    storage
+                        .restart_elapsed_with_source(caller.clone(), &session, source)
+                        .await?
+                }
+                None => storage.restart_elapsed(caller.clone(), &session).await?,
+            };
+            Ok(Self {
+                storage,
+                caller,
+                session,
+                guard: Arc::new(Guard {
+                    file: true,
+                    elapsed: Mutex::new(elapsed),
+                    stopped: Arc::new(AtomicBool::new(false)),
+                    publish: Arc::new(Mutex::new(())),
+                }),
+            })
+        }
         async fn start(
             storage: &orch_infra::sqlite::SqliteStorage,
             caller: &Caller,
@@ -2280,6 +2358,8 @@ pub(crate) mod restart_authority {
                 caller,
                 session,
                 guard: Arc::new(Guard {
+                    #[cfg(test)]
+                    file: false,
                     elapsed: Mutex::new(elapsed),
                     stopped: Arc::new(AtomicBool::new(false)),
                     publish: Arc::new(Mutex::new(())),
@@ -2644,6 +2724,331 @@ pub(crate) mod restart_authority {
                 cause: Cause::of(error),
                 callback_entered,
             });
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use orch_core::{
+            clock::{ElapsedOrigin, ElapsedSample},
+            store::{
+                Principal,
+                leases::{ClaimOutcome, ClaimedRunOutcome, LEASE_MS, NewLease},
+            },
+        };
+        use orch_infra::{
+            clock::ElapsedSource,
+            data_dir::{DataDir, Holder, LockKind},
+            storage::v2::{DiskRestart, PublishPoint},
+        };
+        use std::{
+            os::unix::fs::MetadataExt,
+            path::PathBuf,
+            sync::{TryLockError, mpsc},
+            thread,
+        };
+
+        #[derive(Debug)]
+        struct Scripted(std::vec::IntoIter<u64>);
+
+        impl ElapsedSource for Scripted {
+            fn read(&mut self, session: &str) -> std::io::Result<ElapsedSample> {
+                Ok(ElapsedSample {
+                    origin: ElapsedOrigin {
+                        boot_id: "test-boot".into(),
+                        session: session.into(),
+                    },
+                    millis: self.0.next().expect("unexpected elapsed sample"),
+                })
+            }
+        }
+
+        struct FileFixture {
+            storage: Arc<FileStorage>,
+            root: PathBuf,
+            _directory: tempfile::TempDir,
+        }
+
+        impl FileFixture {
+            fn new(probe: impl Fn(PublishPoint) + Send + Sync + 'static) -> Self {
+                let directory = tempfile::tempdir().unwrap();
+                let holder = Holder {
+                    kind: LockKind::Daemon,
+                    pid: std::process::id(),
+                    started_at: "synthetic".into(),
+                    binary_version: "restart-authority-test".into(),
+                    executable: "restart-authority-test".into(),
+                };
+                let data = Arc::new(
+                    DataDir::acquire_with_probe(&directory.path().join("data"), &holder, |_| {
+                        Ok(true)
+                    })
+                    .unwrap(),
+                );
+                let root = data.database_path().with_file_name("file-native");
+                let storage = Arc::new(FileStorage::native_with_probe(&data, probe).unwrap());
+                Self {
+                    storage,
+                    root,
+                    _directory: directory,
+                }
+            }
+
+            async fn scripted(&self, samples: Vec<u64>) -> Authority {
+                Authority::begin_file(
+                    self.storage.clone(),
+                    owner(),
+                    Some(Box::new(Scripted(samples.into_iter()))),
+                )
+                .await
+                .unwrap()
+            }
+
+            fn fresh(&self) -> FileStorage {
+                FileStorage::new(&self.root)
+            }
+
+            async fn restart(&self) -> DiskRestart {
+                self.fresh().restart_readback(owner()).await.unwrap()
+            }
+
+            async fn lease(&self) -> Option<Lease> {
+                self.fresh()
+                    .read(owner())
+                    .await
+                    .unwrap()
+                    .read_lease("task")
+                    .await
+                    .unwrap()
+            }
+
+            fn document(&self) -> (String, u64) {
+                let path = self.root.join("p-70/state.json");
+                let digest = std::process::Command::new("/usr/bin/sha256sum")
+                    .arg(&path)
+                    .output()
+                    .unwrap();
+                assert!(digest.status.success(), "{digest:?}");
+                let digest = String::from_utf8(digest.stdout).unwrap();
+                (
+                    digest.split_whitespace().next().unwrap().into(),
+                    std::fs::metadata(path).unwrap().ino(),
+                )
+            }
+        }
+
+        fn owner() -> Caller {
+            Caller {
+                project: "p".into(),
+                principal: Principal::Owner {
+                    identity: "synthetic".into(),
+                },
+            }
+        }
+
+        fn claim(unit: &mut dyn UnitOfWork) -> orch_core::store::Result<Lease> {
+            let ClaimOutcome::Granted(lease) = unit.claim_lease(
+                &NewLease {
+                    task: "task".into(),
+                    agent: "agent".into(),
+                    run: "run".into(),
+                },
+                0,
+            )?
+            else {
+                panic!("the fixture lease must be new");
+            };
+            Ok(lease)
+        }
+
+        #[tokio::test]
+        async fn file_authority_storage_is_the_constructed_store() {
+            let fixture = FileFixture::new(|_| {});
+            let authority = Authority::begin_file(fixture.storage.clone(), owner(), None)
+                .await
+                .unwrap();
+            let constructed: Arc<dyn Storage> = fixture.storage.clone();
+            assert!(Arc::ptr_eq(
+                &authority.storage(&owner()).unwrap(),
+                &constructed
+            ));
+            let restart = fixture.restart().await;
+            assert_eq!(restart.head, Some(1));
+            assert_eq!(restart.history.len(), 1);
+            assert_eq!(restart.history[0].session(), authority.session);
+            for wrong in [
+                Caller {
+                    project: "other".into(),
+                    ..owner()
+                },
+                Caller {
+                    principal: Principal::Owner {
+                        identity: "another owner".into(),
+                    },
+                    ..owner()
+                },
+            ] {
+                assert!(matches!(
+                    authority.storage(&wrong),
+                    Err(StoreError::StaleEpoch)
+                ));
+            }
+        }
+
+        #[tokio::test]
+        async fn file_fence_refuses_a_latch_published_after_the_engine_recheck() {
+            let armed = Arc::new(Mutex::new(None::<Arc<Guard>>));
+            let fixture = FileFixture::new({
+                let armed = armed.clone();
+                move |point| {
+                    if point == PublishPoint::AfterWork
+                        && let Some(guard) = armed.lock().unwrap().take()
+                    {
+                        assert_eq!(guard.sample(), Err(Stopped));
+                    }
+                }
+            });
+            // Baseline, ordered's writer sample, then the regression at AfterWork.
+            let authority = fixture.scripted(vec![1000, 1000, 999]).await;
+            let before = fixture.document();
+            let restart = fixture.restart().await;
+            let fenced = authority.fence(authority.storage(&owner()).unwrap());
+            *armed.lock().unwrap() = Some(authority.guard.clone());
+
+            let result = fenced.transaction(owner(), Lane::Claims, claim).await;
+
+            assert!(fenced.refused(), "refused()");
+            assert!(matches!(result, Err(StoreError::StaleEpoch)));
+            assert!(authority.stopped());
+            assert_eq!(fixture.document(), before);
+            assert_eq!(fixture.restart().await, restart);
+            assert_eq!(fixture.lease().await, None);
+            fixture
+                .storage
+                .restart_elapsed(owner(), &authority.session)
+                .await
+                .unwrap();
+        }
+
+        #[tokio::test]
+        async fn file_fence_holds_publish_through_rename() {
+            let armed = Arc::new(Mutex::new(None::<Arc<Guard>>));
+            let publication = Arc::new(Mutex::new(None));
+            let fixture = FileFixture::new({
+                let armed = armed.clone();
+                let publication = publication.clone();
+                move |point| {
+                    if point != PublishPoint::Renamed {
+                        return;
+                    }
+                    let Some(guard) = armed.lock().unwrap().take() else {
+                        return;
+                    };
+                    assert!(
+                        matches!(guard.publish.try_lock(), Err(TryLockError::WouldBlock)),
+                        "try_lock"
+                    );
+                    let (starting, started) = mpsc::sync_channel(0);
+                    let publisher = thread::spawn({
+                        let guard = guard.clone();
+                        move || {
+                            let contended =
+                                matches!(guard.publish.try_lock(), Err(TryLockError::WouldBlock));
+                            starting.send(contended).unwrap();
+                            assert_eq!(guard.sample(), Err(Stopped));
+                        }
+                    });
+                    assert!(started.recv().unwrap(), "publisher found the lock held");
+                    let stopped_at_return = guard.stopped.load(Ordering::Acquire);
+                    *publication.lock().unwrap() = Some((publisher, stopped_at_return));
+                }
+            });
+            let authority = fixture.scripted(vec![1000, 1000, 999]).await;
+            let fenced = authority.fence(authority.storage(&owner()).unwrap());
+            *armed.lock().unwrap() = Some(authority.guard.clone());
+
+            let lease = fenced
+                .transaction(owner(), Lane::Claims, claim)
+                .await
+                .unwrap();
+
+            let (publisher, stopped_at_return) = publication.lock().unwrap().take().unwrap();
+            publisher.join().unwrap();
+            assert!(!stopped_at_return);
+            assert!(authority.stopped());
+            assert!(!fenced.refused());
+            assert_eq!(fixture.lease().await, Some(lease));
+        }
+
+        #[tokio::test]
+        async fn file_fenced_write_stands_after_persist() {
+            let fixture = FileFixture::new(|_| {});
+            let authority = fixture.scripted(vec![1000, 1000, 999]).await;
+            let before = fixture.document();
+            let fenced = authority.fence(authority.storage(&owner()).unwrap());
+
+            let lease = fenced
+                .transaction(owner(), Lane::Claims, claim)
+                .await
+                .unwrap();
+            let published = fixture.document();
+            assert_ne!(published.0, before.0);
+            assert_ne!(published.1, before.1);
+            assert_eq!(fixture.lease().await, Some(lease.clone()));
+
+            assert_eq!(authority.sample_stop(), Err(Stopped));
+            assert!(!fenced.refused());
+            assert_eq!(fixture.document(), published);
+            assert_eq!(fixture.lease().await, Some(lease));
+        }
+
+        #[tokio::test]
+        async fn file_renew_checked_after_stop_is_stopped_and_unchanged() {
+            let fixture = FileFixture::new(|_| {});
+            let authority = fixture.scripted(vec![1000, 1000, 999]).await;
+            let evidence = orch_infra::clock::observe_local_process(std::process::id()).unwrap();
+            let session = authority.session.clone();
+            let lease = fixture
+                .storage
+                .transaction(owner(), Lane::Claims, {
+                    let evidence = evidence.clone();
+                    move |unit| {
+                        let run = serde_json::from_value(serde_json::json!({
+                            "id": "run", "task_id": "task", "agent_id": "agent",
+                            "attempt": 1, "status": "running", "started_at": "synthetic",
+                            "workspace_path": "synthetic", "prompt": ""
+                        }))
+                        .unwrap();
+                        let ClaimedRunOutcome::Granted { lease, .. } =
+                            unit.allocate_claimed_run(run, 0)?
+                        else {
+                            panic!("the fixture run must be new");
+                        };
+                        unit.reserve_restart_binding(&session, &lease, &evidence)?;
+                        Ok(lease)
+                    }
+                })
+                .await
+                .unwrap();
+            let renewed = authority
+                .renew_checked(lease, evidence.clone(), 1)
+                .await
+                .unwrap();
+            assert_eq!(renewed.expires_at, 1 + LEASE_MS);
+            let before = fixture.document();
+            let restart = fixture.restart().await;
+            assert_eq!(
+                restart.bindings["task"].lease.expires_at,
+                renewed.expires_at
+            );
+
+            assert_eq!(authority.sample_stop(), Err(Stopped));
+            let result = authority.renew_checked(renewed.clone(), evidence, 2).await;
+            assert!(matches!(result, Err(RenewError::Stopped)));
+            assert_eq!(fixture.document(), before);
+            assert_eq!(fixture.restart().await, restart);
+            assert_eq!(fixture.lease().await, Some(renewed));
         }
     }
 }

@@ -101,7 +101,8 @@ const DEV_ALLOWED: &[(&str, &[&str])] = &[
     ("orch-infra", &["orch-core"]),
     // Concrete SQLite fixtures are test-only; no production feature permission.
     ("orch-engine", &["orch-core", "orch-infra"]),
-    ("orch-peer", &["orch-core"]),
+    // The R39 barrier is dev-only and default-off, and stays out of production builds.
+    ("orch-peer", &["orch-core", "orch-engine"]),
     (
         "orch-cli",
         &["orch-core", "orch-daemon", "orch-engine", "orch-infra"],
@@ -137,6 +138,11 @@ const ENGINE_INFRA_SITES: &[(&str, &str)] = &[
         "inactive lifecycle composition constructs template and skill implementations and prepares \
          prompts with BuildPromptOptions, build_prompt_context, build_eco_prompt_context and \
          render_prompt, as orchestrator/dispatch.rs does",
+    ),
+    (
+        "orchestrator/lifecycle_v2/coordinator/tests.rs",
+        "cfg(test)-only inline fixtures use concrete FileStorage and DataDir for fresh reads \
+         and real construction",
     ),
     (
         "orchestrator/lifecycle_v2/coordinator/tests/elapsed_stop.rs",
@@ -578,6 +584,7 @@ fn graph_problems(actual: &Edges) -> Vec<String> {
             }
             let expected_features: &[&str] = match (*name, edge.kind.as_str(), edge.name.as_str()) {
                 ("orch-engine", "dev", "orch-infra") => &["test-support"],
+                ("orch-peer", "dev", "orch-engine") => &["r39-test-barrier"],
                 (_, "dev", "orch-core") => &["test-support"],
                 (_, "dev", "orch-daemon") => &["testing"],
                 _ => &[],
@@ -650,6 +657,7 @@ fn graph_problems(actual: &Edges) -> Vec<String> {
 
 /// Test APIs are permitted through dev edges only.
 const TEST_API_FEATURES: &[(&str, &str)] = &[
+    ("orch-engine", "r39-test-barrier"),
     ("orch-daemon", "testing"),
     ("orch-core", "test-support"),
     ("orch-infra", "test-support"),
@@ -2445,6 +2453,7 @@ mod tests {
                     uses_default_features: true,
                     features: match (*name, *dep) {
                         ("orch-engine", "orch-infra") => vec!["test-support".into()],
+                        ("orch-peer", "orch-engine") => vec!["r39-test-barrier".into()],
                         (_, "orch-core") => vec!["test-support".into()],
                         (_, "orch-daemon") => vec!["testing".into()],
                         _ => vec![],

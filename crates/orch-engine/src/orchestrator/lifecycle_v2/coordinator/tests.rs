@@ -6250,6 +6250,643 @@ mod peer_contest {
             "X3b: genuine peer allocation; crossed original refused; local unavailable during held Attach; one terminal revision and two correlated acknowledgements"
         );
     }
+
+    // T12 FULL, same-attempt local outcome collapse. The native runtime allocates one remote
+    // attempt (run, lease, reservation, one SQLite authority). BOTH terminal routes are then
+    // offered for that identical attempt: the peer close through terminal Attach, and a local
+    // terminal record through the real finish owner (spool, writer, acknowledgement). Reservation
+    // exclusion alone is not the property; the property is that the first durable outcome wins
+    // whatever the order, with every durable row left as the first route made it. Observed
+    // dispositions differ by route. After a peer-first close, a late local offer, equal or
+    // different, returns Committed with no durable change, and resubmitting it is delivered and
+    // settled by the owner again (accepted residual #818). After a local-first outcome, the peer
+    // close is refused with StaleEpoch before any closure or acknowledgement, and the
+    // reservation stays Bound (accepted residual #819). The local record is injected through the
+    // owner entry; no production controller issues one for a peer-reserved attempt, so this is
+    // labelled a writer-level collision, not a reachable controller schedule.
+    use crate::orchestrator::lifecycle_v2::finish::owner::FinishEvent;
+    use orch_core::store::finish::{ProjectTotals, RunResult};
+    use orch_core::store::leases::restart::PeerReservationRecord;
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum CollapseOrder {
+        PeerFirst,
+        LocalFirst,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Offer {
+        /// The second route offers the outcome the first route already made durable.
+        Equal,
+        /// The second route offers a different terminal outcome for the same attempt.
+        Different,
+    }
+
+    /// Every durable fact the attempt can change, read through the port.
+    #[derive(Clone, Debug, PartialEq)]
+    struct AttemptFootprint {
+        run: Option<Record>,
+        task: Option<Record>,
+        leases: Vec<Lease>,
+        reservation: Option<PeerReservationRecord>,
+        result: Option<RunResult>,
+        usage: Option<orch_core::RunUsage>,
+        totals: ProjectTotals,
+    }
+
+    async fn attempt_footprint(storage: &dyn Storage, run: &str, task: &str) -> AttemptFootprint {
+        let view = storage.read(caller()).await.unwrap();
+        AttemptFootprint {
+            run: view.get(EntityKind::Run, run).await.unwrap(),
+            task: view.get(EntityKind::Task, task).await.unwrap(),
+            leases: view.read_leases().await.unwrap(),
+            reservation: view.read_peer_reservation(ALIAS, run).await.unwrap(),
+            result: view.read_run_result(run).await.unwrap(),
+            usage: view.read_run_usage(run).await.unwrap(),
+            totals: view.read_totals().await.unwrap(),
+        }
+    }
+
+    /// The exactly-one-effective-outcome check, field by field, so a failure names the second
+    /// effect: the run row and revision, the task row, the lease set, the reservation row, the
+    /// stored result and usage, and the project totals must all equal what the first route made
+    /// durable.
+    fn assert_collapsed(first: &AttemptFootprint, later: &AttemptFootprint, route: &str) {
+        assert_eq!(
+            later.run, first.run,
+            "{route}: second effective run outcome"
+        );
+        assert_eq!(
+            later.task, first.task,
+            "{route}: second effective task outcome"
+        );
+        assert_eq!(later.leases, first.leases, "{route}: lease set changed");
+        assert_eq!(
+            later.reservation, first.reservation,
+            "{route}: reservation state changed"
+        );
+        assert_eq!(later.result, first.result, "{route}: stored result changed");
+        assert_eq!(later.usage, first.usage, "{route}: usage changed");
+        assert_eq!(
+            later.totals, first.totals,
+            "{route}: totals counted a second terminal"
+        );
+    }
+
+    fn finish_kinds(events: &[FinishEvent], run: &str) -> Vec<&'static str> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                FinishEvent::Published(record) if record.run == run => Some("published"),
+                FinishEvent::SettlementConsumed(record) if record.run == run => {
+                    Some("settlement-consumed")
+                }
+                FinishEvent::Ack(record, Ok(())) if record.run == run => Some("ack-ok"),
+                FinishEvent::Ack(record, Err(_)) if record.run == run => Some("ack-failed"),
+                FinishEvent::AckRetry(record, _) if record.run == run => Some("ack-retry"),
+                FinishEvent::AckRetryReturned(record, _) if record.run == run => {
+                    Some("ack-retry-returned")
+                }
+                FinishEvent::CoordinatorReturn(record, _) if record.run == run => {
+                    Some("coordinator-return")
+                }
+                FinishEvent::Forgot(forgot, _) if forgot == run => Some("forgot"),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn same_attempt_peer_first_equal_local_offer_collapses_without_a_second_effect() {
+        same_attempt_scenario(CollapseOrder::PeerFirst, Offer::Equal).await;
+    }
+
+    #[tokio::test]
+    async fn same_attempt_peer_first_different_local_offer_collapses_without_a_second_effect() {
+        same_attempt_scenario(CollapseOrder::PeerFirst, Offer::Different).await;
+    }
+
+    #[tokio::test]
+    async fn same_attempt_local_first_equal_peer_close_is_refused_without_a_second_effect() {
+        same_attempt_scenario(CollapseOrder::LocalFirst, Offer::Equal).await;
+    }
+
+    #[tokio::test]
+    async fn same_attempt_local_first_different_peer_close_is_refused_without_a_second_effect() {
+        same_attempt_scenario(CollapseOrder::LocalFirst, Offer::Different).await;
+    }
+
+    /// Negative control for the collapse check itself: a transcript with a second effective
+    /// outcome in any one field must fail the same assertions the real schedules use, and the
+    /// unchanged transcript must pass them.
+    #[tokio::test]
+    async fn same_attempt_collapse_check_rejects_every_second_effect_it_names() {
+        let fixture = BoundFixture::new();
+        let (owner, _writer) = fixture
+            .build_with_elapsed(
+                None,
+                b2_elapsed(Arc::new(std::sync::atomic::AtomicU64::new(1))),
+            )
+            .await;
+        seed_bound_children(owner.storage.as_ref()).await;
+        let first = attempt_footprint(owner.storage.as_ref(), "run_absent", ORIGINAL_TASK).await;
+        assert_collapsed(&first, &first.clone(), "unchanged control");
+        let task = first.task.clone().expect("seeded task");
+        let mut doctored = Vec::new();
+        let mut second_run = first.clone();
+        second_run.run = Some(Record {
+            entity: Entity::Run(Box::new(orch_core::test_support::make_run())),
+            revision: orch_core::store::Revision::ONE,
+            position: 1,
+        });
+        doctored.push(("run", second_run));
+        let mut second_task = first.clone();
+        second_task.task = Some(Record {
+            revision: task.revision.next().unwrap(),
+            ..task
+        });
+        doctored.push(("task", second_task));
+        let other_lease = Lease {
+            task: ORIGINAL_TASK.into(),
+            agent: "other".into(),
+            run: "other-run".into(),
+            lineage: "lineage".into(),
+            epoch: 9,
+            expires_at: 0,
+        };
+        let mut second_lease = first.clone();
+        second_lease.leases.push(other_lease.clone());
+        doctored.push(("lease", second_lease));
+        let mut second_reservation = first.clone();
+        second_reservation.reservation = Some(PeerReservationRecord {
+            reservation: PeerReservation {
+                lease: other_lease,
+                session: 1,
+                controller_id: "controller".into(),
+                alias: ALIAS.into(),
+                execution_key: "other-run".into(),
+            },
+            state: PeerReservationState::Closed,
+        });
+        doctored.push(("reservation", second_reservation));
+        let mut second_result = first.clone();
+        second_result.result = Some(RunResult {
+            summary: "second".into(),
+        });
+        doctored.push(("result", second_result));
+        let mut second_total = first.clone();
+        second_total.totals.runs += 1;
+        doctored.push(("totals", second_total));
+        let mut second_usage = first.clone();
+        second_usage.usage = Some(orch_core::RunUsage {
+            model: Some("second".into()),
+            ..Default::default()
+        });
+        doctored.push(("usage", second_usage));
+        for (field, transcript) in doctored {
+            let rejected = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                assert_collapsed(&first, &transcript, "doctored")
+            }));
+            assert!(
+                rejected.is_err(),
+                "a second effective {field} was not rejected by the collapse check"
+            );
+        }
+        fixture.close(owner).await;
+    }
+
+    async fn same_attempt_scenario(order: CollapseOrder, offer: Offer) {
+        let fixture = BoundFixture::new();
+        let canary = fixture.root.path().join("peer-owner-canary");
+        std::fs::write(&canary, b"peer owner retained").unwrap();
+        let directory =
+            regressions::BoundPeerDirectory::publish(fixture.root.path(), ALIAS, WORKER, AGENT)
+                .await;
+        let clock = Arc::new(std::sync::atomic::AtomicU64::new(1_000));
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        *fixture.probe.observe.lock().unwrap() = Some(Box::new({
+            let events = events.clone();
+            move |runtime| {
+                *runtime.finish.finish_observer.lock().unwrap() = Some(Box::new(move |event| {
+                    events.lock().unwrap().push(event);
+                }));
+            }
+        }));
+        let (owner, _writer) = fixture.build_with_elapsed(None, b2_elapsed(clock)).await;
+        seed_bound_children(owner.storage.as_ref()).await;
+        let transport = install_transport(&owner, directory.peer_id().await).await;
+        let scenario = AssertUnwindSafe(same_attempt(
+            &fixture, &owner, &transport, &events, order, offer,
+        ))
+        .catch_unwind();
+        let result = tokio::time::timeout(HANG_GUARD, scenario).await;
+        transport.attach_release.add_permits(1);
+        owner.peer.shutdown().await;
+        std::fs::write(fixture.root.path().join("competitor.exit"), []).unwrap();
+        owner.lifecycle.shutdown().await;
+        let remaining_transport = Arc::downgrade(&transport);
+        assert_eq!(
+            Arc::strong_count(&transport),
+            1,
+            "only the fixture still owns transport after the joined drain"
+        );
+        drop(transport);
+        assert!(
+            remaining_transport.upgrade().is_none(),
+            "peer transport retained past its joined shutdown"
+        );
+        directory.close().await;
+        assert_eq!(std::fs::read(&canary).unwrap(), b"peer owner retained");
+        fixture.close(owner).await;
+        if let Err(panic) = result.expect("same-attempt watchdog") {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    async fn same_attempt(
+        fixture: &BoundFixture,
+        owner: &crate::container::assembly::Inactive,
+        transport: &Transport,
+        events: &Arc<std::sync::Mutex<Vec<FinishEvent>>>,
+        order: CollapseOrder,
+        offer: Offer,
+    ) {
+        let remote = Request {
+            task: ORIGINAL_TASK.into(),
+            agent: format!("{AGENT}@{ALIAS}"),
+            key: "same-attempt-collapse".into(),
+            explicit: false,
+        };
+        let Dispatched::Submitted {
+            task, run, epoch, ..
+        } = owner.outbound.dispatch(remote.clone()).await.unwrap()
+        else {
+            panic!("expected the original submission");
+        };
+        let storage = owner.storage.as_ref();
+        let view = storage.read(caller()).await.unwrap();
+        let reservation = view
+            .read_peer_reservation(ALIAS, &run)
+            .await
+            .unwrap()
+            .unwrap()
+            .reservation;
+        drop(view);
+        assert_eq!(reservation.lease.epoch, epoch);
+        assert!(matches!(
+            owner
+                .peer
+                .bind(reservation.clone())
+                .unwrap()
+                .wait()
+                .await
+                .unwrap()
+                .as_ref(),
+            Ok(Phase::Bound)
+        ));
+        let before = attempt_footprint(storage, &run, &task).await;
+        let before_revision = before.run.as_ref().unwrap().revision;
+        assert!(matches!(
+            before.run.as_ref().map(|row| &row.entity),
+            Some(Entity::Run(row)) if row.status == RunStatus::Preparing && row.finished_at.is_none()
+        ));
+        assert_eq!(
+            before.leases.as_slice(),
+            std::slice::from_ref(&reservation.lease)
+        );
+        assert_eq!(before.totals.runs, 0);
+
+        // The peer route: a confirmed terminal outcome behind one held terminal Attach. The local
+        // route: one finish record for the identical (run, task, agent, lineage, epoch).
+        let finished_at = "2026-01-01T00:00:00.000Z";
+        let mut hint = bound_finish_record(&reservation.lease);
+        hint.outcome.finished_at = finished_at.into();
+        hint.result = Some("unconfirmed hint".into());
+        // The peer route stamps its terminal outcome from the settle policy clock, not from the
+        // hint's own timestamp, so that clock is what an equal local record must carry.
+        let peer_finished_at = orch_core::clock::iso_from_epoch_ms(hint.policy.now_ms);
+        let confirmed = RemoteOutcome::Succeeded {
+            summary: "confirmed peer result".into(),
+            files_changed: vec![],
+            branch: None,
+            review_results: None,
+            tokens: None,
+        };
+        let (remote_outcome, mut local) = match (order, offer) {
+            (CollapseOrder::PeerFirst, Offer::Equal)
+            | (CollapseOrder::LocalFirst, Offer::Equal) => {
+                let mut local = bound_finish_record(&reservation.lease);
+                local.result = Some("confirmed peer result".into());
+                (confirmed, local)
+            }
+            (CollapseOrder::PeerFirst, Offer::Different) => {
+                let mut local = bound_finish_record(&reservation.lease);
+                local.outcome.status = RunStatus::Failed;
+                local.outcome.error = Some("local late failure".into());
+                local.result = Some("local different result".into());
+                (confirmed, local)
+            }
+            (CollapseOrder::LocalFirst, Offer::Different) => {
+                let mut local = bound_finish_record(&reservation.lease);
+                local.result = Some("local result".into());
+                (
+                    RemoteOutcome::Cancelled {
+                        reason: "confirmed synthetic cancellation".into(),
+                    },
+                    local,
+                )
+            }
+        };
+        local.outcome.finished_at = peer_finished_at.clone();
+        local.policy.attempt = 1;
+        // The transport confirms exactly this outcome, and the same production projection that
+        // the peer close applies yields the run outcome and result it will make durable.
+        *transport.terminal_outcome.lock().unwrap() = Some(remote_outcome.clone());
+        let (peer_run, peer_result) = remote_outcome.finish_fields(peer_finished_at.clone());
+        let peer_summary = peer_result.map(|result| result.summary);
+        match offer {
+            Offer::Equal => {
+                assert_eq!(
+                    local.outcome, peer_run,
+                    "an equal offer carries the projected peer run outcome"
+                );
+                assert_eq!(
+                    local.result, peer_summary,
+                    "an equal offer carries the projected peer result"
+                );
+            }
+            Offer::Different => {
+                assert_ne!(
+                    local.outcome.status, peer_run.status,
+                    "a conflicting offer differs in terminal status"
+                );
+                assert_ne!(
+                    local.result, peer_summary,
+                    "a conflicting offer differs in result"
+                );
+            }
+        }
+        transport
+            .events
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .send(RemoteRunEvent::terminal_hint(finished_at.into()))
+            .unwrap();
+        assert!(
+            owner
+                .peer
+                .next(ALIAS, &run)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_terminal_hint()
+        );
+        let config = OrchestratorConfig::default();
+        let peer_close = || async {
+            transport.attach_release.add_permits(1);
+            owner
+                .peer
+                .settle(reservation.clone(), hint.clone(), &config.scheduling)
+                .unwrap()
+                .wait()
+                .await
+                .unwrap()
+        };
+        let local_offer = |record: FinishRecord| {
+            at_bound_runtime(&owner.lifecycle, &fixture.probe, move |runtime, result| {
+                Box::pin(async move {
+                    let _ = result.send(runtime.finish.submit(record).await);
+                })
+            })
+        };
+        let transcript = || {
+            (
+                transport.submitted.lock().unwrap().len(),
+                transport.terminal_queries.lock().unwrap().len(),
+                transport.acknowledgements.lock().unwrap().len(),
+                finish_kinds(&events.lock().unwrap(), &run),
+            )
+        };
+        assert_eq!(transcript(), (1, 0, 0, vec![]));
+
+        match order {
+            CollapseOrder::PeerFirst => {
+                // A crossed original binding is refused before any close or acknowledgement,
+                // and nothing durable moves; the exact binding then closes once.
+                transport.crossed.store(true, Ordering::SeqCst);
+                let crossed = owner
+                    .peer
+                    .settle(reservation.clone(), hint.clone(), &config.scheduling)
+                    .unwrap()
+                    .wait()
+                    .await
+                    .unwrap();
+                assert!(
+                    matches!(crossed.as_ref(), Err(PeerError::Association)),
+                    "{crossed:?}"
+                );
+                transport.crossed.store(false, Ordering::SeqCst);
+                assert_collapsed(
+                    &before,
+                    &attempt_footprint(storage, &run, &task).await,
+                    "crossed association before the close",
+                );
+                assert_eq!(transcript(), (1, 0, 0, vec![]));
+                let closed = peer_close().await;
+                assert!(matches!(closed.as_ref(), Ok(Phase::Settled)), "{closed:?}");
+                let first = attempt_footprint(storage, &run, &task).await;
+                assert!(matches!(
+                    first.run.as_ref().map(|row| (&row.entity, row.revision)),
+                    Some((Entity::Run(row), revision))
+                        if row.status == RunStatus::Succeeded
+                            && row.finished_at.as_deref() == Some(peer_finished_at.as_str())
+                            && revision == before_revision.next().unwrap()
+                ));
+                assert!(first.leases.is_empty());
+                assert!(matches!(
+                    &first.reservation,
+                    Some(row) if row.state == PeerReservationState::Closed
+                        && row.reservation == reservation
+                ));
+                assert_eq!(first.totals.runs, 1);
+                assert_eq!(first.totals.tasks_completed, 1);
+                assert_eq!(
+                    first.result,
+                    Some(RunResult {
+                        summary: "confirmed peer result".into()
+                    })
+                );
+                assert_eq!(transcript(), (1, 1, 1, vec![]));
+
+                // Storage-level late offer: the shared writer applies nothing for the closed run.
+                super::super::super::finish::assert_b2_late_retry(storage, caller(), local.clone())
+                    .await;
+                assert_collapsed(
+                    &first,
+                    &attempt_footprint(storage, &run, &task).await,
+                    "late local writer offer",
+                );
+                assert_eq!(transcript(), (1, 1, 1, vec![]));
+
+                // Owner-level offer: the owner maps the no-effect writer answer to Committed for
+                // an equal AND a different record; it has no equal/different mapping of its own.
+                // Nothing durable moves and the peer transport sees nothing. The owner's own
+                // published, settlement and acknowledgement events for its record are the only
+                // additional deliveries.
+                let disposition = local_offer(local.clone()).await;
+                assert_eq!(
+                    disposition,
+                    Ok(Disposition::Committed),
+                    "local owner mapping of a late {offer:?} offer"
+                );
+                assert_collapsed(
+                    &first,
+                    &attempt_footprint(storage, &run, &task).await,
+                    "late local owner offer",
+                );
+                assert_eq!(
+                    transcript(),
+                    (1, 1, 1, vec!["published", "settlement-consumed", "ack-ok"])
+                );
+                let again = local_offer(local.clone()).await;
+                assert_eq!(again, Ok(Disposition::Committed));
+                // An explicit re-submission is a new owner submission: it is delivered to its
+                // submitter again, with no durable effect and no peer-side traffic.
+                assert_eq!(
+                    transcript(),
+                    (
+                        1,
+                        1,
+                        1,
+                        vec![
+                            "published",
+                            "settlement-consumed",
+                            "ack-ok",
+                            "published",
+                            "settlement-consumed",
+                            "ack-ok"
+                        ]
+                    )
+                );
+                assert_collapsed(
+                    &first,
+                    &attempt_footprint(storage, &run, &task).await,
+                    "repeated local owner offer",
+                );
+
+                // Replays: the exact correlated peer close is acknowledged again, without a
+                // second durable effect; the same request key replays the one original run.
+                let replay = peer_close().await;
+                assert!(
+                    matches!(replay.as_ref(), Ok(Phase::AlreadyClosed)),
+                    "{replay:?}"
+                );
+                assert_collapsed(
+                    &first,
+                    &attempt_footprint(storage, &run, &task).await,
+                    "correlated peer replay",
+                );
+                let (submitted, queries, acknowledged, _) = transcript();
+                assert_eq!((submitted, queries, acknowledged), (1, 1, 2));
+            }
+            CollapseOrder::LocalFirst => {
+                let disposition = local_offer(local.clone()).await;
+                assert_eq!(disposition, Ok(Disposition::Committed));
+                let first = attempt_footprint(storage, &run, &task).await;
+                assert!(matches!(
+                    first.run.as_ref().map(|row| (&row.entity, row.revision)),
+                    Some((Entity::Run(row), revision))
+                        if row.status == RunStatus::Succeeded
+                            && row.finished_at.as_deref() == Some(peer_finished_at.as_str())
+                            && revision == before_revision.next().unwrap()
+                ));
+                assert!(first.leases.is_empty());
+                assert_eq!(first.totals.runs, 1);
+                assert_eq!(first.totals.tasks_completed, 1);
+                assert_eq!(
+                    first.result.as_ref().map(|result| result.summary.as_str()),
+                    local.result.as_deref()
+                );
+                // The reservation row is untouched: the peer route never ran.
+                assert!(matches!(
+                    &first.reservation,
+                    Some(row) if row.state == PeerReservationState::Bound
+                        && row.reservation == reservation
+                ));
+                assert_eq!(
+                    transcript(),
+                    (1, 0, 0, vec!["published", "settlement-consumed", "ack-ok"])
+                );
+
+                // The peer close reads its confirmed terminal Attach and is refused by the
+                // writer before any closure, acknowledgement or second terminal.
+                let refused = peer_close().await;
+                assert!(
+                    matches!(
+                        refused.as_ref(),
+                        Err(PeerError::Store(StoreError::StaleEpoch))
+                    ),
+                    "{refused:?}"
+                );
+                assert_collapsed(
+                    &first,
+                    &attempt_footprint(storage, &run, &task).await,
+                    "peer close after the local outcome",
+                );
+                let repeated = peer_close().await;
+                assert!(
+                    matches!(
+                        repeated.as_ref(),
+                        Err(PeerError::Store(StoreError::StaleEpoch))
+                    ),
+                    "{repeated:?}"
+                );
+                assert_collapsed(
+                    &first,
+                    &attempt_footprint(storage, &run, &task).await,
+                    "repeated peer close after the local outcome",
+                );
+                let (submitted, queries, acknowledged, kinds) = transcript();
+                assert_eq!((submitted, acknowledged), (1, 0));
+                assert_eq!(queries, 2);
+                assert_eq!(kinds, ["published", "settlement-consumed", "ack-ok"]);
+
+                // The local record, resubmitted after the refused peer closes, returns Committed
+                // and every durable row stays as the first outcome made it. The owner events of
+                // this resubmission are not asserted here (see the #818 residual).
+                let replay = local_offer(local.clone()).await;
+                assert_eq!(replay, Ok(Disposition::Committed));
+                assert_collapsed(
+                    &first,
+                    &attempt_footprint(storage, &run, &task).await,
+                    "local replay after the refused peer close",
+                );
+            }
+        }
+        // Both orders: the one request key still names the one original run and sends nothing.
+        assert_eq!(
+            owner.outbound.dispatch(remote).await.unwrap(),
+            Dispatched::Replay(Some(run.clone()))
+        );
+        assert_eq!(transport.submitted.lock().unwrap().len(), 1);
+        assert_eq!(
+            transport.cancellations.lock().unwrap().len(),
+            0,
+            "no cancellation reached the peer"
+        );
+        let after = attempt_footprint(storage, &run, &task).await;
+        assert_eq!(
+            after.run.as_ref().map(|row| row.revision),
+            Some(before_revision.next().unwrap()),
+            "exactly one terminal revision for the identical attempt"
+        );
+        eprintln!(
+            "same-attempt {order:?} {offer:?}: one terminal revision for {run}; second route left no durable effect, peer acknowledgements {}",
+            transport.acknowledgements.lock().unwrap().len()
+        );
+    }
 }
 
 type ChildFootprint = (Record, Record);
@@ -6664,4 +7301,2570 @@ async fn prepare_joined_child_worktree(storage: &dyn Storage) {
         }))?;
         Ok(())
     }).await.unwrap();
+}
+
+#[cfg(test)]
+mod file_native {
+    use super::{BlobHash, Lane, StorageExt, caller};
+    use orch_core::store::intents::Intent;
+    use orch_core::store::request_keys::{KeyCheck, RequestScope};
+    use orch_infra::storage::v2::{DiskRestart, FileStorage};
+    use serde::Deserialize;
+    use std::collections::BTreeSet;
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Path;
+    use tokio::io::AsyncReadExt;
+
+    const START_OP: &str = "run.start";
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct Document {
+        sha256: BlobHash,
+        inode: u64,
+        parsed: serde_json::Value,
+    }
+
+    // Use one opened file for the bytes and inode so the witness describes
+    // the same publication even if a later write replaces the pathname.
+    async fn document(root: &Path) -> Option<Document> {
+        let path = root.join("p-70/state.json");
+        let mut file = match tokio::fs::File::open(&path).await {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(error) => panic!("open file reference document {}: {error}", path.display()),
+        };
+        let inode = file.metadata().await.unwrap().ino();
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).await.unwrap();
+        Some(Document {
+            sha256: BlobHash::of(&bytes),
+            inode,
+            parsed: serde_json::from_slice(&bytes).unwrap(),
+        })
+    }
+
+    #[derive(Debug, Deserialize, PartialEq, Eq)]
+    struct KeyRow {
+        identity: String,
+        run: String,
+        epoch: u64,
+        key: String,
+        op: String,
+        req_sha256: String,
+        result: Option<String>,
+    }
+
+    struct ExpectedKey {
+        scope: RequestScope,
+        sha256: String,
+        changed_sha256: String,
+        result: String,
+        now_ms: i64,
+    }
+
+    impl ExpectedKey {
+        fn row(&self) -> KeyRow {
+            KeyRow {
+                identity: self.scope.identity().into(),
+                run: self.scope.run().into(),
+                epoch: self.scope.epoch(),
+                key: self.scope.key().into(),
+                op: START_OP.into(),
+                req_sha256: self.sha256.clone(),
+                result: Some(self.result.clone()),
+            }
+        }
+    }
+
+    // Check the complete raw key set before probing known scopes. A typed
+    // lookup cannot detect a row under an unexpected scope.
+    async fn assert_exact_keys(root: &Path, before: &Document, expected: &[ExpectedKey]) {
+        let rows = before
+            .parsed
+            .pointer("/request_keys/rows")
+            .expect("the document must contain the request-key rows");
+        let actual: Vec<KeyRow> = serde_json::from_value(rows.clone()).unwrap();
+        let expected_rows: Vec<_> = expected.iter().map(ExpectedKey::row).collect();
+        assert_eq!(
+            actual, expected_rows,
+            "exact durable request-key projection"
+        );
+        for key in expected {
+            for (hash, expected) in [
+                (&key.sha256, KeyCheck::Replay(key.result.clone())),
+                (&key.changed_sha256, KeyCheck::Mismatch),
+            ] {
+                let scope = key.scope.clone();
+                let hash = hash.clone();
+                let now_ms = key.now_ms;
+                let actual = FileStorage::new(root)
+                    .transaction(caller(), Lane::Entities, move |unit| {
+                        unit.check_request_key(&scope, START_OP, &hash, now_ms)
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(actual, expected);
+            }
+        }
+        assert_eq!(document(root).await.as_ref(), Some(before));
+    }
+
+    fn assert_restart_append(
+        before: &DiskRestart,
+        after: &DiskRestart,
+        before_doc: &Document,
+        after_doc: &Document,
+        lineage: &str,
+    ) {
+        let prior = before.head.expect("the first session was published");
+        assert_eq!(after.head, Some(prior + 1));
+        assert_eq!(before.head, Some(1));
+        let (new, history) = after
+            .history
+            .split_last()
+            .expect("the second session exists");
+        assert_eq!(history, before.history.as_slice());
+        assert_eq!(new.sequence, prior + 1);
+        assert_eq!(new.previous, Some(prior));
+        assert_eq!(new.lineage, lineage);
+        for session in &after.history {
+            assert_eq!(session.identity.len(), 32);
+            assert!(
+                session
+                    .identity
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            );
+        }
+        assert!(!history.iter().any(|prior| prior.identity == new.identity));
+        assert_eq!(after.bindings, before.bindings);
+
+        let mut before_fields = before_doc.parsed.as_object().unwrap().clone();
+        let mut after_fields = after_doc.parsed.as_object().unwrap().clone();
+        assert_eq!(
+            before_fields.remove("restart").unwrap(),
+            serde_json::to_value(before).unwrap()
+        );
+        assert_eq!(
+            after_fields.remove("restart").unwrap(),
+            serde_json::to_value(after).unwrap()
+        );
+        assert_eq!(
+            before_fields, after_fields,
+            "restart changed the project outside its session state"
+        );
+    }
+
+    use super::*;
+    use crate::container::assembly::{
+        ElapsedSeam, FileInactive, Inactive, TestSeam, build_file_native, build_with_seam,
+    };
+    use crate::container::held_launch::HoldGate;
+    use crate::orchestrator::lifecycle_v2::assembly::{Lifecycle, Request, typed};
+    use crate::orchestrator::lifecycle_v2::finish::owner::FinishEvent;
+    use orch_infra::data_dir::{DataDir, Holder, LockKind};
+    use std::path::PathBuf;
+
+    #[derive(Clone, Copy)]
+    enum Store {
+        File,
+        #[allow(dead_code, reason = "the signed N-WS1 fixture selects this branch")]
+        Sqlite,
+    }
+
+    struct NativeFixture {
+        root: tempfile::TempDir,
+        holder: Holder,
+    }
+
+    impl NativeFixture {
+        fn new() -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let mut root = tempfile::Builder::new()
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir()
+                .unwrap();
+            if std::env::var_os("L4_KEEP_FIXTURE").is_some() {
+                root.disable_cleanup(true);
+                eprintln!("L4 control fixture {}", root.path().display());
+            }
+            let path = root.path();
+            std::fs::create_dir(path.join(".orchestry")).unwrap();
+            std::fs::write(
+                path.join(".orchestry/config.yml"),
+                "scheduling:\n  max_concurrent_agents: 2\n",
+            )
+            .unwrap();
+            std::fs::write(path.join("bash"), b"#!/bin/sh\nexec /bin/sh -c \"$2\"\n").unwrap();
+            std::fs::set_permissions(path.join("bash"), std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+            let prebuilt = std::env::current_exe()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .join("orch");
+            std::fs::copy(prebuilt, path.join("held-image")).unwrap();
+            std::fs::set_permissions(
+                path.join("held-image"),
+                std::fs::Permissions::from_mode(0o700),
+            )
+            .unwrap();
+            for args in [
+                &["init", "-b", "main"][..],
+                &[
+                    "-c",
+                    "user.name=Synthetic",
+                    "-c",
+                    "user.email=synthetic@example.invalid",
+                    "commit",
+                    "--allow-empty",
+                    "-m",
+                    "base",
+                ][..],
+            ] {
+                let result = std::process::Command::new("/usr/bin/git")
+                    .args(args)
+                    .current_dir(path)
+                    .env_clear()
+                    .env("HOME", path)
+                    .env("PATH", "/usr/bin:/bin")
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("LANG", "C.UTF-8")
+                    .env("LC_ALL", "C.UTF-8")
+                    .output()
+                    .unwrap();
+                assert!(
+                    result.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&result.stderr)
+                );
+            }
+            Self {
+                root,
+                holder: Holder {
+                    kind: LockKind::Daemon,
+                    pid: std::process::id(),
+                    started_at: "fixture".into(),
+                    binary_version: "test".into(),
+                    executable: "/synthetic".into(),
+                },
+            }
+        }
+
+        fn data(&self) -> PathBuf {
+            self.root.path().join("data")
+        }
+
+        fn file_root(&self) -> PathBuf {
+            self.data().join("file-native")
+        }
+
+        fn acquire(&self) -> Arc<DataDir> {
+            Arc::new(
+                DataDir::acquire(&self.data(), &self.holder)
+                    .expect("exclusive fixture DataDir custody"),
+            )
+        }
+
+        async fn build(
+            &self,
+            store: Store,
+            data: Arc<DataDir>,
+            probe: Arc<BoundProbe>,
+            gate: Option<Arc<HoldGate>>,
+        ) -> Built {
+            let root = self.root.path();
+            let environment = orch_infra::process::EnvSnapshot {
+                base: vec![
+                    ("HOME".into(), root.as_os_str().into()),
+                    (
+                        "PATH".into(),
+                        std::env::join_paths([root, Path::new("/usr/bin")]).unwrap(),
+                    ),
+                    ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+                    ("LANG".into(), "C.UTF-8".into()),
+                    ("LC_ALL".into(), "C.UTF-8".into()),
+                ],
+                forced: vec![],
+            };
+            let seams = crate::container::EngineSeams {
+                clock: Arc::new(FixedClock::new()),
+                ids: Arc::new(SeqIdGenerator::new()),
+                global_config_path: Some(root.join("global.yml")),
+                claude_prompt_directory: Some(root.join("claude-prompts")),
+            };
+            let image = root.join("held-image");
+            BOUND_TEST
+                .scope(probe, async {
+                    match store {
+                        Store::File => Built::File(
+                            build_file_native(
+                                root.into(),
+                                data,
+                                caller(),
+                                image,
+                                environment,
+                                seams,
+                                ElapsedSeam::default(),
+                                gate,
+                            )
+                            .await
+                            .unwrap(),
+                        ),
+                        Store::Sqlite => Built::Sqlite(Box::new(
+                            build_with_seam(
+                                root.into(),
+                                data,
+                                caller(),
+                                image,
+                                environment,
+                                seams,
+                                ElapsedSeam::default(),
+                                TestSeam { gate, faults: None },
+                            )
+                            .await
+                            .unwrap(),
+                        )),
+                    }
+                })
+                .await
+        }
+
+        async fn start(
+            &self,
+            store: Store,
+            data: Arc<DataDir>,
+            probe: Arc<BoundProbe>,
+            gate: Option<Arc<HoldGate>>,
+        ) -> FileInactive {
+            let pre = document(&self.file_root()).await.map(|doc| doc.sha256);
+            let database = data.database_path();
+            let built = self.build(store, data, probe, gate).await;
+            assert!(
+                !database.exists(),
+                "unexpected SQLite database in file-native fixture"
+            );
+            let post = document(&self.file_root()).await;
+            assert!(
+                post.as_ref()
+                    .is_some_and(|doc| Some(&doc.sha256) != pre.as_ref()),
+                "build_file_native did not publish its restart session to the expected root"
+            );
+            let post = post.unwrap();
+            assert_eq!(
+                post.parsed
+                    .pointer("/restart/head")
+                    .and_then(serde_json::Value::as_i64),
+                Some(1)
+            );
+            built.file()
+        }
+    }
+
+    enum Built {
+        File(FileInactive),
+        Sqlite(Box<Inactive>),
+    }
+
+    impl Built {
+        fn file(self) -> FileInactive {
+            match self {
+                Self::File(file) => file,
+                Self::Sqlite(sqlite) => {
+                    drop(sqlite);
+                    unreachable!("the wrong-store guard comes before file extraction")
+                }
+            }
+        }
+    }
+
+    struct Snapshot {
+        view: Box<dyn ReadSnapshot>,
+        restart: DiskRestart,
+        raw: Document,
+        spool: BTreeMap<String, (usize, BlobHash)>,
+        file_blobs: BTreeMap<PathBuf, BlobHash>,
+        data_blobs: BTreeMap<PathBuf, BlobHash>,
+        referenced: BTreeSet<String>,
+    }
+
+    async fn blob_inventory(root: &Path) -> BTreeMap<PathBuf, BlobHash> {
+        let mut pending = vec![root.to_owned()];
+        let mut files = BTreeMap::new();
+        while let Some(path) = pending.pop() {
+            let mut dir = match tokio::fs::read_dir(&path).await {
+                Ok(dir) => dir,
+                Err(error) if path == root && error.kind() == std::io::ErrorKind::NotFound => {
+                    continue;
+                }
+                Err(error) => panic!("read blob directory {}: {error}", path.display()),
+            };
+            while let Some(entry) = dir.next_entry().await.unwrap() {
+                let path = entry.path();
+                let kind = entry.file_type().await.unwrap();
+                if kind.is_dir() {
+                    pending.push(path);
+                } else {
+                    assert!(kind.is_file());
+                    let hash = BlobHash::of(&tokio::fs::read(&path).await.unwrap());
+                    files.insert(path.strip_prefix(root).unwrap().to_owned(), hash);
+                }
+            }
+        }
+        files
+    }
+
+    fn document_references(raw: &Document) -> BTreeSet<String> {
+        // File-backed text records carry the object references beside the
+        // rendered row. Retry text stores chunk references separately.
+        fn hashes(value: &serde_json::Value, references: &mut BTreeSet<String>) {
+            match value {
+                serde_json::Value::Object(fields) => {
+                    if let Some(chunks) = fields.get("chunks").and_then(serde_json::Value::as_array)
+                    {
+                        references
+                            .extend(chunks.iter().map(|hash| hash.as_str().unwrap().to_owned()));
+                    } else if let Some(sha256) =
+                        fields.get("sha256").and_then(serde_json::Value::as_str)
+                    {
+                        references.insert(sha256.into());
+                    }
+                    for item in fields.values() {
+                        hashes(item, references);
+                    }
+                }
+                serde_json::Value::Array(items) => {
+                    for item in items {
+                        hashes(item, references);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut references = BTreeSet::new();
+        for record in raw.parsed["records"].as_array().unwrap() {
+            hashes(&record["texts"], &mut references);
+        }
+        hashes(&raw.parsed["retries"], &mut references);
+        references
+    }
+
+    async fn snapshot(fixture: &NativeFixture) -> Snapshot {
+        let root = fixture.file_root();
+        let fresh = FileStorage::new(&root);
+        let view = fresh.read(caller()).await.unwrap();
+        let restart = fresh.restart_readback(caller()).await.unwrap();
+        let raw = document(&root).await.unwrap();
+        assert_eq!(
+            raw.parsed.get("restart"),
+            Some(&serde_json::to_value(&restart).unwrap())
+        );
+        for suffix in ["", "-wal", "-shm"] {
+            assert!(!fixture.data().join(format!("orch.db{suffix}")).exists());
+        }
+        let mut spool = BTreeMap::new();
+        let mut entries = tokio::fs::read_dir(fixture.data().join("spool/finish"))
+            .await
+            .unwrap();
+        while let Some(entry) = entries.next_entry().await.unwrap() {
+            let bytes = tokio::fs::read(entry.path()).await.unwrap();
+            let prior = spool.insert(
+                entry.file_name().into_string().unwrap(),
+                (bytes.len(), BlobHash::of(&bytes)),
+            );
+            assert!(prior.is_none());
+        }
+        let file_blobs = blob_inventory(&root.join("p-70/blobs")).await;
+        let data_blobs = blob_inventory(&fixture.data().join("blobs")).await;
+        let referenced = document_references(&raw);
+        for hash in &referenced {
+            assert!(
+                file_blobs
+                    .values()
+                    .any(|actual| actual.to_string() == *hash),
+                "document refers to an absent checked file blob: {hash}"
+            );
+        }
+        Snapshot {
+            view,
+            restart,
+            raw,
+            spool,
+            file_blobs,
+            data_blobs,
+            referenced,
+        }
+    }
+
+    fn copy_request(request: &Request) -> Request {
+        Request {
+            task: request.task.clone(),
+            agent: request.agent.clone(),
+            key: request.key.clone(),
+            explicit: request.explicit,
+        }
+    }
+
+    async fn replay(lifecycle: &Lifecycle, probe: &BoundProbe, request: &Request, run: &str) {
+        let dispatch = Dispatch {
+            task: request.task.clone(),
+            agent: request.agent.clone(),
+            key: request.key.clone(),
+            explicit: request.explicit,
+        };
+        let receipt = at_bound_runtime(lifecycle, probe, |rt, send| {
+            Box::pin(async move {
+                send.send(rt.dispatch(dispatch).await.unwrap().wait().await.unwrap())
+                    .unwrap();
+            })
+        })
+        .await;
+        assert!(matches!(receipt.as_ref(), Ok(Outcome::Replay(Some(id))) if id == run));
+        let mut changed = copy_request(request);
+        changed.explicit = !changed.explicit;
+        let Err(error) = lifecycle.dispatch(changed).await else {
+            panic!("changed start body was admitted under the exact key");
+        };
+        assert_eq!(
+            error.typed(),
+            typed::Failure::Start(typed::Start::RequestKeyConflict)
+        );
+    }
+
+    async fn restart(
+        fixture: &NativeFixture,
+        owner: FileInactive,
+        keys: &[ExpectedKey],
+        requests: &[Request],
+        tasks: &[(&str, &str, &Path, bool)],
+    ) {
+        use orch_core::store::intents::IntentPayload;
+
+        eprintln!(
+            "pre-shutdown file refs={}",
+            Arc::strong_count(&owner.storage)
+        );
+        owner.shutdown().await.unwrap();
+        let data = fixture.acquire();
+        let before = snapshot(fixture).await;
+        assert_exact_keys(&fixture.file_root(), &before.raw, keys).await;
+        let probe = Arc::new(BoundProbe::default());
+        let built = fixture
+            .build(Store::File, data, probe.clone(), None)
+            .await
+            .file();
+        let after = snapshot(fixture).await;
+        let lineage = match tokio::fs::read_to_string(fixture.file_root().join("lineage")).await {
+            Ok(lineage) => lineage,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => "file-lineage-1".into(),
+            Err(error) => panic!("fixture lineage: {error}"),
+        };
+        assert_restart_append(
+            &before.restart,
+            &after.restart,
+            &before.raw,
+            &after.raw,
+            &lineage,
+        );
+        assert_ne!(before.raw.inode, after.raw.inode);
+        assert_exact_keys(&fixture.file_root(), &after.raw, keys).await;
+        assert!(before.view.read_leases().await.unwrap().is_empty());
+        assert!(after.view.read_leases().await.unwrap().is_empty());
+        assert_eq!(before.spool, after.spool);
+        assert_eq!(before.file_blobs, after.file_blobs);
+        assert_eq!(before.data_blobs, after.data_blobs);
+        assert_eq!(before.referenced, after.referenced);
+        assert!(after.spool.keys().all(|name| name == "unrelated.keep"));
+        let runs: Vec<_> = tasks
+            .iter()
+            .map(|(run, _, _, _)| (*run).to_owned())
+            .collect();
+        let (remaining, tickets) = at_bound_runtime(&built.lifecycle, &probe, move |rt, send| {
+            Box::pin(async move {
+                let remaining = rt.continuations.restart_remaining.load(Ordering::Acquire);
+                let mut tickets = Vec::new();
+                for run in runs {
+                    tickets.push(rt.finish.workspace_intent(&run).await);
+                }
+                send.send((remaining, tickets)).unwrap();
+            })
+        })
+        .await;
+        assert_eq!(remaining, 0);
+        assert!(tickets.into_iter().all(|ticket| ticket.is_none()));
+        let open = after.view.read_pending_intents(0, 64).await.unwrap();
+        assert_eq!(open, before.view.read_pending_intents(0, 64).await.unwrap());
+        let expected_open: Vec<_> = tasks
+            .iter()
+            .filter(|(_, task, _, _)| *task == "tsk_join_e2")
+            .collect();
+        assert_eq!(open.len(), expected_open.len());
+        for (intent, (_, task, _, _)) in open.iter().zip(expected_open) {
+            assert_eq!(
+                intent.payload,
+                IntentPayload::WorkspaceRemove {
+                    task: (*task).into()
+                }
+            );
+            assert_raw_intent(&after.raw, intent);
+        }
+        for (_, _, worktree, present) in tasks {
+            assert_eq!(worktree.is_dir(), *present);
+        }
+        eprintln!(
+            "restart history {}→{}; preserved {} keys and {} open intents",
+            before.restart.head.unwrap(),
+            after.restart.head.unwrap(),
+            keys.len(),
+            open.len()
+        );
+        for (request, key) in requests.iter().zip(keys) {
+            let prior = snapshot(fixture).await;
+            replay(&built.lifecycle, &probe, request, &key.result).await;
+            assert_eq!(snapshot(fixture).await.raw, prior.raw);
+        }
+        built.shutdown().await.unwrap();
+        let _reacquired = fixture.acquire();
+    }
+
+    struct PausePersist {
+        inner: Arc<dyn FinishSpool>,
+        published: std::sync::OnceLock<FinishRecord>,
+        ready: tokio::sync::Notify,
+        release: tokio::sync::Semaphore,
+    }
+
+    #[async_trait::async_trait]
+    impl FinishSpool for PausePersist {
+        async fn persist(&self, finish: FinishRecord) -> spool_port::Result<()> {
+            self.inner.persist(finish.clone()).await?;
+            assert!(
+                self.published.set(finish).is_ok(),
+                "duplicate B3 submission"
+            );
+            self.ready.notify_one();
+            self.release.acquire().await.unwrap().forget();
+            Ok(())
+        }
+
+        async fn select(&self) -> spool_port::Result<spool_port::Selection> {
+            self.inner.select().await
+        }
+
+        async fn traverse(
+            &self,
+            cursor: &spool_port::FinishTraversal,
+        ) -> spool_port::Result<spool_port::TraversalStep> {
+            self.inner.traverse(cursor).await
+        }
+
+        async fn select_exact(
+            &self,
+            finish: FinishRecord,
+        ) -> spool_port::Result<Option<Arc<dyn spool_port::SelectedFinish>>> {
+            self.inner.select_exact(finish).await
+        }
+    }
+
+    async fn c0(store_kind: Store, explicit: bool, preapproved: bool) {
+        let fixture = NativeFixture::new();
+        let data = fixture.acquire();
+        let root = fixture.root.path();
+        let store = FileStorage::new(fixture.file_root());
+        store.transaction(caller(), Lane::Entities, move |unit| {
+            let mut task = orch_core::test_support::make_task();
+            task.id = ORIGINAL_TASK.into();
+            task.status = TaskStatus::Todo;
+            task.assignee = None;
+            task.attempts = 0;
+            task.workspace_mode = Some(orch_domain::WorkspaceMode::Worktree);
+            unit.create(Entity::Task(Box::new(task)))?;
+            let mut agent = orch_core::test_support::make_agent();
+            agent.id = child_request(ORIGINAL_TASK).agent;
+            agent.status = orch_domain::AgentStatus::Idle;
+            agent.current_task = None;
+            agent.adapter = "shell".into();
+            agent.config.approval_policy = Some(ApprovalPolicy::Auto);
+            agent.config.command = Some(r#"
+printf body > child-output
+/usr/bin/git add child-output
+/usr/bin/git -c user.name=Synthetic -c user.email=synthetic@example.invalid commit -m child >/dev/null || exit 71
+printf '%s\n' "$$" >> "$HOME/child.starts"
+printf ready > "$HOME/child.ready"
+for attempt in $(/usr/bin/seq 1 15000); do
+    if [ -f "$HOME/child.exit" ]; then
+        printf 'joined output\n'
+        exit 0
+    fi
+    /bin/sleep 0.04
+done
+exit 72"#.into());
+            unit.create(Entity::Agent(Box::new(agent)))?;
+            unit.create(Entity::Config(orch_core::store::ConfigEntry {
+                key: "preapproval".into(),
+                value: preapproved.to_string(),
+            }))?;
+            Ok(())
+        }).await.unwrap();
+        let probe = Arc::new(BoundProbe::default());
+        let (hold, mut spawned) = HoldGate::new();
+        let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        *probe.observe.lock().unwrap() = Some(Box::new({
+            let observed = observed.clone();
+            move |rt| {
+                *rt.finish.finish_observer.lock().unwrap() =
+                    Some(Box::new(move |event| observed.lock().unwrap().push(event)));
+            }
+        }));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (spool_send, spool) = oneshot::channel();
+        *probe.install.lock().unwrap() = Some(Box::new({
+            let calls = calls.clone();
+            let observed = observed.clone();
+            move |deps, spool| {
+                deps.workspace = Arc::new(FileWorkspace {
+                    inner: deps.workspace.clone(),
+                    cleanup: CleanupWatch::Finished {
+                        calls,
+                        events: observed,
+                    },
+                });
+                let wrapper = Arc::new(PausePersist {
+                    inner: spool,
+                    published: Default::default(),
+                    ready: Default::default(),
+                    release: tokio::sync::Semaphore::new(0),
+                });
+                assert!(spool_send.send(wrapper.clone()).is_ok());
+                wrapper
+            }
+        }));
+        let child = observe_child(&probe, ORIGINAL_TASK);
+        let owner = fixture
+            .start(store_kind, data, probe.clone(), Some(hold))
+            .await;
+        let spool = spool.await.unwrap();
+        let mut request = child_request(ORIGINAL_TASK);
+        request.explicit = explicit;
+        let digest = |explicit| {
+            request_hash(&Dispatch {
+                task: request.task.clone(),
+                agent: request.agent.clone(),
+                key: request.key.clone(),
+                explicit,
+            })
+            .unwrap()
+        };
+
+        let before = snapshot(&fixture).await;
+        assert!(before.view.read_leases().await.unwrap().is_empty());
+        assert!(before.restart.bindings.is_empty());
+        let job = owner
+            .lifecycle
+            .dispatch(copy_request(&request))
+            .await
+            .unwrap();
+        let ack = spawned.recv().await.unwrap();
+        let identity = ack.identity.clone();
+        let prepared = snapshot(&fixture).await;
+        let lease = prepared
+            .view
+            .read_lease(ORIGINAL_TASK)
+            .await
+            .unwrap()
+            .unwrap();
+        let row = prepared
+            .view
+            .get(EntityKind::Run, &lease.run)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(row.entity, Entity::Run(run) if run.status == RunStatus::Preparing));
+        assert!(!prepared.restart.bindings.contains_key(ORIGINAL_TASK));
+        assert!(!root.join("child.starts").exists());
+        ack.proceed();
+        let (bound_lease, proof) = child.proof.await.unwrap();
+        assert_eq!(bound_lease, lease);
+        assert_eq!(proof.unwrap().identity(), &identity);
+        marker(root, "child.ready", b"ready").await;
+        let running = snapshot(&fixture).await;
+        let binding = running
+            .restart
+            .bindings
+            .get(ORIGINAL_TASK)
+            .unwrap()
+            .binding();
+        assert_eq!(binding.lease, lease);
+        assert_eq!(binding.session, 1);
+        assert_eq!(
+            binding.evidence,
+            orch_infra::clock::observe_local_process(identity.pid).unwrap()
+        );
+        let ExecutionIdentity::Local {
+            boot_id,
+            pid,
+            start_ticks,
+        } = &binding.evidence
+        else {
+            panic!("the native binding must identify the held original");
+        };
+        assert_eq!(*pid, identity.pid);
+        assert_eq!(
+            format!("linux:{boot_id}:{start_ticks}"),
+            identity.start.as_str()
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("child.starts")).unwrap(),
+            format!("{}\n", identity.pid)
+        );
+        let row = running
+            .view
+            .get(EntityKind::Run, &lease.run)
+            .await
+            .unwrap()
+            .unwrap();
+        let Entity::Run(run) = &row.entity else {
+            unreachable!()
+        };
+        assert_eq!(run.status, RunStatus::Running);
+        assert_eq!(run.pid, Some(identity.pid));
+        assert_eq!(run.process_start.as_deref(), Some(identity.start.as_str()));
+        let workspace = PathBuf::from(&run.workspace_path);
+        assert!(workspace.is_dir());
+        let key = ExpectedKey {
+            scope: RequestScope::of(&caller(), &request.key).unwrap(),
+            sha256: digest(explicit),
+            changed_sha256: digest(!explicit),
+            result: lease.run.clone(),
+            now_ms: FixedClock::new().now_ms(),
+        };
+        if explicit && preapproved {
+            assert_exact_keys(
+                &fixture.file_root(),
+                &running.raw,
+                std::slice::from_ref(&key),
+            )
+            .await;
+            replay(&owner.lifecycle, &probe, &request, &lease.run).await;
+            let held = snapshot(&fixture).await;
+            assert_eq!(held.view.read_leases().await.unwrap(), vec![lease.clone()]);
+            assert_eq!(
+                held.view.get(EntityKind::Run, &lease.run).await.unwrap(),
+                Some(row)
+            );
+            assert_eq!(held.view.read_totals().await.unwrap().runs, 0);
+            assert_eq!(held.raw, running.raw);
+            assert!(observed.lock().unwrap().is_empty());
+        }
+        tokio::fs::write(root.join("child.exit"), b"0\n")
+            .await
+            .unwrap();
+        spool.ready.notified().await;
+        let b3 = snapshot(&fixture).await;
+        let stored = spool.published.get().unwrap();
+        assert_eq!(stored.run, lease.run);
+        let stored = stored.clone();
+        let name = finish_file_name(&stored.project, &stored.run);
+        let (length, sha) = &b3.spool[&name];
+        let encoded = tokio::fs::read(fixture.data().join("spool/finish").join(&name))
+            .await
+            .unwrap();
+        assert_eq!(encoded.len(), *length);
+        assert_eq!(BlobHash::of(&encoded), *sha);
+        let envelope: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
+        let checksum = envelope["checksum"]
+            .as_str()
+            .expect("checked envelope digest");
+        assert_eq!(checksum.len(), 64);
+        eprintln!("checked FinishRecord checksum={checksum}");
+        let selection = spool.select_exact(stored.clone()).await.unwrap().unwrap();
+        assert_eq!(
+            selection.record(),
+            &spool_port::StoredFinish::V2(Box::new(stored.clone()))
+        );
+        drop(selection);
+        assert_eq!(b3.view.read_totals().await.unwrap().runs, 0);
+        assert!(observed.lock().unwrap().is_empty());
+        eprintln!("L-SPOOL held persisted B3 envelope bytes={length} sha256={sha}");
+        spool.release.add_permits(1);
+        let result = job.wait().await.unwrap();
+        drop(spool);
+        assert!(!result.failed() && !result.blocked());
+        assert_eq!(owner.lifecycle.drain().await.completed(), 1);
+        let terminal = snapshot(&fixture).await;
+        let row = terminal
+            .view
+            .get(EntityKind::Task, ORIGINAL_TASK)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(row.entity, Entity::Task(task) if task.status == if preapproved { TaskStatus::Done } else { TaskStatus::Review })
+        );
+        assert_eq!(
+            terminal.view.read_run_result(&lease.run).await.unwrap(),
+            None
+        );
+        assert!(
+            terminal
+                .raw
+                .parsed
+                .get("finish_results")
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .is_empty()
+        );
+        let intents = terminal
+            .raw
+            .parsed
+            .pointer("/intents/rows")
+            .unwrap()
+            .as_object()
+            .unwrap();
+        let removals: Vec<_> = intents.iter().filter(|(_, row)| {
+            let payload = serde_json::from_value::<orch_core::store::intents::IntentPayload>(row["payload"].clone()).unwrap();
+            matches!(payload, orch_core::store::intents::IntentPayload::WorkspaceRemove { task } if task == ORIGINAL_TASK)
+        }).collect();
+        assert_eq!(removals.len(), usize::from(preapproved));
+        for (id, row) in removals {
+            let intent = terminal
+                .view
+                .read_intent(id.parse().unwrap())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(intent.done_at.is_some());
+            assert_eq!(row["done_at"].as_i64(), intent.done_at);
+        }
+        let record = terminal
+            .view
+            .get(EntityKind::Run, &lease.run)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(record.entity, Entity::Run(run) if run.status == RunStatus::Succeeded));
+        assert_eq!(terminal.view.read_totals().await.unwrap().runs, 1);
+        assert!(terminal.view.read_leases().await.unwrap().is_empty());
+        assert!(terminal.spool.is_empty());
+        assert_eq!(
+            workspace.is_dir(),
+            !preapproved,
+            "C0 did not retire the checked worktree at quiescence"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), usize::from(preapproved));
+        {
+            let events = observed.lock().unwrap();
+            // CoordinatorReturn names the input to submit_collected. That
+            // input precedes collector drainage into the persisted record.
+            let mut submitted = stored.clone();
+            submitted.last_event_number = None;
+            let tail = match events.as_slice() {
+                [
+                    FinishEvent::Published(published),
+                    FinishEvent::SettlementConsumed(delivered),
+                    FinishEvent::Ack(acknowledged, Ok(())),
+                    FinishEvent::CoordinatorReturn(returned, Ok(Disposition::Committed)),
+                    tail @ ..,
+                ] if [published, delivered, acknowledged]
+                    .iter()
+                    .all(|record| *record == &stored)
+                    && returned == &submitted =>
+                {
+                    tail
+                }
+                other => panic!("C0 B3/B7/B11/return order: {other:?}"),
+            };
+            if preapproved {
+                assert!(matches!(tail, [FinishEvent::Forgot(id, _)] if id == &lease.run));
+            } else {
+                assert!(tail.is_empty());
+            }
+        }
+        replay(&owner.lifecycle, &probe, &request, &lease.run).await;
+        assert_eq!(snapshot(&fixture).await.raw, terminal.raw);
+        restart(
+            &fixture,
+            owner,
+            &[key],
+            &[request],
+            &[(&lease.run, ORIGINAL_TASK, &workspace, !preapproved)],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn file_native_c0_automatic_retires_the_checked_worktree() {
+        const STORE: Store = Store::File;
+        tokio::time::timeout(HANG_GUARD, c0(STORE, false, true))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn file_native_c0_explicit_replays_the_original_start_receipt() {
+        const STORE: Store = Store::File;
+        tokio::time::timeout(HANG_GUARD, c0(STORE, true, true))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn file_native_c0_manual_review_keeps_the_checked_worktree() {
+        const STORE: Store = Store::File;
+        tokio::time::timeout(HANG_GUARD, c0(STORE, true, false))
+            .await
+            .unwrap();
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum CutPoint {
+        None,
+        Finish,
+        Abort,
+        Completion,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum EvidencePass {
+        Refused,
+        Answered(bool),
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum PortEvent {
+        WriteReturned(bool),
+        EvidencePass(usize, EvidencePass),
+    }
+
+    struct CutTarget {
+        lease: Lease,
+        run: Record,
+        task: Record,
+        record: FinishRecord,
+        point: CutPoint,
+        refusals: usize,
+    }
+
+    struct CutGate {
+        target: std::sync::OnceLock<CutTarget>,
+        executes: AtomicUsize,
+        completions: AtomicUsize,
+        returned_flag: AtomicBool,
+        returned: tokio::sync::Notify,
+        entered: tokio::sync::Notify,
+        pass_done: tokio::sync::Notify,
+        pass_checked: tokio::sync::Semaphore,
+        finish_captures: std::sync::Mutex<Vec<(usize, BlobHash)>>,
+        completion_entered: tokio::sync::Notify,
+        completion_checked: tokio::sync::Notify,
+        completion_admissions: AtomicUsize,
+        release: tokio::sync::Semaphore,
+        grants: AtomicUsize,
+        events: std::sync::Mutex<Vec<PortEvent>>,
+        admissions: std::sync::Mutex<Vec<(&'static str, Lane, Caller)>>,
+    }
+
+    impl CutGate {
+        fn new() -> Self {
+            Self {
+                target: Default::default(),
+                executes: Default::default(),
+                completions: Default::default(),
+                returned_flag: Default::default(),
+                returned: Default::default(),
+                entered: Default::default(),
+                pass_done: Default::default(),
+                pass_checked: tokio::sync::Semaphore::new(0),
+                finish_captures: Default::default(),
+                completion_entered: Default::default(),
+                completion_checked: Default::default(),
+                completion_admissions: Default::default(),
+                release: tokio::sync::Semaphore::new(0),
+                grants: Default::default(),
+                events: Default::default(),
+                admissions: Default::default(),
+            }
+        }
+
+        fn admitted(&self, method: &'static str, lane: Lane, who: &Caller) {
+            if self.target.get().is_some() {
+                self.admissions
+                    .lock()
+                    .unwrap()
+                    .push((method, lane, who.clone()));
+            }
+        }
+
+        fn grant(&self) {
+            self.grants.fetch_add(1, Ordering::SeqCst);
+            self.release.add_permits(1);
+        }
+    }
+
+    struct FileCut {
+        inner: Arc<dyn Storage>,
+        root: PathBuf,
+        selected: Arc<std::sync::Mutex<Option<Arc<CutGate>>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Storage for FileCut {
+        async fn read(&self, who: Caller) -> orch_core::store::Result<Box<dyn ReadSnapshot>> {
+            self.inner.read(who).await
+        }
+
+        async fn write(
+            &self,
+            who: Caller,
+            lane: Lane,
+            work: WriteWork,
+        ) -> orch_core::store::Result<()> {
+            if let Some(gate) = self.selected.lock().unwrap().as_ref() {
+                gate.admitted("write (including transaction)", lane, &who);
+            }
+            self.inner.write(who, lane, work).await
+        }
+
+        async fn write_daemon_owned(
+            &self,
+            who: Caller,
+            lane: Lane,
+            work: WriteWork,
+            evidence: Arc<dyn CommitEvidence>,
+        ) -> orch_core::store::Result<()> {
+            use orch_core::store::intents::IntentPayload;
+
+            let selected_gate = self.selected.lock().unwrap().clone();
+            let Some(selected_gate) = selected_gate else {
+                return self
+                    .inner
+                    .write_daemon_owned(who, lane, work, evidence)
+                    .await;
+            };
+            selected_gate.admitted("write_daemon_owned", lane, &who);
+            if let Some(target) = selected_gate
+                .target
+                .get()
+                .filter(|target| target.point == CutPoint::Abort)
+            {
+                let path = self
+                    .root
+                    .with_file_name("spool")
+                    .join("finish")
+                    .join(finish_file_name(&target.record.project, &target.record.run));
+                match tokio::fs::read(path).await {
+                    Ok(bytes) => selected_gate
+                        .finish_captures
+                        .lock()
+                        .unwrap()
+                        .push((bytes.len(), BlobHash::of(&bytes))),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => panic!("read selected checked finish: {error}"),
+                }
+            }
+            if selected_gate
+                .target
+                .get()
+                .is_some_and(|target| target.point == CutPoint::Completion)
+                && selected_gate.executes.load(Ordering::SeqCst) == 1
+            {
+                assert_eq!(
+                    selected_gate
+                        .completion_admissions
+                        .fetch_add(1, Ordering::SeqCst),
+                    0,
+                    "no second B9 admission"
+                );
+                selected_gate.completion_entered.notify_one();
+                selected_gate.completion_checked.notified().await;
+            }
+            let gate = selected_gate.clone();
+            let selected = Arc::new(AtomicBool::new(false));
+            let found = selected.clone();
+            let result = self.inner.write_daemon_owned(who.clone(), lane, Box::new(move |unit| {
+                let Some(target) = gate.target.get() else { return work(unit); };
+                let lease = &target.lease;
+                if unit.get_lease(&lease.task)?.as_ref() == Some(lease) {
+                    assert_eq!(unit.get(EntityKind::Run, &lease.run)?.as_ref(), Some(&target.run));
+                    assert_eq!(unit.get(EntityKind::Task, &lease.task)?.as_ref(), Some(&target.task));
+                    let matching = |intent: &orch_core::store::intents::Intent| {
+                        matches!(&intent.payload, IntentPayload::WorkspaceRemove { task } if task == &lease.task)
+                    };
+                    assert!(!unit.list_pending_intents(0, 64)?.iter().any(matching));
+                    let attempt = gate.executes.fetch_add(1, Ordering::SeqCst);
+                    work(unit)?;
+                    assert!(unit.get_lease(&lease.task)?.is_none());
+                    assert!(matches!(unit.get(EntityKind::Run, &lease.run)?,
+                        Some(Record { entity: Entity::Run(row), revision, .. })
+                            if row.status == target.record.outcome.status
+                            && row.agent_id == lease.agent
+                            && row.task_id == lease.task
+                            && revision == target.run.revision.next().unwrap()));
+                    assert!(matches!(unit.get(EntityKind::Task, &lease.task)?,
+                        Some(Record { entity: Entity::Task(row), revision, .. })
+                            if row.status == TaskStatus::Done
+                            && revision == target.task.revision.next().unwrap()));
+                    let staged: Vec<_> = unit.list_pending_intents(0, 64)?.into_iter().filter(matching).collect();
+                    let [intent] = staged.as_slice() else { panic!("one exact WorkspaceRemove intent must be staged") };
+                    assert_eq!(intent.created_at, target.record.policy.now_ms);
+                    assert_eq!(intent.done_at, None);
+                    if attempt == 0 && matches!(target.point, CutPoint::Finish | CutPoint::Abort) {
+                        found.store(true, Ordering::Release);
+                        if target.point == CutPoint::Abort {
+                            return Err(StoreError::Backend(orch_core::Error::other("scripted file abort before publication")));
+                        }
+                    }
+                    return Ok(());
+                }
+                let before = unit.list_pending_intents(0, 64)?.into_iter().find(|intent|
+                    matches!(&intent.payload, IntentPayload::WorkspaceRemove { task } if task == &lease.task));
+                work(unit)?;
+                if let Some(mut intent) = before {
+                    intent.done_at = Some(FixedClock::new().now_ms());
+                    assert_eq!(unit.get_intent(intent.id)?.as_ref(), Some(&intent));
+                    let attempt = gate.completions.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(attempt, 0, "no second B9 admission");
+                    found.store(target.point == CutPoint::Completion, Ordering::Release);
+                }
+                Ok(())
+            }), evidence.clone()).await;
+            if !selected.load(Ordering::Acquire) {
+                return result;
+            }
+            let gate = &selected_gate;
+            gate.events
+                .lock()
+                .unwrap()
+                .push(PortEvent::WriteReturned(result.is_ok()));
+            gate.entered.notify_one();
+            let target = gate.target.get().unwrap();
+            let refusals = target.refusals;
+            for index in 0..=refusals {
+                gate.release.acquire().await.unwrap().forget();
+                let view = FileStorage::new(&self.root).read(who.clone()).await?;
+                let answer = evidence.committed(view.as_ref()).await;
+                let answer = if index < refusals {
+                    assert!(
+                        answer.is_ok(),
+                        "L-PORT simulated refusal only replaces a real answer"
+                    );
+                    Err(StoreError::Backend(orch_core::Error::other(
+                        "L-PORT simulated refusal",
+                    )))
+                } else {
+                    answer
+                };
+                let event = match answer {
+                    Err(StoreError::Backend(_)) if index < refusals => EvidencePass::Refused,
+                    Err(error) => return Err(error),
+                    Ok(committed) => {
+                        assert_eq!(
+                            committed,
+                            result.is_ok(),
+                            "L-PORT real evidence disagrees with the original write"
+                        );
+                        EvidencePass::Answered(committed)
+                    }
+                };
+                eprintln!("L-PORT simulated evidence pass {}: {event:?}", index + 1);
+                gate.events
+                    .lock()
+                    .unwrap()
+                    .push(PortEvent::EvidencePass(index + 1, event));
+                gate.pass_done.notify_one();
+                if refusals != 0 || target.point == CutPoint::Abort {
+                    gate.pass_checked.acquire().await.unwrap().forget();
+                }
+            }
+            gate.returned_flag.store(true, Ordering::Release);
+            gate.returned.notify_one();
+            result
+        }
+    }
+
+    struct FinishTrace {
+        events: std::sync::Mutex<Vec<FinishEvent>>,
+        b7: tokio::sync::Notify,
+    }
+
+    impl FinishTrace {
+        fn new() -> Self {
+            Self {
+                events: Default::default(),
+                b7: Default::default(),
+            }
+        }
+
+        fn record(&self, event: FinishEvent) {
+            let b7 = matches!(event, FinishEvent::SettlementConsumed(_));
+            self.events.lock().unwrap().push(event);
+            if b7 {
+                self.b7.notify_one();
+            }
+        }
+    }
+
+    async fn staged(store: Store, point: CutPoint) {
+        let fixture = Arc::new(NativeFixture::new());
+        let data = fixture.acquire();
+        let probe = Arc::new(BoundProbe::default());
+        let gate = Arc::new(CutGate::new());
+        let cleanup = Arc::new(E7Gate::new());
+        let trace = Arc::new(FinishTrace::new());
+        *probe.install.lock().unwrap() = Some(Box::new({
+            let gate = gate.clone();
+            let cleanup = cleanup.clone();
+            let file_root = fixture.file_root();
+            move |deps, spool| {
+                deps.storage = Arc::new(FileCut {
+                    inner: deps.storage.clone(),
+                    root: file_root,
+                    selected: Arc::new(std::sync::Mutex::new(Some(gate))),
+                });
+                deps.workspace = Arc::new(E7Workspace {
+                    inner: deps.workspace.clone(),
+                    gate: cleanup,
+                });
+                spool
+            }
+        }));
+        *probe.observe.lock().unwrap() = Some(Box::new({
+            let trace = trace.clone();
+            move |rt| {
+                *rt.finish.finish_observer.lock().unwrap() =
+                    Some(Box::new(move |event| trace.record(event)))
+            }
+        }));
+        let owner = fixture.start(store, data, probe.clone(), None).await;
+        let workspace = at_bound_runtime(&owner.lifecycle, &probe, {
+            let fixture = fixture.clone();
+            move |runtime, send| {
+                Box::pin(async move {
+                    let path =
+                        staged_vector(runtime, &fixture, &gate, &cleanup, &trace, point).await;
+                    send.send(path).unwrap();
+                })
+            }
+        })
+        .await;
+        restart(
+            &fixture,
+            owner,
+            &[],
+            &[],
+            &[("run_join_cut", "tsk_join_cut", &workspace, false)],
+        )
+        .await;
+    }
+
+    fn assert_raw_intent(raw: &Document, intent: &orch_core::store::intents::Intent) {
+        assert_eq!(
+            raw.parsed["intents"]["rows"][intent.id.to_string()],
+            serde_json::json!({ "payload": intent.payload, "created_at": intent.created_at, "done_at": intent.done_at })
+        );
+    }
+
+    fn assert_retry_digest(gate: &CutGate) {
+        let captures = gate.finish_captures.lock().unwrap();
+        let [first, second] = captures.as_slice() else {
+            panic!("expected two effects from the same checked finish: {captures:?}");
+        };
+        assert_eq!(first, second, "retry changed the checked finish digest");
+        eprintln!(
+            "first and retried checked finish bytes={} sha256={}",
+            first.0, first.1
+        );
+    }
+
+    async fn staged_vector(
+        runtime: &Runtime,
+        fixture: &NativeFixture,
+        gate: &CutGate,
+        cleanup: &E7Gate,
+        trace: &FinishTrace,
+        point: CutPoint,
+    ) -> PathBuf {
+        let StagedWorkspaceFinish {
+            record,
+            lease,
+            run,
+            task,
+            path,
+            branch,
+        } = stage_workspace_finish(
+            &runtime.deps,
+            "run_join_cut",
+            "tsk_join_cut",
+            "agt_join_cut",
+        )
+        .await;
+        assert!(
+            cleanup
+                .selection
+                .set(E7Finish {
+                    record: record.clone(),
+                    lease: lease.clone(),
+                    run: run.clone(),
+                    task: task.clone(),
+                    authority: None,
+                })
+                .is_ok()
+        );
+        assert!(
+            gate.target
+                .set(CutTarget {
+                    lease: lease.clone(),
+                    run,
+                    task,
+                    record: record.clone(),
+                    point,
+                    refusals: 0,
+                })
+                .is_ok()
+        );
+        let before = snapshot(fixture).await;
+        assert!(path.is_dir());
+        assert_eq!(
+            before.view.read_lease(&lease.task).await.unwrap(),
+            Some(lease.clone())
+        );
+        let settlement = settle_completed(
+            &runtime.deps,
+            &runtime.finish,
+            &runtime.continuations.disposals,
+            lease.clone(),
+            Ok(super::super::super::completion::Effects {
+                branch,
+                approved: true,
+                remove: true,
+            }),
+            record.clone(),
+            Collector::default(),
+        );
+        let checks = async {
+            if point == CutPoint::Completion {
+                cleanup.cleanup_entered.notified().await;
+                assert!(path.is_dir());
+                let intent = runtime.finish.workspace_intent(&lease.run).await.unwrap();
+                assert!(intent.done_at.is_none());
+                assert!(runtime.continuations.disposals.holds(&lease, &intent));
+                cleanup.cleanup_release.add_permits(1);
+                gate.completion_entered.notified().await;
+                let before_b9 = snapshot(fixture).await;
+                assert!(!path.is_dir());
+                assert_eq!(
+                    before_b9.view.read_intent(intent.id).await.unwrap(),
+                    Some(intent.clone())
+                );
+                assert_raw_intent(&before_b9.raw, &intent);
+                gate.completion_checked.notify_one();
+                gate.entered.notified().await;
+                let held = snapshot(fixture).await;
+                let mut done = intent.clone();
+                done.done_at = Some(runtime.deps.clock.now_ms());
+                assert_raw_intent(&held.raw, &done);
+                assert_eq!(held.view.read_intent(intent.id).await.unwrap(), Some(done));
+                assert_ne!(before_b9.raw.inode, held.raw.inode);
+                assert!(!path.is_dir());
+                assert_eq!(
+                    runtime.finish.workspace_intent(&lease.run).await,
+                    Some(intent.clone())
+                );
+                assert!(
+                    runtime.continuations.disposals.holds(&lease, &intent),
+                    "ticket held"
+                );
+                assert!(
+                    trace
+                        .events
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .all(|event| !matches!(event, FinishEvent::Forgot(_, _)))
+                );
+            } else {
+                #[derive(Debug, PartialEq, Eq)]
+                enum Arrival {
+                    Returned,
+                    B7,
+                    Entered,
+                }
+                let first = tokio::select! {
+                    biased;
+                    _ = gate.returned.notified() => Arrival::Returned,
+                    _ = trace.b7.notified() => Arrival::B7,
+                    _ = gate.entered.notified() => Arrival::Entered,
+                };
+                assert_eq!(
+                    first,
+                    Arrival::Entered,
+                    "FileCut returned or B7 was delivered before an evidence pass"
+                );
+                assert_eq!(gate.grants.load(Ordering::SeqCst), 0);
+                assert_eq!(gate.release.available_permits(), 0);
+                assert!(!gate.returned_flag.load(Ordering::Acquire));
+                assert_eq!(gate.admissions.lock().unwrap().len(), 1);
+                assert_eq!(gate.executes.load(Ordering::SeqCst), 1);
+                assert_eq!(cleanup.cleanup_calls.load(Ordering::SeqCst), 0);
+                assert!(matches!(
+                    trace.events.lock().unwrap().as_slice(),
+                    [FinishEvent::Published(_)]
+                ));
+                let held = snapshot(fixture).await;
+                assert!(path.is_dir());
+                assert_eq!(held.spool.len(), 1);
+                let committed = point == CutPoint::Finish;
+                assert_eq!(
+                    gate.events.lock().unwrap().as_slice(),
+                    [PortEvent::WriteReturned(committed)]
+                );
+                if committed {
+                    assert_ne!(before.raw.inode, held.raw.inode);
+                    assert!(held.view.read_lease(&lease.task).await.unwrap().is_none());
+                    assert_eq!(
+                        held.view.read_run_usage(&lease.run).await.unwrap(),
+                        Some(record.usage.clone())
+                    );
+                } else {
+                    // Capture D2 before granting evidence. Compare that held
+                    // snapshot after the real absence answer, before letting
+                    // FileCut return the error that permits the retry.
+                    gate.grant();
+                    gate.pass_done.notified().await;
+                    assert_eq!(
+                        held.raw, before.raw,
+                        "AA1 changed the held document before absence"
+                    );
+                    assert_eq!(held.referenced, before.referenced);
+                    assert_eq!(held.file_blobs, before.file_blobs);
+                    assert_eq!(held.data_blobs, before.data_blobs);
+                    assert_eq!(
+                        held.view.read_lease(&lease.task).await.unwrap(),
+                        Some(lease.clone())
+                    );
+                    gate.pass_checked.add_permits(1);
+                }
+            }
+            if point != CutPoint::Abort {
+                gate.grant();
+            }
+            gate.returned.notified().await;
+            let expected = EvidencePass::Answered(point != CutPoint::Abort);
+            assert_eq!(
+                gate.events.lock().unwrap().last(),
+                Some(&PortEvent::EvidencePass(1, expected))
+            );
+            if point != CutPoint::Completion {
+                trace.b7.notified().await;
+                assert_eq!(gate.grants.load(Ordering::SeqCst), 1);
+                cleanup.cleanup_entered.notified().await;
+                assert_eq!(
+                    gate.executes.load(Ordering::SeqCst),
+                    if point == CutPoint::Abort { 2 } else { 1 }
+                );
+                cleanup.cleanup_release.add_permits(1);
+            }
+        };
+        tokio::pin!(settlement, checks);
+        let result = tokio::select! {
+            result = &mut settlement => {
+                assert!(matches!(result, Ok(Outcome::Finished(Disposition::Committed))), "{result:?}");
+                checks.await;
+                result
+            }
+            () = &mut checks => settlement.await,
+        };
+        assert!(
+            matches!(result, Ok(Outcome::Finished(Disposition::Committed))),
+            "{result:?}"
+        );
+        let end = snapshot(fixture).await;
+        assert!(end.spool.is_empty());
+        assert!(end.view.read_leases().await.unwrap().is_empty());
+        assert_eq!(
+            end.view.read_run_usage(&lease.run).await.unwrap(),
+            Some(record.usage.clone())
+        );
+        assert!(runtime.finish.workspace_intent(&lease.run).await.is_none());
+        assert_eq!(gate.completions.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            gate.completion_admissions.load(Ordering::SeqCst),
+            usize::from(point == CutPoint::Completion)
+        );
+        assert_eq!(cleanup.cleanup_calls.load(Ordering::SeqCst), 1);
+        if point == CutPoint::Abort {
+            assert_retry_digest(gate);
+        }
+        assert!(!path.is_dir());
+        assert!(matches!(trace.events.lock().unwrap().as_slice(), [
+            FinishEvent::Published(published),
+            FinishEvent::SettlementConsumed(delivered),
+            FinishEvent::Ack(ack, Ok(())),
+            FinishEvent::CoordinatorReturn(returned, Ok(Disposition::Committed)),
+            FinishEvent::Forgot(run, _),
+        ] if [published, delivered, ack, returned].iter().all(|r| *r == &record) && run == &record.run));
+        path.clone()
+    }
+
+    #[tokio::test]
+    async fn file_native_ac1_holds_the_published_finish_at_b6() {
+        const STORE: Store = Store::File;
+        tokio::time::timeout(HANG_GUARD, staged(STORE, CutPoint::Finish))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn file_native_aa1_resubmits_after_absent_publication() {
+        const STORE: Store = Store::File;
+        tokio::time::timeout(HANG_GUARD, staged(STORE, CutPoint::Abort))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn file_native_d3a_retains_ticket_during_completion_readback() {
+        const STORE: Store = Store::File;
+        tokio::time::timeout(HANG_GUARD, staged(STORE, CutPoint::Completion))
+            .await
+            .unwrap();
+    }
+
+    #[derive(Default)]
+    struct FileAck {
+        attempts: std::sync::Mutex<Vec<String>>,
+        removed: std::sync::Mutex<Vec<String>>,
+        traversed: std::sync::Mutex<Vec<String>>,
+        refused: tokio::sync::Notify,
+    }
+
+    struct FileAckSpool {
+        inner: Arc<dyn FinishSpool>,
+        ack: Arc<FileAck>,
+    }
+
+    struct FileAckSelection {
+        inner: Arc<dyn spool_port::SelectedFinish>,
+        ack: Arc<FileAck>,
+    }
+
+    #[async_trait::async_trait]
+    impl spool_port::SelectedFinish for FileAckSelection {
+        fn record(&self) -> &spool_port::StoredFinish {
+            self.inner.record()
+        }
+
+        async fn acknowledge(&self) -> spool_port::Result<()> {
+            let spool_port::StoredFinish::V2(record) = self.record() else {
+                panic!("the fixture only writes checked current finish records");
+            };
+            let attempt = {
+                let mut attempts = self.ack.attempts.lock().unwrap();
+                attempts.push(record.run.clone());
+                attempts.len()
+            };
+            if attempt <= 2 {
+                assert_eq!(record.run, "run_join_e1");
+                if attempt == 2 {
+                    self.ack.refused.notify_one();
+                }
+                return Err(spool_port::SpoolError::Unavailable);
+            }
+            self.inner.acknowledge().await?;
+            self.ack.removed.lock().unwrap().push(record.run.clone());
+            Ok(())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl FinishSpool for FileAckSpool {
+        async fn persist(&self, record: FinishRecord) -> spool_port::Result<()> {
+            self.inner.persist(record).await
+        }
+
+        async fn select(&self) -> spool_port::Result<spool_port::Selection> {
+            self.inner.select().await
+        }
+
+        async fn traverse(
+            &self,
+            cursor: &spool_port::FinishTraversal,
+        ) -> spool_port::Result<spool_port::TraversalStep> {
+            let mut step = self.inner.traverse(cursor).await?;
+            if let Some(Ok(selected)) = &step.entry
+                && let spool_port::StoredFinish::V2(record) = selected.record()
+            {
+                self.ack.traversed.lock().unwrap().push(record.run.clone());
+                step.entry = Some(Ok(Arc::new(FileAckSelection {
+                    inner: selected.clone(),
+                    ack: self.ack.clone(),
+                })));
+            }
+            Ok(step)
+        }
+
+        async fn select_exact(
+            &self,
+            record: FinishRecord,
+        ) -> spool_port::Result<Option<Arc<dyn spool_port::SelectedFinish>>> {
+            Ok(self.inner.select_exact(record).await?.map(|inner| {
+                Arc::new(FileAckSelection {
+                    inner,
+                    ack: self.ack.clone(),
+                }) as Arc<dyn spool_port::SelectedFinish>
+            }))
+        }
+    }
+
+    enum CleanupWatch {
+        Selected(Arc<std::sync::Mutex<Option<Arc<E7Gate>>>>),
+        Finished {
+            calls: Arc<AtomicUsize>,
+            events: Arc<std::sync::Mutex<Vec<FinishEvent>>>,
+        },
+    }
+
+    struct FileWorkspace {
+        inner: Arc<dyn orch_core::workspace::TaskWorkspaceManager>,
+        cleanup: CleanupWatch,
+    }
+
+    #[async_trait::async_trait]
+    impl orch_core::workspace::TaskWorkspaceManager for FileWorkspace {
+        async fn prepare_for_task(
+            &self,
+            task: &Task,
+            agent: &Agent,
+            config: &OrchestratorConfig,
+        ) -> orch_core::Result<orch_core::workspace::LocalWorkspace> {
+            self.inner.prepare_for_task(task, agent, config).await
+        }
+
+        async fn changed_files_for_task(
+            &self,
+            task: &str,
+            branch: &str,
+        ) -> orch_core::Result<Vec<String>> {
+            self.inner.changed_files_for_task(task, branch).await
+        }
+
+        async fn merge_back_for_task(
+            &self,
+            task: &str,
+            branch: &str,
+        ) -> orch_core::Result<orch_core::workspace::MergeResult> {
+            self.inner.merge_back_for_task(task, branch).await
+        }
+
+        async fn cleanup_for_task(
+            &self,
+            task: &str,
+            branch: Option<&str>,
+        ) -> orch_core::Result<()> {
+            match &self.cleanup {
+                CleanupWatch::Selected(selected) => {
+                    let gate = selected.lock().unwrap().as_ref().unwrap().clone();
+                    E7Workspace {
+                        inner: self.inner.clone(),
+                        gate,
+                    }
+                    .cleanup_for_task(task, branch)
+                    .await
+                }
+                CleanupWatch::Finished { calls, events } => {
+                    assert!(
+                        matches!(events.lock().unwrap().last(),
+                        Some(FinishEvent::CoordinatorReturn(record, Ok(Disposition::Committed))) if record.task == task),
+                        "C0 B8 entered before the original successful coordinator return"
+                    );
+                    assert_eq!(calls.fetch_add(1, Ordering::SeqCst), 0);
+                    self.inner.cleanup_for_task(task, branch).await
+                }
+            }
+        }
+    }
+
+    async fn staged_key(
+        runtime: &Runtime,
+        record: &FinishRecord,
+        number: usize,
+    ) -> (Dispatch, ExpectedKey) {
+        let offer = Dispatch {
+            task: record.task.clone(),
+            agent: record.agent.clone(),
+            key: format!("joined-r2-start-{number}"),
+            explicit: false,
+        };
+        let key = ExpectedKey {
+            scope: RequestScope::of(&caller(), &offer.key).unwrap(),
+            sha256: request_hash(&offer).unwrap(),
+            changed_sha256: request_hash(&Dispatch {
+                explicit: true,
+                ..offer.clone()
+            })
+            .unwrap(),
+            result: record.run.clone(),
+            now_ms: runtime.deps.clock.now_ms(),
+        };
+        runtime
+            .deps
+            .storage
+            .transaction(caller(), Lane::Entities, {
+                let scope = key.scope.clone();
+                let hash = key.sha256.clone();
+                let run = key.result.clone();
+                let now = key.now_ms;
+                move |unit| unit.store_request_key(&scope, START_OP, &hash, &run, now)
+            })
+            .await
+            .unwrap();
+        (offer, key)
+    }
+
+    struct R2Row {
+        cut: Arc<std::sync::Mutex<Option<Arc<CutGate>>>>,
+        workspace: Arc<std::sync::Mutex<Option<Arc<E7Gate>>>>,
+        ack: Arc<FileAck>,
+        trace: Arc<FinishTrace>,
+    }
+
+    fn r2_gates(stage: &StagedWorkspaceFinish, number: usize) -> (Arc<CutGate>, Arc<E7Gate>) {
+        let gate = Arc::new(CutGate::new());
+        let point = match number {
+            3 | 7 => CutPoint::Finish,
+            4 => CutPoint::Abort,
+            6 => CutPoint::Completion,
+            _ => CutPoint::None,
+        };
+        let refusals = match number {
+            3 | 4 => 2,
+            7 => 1,
+            _ => 0,
+        };
+        assert!(
+            gate.target
+                .set(CutTarget {
+                    lease: stage.lease.clone(),
+                    run: stage.run.clone(),
+                    task: stage.task.clone(),
+                    record: stage.record.clone(),
+                    point,
+                    refusals,
+                })
+                .is_ok()
+        );
+        let mut workspace = E7Gate::new();
+        workspace.cleanup_refusals = usize::from(number == 5);
+        assert!(
+            workspace
+                .selection
+                .set(E7Finish {
+                    record: stage.record.clone(),
+                    lease: stage.lease.clone(),
+                    run: stage.run.clone(),
+                    task: stage.task.clone(),
+                    authority: None,
+                })
+                .is_ok()
+        );
+        (gate, Arc::new(workspace))
+    }
+
+    async fn r2_canonical_wake(
+        runtime: &Runtime,
+        offer: Dispatch,
+        run: &str,
+        mut arrived: impl FnMut() -> bool,
+    ) {
+        let frozen = tokio::time::Instant::now();
+        let deadline = std::time::Instant::now() + HANG_GUARD;
+        let replay = runtime.dispatch(offer);
+        tokio::pin!(replay);
+        let job = loop {
+            if let std::task::Poll::Ready(job) = futures::poll!(&mut replay) {
+                break job.expect("exact canonical start replay was refused");
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "exact canonical start replay did not return"
+            );
+            tokio::task::yield_now().await;
+        };
+        let receipt = job.wait().await.unwrap();
+        assert!(matches!(receipt.as_ref(), Ok(Outcome::Replay(Some(id))) if id == run));
+        while !arrived() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "canonical replay did not wake the held retirement"
+            );
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(frozen, tokio::time::Instant::now());
+    }
+
+    fn r2_event(text: &str) -> orch_domain::RunEvent {
+        orch_domain::RunEvent {
+            timestamp: "2026-01-01T00:00:00Z".into(),
+            event_type: orch_domain::RunEventType::AgentOutput,
+            data: serde_json::json!({ "text": text }),
+        }
+    }
+
+    async fn seed_r2_collector(runtime: &Runtime, stage: &mut StagedWorkspaceFinish) {
+        let storage = runtime.deps.storage.as_ref();
+        let mut prefix = Collector::default();
+        prefix.push(r2_event("prefix one")).unwrap();
+        prefix.push(r2_event("prefix two")).unwrap();
+        prefix.drain(storage, caller(), &mut stage.record).await;
+        assert_eq!(stage.record.last_event_number, Some(2));
+        for text in ["prefix three", "duplicate must not replace prefix"] {
+            let mut collector = Collector::after(2);
+            collector.push(r2_event(text)).unwrap();
+            collector.drain(storage, caller(), &mut stage.record).await;
+        }
+        let mut tail = Collector::after(3);
+        for index in 1..=300 {
+            tail.push(r2_event(&format!("tail {index}"))).unwrap();
+        }
+        tail.drain(storage, caller(), &mut stage.record).await;
+        assert_eq!(stage.record.last_event_number, Some(303));
+        assert_eq!(stage.record.event_gaps, [(3, 44)]);
+        stage.run = storage
+            .read(caller())
+            .await
+            .unwrap()
+            .get(EntityKind::Run, &stage.record.run)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    async fn assert_r2_collector(view: &dyn ReadSnapshot, run: &str) {
+        use orch_core::store::events::EventGap;
+        let prefix = view.read_events(run, 0, 3).await.unwrap();
+        assert_eq!(prefix.len(), 3);
+        for (index, (row, text)) in prefix
+            .iter()
+            .zip(["prefix one", "prefix two", "prefix three"])
+            .enumerate()
+        {
+            assert_eq!(row.seq, index as u64 + 1);
+            assert_eq!(row.event, r2_event(text));
+        }
+        let tail = view.read_events(run, 3, 300).await.unwrap();
+        assert_eq!(tail.len(), 256);
+        for (row, sequence) in tail.iter().zip(48..=303) {
+            assert_eq!(row.seq, sequence);
+            assert_eq!(row.event, r2_event(&format!("tail {}", sequence - 3)));
+        }
+        assert_eq!(
+            view.read_event_gaps(run).await.unwrap(),
+            [EventGap {
+                after_seq: 3,
+                dropped: 44
+            }]
+        );
+    }
+
+    struct FrozenClock(AtomicBool);
+
+    impl FrozenClock {
+        fn pause() -> Self {
+            tokio::time::pause();
+            Self(AtomicBool::new(true))
+        }
+
+        fn resume(&self) {
+            if self.0.swap(false, Ordering::AcqRel) {
+                tokio::time::resume();
+            }
+        }
+    }
+
+    impl Drop for FrozenClock {
+        fn drop(&mut self) {
+            self.resume();
+        }
+    }
+
+    struct RetainedE2 {
+        run: String,
+        intent: Intent,
+        workspace: PathBuf,
+    }
+
+    impl RetainedE2 {
+        async fn assert_at(&self, runtime: &Runtime, durable: &Snapshot) {
+            assert_eq!(
+                runtime.finish.workspace_intent(&self.run).await.as_ref(),
+                Some(&self.intent),
+                "e7 must retain the exact e2 Owner ticket"
+            );
+            assert_raw_intent(&durable.raw, &self.intent);
+            assert_eq!(
+                durable
+                    .view
+                    .read_intent(self.intent.id)
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                Some(&self.intent)
+            );
+            assert!(self.workspace.is_dir());
+        }
+    }
+
+    struct R2Episode<'a> {
+        number: usize,
+        offer: Option<Dispatch>,
+        retained_e2: Option<&'a RetainedE2>,
+    }
+
+    async fn r2_live(
+        runtime: &Runtime,
+        fixture: &NativeFixture,
+        corpus: &R2Row,
+        stage: &StagedWorkspaceFinish,
+        before: &Snapshot,
+        spool: &FileAckSpool,
+        episode: R2Episode<'_>,
+    ) {
+        let R2Episode {
+            number,
+            offer,
+            retained_e2,
+        } = episode;
+        let e2 = (number == 7).then(|| retained_e2.expect("e2 ticket captured before e7"));
+        let gate = corpus.cut.lock().unwrap().as_ref().unwrap().clone();
+        let workspace = corpus.workspace.lock().unwrap().as_ref().unwrap().clone();
+        let record = &stage.record;
+        let lease = &stage.lease;
+        let frozen = matches!(number, 1 | 5).then(FrozenClock::pause);
+        let guard = runtime.serial.lock().await;
+        assert!(runtime.cancels.lock().unwrap().is_empty());
+        assert!(!runtime.continuations.disposals.pending());
+        let recovery = runtime.recover_startup();
+        tokio::pin!(recovery);
+        let settlement = settle_completed(
+            &runtime.deps,
+            &runtime.finish,
+            &runtime.continuations.disposals,
+            lease.clone(),
+            Ok(super::super::super::completion::Effects {
+                branch: stage.branch.clone(),
+                approved: true,
+                remove: true,
+            }),
+            record.clone(),
+            Collector::default(),
+        );
+        let port_work = async {
+            match number {
+                1 => {
+                    corpus.ack.refused.notified().await;
+                    let held = snapshot(fixture).await;
+                    assert!(stage.path.is_dir());
+                    let ticket = runtime.finish.workspace_intent(&record.run).await.unwrap();
+                    assert_eq!(
+                        held.view.read_intent(ticket.id).await.unwrap(),
+                        Some(ticket.clone())
+                    );
+                    assert!(runtime.continuations.disposals.holds(lease, &ticket));
+                    assert_eq!(gate.executes.load(Ordering::SeqCst), 1);
+                    r2_canonical_wake(runtime, offer.clone().unwrap(), &record.run, || {
+                        workspace.cleanup_calls.load(Ordering::SeqCst) == 1
+                    })
+                    .await;
+                    frozen.as_ref().unwrap().resume();
+                }
+                3 | 4 | 7 => {
+                    gate.entered.notified().await;
+                    if number == 3 || number == 7 {
+                        assert!(futures::poll!(&mut recovery).is_pending());
+                    }
+                    let held = snapshot(fixture).await;
+                    assert!(stage.path.is_dir());
+                    assert!(runtime.finish.holds_unconfirmed_finish(record).await);
+                    let finish_name = finish_file_name(&record.project, &record.run);
+                    if let Some(e2) = e2 {
+                        let selected = spool
+                            .select_exact(record.clone())
+                            .await
+                            .unwrap()
+                            .expect("e7 checked finish entry must remain held at B6");
+                        assert_eq!(
+                            selected.record(),
+                            &spool_port::StoredFinish::V2(Box::new(record.clone()))
+                        );
+                        assert!(
+                            held.spool.contains_key(&finish_name),
+                            "e7 held B6 spool entry"
+                        );
+                        assert!(!corpus.trace.events.lock().unwrap().iter().any(|event|
+                            matches!(event, FinishEvent::SettlementConsumed(body) if body.run == record.run)),
+                            "e7 B7 before affirmative readback");
+                        e2.assert_at(runtime, &held).await;
+                    }
+                    assert_eq!(gate.admissions.lock().unwrap().len(), 1);
+                    assert_eq!(gate.executes.load(Ordering::SeqCst), 1);
+                    assert_eq!(workspace.cleanup_calls.load(Ordering::SeqCst), 0);
+                    if number == 4 {
+                        assert_eq!(held.raw, before.raw);
+                    } else {
+                        assert!(held.view.read_lease(&lease.task).await.unwrap().is_none());
+                        assert_eq!(
+                            held.view.read_run_usage(&lease.run).await.unwrap(),
+                            Some(record.usage.clone())
+                        );
+                    }
+                    if number == 3 {
+                        assert!(!runtime.continuations.disposals.pending());
+                        runtime.continuations.disposals.offer(&record.run);
+                        let tick = FrozenClock::pause();
+                        tokio::time::advance(std::time::Duration::from_millis(101)).await;
+                        assert!(futures::poll!(&mut recovery).is_pending());
+                        drop(tick);
+                        assert_eq!(snapshot(fixture).await.raw, held.raw);
+                        assert!(!runtime.continuations.disposals.pending());
+                        eprintln!("R2 e3 offered B12 for the held run before B6 readback");
+                    }
+                    let refusals = if number == 7 { 1 } else { 2 };
+                    for pass in 1..=refusals + 1 {
+                        if number == 3 {
+                            assert_eq!(
+                                gate.admissions.lock().unwrap().len(),
+                                1,
+                                "GD5 extra terminal writer callback before committed evidence"
+                            );
+                            assert_eq!(gate.executes.load(Ordering::SeqCst), 1);
+                            assert!(futures::poll!(&mut recovery).is_pending());
+                            assert!(!corpus.trace.events.lock().unwrap().iter().any(|event|
+                                matches!(event, FinishEvent::SettlementConsumed(body) if body.run == record.run)));
+                        }
+                        if number == 7 && pass > 1 {
+                            assert_eq!(
+                                snapshot(fixture).await.spool,
+                                held.spool,
+                                "e7 spool changed during B6 refusal"
+                            );
+                            assert!(!corpus.trace.events.lock().unwrap().iter().any(|event|
+                                matches!(event, FinishEvent::SettlementConsumed(body) if body.run == record.run)),
+                                "e7 B7 during B6 refusal");
+                        }
+                        gate.grant();
+                        gate.pass_done.notified().await;
+                        let expected = if pass <= refusals {
+                            EvidencePass::Refused
+                        } else {
+                            EvidencePass::Answered(number != 4)
+                        };
+                        assert_eq!(
+                            gate.events.lock().unwrap().last(),
+                            Some(&PortEvent::EvidencePass(pass, expected)),
+                            "e{number} evidence pass {pass}"
+                        );
+                        if number == 4 && pass <= refusals {
+                            assert_eq!(
+                                gate.admissions.lock().unwrap().len(),
+                                1,
+                                "no resubmit after refusal {pass}"
+                            );
+                            let no_effect = snapshot(fixture).await;
+                            assert_eq!(no_effect.raw, before.raw);
+                            assert_eq!(no_effect.referenced, before.referenced);
+                            assert_eq!(no_effect.file_blobs, before.file_blobs);
+                            assert_eq!(no_effect.data_blobs, before.data_blobs);
+                            assert_eq!(
+                                no_effect.view.read_lease(&lease.task).await.unwrap(),
+                                Some(lease.clone())
+                            );
+                        }
+                        gate.pass_checked.add_permits(1);
+                    }
+                }
+                5 | 6 => {}
+                _ => unreachable!(),
+            }
+            workspace.cleanup_entered.notified().await;
+            let intent = runtime.finish.workspace_intent(&record.run).await.unwrap();
+            assert!(runtime.continuations.disposals.holds(lease, &intent));
+            let held = snapshot(fixture).await;
+            assert!(stage.path.is_dir());
+            assert_eq!(
+                held.view.read_intent(intent.id).await.unwrap(),
+                Some(intent.clone())
+            );
+            assert_eq!(gate.completions.load(Ordering::SeqCst), 0);
+            if number == 5 {
+                workspace.cleanup_release.add_permits(1);
+                while workspace.delivered_cleanup_refusals.load(Ordering::SeqCst) == 0 {
+                    tokio::task::yield_now().await;
+                }
+                assert_eq!(workspace.cleanup_calls.load(Ordering::SeqCst), 1);
+                let admissions = gate.admissions.lock().unwrap().len();
+                r2_canonical_wake(runtime, offer.clone().unwrap(), &record.run, || {
+                    workspace.cleanup_calls.load(Ordering::SeqCst) == 2
+                })
+                .await;
+                assert_eq!(snapshot(fixture).await.raw, held.raw);
+                assert_eq!(
+                    gate.completions.load(Ordering::SeqCst),
+                    0,
+                    "no completion during held replay"
+                );
+                assert_eq!(gate.executes.load(Ordering::SeqCst), 1);
+                assert_eq!(
+                    &gate.admissions.lock().unwrap()[admissions..],
+                    &[("write (including transaction)", Lane::Entities, caller())]
+                );
+                assert!(runtime.continuations.disposals.holds(lease, &intent));
+                frozen.as_ref().unwrap().resume();
+            }
+            if number == 7 {
+                assert!(futures::poll!(&mut recovery).is_pending());
+            }
+            workspace.cleanup_release.add_permits(1);
+            if number == 6 {
+                gate.completion_entered.notified().await;
+                let open = snapshot(fixture).await;
+                assert!(!stage.path.is_dir());
+                assert_raw_intent(&open.raw, &intent);
+                assert_eq!(
+                    open.view.read_intent(intent.id).await.unwrap(),
+                    Some(intent.clone())
+                );
+                gate.completion_checked.notify_one();
+                gate.entered.notified().await;
+                let done = snapshot(fixture).await;
+                let mut expected = intent.clone();
+                expected.done_at = Some(FixedClock::new().now_ms());
+                assert_raw_intent(&done.raw, &expected);
+                assert_eq!(
+                    done.view.read_intent(intent.id).await.unwrap(),
+                    Some(expected)
+                );
+                assert!(!stage.path.is_dir());
+                assert!(
+                    runtime.continuations.disposals.holds(lease, &intent),
+                    "ticket held"
+                );
+                assert_eq!(
+                    runtime.finish.workspace_intent(&record.run).await.as_ref(),
+                    Some(&intent)
+                );
+                gate.grant();
+            }
+            intent
+        };
+        let (result, mut completed) = tokio::join!(settlement, port_work);
+        assert!(
+            matches!(result, Ok(Outcome::Finished(Disposition::Committed))),
+            "e{number}: {result:?}"
+        );
+        let durable = snapshot(fixture).await;
+        completed.done_at = Some(runtime.deps.clock.now_ms());
+        assert_raw_intent(&durable.raw, &completed);
+        assert_eq!(
+            durable.view.read_intent(completed.id).await.unwrap(),
+            Some(completed)
+        );
+        assert!(runtime.cancels.lock().unwrap().is_empty());
+        assert!(!runtime.continuations.disposals.pending());
+        assert!(runtime.finish.workspace_intent(&record.run).await.is_none());
+        assert!(!stage.path.is_dir());
+        assert!(durable.view.read_pending_intents(0, 64).await.unwrap().iter().all(|row|
+            !matches!(&row.payload, orch_core::store::intents::IntentPayload::WorkspaceRemove { task } if task == &record.task)));
+        assert_eq!(gate.completions.load(Ordering::SeqCst), 1);
+        if number == 3 || number == 7 {
+            assert!(futures::poll!(&mut recovery).is_pending());
+            if let Some(e2) = e2 {
+                e2.assert_at(runtime, &durable).await;
+            }
+            drop(guard);
+            let recovered = recovery.await.unwrap();
+            assert_eq!(recovered.restart_remaining, 0);
+            assert!(recovered.finish.claims_allowed());
+            let after_recovery = snapshot(fixture).await;
+            assert_eq!(after_recovery.raw, durable.raw);
+            if let Some(e2) = e2 {
+                e2.assert_at(runtime, &after_recovery).await;
+                eprintln!(
+                    "R2 e7 retained the exact e2 Owner ticket, durable intent and workspace through original recovery"
+                );
+            }
+        }
+    }
+
+    async fn run_r2(
+        runtime: &Runtime,
+        fixture: &NativeFixture,
+        corpus: &R2Row,
+        spool: &FileAckSpool,
+    ) -> (Vec<(String, String, PathBuf)>, Vec<ExpectedKey>) {
+        let mut keys = Vec::new();
+        let mut tasks = Vec::new();
+        let mut executions = 0;
+        let mut retained_e2 = None;
+        for number in 1..=7 {
+            let run = format!("run_join_e{number}");
+            let task = format!("tsk_join_e{number}");
+            let agent = format!("agt_join_e{number}");
+            let mut stage = stage_workspace_finish(&runtime.deps, &run, &task, &agent).await;
+            if number == 4 {
+                seed_r2_collector(runtime, &mut stage).await;
+            }
+            let offer = if number == 1 || number == 5 {
+                let (offer, key) = staged_key(runtime, &stage.record, number).await;
+                keys.push(key);
+                Some(offer)
+            } else {
+                None
+            };
+            let (gate, workspace) = r2_gates(&stage, number);
+            *corpus.cut.lock().unwrap() = Some(gate.clone());
+            *corpus.workspace.lock().unwrap() = Some(workspace.clone());
+            let offset = corpus.trace.events.lock().unwrap().len();
+            let before = snapshot(fixture).await;
+            assert_eq!(
+                before.view.read_lease(&task).await.unwrap(),
+                Some(stage.lease.clone())
+            );
+            assert!(stage.path.is_dir());
+            if number == 2 {
+                spool.persist(stage.record.clone()).await.unwrap();
+                drop(
+                    runtime
+                        .admit_claim()
+                        .await
+                        .unwrap()
+                        .expect("opaque e2 replay must settle"),
+                );
+                let retained = runtime.finish.workspace_intent(&run).await.unwrap();
+                assert!(
+                    !runtime
+                        .continuations
+                        .disposals
+                        .holds(&stage.lease, &retained)
+                );
+                assert!(matches!(
+                    runtime.resolve_disposal(&run, retained.id).await,
+                    Err(Error::Store(StoreError::StaleEpoch))
+                ));
+                let retained_at_exit = snapshot(fixture).await;
+                assert_raw_intent(&retained_at_exit.raw, &retained);
+                assert_eq!(
+                    retained_at_exit
+                        .view
+                        .read_intent(retained.id)
+                        .await
+                        .unwrap(),
+                    Some(retained.clone())
+                );
+                retained_e2 = Some(RetainedE2 {
+                    run: run.clone(),
+                    intent: retained,
+                    workspace: stage.path.clone(),
+                });
+            } else {
+                r2_live(
+                    runtime,
+                    fixture,
+                    corpus,
+                    &stage,
+                    &before,
+                    spool,
+                    R2Episode {
+                        number,
+                        offer,
+                        retained_e2: retained_e2.as_ref(),
+                    },
+                )
+                .await;
+            }
+            let after = snapshot(fixture).await;
+            let settled = after
+                .view
+                .get(EntityKind::Run, &run)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                matches!(settled.entity, Entity::Run(row) if row.status == RunStatus::Succeeded)
+            );
+            assert!(after.view.read_lease(&task).await.unwrap().is_none());
+            assert_eq!(
+                after.view.read_run_usage(&run).await.unwrap(),
+                Some(stage.record.usage.clone())
+            );
+            assert_eq!(after.spool.keys().collect::<Vec<_>>(), ["unrelated.keep"]);
+            assert_eq!(stage.path.is_dir(), number == 2);
+            {
+                let events = &corpus.trace.events.lock().unwrap()[offset..];
+                assert_eq!(events.iter().filter(|e| matches!(e, FinishEvent::SettlementConsumed(record) if record.run == run)).count(), usize::from(number != 2));
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|e| matches!(e, FinishEvent::Forgot(id, _) if id == &run))
+                        .count(),
+                    usize::from(number != 2)
+                );
+            }
+            let counts = (
+                gate.executes.load(Ordering::SeqCst),
+                gate.completions.load(Ordering::SeqCst),
+                workspace.cleanup_calls.load(Ordering::SeqCst),
+            );
+            assert_eq!(
+                counts,
+                match number {
+                    2 => (1, 0, 0),
+                    4 => (2, 1, 1),
+                    5 => (1, 1, 2),
+                    _ => (1, 1, 1),
+                },
+                "R2 e{number} exact writes and cleanup"
+            );
+            executions += counts.0;
+            assert_eq!(
+                corpus.ack.removed.lock().unwrap().as_slice(),
+                (1..=number)
+                    .map(|n| format!("run_join_e{n}"))
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(corpus.ack.attempts.lock().unwrap().len(), number + 2);
+            eprintln!(
+                "R2 e{number} port executes={} B9={} B8={} spool removals={} attempts={}",
+                counts.0,
+                counts.1,
+                counts.2,
+                number,
+                number + 2
+            );
+            if number == 4 {
+                assert_retry_digest(&gate);
+                assert_r2_collector(after.view.as_ref(), &run).await;
+            }
+            tasks.push((run, task, stage.path));
+            *corpus.cut.lock().unwrap() = None;
+            *corpus.workspace.lock().unwrap() = None;
+        }
+        assert_eq!(executions, 8);
+        assert_eq!(
+            corpus.ack.traversed.lock().unwrap().as_slice(),
+            ["run_join_e2"]
+        );
+        assert_eq!(
+            snapshot(fixture)
+                .await
+                .view
+                .read_totals()
+                .await
+                .unwrap()
+                .runs,
+            7
+        );
+        (tasks, keys)
+    }
+
+    async fn r2(store: Store) {
+        let fixture = Arc::new(NativeFixture::new());
+        let data = fixture.acquire();
+        let probe = Arc::new(BoundProbe::default());
+        let row = Arc::new(R2Row {
+            cut: Default::default(),
+            workspace: Default::default(),
+            ack: Default::default(),
+            trace: Arc::new(FinishTrace::new()),
+        });
+        let (spool_send, spool) = oneshot::channel();
+        *probe.install.lock().unwrap() = Some(Box::new({
+            let row = row.clone();
+            let file_root = fixture.file_root();
+            move |deps, spool| {
+                deps.storage = Arc::new(FileCut {
+                    inner: deps.storage.clone(),
+                    root: file_root,
+                    selected: row.cut.clone(),
+                });
+                deps.workspace = Arc::new(FileWorkspace {
+                    inner: deps.workspace.clone(),
+                    cleanup: CleanupWatch::Selected(row.workspace.clone()),
+                });
+                let spool = Arc::new(FileAckSpool {
+                    inner: spool,
+                    ack: row.ack.clone(),
+                });
+                assert!(spool_send.send(spool.clone()).is_ok());
+                spool
+            }
+        }));
+        *probe.observe.lock().unwrap() = Some(Box::new({
+            let trace = row.trace.clone();
+            move |rt| {
+                *rt.finish.finish_observer.lock().unwrap() =
+                    Some(Box::new(move |event| trace.record(event)))
+            }
+        }));
+        let owner = fixture.start(store, data, probe.clone(), None).await;
+        let canary = fixture.root.path().join("outside-r2-file");
+        let unrelated = fixture.data().join("spool/finish/unrelated.keep");
+        tokio::fs::write(&canary, b"outside r2").await.unwrap();
+        tokio::fs::write(&unrelated, b"unrelated r2").await.unwrap();
+        let spool = spool.await.unwrap();
+        use futures::FutureExt;
+
+        let run = at_bound_runtime(&owner.lifecycle, &probe, {
+            let fixture = fixture.clone();
+            let row = row.clone();
+            move |runtime, send| {
+                Box::pin(async move {
+                    let result = run_r2(runtime, &fixture, &row, &spool).await;
+                    assert!(send.send(result).is_ok());
+                })
+            }
+        });
+        let run = std::panic::AssertUnwindSafe(run).catch_unwind();
+        let (tasks, keys) = match tokio::time::timeout(HANG_GUARD, run).await {
+            Ok(Ok(report)) => report,
+            stopped => {
+                if let Some(cut) = row.cut.lock().unwrap().as_ref() {
+                    cut.release.add_permits(4);
+                    cut.pass_checked.add_permits(4);
+                    cut.completion_checked.notify_one();
+                }
+                if let Some(cleanup) = row.workspace.lock().unwrap().as_ref() {
+                    cleanup.cleanup_release.add_permits(4);
+                }
+                let shutdown = owner.shutdown().await;
+                eprintln!("R2 joined failed fixture shutdown: {shutdown:?}");
+                let reacquired = fixture.acquire();
+                drop(reacquired);
+                match stopped {
+                    Ok(Err(payload)) => std::panic::resume_unwind(payload),
+                    Err(error) => panic!("R2 controller deadline: {error}"),
+                    Ok(Ok(_)) => unreachable!(),
+                }
+            }
+        };
+        let retained = tasks
+            .iter()
+            .enumerate()
+            .map(|(index, (run, task, workspace))| {
+                (run.as_str(), task.as_str(), workspace.as_path(), index == 1)
+            })
+            .collect::<Vec<_>>();
+        restart(&fixture, owner, &keys, &[], &retained).await;
+        assert_eq!(tokio::fs::read(canary).await.unwrap(), b"outside r2");
+        assert_eq!(tokio::fs::read(unrelated).await.unwrap(), b"unrelated r2");
+    }
+
+    #[tokio::test]
+    async fn file_native_r2_seven_episodes() {
+        const STORE: Store = Store::File;
+        r2(STORE).await;
+    }
 }

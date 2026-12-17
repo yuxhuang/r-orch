@@ -83,6 +83,10 @@ pub trait PeerFacade: Send + Sync {
 #[path = "peer_facade_runtime.rs"]
 pub(crate) mod runtime;
 
+#[cfg(all(target_os = "linux", feature = "r39-test-barrier"))]
+#[doc(hidden)]
+pub use runtime::R39ClaimBarrier;
+
 /// Inbound native state: the held owner serving one admitted controller.
 #[path = "peer_facade_native.rs"]
 pub(crate) mod inbound;

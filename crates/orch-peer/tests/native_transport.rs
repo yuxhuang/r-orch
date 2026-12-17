@@ -1846,6 +1846,40 @@ mod owner {
         assert_eq!(conn.execute(statement, []).unwrap(), 1, "{statement}");
     }
 
+    /// Copy the task row `from` under the id `to`: a row beyond the seed, for
+    /// the controls of the durable checks, never a path a product takes.
+    pub(super) fn tamper_copy_task(data: &DataDir, from: &str, to: &str) {
+        use orch_infra::sqlite::{ConnectionRole, Synchronous, open_connection};
+        let conn = open_connection(data, ConnectionRole::Writer, Synchronous::Normal).unwrap();
+        let columns: Vec<String> = conn
+            .prepare("SELECT name FROM pragma_table_info('tasks') ORDER BY cid")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        let list = columns
+            .iter()
+            .map(|column| format!("\"{column}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let select = columns
+            .iter()
+            .map(|column| match column.as_str() {
+                "id" => "?1".to_string(),
+                other => format!("\"{other}\""),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let copied = conn
+            .execute(
+                &format!("INSERT INTO tasks ({list}) SELECT {select} FROM tasks WHERE id = ?2"),
+                [to, from],
+            )
+            .unwrap();
+        assert_eq!(copied, 1, "copy {from} to {to}");
+    }
+
     /// The rows of `rows` that `other` does not account for: a row held twice
     /// here and once there is one row left over.
     pub(super) fn surplus(rows: &[Row], other: &[Row]) -> Vec<Row> {
@@ -2329,4 +2363,2565 @@ async fn one_real_dispatch_sends_exactly_one_submit_and_replay_and_reopen_send_n
     drop(view);
     storage.close().await.unwrap();
     drop(root);
+}
+
+/// R39, integrated: the real native owner (`NativeRuntime`) with the real
+/// transport (`NativePeerRuntime`) installed over one loopback worker, shut
+/// down in the order the public API requires: transport first, then the
+/// owner's peer and lifecycle drains, then the caller's own handles, then the
+/// owner itself, and finally the exclusive data directory is acquired again.
+///
+/// The hub is observed through the caller's two handles and the transport's
+/// owner through a delegating `PeerFacade`. The feature-gated claim barrier
+/// holds only the committed pre-Submit phase in the lost-caller witness.
+/// The worker is a decoder on a loopback socket.
+mod r39 {
+    use super::*;
+    use orch_core::remote::{RemoteBridge, RemoteExecutionAuthority};
+    use orch_engine::{
+        EngineSeams, NativePeerOwner, NativeRemoteDispatch, NativeRemoteError, NativeRemoteOutcome,
+        NativeRuntime,
+    };
+    use orch_infra::{
+        data_dir::{DataDir, DataDirError},
+        process::EnvSnapshot,
+        storage::{FileRemoteStore, Paths},
+    };
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Weak;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const TASK_ONE: &str = "tsk_r39_one";
+    const TASK_TWO: &str = "tsk_r39_two";
+    const TASK_THREE: &str = "tsk_r39_three";
+
+    /// The one ordered record of what happened, written by whichever side saw
+    /// it. Every entry is a fact observed at that point, never a plan.
+    #[derive(Clone, Default)]
+    pub(super) struct Log(Arc<Mutex<Vec<&'static str>>>);
+    impl Log {
+        pub(super) fn mark(&self, event: &'static str) {
+            self.0.lock().unwrap().push(event);
+        }
+        pub(super) fn events(&self) -> Vec<&'static str> {
+            self.0.lock().unwrap().clone()
+        }
+        pub(super) fn position(&self, event: &'static str) -> Option<usize> {
+            self.events().iter().position(|seen| *seen == event)
+        }
+        pub(super) fn count(&self, event: &'static str) -> usize {
+            self.events().iter().filter(|seen| **seen == event).count()
+        }
+    }
+
+    /// The transport hub's owner reference. Every operation is the real native
+    /// facade's; only its own drop is recorded, so the drop is the moment the
+    /// hub (and with it the transport's whole claim on the owner) is gone.
+    struct Observed {
+        inner: Arc<NativePeerOwner>,
+        log: Log,
+    }
+    impl Drop for Observed {
+        fn drop(&mut self) {
+            self.log.mark("hub-owner-dropped");
+        }
+    }
+    #[async_trait]
+    impl PeerFacade for Observed {
+        async fn prepare(&self) -> Result<PeerStartup> {
+            self.inner.prepare().await
+        }
+        async fn lookup_reservation(
+            &self,
+            controller: &str,
+            alias: &str,
+            key: &str,
+        ) -> Result<Option<PeerReservationRecord>> {
+            self.inner.lookup_reservation(controller, alias, key).await
+        }
+        async fn remotes(&self) -> Result<Vec<RemoteConfig>> {
+            self.inner.remotes().await
+        }
+        async fn local_agents(&self) -> Result<Vec<Agent>> {
+            self.inner.local_agents().await
+        }
+        async fn read_status(&self, alias: &str) -> Result<Option<RemoteStatus>> {
+            self.inner.read_status(alias).await
+        }
+        async fn publish_status(
+            &self,
+            expected: &RemoteConfig,
+            status: &RemoteStatus,
+        ) -> Result<()> {
+            self.inner.publish_status(expected, status).await
+        }
+        fn offline(&self, alias: &str) {
+            self.inner.offline(alias)
+        }
+        fn now_ms(&self) -> i64 {
+            self.inner.now_ms()
+        }
+        fn report_error(&self, error: &str, context: &str) {
+            self.inner.report_error(error, context)
+        }
+        async fn outbox(&self, alias: &str) -> Result<Vec<Message>> {
+            self.inner.outbox(alias).await
+        }
+        async fn ingest(&self, alias: &str, message: Message) -> Result<Option<Option<String>>> {
+            self.inner.ingest(alias, message).await
+        }
+        async fn acknowledge_message(
+            &self,
+            alias: &str,
+            id: &str,
+            reason: Option<&str>,
+        ) -> Result<()> {
+            self.inner.acknowledge_message(alias, id, reason).await
+        }
+        async fn enqueue_message(&self, message: &Message) -> Result<()> {
+            self.inner.enqueue_message(message).await
+        }
+        async fn message_delivered(&self, id: &str) -> Result<bool> {
+            self.inner.message_delivered(id).await
+        }
+    }
+
+    /// One accepted worker connection. It answers Pings, counts every Submit
+    /// that crossed the socket and keeps each one's exec key, and records the
+    /// moment the controller closed it.
+    struct Worker {
+        submits: Arc<AtomicUsize>,
+        keys: Arc<Mutex<Vec<String>>>,
+        pump: tokio::task::JoinHandle<()>,
+    }
+    impl Worker {
+        fn spawn(mut io: BufReader<tokio::net::TcpStream>, log: Log) -> Self {
+            let submits = Arc::new(AtomicUsize::new(0));
+            let keys = Arc::new(Mutex::new(Vec::new()));
+            let (seen, seen_keys) = (submits.clone(), keys.clone());
+            let pump = tokio::spawn(async move {
+                loop {
+                    match read_frame(&mut io).await {
+                        Ok(Some(Frame::Ping)) => {
+                            if write_frame(io.get_mut(), &Frame::Pong).await.is_err() {
+                                break;
+                            }
+                        }
+                        Ok(Some(Frame::Submit { exec_key, .. })) => {
+                            seen_keys.lock().unwrap().push(exec_key);
+                            seen.fetch_add(1, Ordering::SeqCst);
+                        }
+                        Ok(Some(_)) => {}
+                        Ok(None) | Err(_) => break,
+                    }
+                }
+                log.mark("worker-eof");
+            });
+            Self {
+                submits,
+                keys,
+                pump,
+            }
+        }
+        fn count(&self) -> usize {
+            self.submits.load(Ordering::SeqCst)
+        }
+        fn keys(&self) -> Vec<String> {
+            self.keys.lock().unwrap().clone()
+        }
+    }
+    impl Drop for Worker {
+        fn drop(&mut self) {
+            self.pump.abort();
+        }
+    }
+
+    /// The owner and everything a caller keeps of it, before any shutdown.
+    pub(super) struct Live {
+        root: tempfile::TempDir,
+        runtime: Option<NativeRuntime>,
+        transport: Option<NativePeerRuntime>,
+        bridge: Option<Arc<dyn RemoteBridge>>,
+        authority: Option<Arc<dyn RemoteExecutionAuthority>>,
+        facade: Weak<NativePeerOwner>,
+        hub_owner: Weak<Observed>,
+        log: Log,
+        worker: Worker,
+        /// Every task id the fixture seeded, so the reopened directory can be
+        /// required to hold each one. The wide task is there only when the
+        /// fixture seeded it.
+        seeded: Vec<String>,
+    }
+
+    impl Live {
+        /// The directory is held by this owner and nobody else.
+        pub(super) fn data_dir_is_held(&self) -> bool {
+            data_dir_is_held(self.root.path())
+        }
+        /// Every strong reference to the transport hub: the transport's own
+        /// and its tasks', the owner's retained install, and the two handles
+        /// this test holds.
+        pub(super) fn hub_strong(&self) -> usize {
+            Arc::strong_count(self.bridge.as_ref().expect("the bridge handle is held"))
+        }
+        pub(super) fn runtime(&self) -> &NativeRuntime {
+            self.runtime.as_ref().expect("the owner is held")
+        }
+        pub(super) fn submits(&self) -> usize {
+            self.worker.count()
+        }
+        /// The exec key of every Submit the worker decoded, in arrival order.
+        pub(super) fn submitted_keys(&self) -> Vec<String> {
+            self.worker.keys()
+        }
+        /// Dispatch one task over the worker's link, retrying only while the
+        /// answer is "not ready yet", which leaves nothing behind.
+        pub(super) async fn dispatch(
+            &self,
+            task: &str,
+            key: &str,
+        ) -> std::result::Result<NativeRemoteOutcome, NativeRemoteError> {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let outcome = self
+                        .runtime()
+                        .dispatch_remote(NativeRemoteDispatch {
+                            task: task.into(),
+                            agent: "w-agent@w1".into(),
+                            key: format!("request-{key}-0123456789"),
+                            explicit: false,
+                        })
+                        .await;
+                    match outcome {
+                        Ok(NativeRemoteOutcome::Blocked("unavailable" | "remote")) => {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                        other => break other,
+                    }
+                }
+            })
+            .await
+            .expect("the worker became selectable")
+        }
+        /// Wait, bounded, until `n` Submits have been decoded by the worker.
+        pub(super) async fn until_submits(&self, n: usize) {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while self.worker.count() < n {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the Submit crossed the socket");
+        }
+        /// Wait, bounded, until the controller closed the worker's socket.
+        pub(super) async fn until_eof(&self) {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while self.log.position("worker-eof").is_none() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the stopped transport closed the worker's socket");
+        }
+    }
+
+    /// Whether another acquisition of the exclusive directory is refused for
+    /// being held. Any other outcome is a different fact and fails here.
+    pub(super) fn data_dir_is_held(root: &std::path::Path) -> bool {
+        match DataDir::acquire(&root.join("data"), &owner::holder()) {
+            Ok(_released) => false,
+            Err(DataDirError::Held(_)) => true,
+            Err(other) => panic!("the data directory refused for another reason: {other:?}"),
+        }
+    }
+
+    /// Bounded wait for a condition that a joined drain has already made true
+    /// and only a scheduler tick can still hide.
+    pub(super) async fn settled(what: &str, mut done: impl FnMut() -> bool) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("never settled: {what}"));
+    }
+
+    /// The same construction as `owner::open`, with the transport's owner
+    /// reference wrapped so its drop is observable, and the caller's two
+    /// handles kept.
+    pub(super) async fn open(listener: &tokio::net::TcpListener) -> Live {
+        let (root, data) = owner::root();
+        owner::seed(
+            root.path(),
+            data.clone(),
+            vec![
+                owner::task(TASK_ONE, "one".into()),
+                owner::task(TASK_TWO, "two".into()),
+                owner::task(TASK_THREE, "three".into()),
+            ],
+        )
+        .await;
+        let dir = root.path();
+        let image = dir.join("held-image");
+        std::fs::copy(std::env::current_exe().unwrap(), &image).unwrap();
+        std::fs::set_permissions(&image, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let environment = EnvSnapshot {
+            base: vec![
+                ("PATH".into(), dir.as_os_str().into()),
+                ("HOME".into(), dir.as_os_str().into()),
+            ],
+            forced: vec![],
+        };
+        let seams = EngineSeams {
+            global_config_path: Some(dir.join("global.yml")),
+            claude_prompt_directory: Some(dir.join("claude-prompts")),
+            ..Default::default()
+        };
+        let runtime =
+            NativeRuntime::build(dir.into(), data, owner::caller(), image, environment, seams)
+                .await
+                .unwrap();
+        let paths = Paths::new(dir);
+        FileRemoteStore::new(paths.clone())
+            .add(RemoteConfig {
+                alias: "w1".into(),
+                addr: listener.local_addr().unwrap().to_string(),
+                added_at: "now".into(),
+            })
+            .await
+            .unwrap();
+        // The file daemon's liveness stands in as a lock held by this process.
+        tokio::fs::write(paths.lock_path(), std::process::id().to_string())
+            .await
+            .unwrap();
+
+        let log = Log::default();
+        let facade = Arc::downgrade(&runtime.owner());
+        let observed = Arc::new(Observed {
+            inner: runtime.owner(),
+            log: log.clone(),
+        });
+        let hub_owner = Arc::downgrade(&observed);
+        let mut transport = NativePeerRuntime::prepare(observed, runtime.take_issuer().unwrap())
+            .await
+            .unwrap();
+        let bridge = transport.bridge();
+        let authority = transport.execution_authority();
+        runtime
+            .install_transport(
+                bridge.clone(),
+                authority.clone(),
+                transport.take_recovered(),
+            )
+            .unwrap();
+        transport.start();
+        let (io, _controller) = tokio::time::timeout(
+            Duration::from_secs(5),
+            handshake_advertising(
+                listener,
+                Some(1),
+                owner::WORKER,
+                None,
+                vec![owner::advertised()],
+            ),
+        )
+        .await
+        .unwrap();
+        Live {
+            root,
+            runtime: Some(runtime),
+            transport: Some(transport),
+            bridge: Some(bridge),
+            authority: Some(authority),
+            facade,
+            hub_owner,
+            log: log.clone(),
+            worker: Worker::spawn(io, log),
+            seeded: vec![TASK_ONE.into(), TASK_TWO.into(), TASK_THREE.into()],
+        }
+    }
+
+    /// What stopping the transport must leave refused to every handle the
+    /// caller kept. All of it is observable only through those handles.
+    pub(super) fn assert_handles_revoked(live: &Live, key: &str) {
+        let (bridge, authority) = (
+            live.bridge.as_ref().unwrap(),
+            live.authority.as_ref().unwrap(),
+        );
+        assert!(authority.submit_original(request(key)).is_err());
+        assert!(bridge.submit(request(key)).is_err());
+        assert!(bridge.rehydrate("w1", key).is_err());
+    }
+
+    /// What the caller observes of every phase, in order. `retain` keeps the
+    /// `authority` handle after the owner is gone (the negative control): a
+    /// retained handle must keep the whole owner, and the data directory, alive.
+    async fn scenario(retain: bool) -> Log {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut live = open(&listener).await;
+        let log = live.log.clone();
+        let root = live.root.path().to_path_buf();
+
+        // Live: one real remote dispatch crossed the socket exactly once. The
+        // owner, the transport hub's owner reference and the directory are all
+        // live, and the hub is held by the transport, the owner and the caller.
+        let NativeRemoteOutcome::Submitted { .. } = live.dispatch(TASK_ONE, "one").await.unwrap()
+        else {
+            panic!("the first dispatch was not submitted")
+        };
+        live.until_submits(1).await;
+        assert_eq!(live.submits(), 1);
+        assert!(live.data_dir_is_held(), "a live owner holds the directory");
+        assert!(live.facade.upgrade().is_some());
+        assert!(live.hub_owner.upgrade().is_some());
+        let hub_live = live.hub_strong();
+        assert!(hub_live > 2, "transport, owner and caller all hold the hub");
+        eprintln!("R39 live: hub strong {hub_live}, retain {retain}");
+        log.mark("live");
+
+        // Transport first. Afterwards the worker saw its socket close, every
+        // handle the caller kept is refused, and the owner has not been asked to
+        // drain: it is alive, still holds the hub, the directory and the
+        // facade, and its own refusal is the transport's, not a stopped owner's.
+        log.mark("transport-stop-begin");
+        live.transport.take().unwrap().shutdown().await;
+        live.until_eof().await;
+        assert_handles_revoked(&live, "after-transport");
+        let hub_after_transport = live.hub_strong();
+        assert!(
+            hub_after_transport < hub_live,
+            "the transport's own tasks and reference are gone: {hub_after_transport} < {hub_live}"
+        );
+        assert!(
+            hub_after_transport > 2,
+            "the owner's peer drain has not been joined, so it still holds the hub: {hub_after_transport}"
+        );
+        assert!(live.hub_owner.upgrade().is_some());
+        assert!(live.facade.upgrade().is_some());
+        assert!(live.data_dir_is_held());
+        let refused = live.runtime().dispatch_remote(NativeRemoteDispatch {
+            task: TASK_TWO.into(),
+            agent: "w-agent@w1".into(),
+            key: "request-two-0123456789".into(),
+            explicit: false,
+        });
+        let refused = tokio::time::timeout(Duration::from_secs(10), refused)
+            .await
+            .expect("a stopped transport answers at once");
+        assert!(
+            matches!(refused, Ok(NativeRemoteOutcome::Blocked("unavailable"))),
+            "a live owner over a stopped transport reports the transport unavailable: {refused:?}"
+        );
+        eprintln!(
+            "R39 after transport stop: hub strong {hub_after_transport}, refusal {refused:?}"
+        );
+        log.mark("transport-refusal-observed");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(live.submits(), 1, "nothing crossed the closed socket");
+
+        // Owner drains: the peer drain joined and the lifecycle drain joined.
+        // The hub is now held by the caller's two handles alone.
+        log.mark("runtime-shutdown-begin");
+        let report = live.runtime().shutdown().await;
+        log.mark("runtime-shutdown-end");
+        eprintln!("R39 owner drained: {report:?}");
+        assert_eq!(report.failed, 0, "{report:?}");
+        assert_eq!(report.restart_remaining, 0, "{report:?}");
+        assert!(report.workspace_outstanding.is_empty(), "{report:?}");
+        settled("only the caller holds the hub", || live.hub_strong() == 2).await;
+        assert_handles_revoked(&live, "after-owner");
+        // Stopped, not merely unreachable: the owner itself now refuses.
+        let stopped = tokio::time::timeout(
+            Duration::from_secs(10),
+            live.runtime().dispatch_remote(NativeRemoteDispatch {
+                task: TASK_THREE.into(),
+                agent: "w-agent@w1".into(),
+                key: "request-three-0123456789".into(),
+                explicit: false,
+            }),
+        )
+        .await
+        .expect("a stopped owner answers at once");
+        assert!(
+            stopped.is_err(),
+            "a drained owner refuses with its own typed stop, not a transport answer: {stopped:?}"
+        );
+        eprintln!("R39 after owner drain: stopped owner refusal {stopped:?}");
+        assert_eq!(live.submits(), 1);
+        // The caller's handles still pin the canary, the facade and the lock.
+        assert!(live.hub_owner.upgrade().is_some());
+        assert!(live.facade.upgrade().is_some());
+        assert!(live.data_dir_is_held());
+
+        // The caller releases its handles. The retained handle (control) is
+        // kept; otherwise the hub, and with it the transport's owner reference,
+        // is gone. The owner itself is still held by the caller, so the facade
+        // and the directory still are too.
+        log.mark("caller-release-begin");
+        live.bridge.take();
+        assert!(
+            live.hub_owner.upgrade().is_some(),
+            "one handle still pins the hub"
+        );
+        let mut kept = live.authority.take();
+        if !retain {
+            kept.take();
+        }
+        if retain {
+            assert!(kept.is_some());
+            assert!(
+                live.hub_owner.upgrade().is_some(),
+                "the retained handle pins the hub"
+            );
+        } else {
+            settled("the hub's owner reference is gone", || {
+                live.hub_owner.upgrade().is_none()
+            })
+            .await;
+            assert!(
+                live.facade.upgrade().is_some(),
+                "the owner itself is still held"
+            );
+            assert!(
+                live.data_dir_is_held(),
+                "the owner still holds the directory"
+            );
+        }
+
+        // The last native owner is dropped by its caller.
+        live.runtime.take();
+        log.mark("owner-dropped");
+        if retain {
+            // Nothing the caller dropped is the last holder: the retained
+            // handle keeps the hub, its owner reference, the facade and the
+            // data directory, however long it is given to go away.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert!(live.hub_owner.upgrade().is_some());
+            assert!(
+                live.facade.upgrade().is_some(),
+                "the retained handle keeps the facade"
+            );
+            assert!(
+                live.data_dir_is_held(),
+                "the retained handle keeps the directory locked"
+            );
+            assert!(
+                log.position("hub-owner-dropped").is_none(),
+                "{:?}",
+                log.events()
+            );
+            log.mark("retained-release-begin");
+            drop(kept);
+        }
+        settled("the hub's owner reference is gone", || {
+            live.hub_owner.upgrade().is_none()
+        })
+        .await;
+        settled("the last native owner is gone", || {
+            live.facade.upgrade().is_none()
+        })
+        .await;
+        // Reacquisition is the proof that the last holder dropped the guard.
+        let data = owner::acquire(&root).await;
+        log.mark("data-dir-reacquired");
+        // The drain kept custody and invented nothing: the one claimed lease is
+        // still held, its task is still the claim's, and the two tasks whose
+        // dispatch was refused were never touched.
+        let storage =
+            SqliteStorage::open(data, orch_infra::sqlite::StorageOptions::default()).unwrap();
+        let view = storage.read(owner::caller()).await.unwrap();
+        assert_eq!(
+            view.read_leases().await.unwrap().len(),
+            1,
+            "neither drain released or settled the claimed lease"
+        );
+        let status = |row: orch_core::store::Record| match row.entity {
+            Entity::Task(task) => (task.status, task.attempts, task.assignee),
+            other => panic!("{other:?}"),
+        };
+        let one = status(view.get(EntityKind::Task, TASK_ONE).await.unwrap().unwrap());
+        assert_eq!(
+            one.0,
+            orch_domain::TaskStatus::InProgress,
+            "the drain did not finish the claimed task: {one:?}"
+        );
+        for task in [TASK_TWO, TASK_THREE] {
+            let row = status(view.get(EntityKind::Task, task).await.unwrap().unwrap());
+            assert_eq!(
+                (row.0, row.1, row.2),
+                (orch_domain::TaskStatus::Todo, 0, None),
+                "{task}: a refused dispatch changed a row"
+            );
+        }
+        drop(view);
+        storage.close().await.unwrap();
+        log.mark("rows-read");
+        drop(live);
+        log
+    }
+
+    #[tokio::test]
+    async fn native_transport_first_drain_then_caller_release_then_last_drop_reacquires_the_data_directory()
+     {
+        let log = scenario(false).await;
+        let order: Vec<_> = log.events();
+        let at = |event| {
+            log.position(event)
+                .unwrap_or_else(|| panic!("{event} missing: {order:?}"))
+        };
+        assert!(at("live") < at("transport-stop-begin"));
+        assert!(at("transport-stop-begin") < at("worker-eof"));
+        assert!(at("worker-eof") < at("runtime-shutdown-begin"), "{order:?}");
+        assert!(at("runtime-shutdown-begin") < at("runtime-shutdown-end"));
+        assert!(at("runtime-shutdown-end") < at("caller-release-begin"));
+        assert!(
+            at("caller-release-begin") < at("hub-owner-dropped"),
+            "{order:?}"
+        );
+        assert!(at("hub-owner-dropped") < at("owner-dropped"), "{order:?}");
+        assert!(at("owner-dropped") < at("data-dir-reacquired"));
+        assert_eq!(log.count("hub-owner-dropped"), 1);
+        assert_eq!(log.count("worker-eof"), 1);
+    }
+
+    #[tokio::test]
+    async fn a_retained_caller_handle_keeps_the_native_owner_and_data_directory_past_every_drain() {
+        let log = scenario(true).await;
+        let order: Vec<_> = log.events();
+        let at = |event| {
+            log.position(event)
+                .unwrap_or_else(|| panic!("{event} missing: {order:?}"))
+        };
+        // Both drains finished and the owner was dropped, and still nothing
+        // released until the retained handle did.
+        assert!(at("runtime-shutdown-end") < at("owner-dropped"));
+        assert!(
+            at("owner-dropped") < at("retained-release-begin"),
+            "{order:?}"
+        );
+        assert!(
+            at("retained-release-begin") < at("hub-owner-dropped"),
+            "{order:?}"
+        );
+        assert!(
+            at("hub-owner-dropped") < at("data-dir-reacquired"),
+            "{order:?}"
+        );
+    }
+    /// The order is a requirement, not a convention: drained first, an owner
+    /// leaves the transport running. The worker's socket stays open, the hub is
+    /// still held by the transport, and the owner's own refusal is already the
+    /// stopped one. Only stopping the transport afterwards releases the hub to
+    /// the caller's handles alone.
+    #[tokio::test]
+    async fn draining_the_owner_before_the_transport_leaves_the_transport_holding_the_hub() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut live = open(&listener).await;
+        let NativeRemoteOutcome::Submitted { .. } = live.dispatch(TASK_ONE, "one").await.unwrap()
+        else {
+            panic!("the first dispatch was not submitted")
+        };
+        live.until_submits(1).await;
+        let hub_live = live.hub_strong();
+
+        let report = live.runtime().shutdown().await;
+        assert_eq!(report.failed, 0, "{report:?}");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let hub_after_owner = live.hub_strong();
+        eprintln!("R39 wrong order: hub strong {hub_live} then {hub_after_owner}");
+        assert!(
+            hub_after_owner > 2,
+            "the running transport still holds the hub: {hub_after_owner}"
+        );
+        assert!(
+            live.log.position("worker-eof").is_none(),
+            "{:?}",
+            live.log.events()
+        );
+        assert!(live.hub_owner.upgrade().is_some());
+
+        live.transport.take().unwrap().shutdown().await;
+        live.until_eof().await;
+        settled("only the caller holds the hub", || live.hub_strong() == 2).await;
+        live.bridge.take();
+        live.authority.take();
+        settled("the hub's owner reference is gone", || {
+            live.hub_owner.upgrade().is_none()
+        })
+        .await;
+        live.runtime.take();
+        settled("the last native owner is gone", || {
+            live.facade.upgrade().is_none()
+        })
+        .await;
+        drop(owner::acquire(live.root.path()).await);
+    }
+
+    /// R39 under adverse schedules, on the same real native owner and real
+    /// native transport as above. Nothing here reaches the product through a
+    /// new seam: the caller is lost, a caller task panics or is aborted, the
+    /// worker dies, a drain is cancelled, and the observations are the ones a
+    /// caller already has: its handles, weak canaries on the hub, the
+    /// transport's owner reference and the native owner, the exclusive
+    /// directory lock, the Submits the worker decoded, and the durable rows
+    /// read back once the lock is reacquired. Where a dispatch's caller is
+    /// lost, the points are spread over a measured dispatch, and the same
+    /// invariants are asserted at every point. No local child is in flight, so
+    /// every lifecycle drain below reports `completed: 0`.
+    ///
+    /// The caller always keeps a custodian (its owner, its transport and its
+    /// two handles) until the drain it is exercising has returned, and the
+    /// order it exercises is the required one: the transport is joined first.
+    mod adverse {
+        use super::*;
+        use orch_core::store::{
+            Filter, PageRequest,
+            leases::{Lease, restart::PeerReservationState},
+        };
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        const ALIAS: &str = "w1";
+        const AGENT: &str = "w-agent@w1";
+
+        /// Let every ready task take one turn, `n` times.
+        async fn turns(n: usize) {
+            for _ in 0..n {
+                tokio::task::yield_now().await;
+            }
+        }
+
+        /// Remembers a wake that arrives between one poll and the wait for it.
+        struct Waken(tokio::sync::Notify);
+        impl std::task::Wake for Waken {
+            fn wake(self: Arc<Self>) {
+                self.0.notify_one();
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.notify_one();
+            }
+        }
+
+        /// A future polled by hand, one poll at a time, that waits for its own
+        /// wake between polls and is dropped whenever its holder says so. On
+        /// this single-threaded runtime a task the future spawned does not run
+        /// until the holder next awaits something.
+        struct Hand {
+            wake: Arc<Waken>,
+            waker: std::task::Waker,
+        }
+        impl Hand {
+            fn new() -> Self {
+                let wake = Arc::new(Waken(tokio::sync::Notify::new()));
+                Self {
+                    waker: std::task::Waker::from(wake.clone()),
+                    wake,
+                }
+            }
+            fn poll<F: Future + ?Sized>(&self, future: Pin<&mut F>) -> Poll<F::Output> {
+                future.poll(&mut Context::from_waker(&self.waker))
+            }
+            async fn woken(&self) {
+                tokio::time::timeout(Duration::from_secs(10), self.wake.0.notified())
+                    .await
+                    .expect("the pending future made no progress");
+            }
+        }
+
+        /// Poll `future` by hand at most `polls` times, waiting for its own wake
+        /// between polls. Returns its output and the poll that produced it, or
+        /// `None` when it is dropped unfinished right after the last poll with
+        /// no turn in between. On this single-threaded runtime whatever that
+        /// last poll spawned is then admitted and has not yet run.
+        async fn drive<F: Future>(future: F, polls: usize) -> (Option<F::Output>, usize) {
+            let hand = Hand::new();
+            let mut future = std::pin::pin!(future);
+            for at in 1..=polls {
+                if at > 1 {
+                    hand.woken().await;
+                }
+                if let Poll::Ready(output) = hand.poll(future.as_mut()) {
+                    return (Some(output), at);
+                }
+            }
+            (None, polls)
+        }
+
+        /// Begin the transport's stop and keep the rest of it to be joined.
+        /// The first poll revokes admission and stops the hub before the stop
+        /// first waits, and nothing else runs until the caller awaits, so a
+        /// task spawned earlier and not yet polled is polled after the revoke.
+        fn begin_stop(transport: NativePeerRuntime) -> Pin<Box<impl Future<Output = ()>>> {
+            let mut stop = Box::pin(transport.shutdown());
+            let _ = Hand::new().poll(stop.as_mut());
+            stop
+        }
+
+        fn remote(task: &str, key: &str) -> NativeRemoteDispatch {
+            NativeRemoteDispatch {
+                task: task.into(),
+                agent: AGENT.into(),
+                key: format!("request-{key}-0123456789"),
+                explicit: false,
+            }
+        }
+
+        /// Weak references to everything the last release is about, taken
+        /// while the caller still holds the strong ones. Each holder is its own
+        /// assertion, so a failure names the one holder that is still there.
+        struct Canaries {
+            hub: Weak<dyn RemoteBridge>,
+            hub_owner: Weak<Observed>,
+            facade: Weak<NativePeerOwner>,
+            root: std::path::PathBuf,
+            seeded: Vec<String>,
+        }
+        impl Canaries {
+            fn of(live: &Live) -> Self {
+                Self {
+                    hub: Arc::downgrade(live.bridge.as_ref().expect("the bridge handle is held")),
+                    hub_owner: live.hub_owner.clone(),
+                    facade: live.facade.clone(),
+                    root: live.root.path().to_path_buf(),
+                    seeded: live.seeded.clone(),
+                }
+            }
+            fn assert_held(&self, when: &str) {
+                assert!(self.hub.upgrade().is_some(), "{when}: the hub is gone");
+                assert!(
+                    self.hub_owner.upgrade().is_some(),
+                    "{when}: the hub's owner reference is gone"
+                );
+                assert!(
+                    self.facade.upgrade().is_some(),
+                    "{when}: the native owner is gone"
+                );
+                assert!(
+                    data_dir_is_held(&self.root),
+                    "{when}: the data directory is not locked"
+                );
+            }
+            /// A joined release is complete when the call returns, so the hub,
+            /// its owner reference and the native owner are checked with no turn
+            /// in between. The directory lock is released by the storage's own
+            /// teardown after the last holder, so it is the one waited for.
+            fn assert_joined_absent(&self, when: &str) {
+                assert!(self.hub.upgrade().is_none(), "{when}: the hub is held");
+                assert!(
+                    self.hub_owner.upgrade().is_none(),
+                    "{when}: the hub's owner reference is held"
+                );
+                assert!(
+                    self.facade.upgrade().is_none(),
+                    "{when}: the native owner is held"
+                );
+            }
+            /// For an abort, which releases at the task's next turn rather than
+            /// at a join: each holder is waited for on its own.
+            async fn settle_absent(&self, when: &str) {
+                settled(&format!("{when}: the hub"), || self.hub.upgrade().is_none()).await;
+                settled(&format!("{when}: the hub's owner reference"), || {
+                    self.hub_owner.upgrade().is_none()
+                })
+                .await;
+                settled(&format!("{when}: the native owner"), || {
+                    self.facade.upgrade().is_none()
+                })
+                .await;
+                settled(&format!("{when}: the data directory lock"), || {
+                    !data_dir_is_held(&self.root)
+                })
+                .await;
+            }
+            /// The final state, checked again after more turns than any release
+            /// needs: nothing came back, and the directory is still free.
+            async fn assert_stays_absent(&self, when: &str) {
+                turns(32).await;
+                self.assert_joined_absent(when);
+                assert!(
+                    !data_dir_is_held(&self.root),
+                    "{when}: the data directory was locked again"
+                );
+            }
+        }
+
+        type TaskRow = (String, orch_domain::TaskStatus, u32, Option<String>);
+
+        /// A claim as far as the caller can name it from what it observed. A
+        /// field the caller could not observe is `None`, and is then checked
+        /// only for agreement among the durable rows.
+        #[derive(Clone, Debug)]
+        struct Claim {
+            task: String,
+            /// The run, when a `Submitted`, `Held` or replay reply, or the exec
+            /// key of a Submit the worker decoded, names it.
+            run: Option<String>,
+            /// Only a `Submitted` or `Held` reply carries the epoch.
+            epoch: Option<u64>,
+        }
+        impl Claim {
+            /// A reply that named the task, the run and the epoch.
+            fn named((task, run, epoch): (String, String, u64)) -> Self {
+                Self {
+                    task,
+                    run: Some(run),
+                    epoch: Some(epoch),
+                }
+            }
+            /// A reply the caller lost, and no Submit crossed: the task is the
+            /// one the caller asked for and everything else is durable only.
+            fn lost(task: &str) -> Self {
+                Self {
+                    task: task.into(),
+                    run: None,
+                    epoch: None,
+                }
+            }
+        }
+
+        /// What the reopened directory holds, once the lock is reacquired.
+        #[derive(Debug)]
+        struct Terminal {
+            /// Every lease, ordered by task.
+            leases: Vec<Lease>,
+            /// Every Run row, whatever task it names, ordered by id.
+            runs: Vec<orch_domain::Run>,
+            /// The original reservation stored under each lease's run, in the
+            /// order of the leases.
+            reservations: Vec<Option<PeerReservationRecord>>,
+            /// The seeded tasks, the wide one only when it was seeded.
+            tasks: Vec<TaskRow>,
+            /// Rows of every application table that holds any.
+            rows: std::collections::BTreeMap<String, usize>,
+            /// Every task the fixture seeded; each must be in `tasks`.
+            seeded: Vec<String>,
+        }
+        impl Terminal {
+            fn task(&self, id: &str) -> Option<&TaskRow> {
+                self.tasks.iter().find(|row| row.0 == id)
+            }
+            fn lease(&self, id: &str) -> Option<&Lease> {
+                self.leases.iter().find(|row| row.task == id)
+            }
+            /// The directory holds exactly `claims`, each whole and each
+            /// matching what the caller observed of it, and nothing else: no
+            /// Run without a lease, no lease without its Run, no reservation
+            /// or request key beyond them, and the unclaimed seeded tasks are
+            /// exactly what the seed was.
+            fn assert_claims(&self, claims: &[Claim], tag: &str) {
+                for claim in claims {
+                    assert!(
+                        self.seeded.contains(&claim.task),
+                        "{tag}: a claim for {}, which the fixture never seeded: {self:?}",
+                        claim.task
+                    );
+                }
+                for id in &self.seeded {
+                    match claims.iter().find(|claim| &claim.task == id) {
+                        Some(claim) => self.assert_claimed(claim, tag),
+                        None => self.assert_untouched(id, tag),
+                    }
+                }
+                assert_eq!(
+                    self.rows.get("tasks").copied().unwrap_or(0),
+                    self.seeded.len(),
+                    "{tag}: a task row beyond or short of the seed: {self:?}"
+                );
+                assert_eq!(
+                    self.leases.len(),
+                    claims.len(),
+                    "{tag}: a lease beyond the claims: {self:?}"
+                );
+                let mut lease_runs: Vec<&str> =
+                    self.leases.iter().map(|lease| lease.run.as_str()).collect();
+                lease_runs.sort();
+                let run_rows: Vec<&str> = self.runs.iter().map(|run| run.id.as_str()).collect();
+                assert_eq!(
+                    run_rows, lease_runs,
+                    "{tag}: a Run without a lease, or a lease without its Run: {self:?}"
+                );
+                for table in ["runs", "leases", "peer_reservations", "request_keys"] {
+                    assert_eq!(
+                        self.rows.get(table).copied().unwrap_or(0),
+                        claims.len(),
+                        "{tag}: {table} rows beyond the claims: {self:?}"
+                    );
+                }
+            }
+            fn assert_untouched(&self, id: &str, tag: &str) {
+                let task = self
+                    .task(id)
+                    .unwrap_or_else(|| panic!("{tag}: the seeded {id} row is missing: {self:?}"));
+                assert_eq!(
+                    (&task.1, task.2, task.3.as_deref()),
+                    (&orch_domain::TaskStatus::Todo, 0, None),
+                    "{tag}: {id} holds no claim and must be untouched: {self:?}"
+                );
+                assert!(
+                    self.lease(id).is_none(),
+                    "{tag}: {id}: stray lease: {self:?}"
+                );
+                assert!(
+                    self.runs.iter().all(|run| run.task_id != id),
+                    "{tag}: {id}: a Run with no claim: {self:?}"
+                );
+            }
+            fn assert_claimed(&self, claim: &Claim, tag: &str) {
+                let id = claim.task.as_str();
+                let task = self.task(id).expect("seeded");
+                assert_eq!(
+                    (&task.1, task.2, task.3.as_deref()),
+                    (&orch_domain::TaskStatus::InProgress, 1, Some(AGENT)),
+                    "{tag}: {id} holds a lease and must be in progress: {self:?}"
+                );
+                let lease = self
+                    .lease(id)
+                    .unwrap_or_else(|| panic!("{tag}: {id}: no lease: {self:?}"));
+                if let Some(run) = &claim.run {
+                    assert_eq!(&lease.run, run, "{tag}: {id}: not the run observed");
+                }
+                if let Some(epoch) = claim.epoch {
+                    assert_eq!(lease.epoch, epoch, "{tag}: {id}: not the epoch observed");
+                }
+                assert_eq!(lease.agent, AGENT, "{tag}: {id}");
+                let run = self
+                    .runs
+                    .iter()
+                    .find(|run| run.id == lease.run)
+                    .unwrap_or_else(|| panic!("{tag}: {id}: the lease has no Run: {self:?}"));
+                assert_eq!(
+                    (
+                        run.task_id.as_str(),
+                        run.agent_id.as_str(),
+                        run.attempt,
+                        run.status,
+                        run.workspace_path.as_str(),
+                    ),
+                    (id, AGENT, 1, orch_domain::RunStatus::Preparing, "remote:w1"),
+                    "{tag}: {id}: the Run is not what a claim creates: {run:?}"
+                );
+                assert!(
+                    run.finished_at.is_none() && run.pid.is_none() && run.error.is_none(),
+                    "{tag}: {id}: the drain finished or started the Run: {run:?}"
+                );
+                let at = self
+                    .leases
+                    .iter()
+                    .position(|other| other.task == id)
+                    .expect("found above");
+                let record = self.reservations[at]
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("{tag}: {id}: no reservation: {self:?}"));
+                assert_eq!(
+                    record.reservation.lease, *lease,
+                    "{tag}: {id}: the reservation names another lease"
+                );
+                assert_eq!(record.reservation.alias, ALIAS, "{tag}: {id}");
+                assert_eq!(record.reservation.execution_key, lease.run, "{tag}: {id}");
+                assert!(record.reservation.valid(), "{tag}: {id}: {record:?}");
+                assert_ne!(
+                    record.state,
+                    PeerReservationState::Closed,
+                    "{tag}: {id}: a drain closed the reservation"
+                );
+            }
+        }
+
+        async fn terminal(root: &std::path::Path, seeded: &[String]) -> Terminal {
+            let data = owner::acquire(root).await;
+            let storage =
+                SqliteStorage::open(data.clone(), orch_infra::sqlite::StorageOptions::default())
+                    .unwrap();
+            let view = storage.read(owner::caller()).await.unwrap();
+            let leases = view.read_leases().await.unwrap();
+            let mut runs = Vec::new();
+            let mut request = PageRequest::default();
+            loop {
+                let page = view
+                    .list(
+                        &Filter::Runs {
+                            task: None,
+                            agent: None,
+                        },
+                        &request,
+                    )
+                    .await
+                    .unwrap();
+                for row in page.items {
+                    let Entity::Run(run) = row.entity else {
+                        panic!("a Run listing returned {:?}", row.entity)
+                    };
+                    runs.push(*run);
+                }
+                match page.next_cursor {
+                    Some(cursor) => request.cursor = Some(cursor),
+                    None => break,
+                }
+            }
+            runs.sort_by(|a, b| a.id.cmp(&b.id));
+            let mut reservations = Vec::new();
+            for lease in &leases {
+                reservations.push(view.read_peer_reservation(ALIAS, &lease.run).await.unwrap());
+            }
+            let mut tasks = Vec::new();
+            for id in seeded {
+                let Some(row) = view.get(EntityKind::Task, id).await.unwrap() else {
+                    continue;
+                };
+                let Entity::Task(task) = row.entity else {
+                    panic!("{id} is not a task")
+                };
+                tasks.push((id.clone(), task.status, task.attempts, task.assignee));
+            }
+            drop(view);
+            storage.close().await.unwrap();
+            let rows = owner::inventory(&data)
+                .into_iter()
+                .filter(|(_, rows)| !rows.is_empty())
+                .map(|(table, rows)| (table, rows.len()))
+                .collect();
+            Terminal {
+                leases,
+                runs,
+                reservations,
+                tasks,
+                rows,
+                seeded: seeded.to_vec(),
+            }
+        }
+
+        /// What a `Submitted` or `Held` reply says of the claim it reports,
+        /// every field it carries bound: the task the caller asked for, the one
+        /// agent and alias the fixture selects, and (for `Held`) that a refusal
+        /// says why. The run and the epoch go back in the claim, which the
+        /// durable rows are then required to hold. Any other reply names no
+        /// claim.
+        fn named_reply(asked: &str, reply: &NativeRemoteOutcome, tag: &str) -> Option<Claim> {
+            let (task, run, agent, alias, epoch) = match reply {
+                NativeRemoteOutcome::Submitted {
+                    task,
+                    run,
+                    agent,
+                    alias,
+                    epoch,
+                } => (task, run, agent, alias, epoch),
+                NativeRemoteOutcome::Held {
+                    task,
+                    run,
+                    agent,
+                    alias,
+                    epoch,
+                    reason,
+                } => {
+                    assert!(!reason.is_empty(), "{tag}: a refusal says why: {reply:?}");
+                    (task, run, agent, alias, epoch)
+                }
+                _ => return None,
+            };
+            assert_eq!(
+                task, asked,
+                "{tag}: the reply names another task: {reply:?}"
+            );
+            assert_eq!(
+                (agent.as_str(), alias.as_str()),
+                (AGENT, ALIAS),
+                "{tag}: the reply names another agent or alias: {reply:?}"
+            );
+            assert!(!run.is_empty(), "{tag}: the reply names no run: {reply:?}");
+            Some(Claim::named((task.clone(), run.clone(), *epoch)))
+        }
+
+        /// The lease a `Submitted` outcome promised for `asked`: task, run, epoch.
+        fn submitted(asked: &str, outcome: NativeRemoteOutcome) -> (String, String, u64) {
+            match named_reply(asked, &outcome, "submitted") {
+                Some(claim) if matches!(outcome, NativeRemoteOutcome::Submitted { .. }) => (
+                    claim.task,
+                    claim.run.expect("a reply names its run"),
+                    claim.epoch.expect("a reply names its epoch"),
+                ),
+                _ => panic!("not submitted: {outcome:?}"),
+            }
+        }
+
+        /// Owner and transport, drained in the required order, and the
+        /// handles released one at a time. The assertion at each step is made
+        /// at the moment the call returned, with no turn in between.
+        #[tokio::test]
+        async fn each_drain_has_joined_when_it_returns_and_each_holder_is_absent_at_its_own_check()
+        {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut live = open(&listener).await;
+            let first = submitted(TASK_ONE, live.dispatch(TASK_ONE, "one").await.unwrap());
+            live.until_submits(1).await;
+            assert_eq!(live.submitted_keys(), vec![first.1.clone()]);
+            let canaries = Canaries::of(&live);
+            let hub_live = live.hub_strong();
+
+            live.transport.take().unwrap().shutdown().await;
+            let hub_after_transport = live.hub_strong();
+            assert!(
+                hub_after_transport < hub_live && hub_after_transport > 2,
+                "the transport's tasks have all ended: {hub_live} then {hub_after_transport}"
+            );
+            canaries.assert_held("transport joined, owner not drained");
+            assert_handles_revoked(&live, "joined-transport");
+
+            let report = live.runtime().shutdown().await;
+            assert_eq!(
+                report,
+                orch_engine::NativeShutdown {
+                    completed: 0,
+                    failed: 0,
+                    restart_remaining: 0,
+                    workspace_outstanding: vec![],
+                }
+            );
+            assert_eq!(
+                live.hub_strong(),
+                2,
+                "the owner's drain returned while it still held the hub"
+            );
+            canaries.assert_held("owner drained, caller handles held");
+            assert_handles_revoked(&live, "joined-owner");
+
+            drop(live.bridge.take());
+            assert!(
+                canaries.hub.upgrade().is_some() && canaries.hub_owner.upgrade().is_some(),
+                "the authority handle alone still holds the hub"
+            );
+            drop(live.authority.take());
+            assert!(
+                canaries.hub.upgrade().is_none(),
+                "the last handle was released and the hub is still held"
+            );
+            assert!(
+                canaries.hub_owner.upgrade().is_none(),
+                "the hub is gone and the transport's owner reference is still held"
+            );
+            assert!(
+                canaries.facade.upgrade().is_some(),
+                "the native owner is still held by the caller"
+            );
+            assert!(data_dir_is_held(&canaries.root));
+
+            drop(live.runtime.take());
+            assert!(
+                canaries.facade.upgrade().is_none(),
+                "the last native owner was dropped and is still held"
+            );
+            canaries.settle_absent("last owner dropped").await;
+            canaries.assert_stays_absent("after further turns").await;
+            assert_eq!(live.log.count("hub-owner-dropped"), 1);
+
+            let rows = terminal(&canaries.root, &canaries.seeded).await;
+            rows.assert_claims(&[Claim::named(first)], "orderly");
+        }
+
+        /// The three things a caller can lose.
+        #[derive(Clone, Copy, Debug)]
+        enum Custodian {
+            Owner,
+            Transport,
+            Handles,
+        }
+
+        /// The caller is lost with no drain at all: its owner, its transport
+        /// and its two handles are simply dropped, in this order. The data
+        /// directory, the hub, its owner reference and the native owner each
+        /// stay held until the last of the three is gone, and none stays held
+        /// after it.
+        async fn caller_loss(order: [Custodian; 3]) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut live = open(&listener).await;
+            let first = submitted(TASK_ONE, live.dispatch(TASK_ONE, "one").await.unwrap());
+            live.until_submits(1).await;
+            let canaries = Canaries::of(&live);
+            for (at, lost) in order.iter().enumerate() {
+                match lost {
+                    Custodian::Owner => drop(live.runtime.take()),
+                    Custodian::Transport => drop(live.transport.take()),
+                    Custodian::Handles => {
+                        drop(live.bridge.take());
+                        drop(live.authority.take());
+                    }
+                }
+                if matches!(lost, Custodian::Transport) {
+                    // A dropped transport closes its socket whatever else the
+                    // caller still holds, and refuses what is still held.
+                    live.until_eof().await;
+                    if live.bridge.is_some() {
+                        assert_handles_revoked(&live, "transport dropped");
+                    }
+                }
+                if at < 2 {
+                    turns(16).await;
+                    canaries.assert_held(&format!(
+                        "{order:?}: {lost:?} lost, {:?} still held",
+                        &order[at + 1..]
+                    ));
+                }
+            }
+            canaries
+                .settle_absent(&format!("{order:?}: the last custodian lost"))
+                .await;
+            canaries.assert_stays_absent(&format!("{order:?}")).await;
+            assert_eq!(live.log.count("hub-owner-dropped"), 1, "{order:?}");
+            assert_eq!(live.submits(), 1, "{order:?}: nothing was resent");
+            assert_eq!(live.submitted_keys(), vec![first.1.clone()], "{order:?}");
+
+            let rows = terminal(&canaries.root, &canaries.seeded).await;
+            rows.assert_claims(&[Claim::named(first)], &format!("{order:?}"));
+        }
+
+        macro_rules! caller_loss_in_order {
+            ($name:ident, $a:ident, $b:ident, $c:ident) => {
+                #[tokio::test]
+                async fn $name() {
+                    caller_loss([Custodian::$a, Custodian::$b, Custodian::$c]).await;
+                }
+            };
+        }
+        caller_loss_in_order!(
+            a_lost_caller_dropping_owner_then_transport_then_handles_releases_only_at_the_last,
+            Owner,
+            Transport,
+            Handles
+        );
+        caller_loss_in_order!(
+            a_lost_caller_dropping_owner_then_handles_then_transport_releases_only_at_the_last,
+            Owner,
+            Handles,
+            Transport
+        );
+        caller_loss_in_order!(
+            a_lost_caller_dropping_transport_then_owner_then_handles_releases_only_at_the_last,
+            Transport,
+            Owner,
+            Handles
+        );
+        caller_loss_in_order!(
+            a_lost_caller_dropping_transport_then_handles_then_owner_releases_only_at_the_last,
+            Transport,
+            Handles,
+            Owner
+        );
+        caller_loss_in_order!(
+            a_lost_caller_dropping_handles_then_owner_then_transport_releases_only_at_the_last,
+            Handles,
+            Owner,
+            Transport
+        );
+        caller_loss_in_order!(
+            a_lost_caller_dropping_handles_then_transport_then_owner_releases_only_at_the_last,
+            Handles,
+            Transport,
+            Owner
+        );
+
+        const TASK_WIDE: &str = "tsk_r39_wide";
+
+        /// The same construction as `open`, with `extra` tasks seeded beside
+        /// the three, and the first task's description as given.
+        async fn open_with(
+            listener: &tokio::net::TcpListener,
+            extra: Vec<Entity>,
+            one: String,
+        ) -> Live {
+            let (root, data) = owner::root();
+            let mut tasks = vec![
+                owner::task(TASK_ONE, one),
+                owner::task(TASK_TWO, "two".into()),
+                owner::task(TASK_THREE, "three".into()),
+            ];
+            tasks.extend(extra);
+            let seeded: Vec<String> = tasks
+                .iter()
+                .map(|entity| match entity {
+                    Entity::Task(task) => task.id.clone(),
+                    other => panic!("the fixture seeds tasks only, not {other:?}"),
+                })
+                .collect();
+            owner::seed(root.path(), data.clone(), tasks).await;
+            let dir = root.path();
+            let image = dir.join("held-image");
+            std::fs::copy(std::env::current_exe().unwrap(), &image).unwrap();
+            std::fs::set_permissions(&image, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let environment = EnvSnapshot {
+                base: vec![
+                    ("PATH".into(), dir.as_os_str().into()),
+                    ("HOME".into(), dir.as_os_str().into()),
+                ],
+                forced: vec![],
+            };
+            let seams = EngineSeams {
+                global_config_path: Some(dir.join("global.yml")),
+                claude_prompt_directory: Some(dir.join("claude-prompts")),
+                ..Default::default()
+            };
+            let runtime =
+                NativeRuntime::build(dir.into(), data, owner::caller(), image, environment, seams)
+                    .await
+                    .unwrap();
+            let paths = Paths::new(dir);
+            FileRemoteStore::new(paths.clone())
+                .add(RemoteConfig {
+                    alias: ALIAS.into(),
+                    addr: listener.local_addr().unwrap().to_string(),
+                    added_at: "now".into(),
+                })
+                .await
+                .unwrap();
+            // The file daemon's liveness stands in as a lock held by this process.
+            tokio::fs::write(paths.lock_path(), std::process::id().to_string())
+                .await
+                .unwrap();
+
+            let log = Log::default();
+            let facade = Arc::downgrade(&runtime.owner());
+            let observed = Arc::new(Observed {
+                inner: runtime.owner(),
+                log: log.clone(),
+            });
+            let hub_owner = Arc::downgrade(&observed);
+            let mut transport =
+                NativePeerRuntime::prepare(observed, runtime.take_issuer().unwrap())
+                    .await
+                    .unwrap();
+            let bridge = transport.bridge();
+            let authority = transport.execution_authority();
+            runtime
+                .install_transport(
+                    bridge.clone(),
+                    authority.clone(),
+                    transport.take_recovered(),
+                )
+                .unwrap();
+            transport.start();
+            let (io, _controller) = tokio::time::timeout(
+                Duration::from_secs(5),
+                handshake_advertising(
+                    listener,
+                    Some(1),
+                    owner::WORKER,
+                    None,
+                    vec![owner::advertised()],
+                ),
+            )
+            .await
+            .unwrap();
+            Live {
+                root,
+                runtime: Some(runtime),
+                transport: Some(transport),
+                bridge: Some(bridge),
+                authority: Some(authority),
+                facade,
+                hub_owner,
+                log: log.clone(),
+                worker: Worker::spawn(io, log),
+                seeded,
+            }
+        }
+
+        /// `open`, and then the worker is selectable. A request whose Submit
+        /// cannot fit one frame is refused as `Unsendable` only after the worker
+        /// has been selected and before any claim, so it proves readiness and
+        /// leaves nothing behind. A dispatch that follows then has no "not ready"
+        /// attempt to retry, and every poll it takes is on the claim's own path,
+        /// which does not depend on how long the link took to come up.
+        async fn open_ready(listener: &tokio::net::TcpListener, weight: Weight) -> Live {
+            let live = open_with(
+                listener,
+                vec![owner::task(TASK_WIDE, "\\".repeat(560_000))],
+                weight.description(),
+            )
+            .await;
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    match live
+                        .runtime()
+                        .dispatch_remote(remote(TASK_WIDE, "ready"))
+                        .await
+                    {
+                        Ok(NativeRemoteOutcome::Unsendable(_)) => break,
+                        Ok(NativeRemoteOutcome::Blocked("unavailable" | "remote")) => {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                        other => panic!("the readiness probe was {other:?}"),
+                    }
+                }
+            })
+            .await
+            .expect("the worker became selectable");
+            live
+        }
+
+        /// How heavy the claimed task is. A heavy task's description, and so
+        /// the Run's prompt that the claim stores, is large enough that the
+        /// writer takes far longer to commit its claim than the scheduler takes
+        /// to join the transport. That only makes an admitted phase more likely
+        /// to still be unfinished when the owner's drain begins, and nothing
+        /// below depends on it for correctness.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Weight {
+            Light,
+            Heavy,
+        }
+        impl Weight {
+            fn description(self) -> String {
+                match self {
+                    Weight::Light => "one".into(),
+                    Weight::Heavy => "a".repeat(400_000),
+                }
+            }
+        }
+
+        /// How many polls one uncancelled dispatch takes once the worker is
+        /// selectable: one claim, whose phase is spawned by the poll before the
+        /// last.
+        async fn polls_to_finish(weight: Weight) -> usize {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let live = open_ready(&listener, weight).await;
+            let (outcome, polls) = drive(
+                live.runtime()
+                    .dispatch_remote(remote(TASK_ONE, "calibration")),
+                usize::MAX,
+            )
+            .await;
+            submitted(TASK_ONE, outcome.expect("driven to its end").unwrap());
+            polls
+        }
+
+        /// The poll counts after which a dispatch's caller is lost: the first
+        /// poll, the middle, every poll of the last eight where the claim is
+        /// spawned and in flight, and the one that finishes it. The outcome
+        /// asserted at every count is the same, and the sweeps that depend on
+        /// reaching the claim say so when the window missed it.
+        fn loss_polls(total: usize) -> Vec<usize> {
+            let mut counts = vec![1, total / 2, total];
+            counts.extend((1..=8).filter_map(|back| total.checked_sub(back)));
+            counts.retain(|polls| *polls >= 1);
+            counts.sort();
+            counts.dedup();
+            counts
+        }
+
+        /// The only dispatch's caller is lost after `polls` polls, so it may have
+        /// claimed nothing, or claimed and been lost before it heard. Replaying
+        /// the same key is its own receipt: exactly one claim and one Submit
+        /// for it either way. The transport is then joined first, then the
+        /// owner, then every holder is released and the rows are read back.
+        /// Returns what the replay found and whether the dispatch finished
+        /// before it was lost.
+        async fn lost_dispatch_caller_then_replay(polls: usize) -> (&'static str, bool) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut live = open_ready(&listener, Weight::Light).await;
+            let canaries = Canaries::of(&live);
+            let tag = format!("lost after {polls} polls");
+
+            let (lost, _) = drive(
+                live.runtime().dispatch_remote(remote(TASK_ONE, "lost")),
+                polls,
+            )
+            .await;
+            let (run, epoch, saw) = match live.dispatch(TASK_ONE, "lost").await {
+                Ok(reply @ NativeRemoteOutcome::Submitted { .. }) => {
+                    let named = named_reply(TASK_ONE, &reply, &tag).expect("a Submitted names it");
+                    (
+                        named.run.expect("a reply names its run"),
+                        named.epoch,
+                        "claimed by the replay",
+                    )
+                }
+                Ok(NativeRemoteOutcome::Replay(Some(run))) => {
+                    (run, None, "claimed by the lost caller")
+                }
+                other => panic!("{tag}: the replay of a lost dispatch was {other:?}"),
+            };
+            // A caller that was not lost before it heard was told which claim
+            // it made, and that is the claim the replay is the receipt of.
+            let (epoch, finished) = match &lost {
+                Some(Ok(told)) => {
+                    let told = named_reply(TASK_ONE, told, &tag)
+                        .unwrap_or_else(|| panic!("{tag}: a finished dispatch said {told:?}"));
+                    assert_eq!(
+                        told.run.as_deref(),
+                        Some(run.as_str()),
+                        "{tag}: the lost caller's reply and the replay name different runs"
+                    );
+                    (epoch.or(told.epoch), Some(told))
+                }
+                Some(Err(error)) => panic!("{tag}: the dispatch finished with {error:?}"),
+                None => (epoch, None),
+            };
+            if let (Some(told), Some(replayed)) = (&finished, epoch) {
+                assert_eq!(told.epoch, Some(replayed), "{tag}: epochs differ");
+            }
+            eprintln!("R39 {tag}: lost {lost:?}, {saw}");
+
+            live.until_submits(1).await;
+            live.transport.take().unwrap().shutdown().await;
+            live.until_eof().await;
+            assert_eq!(
+                live.submitted_keys(),
+                vec![run.clone()],
+                "{tag}: one Submit for the one claim, carrying the run the receipt named"
+            );
+            assert_handles_revoked(&live, &tag);
+            canaries.assert_held(&format!("{tag}: transport joined, owner not drained"));
+            let report = live.runtime().shutdown().await;
+            assert_eq!(report.restart_remaining, 0, "{tag}: {report:?}");
+            assert!(report.workspace_outstanding.is_empty(), "{tag}: {report:?}");
+            assert_eq!(
+                live.hub_strong(),
+                2,
+                "{tag}: the owner's drain returned while it still held the hub"
+            );
+            drop(live.bridge.take());
+            drop(live.authority.take());
+            assert!(
+                canaries.hub.upgrade().is_none() && canaries.hub_owner.upgrade().is_none(),
+                "{tag}: both handles released and the hub is still held"
+            );
+            drop(live.runtime.take());
+            canaries
+                .settle_absent(&format!("{tag}: last owner dropped"))
+                .await;
+            canaries.assert_stays_absent(&tag).await;
+
+            let rows = terminal(&canaries.root, &canaries.seeded).await;
+            rows.assert_claims(
+                &[Claim {
+                    task: TASK_ONE.into(),
+                    run: Some(run),
+                    epoch,
+                }],
+                &tag,
+            );
+            (saw, lost.is_some())
+        }
+
+        #[tokio::test]
+        async fn a_dispatch_caller_lost_at_any_poll_leaves_one_claim_and_one_submit_for_its_key() {
+            let total = polls_to_finish(Weight::Light).await;
+            let mut seen = std::collections::BTreeSet::new();
+            for polls in loss_polls(total) {
+                seen.insert(lost_dispatch_caller_then_replay(polls).await);
+            }
+            eprintln!("R39 a dispatch takes {total} polls; reached {seen:?}");
+            assert!(
+                seen.contains(&("claimed by the lost caller", false)),
+                "no point lost the caller after its claim was admitted: {seen:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_committed_claim_from_a_lost_caller_stays_parked_through_transport_join() {
+            use orch_engine::peer_facade::R39ClaimBarrier;
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut live = open_ready(&listener, Weight::Light).await;
+            let canaries = Canaries::of(&live);
+            let (admitted, admission) = tokio::sync::oneshot::channel();
+            let (lost, caller_lost) = tokio::sync::oneshot::channel();
+            let (committed, commitment) = tokio::sync::oneshot::channel();
+            let (release, released) = tokio::sync::oneshot::channel();
+            {
+                let dispatch = R39ClaimBarrier {
+                    admitted,
+                    caller_lost,
+                    committed,
+                    release: released,
+                }
+                .scope(live.runtime().dispatch_remote(remote(TASK_ONE, "barrier")));
+                tokio::select! {
+                    arrived = admission => arrived.expect("the claim was admitted"),
+                    reply = dispatch => panic!("dispatch returned before caller loss: {reply:?}"),
+                    _ = tokio::time::sleep(Duration::from_secs(10)) => panic!("claim admission timed out"),
+                }
+            }
+            lost.send(())
+                .expect("the admitted claim survives caller loss");
+            let (task, execution_key, epoch) =
+                tokio::time::timeout(Duration::from_secs(10), commitment)
+                    .await
+                    .expect("the claim committed after caller loss")
+                    .expect("the claim reached the barrier");
+            assert_eq!(task, TASK_ONE);
+            assert!(!execution_key.is_empty());
+            assert!(epoch > 0);
+            eprintln!("R39 parked after caller loss: {task} {execution_key} epoch {epoch}");
+            assert!(
+                live.submitted_keys().is_empty(),
+                "Submit before transport stop"
+            );
+
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                live.transport.take().unwrap().shutdown(),
+            )
+            .await
+            .expect("transport joins while the committed claim is parked");
+            live.until_eof().await;
+            assert_handles_revoked(&live, "transport joined with claim parked");
+            canaries.assert_held("transport joined with surviving custodian");
+            assert!(
+                !release.is_closed(),
+                "claim left the barrier before transport joined"
+            );
+            assert!(
+                live.submitted_keys().is_empty(),
+                "Submit before transport joined"
+            );
+            eprintln!("R39 transport joined with the claim still parked");
+
+            assert!(
+                drive(live.runtime().shutdown(), 1).await.0.is_none(),
+                "owner drain must still be pending with the claim parked"
+            );
+            release
+                .send(())
+                .expect("the same claim is still parked at cancellation");
+            let report = tokio::time::timeout(Duration::from_secs(10), live.runtime().shutdown())
+                .await
+                .expect("a new drain joins the released claim");
+            assert_eq!(report.failed, 1, "{report:?}");
+            assert_eq!(report.completed, 0, "{report:?}");
+            assert_eq!(report.restart_remaining, 0, "{report:?}");
+            assert!(report.workspace_outstanding.is_empty(), "{report:?}");
+            assert_eq!(
+                live.hub_strong(),
+                2,
+                "owner must release its hub at drain return"
+            );
+
+            canaries.assert_held("owner drained with caller handles still held");
+            drop(live.bridge.take());
+            drop(live.authority.take());
+            assert!(canaries.hub.upgrade().is_none(), "last hub handle released");
+            assert!(
+                canaries.hub_owner.upgrade().is_none(),
+                "last hub owner released"
+            );
+            drop(live.runtime.take());
+            canaries.assert_joined_absent("last owner dropped");
+            settled("data directory unlocked", || {
+                !data_dir_is_held(&canaries.root)
+            })
+            .await;
+            canaries
+                .assert_stays_absent("after the last owner dropped")
+                .await;
+            assert!(
+                live.submitted_keys().is_empty(),
+                "the stopped transport decoded a Submit"
+            );
+            let rows = terminal(&canaries.root, &canaries.seeded).await;
+            rows.assert_claims(
+                &[Claim::named((task, execution_key, epoch))],
+                "same committed claim",
+            );
+            assert_eq!(
+                rows.reservations[0].as_ref().unwrap().state,
+                PeerReservationState::Uncertain,
+                "an unsent claim stays uncertain for recovery"
+            );
+            eprintln!(
+                "R39 resumed owner drain: {report:?}; no Submit; durable claim and canaries verified"
+            );
+        }
+
+        /// Where the claim of a lost caller ended, as the worker and the
+        /// durable rows say.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+        enum Ended {
+            /// No lease, no Run, no Submit.
+            Nowhere,
+            /// Committed, and the stopped transport refused the one Submit.
+            HeldUnsent,
+            /// Committed, and the one Submit crossed before the transport stopped.
+            Submitted,
+        }
+
+        /// Where the transport's stop begins against the admitted claim phase.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Stop {
+            /// Revoked before the phase's first poll: the phase finds a stopped
+            /// transport and must commit nothing.
+            BeforeFirstPhasePoll,
+            /// Revoked after the phase's first poll, which pinned the link and
+            /// handed the claim to the writer, and before anything that follows
+            /// the commit: the claim may still commit, and its one Submit must
+            /// then be refused.
+            AfterFirstPhasePoll,
+        }
+
+        /// How the owner is drained once the transport is joined.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Drain {
+            Once,
+            /// Polled once and cancelled, then called again.
+            CancelledThenResumed,
+        }
+
+        /// The only dispatch's caller is lost after `polls` polls, with the
+        /// owner, the transport and both handles still held by the caller. The
+        /// transport's stop begins at `stop`, and is joined first. Then the
+        /// owner is drained as `drain` says, and only after it has returned are
+        /// the handles released. Whatever the lost caller left admitted is the
+        /// owner's to join: the claim it left is read back whole, with no
+        /// Submit beyond the one that crossed before the stop.
+        /// Returns where the claim ended and whether the first drain was
+        /// cancelled still pending.
+        async fn lost_caller_then_transport_first(
+            polls: usize,
+            stop: Stop,
+            drain: Drain,
+            weight: Weight,
+        ) -> (Ended, bool) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut live = open_ready(&listener, weight).await;
+            let canaries = Canaries::of(&live);
+            let tag = format!("{weight:?}, {stop:?}, {drain:?}, lost after {polls} polls");
+
+            let (lost, _) = drive(
+                live.runtime().dispatch_remote(remote(TASK_ONE, "lost")),
+                polls,
+            )
+            .await;
+            if stop == Stop::AfterFirstPhasePoll {
+                turns(1).await;
+            }
+            begin_stop(live.transport.take().unwrap()).await;
+            live.until_eof().await;
+            assert_handles_revoked(&live, &tag);
+            canaries.assert_held(&format!("{tag}: transport joined, owner not drained"));
+            let submits_at_join = live.submits();
+
+            let (report, cancelled) = match drain {
+                Drain::Once => (live.runtime().shutdown().await, false),
+                Drain::CancelledThenResumed => match drive(live.runtime().shutdown(), 1).await {
+                    (Some(report), _) => (report, false),
+                    (None, _) => (live.runtime().shutdown().await, true),
+                },
+            };
+            assert_eq!(report.restart_remaining, 0, "{tag}: {report:?}");
+            assert!(report.workspace_outstanding.is_empty(), "{tag}: {report:?}");
+            assert_eq!(
+                live.hub_strong(),
+                2,
+                "{tag}: the owner's drain returned while it still held the hub"
+            );
+            canaries.assert_held(&format!("{tag}: owner drained, caller handles held"));
+            assert_handles_revoked(&live, &format!("{tag}: owner drained"));
+            drop(live.bridge.take());
+            drop(live.authority.take());
+            assert!(
+                canaries.hub.upgrade().is_none() && canaries.hub_owner.upgrade().is_none(),
+                "{tag}: both handles released and the hub is still held"
+            );
+            drop(live.runtime.take());
+            canaries.settle_absent(&tag).await;
+            canaries.assert_stays_absent(&tag).await;
+
+            let keys = live.submitted_keys();
+            assert_eq!(
+                keys.len(),
+                live.submits(),
+                "{tag}: every Submit the worker decoded has its key"
+            );
+            assert_eq!(
+                live.submits(),
+                submits_at_join,
+                "{tag}: the stopped transport sent nothing after it was joined"
+            );
+            let rows = terminal(&canaries.root, &canaries.seeded).await;
+            let (ended, mut claims) = match (rows.leases.len(), keys.len()) {
+                (0, 0) => (Ended::Nowhere, vec![]),
+                (1, 0) => (Ended::HeldUnsent, vec![Claim::lost(TASK_ONE)]),
+                (1, 1) => (
+                    Ended::Submitted,
+                    vec![Claim {
+                        task: TASK_ONE.into(),
+                        run: Some(keys[0].clone()),
+                        epoch: None,
+                    }],
+                ),
+                other => panic!("{tag}: leases and Submits {other:?}: {rows:?}"),
+            };
+            // A Submit that crossed was the finished dispatch's own, and the
+            // stopped transport was refused the one it had not yet sent. What
+            // that dispatch was told is every field it carries, and the run
+            // it names is the one the worker decoded.
+            if let Some(finished) = &lost {
+                assert_eq!(
+                    (ended, finished.is_ok()),
+                    (Ended::Submitted, true),
+                    "{tag}: {finished:?}"
+                );
+                let told = finished.as_ref().expect("checked above");
+                assert!(
+                    matches!(told, NativeRemoteOutcome::Submitted { .. }),
+                    "{tag}: a Submit crossed and the caller was told {told:?}"
+                );
+                let named = named_reply(TASK_ONE, told, &tag).expect("a Submitted names it");
+                assert_eq!(
+                    named.run.as_deref(),
+                    Some(keys[0].as_str()),
+                    "{tag}: the reply names another run than the Submit"
+                );
+                claims = vec![named];
+            }
+            rows.assert_claims(&claims, &tag);
+            // The owner reports the outcome of the phase it joined: a claim
+            // whose Submit was refused is the one typed failure here.
+            assert_eq!(
+                report.failed,
+                usize::from(ended == Ended::HeldUnsent),
+                "{tag}: {report:?}"
+            );
+            eprintln!("R39 {tag}: ended {ended:?}, first drain cancelled {cancelled}");
+            (ended, cancelled)
+        }
+
+        #[tokio::test]
+        async fn a_lost_caller_whose_claim_phase_ran_once_before_the_transport_stopped_is_held_unsent_and_joined_by_the_owner()
+         {
+            let total = polls_to_finish(Weight::Light).await;
+            let mut seen = std::collections::BTreeSet::new();
+            for polls in loss_polls(total) {
+                let (ended, _) = lost_caller_then_transport_first(
+                    polls,
+                    Stop::AfterFirstPhasePoll,
+                    Drain::Once,
+                    Weight::Light,
+                )
+                .await;
+                seen.insert(ended);
+            }
+            eprintln!("R39 a dispatch takes {total} polls; ended {seen:?}");
+            assert!(
+                seen.contains(&Ended::HeldUnsent),
+                "no point left an admitted claim whose Submit the stopped transport refused: {seen:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_lost_caller_whose_claim_phase_had_not_run_when_the_transport_stopped_commits_nothing()
+         {
+            let total = polls_to_finish(Weight::Light).await;
+            let mut seen = std::collections::BTreeSet::new();
+            for polls in loss_polls(total) {
+                let (ended, _) = lost_caller_then_transport_first(
+                    polls,
+                    Stop::BeforeFirstPhasePoll,
+                    Drain::Once,
+                    Weight::Light,
+                )
+                .await;
+                seen.insert(ended);
+            }
+            eprintln!("R39 a dispatch takes {total} polls; ended {seen:?}");
+            assert!(
+                seen.contains(&Ended::Nowhere),
+                "no point lost a caller whose claim phase met the stopped transport: {seen:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn an_owner_drain_cancelled_with_a_lost_caller_admitted_is_joined_by_the_next_call() {
+            let total = polls_to_finish(Weight::Heavy).await;
+            let (mut points, mut cancelled, mut held) = (0, 0, 0);
+            for polls in loss_polls(total) {
+                points += 1;
+                let (ended, was_cancelled) = lost_caller_then_transport_first(
+                    polls,
+                    Stop::AfterFirstPhasePoll,
+                    Drain::CancelledThenResumed,
+                    Weight::Heavy,
+                )
+                .await;
+                cancelled += usize::from(was_cancelled);
+                held += usize::from(ended == Ended::HeldUnsent);
+            }
+            eprintln!(
+                "R39 a dispatch takes {total} polls; {points} points, {cancelled} drains cancelled, {held} claims held unsent"
+            );
+            assert!(
+                cancelled >= 1,
+                "no drain was cancelled, so none was resumed"
+            );
+            assert!(
+                held >= 1,
+                "no point resumed a drain over an admitted claim the stopped transport refused"
+            );
+        }
+
+        /// The dispatch's caller is kept this time, and the transport's stop
+        /// begins after the phase's first poll, as in the lost-caller sweep.
+        /// What the caller is told is exact, so it binds the durable rows: a
+        /// `Held` or `Submitted` names task, run and epoch.
+        async fn kept_caller_then_transport_first(polls: usize) -> Ended {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut live = open_ready(&listener, Weight::Light).await;
+            let canaries = Canaries::of(&live);
+            let tag = format!("kept caller, {polls} polls before the stop");
+
+            let outcome = {
+                let runtime = live.runtime.as_ref().expect("the owner is held");
+                let hand = Hand::new();
+                let mut dispatch = Box::pin(runtime.dispatch_remote(remote(TASK_ONE, "kept")));
+                let mut early = None;
+                for at in 1..=polls {
+                    if at > 1 {
+                        hand.woken().await;
+                    }
+                    if let Poll::Ready(outcome) = hand.poll(dispatch.as_mut()) {
+                        early = Some(outcome);
+                        break;
+                    }
+                }
+                match early {
+                    Some(outcome) => {
+                        live.transport.take().unwrap().shutdown().await;
+                        outcome
+                    }
+                    None => {
+                        turns(1).await;
+                        begin_stop(live.transport.take().unwrap()).await;
+                        dispatch.await
+                    }
+                }
+            };
+            live.until_eof().await;
+            assert_handles_revoked(&live, &tag);
+            canaries.assert_held(&format!("{tag}: transport joined, owner not drained"));
+            let report = live.runtime().shutdown().await;
+            assert_eq!(report.restart_remaining, 0, "{tag}: {report:?}");
+            assert!(report.workspace_outstanding.is_empty(), "{tag}: {report:?}");
+            assert_eq!(
+                live.hub_strong(),
+                2,
+                "{tag}: the owner's drain returned while it still held the hub"
+            );
+            drop(live.bridge.take());
+            drop(live.authority.take());
+            drop(live.runtime.take());
+            canaries.settle_absent(&tag).await;
+            canaries.assert_stays_absent(&tag).await;
+
+            let keys = live.submitted_keys();
+            let rows = terminal(&canaries.root, &canaries.seeded).await;
+            eprintln!("R39 {tag}: {outcome:?}");
+            let (ended, claims) = match outcome {
+                Ok(reply @ NativeRemoteOutcome::Held { .. }) => {
+                    let named = named_reply(TASK_ONE, &reply, &tag).expect("a Held names it");
+                    assert!(keys.is_empty(), "{tag}: a held claim sent {keys:?}");
+                    (Ended::HeldUnsent, vec![named])
+                }
+                Ok(reply @ NativeRemoteOutcome::Submitted { .. }) => {
+                    let named = named_reply(TASK_ONE, &reply, &tag).expect("a Submitted names it");
+                    assert_eq!(
+                        keys,
+                        vec![named.run.clone().expect("a reply names its run")],
+                        "{tag}"
+                    );
+                    (Ended::Submitted, vec![named])
+                }
+                // A refusal before any commit: nothing at all, and an error
+                // says nothing about a claim, so only the rows may.
+                Ok(NativeRemoteOutcome::Blocked(_) | NativeRemoteOutcome::Unsendable(_)) => {
+                    assert!(keys.is_empty(), "{tag}: {keys:?}");
+                    (Ended::Nowhere, vec![])
+                }
+                other => panic!("{tag}: the kept caller was told {other:?}"),
+            };
+            rows.assert_claims(&claims, &tag);
+            assert_eq!(
+                report.failed,
+                usize::from(ended == Ended::HeldUnsent),
+                "{tag}: {report:?}"
+            );
+            ended
+        }
+
+        #[tokio::test]
+        async fn a_kept_caller_whose_claim_phase_ran_once_before_the_transport_stopped_is_told_exactly_what_the_rows_hold()
+         {
+            let total = polls_to_finish(Weight::Light).await;
+            let mut seen = std::collections::BTreeSet::new();
+            for polls in loss_polls(total) {
+                seen.insert(kept_caller_then_transport_first(polls).await);
+            }
+            eprintln!("R39 a dispatch takes {total} polls; ended {seen:?}");
+            assert!(
+                seen.contains(&Ended::HeldUnsent),
+                "no point told the caller its claim was held unsent: {seen:?}"
+            );
+        }
+
+        /// The hub's strong count once the transport is joined and nothing
+        /// else has been released: the caller's two handles and the two the
+        /// owner installed.
+        async fn hub_count_with_only_the_owner_and_the_handles() -> usize {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut live = open(&listener).await;
+            submitted(TASK_ONE, live.dispatch(TASK_ONE, "one").await.unwrap());
+            live.until_submits(1).await;
+            live.transport.take().unwrap().shutdown().await;
+            live.hub_strong()
+        }
+
+        /// The transport's shutdown is cancelled after `polls` polls, which
+        /// drops the transport. A drop aborts rather than joins, so the tasks'
+        /// hold on the hub ends at their next turn, which is its own, eventual
+        /// witness. The socket is closed, every retained handle is refused, and
+        /// then the owner's joined drain ends the owner's own hold at the
+        /// moment it returns. Returns whether the shutdown was cancelled.
+        async fn cancelled_transport_shutdown(polls: usize, owner_and_handles: usize) -> bool {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut live = open(&listener).await;
+            let first = submitted(TASK_ONE, live.dispatch(TASK_ONE, "one").await.unwrap());
+            live.until_submits(1).await;
+            let canaries = Canaries::of(&live);
+
+            let transport = live.transport.take().unwrap();
+            let (finished, _) = drive(transport.shutdown(), polls).await;
+            let cancelled = finished.is_none();
+            eprintln!(
+                "R39 transport shutdown cancelled after {polls} polls: finished {finished:?}"
+            );
+            live.until_eof().await;
+            assert_handles_revoked(&live, "transport shutdown cancelled");
+            // Eventual: the aborted tasks let the hub go.
+            settled("the transport's tasks released the hub", || {
+                live.hub_strong() == owner_and_handles
+            })
+            .await;
+            canaries.assert_held(&format!("polls {polls}: transport gone, owner not drained"));
+
+            // Immediate: what the owner held, it released before it returned.
+            let report = live.runtime().shutdown().await;
+            assert_eq!(report.failed, 0, "polls {polls}: {report:?}");
+            assert_eq!(report.restart_remaining, 0, "polls {polls}: {report:?}");
+            assert_eq!(
+                live.hub_strong(),
+                2,
+                "polls {polls}: the owner's drain returned while it still held the hub"
+            );
+            drop(live.bridge.take());
+            drop(live.authority.take());
+            assert!(
+                canaries.hub.upgrade().is_none() && canaries.hub_owner.upgrade().is_none(),
+                "polls {polls}: both handles released and the hub is still held"
+            );
+            drop(live.runtime.take());
+            canaries
+                .settle_absent(&format!("polls {polls}: last owner dropped"))
+                .await;
+            canaries
+                .assert_stays_absent(&format!("polls {polls}"))
+                .await;
+            assert_eq!(live.log.count("hub-owner-dropped"), 1, "polls {polls}");
+            assert_eq!(live.submits(), 1, "polls {polls}: nothing was resent");
+            assert_eq!(
+                live.submitted_keys(),
+                vec![first.1.clone()],
+                "polls {polls}"
+            );
+
+            let rows = terminal(&canaries.root, &canaries.seeded).await;
+            rows.assert_claims(&[Claim::named(first)], &format!("polls {polls}"));
+            cancelled
+        }
+
+        #[tokio::test]
+        async fn a_transport_shutdown_cancelled_at_any_poll_still_closes_the_socket_and_ends_in_the_same_custody()
+         {
+            let baseline = hub_count_with_only_the_owner_and_the_handles().await;
+            assert!(baseline > 2, "the owner holds the hub: {baseline}");
+            let mut cancelled = Vec::new();
+            for polls in [1, 2, 3] {
+                cancelled.push(cancelled_transport_shutdown(polls, baseline).await);
+            }
+            eprintln!("R39 transport shutdown cancelled at polls 1, 2, 3: {cancelled:?}");
+            assert!(
+                cancelled[0],
+                "the first poll of a join cannot finish it, so it was cancelled"
+            );
+        }
+
+        /// The worker dies after it received its claim. Whatever the
+        /// controller learned of that before the next dispatch, the answer
+        /// matches the durable rows, and the transport-first drain, the
+        /// owner's joined drain and the release all still end in the same
+        /// custody, with the first lease untouched.
+        #[tokio::test]
+        async fn a_worker_that_dies_after_its_claim_leaves_the_lease_and_ends_in_the_same_custody()
+        {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut live = open(&listener).await;
+            let first = submitted(TASK_ONE, live.dispatch(TASK_ONE, "one").await.unwrap());
+            live.until_submits(1).await;
+            let canaries = Canaries::of(&live);
+
+            live.worker.pump.abort();
+            let second = tokio::time::timeout(
+                Duration::from_secs(10),
+                live.runtime().dispatch_remote(remote(TASK_TWO, "dead")),
+            )
+            .await
+            .expect("a dead worker answers at once");
+            eprintln!("R39 dispatch after the worker died: {second:?}");
+            let mut claims = vec![Claim::named(first)];
+            match &second {
+                Ok(
+                    reply @ (NativeRemoteOutcome::Submitted { .. }
+                    | NativeRemoteOutcome::Held { .. }),
+                ) => {
+                    claims.push(
+                        named_reply(TASK_TWO, reply, "worker died")
+                            .expect("a Submitted or Held names its claim"),
+                    );
+                }
+                Ok(NativeRemoteOutcome::Blocked("unavailable" | "remote")) => {}
+                other => panic!("a dead worker's dispatch was {other:?}"),
+            }
+
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                live.transport.take().unwrap().shutdown(),
+            )
+            .await
+            .expect("the transport joined with its worker already gone");
+            canaries.assert_held("transport joined, worker dead");
+            assert_handles_revoked(&live, "worker died");
+            let report = live.runtime().shutdown().await;
+            assert_eq!(report.restart_remaining, 0, "{report:?}");
+            assert!(report.workspace_outstanding.is_empty(), "{report:?}");
+            assert_eq!(live.hub_strong(), 2, "the drain returned holding the hub");
+            drop(live.bridge.take());
+            drop(live.authority.take());
+            assert!(
+                canaries.hub.upgrade().is_none() && canaries.hub_owner.upgrade().is_none(),
+                "both handles released and the hub is still held"
+            );
+            drop(live.runtime.take());
+            canaries.settle_absent("last owner dropped").await;
+            canaries.assert_stays_absent("worker died").await;
+
+            let rows = terminal(&canaries.root, &canaries.seeded).await;
+            rows.assert_claims(&claims, "worker died");
+        }
+
+        /// How the task that holds every custodian ends.
+        #[derive(Clone, Copy, Debug)]
+        enum End {
+            Panic,
+            Abort,
+        }
+
+        /// One task holds the owner, the transport and both handles, and is
+        /// ended by force: it panics, or it is aborted while parked. The
+        /// unwinding or the abort drops all four, with no drain.
+        async fn forced_end(end: End) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut live = open(&listener).await;
+            let first = submitted(TASK_ONE, live.dispatch(TASK_ONE, "one").await.unwrap());
+            live.until_submits(1).await;
+            let canaries = Canaries::of(&live);
+
+            let custody = (
+                live.runtime.take().unwrap(),
+                live.transport.take().unwrap(),
+                live.bridge.take().unwrap(),
+                live.authority.take().unwrap(),
+            );
+            let task = tokio::spawn(async move {
+                let _custody = custody;
+                match end {
+                    End::Panic => std::panic::resume_unwind(Box::new("forced failure")),
+                    End::Abort => std::future::pending::<()>().await,
+                }
+            });
+            if matches!(end, End::Abort) {
+                turns(8).await;
+                canaries.assert_held("the holder task is parked, not ended");
+                task.abort();
+            }
+            let ended = task
+                .await
+                .expect_err("the holder task did not finish normally");
+            assert_eq!(
+                (ended.is_panic(), ended.is_cancelled()),
+                (matches!(end, End::Panic), matches!(end, End::Abort)),
+                "{end:?}"
+            );
+            live.until_eof().await;
+            canaries.settle_absent(&format!("{end:?}")).await;
+            canaries.assert_stays_absent(&format!("{end:?}")).await;
+            assert_eq!(live.log.count("hub-owner-dropped"), 1, "{end:?}");
+            assert_eq!(live.submits(), 1, "{end:?}: nothing was resent");
+            assert_eq!(live.submitted_keys(), vec![first.1.clone()], "{end:?}");
+
+            let rows = terminal(&canaries.root, &canaries.seeded).await;
+            rows.assert_claims(&[Claim::named(first)], &format!("{end:?}"));
+        }
+
+        #[tokio::test]
+        async fn a_holder_task_that_panics_releases_every_custodian_it_held() {
+            forced_end(End::Panic).await;
+        }
+
+        #[tokio::test]
+        async fn a_holder_task_aborted_while_parked_releases_every_custodian_it_held() {
+            forced_end(End::Abort).await;
+        }
+
+        /// One claim, completed and released in the required order, whose rows
+        /// the controls below then change.
+        async fn after_one_clean_claim(wide: bool) -> (Live, Claim) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut live = if wide {
+                open_ready(&listener, Weight::Light).await
+            } else {
+                open(&listener).await
+            };
+            let first = submitted(TASK_ONE, live.dispatch(TASK_ONE, "one").await.unwrap());
+            live.until_submits(1).await;
+            let canaries = Canaries::of(&live);
+            live.transport.take().unwrap().shutdown().await;
+            live.runtime().shutdown().await;
+            drop(live.bridge.take());
+            drop(live.authority.take());
+            drop(live.runtime.take());
+            canaries.settle_absent("the clean claim is released").await;
+            (live, Claim::named(first))
+        }
+
+        /// The durable checks must be able to fail: a clean claim passes them,
+        /// and each of these changes to its rows, made while no owner holds
+        /// the directory, is refused by the check named for it. Nothing here
+        /// is a path the product takes.
+        #[tokio::test]
+        async fn the_durable_checks_refuse_a_clean_claim_whose_rows_are_changed_one_way_each() {
+            let cases = [
+                ("a lease deleted", "DELETE FROM leases", "no lease"),
+                (
+                    "a lease repointed at another run",
+                    "UPDATE leases SET run_id = 'run_nowhere'",
+                    "not the run observed",
+                ),
+                (
+                    "a reservation of another epoch",
+                    "UPDATE peer_reservations SET epoch = epoch + 1",
+                    "the reservation names another lease",
+                ),
+                (
+                    "a reservation closed by the drain",
+                    "UPDATE peer_reservations SET state = 'closed'",
+                    "a drain closed the reservation",
+                ),
+                (
+                    "an unclaimed seeded task deleted",
+                    "DELETE FROM tasks WHERE id = 'tsk_r39_two'",
+                    "the seeded tsk_r39_two row is missing",
+                ),
+            ];
+            for (what, statement, expected) in cases {
+                refused_after_tampering(
+                    false,
+                    what,
+                    |data| owner::tamper(data, statement),
+                    expected,
+                )
+                .await;
+            }
+        }
+
+        /// A task row beyond the seed is as much a change as a missing one.
+        #[tokio::test]
+        async fn the_durable_checks_refuse_a_task_row_beyond_the_seed() {
+            refused_after_tampering(
+                false,
+                "a task row beyond the seed",
+                |data| owner::tamper_copy_task(data, TASK_TWO, "tsk_r39_stray"),
+                "a task row beyond or short of the seed",
+            )
+            .await;
+        }
+
+        /// A claim names a seeded task or the check refuses it.
+        #[test]
+        fn the_durable_checks_refuse_a_claim_for_a_task_the_fixture_never_seeded() {
+            let rows = Terminal {
+                leases: vec![],
+                runs: vec![],
+                reservations: vec![],
+                tasks: vec![],
+                rows: std::collections::BTreeMap::new(),
+                seeded: vec![TASK_ONE.into()],
+            };
+            let claim = Claim::lost(TASK_WIDE);
+            let message = refusal(|| rows.assert_claims(std::slice::from_ref(&claim), "control"));
+            assert!(
+                message.contains("which the fixture never seeded"),
+                "refused for another reason: {message}"
+            );
+        }
+
+        /// The wide task is seeded only by the fixtures that need it, and
+        /// there it is as much a seeded row as the three: losing it is refused,
+        /// and a fixture without it is not asked for it.
+        #[tokio::test]
+        async fn the_durable_checks_require_the_wide_row_exactly_when_the_fixture_seeded_it() {
+            refused_after_tampering(
+                true,
+                "the wide task deleted from a fixture that seeded it",
+                |data| owner::tamper(data, "DELETE FROM tasks WHERE id = 'tsk_r39_wide'"),
+                "the seeded tsk_r39_wide row is missing",
+            )
+            .await;
+            let (live, claim) = after_one_clean_claim(false).await;
+            let seeded = live.seeded.clone();
+            assert!(
+                !seeded.iter().any(|id| id == TASK_WIDE),
+                "the plain fixture seeds no wide task: {seeded:?}"
+            );
+            terminal(live.root.path(), &seeded)
+                .await
+                .assert_claims(std::slice::from_ref(&claim), "no wide row, none expected");
+        }
+
+        /// A clean claim passes the durable checks; after `tamper` changes
+        /// its rows, made while no owner holds the directory, the check named
+        /// by `expected` refuses it.
+        async fn refused_after_tampering(
+            wide: bool,
+            what: &str,
+            tamper: impl FnOnce(&DataDir),
+            expected: &str,
+        ) {
+            let (live, claim) = after_one_clean_claim(wide).await;
+            let root = live.root.path().to_path_buf();
+            let seeded = live.seeded.clone();
+            terminal(&root, &seeded)
+                .await
+                .assert_claims(std::slice::from_ref(&claim), "the control, unchanged");
+            let data = owner::acquire(&root).await;
+            tamper(&data);
+            drop(data);
+            let rows = terminal(&root, &seeded).await;
+            let message = refusal(|| rows.assert_claims(std::slice::from_ref(&claim), what));
+            assert!(
+                message.contains(expected),
+                "{what}: refused for another reason: {message}"
+            );
+        }
+
+        /// What a check refused with, and a failure when it did not refuse.
+        fn refusal(check: impl FnOnce()) -> String {
+            let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(check))
+                .expect_err("the check must refuse");
+            refused
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| refused.downcast_ref::<&str>().copied())
+                .unwrap_or_default()
+                .to_owned()
+        }
+
+        /// The reply checks must be able to fail: a reply whose task, agent,
+        /// alias, run or reason is not what the caller asked and the fixture
+        /// selects is refused by the check named for it, and a reply that is
+        /// no claim names none.
+        #[test]
+        fn the_reply_checks_refuse_a_reply_that_names_another_task_agent_alias_or_nothing() {
+            let submitted =
+                |task: &str, agent: &str, alias: &str, run: &str| NativeRemoteOutcome::Submitted {
+                    task: task.into(),
+                    run: run.into(),
+                    agent: agent.into(),
+                    alias: alias.into(),
+                    epoch: 3,
+                };
+            let held = |reason: &str| NativeRemoteOutcome::Held {
+                task: TASK_ONE.into(),
+                run: "run_x".into(),
+                agent: AGENT.into(),
+                alias: ALIAS.into(),
+                epoch: 3,
+                reason: reason.into(),
+            };
+            let good = submitted(TASK_ONE, AGENT, ALIAS, "run_x");
+            let named = named_reply(TASK_ONE, &good, "control").expect("a Submitted names it");
+            assert_eq!(
+                (named.task.as_str(), named.run.as_deref(), named.epoch),
+                (TASK_ONE, Some("run_x"), Some(3))
+            );
+            assert!(named_reply(TASK_ONE, &held("refused"), "control").is_some());
+            let cases = [
+                (
+                    "another task",
+                    submitted(TASK_TWO, AGENT, ALIAS, "run_x"),
+                    "the reply names another task",
+                ),
+                (
+                    "another agent",
+                    submitted(TASK_ONE, "w-agent@w2", ALIAS, "run_x"),
+                    "another agent or alias",
+                ),
+                (
+                    "another alias",
+                    submitted(TASK_ONE, AGENT, "w2", "run_x"),
+                    "another agent or alias",
+                ),
+                (
+                    "no run",
+                    submitted(TASK_ONE, AGENT, ALIAS, ""),
+                    "names no run",
+                ),
+                ("no reason", held(""), "a refusal says why"),
+            ];
+            for (what, reply, expected) in cases {
+                let message = refusal(|| {
+                    named_reply(TASK_ONE, &reply, what);
+                });
+                assert!(
+                    message.contains(expected),
+                    "{what}: refused for another reason: {message}"
+                );
+            }
+            for reply in [
+                NativeRemoteOutcome::Replay(Some("run_x".into())),
+                NativeRemoteOutcome::Blocked("unavailable"),
+                NativeRemoteOutcome::Unsendable("wide".into()),
+            ] {
+                assert!(
+                    named_reply(TASK_ONE, &reply, "no claim").is_none(),
+                    "{reply:?}"
+                );
+            }
+        }
+
+        /// The late canary check must be able to fail: when the data directory
+        /// is locked again after the release, the check named for it fails.
+        #[tokio::test]
+        #[should_panic(expected = "the data directory was locked again")]
+        async fn the_late_canary_check_fails_when_the_data_directory_is_locked_again_after_the_release()
+         {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut live = open(&listener).await;
+            let canaries = Canaries::of(&live);
+            drop(live.transport.take());
+            drop(live.bridge.take());
+            drop(live.authority.take());
+            drop(live.runtime.take());
+            canaries.settle_absent("released").await;
+            let _again = owner::acquire(&canaries.root).await;
+            canaries.assert_stays_absent("released").await;
+        }
+    }
 }

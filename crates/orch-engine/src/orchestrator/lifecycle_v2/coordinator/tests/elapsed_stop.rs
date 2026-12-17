@@ -3014,3 +3014,1425 @@ async fn a_release_that_wins_the_latch_runs_a_real_held_child_and_the_stop_follo
     ));
     f.sqlite.as_ref().unwrap().close().await.unwrap();
 }
+
+/// S3 at the step: what the real guard samples inside append, the writer
+/// fences, the release and the finish, read directly and in order.
+///
+/// A trace is one ordered log. The scripted source below the real guard logs
+/// every read it is asked for, with the session it was asked about and where
+/// it ran: on the caller's thread, or on the writer thread inside the step a
+/// recording storage opened around the closure. That storage logs the caller
+/// the step was queued for and the persisted session and lease the writer
+/// itself reads before the step's closure runs and after it returns. Nothing
+/// here changes what the engine does: a missing, extra or reordered sample is
+/// a different log, and `drift` and `tied` name the difference.
+mod per_step {
+    use super::*;
+    use orch_core::process::{ExitOutcome, HeldChild, HeldOwner, ProcessIdentity, SpawnedChild};
+    use orch_core::store::UnitOfWork;
+    use orch_core::store::leases::restart::RestartSession;
+    use std::cell::Cell;
+    use std::sync::Mutex as StdMutex;
+    use std::sync::atomic::AtomicU32;
+    use std::thread::ThreadId;
+
+    thread_local! {
+        /// The recording step whose frame is on this thread's stack.
+        static STEP: Cell<Option<u32>> = const { Cell::new(None) };
+    }
+    struct InStep;
+    impl InStep {
+        fn enter(step: u32) -> Self {
+            STEP.with(|s| s.set(Some(step)));
+            Self
+        }
+    }
+    impl Drop for InStep {
+        fn drop(&mut self) {
+            STEP.with(|s| s.set(None));
+        }
+    }
+
+    /// What the writer reads for the persisted session and the exact lease.
+    #[derive(Debug, Clone, PartialEq)]
+    struct Unit {
+        session: Option<RestartSession>,
+        lease: Option<Lease>,
+        /// The run row's status as the writer sees it in its own transaction.
+        run: Option<orch_domain::RunStatus>,
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    enum Ev {
+        Mark(&'static str),
+        Sample {
+            source: u8,
+            n: u32,
+            session: String,
+            thread: ThreadId,
+            step: Option<u32>,
+            read: bool,
+        },
+        Queue {
+            step: u32,
+            caller: Caller,
+            lane: Lane,
+            owned: bool,
+        },
+        Enter {
+            step: u32,
+            thread: ThreadId,
+            unit: Unit,
+        },
+        Work {
+            step: u32,
+        },
+        Leave {
+            step: u32,
+            ok: bool,
+            latched: bool,
+            unit: Unit,
+        },
+        Settled {
+            step: u32,
+            ok: bool,
+        },
+    }
+
+    #[derive(Debug, Clone)]
+    struct Trace {
+        log: Arc<StdMutex<Vec<Ev>>>,
+        test_thread: ThreadId,
+    }
+    impl Trace {
+        fn new() -> Self {
+            Self {
+                log: Arc::default(),
+                test_thread: std::thread::current().id(),
+            }
+        }
+        fn push(&self, event: Ev) {
+            self.log.lock().unwrap().push(event);
+        }
+        fn mark(&self, label: &'static str) {
+            self.push(Ev::Mark(label));
+        }
+        fn events(&self) -> Vec<Ev> {
+            self.log.lock().unwrap().clone()
+        }
+        fn shape(&self) -> Vec<String> {
+            shape_of(&self.events(), self.test_thread)
+        }
+    }
+
+    fn shape_of(events: &[Ev], test_thread: ThreadId) -> Vec<String> {
+        events
+            .iter()
+            .map(|event| match event {
+                Ev::Mark(label) => format!("mark:{label}"),
+                Ev::Sample {
+                    source,
+                    n,
+                    thread,
+                    step,
+                    read,
+                    ..
+                } => {
+                    let site = match step {
+                        Some(step) => format!("step{step}"),
+                        None if *thread == test_thread => "caller".to_owned(),
+                        None => "writer".to_owned(),
+                    };
+                    let read = if *read { "read" } else { "read-failed" };
+                    format!("sample:s{source}#{n}:{site}:{read}")
+                }
+                Ev::Queue {
+                    step, lane, owned, ..
+                } => format!(
+                    "queue:{step}:{lane:?}{}",
+                    if *owned { ":owned" } else { "" }
+                ),
+                Ev::Enter { step, .. } => format!("enter:{step}"),
+                Ev::Work { step } => format!("work:{step}"),
+                Ev::Leave {
+                    step, ok, latched, ..
+                } => {
+                    let ok = if *ok { "ok" } else { "err" };
+                    let latched = if *latched { "latched" } else { "open" };
+                    format!("leave:{step}:{ok}:{latched}")
+                }
+                Ev::Settled { step, ok } => {
+                    format!("settled:{step}:{}", if *ok { "ok" } else { "err" })
+                }
+            })
+            .collect()
+    }
+
+    /// The first difference between the samples a step owes and the ones it
+    /// took. A sample that is not in the log, one that is in the log and not
+    /// owed, and two that swapped are three different drifts.
+    #[derive(Debug, PartialEq)]
+    enum Drift {
+        Missing(String),
+        Unexpected(String),
+        Reordered { expected: String, found: String },
+    }
+    fn drift(expected: &[&str], found: &[String]) -> Option<Drift> {
+        let at = (0..expected.len().max(found.len()))
+            .find(|&i| expected.get(i).copied() != found.get(i).map(String::as_str))?;
+        let (Some(owed), Some(took)) = (expected.get(at), found.get(at)) else {
+            return Some(match (expected.get(at), found.get(at)) {
+                (Some(owed), None) => Drift::Missing((*owed).to_owned()),
+                (None, Some(took)) => Drift::Unexpected(took.clone()),
+                _ => unreachable!("one side differs, so one side exists"),
+            });
+        };
+        Some(if !found[at..].iter().any(|line| line == owed) {
+            Drift::Missing((*owed).to_owned())
+        } else if !expected[at..].contains(&took.as_str()) {
+            Drift::Unexpected(took.clone())
+        } else {
+            Drift::Reordered {
+                expected: (*owed).to_owned(),
+                found: took.clone(),
+            }
+        })
+    }
+
+    /// Every sample and step of the log belongs to one authority: its source,
+    /// the session it persisted, the one caller it was queued for and the one
+    /// lease. A step's samples ran on the thread that entered and left it, and
+    /// that thread is not the caller's.
+    fn tied(
+        events: &[Ev],
+        test_thread: ThreadId,
+        source: u8,
+        session: &RestartSession,
+        caller: &Caller,
+        lease: &Lease,
+    ) -> std::result::Result<(), String> {
+        let mut writer = std::collections::BTreeMap::new();
+        for event in events {
+            match event {
+                Ev::Sample {
+                    source: found,
+                    session: asked,
+                    n,
+                    ..
+                } if *found != source || asked != &session.identity => {
+                    return Err(format!("sample #{n}: source {found}, session {asked}"));
+                }
+                Ev::Queue {
+                    step, caller: got, ..
+                } if got != caller => return Err(format!("step {step}: another caller")),
+                Ev::Enter { step, thread, unit } => {
+                    // The session is read on the writer: the persisted one.
+                    if unit.session.as_ref() != Some(session) || unit.lease.as_ref() != Some(lease)
+                    {
+                        return Err(format!("step {step}: another session or lease at entry"));
+                    }
+                    if *thread == test_thread {
+                        return Err(format!("step {step}: ran on the caller's thread"));
+                    }
+                    writer.insert(*step, *thread);
+                }
+                Ev::Leave { step, unit, .. } if unit.session.as_ref() != Some(session) => {
+                    return Err(format!("step {step}: another session at exit"));
+                }
+                _ => {}
+            }
+        }
+        for event in events {
+            if let Ev::Sample {
+                step: Some(step),
+                thread,
+                n,
+                ..
+            } = event
+                && writer.get(step) != Some(thread)
+            {
+                return Err(format!("sample #{n}: not on step {step}'s writer thread"));
+            }
+        }
+        Ok(())
+    }
+
+    /// The source below the real guard. A read is the sample: it is logged
+    /// with the session the guard asked about and the step it ran inside.
+    #[derive(Debug)]
+    struct Traced {
+        script: Script,
+        trace: Trace,
+        id: u8,
+        n: u32,
+    }
+    impl ElapsedSource for Traced {
+        fn read(&mut self, session: &str) -> std::io::Result<ElapsedSample> {
+            self.n += 1;
+            let read = self.script.clone().read(session);
+            self.trace.push(Ev::Sample {
+                source: self.id,
+                n: self.n,
+                session: session.to_owned(),
+                thread: std::thread::current().id(),
+                step: STEP.with(Cell::get),
+                read: read.is_ok(),
+            });
+            read
+        }
+    }
+
+    async fn traced(f: &Fixture, script: &Script, trace: &Trace, id: u8) -> Authority {
+        Authority::begin_with_source(
+            Arc::new(f.sqlite.as_ref().unwrap().clone()),
+            caller(),
+            Box::new(Traced {
+                script: script.clone(),
+                trace: trace.clone(),
+                id,
+                n: 0,
+            }),
+        )
+        .await
+        .unwrap()
+    }
+
+    type QueueHook = Box<dyn FnOnce(u32) + Send>;
+
+    /// Opens a step around every closure queued through it.
+    struct Recording {
+        inner: Arc<dyn Storage>,
+        trace: Trace,
+        next: AtomicU32,
+        task: String,
+        latched: Arc<dyn Fn() -> bool + Send + Sync>,
+        on_queue: StdMutex<Option<QueueHook>>,
+    }
+    impl Recording {
+        fn new(
+            inner: Arc<dyn Storage>,
+            trace: &Trace,
+            task: &str,
+            authority: &Arc<Authority>,
+        ) -> Arc<Self> {
+            let authority = authority.clone();
+            Arc::new(Self {
+                inner,
+                trace: trace.clone(),
+                next: AtomicU32::new(0),
+                task: task.to_owned(),
+                latched: Arc::new(move || authority.stopped()),
+                on_queue: StdMutex::new(None),
+            })
+        }
+        /// Runs `hook` once, on the caller's thread, right after the next step
+        /// is queued and before the writer takes it.
+        fn after_queue(&self, hook: impl FnOnce(u32) + Send + 'static) {
+            *self.on_queue.lock().unwrap() = Some(Box::new(hook));
+        }
+    }
+    /// `run` names the row to read once the lease that named it is gone.
+    fn unit_of(unit: &mut dyn UnitOfWork, task: &str, run: Option<&str>) -> Unit {
+        let lease = unit.get_lease(task).ok().flatten();
+        let id = lease.as_ref().map(|lease| lease.run.as_str()).or(run);
+        let status = id.and_then(|id| match unit.get(EntityKind::Run, id) {
+            Ok(Some(Record {
+                entity: Entity::Run(run),
+                ..
+            })) => Some(run.status),
+            _ => None,
+        });
+        Unit {
+            session: unit.get_restart_session().ok().flatten(),
+            lease,
+            run: status,
+        }
+    }
+    impl Recording {
+        /// Logs the queue entry and returns the step's number.
+        fn queued(&self, caller: &Caller, lane: Lane, owned: bool) -> u32 {
+            let step = self.next.fetch_add(1, Ordering::SeqCst) + 1;
+            self.trace.push(Ev::Queue {
+                step,
+                caller: caller.clone(),
+                lane,
+                owned,
+            });
+            if let Some(hook) = self.on_queue.lock().unwrap().take() {
+                hook(step);
+            }
+            step
+        }
+        /// `work` as the writer runs it: inside the step's frame, with the
+        /// persisted session and lease read before it and after it.
+        fn opened(&self, step: u32, work: WriteWork) -> WriteWork {
+            let (trace, task, latched) =
+                (self.trace.clone(), self.task.clone(), self.latched.clone());
+            Box::new(move |unit| {
+                let _in = InStep::enter(step);
+                let entered = unit_of(unit, &task, None);
+                let run = entered.lease.as_ref().map(|lease| lease.run.clone());
+                trace.push(Ev::Enter {
+                    step,
+                    thread: std::thread::current().id(),
+                    unit: entered,
+                });
+                let result = work(unit);
+                trace.push(Ev::Leave {
+                    step,
+                    ok: result.is_ok(),
+                    latched: latched(),
+                    unit: unit_of(unit, &task, run.as_deref()),
+                });
+                result
+            })
+        }
+        fn settled(&self, step: u32, settled: &orch_core::store::Result<()>) {
+            self.trace.push(Ev::Settled {
+                step,
+                ok: settled.is_ok(),
+            });
+        }
+    }
+    #[async_trait::async_trait]
+    impl Storage for Recording {
+        async fn read(&self, caller: Caller) -> orch_core::store::Result<Box<dyn ReadSnapshot>> {
+            self.inner.read(caller).await
+        }
+        async fn write(
+            &self,
+            caller: Caller,
+            lane: Lane,
+            work: WriteWork,
+        ) -> orch_core::store::Result<()> {
+            let step = self.queued(&caller, lane, false);
+            let settled = self
+                .inner
+                .write(caller, lane, self.opened(step, work))
+                .await;
+            self.settled(step, &settled);
+            settled
+        }
+        /// The finish owner writes through here, and so does the start's
+        /// boundary write: logged like any step, since a sample inside one
+        /// would be in the log.
+        async fn write_daemon_owned(
+            &self,
+            caller: Caller,
+            lane: Lane,
+            work: WriteWork,
+            evidence: Arc<dyn CommitEvidence>,
+        ) -> orch_core::store::Result<()> {
+            let step = self.queued(&caller, lane, true);
+            let settled = self
+                .inner
+                .write_daemon_owned(caller, lane, self.opened(step, work), evidence)
+                .await;
+            self.settled(step, &settled);
+            settled
+        }
+    }
+
+    /// A held child that logs its release into the trace, in the instant it
+    /// runs, with whether the publication lock is held by the releasing frame.
+    struct Marked {
+        identity: ProcessIdentity,
+        trace: Trace,
+        lock: Arc<std::sync::Mutex<()>>,
+        released: Arc<AtomicUsize>,
+        aborted: Arc<AtomicUsize>,
+    }
+    #[async_trait::async_trait]
+    impl HeldOwner for Marked {
+        fn identity(&self) -> &ProcessIdentity {
+            &self.identity
+        }
+        fn try_exit(&self) -> Option<ExitOutcome> {
+            None
+        }
+        fn release(self: Box<Self>) -> orch_core::Result<SpawnedChild> {
+            self.trace.mark(if self.lock.try_lock().is_err() {
+                "release:under-lock"
+            } else {
+                "release:unlocked"
+            });
+            self.released.fetch_add(1, Ordering::SeqCst);
+            Ok(SpawnedChild {
+                pid: self.identity.pid,
+                stdout: None,
+                stderr: None,
+                stdin: None,
+                exit: orch_core::process::ExitSignal::resolved(ExitOutcome {
+                    code: Some(0),
+                    signal: None,
+                }),
+            })
+        }
+        async fn abort(self: Box<Self>) -> orch_core::Result<()> {
+            self.trace.mark("abort");
+            self.aborted.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+    fn marked(
+        trace: &Trace,
+        authority: &Authority,
+    ) -> (HeldChild, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let (released, aborted) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let child = HeldChild::new(Box::new(Marked {
+            identity: own_identity(),
+            trace: trace.clone(),
+            lock: authority.publication(),
+            released: released.clone(),
+            aborted: aborted.clone(),
+        }));
+        (child, released, aborted)
+    }
+
+    /// The run's status as each step's writer saw it entering and leaving.
+    fn runs(
+        events: &[Ev],
+    ) -> Vec<(
+        u32,
+        Option<orch_domain::RunStatus>,
+        Option<orch_domain::RunStatus>,
+    )> {
+        let mut seen = Vec::new();
+        for event in events {
+            match event {
+                Ev::Enter { step, unit, .. } => seen.push((*step, unit.run, None)),
+                Ev::Leave { step, unit, .. } => {
+                    let entry = seen.iter_mut().find(|(s, ..)| s == step).unwrap();
+                    entry.2 = unit.run;
+                }
+                _ => {}
+            }
+        }
+        seen
+    }
+
+    fn two_events() -> Vec<orch_core::store::events::SequencedEvent> {
+        (1..=2)
+            .map(|seq| orch_core::store::events::SequencedEvent {
+                seq,
+                event: orch_domain::RunEvent {
+                    timestamp: format!("1970-01-01T00:00:0{seq}.000Z"),
+                    event_type: orch_domain::RunEventType::CommandRun,
+                    data: serde_json::json!(format!("synthetic append {seq}")),
+                },
+            })
+            .collect()
+    }
+    fn appending() -> start::HeldPublication {
+        start::HeldPublication {
+            events: two_events(),
+            ..publication()
+        }
+    }
+    async fn appended(f: &Fixture, run: &str) -> Vec<orch_core::store::events::SequencedEvent> {
+        f.storage
+            .read(caller())
+            .await
+            .unwrap()
+            .read_events(run, 0, 10)
+            .await
+            .unwrap()
+    }
+    async fn run_status(f: &Fixture) -> Option<orch_domain::RunStatus> {
+        match f
+            .storage
+            .read(caller())
+            .await
+            .unwrap()
+            .get(EntityKind::Run, "run_0000001")
+            .await
+            .unwrap()
+        {
+            Some(Record {
+                entity: Entity::Run(run),
+                ..
+            }) => Some(run.status),
+            _ => None,
+        }
+    }
+    fn latch(script: &Script, authority: &Authority) {
+        script.set(Reading::at(900));
+        assert!(authority.sample().is_err());
+        assert!(authority.stopped());
+    }
+
+    #[tokio::test]
+    async fn append_writer_fences_and_release_are_sampled_in_order_on_one_authority() {
+        let f = Fixture::new("sqlite").await;
+        seed(&f).await;
+        let script = Script::new(1_000);
+        let trace = Trace::new();
+        let authority = Arc::new(traced(&f, &script, &trace, 1).await);
+        let prepared = claimed(&f, &authority).await;
+        let lease = prepared.lease.clone();
+        let recording = Recording::new(f.storage.clone(), &trace, &lease.task, &authority);
+        let fence = authority.fence(recording);
+        let (child, released, aborted) = marked(&trace, &authority);
+
+        trace.mark("begin");
+        let started = start::commit_held_start(
+            fence.as_ref(),
+            caller(),
+            prepared,
+            child,
+            Arc::new(Observing(own_identity())),
+            appending(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        trace.mark("end");
+
+        // Four samples in this order, and the release between the last of
+        // them and the end takes none, under the publication lock.
+        let owed = [
+            "sample:s1#1:writer:read",
+            "mark:begin",
+            "sample:s1#2:caller:read",
+            "queue:1:Claims",
+            "enter:1",
+            "sample:s1#3:step1:read",
+            "leave:1:ok:open",
+            "settled:1:ok",
+            "queue:2:Entities",
+            "enter:2",
+            "sample:s1#4:step2:read",
+            "leave:2:ok:open",
+            "settled:2:ok",
+            "mark:release:under-lock",
+            "mark:end",
+        ];
+        assert_eq!(drift(&owed, &trace.shape()), None, "{:#?}", trace.shape());
+        // One authority, one caller, one session, one lease, and each step's
+        // samples on the writer thread that opened and closed it.
+        tied(
+            &trace.events(),
+            trace.test_thread,
+            1,
+            &authority.session,
+            &caller(),
+            &lease,
+        )
+        .unwrap();
+        assert!(!fence.refused() && !authority.stopped());
+        assert_eq!(script.reads(), 4);
+        // The Claims step published Running in its own transaction, after its
+        // sample; the readback step found it there.
+        {
+            use orch_domain::RunStatus::{Preparing, Running};
+            assert_eq!(
+                runs(&trace.events()),
+                [
+                    (1, Some(Preparing), Some(Running)),
+                    (2, Some(Running), Some(Running)),
+                ]
+            );
+        }
+        assert_eq!(released.load(Ordering::SeqCst), 1);
+        assert_eq!(aborted.load(Ordering::SeqCst), 0);
+        // Physical evidence, read independently of the log: the append is in
+        // the Claims step that the second sample ordered, in sequence.
+        assert_eq!(appended(&f, &lease.run).await, two_events());
+        let Entity::Run(run) = &started.run.entity else {
+            panic!("not a run")
+        };
+        assert_eq!(run.status, orch_domain::RunStatus::Running);
+        assert_eq!(run_status(&f).await, Some(orch_domain::RunStatus::Running));
+        f.sqlite.as_ref().unwrap().close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_latch_after_the_observation_is_refused_at_the_append_steps_own_sample() {
+        let f = Fixture::new("sqlite").await;
+        seed(&f).await;
+        let script = Script::new(1_000);
+        let trace = Trace::new();
+        let authority = Arc::new(traced(&f, &script, &trace, 1).await);
+        let prepared = claimed(&f, &authority).await;
+        let lease = prepared.lease.clone();
+        let recording = Recording::new(f.storage.clone(), &trace, &lease.task, &authority);
+        // A sibling's regressed sample arrives after the Claims step is queued
+        // and before the writer takes it.
+        {
+            let (script, sibling) = (script.clone(), authority.clone());
+            recording.after_queue(move |_| latch(&script, &sibling));
+        }
+        let fence = authority.fence(recording);
+        let (child, released, aborted) = marked(&trace, &authority);
+
+        trace.mark("begin");
+        let refused = start::commit_held_start(
+            fence.as_ref(),
+            caller(),
+            prepared,
+            child,
+            Arc::new(Observing(own_identity())),
+            appending(),
+            CancellationToken::new(),
+        )
+        .await;
+        trace.mark("end");
+
+        // The step was queued, entered and sampled; the sample is what refused
+        // it, so its closure, the append and the second step never ran.
+        let owed = [
+            "sample:s1#1:writer:read",
+            "mark:begin",
+            "sample:s1#2:caller:read",
+            "queue:1:Claims",
+            "sample:s1#3:caller:read",
+            "enter:1",
+            "sample:s1#4:step1:read",
+            "leave:1:err:latched",
+            "settled:1:err",
+            "mark:abort",
+            "mark:end",
+        ];
+        assert_eq!(drift(&owed, &trace.shape()), None, "{:#?}", trace.shape());
+        tied(
+            &trace.events(),
+            trace.test_thread,
+            1,
+            &authority.session,
+            &caller(),
+            &lease,
+        )
+        .unwrap();
+        // The sample refused the step before its closure: the writer never
+        // saw the run leave Preparing, not even inside the rolled-back step.
+        {
+            use orch_domain::RunStatus::Preparing;
+            assert_eq!(
+                runs(&trace.events()),
+                [(1, Some(Preparing), Some(Preparing))]
+            );
+        }
+        assert!(fence.refused(), "the operation's own marker names the stop");
+        assert!(matches!(refused, Err(StartError::AfterClaim(_))));
+        assert_eq!(released.load(Ordering::SeqCst), 0, "no release frame");
+        assert_eq!(aborted.load(Ordering::SeqCst), 1);
+        assert_eq!(appended(&f, &lease.run).await, vec![]);
+        assert_eq!(
+            run_status(&f).await,
+            Some(orch_domain::RunStatus::Preparing)
+        );
+        f.sqlite.as_ref().unwrap().close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_latched_fenced_step_is_refused_before_it_is_queued_and_takes_no_sample() {
+        let f = Fixture::new("sqlite").await;
+        let script = Script::new(1_000);
+        let trace = Trace::new();
+        let authority = Arc::new(traced(&f, &script, &trace, 1).await);
+        let recording = Recording::new(f.storage.clone(), &trace, "tsk_fence0010", &authority);
+        latch(&script, &authority);
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = ran.clone();
+
+        trace.mark("begin");
+        let refused = authority
+            .fenced(recording.as_ref(), caller(), move |_| {
+                seen.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+            .await;
+        trace.mark("end");
+
+        assert!(matches!(refused, Err(RenewError::Stopped)), "{refused:?}");
+        // Refusal before sampling: nothing between the marks, not a queue
+        // entry, not a sample, not a step.
+        let owed = [
+            "sample:s1#1:writer:read",
+            "sample:s1#2:caller:read",
+            "mark:begin",
+            "mark:end",
+        ];
+        assert_eq!(drift(&owed, &trace.shape()), None, "{:#?}", trace.shape());
+        assert!(!ran.load(Ordering::SeqCst));
+        assert_eq!(script.reads(), 2);
+        f.sqlite.as_ref().unwrap().close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_fenced_write_after_a_latch_is_queued_and_refused_at_its_own_sample() {
+        let f = Fixture::new("sqlite").await;
+        let script = Script::new(1_000);
+        let trace = Trace::new();
+        let authority = Arc::new(traced(&f, &script, &trace, 1).await);
+        let recording = Recording::new(f.storage.clone(), &trace, "tsk_fence0011", &authority);
+        let fence = authority.fence(recording);
+        latch(&script, &authority);
+
+        trace.mark("begin");
+        let refused = fence
+            .transaction(caller(), Lane::Claims, |u| {
+                u.create(task_row("tsk_fence0011"))?;
+                Ok(())
+            })
+            .await;
+        trace.mark("end");
+
+        assert!(
+            matches!(refused, Err(StoreError::StaleEpoch)),
+            "{refused:?}"
+        );
+        // Refusal at the sample: the fence queued it and the writer sampled
+        // before the closure. That is not the pre-queue refusal above.
+        let owed = [
+            "sample:s1#1:writer:read",
+            "sample:s1#2:caller:read",
+            "mark:begin",
+            "queue:1:Claims",
+            "enter:1",
+            "sample:s1#3:step1:read",
+            "leave:1:err:latched",
+            "settled:1:err",
+            "mark:end",
+        ];
+        assert_eq!(drift(&owed, &trace.shape()), None, "{:#?}", trace.shape());
+        assert!(fence.refused());
+        assert!(!written(&f, "tsk_fence0011").await);
+        f.sqlite.as_ref().unwrap().close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_start_after_a_latch_is_refused_at_its_observation_sample_and_queues_nothing() {
+        let f = Fixture::new("sqlite").await;
+        seed(&f).await;
+        let script = Script::new(1_000);
+        let trace = Trace::new();
+        let authority = Arc::new(traced(&f, &script, &trace, 1).await);
+        let prepared = claimed(&f, &authority).await;
+        let lease = prepared.lease.clone();
+        let recording = Recording::new(f.storage.clone(), &trace, &lease.task, &authority);
+        let fence = authority.fence(recording);
+        let (child, released, aborted) = marked(&trace, &authority);
+        latch(&script, &authority);
+
+        trace.mark("begin");
+        let refused = start::commit_held_start(
+            fence.as_ref(),
+            caller(),
+            prepared,
+            child,
+            Arc::new(Observing(own_identity())),
+            appending(),
+            CancellationToken::new(),
+        )
+        .await;
+        trace.mark("end");
+
+        // Sampled once, on the caller's thread, and refused there: no step is
+        // queued, so there is no append and no second sample.
+        let owed = [
+            "sample:s1#1:writer:read",
+            "sample:s1#2:caller:read",
+            "mark:begin",
+            "sample:s1#3:caller:read",
+            "mark:abort",
+            "mark:end",
+        ];
+        assert_eq!(drift(&owed, &trace.shape()), None, "{:#?}", trace.shape());
+        assert!(matches!(refused, Err(StartError::AfterClaim(_))));
+        assert_eq!(
+            (
+                released.load(Ordering::SeqCst),
+                aborted.load(Ordering::SeqCst)
+            ),
+            (0, 1)
+        );
+        assert_eq!(appended(&f, &lease.run).await, vec![]);
+        f.sqlite.as_ref().unwrap().close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_latch_inside_the_step_after_its_sample_is_a_second_sample_and_rolls_it_back() {
+        let f = Fixture::new("sqlite").await;
+        let script = Script::new(1_000);
+        let trace = Trace::new();
+        let authority = Arc::new(traced(&f, &script, &trace, 1).await);
+        let recording = Recording::new(f.storage.clone(), &trace, "tsk_fence0012", &authority);
+        let (sibling, source, log) = (authority.clone(), script.clone(), trace.clone());
+
+        trace.mark("begin");
+        let settled = authority
+            .fenced(recording.as_ref(), caller(), move |u| {
+                log.push(Ev::Work {
+                    step: STEP.with(Cell::get).unwrap(),
+                });
+                u.create(task_row("tsk_fence0012"))?;
+                // The step's own sample has passed; this one is a sibling's.
+                source.set(Reading::at(900));
+                assert!(sibling.sample().is_err());
+                Ok(())
+            })
+            .await;
+        trace.mark("end");
+
+        assert!(matches!(settled, Err(RenewError::Stopped)), "{settled:?}");
+        let owed = [
+            "sample:s1#1:writer:read",
+            "mark:begin",
+            "queue:1:Entities",
+            "enter:1",
+            "sample:s1#2:step1:read",
+            "work:1",
+            "sample:s1#3:step1:read",
+            "leave:1:err:latched",
+            "settled:1:err",
+            "mark:end",
+        ];
+        assert_eq!(drift(&owed, &trace.shape()), None, "{:#?}", trace.shape());
+        assert!(
+            !written(&f, "tsk_fence0012").await,
+            "write settled past the latch"
+        );
+        f.sqlite.as_ref().unwrap().close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn release_takes_no_sample_in_either_order_and_the_latch_is_read_under_the_lock() {
+        use crate::container::restart_authority::Release;
+        let f = Fixture::new("sqlite").await;
+        let script = Script::new(1_000);
+        let trace = Trace::new();
+        let authority = traced(&f, &script, &trace, 1).await;
+
+        // Release first.
+        let (child, released, _) = marked(&trace, &authority);
+        trace.mark("before-release");
+        let Release::Done(done) = authority.release(child) else {
+            panic!("refused with no stop")
+        };
+        trace.mark("after-release");
+        assert!(done.is_ok());
+        // Then the latch, and a release that finds it.
+        latch(&script, &authority);
+        let (child, released_after, aborted) = marked(&trace, &authority);
+        trace.mark("before-refusal");
+        let Release::Refused(child) = authority.release(child) else {
+            panic!("released after the latch")
+        };
+        trace.mark("after-refusal");
+        child.abort().await.unwrap();
+
+        let owed = [
+            "sample:s1#1:writer:read",
+            "mark:before-release",
+            "mark:release:under-lock",
+            "mark:after-release",
+            "sample:s1#2:caller:read",
+            "mark:before-refusal",
+            "mark:after-refusal",
+            "mark:abort",
+        ];
+        assert_eq!(drift(&owed, &trace.shape()), None, "{:#?}", trace.shape());
+        assert_eq!(released.load(Ordering::SeqCst), 1);
+        assert_eq!(released_after.load(Ordering::SeqCst), 0, "no release frame");
+        assert_eq!(aborted.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            script.reads(),
+            2,
+            "only the baseline and the latching sample"
+        );
+        f.sqlite.as_ref().unwrap().close().await.unwrap();
+    }
+
+    /// One claimed start that failed after Running, settled by the worker's
+    /// own function over real SQLite, with every write of the runtime, the
+    /// confirmation and the real finish owner going through the recording
+    /// storage.
+    struct Finished {
+        result: Result<Outcome>,
+        trace: Trace,
+        lease: Lease,
+        session: RestartSession,
+        persisted: usize,
+        run: Option<orch_domain::RunStatus>,
+        leases: usize,
+    }
+    async fn finish(latched: bool, phase: StartPhase) -> Finished {
+        let f = Fixture::new("sqlite").await;
+        seed(&f).await;
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join(".orchestry")).unwrap();
+        let script = Script::new(1_000);
+        let trace = Trace::new();
+        let authority = Arc::new(traced(&f, &script, &trace, 1).await);
+        let prepared = claimed(&f, &authority).await;
+        let lease = prepared.lease.clone();
+        let mut deps = dependencies_for(&f, root.path()).await;
+        let ports = crate::container::diagnostic_fixture::native_runtime_ports(root.path()).await;
+        deps.workspace = ports.workspace;
+        deps.storage = Recording::new(f.storage.clone(), &trace, &lease.task, &authority);
+        let persisted = Arc::new(AtomicUsize::new(0));
+        let spool = Arc::new(SpySpool {
+            inner: ports.spool,
+            persisted: persisted.clone(),
+        });
+        let mut runtime =
+            Runtime::assemble(deps, spool, authority.session.lineage.clone()).unwrap();
+        runtime.authority = Some(authority.clone());
+        if latched {
+            latch(&script, &authority);
+        }
+        let Entity::Task(task) = &prepared.task.entity else {
+            panic!("not a task")
+        };
+        let Entity::Agent(agent) = &prepared.agent.entity else {
+            panic!("not an agent")
+        };
+        let failure = Box::new(start::ClaimFailure {
+            claim: start::ClaimedStart {
+                caller: caller(),
+                task: prepared.task.clone(),
+                agent_revision: prepared.agent.revision,
+                run: prepared.run.clone(),
+                lease: prepared.lease.clone(),
+                intent: prepared.intent.clone(),
+                process: None,
+            },
+            phase,
+            cause: Box::new(StartError::Process(orch_core::Error::other(
+                "delivery failed",
+            ))),
+            cleanup: None,
+            delivery_cleanup: None,
+        });
+        let control = Arc::new(Control::new());
+
+        trace.mark("begin");
+        let result = settle_failed_start(
+            &runtime.deps,
+            &runtime.finish,
+            &runtime.serial,
+            &control,
+            runtime.authority.as_deref(),
+            task,
+            agent,
+            Instant::now(),
+            failure,
+        )
+        .await;
+        trace.mark("end");
+
+        let view = f.storage.read(caller()).await.unwrap();
+        let leases = view.read_leases().await.unwrap().len();
+        drop(view);
+        let finished = Finished {
+            result,
+            lease,
+            session: authority.session.clone(),
+            persisted: persisted.load(Ordering::SeqCst),
+            run: run_status(&f).await,
+            leases,
+            trace,
+        };
+        f.sqlite.as_ref().unwrap().close().await.unwrap();
+        finished
+    }
+
+    #[tokio::test]
+    async fn a_confirmed_failed_start_takes_one_sample_before_its_finish_and_none_inside_it() {
+        let done = finish(false, StartPhase::RunningConfirmed).await;
+        assert!(
+            matches!(&done.result, Err(Error::Start(_))),
+            "{:?}",
+            done.result
+        );
+        // The confirmation is one writer step ordered with the stop, so it
+        // takes the only sample. The finish owner's one write that follows is
+        // daemon-owned, not ordered with the stop (C-1), and takes none.
+        let owed = [
+            "sample:s1#1:writer:read",
+            "mark:begin",
+            "queue:1:Entities",
+            "enter:1",
+            "sample:s1#2:step1:read",
+            "leave:1:ok:open",
+            "settled:1:ok",
+            "queue:2:Entities:owned",
+            "enter:2",
+            "leave:2:ok:open",
+            "settled:2:ok",
+            "mark:end",
+        ];
+        let shape = done.trace.shape();
+        assert_eq!(drift(&owed, &shape), None, "{shape:#?}");
+        // Both steps are this authority's: its caller, its persisted session,
+        // the exact lease the run holds, and the one writer thread.
+        let events = done.trace.events();
+        tied(
+            &events,
+            done.trace.test_thread,
+            1,
+            &done.session,
+            &caller(),
+            &done.lease,
+        )
+        .unwrap();
+        let writers: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                Ev::Enter { thread, .. } => Some(*thread),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(writers.len(), 2);
+        assert_eq!(writers[0], writers[1]);
+        // The finish is what released that lease: held when its step entered,
+        // gone when it left.
+        let Some(Ev::Leave { unit, .. }) = events
+            .iter()
+            .find(|event| matches!(event, Ev::Leave { step: 2, .. }))
+        else {
+            panic!("no finish step")
+        };
+        assert_eq!(unit.lease, None);
+        {
+            use orch_domain::RunStatus::{Failed, Preparing};
+            assert_eq!(
+                runs(&events),
+                [
+                    (1, Some(Preparing), Some(Preparing)),
+                    (2, Some(Preparing), Some(Failed)),
+                ]
+            );
+        }
+        // Physical evidence: the finish landed once.
+        assert_eq!(done.persisted, 1);
+        assert_eq!(done.leases, 0);
+        assert_eq!(done.run, Some(orch_domain::RunStatus::Failed));
+    }
+
+    #[tokio::test]
+    async fn a_failed_start_before_running_finishes_with_no_sample_at_all() {
+        let done = finish(false, StartPhase::Preparing).await;
+        assert!(
+            matches!(&done.result, Err(Error::Start(_))),
+            "{:?}",
+            done.result
+        );
+        // No confirmation is owed before Running, so the only step is the
+        // finish and nothing sampled after the baseline.
+        let owed = [
+            "sample:s1#1:writer:read",
+            "mark:begin",
+            "queue:1:Entities:owned",
+            "enter:1",
+            "leave:1:ok:open",
+            "settled:1:ok",
+            "mark:end",
+        ];
+        let shape = done.trace.shape();
+        assert_eq!(drift(&owed, &shape), None, "{shape:#?}");
+        tied(
+            &done.trace.events(),
+            done.trace.test_thread,
+            1,
+            &done.session,
+            &caller(),
+            &done.lease,
+        )
+        .unwrap();
+        assert_eq!((done.persisted, done.leases), (1, 0));
+        assert_eq!(done.run, Some(orch_domain::RunStatus::Failed));
+    }
+
+    #[tokio::test]
+    async fn a_latch_before_the_confirmation_refuses_it_before_any_step_and_no_finish_follows() {
+        let done = finish(true, StartPhase::RunningConfirmed).await;
+        assert!(
+            matches!(&done.result, Err(Error::ElapsedStopped(_))),
+            "{:?}",
+            done.result
+        );
+        // The latch the classification reads is the one that already stood: no
+        // new sample, no queued step, no finish.
+        assert_eq!(
+            done.trace.shape(),
+            [
+                "sample:s1#1:writer:read",
+                "sample:s1#2:caller:read",
+                "mark:begin",
+                "mark:end",
+            ]
+        );
+        assert_eq!((done.persisted, done.leases), (0, 1));
+        assert_eq!(done.run, Some(orch_domain::RunStatus::Preparing));
+    }
+
+    #[tokio::test]
+    async fn a_second_capability_on_the_same_session_is_never_this_authoritys_sample() {
+        let f = Fixture::new("sqlite").await;
+        let script = Script::new(1_000);
+        let other = Script::new(1_000);
+        let trace = Trace::new();
+        let authority = Arc::new(traced(&f, &script, &trace, 1).await);
+        let recording = Recording::new(f.storage.clone(), &trace, "tsk_fence0013", &authority);
+        let mut second = f
+            .sqlite
+            .as_ref()
+            .unwrap()
+            .restart_elapsed_with_source(
+                caller(),
+                &authority.session,
+                Box::new(Traced {
+                    script: other.clone(),
+                    trace: trace.clone(),
+                    id: 2,
+                    n: 0,
+                }),
+            )
+            .await
+            .unwrap();
+        // The second capability regresses and stops itself, not the first.
+        other.set(Reading::at(900));
+        assert!(second.sample().is_err());
+        assert!(!authority.stopped());
+        authority
+            .fenced(recording.as_ref(), caller(), |u| {
+                u.create(task_row("tsk_fence0013"))?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert!(written(&f, "tsk_fence0013").await);
+
+        let shape = trace.shape();
+        assert_eq!(
+            shape,
+            [
+                "sample:s1#1:writer:read",
+                "sample:s2#1:writer:read",
+                "sample:s2#2:caller:read",
+                "queue:1:Entities",
+                "enter:1",
+                "sample:s1#2:step1:read",
+                "leave:1:ok:open",
+                "settled:1:ok",
+            ]
+        );
+        // Both samples of the second capability name this session, and the
+        // check that every sample is the authority's refuses them.
+        let lease = lease_literal();
+        let events = trace.events();
+        assert!(
+            tied(
+                &events,
+                trace.test_thread,
+                1,
+                &authority.session,
+                &caller(),
+                &lease
+            )
+            .unwrap_err()
+            .contains("source 2")
+        );
+        f.sqlite.as_ref().unwrap().close().await.unwrap();
+    }
+
+    /// The canonical log of one fenced step, built by hand for the controls.
+    fn canonical() -> (Vec<Ev>, ThreadId, RestartSession, Lease) {
+        let test = std::thread::current().id();
+        let writer = std::thread::spawn(|| std::thread::current().id())
+            .join()
+            .unwrap();
+        let session = RestartSession {
+            sequence: 3,
+            identity: "session-3".into(),
+            lineage: "lineage".into(),
+            previous: Some(2),
+        };
+        let lease = lease_literal();
+        let unit = Unit {
+            session: Some(session.clone()),
+            lease: Some(lease.clone()),
+            run: Some(orch_domain::RunStatus::Preparing),
+        };
+        let events = vec![
+            Ev::Sample {
+                source: 1,
+                n: 1,
+                session: "session-3".into(),
+                thread: test,
+                step: None,
+                read: true,
+            },
+            Ev::Queue {
+                step: 1,
+                caller: caller(),
+                lane: Lane::Claims,
+                owned: false,
+            },
+            Ev::Enter {
+                step: 1,
+                thread: writer,
+                unit: unit.clone(),
+            },
+            Ev::Sample {
+                source: 1,
+                n: 2,
+                session: "session-3".into(),
+                thread: writer,
+                step: Some(1),
+                read: true,
+            },
+            Ev::Leave {
+                step: 1,
+                ok: true,
+                latched: false,
+                unit,
+            },
+        ];
+        (events, test, session, lease)
+    }
+
+    #[test]
+    fn the_controls_accept_the_canonical_log() {
+        let (events, test, session, lease) = canonical();
+        tied(&events, test, 1, &session, &caller(), &lease).unwrap();
+        let shape = shape_of(&events, test);
+        let owed: Vec<&str> = shape.iter().map(String::as_str).collect();
+        assert_eq!(drift(&owed, &shape), None);
+        assert_eq!(
+            owed,
+            [
+                "sample:s1#1:caller:read",
+                "queue:1:Claims",
+                "enter:1",
+                "sample:s1#2:step1:read",
+                "leave:1:ok:open",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_missing_sample_is_detected_whether_it_is_the_last_or_the_middle() {
+        let (events, test, ..) = canonical();
+        let owed_shape = shape_of(&events, test);
+        let owed: Vec<&str> = owed_shape.iter().map(String::as_str).collect();
+        for dropped in [0, 3] {
+            let mut found = events.clone();
+            found.remove(dropped);
+            assert_eq!(
+                drift(&owed, &shape_of(&found, test)),
+                Some(Drift::Missing(owed[dropped].to_owned())),
+                "dropped {dropped}"
+            );
+        }
+        let mut found = shape_of(&events, test);
+        found.truncate(3);
+        assert_eq!(
+            drift(&owed, &found),
+            Some(Drift::Missing(owed[3].to_owned()))
+        );
+    }
+
+    #[test]
+    fn swapped_steps_and_an_extra_sample_are_detected() {
+        let (events, test, ..) = canonical();
+        let owed_shape = shape_of(&events, test);
+        let owed: Vec<&str> = owed_shape.iter().map(String::as_str).collect();
+        // The step's sample before its entry.
+        let mut swapped = events.clone();
+        swapped.swap(2, 3);
+        assert_eq!(
+            drift(&owed, &shape_of(&swapped, test)),
+            Some(Drift::Reordered {
+                expected: "enter:1".into(),
+                found: "sample:s1#2:step1:read".into(),
+            })
+        );
+        // The caller's sample after the queue entry.
+        let mut swapped = events.clone();
+        swapped.swap(0, 1);
+        assert!(matches!(
+            drift(&owed, &shape_of(&swapped, test)),
+            Some(Drift::Reordered { .. })
+        ));
+        // A third sample the step does not owe.
+        let mut extra = events.clone();
+        extra.insert(4, events[3].clone());
+        let mut again = shape_of(&extra, test);
+        again[4] = "sample:s1#3:step1:read".into();
+        assert_eq!(
+            drift(&owed, &again),
+            Some(Drift::Unexpected("sample:s1#3:step1:read".into()))
+        );
+        // A refused step that was never queued is not a step that sampled.
+        let mut refused = shape_of(&events, test);
+        refused.truncate(1);
+        assert_eq!(
+            drift(&owed, &refused),
+            Some(Drift::Missing("queue:1:Claims".into()))
+        );
+    }
+
+    #[test]
+    fn a_sample_or_step_of_another_authority_is_refused_by_the_tie() {
+        let (events, test, session, lease) = canonical();
+        let refuse = |mutate: &dyn Fn(&mut Vec<Ev>)| {
+            let mut log = events.clone();
+            mutate(&mut log);
+            tied(&log, test, 1, &session, &caller(), &lease).unwrap_err()
+        };
+        // Another source, another session, another caller, another lease at
+        // entry, the step on the caller's own thread, and a sample whose
+        // thread is not the one that entered the step.
+        assert!(
+            refuse(&|log| if let Ev::Sample { source, .. } = &mut log[3] {
+                *source = 2
+            })
+            .contains("source 2")
+        );
+        assert!(
+            refuse(&|log| if let Ev::Sample { session, .. } = &mut log[0] {
+                *session = "session-2".into()
+            })
+            .contains("session-2")
+        );
+        assert!(
+            refuse(&|log| if let Ev::Queue { caller, .. } = &mut log[1] {
+                caller.project = "q".into()
+            })
+            .contains("another caller")
+        );
+        assert!(
+            refuse(&|log| if let Ev::Enter { unit, .. } = &mut log[2] {
+                unit.lease.as_mut().unwrap().epoch += 1
+            })
+            .contains("lease")
+        );
+        assert!(
+            refuse(&|log| if let Ev::Enter { unit, .. } = &mut log[2] {
+                unit.session.as_mut().unwrap().sequence += 1
+            })
+            .contains("session")
+        );
+        assert!(
+            refuse(&|log| if let Ev::Leave { unit, .. } = &mut log[4] {
+                unit.session = None
+            })
+            .contains("exit")
+        );
+        assert!(
+            refuse(&|log| if let Ev::Enter { thread, .. } = &mut log[2] {
+                *thread = test
+            })
+            .contains("caller's thread")
+        );
+        assert!(
+            refuse(&|log| if let Ev::Sample { thread, .. } = &mut log[3] {
+                *thread = test
+            })
+            .contains("writer thread")
+        );
+    }
+}

@@ -639,6 +639,164 @@ async fn build_gated(
     })
 }
 
+/// Test-only owner of the native file lifecycle and its held data directory.
+#[cfg(test)]
+pub(crate) struct FileInactive {
+    pub(crate) lifecycle: Arc<Lifecycle>,
+    pub(crate) storage: Arc<orch_infra::storage::v2::FileStorage>,
+    pub(crate) inbound: Arc<crate::peer_facade::inbound::Inbound>,
+    pub(crate) scratch: Arc<super::RetryDiagnosticScratch>,
+    pub(crate) work: Arc<SpawnWork>,
+    pub(crate) workspace: Arc<GitWorkspaceManager>,
+}
+
+#[cfg(test)]
+impl FileInactive {
+    pub(crate) async fn shutdown(self) -> std::result::Result<(), Vec<String>> {
+        self.work.seal();
+        let errors = self.workspace.shutdown_custody().await;
+        self.lifecycle.shutdown().await;
+        self.scratch.shutdown();
+        self.work.wait_idle().await;
+        drop((
+            self.inbound,
+            self.lifecycle,
+            self.storage,
+            self.scratch,
+            self.work,
+            self.workspace,
+        ));
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
+    }
+}
+
+/// Use the same lifecycle assembly and inbound bind as the inactive SQLite owner.
+#[cfg(test)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the inactive file fixture supplies the same assembly inputs and hold gate"
+)]
+pub(crate) async fn build_file_native(
+    project_root: PathBuf,
+    data: Arc<DataDir>,
+    caller: Caller,
+    image: PathBuf,
+    environment: EnvSnapshot,
+    seams: super::EngineSeams,
+    elapsed: ElapsedSeam,
+    gate: Option<Arc<super::held_launch::HoldGate>>,
+) -> Result<FileInactive> {
+    // build_gated:465–469 (owner check).
+    if !matches!(caller.principal, Principal::Owner { .. }) {
+        return Err(Error::invalid_arguments(
+            "inactive runtime requires owner authority",
+        ));
+    }
+    // build_gated:470–479 (configuration and capacity).
+    let paths = Paths::new(&project_root);
+    paths.require_init().await?;
+    let source: Arc<dyn ConfigStore> = Arc::new(FileConfigStore::new(paths.clone()));
+    let config = source.read().await?;
+    let capacity = config.scheduling.max_concurrent_agents;
+    if capacity == 0 {
+        return Err(Error::invalid_arguments(
+            "inactive runtime requires positive capacity",
+        ));
+    }
+    // build_gated:480–489 (tracked process and held-image managers).
+    let domain = SpawnDomain::default();
+    let work = Arc::new(SpawnWork::default());
+    let process: Arc<dyn ProcessManager> =
+        Arc::new(SnapshotEnvProcessManager::new(environment.clone()).with_spawn_work(work.clone()));
+    let held = Arc::new(LinuxHeldProcessManager::new(
+        &image,
+        Some(environment),
+        work.clone(),
+        capacity,
+    )?);
+    // build_gated:490–503 (registries, launch factory and hold gate).
+    let registries = AdapterRegistryFactory::new(
+        seams.clock.clone(),
+        domain.clone(),
+        seams.claude_prompt_directory,
+    );
+    let _adapters = Arc::new(registries.build(process.clone()));
+    let factory =
+        super::held_launch::Factory::new(process.clone(), registries, held.clone(), capacity)?;
+    let factory = match gate {
+        Some(gate) => factory.with_hold_gate(gate),
+        None => factory,
+    };
+    let factory = Arc::new(factory);
+    // build_gated:504–513 (workspace and both stores under the held DataDir).
+    let workspace = Arc::new(
+        GitWorkspaceManager::new_checked(project_root, paths.root(), process)
+            .with_spawn_domain(domain.clone()),
+    );
+    let scratch = super::RetryDiagnosticScratch::new(data.clone())
+        .await
+        .map_err(|e| Error::other(e.to_string()))?;
+    let spool = super::finish_spool::open(data.clone())
+        .await
+        .map_err(|e| Error::other(format!("finish spool: {e:?}")))?;
+    // build_gated:514–551 (file storage and same-store restart authority).
+    let storage =
+        Arc::new(orch_infra::storage::v2::FileStorage::native(&data).map_err(store_error)?);
+    let begun = super::restart_authority::Authority::begin_file(
+        storage.clone(),
+        caller.clone(),
+        elapsed.source,
+    )
+    .await;
+    let authority = Arc::new(begun.map_err(store_error)?);
+    // build_gated:552–562 (the inbound owner shared with the lifecycle).
+    let events = Arc::new(crate::events::EventBus::new());
+    let inbound = Arc::new(crate::peer_facade::inbound::Inbound::new(
+        storage.clone(),
+        caller.clone(),
+        seams.ids.clone(),
+        seams.clock.clone(),
+        config.clone(),
+        events.clone(),
+    ));
+    // build_gated:564–586 (same bound startup, ending before peer assembly).
+    let lifecycle = Arc::new(
+        Lifecycle::assemble(
+            storage.clone(),
+            caller.clone(),
+            scratch.clone(),
+            held,
+            factory,
+            Arc::new(TrackedSpawnAdmission::new(domain, work.clone())),
+            workspace.clone(),
+            config.clone(),
+            Arc::new(TrustedNormalSource {
+                config: source.clone(),
+            }),
+            seams.clock,
+            seams.ids.clone(),
+            events.clone(),
+            spool,
+            authority.clone(),
+            Some(Arc::downgrade(&inbound)),
+        )
+        .await?,
+    );
+    inbound.bind(lifecycle.clone());
+    Ok(FileInactive {
+        lifecycle,
+        storage,
+        inbound,
+        scratch,
+        work,
+        workspace,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -666,6 +824,151 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    fn file_caller() -> Caller {
+        Caller {
+            project: "p".into(),
+            ..caller()
+        }
+    }
+
+    async fn file_fixture_root() -> tempfile::TempDir {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = fixture_root();
+        tokio::fs::create_dir(root.path().join(".orchestry"))
+            .await
+            .unwrap();
+        // Empty startup fixtures only validate and pin an image.
+        let image = root.path().join("file-fixture-image");
+        tokio::fs::write(&image, b"#!/bin/sh\nexit 97\n")
+            .await
+            .unwrap();
+        tokio::fs::set_permissions(image, std::fs::Permissions::from_mode(0o700))
+            .await
+            .unwrap();
+        root
+    }
+
+    async fn build_file_fixture(
+        root: &std::path::Path,
+        data: Arc<DataDir>,
+    ) -> Result<FileInactive> {
+        build_file_native(
+            root.to_path_buf(),
+            data,
+            file_caller(),
+            root.join("file-fixture-image"),
+            environment(root),
+            seams(root),
+            ElapsedSeam::default(),
+            None,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn file_native_build_binds_one_file_session_and_no_sqlite() {
+        use orch_infra::storage::v2::FileStorage;
+
+        let root = file_fixture_root().await;
+        let path = root.path().join("data");
+        let data = Arc::new(DataDir::acquire(&path, &holder()).unwrap());
+        let database = data.database_path();
+        let expected = database.with_file_name("file-native");
+        let document = expected.join("p-70/state.json");
+        assert!(!tokio::fs::try_exists(&document).await.unwrap());
+
+        let runtime = build_file_fixture(root.path(), data).await.unwrap();
+        assert!(
+            tokio::fs::metadata(&document)
+                .await
+                .is_ok_and(|metadata| metadata.is_file()),
+            "build_file_native did not publish its restart session to the expected root"
+        );
+        let fresh = FileStorage::new(expected);
+        let restart = fresh.restart_readback(file_caller()).await.unwrap();
+        assert_eq!(restart.head, Some(1));
+        assert_eq!(restart.history.len(), 1);
+        assert_eq!(restart.history[0].sequence, 1);
+        assert_eq!(restart.history[0].previous, None);
+        let identity = &restart.history[0].identity;
+        assert_eq!(identity.len(), 32);
+        assert!(
+            identity
+                .bytes()
+                .all(|byte| b"0123456789abcdef".contains(&byte))
+        );
+        assert!(restart.bindings.is_empty());
+        assert!(
+            !tokio::fs::try_exists(&database).await.unwrap(),
+            "file build created orch.db"
+        );
+        drop(fresh);
+
+        assert!(matches!(
+            DataDir::acquire(&path, &holder()),
+            Err(orch_infra::data_dir::DataDirError::Held(_))
+        ));
+        runtime.shutdown().await.unwrap();
+        DataDir::acquire(&path, &holder()).expect("file shutdown did not release the held DataDir");
+        assert!(
+            !tokio::fs::try_exists(&database).await.unwrap(),
+            "file shutdown created orch.db"
+        );
+    }
+
+    #[tokio::test]
+    async fn file_native_second_build_on_a_held_data_dir_refuses() {
+        use orch_infra::storage::v2::FileStorage;
+        use std::os::unix::fs::MetadataExt;
+
+        let root = file_fixture_root().await;
+        let path = root.path().join("data");
+        let data = Arc::new(DataDir::acquire(&path, &holder()).unwrap());
+        let database = data.database_path();
+        let expected = database.with_file_name("file-native");
+        let document = expected.join("p-70/state.json");
+        let first = build_file_fixture(root.path(), data.clone()).await.unwrap();
+        let before_inode = tokio::fs::metadata(&document).await.unwrap().ino();
+        let before_bytes = tokio::fs::read(&document).await.unwrap();
+        let before = FileStorage::new(&expected)
+            .restart_readback(file_caller())
+            .await
+            .unwrap();
+
+        let second = build_file_fixture(root.path(), data.clone()).await;
+        let error = match second {
+            Ok(second) => {
+                second.shutdown().await.unwrap();
+                panic!("second file build unexpectedly acquired the held DataDir");
+            }
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.to_string(),
+            store_error(orch_core::store::StoreError::StaleEpoch).to_string(),
+            "second file build must be refused by native store authority"
+        );
+        let after = FileStorage::new(expected)
+            .restart_readback(file_caller())
+            .await
+            .unwrap();
+        assert_eq!(after, before, "second file build changed restart state");
+        assert_eq!(tokio::fs::read(&document).await.unwrap(), before_bytes);
+        assert_eq!(
+            tokio::fs::metadata(&document).await.unwrap().ino(),
+            before_inode
+        );
+        assert!(
+            !tokio::fs::try_exists(&database).await.unwrap(),
+            "file build created orch.db"
+        );
+
+        drop(data);
+        first.shutdown().await.unwrap();
+        DataDir::acquire(&path, &holder()).expect("file shutdown did not release the held DataDir");
     }
 
     #[tokio::test]
