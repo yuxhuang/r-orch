@@ -239,7 +239,7 @@ fn parse_event(line: &str, clock: &dyn Clock) -> Option<AgentEvent> {
     };
 
     let timestamp = clock.now_iso();
-    let part = match parsed.get("part") {
+    let mut part = match parsed.get("part") {
         Some(part) if !part.is_null() => part.clone(),
         _ => Value::Object(Map::new()),
     };
@@ -284,15 +284,6 @@ fn parse_event(line: &str, clock: &dyn Clock) -> Option<AgentEvent> {
             let tokens = extract_opencode_tokens(&part);
             let reason = part.get("reason").and_then(Value::as_str);
             match reason {
-                Some("error") => {
-                    let message = match part.get("error") {
-                        Some(Value::String(error)) => error.clone(),
-                        _ => stringify(&part),
-                    };
-                    let mut event = error_event(timestamp, part, &message);
-                    event.tokens = tokens;
-                    Some(event)
-                }
                 Some("tool-calls") => {
                     // Preserve nullable usage for the observer even when the
                     // process dies before a terminal message. This is neither
@@ -312,9 +303,26 @@ fn parse_event(line: &str, clock: &dyn Clock) -> Option<AgentEvent> {
                         Value::Object(data),
                     ))
                 }
-                // `stop`, `max_tokens`, anything else, or absent → done.
                 _ => {
-                    let mut event = AgentEvent::new(AgentEventKind::Done, timestamp, part);
+                    let error = (reason == Some("error")).then(|| match part.get("error") {
+                        Some(Value::String(error)) => error.clone(),
+                        _ => stringify(&part),
+                    });
+                    // Terminal events carry only the part. Keep the model that
+                    // the observer would otherwise see only on a tool step.
+                    if let Some(model) = parsed.get("model").filter(|value| value.is_string())
+                        && let Some(part) = part.as_object_mut()
+                        && !part
+                            .get("model")
+                            .and_then(Value::as_str)
+                            .is_some_and(|model| !model.trim().is_empty())
+                    {
+                        part.insert("model".to_owned(), model.clone());
+                    }
+                    let mut event = match error {
+                        Some(message) => error_event(timestamp, part, &message),
+                        None => AgentEvent::new(AgentEventKind::Done, timestamp, part),
+                    };
                     event.tokens = tokens;
                     Some(event)
                 }
@@ -833,5 +841,43 @@ mod effort_tests {
                 .iter()
                 .all(|(_, exit)| exit.try_get().is_some())
         );
+    }
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::*;
+
+    #[test]
+    fn terminal_steps_preserve_model_and_nullable_usage() {
+        let clock = system_clock();
+        for (reason, kind) in [
+            ("stop", AgentEventKind::Done),
+            ("error", AgentEventKind::Error),
+        ] {
+            for (part_model, expected) in [
+                (None, "synthetic/outer-model"),
+                (Some(" "), "synthetic/outer-model"),
+                (Some("synthetic/part-model"), "synthetic/part-model"),
+            ] {
+                let mut raw = serde_json::json!({
+                    "type": "step_finish",
+                    "model": "synthetic/outer-model",
+                    "part": {"reason": reason, "error": "synthetic", "tokens": {"output": 0}},
+                });
+                if let Some(model) = part_model {
+                    raw["part"]["model"] = serde_json::json!(model);
+                }
+                let event = parse_event(&raw.to_string(), clock.as_ref()).expect("terminal step");
+                assert_eq!(event.kind, kind);
+                assert!(event.tokens.is_none());
+                let mut usage = orch_core::RunUsage::default();
+                usage.observe_event("opencode", &event);
+                assert_eq!(usage.model.as_deref(), Some(expected));
+                assert_eq!(usage.tokens_input, None);
+                assert_eq!(usage.tokens_output, Some(0));
+                assert_eq!(usage.tokens_cache_read, None);
+            }
+        }
     }
 }

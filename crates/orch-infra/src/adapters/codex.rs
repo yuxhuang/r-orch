@@ -89,24 +89,34 @@ fn write_prompt(stdin: Option<ChildWriter>, prompt: String) {
 }
 
 /// Codex reports the same provider failure twice (once as an `error` record,
-/// once inside `turn.failed`). The dedup is **stateful across lines**, resets
-/// on any non-error event, and compares the *unwrapped* message rather than
-/// the raw line.
+/// once inside `turn.failed`). Compare the unwrapped message, but retain
+/// a report that adds or changes usage metadata before the process exits.
 fn event_parser(clock: Arc<dyn Clock>) -> impl FnMut(&str) -> Option<AgentEvent> + Send + 'static {
-    let mut last_error_message: Option<String> = None;
+    let mut last_error = None;
 
     move |line| {
         let event = parse_event(line, clock.as_ref())?;
         if event.kind != AgentEventKind::Error {
-            last_error_message = None;
+            last_error = None;
             return Some(event);
         }
 
         let message = extract_error_message(&event.data);
-        if !message.is_empty() && last_error_message.as_deref() == Some(message.as_str()) {
+        let raw = &event.data["raw"];
+        let usage = raw.get("usage").filter(|value| value.is_object()).cloned();
+        let model = raw.get("model").and_then(Value::as_str).map(str::to_owned);
+        if !message.is_empty()
+            && last_error
+                .as_ref()
+                .is_some_and(|(previous, old_usage, old_model)| {
+                    *previous == message
+                        && (usage.is_none() || usage == *old_usage)
+                        && (model.is_none() || model == *old_model)
+                })
+        {
             return None;
         }
-        last_error_message = Some(message);
+        last_error = Some((message, usage, model));
         Some(event)
     }
 }
@@ -391,5 +401,86 @@ impl Adapter for CodexAdapter {
             .kill_with_grace(pid, DEFAULT_KILL_GRACE)
             .await;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::process::line_reader::MAX_LINE_LEN;
+    use crate::process::spawn::ChildIo;
+    use futures::StreamExt;
+    use orch_core::RunUsage;
+    use orch_core::process::{ExitOutcome, ExitSignal};
+    use tokio_util::sync::CancellationToken;
+
+    #[tokio::test]
+    async fn duplicate_error_retains_new_usage_before_a_crash_and_truncation() {
+        const ERROR: &str = r#"{"type":"error","message":"synthetic provider failure"}"#;
+        const REPORT: &str = r#"{"type":"turn.failed","error":{"message":"synthetic provider failure"},"usage":{"input_tokens":100,"cached_input_tokens":40,"cache_write_input_tokens":60,"output_tokens":10,"reasoning_output_tokens":0}}"#;
+        let oversized = serde_json::json!({
+            "type": "turn.completed",
+            "usage": {"input_tokens": 999},
+            "result": "x".repeat(MAX_LINE_LEN),
+        });
+        let stdout = format!("{ERROR}\n{REPORT}\n{ERROR}\n{REPORT}\n{oversized}\n");
+        let io = ChildIo {
+            pid: 4242,
+            stdout: Some(Box::new(std::io::Cursor::new(stdout.into_bytes()))),
+            stderr: None,
+            stdin: None,
+            exit: ExitSignal::resolved(ExitOutcome {
+                code: Some(1),
+                signal: None,
+            }),
+            stderr_tail: Default::default(),
+        };
+        let mut stream = streaming_events(
+            io,
+            event_parser(system_clock()),
+            "Codex",
+            CancellationToken::new(),
+        );
+        let mut usage = RunUsage::default();
+        let first = stream.next().await.unwrap().unwrap();
+        assert_eq!(first.kind, AgentEventKind::Error);
+        usage.observe_event("codex", &first);
+        assert_eq!(usage, RunUsage::default());
+
+        let second = stream.next().await.unwrap().unwrap();
+        assert_eq!(second.kind, AgentEventKind::Error);
+        assert_eq!(second.data["raw"]["usage"]["cache_write_input_tokens"], 60);
+        usage.observe_event("codex", &second);
+        assert_eq!(usage.tokens_input, Some(100));
+        assert_eq!(usage.tokens_output, Some(10));
+        assert_eq!(usage.tokens_cache_read, Some(40));
+        assert_eq!(usage.tokens_reasoning, Some(0));
+
+        let fragment = stream.next().await.unwrap().unwrap();
+        assert_eq!(fragment.kind, AgentEventKind::Output);
+        assert_eq!(fragment.data.as_str().unwrap().len(), MAX_LINE_LEN);
+        let before = usage.clone();
+        usage.observe_event("codex", &fragment);
+        assert_eq!(usage, before);
+        assert!(stream.next().await.unwrap().is_err());
+        assert!(stream.next().await.is_none());
+    }
+
+    #[test]
+    fn completed_turn_keeps_native_cache_write_values_on_the_wire() {
+        let clock = system_clock();
+        for write in [None, Some(0), Some(60)] {
+            let mut raw = serde_json::json!({
+                "type": "turn.completed",
+                "usage": {"input_tokens": 100, "cached_input_tokens": 40,
+                    "output_tokens": 10, "reasoning_output_tokens": 5},
+            });
+            if let Some(write) = write {
+                raw["usage"]["cache_write_input_tokens"] = serde_json::json!(write);
+            }
+            let event = parse_event(&raw.to_string(), clock.as_ref()).expect("turn completion");
+            assert_eq!(event.kind, AgentEventKind::Done);
+            assert_eq!(event.data["raw"], raw);
+        }
     }
 }

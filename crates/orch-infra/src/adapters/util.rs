@@ -10,7 +10,7 @@ use orch_core::process::{
     DEFAULT_KILL_GRACE, ExitSignal, GroupSignal, ProcessManager, Signal, SpawnOptions,
 };
 use orch_domain::{AdapterErrorKind, TokenUsage, TokenUsageOpts, create_token_usage};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
@@ -469,10 +469,8 @@ pub fn version_probe_failure(
 
 /// The `stream-json` line dispatch shared by claude and cursor.
 ///
-/// Cursor stream-json uses the same format as Claude stream-json except for
-/// claude's `stats_fallback`, so the two adapters share one implementation. `data` keeps each adapter's existing shape — the whole
-/// `parsed.message`, not the canonical `{ text }` — because consumers are
-/// defensive about it and it is not normalized.
+/// Assistant events carry the provider message and its parent identity, when
+/// supplied by the envelope. Claude also accepts usage under `stats`.
 pub fn parse_stream_json_line(
     line: &str,
     clock: &dyn Clock,
@@ -494,18 +492,19 @@ pub fn parse_stream_json_line(
 
     let timestamp = clock.now_iso();
     let event = match parsed.get("type").and_then(Value::as_str) {
-        Some("assistant") => AgentEvent::new(
-            AgentEventKind::Output,
-            timestamp,
-            coalesce(&parsed, "message"),
-        ),
+        Some("assistant") => {
+            let mut message = coalesce(&parsed, "message");
+            if let Some(message) = message.as_object_mut()
+                && let Some(parent) = parsed.get("parent_tool_use_id")
+                && (parent.is_string() || parent.is_null())
+            {
+                message.insert("parent_tool_use_id".to_owned(), parent.clone());
+            }
+            AgentEvent::new(AgentEventKind::Output, timestamp, message)
+        }
         Some("tool_use") => AgentEvent::new(AgentEventKind::ToolCall, timestamp, parsed),
         Some("tool_result") => AgentEvent::new(AgentEventKind::Output, timestamp, parsed),
-        Some("error") => {
-            let data = coalesce(&parsed, "error");
-            let message = error_message_of(&data);
-            error_event(timestamp, data, &message)
-        }
+        Some("error") => stream_json_error(timestamp, &parsed, stats_fallback),
         Some("result") => {
             let tokens = extract_tokens(&parsed, stats_fallback);
             let mut event = AgentEvent::new(AgentEventKind::Done, timestamp, parsed);
@@ -515,6 +514,38 @@ pub fn parse_stream_json_line(
         _ => AgentEvent::new(AgentEventKind::Output, timestamp, parsed),
     };
     Some(event)
+}
+
+fn stream_json_error(timestamp: String, parsed: &Value, stats_fallback: bool) -> AgentEvent {
+    let data = coalesce(parsed, "error");
+    let classification_text = error_message_of(&data);
+    let usage = parsed
+        .get("usage")
+        .or_else(|| parsed.get("stats").filter(|_| stats_fallback)?.get("usage"))
+        .filter(|value| value.is_object());
+    let model = parsed.get("model").filter(|value| value.is_string());
+    if parsed.get("error").is_none_or(Value::is_null) || (usage.is_none() && model.is_none()) {
+        return error_event(timestamp, data, &classification_text);
+    }
+
+    // Keep the error detail and the envelope fields consumed by RunUsage
+    // without retaining unrelated wrapper data.
+    let message = data
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or(&classification_text);
+    let mut report = Map::from_iter([
+        ("type".to_owned(), Value::String("error".to_owned())),
+        ("message".to_owned(), Value::String(message.to_owned())),
+        ("error".to_owned(), data),
+    ]);
+    if let Some(usage) = usage {
+        report.insert("usage".to_owned(), usage.clone());
+    }
+    if let Some(model) = model {
+        report.insert("model".to_owned(), model.clone());
+    }
+    error_event(timestamp, Value::Object(report), &classification_text)
 }
 
 /// Copy `key` from `source` into `target` under `name`, only when it is
@@ -556,6 +587,64 @@ pub fn classify(message: &str) -> AdapterErrorKind {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn nested_stream_errors_keep_outer_usage_and_model() {
+        let clock = system_clock();
+        for (adapter, stats_fallback) in [("claude", true), ("cursor", false)] {
+            let line = json!({
+                "type": "error",
+                "error": {"type": "authentication_error", "message": "HTTP 401 unauthorized"},
+                "usage": {"cache_read_input_tokens": 0, "output_tokens": 3},
+                "model": "synthetic-model",
+            });
+            let event = parse_stream_json_line(&line.to_string(), clock.as_ref(), stats_fallback)
+                .expect("stream error");
+            assert_eq!(event.kind, AgentEventKind::Error);
+            assert_eq!(event.error_kind, Some(AdapterErrorKind::AuthFailed));
+            assert_eq!(event.data["error"], line["error"]);
+            assert_eq!(event.data["message"], "HTTP 401 unauthorized");
+            assert_eq!(event.tokens, None);
+            let mut usage = orch_core::RunUsage::default();
+            usage.observe_event(adapter, &event);
+            assert_eq!(usage.tokens_cache_read, Some(0));
+            assert_eq!(usage.tokens_output, Some(3));
+            assert_eq!(usage.tokens_input, None);
+            assert_eq!(usage.model.as_deref(), Some("synthetic-model"));
+        }
+    }
+
+    #[test]
+    fn assistant_snapshots_keep_message_and_parent_identity() {
+        let clock = system_clock();
+        for claude in [true, false] {
+            for (id, parent, input) in [
+                ("msg_a", Value::Null, 0),
+                ("msg_a", Value::Null, 0),
+                ("msg_b", json!("tool_parent"), 17),
+            ] {
+                let raw = json!({
+                    "type": "assistant",
+                    "parent_tool_use_id": parent,
+                    "message": {"id": id, "role": "assistant", "usage": {"input_tokens": input}},
+                });
+                let event = parse_stream_json_line(&raw.to_string(), clock.as_ref(), claude)
+                    .expect("assistant snapshot");
+                assert_eq!(event.kind, AgentEventKind::Output);
+                assert_eq!(event.data["id"], id);
+                assert_eq!(event.data.get("parent_tool_use_id"), Some(&parent));
+                assert_eq!(event.data["usage"]["input_tokens"], input);
+                assert!(event.data["usage"].get("output_tokens").is_none());
+            }
+            let event = parse_stream_json_line(
+                r#"{"type":"assistant","message":{"id":"without-parent","role":"assistant"}}"#,
+                clock.as_ref(),
+                claude,
+            )
+            .expect("assistant snapshot");
+            assert!(event.data.get("parent_tool_use_id").is_none());
+        }
+    }
 
     #[test]
     fn returns_the_user_prompt_when_there_is_no_system_prompt() {
