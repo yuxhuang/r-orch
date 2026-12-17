@@ -1,7 +1,9 @@
 //! The read-only scheduler decision (spec R55, R56): which task goes to which
-//! agent, from synthetic tasks, agents and leases only. No store, no daemon, no
-//! agent CLI. The vectors are the 1.0 ones: the stable sort of `find_best_in`,
-//! the tick's task order and `daemon_task_eligible`.
+//! agent, from synthetic tasks, agents and leases only. No daemon, no agent CLI.
+//! The vectors are the 1.0 ones: the stable sort of `find_best_in`, the tick's
+//! task order and `daemon_task_eligible`. The tests above `mod stored` build the
+//! view by hand; those in it read it from the T12 stores and claim what it
+//! decides.
 
 use std::collections::BTreeSet;
 
@@ -588,6 +590,33 @@ fn retries_dispatch_in_candidate_order_and_not_in_deadline_order() {
 }
 
 #[test]
+fn tied_due_retries_dispatch_the_lower_ordinal_even_with_a_later_deadline() {
+    let retrying = |id| Task {
+        status: TaskStatus::Retrying,
+        attempts: 1,
+        ..with(id, 3, Some("goal_1"), "2026-01-01T00:00:00Z")
+    };
+    let mut v = view(
+        vec![retrying("tsk_later_due"), retrying("tsk_earlier_due")],
+        vec![agent("agt_1")],
+    );
+    // Put the earlier retry first in both input lists while retaining its higher ordinal.
+    v.tasks.reverse();
+    v.retries = vec![
+        RetryWait {
+            task_id: "tsk_earlier_due".into(),
+            due_at_ms: NOW - 2,
+        },
+        RetryWait {
+            task_id: "tsk_later_due".into(),
+            due_at_ms: NOW - 1,
+        },
+    ];
+
+    assert_eq!(pairs(&decide(&v)), [("tsk_later_due", "agt_1")]);
+}
+
+#[test]
 fn a_paused_goal_holds_its_tasks_only() {
     let mut v = view(
         vec![
@@ -889,4 +918,716 @@ fn a_launch_considers_only_the_named_task() {
         override_retry_wait: false,
     };
     assert_eq!(decide(&v), Decision::default());
+}
+
+// ── The tick inputs on stored claims (R55, R56) ──────────────────────────
+//
+// The same decision, fed from the T12 stores instead of hand-built data: the
+// tick view is read from a snapshot (tasks and agents in position order, the
+// leases and the run each names, the retry rows) and a chosen pair goes to the
+// engine's claim. Nothing here starts a process or a daemon; it checks that
+// the decision and the claim agree, on each backend.
+
+mod stored {
+    use super::*;
+
+    use orch_core::RunUsage;
+    use orch_core::store::fake::FakeStorage;
+    use orch_core::store::finish::{
+        AgentFinish, FinishOutcome, RunFinish, RunOutcome, TaskFinish, TotalsDelta,
+    };
+    use orch_core::store::leases::Lease;
+    use orch_core::store::retries::Retry;
+    use orch_core::store::{
+        Caller, Entity, EntityKind, Filter, Lane, PageRequest, Principal, Record, Revision, Sort,
+        Storage, StorageExt, StoreError,
+    };
+    use orch_core::test_support::make_run;
+    use orch_domain::RunStatus;
+    use orch_engine::orchestrator::claim_v2::{
+        ClaimRequest, ClaimResult, Refusal, claim, claim_due_retry,
+    };
+    use orch_infra::data_dir::{DataDir, Holder, LockKind};
+    use orch_infra::sqlite::{SqliteStorage, StorageOptions};
+    use orch_infra::storage::v2::FileStorage;
+    use std::sync::Arc;
+
+    fn caller() -> Caller {
+        Caller {
+            principal: Principal::Owner {
+                identity: "test".into(),
+            },
+            project: "synthetic".into(),
+        }
+    }
+
+    struct SqliteFixture {
+        storage: SqliteStorage,
+        _root: tempfile::TempDir,
+    }
+
+    fn sqlite() -> SqliteFixture {
+        let root = tempfile::tempdir().unwrap();
+        let data = Arc::new(
+            DataDir::acquire(
+                &root.path().join("data"),
+                &Holder {
+                    kind: LockKind::Daemon,
+                    pid: std::process::id(),
+                    started_at: "synthetic".into(),
+                    binary_version: "test".into(),
+                    executable: "/synthetic/orch".into(),
+                },
+            )
+            .unwrap(),
+        );
+        SqliteFixture {
+            storage: SqliteStorage::open(data, StorageOptions::default()).unwrap(),
+            _root: root,
+        }
+    }
+
+    /// Runs a scenario on the in-memory reference, the file backend and SQLite.
+    macro_rules! on_each_backend {
+        ($($name:ident),+ $(,)?) => {$(
+            mod $name {
+                use super::*;
+
+                #[tokio::test]
+                async fn in_memory() {
+                    super::$name(&FakeStorage::default()).await;
+                }
+
+                #[tokio::test]
+                async fn on_files() {
+                    let root = tempfile::tempdir().unwrap();
+                    super::$name(&FileStorage::new(root.path())).await;
+                }
+
+                #[tokio::test]
+                async fn on_sqlite() {
+                    let fixture = sqlite();
+                    super::$name(&fixture.storage).await;
+                    fixture.storage.close().await.unwrap();
+                }
+            }
+        )+};
+    }
+
+    /// Creates the tasks, then the agents, in the order given: each takes the
+    /// next position of its kind.
+    async fn seed(storage: &dyn Storage, tasks: Vec<Task>, agents: Vec<Agent>) {
+        storage
+            .transaction(caller(), Lane::Entities, move |unit| {
+                for task in tasks {
+                    unit.create(Entity::Task(Box::new(task)))?;
+                }
+                for agent in agents {
+                    unit.create(Entity::Agent(Box::new(agent)))?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn listed(storage: &dyn Storage, filter: Filter, sort: Sort) -> Vec<Record> {
+        let snapshot = storage.read(caller()).await.unwrap();
+        let page = snapshot
+            .list(
+                &filter,
+                &PageRequest {
+                    limit: 1000,
+                    sort,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(page.next_cursor.is_none(), "a page holds the whole fixture");
+        page.items
+    }
+
+    async fn record(storage: &dyn Storage, kind: EntityKind, id: &str) -> Record {
+        storage
+            .read(caller())
+            .await
+            .unwrap()
+            .get(kind, id)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    /// What a tick reads: every task whatever its status, every agent, the
+    /// leases with the status of the run each names, and the retry rows.
+    async fn tick_view(storage: &dyn Storage, now_ms: i64) -> SchedulerView {
+        let tasks: Vec<SchedTask> = listed(
+            storage,
+            Filter::Tasks {
+                status: None,
+                goal: None,
+            },
+            Sort::Position,
+        )
+        .await
+        .into_iter()
+        .map(|r| SchedTask::from_record(r).expect("a task"))
+        .collect();
+        let agents: Vec<SchedAgent> = listed(storage, Filter::Agents, Sort::Default)
+            .await
+            .into_iter()
+            .map(|r| SchedAgent::from_record(r).expect("an agent"))
+            .collect();
+        let snapshot = storage.read(caller()).await.unwrap();
+        let mut leases = Vec::new();
+        for lease in snapshot.read_leases().await.unwrap() {
+            let run = match snapshot.get(EntityKind::Run, &lease.run).await.unwrap() {
+                Some(Record {
+                    entity: Entity::Run(run),
+                    ..
+                }) => Some(run.status),
+                Some(other) => panic!("{other:?}"),
+                None => None,
+            };
+            let remote = agents
+                .iter()
+                .any(|a| a.agent.id == lease.agent && a.agent.remote.is_some());
+            leases.push(LeaseView::from_lease(&lease, run, remote));
+        }
+        let retries = snapshot
+            .read_retries(None, 1000)
+            .await
+            .unwrap()
+            .rows
+            .iter()
+            .map(RetryWait::from)
+            .collect();
+        SchedulerView {
+            request: Request::Tick,
+            now_ms,
+            tasks,
+            agents,
+            leases,
+            retries,
+            paused_goals: BTreeSet::new(),
+            controller: None,
+            max_local_runs: 8,
+        }
+    }
+
+    /// The claim of one pair, with the revisions its tick read.
+    async fn request_for(
+        storage: &dyn Storage,
+        pair: &Assignment,
+        run_id: &str,
+        now_ms: i64,
+    ) -> ClaimRequest {
+        ClaimRequest {
+            task_id: pair.task_id.clone(),
+            task_revision: record(storage, EntityKind::Task, &pair.task_id)
+                .await
+                .revision,
+            agent_id: pair.agent_id.clone(),
+            agent_revision: record(storage, EntityKind::Agent, &pair.agent_id)
+                .await
+                .revision,
+            run_id: run_id.into(),
+            now_ms,
+        }
+    }
+
+    async fn runs(storage: &dyn Storage) -> Vec<String> {
+        listed(
+            storage,
+            Filter::Runs {
+                task: None,
+                agent: None,
+            },
+            Sort::Id,
+        )
+        .await
+        .into_iter()
+        .map(|r| r.entity.id().to_owned())
+        .collect()
+    }
+
+    fn stored_task(id: &str) -> Task {
+        task(id)
+    }
+
+    // ── R55: a pair that loses its claim starts no run ───────────────────
+
+    /// The loser of a race is refused, never failed: it reads the winner's task
+    /// revision. SQLite's claims lane may instead refuse the second submission
+    /// outright (`Overloaded`, mapped to this exact port error), which commits
+    /// nothing; the reference backends may not.
+    fn is_the_loser(outcome: &Result<ClaimResult, StoreError>, sqlite: bool) -> bool {
+        matches!(
+            outcome,
+            Err(StoreError::StaleRevision {
+                kind: EntityKind::Task,
+                ..
+            })
+        ) || (sqlite
+            && matches!(outcome,
+                Err(StoreError::Backend(orch_core::Error::Domain(
+                    orch_domain::DomainError::Other(message)))) if message == "overloaded"))
+    }
+
+    async fn a_raced_assignment_starts_one_run(storage: &dyn Storage, sqlite: bool) {
+        seed(
+            storage,
+            vec![stored_task("tsk_a"), stored_task("tsk_b")],
+            vec![agent("agt_1"), agent("agt_2")],
+        )
+        .await;
+        // Two ticks read the same snapshot and decide the same pairs.
+        let (first_view, second_view) =
+            (tick_view(storage, NOW).await, tick_view(storage, NOW).await);
+        let (first, second) = (decide(&first_view), decide(&second_view));
+        assert_eq!(first, second);
+        assert_eq!(pairs(&first), [("tsk_a", "agt_1"), ("tsk_b", "agt_2")]);
+
+        // Each launches the first pair under a run id of its own.
+        let pair = first.assignments[0].clone();
+        let (a, b) = (
+            request_for(storage, &pair, "run_first", NOW).await,
+            request_for(storage, &pair, "run_second", NOW).await,
+        );
+        let (a, b) = tokio::join!(claim(storage, caller(), a), claim(storage, caller(), b));
+        let winners = [("run_first", &a), ("run_second", &b)]
+            .into_iter()
+            .filter(|(_, outcome)| matches!(outcome, Ok(ClaimResult::Reserved { .. })))
+            .map(|(run, _)| run)
+            .collect::<Vec<_>>();
+        assert_eq!(winners.len(), 1, "one claim wins: {a:?} {b:?}");
+        let loser = [&a, &b]
+            .into_iter()
+            .find(|o| !matches!(o, Ok(ClaimResult::Reserved { .. })))
+            .unwrap();
+        assert!(
+            is_the_loser(loser, sqlite),
+            "the loser is refused and not failed: {loser:?}"
+        );
+        assert_eq!(
+            runs(storage).await,
+            winners,
+            "the loser's run was not created"
+        );
+        let Entity::Task(claimed) = record(storage, EntityKind::Task, "tsk_a").await.entity else {
+            panic!("task")
+        };
+        assert_eq!(
+            (claimed.status, claimed.attempts),
+            (TaskStatus::InProgress, 1),
+            "one attempt is spent"
+        );
+
+        // The next tick sees the winner's claim: the task is not started
+        // again, its agent is not offered, and the other pair stands.
+        let view = tick_view(storage, NOW).await;
+        assert_eq!(
+            view.leases,
+            [LeaseView {
+                task_id: "tsk_a".into(),
+                agent_id: Some("agt_1".into()),
+                phase: LeasePhase::Preparing,
+                remote: false,
+            }]
+        );
+        assert_eq!(pairs(&decide(&view)), [("tsk_b", "agt_2")]);
+    }
+
+    // ── The run a lease names says how far the claim has got ─────────────
+
+    async fn the_view_follows_the_run_a_lease_names(storage: &dyn Storage) {
+        seed(
+            storage,
+            vec![stored_task("tsk_a"), stored_task("tsk_b")],
+            vec![agent("agt_1")],
+        )
+        .await;
+        let view = tick_view(storage, NOW).await;
+        let pair = decide(&view).assignments[0].clone();
+        let ClaimResult::Reserved { run, .. } = claim(
+            storage,
+            caller(),
+            request_for(storage, &pair, "run_a", NOW).await,
+        )
+        .await
+        .unwrap() else {
+            panic!("the only claim is granted")
+        };
+
+        // The claim leaves a preparing run: the agent and a local slot are held.
+        let phase_and_pairs =
+            |view: SchedulerView| (view.leases[0].phase, pairs(&decide(&view)).len());
+        assert_eq!(
+            phase_and_pairs(tick_view(storage, NOW).await),
+            (LeasePhase::Preparing, 0)
+        );
+
+        let (Entity::Run(mut run_data), revision) = (run.entity, run.revision) else {
+            panic!("run")
+        };
+        run_data.status = RunStatus::Running;
+        let running = storage
+            .transaction(caller(), Lane::Entities, move |unit| {
+                unit.update(Entity::Run(run_data), revision)
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            phase_and_pairs(tick_view(storage, NOW).await),
+            (LeasePhase::Running, 0)
+        );
+
+        // An ended run whose lease is still held is draining: 1.0 offered its
+        // agent again at this point, and the task stays held.
+        let (Entity::Run(mut run_data), revision) = (running.entity, running.revision) else {
+            panic!("run")
+        };
+        run_data.status = RunStatus::Succeeded;
+        run_data.finished_at = Some("2025-01-01T00:00:01.000Z".into());
+        storage
+            .transaction(caller(), Lane::Entities, move |unit| {
+                unit.update(Entity::Run(run_data), revision)
+            })
+            .await
+            .unwrap();
+        let view = tick_view(storage, NOW).await;
+        assert_eq!(view.leases[0].phase, LeasePhase::Draining);
+        assert_eq!(pairs(&decide(&view)), [("tsk_b", "agt_1")]);
+    }
+
+    // ── R56: a retry is assigned exactly when its claim is accepted ──────
+
+    async fn a_retry_is_assigned_exactly_when_its_claim_accepts_it(storage: &dyn Storage) {
+        const DUE: i64 = NOW + 50_000;
+        let retrying = Task {
+            status: TaskStatus::Retrying,
+            attempts: 1,
+            ..stored_task("tsk_retry")
+        };
+        seed(storage, vec![retrying], vec![agent("agt_1")]).await;
+        storage
+            .transaction(caller(), Lane::Entities, |unit| {
+                unit.put_retry(&Retry {
+                    task: "tsk_retry".into(),
+                    attempt: 2,
+                    due_at: DUE,
+                    error: "synthetic failure".into(),
+                })
+            })
+            .await
+            .unwrap();
+
+        // Before the deadline the tick holds the task, and the claim agrees.
+        let view = tick_view(storage, DUE - 1).await;
+        assert_eq!(
+            view.retries,
+            [RetryWait {
+                task_id: "tsk_retry".into(),
+                due_at_ms: DUE
+            }]
+        );
+        assert_eq!(decide(&view), Decision::default());
+        let early = ClaimRequest {
+            task_id: "tsk_retry".into(),
+            task_revision: record(storage, EntityKind::Task, "tsk_retry")
+                .await
+                .revision,
+            agent_id: "agt_1".into(),
+            agent_revision: record(storage, EntityKind::Agent, "agt_1").await.revision,
+            run_id: "run_retry".into(),
+            now_ms: DUE - 1,
+        };
+        assert_eq!(
+            claim_due_retry(storage, caller(), early.clone())
+                .await
+                .unwrap(),
+            ClaimResult::Refused(Refusal::RetryNotDue { due_at: DUE })
+        );
+        assert!(runs(storage).await.is_empty());
+
+        // At the deadline both accept it, and the claim spends the row.
+        let view = tick_view(storage, DUE).await;
+        let pair = decide(&view).assignments;
+        assert_eq!(
+            pair,
+            [Assignment {
+                task_id: "tsk_retry".into(),
+                agent_id: "agt_1".into()
+            }]
+        );
+        let ready = ClaimRequest {
+            now_ms: DUE,
+            ..early
+        };
+        assert!(matches!(
+            claim_due_retry(storage, caller(), ready).await.unwrap(),
+            ClaimResult::Reserved { .. }
+        ));
+        assert_eq!(runs(storage).await, ["run_retry"]);
+        let view = tick_view(storage, DUE).await;
+        assert!(view.retries.is_empty(), "the claim removed the row");
+        assert_eq!(decide(&view), Decision::default());
+    }
+
+    // ── The view keeps every task, so a failed dependency still holds ────
+
+    async fn a_failed_or_cancelled_dependency_still_holds_its_dependent(storage: &dyn Storage) {
+        let depending = |id: &str, on: &str| Task {
+            depends_on: vec![on.into()],
+            ..stored_task(id)
+        };
+        let ended = |id: &str, status| Task {
+            status,
+            ..stored_task(id)
+        };
+        seed(
+            storage,
+            vec![
+                ended("tsk_failed", TaskStatus::Failed),
+                ended("tsk_cancelled", TaskStatus::Cancelled),
+                depending("tsk_after_failed", "tsk_failed"),
+                depending("tsk_after_cancelled", "tsk_cancelled"),
+                stored_task("tsk_free"),
+            ],
+            vec![agent("agt_1"), agent("agt_2"), agent("agt_3")],
+        )
+        .await;
+        let view = tick_view(storage, NOW).await;
+        assert_eq!(view.tasks.len(), 5, "the view lists tasks of every status");
+        assert_eq!(pairs(&decide(&view)), [("tsk_free", "agt_1")]);
+    }
+
+    // ── R56: the 1.0 order and rotation, from the stored positions ───────
+
+    async fn dispatch_order_matches_1_0(storage: &dyn Storage) {
+        // Created in store order; ids, goals and times are chosen so that no
+        // single key reproduces the order the 1.0 tick used.
+        let with_goal = |id: &str, priority, goal: Option<&str>, updated: &str| Task {
+            priority,
+            goal_id: goal.map(Into::into),
+            updated_at: updated.into(),
+            ..stored_task(id)
+        };
+        seed(
+            storage,
+            vec![
+                with_goal("tsk_z_first", 3, None, "2025-01-01T00:00:00.000Z"),
+                with_goal("tsk_y_second", 3, None, "2025-01-01T00:00:00.000Z"),
+                with_goal("tsk_x_recent", 3, None, "2025-01-02T00:00:00.000Z"),
+                with_goal("tsk_w_goal", 3, Some("goal_1"), "2025-01-01T00:00:00.000Z"),
+                with_goal("tsk_v_urgent", 1, None, "2024-01-01T00:00:00.000Z"),
+            ],
+            ["agt_1", "agt_2", "agt_3", "agt_4", "agt_5"]
+                .map(agent)
+                .to_vec(),
+        )
+        .await;
+        let decided = decide(&tick_view(storage, NOW).await);
+        let order: Vec<&str> = decided
+            .assignments
+            .iter()
+            .map(|a| a.task_id.as_str())
+            .collect();
+        assert_eq!(
+            order,
+            [
+                "tsk_v_urgent",
+                "tsk_w_goal",
+                "tsk_x_recent",
+                "tsk_z_first",
+                "tsk_y_second"
+            ],
+            "priority, then goal-bound before free, then recency, then store order and not id"
+        );
+    }
+
+    async fn tied_agents_rotate_on_stored_claims(storage: &dyn Storage) {
+        seed(
+            storage,
+            vec![stored_task("tsk_work")],
+            ["agt_b", "agt_a", "agt_c"].map(agent).to_vec(),
+        )
+        .await;
+        let mut chosen = Vec::new();
+        for turn in 0..6 {
+            let view = tick_view(storage, NOW).await;
+            let pair = decide(&view).assignments[0].clone();
+            let ClaimResult::Reserved { lease, .. } = claim(
+                storage,
+                caller(),
+                request_for(storage, &pair, &format!("run_{turn}"), NOW).await,
+            )
+            .await
+            .unwrap() else {
+                panic!("the claim is granted")
+            };
+            finish_cancelled(storage, &lease).await;
+            chosen.push(pair.agent_id);
+        }
+        assert_eq!(
+            chosen,
+            ["agt_b", "agt_a", "agt_c", "agt_b", "agt_a", "agt_c"]
+        );
+    }
+
+    /// The run ends cancelled, the task goes back to `todo` and the agent to
+    /// `idle` with one more run and no success or failure, so scores stay equal.
+    /// The atomic finish saves the agent, and a save moves it to the end.
+    async fn finish_cancelled(storage: &dyn Storage, lease: &Lease) {
+        let (lease, run) = (lease.clone(), lease.run.clone());
+        let outcome = storage
+            .transaction(caller(), Lane::Entities, move |unit| {
+                let task = unit.get(EntityKind::Task, &lease.task)?.unwrap();
+                let agent = unit.get(EntityKind::Agent, &lease.agent)?.unwrap();
+                let (Entity::Task(mut next_task), Entity::Agent(mut next_agent)) =
+                    (task.entity, agent.entity)
+                else {
+                    panic!("kinds")
+                };
+                next_task.status = TaskStatus::Todo;
+                next_task.assignee = None;
+                next_agent.status = AgentStatus::Idle;
+                next_agent.current_task = None;
+                next_agent.stats.total_runs += 1;
+                unit.finish_run(
+                    &RunFinish {
+                        run,
+                        lineage: lease.lineage,
+                        epoch: lease.epoch,
+                        outcome: RunOutcome {
+                            status: RunStatus::Cancelled,
+                            finished_at: "2025-01-01T00:00:01.000Z".into(),
+                            error: None,
+                            error_kind: None,
+                            tokens: None,
+                        },
+                        usage: RunUsage::default(),
+                        result: None,
+                        task: Some(TaskFinish {
+                            next: *next_task,
+                            expected: task.revision,
+                        }),
+                        agent: Some(AgentFinish {
+                            next: *next_agent,
+                            expected: agent.revision,
+                        }),
+                        retry: None,
+                        totals: TotalsDelta {
+                            runs: 1,
+                            ..Default::default()
+                        },
+                        remove_workspace: false,
+                    },
+                    NOW,
+                )
+            })
+            .await
+            .unwrap();
+        assert!(matches!(outcome, FinishOutcome::Finished(_)), "{outcome:?}");
+    }
+
+    mod a_raced_assignment_starts_one_run {
+        use super::*;
+
+        #[tokio::test]
+        async fn in_memory() {
+            super::a_raced_assignment_starts_one_run(&FakeStorage::default(), false).await;
+        }
+
+        #[tokio::test]
+        async fn on_files() {
+            let root = tempfile::tempdir().unwrap();
+            super::a_raced_assignment_starts_one_run(&FileStorage::new(root.path()), false).await;
+        }
+
+        #[tokio::test]
+        async fn on_sqlite() {
+            let fixture = sqlite();
+            super::a_raced_assignment_starts_one_run(&fixture.storage, true).await;
+            fixture.storage.close().await.unwrap();
+        }
+    }
+
+    on_each_backend!(
+        the_view_follows_the_run_a_lease_names,
+        a_retry_is_assigned_exactly_when_its_claim_accepts_it,
+        a_failed_or_cancelled_dependency_still_holds_its_dependent,
+        dispatch_order_matches_1_0,
+        tied_agents_rotate_on_stored_claims,
+    );
+
+    // ── The conversions are exact ────────────────────────────────────────
+
+    #[test]
+    fn a_lease_view_takes_its_phase_from_the_run_and_nothing_else() {
+        let lease = Lease {
+            task: "tsk_a".into(),
+            agent: "agt_1".into(),
+            run: "run_a".into(),
+            lineage: "lineage".into(),
+            epoch: 7,
+            expires_at: 0,
+        };
+        let phase = |run, remote| LeaseView::from_lease(&lease, run, remote);
+        assert_eq!(phase(None, false).phase, LeasePhase::Claimed);
+        assert_eq!(
+            phase(Some(RunStatus::Preparing), false).phase,
+            LeasePhase::Preparing
+        );
+        assert_eq!(
+            phase(Some(RunStatus::Running), false).phase,
+            LeasePhase::Running
+        );
+        for ended in [
+            RunStatus::Succeeded,
+            RunStatus::Failed,
+            RunStatus::TimedOut,
+            RunStatus::Cancelled,
+        ] {
+            assert_eq!(
+                phase(Some(ended), false).phase,
+                LeasePhase::Draining,
+                "{ended:?}"
+            );
+        }
+        assert_eq!(
+            phase(Some(RunStatus::Running), true),
+            LeaseView {
+                task_id: "tsk_a".into(),
+                agent_id: Some("agt_1".into()),
+                phase: LeasePhase::Running,
+                remote: true,
+            }
+        );
+    }
+
+    #[test]
+    fn a_record_of_another_kind_is_not_a_task_or_an_agent() {
+        let record = |entity, position| Record {
+            entity,
+            revision: Revision::ONE,
+            position,
+        };
+        let task_record = record(Entity::Task(Box::new(task("tsk_a"))), 41);
+        let agent_record = record(Entity::Agent(Box::new(agent("agt_1"))), 42);
+        let run_record = record(Entity::Run(Box::new(make_run())), 43);
+        assert_eq!(
+            SchedTask::from_record(task_record.clone()).map(|t| t.ordinal),
+            Some(41)
+        );
+        assert_eq!(
+            SchedAgent::from_record(agent_record.clone()).map(|a| a.ordinal),
+            Some(42)
+        );
+        assert!(SchedTask::from_record(agent_record).is_none());
+        assert!(SchedAgent::from_record(task_record).is_none());
+        assert!(SchedTask::from_record(run_record.clone()).is_none());
+        assert!(SchedAgent::from_record(run_record).is_none());
+    }
 }
