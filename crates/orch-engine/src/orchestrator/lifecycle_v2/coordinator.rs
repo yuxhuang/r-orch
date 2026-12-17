@@ -20,6 +20,7 @@ use crate::container::{
     restart_authority::RenewError,
 };
 mod disposal;
+mod recovery;
 use disposal::{Disposals, PendingDisposal};
 use futures::StreamExt;
 use orch_core::{
@@ -845,6 +846,28 @@ impl Runtime {
     /// Startup is inactive: no caller is connected to file-daemon dispatch.
     /// The concrete authority owns the exact storage and committed incarnation.
     pub(super) async fn new_bound(
+        deps: Dependencies,
+        spool: Arc<dyn FinishSpool>,
+        authority: Arc<crate::container::restart_authority::Authority>,
+    ) -> Result<Self> {
+        let runtime = Self::assemble_bound(deps, spool, authority)?;
+        runtime.recover_startup().await?;
+        Ok(runtime)
+    }
+
+    /// Composition entry for R41 pending starts. Recover under exclusive
+    /// startup ownership, before the constructed runtime can accept callers.
+    pub(super) async fn new_bound_r41(
+        deps: Dependencies,
+        spool: Arc<dyn FinishSpool>,
+        authority: Arc<crate::container::restart_authority::Authority>,
+    ) -> Result<Self> {
+        let runtime = Self::assemble_bound(deps, spool, authority)?;
+        runtime.recover_startup_r41().await?;
+        Ok(runtime)
+    }
+
+    fn assemble_bound(
         mut deps: Dependencies,
         spool: Arc<dyn FinishSpool>,
         authority: Arc<crate::container::restart_authority::Authority>,
@@ -862,12 +885,22 @@ impl Runtime {
             probe.observe(&runtime);
             runtime.bound_test = Some(probe);
         }
-        runtime.recover_startup().await?;
         Ok(runtime)
     }
     /// Replaying a finish is not process reattachment. Report every remaining
     /// prior lease and refuse new admission until its actual recovery settles.
     pub(super) async fn recover_startup(&self) -> Result<Report> {
+        self.recover_startup_inner(false).await
+    }
+
+    /// Entry for the inactive R41 composition. Existing inactive consumers
+    /// still use their replay-only startup until their restart expectations
+    /// are updated together with the remaining no-intent recovery sweep.
+    async fn recover_startup_r41(&self) -> Result<Report> {
+        self.recover_startup_inner(true).await
+    }
+
+    async fn recover_startup_inner(&self, settle_pending_starts: bool) -> Result<Report> {
         let _gate = self.serial.lock().await;
         if self.continuations.disposals.pending() {
             return Err(Error::Stopped);
@@ -883,7 +916,19 @@ impl Runtime {
         if let Some(authority) = &self.authority {
             sampled(authority)?;
         }
-        let finish = replay(&self.finish).await?;
+        let finish = if settle_pending_starts {
+            let authority = self.authority.as_deref().ok_or(Error::Stopped)?;
+            recovery::PendingStarts::new(
+                authority,
+                &self.deps.caller,
+                self.deps.process.as_ref(),
+                self.deps.clock.as_ref(),
+            )?
+            .recover(&self.finish)
+            .await?
+        } else {
+            replay(&self.finish).await?
+        };
         let view = self.deps.storage.read(self.deps.caller.clone()).await?;
         let remaining = view.read_leases().await?.len();
         self.continuations

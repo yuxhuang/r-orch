@@ -430,7 +430,17 @@ async fn close_ended(storage: &dyn Storage, caller: Caller, record: FinishRecord
             caller,
             Lane::Entities,
             Box::new(move |u| {
-                let proof = close_unit(u, &record)?;
+                let proof = close_unit(
+                    u,
+                    CloseRun {
+                        run: &record.run,
+                        task: &record.task,
+                        agent: &record.agent,
+                        fence: Some((&record.lineage, record.epoch)),
+                        finished_at: &record.outcome.finished_at,
+                        event_gaps: &record.event_gaps,
+                    },
+                )?;
                 *staged
                     .staged
                     .lock()
@@ -441,11 +451,43 @@ async fn close_ended(storage: &dyn Storage, caller: Caller, record: FinishRecord
         )
         .await
 }
-fn close_unit(u: &mut dyn UnitOfWork, r: &FinishRecord) -> Result<Staged> {
-    let row = u.get(EntityKind::Run, &r.run)?;
+struct CloseRun<'a> {
+    run: &'a str,
+    task: &'a str,
+    agent: &'a str,
+    fence: Option<(&'a str, u64)>,
+    finished_at: &'a str,
+    event_gaps: &'a [(u64, u64)],
+}
+
+/// Startup has already verified the generation, run revision and observed lease
+/// in this unit. An absent exact lease confers no authority to release a lease.
+#[cfg(target_os = "linux")]
+pub(super) fn close_recovered(
+    u: &mut dyn UnitOfWork,
+    run: &orch_domain::Run,
+    lease: Option<&orch_core::store::leases::Lease>,
+    finished_at: &str,
+) -> Result<()> {
+    close_unit(
+        u,
+        CloseRun {
+            run: &run.id,
+            task: &run.task_id,
+            agent: &run.agent_id,
+            fence: lease.map(|l| (l.lineage.as_str(), l.epoch)),
+            finished_at,
+            event_gaps: &[],
+        },
+    )?;
+    Ok(())
+}
+
+fn close_unit(u: &mut dyn UnitOfWork, r: CloseRun<'_>) -> Result<Staged> {
+    let row = u.get(EntityKind::Run, r.run)?;
     let task_id = match row.as_ref().map(|r| &r.entity) {
         Some(Entity::Run(run)) => run.task_id.as_str(),
-        None => r.task.as_str(),
+        None => r.task,
         _ => return Err(invalid()),
     };
     let lease = u.get_lease(task_id)?;
@@ -453,8 +495,7 @@ fn close_unit(u: &mut dyn UnitOfWork, r: &FinishRecord) -> Result<Staged> {
         l.task == r.task
             && l.run == r.run
             && l.agent == r.agent
-            && l.lineage == r.lineage
-            && l.epoch == r.epoch
+            && r.fence == Some((l.lineage.as_str(), l.epoch))
     });
     let Some(row) = row else {
         return if mine {
@@ -471,8 +512,8 @@ fn close_unit(u: &mut dyn UnitOfWork, r: &FinishRecord) -> Result<Staged> {
     // Collector loss facts are observed independently of the refused outcome.
     // Bind them to this exact stored run and lease before releasing its fence.
     if mine && run.task_id == r.task && run.agent_id == r.agent {
-        for &(after, dropped) in &r.event_gaps {
-            u.record_event_gap(&r.run, after, dropped)?;
+        for &(after, dropped) in r.event_gaps {
+            u.record_event_gap(r.run, after, dropped)?;
         }
     }
     if !unfinished(run.status) {
@@ -493,21 +534,21 @@ fn close_unit(u: &mut dyn UnitOfWork, r: &FinishRecord) -> Result<Staged> {
             let (Entity::Task(mut task), Entity::Agent(mut agent)) = (tr.entity, ar.entity) else {
                 return Err(invalid());
             };
-            let agent_lease = u.get_agent_lease(&r.agent)?;
+            let agent_lease = u.get_agent_lease(r.agent)?;
             let newer_agent = agent_lease
                 .as_ref()
-                .is_some_and(|l| l.run != r.run || l.epoch != r.epoch || l.lineage != r.lineage);
+                .is_some_and(|l| l.run != r.run || r.fence != Some((l.lineage.as_str(), l.epoch)));
             if task.status == TaskStatus::InProgress
-                && task.assignee.as_deref() == Some(r.agent.as_str())
-                && agent.current_task.as_deref() == Some(r.task.as_str())
+                && task.assignee.as_deref() == Some(r.agent)
+                && agent.current_task.as_deref() == Some(r.task)
                 && !newer_agent
             {
                 task.status = TaskStatus::Cancelled;
-                task.updated_at = r.outcome.finished_at.clone();
+                task.updated_at = r.finished_at.to_owned();
                 agent.status = AgentStatus::Idle;
                 agent.current_task = None;
                 u.update(Entity::Task(task), tr.revision)?;
-                u.delete_retry(&r.task)?;
+                u.delete_retry(r.task)?;
                 u.update(Entity::Agent(agent), ar.revision)?;
             }
         }
@@ -517,12 +558,12 @@ fn close_unit(u: &mut dyn UnitOfWork, r: &FinishRecord) -> Result<Staged> {
         u.release_lease(&l.task, &l.lineage, l.epoch)?;
     }
     run.status = RunStatus::Cancelled;
-    run.finished_at = Some(r.outcome.finished_at.clone());
+    run.finished_at = Some(r.finished_at.to_owned());
     run.error = Some("supervised process ended; finish requires recovery".into());
     run.error_kind = None;
     // The witness is the final revision after every related write.
     u.update(Entity::Run(run), row.revision)?;
-    run_evidence(u, &r.run)
+    run_evidence(u, r.run)
 }
 
 #[cfg(test)]
