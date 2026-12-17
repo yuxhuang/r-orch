@@ -9625,7 +9625,7 @@ exit 72"#.into());
             drop(guard);
             let recovered = recovery.await.unwrap();
             assert_eq!(recovered.restart_remaining, 0);
-            assert!(recovered.finish.claims_allowed());
+            assert_only_e2_refused(&recovered.finish);
             let after_recovery = snapshot(fixture).await;
             assert_eq!(after_recovery.raw, durable.raw);
             if let Some(e2) = e2 {
@@ -9674,13 +9674,13 @@ exit 72"#.into());
             assert!(stage.path.is_dir());
             if number == 2 {
                 spool.persist(stage.record.clone()).await.unwrap();
-                drop(
-                    runtime
-                        .admit_claim()
-                        .await
-                        .unwrap()
-                        .expect("opaque e2 replay must settle"),
+                // Nothing independent binds a branch to e2's finished attempt (#834),
+                // so its replayed removal is refused: judged once, claims stay closed.
+                assert!(
+                    matches!(runtime.admit_claim().await.unwrap(), Err(Blocked::Recovery)),
+                    "opaque e2 replay must be refused"
                 );
+                assert_only_e2_refused(&runtime.finish.report().await);
                 let retained = runtime.finish.workspace_intent(&run).await.unwrap();
                 assert!(
                     !runtime
