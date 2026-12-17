@@ -12,8 +12,11 @@
 //! A resume that the daemon refuses as an invalid cursor (the adapter evicted it, it
 //! expired, or the daemon restarted) drops the partial result and starts again at
 //! the first page, [`MAX_RESTARTS`] times, and then ends with
-//! [`WalkError::RestartsExhausted`]. It never returns a partial or a repeated list.
+//! [`WalkError::RestartsExhausted`]. Only a resume restarts: the same refusal of
+//! the first request, which has no cursor to lose, is the daemon's answer and ends
+//! the walk. It never returns a partial or a repeated list.
 
+use orch_client::ClientError;
 use orch_proto::error::ErrorBody;
 use orch_proto::v3::page::{Cursor, MAX_LIMIT, Page, is_invalid_cursor};
 
@@ -88,6 +91,10 @@ pub enum WalkError {
     /// that was not after the last one. The daemon is at fault, and the rows are
     /// not shown.
     OutOfOrder,
+    /// A page with no rows named a continuation. Nothing follows an empty page, so
+    /// the daemon is at fault, and a walk that went on would read for ever without
+    /// adding a row.
+    NoProgress,
     /// Any other refusal ends the walk at once, unchanged.
     Daemon(ErrorBody),
 }
@@ -102,12 +109,37 @@ impl std::fmt::Display for WalkError {
             WalkError::OutOfOrder => {
                 f.write_str("the daemon returned pages that do not continue each other")
             }
-            WalkError::Daemon(error) => f.write_str(&error.message),
+            WalkError::NoProgress => {
+                f.write_str("the daemon returned an empty page that is not the last")
+            }
+            // The daemon's text, shown the way every client shows it: the
+            // controls escaped, so that it cannot drive the terminal.
+            WalkError::Daemon(error) => write!(f, "{}", ClientError::Remote(error.clone())),
         }
     }
 }
 
 impl std::error::Error for WalkError {}
+
+impl WalkError {
+    /// The error block a frontend prints: the message and, for a refusal of the
+    /// daemon, its hint under it, both escaped by the client's own rendering.
+    pub fn render(&self) -> String {
+        match self {
+            WalkError::Daemon(error) => ClientError::Remote(error.clone()).render(false),
+            other => format!("  ✕ {other}"),
+        }
+    }
+
+    /// The exit status: the daemon's for its refusal as the client gives it, and 1
+    /// for a walk that failed here.
+    pub fn exit_code(&self) -> i32 {
+        match self {
+            WalkError::Daemon(error) => ClientError::Remote(error.clone()).exit_code(),
+            _ => 1,
+        }
+    }
+}
 
 /// Read every row of a list.
 ///
@@ -127,9 +159,13 @@ pub async fn walk_all<T>(
         loop {
             let page = match fetch(cursor.clone()).await {
                 Ok(page) => page,
-                Err(error) if is_invalid_cursor(&error) => continue 'attempt,
+                // Only a resume has a cursor to lose.
+                Err(error) if cursor.is_some() && is_invalid_cursor(&error) => continue 'attempt,
                 Err(error) => return Err(WalkError::Daemon(error)),
             };
+            if page.items.is_empty() && page.next_cursor.is_some() {
+                return Err(WalkError::NoProgress);
+            }
             for row in page.items {
                 if rows
                     .last()

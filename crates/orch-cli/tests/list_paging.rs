@@ -166,6 +166,147 @@ async fn a_partial_list_is_never_returned_when_the_walk_cannot_finish() {
 }
 
 #[tokio::test]
+async fn a_refused_first_page_is_not_a_restart() {
+    // D-3: only a failed resume restarts. The exact pair on the very first
+    // request is the daemon's answer, shown as it is, after one request.
+    let calls = Cell::new(0);
+    let result = walk_all(
+        async |_| {
+            calls.set(calls.get() + 1);
+            Err::<Page<String>, _>(invalid_cursor_error())
+        },
+        id,
+    )
+    .await;
+    assert_eq!(result, Err(WalkError::Daemon(invalid_cursor_error())));
+    assert_eq!(calls.get(), 1, "no restart budget is spent on a first page");
+    // The same refusal on a resume is still restarted and the original error is
+    // not lost when the first page then answers something else.
+    let calls = Cell::new(0);
+    let other = ErrorBody::new(ErrorCode::General, "later", Execution::Unknown);
+    let result = walk_all(
+        async |c| {
+            calls.set(calls.get() + 1);
+            match (calls.get(), c) {
+                (1, None) => Ok(Page {
+                    items: vec!["a".to_owned()],
+                    next_cursor: Cursor::new("a"),
+                    total: None,
+                }),
+                (2, Some(_)) => Err(invalid_cursor_error()),
+                _ => Err(other.clone()),
+            }
+        },
+        id,
+    )
+    .await;
+    assert_eq!(result, Err(WalkError::Daemon(other)));
+    assert_eq!(calls.get(), 3);
+}
+
+#[tokio::test]
+async fn an_empty_page_that_names_a_continuation_ends_the_walk() {
+    // A page with no rows has nothing after it: a daemon that still hands out a
+    // cursor would keep a walker reading for ever without adding a row.
+    let calls = Cell::new(0);
+    let result = walk_all(
+        async |_| {
+            calls.set(calls.get() + 1);
+            assert!(calls.get() < 20, "the walk does not stop");
+            Ok(Page::<String> {
+                items: Vec::new(),
+                next_cursor: Cursor::new(format!("c{}", calls.get())),
+                total: None,
+            })
+        },
+        id,
+    )
+    .await;
+    assert_eq!(result, Err(WalkError::NoProgress));
+    assert_eq!(calls.get(), 1, "stopped at the first empty continuation");
+    // The same after some rows: nothing is shown.
+    let calls = Cell::new(0);
+    let result = walk_all(
+        async |c| {
+            calls.set(calls.get() + 1);
+            Ok(match c {
+                None => Page {
+                    items: vec!["a".to_owned()],
+                    next_cursor: Cursor::new("a"),
+                    total: None,
+                },
+                Some(_) => Page {
+                    items: Vec::new(),
+                    next_cursor: Cursor::new("b"),
+                    total: None,
+                },
+            })
+        },
+        id,
+    )
+    .await;
+    assert_eq!(result, Err(WalkError::NoProgress));
+    assert_eq!(calls.get(), 2);
+    // An empty last page, and an empty list, are still the end and not a fault.
+    let empty = Pager::new(&[], 3);
+    assert!(
+        walk_all(async |c| Ok(empty.fetch(c)), id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_continuation_that_is_not_a_cursor_cannot_be_a_page() {
+    // The walker is handed decoded pages. A `next_cursor` outside 1 to 512 bytes
+    // never becomes one, so the walk cannot be given it.
+    for bad in [
+        r#"{"items":[],"next_cursor":""}"#.to_owned(),
+        format!(r#"{{"items":[],"next_cursor":"{}"}}"#, "c".repeat(513)),
+        r#"{"items":[],"next_cursor":7}"#.to_owned(),
+        r#"{"items":[],"next_cursor":["x"]}"#.to_owned(),
+    ] {
+        assert!(serde_json::from_str::<Page<String>>(&bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn a_refusal_is_shown_with_its_controls_escaped() {
+    // E1: the message and the hint are the daemon's text. The walker shows them the
+    // way the client does, so a control character or an escape sequence cannot
+    // reach the terminal.
+    let hostile = "bad\u{1b}[31m red\r\nnext\u{7}\u{9b}line";
+    let error = WalkError::Daemon(
+        ErrorBody::new(ErrorCode::General, hostile, Execution::Unknown).with_hint(hostile),
+    );
+    for shown in [error.to_string(), error.render()] {
+        // The block is two lines at most: the message, and the hint under it.
+        assert!(
+            shown.chars().all(|c| !c.is_control() || c == '\n'),
+            "control character in {shown:?}"
+        );
+        assert!(shown.lines().count() <= 2, "{shown:?}");
+        assert!(shown.contains("bad\\u{1b}[31m red"), "{shown:?}");
+    }
+    assert!(
+        error.render().contains("next\\u{7}\\u{9b}line"),
+        "{}",
+        error.render()
+    );
+    // The exit status is the daemon's, as the client gives it.
+    assert_eq!(error.exit_code(), 1);
+    // The refusals the walker makes itself render too.
+    for own in [
+        WalkError::OutOfOrder,
+        WalkError::NoProgress,
+        WalkError::RestartsExhausted { attempts: 4 },
+    ] {
+        assert!(own.render().starts_with("  ✕ "), "{own}");
+    }
+}
+
+#[tokio::test]
 async fn any_other_refusal_ends_the_walk_at_once_and_unchanged() {
     let pager = Pager::new(&["a", "b", "c", "d"], 2);
     let other = ErrorBody::new(
