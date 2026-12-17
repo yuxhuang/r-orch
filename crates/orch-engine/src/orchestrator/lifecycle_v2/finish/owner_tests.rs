@@ -12,6 +12,10 @@ use crate::container::{
     },
 };
 use orch_core::store::{CommitEvidence, ReadSnapshot, WriteWork};
+use orch_infra::sqlite::SqliteStorage;
+pub(in crate::orchestrator::lifecycle_v2) use orch_infra::sqlite::test_support::{
+    CommitControl, CommitFault,
+};
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -24,7 +28,7 @@ fn caller() -> Caller {
         },
     }
 }
-pub(super) async fn spool(f: &Fixture) -> Arc<dyn FinishSpool> {
+pub(in crate::orchestrator::lifecycle_v2) async fn spool(f: &Fixture) -> Arc<dyn FinishSpool> {
     use orch_infra::data_dir::{DataDir, Holder, LockKind};
     let data = DataDir::acquire(
         &f.root.path().join("finish-data"),
@@ -1355,7 +1359,48 @@ impl Storage for SettlementStorage {
             .await
     }
 }
-fn synthetic_sqlite() -> (
+pub(in crate::orchestrator::lifecycle_v2) async fn assert_skipped_landing(
+    sql: SqliteStorage,
+    count: usize,
+) {
+    let database = orch_infra::sqlite::test_support::OfflineDatabase::close(sql)
+        .await
+        .unwrap();
+    let rows = database.rows().unwrap();
+    let tasks = &rows.tables()["tasks"];
+    assert_eq!(tasks.len(), count);
+    assert!(
+        tasks.iter().all(|row| row.contains(r#"Text("skipped")"#)),
+        "SQLite landing state"
+    );
+}
+
+pub(in crate::orchestrator::lifecycle_v2) fn synthetic_sqlite() -> (
+    tempfile::TempDir,
+    Arc<orch_infra::data_dir::DataDir>,
+    orch_infra::sqlite::SqliteStorage,
+    orch_infra::sqlite::test_support::CommitControl,
+) {
+    synthetic_sqlite_with_options(orch_infra::sqlite::StorageOptions::default())
+}
+
+fn synthetic_sqlite_with_snapshot_idle(
+    snapshot_idle: std::time::Duration,
+) -> (
+    tempfile::TempDir,
+    Arc<orch_infra::data_dir::DataDir>,
+    orch_infra::sqlite::SqliteStorage,
+    orch_infra::sqlite::test_support::CommitControl,
+) {
+    synthetic_sqlite_with_options(orch_infra::sqlite::StorageOptions {
+        snapshot_idle,
+        ..Default::default()
+    })
+}
+
+fn synthetic_sqlite_with_options(
+    options: orch_infra::sqlite::StorageOptions,
+) -> (
     tempfile::TempDir,
     Arc<orch_infra::data_dir::DataDir>,
     orch_infra::sqlite::SqliteStorage,
@@ -1376,11 +1421,7 @@ fn synthetic_sqlite() -> (
         )
         .unwrap(),
     );
-    let (sql, control) = orch_infra::sqlite::test_support::open(
-        data.clone(),
-        orch_infra::sqlite::StorageOptions::default(),
-    )
-    .unwrap();
+    let (sql, control) = orch_infra::sqlite::test_support::open(data.clone(), options).unwrap();
     (root, data, sql, control)
 }
 
@@ -2535,6 +2576,7 @@ struct RetirementSpool {
     path: std::path::PathBuf,
     replacement: bool,
     fail: Arc<std::sync::atomic::AtomicBool>,
+    publications: AtomicUsize,
 }
 struct RetirementSelection {
     inner: Arc<dyn SelectedFinish>,
@@ -2561,6 +2603,7 @@ impl SelectedFinish for RetirementSelection {
 #[async_trait::async_trait]
 impl FinishSpool for RetirementSpool {
     async fn persist(&self, r: FinishRecord) -> port_result::Result<()> {
+        self.publications.fetch_add(1, Ordering::SeqCst);
         self.inner.persist(r).await
     }
     async fn select(&self) -> port_result::Result<Selection> {
@@ -2602,9 +2645,10 @@ async fn failed_or_replaced_conditional_retirement_never_resubmits_known_committ
                 path: path.clone(),
                 replacement,
                 fail: Arc::new(true.into()),
+                publications: AtomicUsize::new(0),
             });
             let storage = Scripted::new(f.storage.clone(), 0);
-            let owner = Owner::new(storage.clone(), faults, caller(), r.lineage.clone());
+            let owner = Owner::new(storage.clone(), faults.clone(), caller(), r.lineage.clone());
             assert_eq!(
                 owner.submit(r).await,
                 Err(owner::Failure::Spool(if replacement {
@@ -2631,6 +2675,11 @@ async fn failed_or_replaced_conditional_retirement_never_resubmits_known_committ
             assert!(!path.exists());
             assert_eq!(storage.calls.load(Ordering::SeqCst), 1);
             assert_eq!(owner.report().await.removed, 1);
+            assert_eq!(
+                faults.publications.load(Ordering::SeqCst),
+                1,
+                "settled replay must only acknowledge the exact record"
+            );
             assert_eq!(
                 f.storage
                     .read(caller())
@@ -3820,3 +3869,9 @@ async fn native_adapter_start_records_the_real_child_before_release_and_finishes
         }
     }
 }
+
+#[path = "g2_tests.rs"]
+mod g2_tests;
+pub(in crate::orchestrator::lifecycle_v2) use g2_tests::{
+    assert_b2_writer_exclusions, check_joined_h2,
+};

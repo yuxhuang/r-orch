@@ -197,7 +197,10 @@ async fn fresh_observation_of_original_execution_allows_one_transition() {
     );
     let handle = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
-            match hub.submit_original(submit.clone()) {
+            match hub
+                .pin_original("w1", &submit.exec_key)
+                .and_then(|()| hub.submit_original(submit.clone()))
+            {
                 Ok(h) => break h,
                 Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
             }
@@ -363,6 +366,17 @@ async fn fresh_observation_of_original_execution_allows_one_transition() {
     assert_eq!(authority_snapshot(&storage).await, unchanged);
     let mut sibling = submit.clone();
     sibling.exec_key = "run2".into();
+    // A selection-bound pin for a different declared instance refuses and
+    // stores nothing; the instance actually on the link pins once, is never
+    // overwritten by a legacy pin, and delivers exactly one Submit.
+    assert!(hub.pin_selected("w1", "run2", "worker-other").is_err());
+    assert!(
+        hub.submit_original(sibling.clone()).is_err(),
+        "a refused pin left a pin behind"
+    );
+    hub.pin_selected("w1", "run2", "worker-original").unwrap();
+    assert!(hub.pin_selected("w1", "run2", "worker-original").is_err());
+    assert!(hub.pin_original("w1", "run2").is_err());
     let sibling_handle = hub.submit_original(sibling).unwrap();
     tokio::time::timeout(Duration::from_secs(20), async {
         while hub.original_binding("w1", "run2").is_err() {

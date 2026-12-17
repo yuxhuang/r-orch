@@ -739,7 +739,27 @@ fn execution_handle(rx: mpsc::Receiver<QueuedRunEvent>) -> RemoteExecuteHandle {
     }
 }
 
+/// The refusal a request gets when its encoded Submit exceeds one frame.
+const TOO_LARGE: &str = "prompt too large for remote frame (1 MiB maximum)";
+
 impl LinkHub {
+    /// The one construction of a Submit frame. `submit_request` enqueues it
+    /// and `preflight_original` measures it, so neither can disagree with the
+    /// other about escaping, optional fields or `execution_authority`.
+    fn submit_frame(request: RemoteSubmit, authority: bool) -> Frame {
+        Frame::Submit {
+            exec_key: request.exec_key,
+            agent_id: request.agent_id,
+            from: request.from,
+            prompt: request.prompt,
+            title: request.title,
+            priority: request.priority,
+            review_criteria: request.review_criteria,
+            goal_id: request.goal_id,
+            execution_authority: authority.then_some(1),
+        }
+    }
+
     fn submit_request(
         &self,
         request: RemoteSubmit,
@@ -750,7 +770,7 @@ impl LinkHub {
         let mut queues = self.queues();
         self.admit()?;
         self.refuse_uncertain(&request.alias, &request.exec_key)?;
-        let alias = request.alias;
+        let alias = request.alias.clone();
         let queue = queues.entry(alias.clone()).or_default();
         if !authority
             && self
@@ -767,25 +787,22 @@ impl LinkHub {
             return Err(Error::other("Execution stream already registered"));
         }
         let key = request.exec_key.clone();
-        let submit = Frame::Submit {
-            exec_key: request.exec_key,
-            agent_id: request.agent_id,
-            from: request.from,
-            prompt: request.prompt,
-            title: request.title,
-            priority: request.priority,
-            review_criteria: request.review_criteria,
-            goal_id: request.goal_id,
-            execution_authority: authority.then_some(1),
-        };
+        let submit = Self::submit_frame(request, authority);
         if !crate::codec::fits(&submit) {
-            // Return a terminal stream rather than Err: Err leaves a durable
-            // controller reservation pending for sync, although nothing ran.
+            if authority {
+                // A native request that cannot be enqueued is an error: the
+                // caller may already hold a committed reservation, and a
+                // terminal stream here would read as an enqueued Submit.
+                return Err(Error::other(TOO_LARGE));
+            }
+            // Legacy: return a terminal stream rather than Err; Err leaves a
+            // durable controller reservation pending for sync, although
+            // nothing ran.
             return Ok(RemoteExecuteHandle {
                 pid: 0,
                 events: Box::pin(stream::once(async {
                     RemoteRunEvent::Finished(RemoteOutcome::Failed {
-                        error: "prompt too large for remote frame (1 MiB maximum)".into(),
+                        error: TOO_LARGE.into(),
                         error_kind: None,
                     })
                 })),
@@ -1781,6 +1798,30 @@ impl Drop for ObservationWait<'_> {
 
 #[async_trait]
 impl orch_core::remote::RemoteExecutionAuthority for LinkHub {
+    fn pin_original(&self, alias: &str, key: &str) -> Result<()> {
+        self.admit()?;
+        self.refuse_uncertain(alias, key)?;
+        self.authority
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pin_original(alias, key)
+    }
+    fn pin_selected(&self, alias: &str, key: &str, worker: &str) -> Result<()> {
+        self.admit()?;
+        self.refuse_uncertain(alias, key)?;
+        self.authority
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pin_selected(alias, key, worker)
+    }
+    fn preflight_original(&self, request: &RemoteSubmit) -> Result<()> {
+        self.admit()?;
+        if crate::codec::fits(&Self::submit_frame(request.clone(), true)) {
+            Ok(())
+        } else {
+            Err(Error::other(TOO_LARGE))
+        }
+    }
     fn submit_original(&self, request: RemoteSubmit) -> Result<RemoteExecuteHandle> {
         let alias = request.alias.clone();
         let handle = self.submit_request(request, true)?;
@@ -3186,5 +3227,159 @@ mod tests {
         assert!(hub.original_binding("w1", "run1").is_err());
         assert!(hub.submit(request()).is_ok());
         assert_eq!(hub.submits("w1").len(), 1);
+    }
+
+    /// A request whose native Submit encodes to exactly `target` bytes. The
+    /// padding is plain ASCII, so escaping cannot move the size.
+    fn sized(target: usize) -> RemoteSubmit {
+        let mut request = request();
+        let base = serde_json::to_vec(&LinkHub::submit_frame(request.clone(), true))
+            .unwrap()
+            .len();
+        request.prompt = "x".repeat(target - base + request.prompt.len());
+        let frame = LinkHub::submit_frame(request.clone(), true);
+        assert_eq!(serde_json::to_vec(&frame).unwrap().len(), target);
+        request
+    }
+    fn nothing_queued(hub: &LinkHub) {
+        assert!(
+            hub.queues()
+                .get("w1")
+                .is_none_or(|queue| queue.executions.is_empty())
+        );
+    }
+
+    #[tokio::test]
+    async fn native_preflight_and_enqueue_share_one_frame_and_one_fit_rule() {
+        use orch_core::remote::RemoteExecutionAuthority;
+        let hub = LinkHub::new(Arc::new(FakeMessageStore::new()));
+        let last = sized(crate::codec::MAX_FRAME_BYTES);
+        let first_over = sized(crate::codec::MAX_FRAME_BYTES + 1);
+        // The last fitting frame passes; the first that does not is refused.
+        hub.preflight_original(&last).unwrap();
+        assert!(hub.preflight_original(&first_over).is_err());
+        // Escaping counts: a prompt of quotes that is far under the limit in
+        // characters encodes past it, and the preflight sees that.
+        let mut quotes = request();
+        quotes.prompt = "\"".repeat(crate::codec::MAX_FRAME_BYTES / 2);
+        assert!(hub.preflight_original(&quotes).is_err());
+        // The enqueue refuses exactly what the preflight refused, as an
+        // error, with nothing queued and no pin consumed.
+        for oversized in [first_over, quotes] {
+            assert!(hub.submit_original(oversized).is_err());
+            nothing_queued(&hub);
+        }
+        // The pin is checked at the enqueue, after the fit: with none, even
+        // the last fitting frame is refused and queues nothing.
+        assert!(hub.submit_original(last).is_err());
+        nothing_queued(&hub);
+    }
+
+    /// A link that issues nothing: enough for a ready, negotiated native link.
+    #[cfg(target_os = "linux")]
+    mod ready {
+        use orch_core::store::leases::restart::{
+            PeerAuthority, PeerChallenge, PeerLink, PeerTransition,
+        };
+        pub(super) struct Issuer;
+        struct Link;
+        impl PeerAuthority for Issuer {
+            fn link(&self, _: &str) -> orch_core::store::Result<Box<dyn PeerLink>> {
+                Ok(Box::new(Link))
+            }
+        }
+        impl PeerLink for Link {
+            fn invalidate(&self) {}
+            fn invalidate_execution(&self, _: &str) {}
+            fn challenge(
+                &self,
+                _: PeerTransition,
+            ) -> orch_core::store::Result<Box<dyn PeerChallenge>> {
+                Err(orch_core::store::StoreError::StaleEpoch)
+            }
+        }
+    }
+
+    /// The inclusive limit on a ready link with a valid selected pin: the last
+    /// fitting frame enqueues once, as the exact frame the preflight measured,
+    /// and the first byte past it queues nothing and consumes no pin.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_last_fitting_native_frame_enqueues_once_on_a_selected_pin_and_the_next_byte_does_not()
+     {
+        use orch_core::remote::RemoteExecutionAuthority;
+        let hub = LinkHub::new(Arc::new(FakeMessageStore::new()));
+        {
+            let mut authority = hub.authority.lock().unwrap();
+            authority.install(Box::new(ready::Issuer)).unwrap();
+            authority
+                .connect("w1", "controller", "worker-a", true)
+                .unwrap();
+            authority.ready("w1");
+        }
+        let last = sized(crate::codec::MAX_FRAME_BYTES);
+        let mut over = sized(crate::codec::MAX_FRAME_BYTES + 1);
+        over.exec_key = "run2".into();
+        hub.preflight_original(&last).unwrap();
+        hub.pin_selected("w1", "run1", "worker-a").unwrap();
+        let handle = hub.submit_original(last).unwrap();
+        assert_eq!(handle.pid, 0);
+        {
+            let queues = hub.queues();
+            let queue = queues.get("w1").unwrap();
+            assert_eq!(queue.executions.len(), 1, "exactly one enqueue");
+            let queued = queue.executions.get("run1").unwrap();
+            assert!(queued.native);
+            let frame = queued.submit.as_ref().expect("the Submit is queued");
+            assert!(matches!(
+                frame,
+                Frame::Submit {
+                    execution_authority: Some(1),
+                    ..
+                }
+            ));
+            assert_eq!(
+                serde_json::to_vec(frame).unwrap().len(),
+                crate::codec::MAX_FRAME_BYTES,
+                "the queued frame is the last that fits"
+            );
+        }
+        assert!(hub.authority.lock().unwrap().tracked("w1", "run1"));
+        // One byte more, on a valid pin of its own: refused before the pin is
+        // consumed, and nothing joins the queue.
+        hub.pin_selected("w1", "run2", "worker-a").unwrap();
+        assert!(hub.preflight_original(&over).is_err());
+        assert!(hub.submit_original(over).is_err());
+        assert_eq!(hub.queues().get("w1").unwrap().executions.len(), 1);
+        let mut authority = hub.authority.lock().unwrap();
+        assert!(!authority.tracked("w1", "run2"));
+        // The refusal left the selected pin where it was: a second selection
+        // of the key is refused as pinned although no original exists, and the
+        // pin is still live, so its one submission would consume it.
+        assert!(authority.pin_selected("w1", "run2", "worker-a").is_err());
+        authority.original_submit("w1", "run2").unwrap();
+        assert!(authority.tracked("w1", "run2"));
+    }
+
+    #[tokio::test]
+    async fn only_the_legacy_bridge_still_answers_an_oversized_request_with_a_terminal_stream() {
+        use orch_core::remote::RemoteBridge;
+        let hub = LinkHub::new(Arc::new(FakeMessageStore::new()));
+        // Over the limit as the legacy frame too, which omits the native field.
+        let oversized = sized(crate::codec::MAX_FRAME_BYTES + 64);
+        // Legacy: Ok with a stream that is already terminal, nothing queued.
+        let mut handle = hub.submit(oversized.clone()).unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(1), handle.events.next())
+            .await
+            .expect("a terminal stream, not a registered one");
+        assert!(matches!(
+            first,
+            Some(RemoteRunEvent::Finished(RemoteOutcome::Failed { error, .. }))
+                if error.contains("too large")
+        ));
+        nothing_queued(&hub);
+        // Native: never a stream standing in for an enqueue.
+        assert!(hub.submit_request(oversized, true).is_err());
+        nothing_queued(&hub);
     }
 }

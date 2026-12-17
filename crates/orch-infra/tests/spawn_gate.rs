@@ -123,6 +123,28 @@ const EXCEPTIONS: &[(&str, usize, &str)] = &[
         "cfg(test) synthetic Git setup and private criteria-race FIFO; synchronous output waits",
     ),
     (
+        "orch-engine/src/container/assembly/workspace_tests.rs",
+        2,
+        "cfg(test) fixture, two sites. (1) closed-environment synthetic Git setup and query: \
+         env_clear, private HOME, disabled global and system configuration, the project root as \
+         working directory, synchronous output wait. (2) exact self-test re-exec as the fixture \
+         parent the controller judges and kills: env_clear with a private HOME, TMPDIR and \
+         working directory under a root the controller owns, null output, a piped standard input \
+         the controller holds open so that the parent ends if the controller does. A guard owns \
+         the child from the instant it exists; on every exit (an explicit close, a failed \
+         assertion, an unwind) one cleanup runs whose steps never panic and are independent: it \
+         reads the parent's announcement fallibly, so that valid JSON that is not an identity \
+         (a process id that is zero or above the signed range included) is named as a failure \
+         and the rest still runs, asks the parent's own owner to stop the \
+         held start it announced, kills the parent and waits for it, retrying a failed wait, \
+         and confirms the announced helper's identity gone. The root, which the guard owns as a \
+         path and which holds the parent's own project (the parent never removes it, not even \
+         when it unwinds), is removed only when the parent's wait returned and the helper is \
+         confirmed gone, or the parent never began the dispatch that launches one; otherwise it \
+         is kept and named, as it is for a helper that may exist unannounced, cannot be \
+         observed or whose announcement is unreadable. The helper is never signalled by number",
+    ),
+    (
         "orch-engine/src/orchestrator/tests/resilience.rs",
         1,
         "cfg(test) process existence assertion",

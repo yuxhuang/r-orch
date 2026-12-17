@@ -94,6 +94,284 @@ impl Completion {
         }
     }
 }
+impl Completion {
+    /// What a test controller matches: the typed outcome, whole, never its
+    /// rendering. Test builds only.
+    #[cfg(test)]
+    pub(crate) fn typed(&self) -> typed::Settled {
+        typed::Settled::of(self.0.as_ref())
+    }
+}
+/// A test-only, owned, comparable mirror of the typed outcome and error values
+/// this module retains. Every variant of the coordinator's error and the start
+/// error is mirrored with its nested fields; a value with no mirror here is
+/// named by its variant only and is never equal to one that is. Nothing is
+/// derived from `Debug` or `Display`.
+#[cfg(test)]
+pub(crate) mod typed {
+    use super::super::{
+        coordinator::{self, Blocked, Outcome},
+        finish::owner::{Disposition, Failure as FinishFailure},
+        start::{ClaimFailure, StartError, StartPhase},
+    };
+    use orch_core::store::{StoreError, retries::stream::RetryStreamError};
+
+    /// A completed request: its outcome, or the whole typed failure.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) enum Settled {
+        Finished(Finish),
+        Cancelled,
+        Blocked(&'static str),
+        Replay,
+        AtCapacity,
+        Exhausted(usize),
+        Failed(Failure),
+    }
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Finish {
+        Committed,
+        Closed,
+        RestoreClosed,
+        CounterExhausted,
+        RecoveryRequired,
+        NotSupervisor,
+    }
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Phase {
+        Preparing,
+        CommitUnknown,
+        RunningConfirmed,
+    }
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum FinishKind {
+        Storage,
+        Invalid,
+        Spool,
+        Stopped,
+        Full,
+    }
+    /// A storage error, down to the fields a test asserts.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) enum Store {
+        StaleEpoch,
+        StaleRevision,
+        Backend(Core),
+        /// Any other variant of the port's error; never equal to a named one.
+        Unmirrored,
+    }
+    /// The port's wrapped error, down to the fields a test asserts.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) enum Core {
+        DomainOther(String),
+        DomainWorkspace(String),
+        Unmirrored,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) enum Start {
+        Store(Store),
+        AfterClaim {
+            phase: Phase,
+            cause: Box<Start>,
+            cleanup: Option<Core>,
+            delivery_cleanup: Option<Core>,
+        },
+        PrepareUnknown {
+            primary: Store,
+            settlement: Option<Store>,
+        },
+        RequestKeyConflict,
+        Admission,
+        Cancelled,
+        ReleaseRefused,
+        Process(Core),
+        Diagnostics(Diagnostics),
+    }
+    /// The streaming failure of the retry diagnostics, by kind.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) enum Diagnostics {
+        Resource,
+        Cancelled,
+        Corrupt,
+        Store(Store),
+    }
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) enum Failure {
+        Store(Store),
+        Start(Start),
+        Finish {
+            failure: FinishKind,
+            primary: Option<Box<Failure>>,
+        },
+        Completion {
+            primary: Box<Failure>,
+            finish: Finish,
+            cleanup: Option<Box<Failure>>,
+        },
+        Reap,
+        RenewalReap,
+        ElapsedStopped {
+            adapter: Option<String>,
+            cleanup: Option<Core>,
+            start: Option<Box<Start>>,
+        },
+        UnconfirmedStart {
+            start: Box<Start>,
+            confirmation: Store,
+        },
+        Mail,
+        Peer,
+        Remote,
+        Stopped,
+        WorkerLost,
+        Process(Core),
+    }
+
+    impl Settled {
+        pub(super) fn of(settled: &Result<Outcome, coordinator::Error>) -> Self {
+            match settled {
+                Ok(Outcome::Finished(finish)) => Self::Finished(Finish::of(*finish)),
+                Ok(Outcome::Cancelled) => Self::Cancelled,
+                Ok(Outcome::Blocked(kind)) => Self::Blocked(Blocked::as_str(*kind)),
+                Ok(Outcome::Replay(_)) => Self::Replay,
+                Ok(Outcome::AtCapacity) => Self::AtCapacity,
+                Ok(Outcome::Exhausted(n)) => Self::Exhausted(*n),
+                Err(error) => Self::Failed(Failure::of(error)),
+            }
+        }
+    }
+    impl Finish {
+        fn of(finish: Disposition) -> Self {
+            match finish {
+                Disposition::Committed => Self::Committed,
+                Disposition::Closed => Self::Closed,
+                Disposition::RestoreClosed => Self::RestoreClosed,
+                Disposition::CounterExhausted => Self::CounterExhausted,
+                Disposition::RecoveryRequired => Self::RecoveryRequired,
+                Disposition::NotSupervisor => Self::NotSupervisor,
+            }
+        }
+    }
+    impl Phase {
+        fn of(phase: StartPhase) -> Self {
+            match phase {
+                StartPhase::Preparing => Self::Preparing,
+                StartPhase::CommitUnknown => Self::CommitUnknown,
+                StartPhase::RunningConfirmed => Self::RunningConfirmed,
+            }
+        }
+    }
+    impl Store {
+        pub(super) fn of(error: &StoreError) -> Self {
+            match error {
+                StoreError::StaleEpoch => Self::StaleEpoch,
+                StoreError::StaleRevision { .. } => Self::StaleRevision,
+                StoreError::Backend(error) => Self::Backend(Core::of(error)),
+                _ => Self::Unmirrored,
+            }
+        }
+    }
+    impl Core {
+        fn of(error: &orch_core::Error) -> Self {
+            match error {
+                orch_core::Error::Domain(orch_domain::DomainError::Other(message)) => {
+                    Self::DomainOther(message.clone())
+                }
+                orch_core::Error::Domain(orch_domain::DomainError::Workspace {
+                    message, ..
+                }) => Self::DomainWorkspace(message.clone()),
+                _ => Self::Unmirrored,
+            }
+        }
+    }
+    impl Start {
+        fn of(error: &StartError) -> Self {
+            match error {
+                StartError::Store(error) => Self::Store(Store::of(error)),
+                StartError::AfterClaim(failure) => {
+                    let ClaimFailure {
+                        phase,
+                        cause,
+                        cleanup,
+                        delivery_cleanup,
+                        ..
+                    } = failure.as_ref();
+                    Self::AfterClaim {
+                        phase: Phase::of(*phase),
+                        cause: Box::new(Self::of(cause)),
+                        cleanup: cleanup.as_ref().map(Core::of),
+                        delivery_cleanup: delivery_cleanup.as_ref().map(Core::of),
+                    }
+                }
+                StartError::PrepareUnknown {
+                    primary,
+                    settlement,
+                } => Self::PrepareUnknown {
+                    primary: Store::of(primary),
+                    settlement: settlement.as_deref().map(Store::of),
+                },
+                StartError::RequestKeyConflict => Self::RequestKeyConflict,
+                StartError::Admission => Self::Admission,
+                StartError::Cancelled => Self::Cancelled,
+                StartError::ReleaseRefused => Self::ReleaseRefused,
+                StartError::Process(error) => Self::Process(Core::of(error)),
+                StartError::Diagnostics(error) => Self::Diagnostics(match error {
+                    RetryStreamError::Resource => Diagnostics::Resource,
+                    RetryStreamError::Cancelled => Diagnostics::Cancelled,
+                    RetryStreamError::Corrupt => Diagnostics::Corrupt,
+                    RetryStreamError::Store(error) => Diagnostics::Store(Store::of(error)),
+                }),
+            }
+        }
+    }
+    impl Failure {
+        pub(super) fn of(error: &coordinator::Error) -> Self {
+            use coordinator::Error as E;
+            match error {
+                E::Store(error) => Self::Store(Store::of(error)),
+                E::Start(error) => Self::Start(Start::of(error)),
+                E::Finish { failure, primary } => Self::Finish {
+                    failure: match failure {
+                        FinishFailure::Storage => FinishKind::Storage,
+                        FinishFailure::Invalid => FinishKind::Invalid,
+                        FinishFailure::Spool(_) => FinishKind::Spool,
+                        FinishFailure::Stopped => FinishKind::Stopped,
+                        FinishFailure::Full => FinishKind::Full,
+                    },
+                    primary: primary.as_deref().map(|e| Box::new(Self::of(e))),
+                },
+                E::Completion {
+                    primary,
+                    finish,
+                    cleanup,
+                } => Self::Completion {
+                    primary: Box::new(Self::of(primary)),
+                    finish: Finish::of(*finish),
+                    cleanup: cleanup.as_deref().map(|e| Box::new(Self::of(e))),
+                },
+                E::Reap { .. } => Self::Reap,
+                E::RenewalReap { .. } => Self::RenewalReap,
+                E::ElapsedStopped(stop) => Self::ElapsedStopped {
+                    adapter: stop.adapter.clone(),
+                    cleanup: stop.cleanup.as_ref().map(Core::of),
+                    start: stop.start.as_deref().map(|s| Box::new(Start::of(s))),
+                },
+                E::UnconfirmedStart {
+                    start,
+                    confirmation,
+                } => Self::UnconfirmedStart {
+                    start: Box::new(Start::of(start)),
+                    confirmation: Store::of(confirmation),
+                },
+                E::Mail { .. } => Self::Mail,
+                E::Peer(_) => Self::Peer,
+                E::Remote(_) => Self::Remote,
+                E::Stopped => Self::Stopped,
+                E::WorkerLost => Self::WorkerLost,
+                E::Process(error) => Self::Process(Core::of(error)),
+            }
+        }
+    }
+}
 #[derive(Debug)]
 pub(crate) struct Report(
     coordinator::Report,
@@ -154,6 +432,13 @@ impl Report {
 #[derive(Debug, thiserror::Error)]
 #[error(transparent)]
 pub struct Error(#[from] coordinator::Error);
+impl Error {
+    /// The typed failure of an admission, whole, for a test controller.
+    #[cfg(test)]
+    pub(crate) fn typed(&self) -> typed::Failure {
+        typed::Failure::of(&self.0)
+    }
+}
 /// Response receiver for work retained by the native lifecycle owner.
 pub struct Job(coordinator::Job);
 impl Job {
@@ -220,6 +505,15 @@ impl Lifecycle {
     }
     pub(crate) async fn cancel(&self, task: &str) -> bool {
         self.inner.cancel(task).await
+    }
+    /// The serial claim gate for the outbound path; see the coordinator's `admit_claim`.
+    pub(super) async fn admit_claim(
+        &self,
+    ) -> Result<
+        std::result::Result<tokio::sync::OwnedMutexGuard<()>, coordinator::Blocked>,
+        coordinator::Error,
+    > {
+        self.inner.admit_claim().await
     }
     /// What this lifecycle supervises for `task` right now: none before its
     /// child is released, once a cancel has been asked, after the child is

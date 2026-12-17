@@ -786,7 +786,7 @@ async fn a_latch_inside_a_fenced_write_rolls_it_back_and_marks_the_operation() {
     f.sqlite.as_ref().unwrap().close().await.unwrap();
 }
 
-async fn dependencies_for(f: &Fixture, root: &std::path::Path) -> Dependencies {
+pub(super) async fn dependencies_for(f: &Fixture, root: &std::path::Path) -> Dependencies {
     let (manager, _work, _seal) = real(root);
     let ports = crate::container::diagnostic_fixture::native_runtime_ports(root).await;
     Dependencies {
@@ -1381,6 +1381,8 @@ struct Probe {
     released: Arc<AtomicUsize>,
     aborted: Arc<AtomicUsize>,
     gate: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+    control: Option<Arc<Control>>,
+    abort_gate: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
 }
 #[async_trait::async_trait]
 impl HeldOwner for Probe {
@@ -1391,6 +1393,12 @@ impl HeldOwner for Probe {
         None
     }
     fn release(self: Box<Self>) -> orch_core::Result<orch_core::process::SpawnedChild> {
+        if let Some(control) = &self.control {
+            assert!(
+                control.phase.try_lock().is_err(),
+                "release owns cancel ordering"
+            );
+        }
         if let Some((entered, go)) = &self.gate {
             entered.send(()).unwrap();
             go.recv().unwrap();
@@ -1409,6 +1417,10 @@ impl HeldOwner for Probe {
     }
     async fn abort(self: Box<Self>) -> orch_core::Result<()> {
         self.aborted.fetch_add(1, Ordering::SeqCst);
+        if let Some((entered, proceed)) = self.abort_gate {
+            entered.send(()).unwrap();
+            proceed.await.unwrap();
+        }
         Ok(())
     }
 }
@@ -1460,6 +1472,8 @@ fn probe(
         released: released.clone(),
         aborted: aborted.clone(),
         gate,
+        control: None,
+        abort_gate: None,
     }));
     (child, released, aborted)
 }
@@ -1746,6 +1760,298 @@ async fn a_latch_right_after_the_readback_refuses_the_physical_release_and_keeps
         .await
         .unwrap();
     assert!(binding.is_some_and(|b| start::same_lease(&b.lease, &lease)));
+    f.sqlite.as_ref().unwrap().close().await.unwrap();
+}
+
+#[tokio::test]
+async fn accepted_cancel_after_final_observation_aborts_the_held_child_once() {
+    accepted_revocation_after_final_observation(Revocation::Cancel).await;
+}
+
+#[tokio::test]
+async fn runtime_shutdown_after_final_observation_aborts_the_held_child_once() {
+    accepted_revocation_after_final_observation(Revocation::Shutdown).await;
+}
+
+#[tokio::test]
+async fn elapsed_revocation_after_final_observation_aborts_the_held_child_once() {
+    accepted_revocation_after_final_observation(Revocation::Elapsed).await;
+}
+
+#[tokio::test]
+async fn cancelled_start_settles_once_after_committed_unknown() {
+    accepted_revocation_after_final_observation(Revocation::CancelWithUnknownFinish).await;
+}
+
+#[derive(Clone, Copy)]
+enum Revocation {
+    Cancel,
+    CancelWithUnknownFinish,
+    Shutdown,
+    Elapsed,
+}
+
+async fn accepted_revocation_after_final_observation(revocation: Revocation) {
+    let mut f = Fixture::new("memory").await;
+    let (_root, _data, sql, fault) = crate::orchestrator::lifecycle_v2::finish::synthetic_sqlite();
+    f.storage = Arc::new(sql.clone());
+    f.sqlite = Some(sql);
+    seed(&f).await;
+    let script = Script::new(1_000);
+    let authority = Arc::new(self::authority(&f, &script).await);
+    let mut prepared = claimed(&f, &authority).await;
+    let control = Arc::new(Control::new());
+    prepared.control = Some(control.clone());
+    let lease = prepared.lease.clone();
+    let ambiguous_finish = matches!(revocation, Revocation::CancelWithUnknownFinish);
+    let (writes, cut) =
+        super::disposal::CountWrites::hold_cancelled_finish(f.storage.clone(), fault, &lease);
+    let mut deps = dependencies_for(&f, f.root.path()).await;
+    if ambiguous_finish {
+        deps.storage = writes.clone();
+    }
+    let spool = crate::orchestrator::lifecycle_v2::finish::disposal_test_spool(&f).await;
+    let runtime = Runtime::new(deps, spool.clone(), lease.lineage.clone()).unwrap();
+    runtime
+        .cancels
+        .lock()
+        .unwrap()
+        .insert(lease.task.clone(), control.clone());
+    let (reached, boundary) = oneshot::channel();
+    let (proceed, wait) = oneshot::channel();
+    *control.seams.before_release.lock().unwrap() = Some((reached, wait));
+    let (aborting, abort_entered) = oneshot::channel();
+    let (release_abort, hold_abort) = oneshot::channel();
+    let (released, aborted) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let child = HeldChild::new(Box::new(Probe {
+        identity: own_identity(),
+        released: released.clone(),
+        aborted: aborted.clone(),
+        gate: None,
+        control: None,
+        abort_gate: Some((aborting, hold_abort)),
+    }));
+    let fence = authority.fence(f.storage.clone());
+    let start = start::commit_held_start(
+        fence.as_ref(),
+        caller(),
+        prepared,
+        child,
+        Arc::new(Observing(own_identity())),
+        publication(),
+        control.token.clone(),
+    );
+    let released_abort = AtomicBool::new(false);
+    let controller = async {
+        boundary.await.unwrap();
+        match revocation {
+            Revocation::Cancel | Revocation::CancelWithUnknownFinish => {
+                assert!(runtime.cancel(&lease.task).await)
+            }
+            Revocation::Shutdown => {
+                assert!(runtime.shutdown().await.stopping);
+                assert!(control.token.is_cancelled());
+            }
+            Revocation::Elapsed => {
+                script.set(Reading::at(900));
+                assert!(authority.sample().is_err());
+            }
+        }
+        assert_eq!(released.load(Ordering::SeqCst), 0);
+        assert_eq!(aborted.load(Ordering::SeqCst), 0);
+        proceed.send(()).unwrap();
+        abort_entered.await.unwrap();
+        assert!(
+            control.phase.try_lock().is_ok(),
+            "cancel lock held across abort"
+        );
+        assert!(
+            authority.publication().try_lock().is_ok(),
+            "publication lock held across abort"
+        );
+        let view = f.storage.read(caller()).await.unwrap();
+        assert!(
+            view.read_lease(&lease.task)
+                .await
+                .unwrap()
+                .is_some_and(|actual| start::same_lease(&actual, &lease))
+        );
+        assert_eq!(released.load(Ordering::SeqCst), 0);
+        assert_eq!(aborted.load(Ordering::SeqCst), 1);
+        eprintln!("B2 revocation won, original abort held, release=0 abort=1");
+        drop(view);
+        released_abort.store(true, Ordering::SeqCst);
+        release_abort.send(()).unwrap();
+    };
+    let start = async {
+        let result = start.await;
+        assert!(
+            released_abort.load(Ordering::SeqCst),
+            "start returned before abort completed"
+        );
+        result
+    };
+    let (refused, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(start, controller)
+    })
+    .await
+    .expect("post-observation barrier or held abort did not complete");
+    let Err(StartError::AfterClaim(failure)) = refused else {
+        panic!("cancel-first start did not abort");
+    };
+    assert_eq!(failure.phase, StartPhase::RunningConfirmed);
+    assert!(match revocation {
+        Revocation::Elapsed => matches!(failure.cause.as_ref(), StartError::ReleaseRefused),
+        Revocation::Cancel | Revocation::CancelWithUnknownFinish | Revocation::Shutdown =>
+            matches!(failure.cause.as_ref(), StartError::Cancelled),
+    });
+    assert!(failure.cleanup.is_none());
+    assert_eq!(released.load(Ordering::SeqCst), 0);
+    assert_eq!(aborted.load(Ordering::SeqCst), 1);
+    eprintln!("revocation first: awaited typed abort; release=0 abort=1");
+    if ambiguous_finish {
+        let view = f.storage.read(caller()).await.unwrap();
+        let before = view
+            .get(EntityKind::Run, &lease.run)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(&before.entity, Entity::Run(run) if run.status == RunStatus::Running));
+        let Entity::Task(task) = view
+            .get(EntityKind::Task, &lease.task)
+            .await
+            .unwrap()
+            .unwrap()
+            .entity
+        else {
+            panic!("task row missing")
+        };
+        let Entity::Agent(agent) = view
+            .get(EntityKind::Agent, &lease.agent)
+            .await
+            .unwrap()
+            .unwrap()
+            .entity
+        else {
+            panic!("agent row missing")
+        };
+        assert!(spool.select().await.unwrap().selected.is_none());
+        assert_eq!(writes.executes.load(Ordering::SeqCst), 0);
+        drop(view);
+        let settlement = settle_failed_start(
+            &runtime.deps,
+            &runtime.finish,
+            &runtime.serial,
+            &control,
+            Some(&authority),
+            &task,
+            &agent,
+            Instant::now(),
+            failure,
+        );
+        tokio::pin!(settlement);
+        let observed = async {
+            cut.entered.notified().await;
+            let view = f.storage.read(caller()).await.unwrap();
+            let after = view
+                .get(EntityKind::Run, &lease.run)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(after.revision, before.revision.next().unwrap());
+            assert!(matches!(after.entity, Entity::Run(run) if run.status == RunStatus::Cancelled));
+            assert!(view.read_lease(&lease.task).await.unwrap().is_none());
+            let selected = spool.select().await.unwrap().selected.unwrap();
+            let crate::container::finish_spool::port::StoredFinish::V2(record) = selected.record()
+            else {
+                panic!("expected exact cancelled finish")
+            };
+            assert_eq!((&record.run, record.epoch), (&lease.run, lease.epoch));
+            assert!(runtime.finish.holds_unconfirmed_finish(record).await);
+            assert_eq!(writes.submits.load(Ordering::SeqCst), 1);
+            assert_eq!(writes.executes.load(Ordering::SeqCst), 1);
+        };
+        tokio::select! {
+            result = &mut settlement => panic!("X4a: cancelled finish returned before readback: {result:?}"),
+            result = tokio::time::timeout(std::time::Duration::from_secs(10), observed) => {
+                result.expect("X4a: readback barrier not reached");
+            }
+        }
+        cut.release.notify_one();
+        assert!(matches!(settlement.await.unwrap(), Outcome::Cancelled));
+        assert_eq!(writes.executes.load(Ordering::SeqCst), 1);
+        assert!(spool.select().await.unwrap().selected.is_none());
+        assert_eq!(runtime.finish.report().await.removed, 1);
+        assert_eq!(released.load(Ordering::SeqCst), 0);
+        assert_eq!(aborted.load(Ordering::SeqCst), 1);
+        eprintln!(
+            "X4a: one cancelled terminal transition, physical callback and settlement after readback"
+        );
+    }
+
+    f.sqlite.as_ref().unwrap().close().await.unwrap();
+}
+
+#[tokio::test]
+async fn physical_release_holds_cancel_order_and_later_cancel_keeps_the_original_child() {
+    release_before_runtime_revocation(false).await;
+}
+
+#[tokio::test]
+async fn physical_release_first_keeps_the_original_child_through_runtime_shutdown() {
+    release_before_runtime_revocation(true).await;
+}
+
+async fn release_before_runtime_revocation(shutdown: bool) {
+    let f = Fixture::new("sqlite").await;
+    seed(&f).await;
+    let script = Script::new(1_000);
+    let authority = Arc::new(self::authority(&f, &script).await);
+    let mut prepared = claimed(&f, &authority).await;
+    let control = Arc::new(Control::new());
+    prepared.control = Some(control.clone());
+    let lease = prepared.lease.clone();
+    let deps = dependencies_for(&f, f.root.path()).await;
+    let spool = crate::orchestrator::lifecycle_v2::finish::disposal_test_spool(&f).await;
+    let runtime = Runtime::new(deps, spool, lease.lineage.clone()).unwrap();
+    runtime
+        .cancels
+        .lock()
+        .unwrap()
+        .insert(lease.task.clone(), control.clone());
+    let (released, aborted) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let identity = own_identity();
+    let child = HeldChild::new(Box::new(Probe {
+        identity: identity.clone(),
+        released: released.clone(),
+        aborted: aborted.clone(),
+        gate: None,
+        control: Some(control.clone()),
+        abort_gate: None,
+    }));
+    let fence = authority.fence(f.storage.clone());
+    let started = start::commit_held_start(
+        fence.as_ref(),
+        caller(),
+        prepared,
+        child,
+        Arc::new(Observing(identity.clone())),
+        publication(),
+        control.token.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(released.load(Ordering::SeqCst), 1);
+    if shutdown {
+        assert!(runtime.shutdown().await.stopping);
+        assert!(control.token.is_cancelled());
+    } else {
+        assert!(runtime.cancel(&lease.task).await);
+    }
+    assert_eq!(started.child.pid, identity.pid);
+    assert_eq!(started.child.exit.wait().await.code, Some(0));
+    assert_eq!(aborted.load(Ordering::SeqCst), 0);
+    eprintln!("release first: release=1 abort=0 original exit retained");
     f.sqlite.as_ref().unwrap().close().await.unwrap();
 }
 

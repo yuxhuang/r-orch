@@ -14,32 +14,43 @@ fn caller() -> Caller {
         },
     }
 }
-pub(super) async fn seed(storage: &dyn Storage) -> FinishRecord {
+pub(in crate::orchestrator::lifecycle_v2) async fn seed(storage: &dyn Storage) -> FinishRecord {
     seed_named(storage, "p", "run").await
 }
 pub(super) async fn seed_named(storage: &dyn Storage, project: &str, run_id: &str) -> FinishRecord {
+    seed_for(storage, project, run_id, "task", "agent").await
+}
+pub(in crate::orchestrator::lifecycle_v2) async fn seed_for(
+    storage: &dyn Storage,
+    project: &str,
+    run_id: &str,
+    task_id: &str,
+    agent_id: &str,
+) -> FinishRecord {
     let mut c = caller();
     c.project = project.into();
     let project = project.to_owned();
     let run_id = run_id.to_owned();
+    let task_id = task_id.to_owned();
+    let agent_id = agent_id.to_owned();
     storage
         .transaction(c, Lane::Entities, move |u| {
             let mut task = orch_core::test_support::make_task();
-            task.id = "task".into();
+            task.id = task_id.clone();
             task.status = TaskStatus::InProgress;
-            task.assignee = Some("agent".into());
+            task.assignee = Some(agent_id.clone());
             task.attempts = 1;
             task.max_attempts = 3;
             u.create(Entity::Task(Box::new(task)))?;
             let mut agent = orch_core::test_support::make_agent();
-            agent.id = "agent".into();
+            agent.id = agent_id.clone();
             agent.status = orch_domain::AgentStatus::Running;
-            agent.current_task = Some("task".into());
+            agent.current_task = Some(task_id.clone());
             u.create(Entity::Agent(Box::new(agent)))?;
             let mut run = orch_core::test_support::make_run();
             run.id = run_id.clone();
-            run.task_id = "task".into();
-            run.agent_id = "agent".into();
+            run.task_id = task_id.clone();
+            run.agent_id = agent_id.clone();
             run.attempt = 1;
             run.status = RunStatus::Running;
             let ClaimedRunOutcome::Granted { lease, .. } = u.allocate_claimed_run(run, 0)? else {
@@ -48,8 +59,8 @@ pub(super) async fn seed_named(storage: &dyn Storage, project: &str, run_id: &st
             Ok(FinishRecord {
                 project: project.clone(),
                 run: run_id.clone(),
-                task: "task".into(),
-                agent: "agent".into(),
+                task: task_id.clone(),
+                agent: agent_id.clone(),
                 lineage: lease.lineage,
                 epoch: lease.epoch,
                 outcome: RunOutcome {

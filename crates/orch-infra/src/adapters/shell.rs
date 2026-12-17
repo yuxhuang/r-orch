@@ -78,7 +78,13 @@ fn signal_name(signal: Option<i32>) -> String {
         .unwrap_or_else(|| "unknown".to_owned())
 }
 
-fn exit_failure(outcome: ExitOutcome) -> Option<AdapterError> {
+/// Translate a shell exit consistently for stream consumers and supervised reap.
+pub fn exit_failure(outcome: ExitOutcome) -> Option<AdapterError> {
+    if !outcome.is_affirmed() {
+        return Some(AdapterError::unconfirmed_exit(
+            "Shell command terminated by signal unknown",
+        ));
+    }
     if outcome.code == Some(0) {
         return None;
     }
@@ -368,6 +374,7 @@ mod tests {
         .expect("failure");
         assert_eq!(err.message, "Shell command terminated by signal SIGTERM");
         assert_eq!(err.kind, AdapterErrorKind::Unknown);
+        assert!(!err.is_unconfirmed_exit());
 
         let err = exit_failure(ExitOutcome {
             code: None,
@@ -375,5 +382,6 @@ mod tests {
         })
         .expect("failure");
         assert_eq!(err.message, "Shell command terminated by signal unknown");
+        assert!(err.is_unconfirmed_exit());
     }
 }

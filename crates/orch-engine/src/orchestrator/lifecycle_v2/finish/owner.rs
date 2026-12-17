@@ -80,6 +80,21 @@ struct Workers {
     tasks: JoinSet<()>,
 }
 
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq)]
+pub(in crate::orchestrator::lifecycle_v2) enum FinishEvent {
+    Published(FinishRecord),
+    SettlementConsumed(FinishRecord),
+    Ack(FinishRecord, OwnedResult<()>),
+    AckRetry(FinishRecord, u64),
+    AckRetryReturned(FinishRecord, u64),
+    CoordinatorReturn(FinishRecord, OwnedResult<Disposition>),
+    Forgot(String, u64),
+}
+
+#[cfg(test)]
+type FinishObserver = Box<dyn Fn(FinishEvent) + Send>;
+
 /// One owner per supervisor generation. The caller keeps it through shutdown.
 /// Dropping a request wait never drops publication or an admitted writer future.
 pub(in crate::orchestrator::lifecycle_v2) struct Owner {
@@ -88,6 +103,9 @@ pub(in crate::orchestrator::lifecycle_v2) struct Owner {
     caller: Caller,
     current_lineage: String,
     runtime_policy: bool,
+    #[cfg(test)]
+    pub(in crate::orchestrator::lifecycle_v2) finish_observer:
+        std::sync::Mutex<Option<FinishObserver>>,
     state: Mutex<State>,
     serial: Mutex<()>,
     capacity: Arc<Semaphore>,
@@ -107,6 +125,8 @@ impl Owner {
             caller,
             current_lineage,
             runtime_policy: false,
+            #[cfg(test)]
+            finish_observer: Default::default(),
             state: Mutex::new(State::default()),
             serial: Mutex::new(()),
             capacity: Arc::new(Semaphore::new(32)),
@@ -129,6 +149,16 @@ impl Owner {
             .runtime_policy = true;
         owner
     }
+    #[cfg(test)]
+    pub(in crate::orchestrator::lifecycle_v2) fn observe_finish(
+        &self,
+        event: impl FnOnce() -> FinishEvent,
+    ) {
+        if let Some(observer) = self.finish_observer.lock().unwrap().as_ref() {
+            observer(event());
+        }
+    }
+
     pub(in crate::orchestrator::lifecycle_v2) async fn workspace_intent(
         &self,
         run: &str,
@@ -147,12 +177,27 @@ impl Owner {
             .is_some_and(|intent| intent.id == id)
         {
             state.workspace_intents.remove(run);
+            #[cfg(test)]
+            self.observe_finish(|| FinishEvent::Forgot(run.to_owned(), id));
         }
     }
     pub(in crate::orchestrator::lifecycle_v2) async fn report(&self) -> Report {
         let mut state = self.state.lock().await;
         state.report.unspooled = state.volatile.values().filter(|v| !v.published).count();
         state.report.clone()
+    }
+
+    #[cfg(test)]
+    pub(in crate::orchestrator::lifecycle_v2) async fn holds_unconfirmed_finish(
+        &self,
+        record: &FinishRecord,
+    ) -> bool {
+        let state = self.state.lock().await;
+        state.report.active == 1
+            && state.volatile.get(&record.run).is_some_and(|pending| {
+                pending.record == *record && pending.published && pending.disposition.is_none()
+            })
+            && !state.workspace_intents.contains_key(&record.run)
     }
 
     /// Only an ended/reaped supervisor may submit a finish. The trusted daemon
@@ -286,6 +331,68 @@ impl Owner {
         Err(failure)
     }
 
+    /// Retire only the already-settled record that owns this exact disposal.
+    /// This path cannot publish a record or start a finish transaction.
+    pub(in crate::orchestrator::lifecycle_v2) async fn acknowledge_workspace_finish(
+        &self,
+        run: &str,
+        intent_id: u64,
+    ) -> OwnedResult<()> {
+        let _serial = self.serial.lock().await;
+        let state = self.state.lock().await;
+        if !state
+            .workspace_intents
+            .get(run)
+            .is_some_and(|intent| intent.id == intent_id)
+        {
+            return Err(Failure::Invalid);
+        }
+        let Some(pending) = state.volatile.get(run) else {
+            return Ok(());
+        };
+        if pending.disposition != Some(Disposition::Committed) {
+            return Err(Failure::Invalid);
+        }
+        let record = pending.record.clone();
+        drop(state);
+        #[cfg(test)]
+        if self.finish_observer.lock().unwrap().is_some() {
+            self.observe_finish(|| FinishEvent::AckRetry(record.clone(), intent_id));
+            let result = self.acknowledge(&record).await;
+            if result.is_ok() {
+                self.observe_finish(|| FinishEvent::AckRetryReturned(record.clone(), intent_id));
+            }
+            return result;
+        }
+        self.acknowledge(&record).await
+    }
+
+    async fn acknowledge(&self, record: &FinishRecord) -> OwnedResult<()> {
+        let selected = self
+            .spool
+            .select_exact(record.clone())
+            .await
+            .map_err(Failure::Spool)?;
+        let removed = selected.is_some();
+        if let Some(selected) = selected {
+            #[cfg(not(test))]
+            selected.acknowledge().await.map_err(Failure::Spool)?;
+            #[cfg(test)]
+            {
+                let acknowledged = selected.acknowledge().await.map_err(Failure::Spool);
+                self.observe_finish(|| FinishEvent::Ack(record.clone(), acknowledged));
+                acknowledged?;
+            }
+        }
+        let mut state = self.state.lock().await;
+        if removed {
+            state.report.removed = state.report.removed.saturating_add(1);
+        }
+        state.volatile.remove(&record.run);
+        state.report.unspooled = state.volatile.values().filter(|v| !v.published).count();
+        Ok(())
+    }
+
     async fn live(&self, record: FinishRecord) -> OwnedResult<Disposition> {
         let previous = self
             .state
@@ -304,19 +411,26 @@ impl Owner {
                 disposition: previous,
                 published: false,
             });
-        // This future belongs to the worker. Always drain its response before
-        // authoritative exact lookup, including a failed/ambiguous publication.
-        let published = self.spool.persist(record.clone()).await;
-        {
+        let mut published = false;
+        if previous.is_none() {
+            // Drain publication before authoritative exact lookup, even when
+            // the publication result is ambiguous. A known settlement already
+            // drained publication and can retry only the exact acknowledgement.
+            let publication = self.spool.persist(record.clone()).await;
+            published = publication.is_ok();
+            #[cfg(test)]
+            if published {
+                self.observe_finish(|| FinishEvent::Published(record.clone()));
+            }
             let mut state = self.state.lock().await;
-            if let Err(error) = published {
+            if let Err(error) = publication {
                 state.report.last_error = Some(Failure::Spool(error));
             }
             state
                 .volatile
                 .get_mut(&record.run)
                 .expect("owned record")
-                .published = published.is_ok();
+                .published = published;
             state.report.unspooled = state.volatile.values().filter(|v| !v.published).count();
         }
         let disposition = match previous {
@@ -334,24 +448,17 @@ impl Owner {
                 .get_mut(&record.run)
                 .expect("owned record")
                 .disposition = Some(disposition);
-            match self.spool.select_exact(record.clone()).await {
-                Ok(Some(selected)) => {
-                    selected.acknowledge().await.map_err(Failure::Spool)?;
-                    let mut state = self.state.lock().await;
-                    state.report.removed = state.report.removed.saturating_add(1);
-                }
-                Ok(None) => {} // all owned publication has settled
-                Err(error) => return Err(Failure::Spool(error)),
+            #[cfg(test)]
+            if previous.is_none() && disposition == Disposition::Committed {
+                self.observe_finish(|| FinishEvent::SettlementConsumed(record.clone()));
             }
-            let mut state = self.state.lock().await;
-            state.volatile.remove(&record.run);
-            state.report.unspooled = state.volatile.values().filter(|v| !v.published).count();
+            self.acknowledge(&record).await?;
         } else {
             let mut state = self.state.lock().await;
             state.report.counter_exhausted |= disposition == Disposition::CounterExhausted;
             state.report.recovery_required |= disposition == Disposition::RecoveryRequired;
             // A synced parked file owns the recovery facts after this point.
-            if published.is_ok() {
+            if published {
                 state.volatile.remove(&record.run);
             }
         }
@@ -895,6 +1002,103 @@ mod rejection_tests {
             tokio::time::resume();
         }
     }
+    #[tokio::test]
+    async fn join_au2_finite_noncommit_script_retains_exact_owner_on_both_ports() {
+        use crate::container::finish_spool::port::StoredFinish;
+        use std::sync::atomic::Ordering::SeqCst;
+
+        for kind in ["sqlite", "file"] {
+            let f = Fixture::new(kind).await;
+            let record = seed(f.storage.as_ref()).await;
+            let sp = spool(&f).await;
+            let storage = Arc::new(Noncommit {
+                inner: f.storage.clone(),
+                calls: Default::default(),
+                times: Default::default(),
+                stale: false,
+                entered: Default::default(),
+            });
+            let owner = Owner::new(
+                storage.clone(),
+                sp.clone(),
+                caller(),
+                record.lineage.clone(),
+            );
+            let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+            *owner.finish_observer.lock().unwrap() = Some(Box::new({
+                let events = events.clone();
+                move |event| events.lock().unwrap().push(event)
+            }));
+            let held = f
+                .storage
+                .read(caller())
+                .await
+                .unwrap()
+                .read_lease(&record.task)
+                .await
+                .unwrap();
+            let controller = async {
+                storage.entered.notified().await;
+                assert!(owner.holds_unconfirmed_finish(&record).await);
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(61)).await;
+                tokio::time::resume();
+            };
+            let (_, outcome) =
+                tokio::time::timeout(Duration::from_secs(61) + Duration::from_secs(120), async {
+                    tokio::join!(controller, owner.submit(record.clone()))
+                })
+                .await
+                .expect("bounded owner script");
+            assert_eq!(outcome, Err(Failure::Storage));
+            assert_eq!(storage.calls.load(SeqCst), 1);
+            {
+                let state = owner.state.lock().await;
+                assert!(state.exhausted.contains(&(
+                    record.run.clone(),
+                    record.lineage.clone(),
+                    record.epoch
+                )));
+                let retained = state
+                    .volatile
+                    .get(&record.run)
+                    .expect("AU2 retains exact unresolved custody");
+                assert!(retained.published && retained.disposition.is_none());
+                assert_eq!(retained.record, record);
+            }
+            assert_eq!(owner.apply(&record).await, Err(Failure::Storage));
+            assert_eq!(storage.calls.load(SeqCst), 1);
+            assert!(matches!(events.lock().unwrap().as_slice(),
+                [FinishEvent::Published(body)] if body == &record));
+            owner.shutdown().await.unwrap();
+            let entry = sp.select_exact(record.clone()).await.unwrap().unwrap();
+            assert!(matches!(entry.record(), StoredFinish::V2(body) if **body == record));
+            // Use a fresh runtime for durable reads after advancing the owner.
+            // SQLite's admission converts absolute standard-clock deadlines.
+            tokio::task::spawn_blocking(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(async {
+                        let view = f.storage.read(caller()).await.unwrap();
+                        assert_eq!(view.read_lease(&record.task).await.unwrap(), held);
+                        assert_eq!(view.read_totals().await.unwrap().runs, 0);
+                        assert!(view.read_run_result(&record.run).await.unwrap().is_none());
+                        drop(view);
+                        if let Some(sql) = f.sqlite {
+                            sql.close().await.unwrap();
+                        }
+                    });
+            })
+            .await
+            .unwrap();
+            eprintln!(
+                "AU2 {kind} finite response script: one submission, zero durable finishes or deliveries, exact published record retained"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn stop_interrupts_retry_wait_without_another_submission_and_keeps_spooled_finish() {
         let f = Fixture::new("memory").await;

@@ -1,9 +1,11 @@
 //! Completion commands use only the original run's retained workspace entry.
 //! Missing capability means unexecuted, never a fabricated command failure.
 use super::{
-    coordinator::{Dependencies, Error},
+    coordinator::{Control, CriterionAbort, Dependencies, Error},
     finish::collector::Collector,
+    start,
 };
+use crate::container::held_launch::{LaunchRefused, LaunchSettlement, ReapUnresolved};
 use futures::StreamExt;
 use orch_core::{
     adapter::{AgentEventKind, ExecuteParams},
@@ -121,10 +123,11 @@ pub(super) async fn run(
     run: &Record,
     lease: &Lease,
     workspace: Option<&LocalWorkspace>,
-    token: CancellationToken,
+    control: &Control,
     collector: &mut Collector,
     criteria: &[ReviewCriterion],
 ) -> Result<Report> {
+    let token = control.cancellation();
     super::completion::authorized(deps, run, lease).await?;
     if criteria.is_empty() {
         return Ok(Report::none());
@@ -180,32 +183,74 @@ pub(super) async fn run(
             },
             cancel: cancel.clone(),
         };
-        let prepared = deps
+        #[cfg(test)]
+        {
+            control.before_criterion_hold().await;
+            control.seam(|seams| &seams.criterion_before_hold);
+        }
+        let pending = deps
             .factory
-            .start("shell", params, deps.admission.reserve().await)?
-            .hold(entry(workspace))
-            .await?;
-        let (child, continuation) = prepared.into_parts()?;
+            .start("shell", params, deps.admission.reserve().await)?;
+        let record = pending.launch_record();
+        #[cfg(test)]
+        control.observe_launch(&record, &cancel);
+        let held_before_handoff = |error, stage: &str| {
+            if ReapUnresolved::of(&error).is_some() {
+                return Error::Reap {
+                    primary: Some(format!("criterion {stage} failed before proof")),
+                    cleanup: error,
+                };
+            }
+            let cause = LaunchRefused::into_cause(error);
+            match record.settlement() {
+                LaunchSettlement::Uncertain { .. } => Error::Reap {
+                    primary: Some(format!("criterion {stage}: {cause}")),
+                    cleanup: start::unconfirmed_launch_after(record.clone(), cause),
+                },
+                _ => Error::Process(cause),
+            }
+        };
+        let prepared = pending
+            .hold_evidenced(entry(workspace))
+            .await
+            .map_err(|error| held_before_handoff(error, "hold"))?;
+        #[cfg(test)]
+        control.after_criterion_hold().await;
+        let (child, continuation) = prepared
+            .into_parts()
+            .map_err(|error| held_before_handoff(error, "handoff"))?;
         let identity = child.identity().clone();
         // This is a completion command, not another agent run. The current owner,
         // exact live lease/run and original directory authorize this single release.
-        if let Err(primary) = super::completion::authorized(deps, run, lease).await {
-            let cleanup = child.abort().await.err();
-            let delivery = continuation.abort().await.err();
-            return if let Some(cleanup) = cleanup.or(delivery) {
-                Err(Error::Reap {
-                    primary: Some(primary.to_string()),
-                    cleanup,
-                })
-            } else {
-                Err(primary)
-            };
-        }
-        if token.is_cancelled() {
-            child.abort().await?;
-            continuation.abort().await?;
+        let authority = super::completion::authorized(deps, run, lease).await.err();
+        #[cfg(test)]
+        control.seam(|seams| &seams.criterion_before_release);
+        if authority.is_some() || token.is_cancelled() {
+            // Drive the continuation even when the first abort cannot
+            // prove the reap. Its affirmative proof resolves the earlier wait.
+            let child = child.abort().await.err();
+            if let Err(continuation) = continuation.abort().await {
+                let cleanup = CriterionAbort {
+                    authority,
+                    child,
+                    continuation: Some(continuation),
+                };
+                return Err(Error::Reap {
+                    primary: Some("criterion aborted before release".into()),
+                    cleanup: orch_core::Error::Io {
+                        context: cleanup.to_string(),
+                        path: None,
+                        source: std::io::Error::other(cleanup),
+                    },
+                });
+            }
+            if let Some(authority) = authority {
+                return Err(authority);
+            }
             break;
         }
+        #[cfg(test)]
+        control.observe_criterion_release(&cancel, child.try_exit());
         let mut child = match child.release() {
             Ok(child) => child,
             Err(primary) => {
@@ -220,6 +265,11 @@ pub(super) async fn run(
                 };
             }
         };
+        #[cfg(test)]
+        {
+            control.before_criterion_delivery().await;
+            control.seam(|seams| &seams.criterion_before_delivery);
+        }
         let exceeded = bound_output(&mut child, &cancel);
         let delivered =
             continuation
@@ -232,10 +282,23 @@ pub(super) async fn run(
                     },
                     None => Error::Process(failure.cause),
                 })?;
+        #[cfg(test)]
+        control.after_criterion_delivery().await;
         let mut supervised = delivered.supervise();
-        let deadline = tokio::time::sleep(Duration::from_millis(
-            crate::review_runner::DEFAULT_CRITERION_TIMEOUT_MS,
-        ));
+        #[cfg(test)]
+        if let Some(stream) = control.criterion_stream() {
+            use super::coordinator::CriterionStream;
+            supervised.handle.events = match stream {
+                CriterionStream::Eof => Box::pin(futures::stream::empty()),
+                CriterionStream::Error(error) => {
+                    Box::pin(futures::stream::once(async move { Err(error) }))
+                }
+            };
+        }
+        let timeout = Duration::from_millis(crate::review_runner::DEFAULT_CRITERION_TIMEOUT_MS);
+        #[cfg(test)]
+        let timeout = control.criterion_timeout(timeout);
+        let deadline = tokio::time::sleep(timeout);
         tokio::pin!(deadline);
         let mut stdout = String::new();
         let mut stderr = String::new();
@@ -281,6 +344,8 @@ pub(super) async fn run(
                 }
             }
         }
+        #[cfg(test)]
+        control.observe_criterion_output_limit(exceeded.load(std::sync::atomic::Ordering::Acquire));
         if let Err(cleanup) = supervised.reap().await {
             return Err(Error::Reap {
                 primary: failed.then(|| stderr.clone()),
@@ -297,6 +362,10 @@ pub(super) async fn run(
             .chars()
             .take(crate::review_runner::MAX_RESULT_OUTPUT_CHARS)
             .collect();
+        #[cfg(test)]
+        if let Some(sequence) = control.criterion_collector_sequence() {
+            *collector = Collector::after(sequence);
+        }
         collector.push(orch_domain::RunEvent{timestamp:deps.clock.now_iso(),event_type:orch_domain::RunEventType::CommandRun,data:serde_json::json!({"stage":"completion_criteria","criterion":criterion,"pid":identity.pid,"process_start":identity.start.as_str(),"passed":!failed})})?;
         results.push(ReviewResult {
             criterion,
