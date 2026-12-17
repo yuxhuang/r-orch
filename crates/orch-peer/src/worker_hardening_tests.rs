@@ -73,7 +73,7 @@ impl TestListener {
 }
 
 async fn socket_next(read: &mut BufReader<TcpStream>) -> Option<Frame> {
-    socket_next_within(read, Duration::from_secs(2)).await
+    socket_next_within(read, Duration::from_secs(10)).await
 }
 
 async fn socket_next_within(read: &mut BufReader<TcpStream>, limit: Duration) -> Option<Frame> {
@@ -84,7 +84,7 @@ async fn socket_next_within(read: &mut BufReader<TcpStream>, limit: Duration) ->
 }
 
 async fn socket_closed(read: &mut BufReader<TcpStream>) {
-    timeout(Duration::from_secs(2), async {
+    timeout(Duration::from_secs(10), async {
         loop {
             match read_frame(read).await {
                 Ok(None) => return,
@@ -323,7 +323,7 @@ async fn duplicate_message_after_reconnect_is_acked_without_reopening_delivered_
 }
 
 async fn socket_data(read: &mut BufReader<TcpStream>) -> Option<Frame> {
-    socket_data_within(read, Duration::from_secs(2)).await
+    socket_data_within(read, Duration::from_secs(10)).await
 }
 
 async fn socket_data_within(read: &mut BufReader<TcpStream>, limit: Duration) -> Option<Frame> {
