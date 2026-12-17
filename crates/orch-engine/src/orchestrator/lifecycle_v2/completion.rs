@@ -169,6 +169,7 @@ pub(super) async fn cleanup(
     lease: &Lease,
     effects: &Effects,
     intent: Option<orch_core::store::intents::Intent>,
+    attempt: Option<&(Record, Record)>,
 ) -> Result<()> {
     if !effects.remove {
         return Ok(());
@@ -177,7 +178,16 @@ pub(super) async fn cleanup(
     if view.read_lease(&lease.task).await?.is_some() {
         return Err(StoreError::StaleEpoch.into());
     }
-    if !matches!(view.get(EntityKind::Task,&lease.task).await?,Some(Record{entity:Entity::Task(task),..}) if task.status==TaskStatus::Done && task.proof.as_ref().and_then(|p|p.branch.as_ref())==effects.branch.as_ref())
+    let task = view.get(EntityKind::Task, &lease.task).await?;
+    if !matches!(&task, Some(Record { entity: Entity::Task(task), .. })
+        if task.status == TaskStatus::Done
+            && task.proof.as_ref().and_then(|proof| proof.branch.as_ref()) == effects.branch.as_ref())
+    {
+        return Err(StoreError::StaleEpoch.into());
+    }
+    if let Some((run, finished_task)) = attempt
+        && (task.as_ref() != Some(finished_task)
+            || view.get(EntityKind::Run, &lease.run).await?.as_ref() != Some(run))
     {
         return Err(StoreError::StaleEpoch.into());
     }
@@ -204,6 +214,7 @@ pub(super) async fn cleanup(
     });
     let task = lease.task.clone();
     let branch = effects.branch.clone();
+    let attempt = attempt.cloned();
     deps.storage
         .write_daemon_owned(
             deps.caller.clone(),
@@ -214,8 +225,14 @@ pub(super) async fn cleanup(
                 {
                     return Err(StoreError::StaleEpoch);
                 }
-                if !matches!(unit.get(EntityKind::Task, &task)?,
-                    Some(Record { entity: Entity::Task(task), .. })
+                let current_task = unit.get(EntityKind::Task, &task)?;
+                if let Some((run, finished_task)) = &attempt
+                    && (current_task.as_ref() != Some(finished_task)
+                        || unit.get(EntityKind::Run, run.entity.id())?.as_ref() != Some(run))
+                {
+                    return Err(StoreError::StaleEpoch);
+                }
+                if !matches!(current_task, Some(Record { entity: Entity::Task(task), .. })
                         if task.status == TaskStatus::Done
                             && task.proof.as_ref().and_then(|proof| proof.branch.as_ref()) == branch.as_ref())
                 {

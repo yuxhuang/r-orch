@@ -883,7 +883,7 @@ impl Runtime {
         if let Some(authority) = &self.authority {
             sampled(authority)?;
         }
-        let finish = replay(&self.finish).await?;
+        let finish = replay(&self.finish, &self.deps, &self.continuations).await?;
         let view = self.deps.storage.read(self.deps.caller.clone()).await?;
         let remaining = view.read_leases().await?.len();
         self.continuations
@@ -891,6 +891,7 @@ impl Runtime {
             .store(remaining, Ordering::Release);
         Ok(Report {
             restart_remaining: remaining,
+            pending_disposals: self.continuations.disposals.len(),
             finish,
             ..Report::default()
         })
@@ -1083,7 +1084,10 @@ impl Runtime {
             // The admission sample is the typed stop (E148), not StaleEpoch.
             sampled(authority)?;
         }
-        if !replay(&self.finish).await?.claims_allowed() {
+        if !replay(&self.finish, &self.deps, &self.continuations)
+            .await?
+            .claims_allowed()
+        {
             return Ok(Err(Blocked::Recovery));
         }
         Ok(Ok(gate))
@@ -1289,12 +1293,33 @@ pub(super) async fn task_blocker(
     }
     Ok(Ok(tasks))
 }
-async fn replay(finish: &Arc<Owner>) -> Result<FinishReport> {
+async fn replay(
+    finish: &Arc<Owner>,
+    deps: &Arc<Dependencies>,
+    continuations: &Arc<Continuations>,
+) -> Result<FinishReport> {
     loop {
-        let report = finish.recover().await.map_err(|failure| Error::Finish {
-            failure,
-            primary: None,
-        })?;
+        let deps = deps.clone();
+        let continuations = continuations.clone();
+        let report = finish
+            .recover_with(move |owner, mut report| async move {
+                for ticket in owner.replay_disposals().await {
+                    let result = match PendingDisposal::replay(ticket) {
+                        Ok(pending) => continuations.disposals.run(&deps, &owner, pending).await,
+                        Err(error) => Err(error),
+                    };
+                    if result.is_err() {
+                        tracing::warn!("recovered workspace disposal requires resolution");
+                        report.recovery_required = true;
+                    }
+                }
+                report
+            })
+            .await
+            .map_err(|failure| Error::Finish {
+                failure,
+                primary: None,
+            })?;
         if report.claims_allowed() || report.recovery_required || report.failed {
             return Ok(report);
         }
@@ -1328,7 +1353,10 @@ async fn execute(
     if let Some(authority) = &authority {
         sampled(authority)?;
     }
-    if !replay(&finish).await?.claims_allowed() {
+    if !replay(&finish, &deps, &continuations)
+        .await?
+        .claims_allowed()
+    {
         return Ok(Outcome::Blocked(Blocked::Recovery));
     }
     let hash = request_hash(&request)?;

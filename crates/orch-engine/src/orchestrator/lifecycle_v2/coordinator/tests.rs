@@ -2054,6 +2054,9 @@ impl orch_core::workspace::TaskWorkspaceManager for E7Workspace {
     }
 
     async fn cleanup_for_task(&self, task: &str, branch: Option<&str>) -> orch_core::Result<()> {
+        if task == "tsk_join_e2" && self.gate.selection.get().is_none() {
+            return self.inner.cleanup_for_task(task, branch).await;
+        }
         let target = self
             .gate
             .selection
@@ -2269,6 +2272,12 @@ async fn staged_e7(
     .await
 }
 
+fn reopen_disposal_file_storage(fixture: &Fixture) -> Arc<dyn Storage> {
+    Arc::new(orch_infra::storage::v2::FileStorage::new(
+        fixture.root.path().join("file"),
+    ))
+}
+
 async fn staged_e2(
     runtime: &Runtime,
     spool: &ObservedFinishSpool,
@@ -2279,7 +2288,7 @@ async fn staged_e2(
 ) {
     let stage =
         stage_workspace_finish(&runtime.deps, "run_join_e2", "tsk_join_e2", "agt_join_e2").await;
-    let intent = replay_staged_e2(runtime, spool, &stage).await;
+    let intent = replay_staged_e2(runtime, spool, &stage, None).await;
     (stage.record, intent, stage.path)
 }
 
@@ -2287,26 +2296,68 @@ async fn replay_staged_e2(
     runtime: &Runtime,
     spool: &ObservedFinishSpool,
     stage: &StagedWorkspaceFinish,
+    gate: Option<&E7Gate>,
 ) -> orch_core::store::intents::Intent {
     let fresh = &stage.record;
     spool.persist(fresh.clone()).await.unwrap();
+    let mut admission = std::pin::pin!(runtime.admit_claim());
+    let id = if let Some(gate) = gate {
+        tokio::select! {
+            () = gate.cleanup_entered.notified() => {}
+            result = &mut admission => panic!("e2 returned before checked cleanup: {result:?}"),
+        }
+        let before = runtime.finish.workspace_intent(&fresh.run).await.unwrap();
+        assert!(runtime.continuations.disposals.holds(&stage.lease, &before));
+        assert!(stage.path.is_dir());
+        let view = runtime.deps.storage.read(caller()).await.unwrap();
+        let done_task = view
+            .get(EntityKind::Task, &fresh.task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            view.read_intent(before.id).await.unwrap().as_ref(),
+            Some(&before)
+        );
+        let mut after = before.clone();
+        after.done_at = Some(runtime.deps.clock.now_ms());
+        assert!(
+            gate.completion
+                .set(E7Completion {
+                    before: before.clone(),
+                    after,
+                    done_task
+                })
+                .is_ok()
+        );
+        gate.cleanup_release.add_permits(1);
+        before.id
+    } else {
+        // The standalone e7 fixture stages e2 first in an empty intent table.
+        1
+    };
     drop(
-        runtime
-            .admit_claim()
+        admission
             .await
             .unwrap()
             .expect("e2 actual replay admission"),
     );
-    let intent = runtime.finish.workspace_intent(&fresh.run).await.unwrap();
-    assert!(
-        !runtime.continuations.disposals.holds(&stage.lease, &intent),
-        "e2 ticket must not imply a registered disposal"
+    let view = runtime.deps.storage.read(caller()).await.unwrap();
+    let intent = view.read_intent(id).await.unwrap().unwrap();
+    assert!(intent.done_at.is_some());
+    assert_eq!(
+        intent.payload,
+        orch_core::store::intents::IntentPayload::WorkspaceRemove {
+            task: fresh.task.clone()
+        }
     );
+    assert!(runtime.finish.workspace_intent(&fresh.run).await.is_none());
+    assert!(!runtime.continuations.disposals.pending());
     assert!(matches!(
         runtime.resolve_disposal(&fresh.run, intent.id).await,
         Err(Error::Store(StoreError::StaleEpoch))
     ));
-    assert!(stage.path.is_dir());
+    assert!(!stage.path.exists());
     assert!(spool.select_exact(fresh.clone()).await.unwrap().is_none());
     intent
 }
@@ -2524,11 +2575,8 @@ async fn finish_staged_e7(
         spool.submissions.load(Ordering::SeqCst),
         publications_before + 1
     );
-    assert_eq!(
-        runtime.finish.workspace_intent(&fresh.run).await.as_ref(),
-        Some(&fresh_intent)
-    );
-    assert!(retained.is_dir());
+    assert!(runtime.finish.workspace_intent(&fresh.run).await.is_none());
+    assert!(!retained.exists());
     assert!(
         storage
             .read(caller())
@@ -2565,7 +2613,7 @@ async fn finish_staged_e7(
         after.read_intent(fresh_intent.id).await.unwrap().as_ref(),
         Some(&fresh_intent)
     );
-    assert!(retained.is_dir());
+    assert!(!retained.exists());
     report
 }
 

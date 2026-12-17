@@ -1,7 +1,8 @@
 //! Live custody of an already-settled finish's workspace removal.
+use super::super::finish::owner::WorkspaceDisposal;
 use super::{Dependencies, Error, Owner, Result, StoreError};
 use crate::orchestrator::lifecycle_v2::completion::{Effects, cleanup};
-use orch_core::store::{intents::Intent, leases::Lease};
+use orch_core::store::{Entity, Record, intents::Intent, leases::Lease};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
@@ -18,6 +19,7 @@ pub(super) struct PendingDisposal {
     effects: Effects,
     intent: Intent,
     ack_pending: bool,
+    attempt: Option<(Record, Record)>,
     wake: Notify,
     attempt_owner: Arc<AsyncMutex<()>>,
 }
@@ -29,9 +31,35 @@ impl PendingDisposal {
             effects,
             intent,
             ack_pending,
+            attempt: None,
             wake: Notify::new(),
             attempt_owner: Arc::new(AsyncMutex::new(())),
         }
+    }
+
+    pub(super) fn replay(ticket: WorkspaceDisposal) -> Result<Self> {
+        let finished_task = ticket.task.ok_or(StoreError::StaleEpoch)?;
+        let (Entity::Run(run), Entity::Task(task)) = (&ticket.run.entity, &finished_task.entity)
+        else {
+            return Err(StoreError::StaleEpoch.into());
+        };
+        if run.id != ticket.lease.run
+            || run.task_id != ticket.lease.task
+            || run.agent_id != ticket.lease.agent
+            || task.id != ticket.lease.task
+            || task.attempts != run.attempt
+        {
+            return Err(StoreError::StaleEpoch.into());
+        }
+        let effects = Effects {
+            branch: task.proof.as_ref().and_then(|proof| proof.branch.clone()),
+            approved: true,
+            remove: true,
+        };
+        Ok(Self {
+            attempt: Some((ticket.run, finished_task)),
+            ..Self::new(ticket.lease, effects, ticket.intent, false)
+        })
     }
 
     async fn attempt(&self, deps: &Dependencies, finish: &Owner) -> Result<()> {
@@ -51,7 +79,14 @@ impl PendingDisposal {
             .ok_or(StoreError::StaleEpoch)?;
         drop(view);
         if actual == self.intent {
-            cleanup(deps, &self.lease, &self.effects, Some(self.intent.clone())).await?;
+            cleanup(
+                deps,
+                &self.lease,
+                &self.effects,
+                Some(self.intent.clone()),
+                self.attempt.as_ref(),
+            )
+            .await?;
         } else if actual.done_at.is_none()
             || actual.created_at != self.intent.created_at
             || actual.payload != self.intent.payload

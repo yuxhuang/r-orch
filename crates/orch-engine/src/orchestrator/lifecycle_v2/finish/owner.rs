@@ -68,13 +68,23 @@ struct Parked {
 #[derive(Default)]
 struct State {
     report: Report,
-    workspace_intents: BTreeMap<String, orch_core::store::intents::Intent>,
+    workspace_intents: BTreeMap<String, WorkspaceDisposal>,
     volatile: BTreeMap<String, Volatile>,
     parked: BTreeMap<(String, String, u64), Parked>,
     cursor: FinishTraversal,
     pass_blocked: bool,
     exhausted: BTreeSet<(String, String, u64)>,
 }
+/// The exact rows committed by the finish that issued the removal intent.
+#[derive(Clone)]
+pub(in crate::orchestrator::lifecycle_v2) struct WorkspaceDisposal {
+    pub lease: orch_core::store::leases::Lease,
+    pub run: orch_core::store::Record,
+    pub task: Option<orch_core::store::Record>,
+    acknowledged_replay: bool,
+    pub intent: orch_core::store::intents::Intent,
+}
+
 struct Workers {
     closed: bool,
     tasks: JoinSet<()>,
@@ -163,8 +173,25 @@ impl Owner {
         &self,
         run: &str,
     ) -> Option<orch_core::store::intents::Intent> {
-        self.state.lock().await.workspace_intents.get(run).cloned()
+        self.state
+            .lock()
+            .await
+            .workspace_intents
+            .get(run)
+            .map(|ticket| ticket.intent.clone())
     }
+    pub(in crate::orchestrator::lifecycle_v2) async fn replay_disposals(
+        &self,
+    ) -> Vec<WorkspaceDisposal> {
+        let state = self.state.lock().await;
+        state
+            .workspace_intents
+            .values()
+            .filter(|ticket| ticket.acknowledged_replay)
+            .cloned()
+            .collect()
+    }
+
     pub(in crate::orchestrator::lifecycle_v2) async fn forget_workspace_intent(
         &self,
         run: &str,
@@ -174,7 +201,7 @@ impl Owner {
         if state
             .workspace_intents
             .get(run)
-            .is_some_and(|intent| intent.id == id)
+            .is_some_and(|ticket| ticket.intent.id == id)
         {
             state.workspace_intents.remove(run);
             #[cfg(test)]
@@ -343,7 +370,7 @@ impl Owner {
         if !state
             .workspace_intents
             .get(run)
-            .is_some_and(|intent| intent.id == intent_id)
+            .is_some_and(|ticket| ticket.intent.id == intent_id)
         {
             return Err(Failure::Invalid);
         }
@@ -530,11 +557,16 @@ impl Owner {
                         if let FinishOutcome::Finished(finished) = &attempt.outcome
                             && let Some(intent) = &finished.workspace_intent
                         {
-                            self.state
-                                .lock()
-                                .await
-                                .workspace_intents
-                                .insert(record.run.clone(), intent.clone());
+                            self.state.lock().await.workspace_intents.insert(
+                                record.run.clone(),
+                                WorkspaceDisposal {
+                                    lease: finished.released.clone(),
+                                    run: finished.run.clone(),
+                                    task: finished.task.clone(),
+                                    acknowledged_replay: false,
+                                    intent: intent.clone(),
+                                },
+                            );
                         }
                         Ok(match attempt.outcome {
                             FinishOutcome::Refused(FinishRefusal::EarlierLineage) => {
@@ -645,6 +677,18 @@ impl Owner {
     pub(in crate::orchestrator::lifecycle_v2) async fn recover(
         self: &Arc<Self>,
     ) -> OwnedResult<Report> {
+        self.recover_with(|_, report| async move { report }).await
+    }
+
+    /// Keep the recovery handoff owned if the admission waiter is dropped.
+    pub(in crate::orchestrator::lifecycle_v2) async fn recover_with<F, Fut>(
+        self: &Arc<Self>,
+        handoff: F,
+    ) -> OwnedResult<Report>
+    where
+        F: FnOnce(Arc<Self>, Report) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Report> + Send,
+    {
         let permit = self
             .capacity
             .clone()
@@ -675,13 +719,19 @@ impl Owner {
             let _permit = permit;
             let _serial = owner.serial.lock().await;
             let result = owner.recover_pass().await;
-            let mut state = owner.state.lock().await;
-            state.report.active -= 1;
-            if let Err(error) = &result {
-                state.report.last_error = Some(*error);
-                state.report.recovery_required = true;
-            }
-            let answer = result.map(|()| state.report.clone());
+            let report = {
+                let mut state = owner.state.lock().await;
+                state.report.active -= 1;
+                if let Err(error) = &result {
+                    state.report.last_error = Some(*error);
+                    state.report.recovery_required = true;
+                }
+                state.report.clone()
+            };
+            let answer = match result {
+                Ok(()) => Ok(handoff(owner.clone(), report).await),
+                Err(error) => Err(error),
+            };
             let _ = send.send(answer);
         });
         drop(workers);
@@ -774,6 +824,17 @@ impl Owner {
                                 selected.acknowledge().await.map_err(Failure::Spool)?;
                                 let mut state = self.state.lock().await;
                                 state.report.removed = state.report.removed.saturating_add(1);
+                                if answer == Disposition::Committed
+                                    && let StoredFinish::V2(record) = selected.record()
+                                    && let Some(ticket) =
+                                        state.workspace_intents.get_mut(&record.run)
+                                    && ticket.lease.lineage == record.lineage
+                                    && ticket.lease.epoch == record.epoch
+                                    && ticket.lease.task == record.task
+                                    && ticket.lease.agent == record.agent
+                                {
+                                    ticket.acknowledged_replay = true;
+                                }
                                 if matches!(selected.record(), StoredFinish::Damaged) {
                                     state.report.terminal_removed =
                                         state.report.terminal_removed.saturating_add(1);
