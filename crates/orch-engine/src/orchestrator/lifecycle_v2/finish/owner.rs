@@ -53,6 +53,12 @@ pub(in crate::orchestrator::lifecycle_v2) struct Report {
     pub refused_replays: usize,
     /// Acknowledged replay tickets no completed handoff has judged yet.
     pub awaiting_handoff: usize,
+    /// Pending workspace removals in the store that no ticket of this Owner
+    /// accounts for and that are older than this Owner, as of the last completed
+    /// inventory (#834 resolves them). A failed inventory never lowers it.
+    pub historical_removals: usize,
+    /// The last inventory of those removals did not finish, so none can be ruled out.
+    pub inventory_incomplete: bool,
 }
 impl Report {
     pub(in crate::orchestrator::lifecycle_v2) fn claims_allowed(&self) -> bool {
@@ -62,6 +68,8 @@ impl Report {
             && self.held_acknowledgements == 0
             && self.awaiting_handoff == 0
             && self.refused_replays == 0
+            && self.historical_removals == 0
+            && !self.inventory_incomplete
             && !self.recovery_required
             && !self.failed
     }
@@ -99,6 +107,10 @@ struct State {
     cursor: FinishTraversal,
     pass_blocked: bool,
     exhausted: BTreeSet<(String, String, u64)>,
+    /// The highest pending intent id the first complete inventory saw. Rows
+    /// after it were written while this Owner's process ran, by writers that
+    /// keep their own custody; rows up to it are older than this Owner.
+    inventory_baseline: Option<u64>,
 }
 impl State {
     /// Counts derived from the tickets themselves, never carried across passes.
@@ -123,6 +135,9 @@ pub(in crate::orchestrator::lifecycle_v2) struct WorkspaceDisposal {
     handed_off: bool,
     pub intent: orch_core::store::intents::Intent,
 }
+
+/// Most intents one inventory page asks the store for.
+pub(in crate::orchestrator::lifecycle_v2) const INVENTORY_PAGE: usize = 256;
 
 struct Workers {
     closed: bool,
@@ -758,9 +773,18 @@ impl Owner {
             // neither replace an earlier refusal count nor hide a ticket it
             // acknowledged, so only a completed handoff assigns the count.
             let left = match &result {
-                Ok(()) => Some(handoff(owner.clone()).await),
+                Ok(_) => Some(handoff(owner.clone()).await),
                 Err(_) => None,
             };
+            // Only a traversal that reached its end with nothing unexamined has
+            // given every committed finish its ticket, so only then can the
+            // store's pending removals be reconciled with this Owner's tickets.
+            let inventory =
+                if matches!(result, Ok(true)) && owner.state.lock().await.report.unexamined == 0 {
+                    Some(owner.inventory_removals().await)
+                } else {
+                    None
+                };
             let answer = {
                 let mut state = owner.state.lock().await;
                 state.report.active -= 1;
@@ -773,6 +797,25 @@ impl Owner {
                         state.report.recovery_required = true;
                     }
                 }
+                let mut result = result.map(|_| ());
+                match inventory {
+                    Some(Ok((count, highest))) => {
+                        state.inventory_baseline.get_or_insert(highest);
+                        state.report.historical_removals = count;
+                        state.report.inventory_incomplete = false;
+                        if count != 0 {
+                            state.report.recovery_required = true;
+                        }
+                    }
+                    Some(Err((counted, failure))) => {
+                        // What was counted before the failure is a lower bound.
+                        state.report.historical_removals =
+                            state.report.historical_removals.max(counted);
+                        state.report.inventory_incomplete = true;
+                        result = result.and(Err(failure));
+                    }
+                    None => {}
+                }
                 if let Err(error) = &result {
                     state.report.last_error = Some(*error);
                     state.report.recovery_required = true;
@@ -784,6 +827,65 @@ impl Owner {
         });
         drop(workers);
         receive.await.map_err(|_| Failure::Stopped)?
+    }
+    /// Pending workspace removals the store holds for this project that none of
+    /// this Owner's tickets accounts for and that are older than this Owner: a
+    /// finish that committed its removal intent and retired its spool record in
+    /// an earlier process leaves exactly that. Rows written after the first
+    /// complete inventory belong to this process, whose writers keep their own
+    /// custody. They are counted from bounded pages, each once, by exact intent
+    /// identity. A row is never turned into authority and nothing is written. On
+    /// failure the count so far comes back with the failure; on success, with the
+    /// highest pending id seen.
+    async fn inventory_removals(&self) -> std::result::Result<(usize, u64), (usize, Failure)> {
+        use orch_core::store::intents::IntentPayload;
+
+        let (known, baseline): (Vec<_>, _) = {
+            let state = self.state.lock().await;
+            (
+                state
+                    .workspace_intents
+                    .values()
+                    .map(|ticket| ticket.intent.clone())
+                    .collect(),
+                state.inventory_baseline,
+            )
+        };
+        let view = self
+            .storage
+            .read(self.caller.clone())
+            .await
+            .map_err(|_| (0, Failure::Storage))?;
+        let (mut after, mut counted) = (0, 0);
+        loop {
+            let page = view
+                .read_pending_intents(after, INVENTORY_PAGE)
+                .await
+                .map_err(|_| (counted, Failure::Storage))?;
+            if page.is_empty() {
+                return Ok((counted, after));
+            }
+            // A page that does not advance would never end: it is incomplete.
+            if page.iter().any(|row| row.id <= after) || page.windows(2).any(|w| w[0].id >= w[1].id)
+            {
+                return Err((counted, Failure::Storage));
+            }
+            after = page[page.len() - 1].id;
+            counted += page
+                .iter()
+                .filter(|row| baseline.is_none_or(|older| row.id <= older))
+                .filter(|row| matches!(row.payload, IntentPayload::WorkspaceRemove { .. }))
+                .filter(|row| {
+                    !known
+                        .iter()
+                        .any(|ticket| ticket.id == row.id && ticket.payload == row.payload)
+                })
+                .count();
+            // Everything after the baseline is this process's own.
+            if baseline.is_some_and(|older| after >= older) {
+                return Ok((counted, after));
+            }
+        }
     }
     async fn restore_footprint(&self, run: &str) -> OwnedResult<bool> {
         let snapshot = self
@@ -849,7 +951,8 @@ impl Owner {
         }
         Ok(())
     }
-    async fn recover_pass(&self) -> OwnedResult<()> {
+    /// Whether the traversal reached its end, as opposed to its per-call bound.
+    async fn recover_pass(&self) -> OwnedResult<bool> {
         self.state.lock().await.report.recovered = false;
         let held: Vec<_> = self.state.lock().await.settled.keys().cloned().collect();
         for run in held {
@@ -949,10 +1052,10 @@ impl Owner {
                 state.report.recovered = exhausted;
                 state.cursor = FinishTraversal::default();
                 state.pass_blocked = false;
-                return Ok(());
+                return Ok(true);
             }
         }
-        Ok(())
+        Ok(false)
     }
     /// The authorized stop renderer uses identities only for the explicitly
     /// requested loss inventory; routine diagnostics remain counts/classes.

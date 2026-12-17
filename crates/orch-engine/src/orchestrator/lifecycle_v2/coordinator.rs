@@ -1309,6 +1309,10 @@ async fn replay(finish: &Arc<Owner>) -> Result<FinishReport> {
                 failure,
                 primary: None,
             })?;
+        if report.historical_removals != 0 || report.inventory_incomplete {
+            // Counts are in the report; no identity or path is logged (#834).
+            tracing::warn!("pending workspace removals need resolution");
+        }
         if report.claims_allowed() || report.recovery_required || report.failed {
             return Ok(report);
         }

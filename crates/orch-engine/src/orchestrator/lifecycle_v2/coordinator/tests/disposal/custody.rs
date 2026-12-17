@@ -2,6 +2,7 @@
 //! faults, a detached handoff stays visible, and a replayed removal is refused
 //! because nothing independent binds a branch to the finished attempt (#834).
 //! Counts come from the tickets, so a failed pass can neither erase nor hide one.
+//! A fresh Owner counts the store's pending removals no ticket accounts for.
 //! Both genuine stores, one real checked workspace per finish.
 use super::replay::{R2_OUTER, store_retirement_start};
 use super::*;
@@ -248,6 +249,7 @@ struct Case {
     writes: Arc<CountWrites>,
     probe: Arc<Probe>,
     spool: Arc<dyn FinishSpool>,
+    base: Dependencies,
     deps: Option<Dependencies>,
 }
 
@@ -300,8 +302,17 @@ impl Case {
             writes,
             probe,
             spool,
+            base: deps,
             deps: Some(counted),
         }
+    }
+
+    /// A second runtime over the same stores and workspaces, as after a restart:
+    /// a fresh Owner whose custody starts empty.
+    fn restarted(&self, storage: Arc<dyn Storage>, spool: Arc<dyn FinishSpool>) -> Runtime {
+        let mut deps = self.base.rebound(storage);
+        deps.workspace = self.probe.clone();
+        Runtime::new(deps, spool, self.stage.record.lineage.clone()).unwrap()
     }
 
     fn runtime(&mut self, spool: Arc<dyn FinishSpool>) -> Runtime {
@@ -837,8 +848,9 @@ per_store!(
     mixed_tickets_retry_and_shutdown
 );
 
-/// Each kind of unresolved replay custody closes claims by itself, whether or not
-/// a failed pass also marked recovery as required.
+/// Each kind of unresolved replay custody, and each unsettled inventory of older
+/// pending removals, closes claims by itself, whether or not a failed pass also
+/// marked recovery as required.
 #[test]
 fn each_unresolved_custody_count_closes_claims_on_its_own() {
     use crate::orchestrator::lifecycle_v2::finish::owner::Report;
@@ -859,7 +871,868 @@ fn each_unresolved_custody_count_closes_claims_on_its_own() {
         refused_replays: 1,
         ..clean.clone()
     };
-    for (kind, report) in [("held", held), ("awaiting", awaiting), ("refused", refused)] {
+    let historical = Report {
+        historical_removals: 1,
+        ..clean.clone()
+    };
+    let incomplete = Report {
+        inventory_incomplete: true,
+        ..clean.clone()
+    };
+    for (kind, report) in [
+        ("held", held),
+        ("awaiting", awaiting),
+        ("refused", refused),
+        ("historical", historical),
+        ("incomplete", incomplete),
+    ] {
         assert!(!report.claims_allowed(), "{kind}");
     }
 }
+
+/// Counts the pages of pending intents a snapshot serves and can fail one.
+#[derive(Default)]
+struct Pages {
+    calls: AtomicUsize,
+    widest: AtomicUsize,
+    /// Fail the call with this number, counted from one; zero fails none.
+    fail_at: AtomicUsize,
+}
+
+struct PagedStorage {
+    inner: Arc<dyn Storage>,
+    pages: Arc<Pages>,
+}
+
+struct PagedView {
+    inner: Box<dyn ReadSnapshot>,
+    pages: Arc<Pages>,
+}
+
+#[async_trait::async_trait]
+impl Storage for PagedStorage {
+    async fn read(&self, caller: Caller) -> orch_core::store::Result<Box<dyn ReadSnapshot>> {
+        Ok(Box::new(PagedView {
+            inner: self.inner.read(caller).await?,
+            pages: self.pages.clone(),
+        }))
+    }
+
+    async fn write(
+        &self,
+        caller: Caller,
+        lane: Lane,
+        work: WriteWork,
+    ) -> orch_core::store::Result<()> {
+        self.inner.write(caller, lane, work).await
+    }
+
+    async fn write_daemon_owned(
+        &self,
+        caller: Caller,
+        lane: Lane,
+        work: WriteWork,
+        evidence: Arc<dyn CommitEvidence>,
+    ) -> orch_core::store::Result<()> {
+        self.inner
+            .write_daemon_owned(caller, lane, work, evidence)
+            .await
+    }
+}
+
+#[async_trait::async_trait]
+impl orch_core::store::intents::IntentRead for PagedView {
+    async fn read_intent(&self, id: u64) -> orch_core::store::Result<Option<Intent>> {
+        self.inner.read_intent(id).await
+    }
+
+    async fn read_pending_intents(
+        &self,
+        after: u64,
+        limit: usize,
+    ) -> orch_core::store::Result<Vec<Intent>> {
+        let call = self.pages.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        self.pages.widest.fetch_max(limit, Ordering::SeqCst);
+        if call == self.pages.fail_at.load(Ordering::SeqCst) {
+            return Err(StoreError::Backend(orch_core::Error::other(
+                "synthetic page refusal",
+            )));
+        }
+        self.inner.read_pending_intents(after, limit).await
+    }
+}
+
+#[async_trait::async_trait]
+impl orch_core::store::finish::FinishRead for PagedView {
+    async fn read_run_usage(
+        &self,
+        run: &str,
+    ) -> orch_core::store::Result<Option<orch_core::RunUsage>> {
+        self.inner.read_run_usage(run).await
+    }
+
+    async fn read_run_result(
+        &self,
+        run: &str,
+    ) -> orch_core::store::Result<Option<orch_core::store::finish::RunResult>> {
+        self.inner.read_run_result(run).await
+    }
+
+    async fn read_totals(
+        &self,
+    ) -> orch_core::store::Result<orch_core::store::finish::ProjectTotals> {
+        self.inner.read_totals().await
+    }
+}
+
+#[async_trait::async_trait]
+impl orch_core::store::retries::stream::RetryTextRead for PagedView {
+    async fn read_retry_text(
+        &self,
+        after: Option<&orch_core::store::retries::RetryCursor>,
+        limit: usize,
+        sink: Box<dyn orch_core::store::retries::stream::RetryTextSink>,
+        cancellation: tokio_util::sync::CancellationToken,
+    ) -> std::result::Result<
+        orch_core::store::retries::stream::RetryTextPage,
+        orch_core::store::retries::stream::RetryStreamError,
+    > {
+        self.inner
+            .read_retry_text(after, limit, sink, cancellation)
+            .await
+    }
+}
+
+#[async_trait::async_trait]
+impl orch_core::store::attention::AttentionRead for PagedView {
+    async fn read_attention(
+        &self,
+        id: u64,
+    ) -> orch_core::store::Result<Option<orch_core::store::attention::Attention>> {
+        self.inner.read_attention(id).await
+    }
+
+    async fn read_attention_page(
+        &self,
+        filter: orch_core::store::attention::AttentionFilter,
+        after: Option<&orch_core::store::attention::AttentionCursor>,
+        limit: usize,
+    ) -> orch_core::store::Result<orch_core::store::attention::AttentionPage> {
+        self.inner.read_attention_page(filter, after, limit).await
+    }
+}
+
+#[async_trait::async_trait]
+impl orch_core::store::events::EventRead for PagedView {
+    async fn read_events(
+        &self,
+        run: &str,
+        after_seq: u64,
+        limit: usize,
+    ) -> orch_core::store::Result<Vec<orch_core::store::events::SequencedEvent>> {
+        self.inner.read_events(run, after_seq, limit).await
+    }
+
+    async fn read_events_tail(
+        &self,
+        run: &str,
+        count: usize,
+    ) -> orch_core::store::Result<Vec<orch_core::store::events::SequencedEvent>> {
+        self.inner.read_events_tail(run, count).await
+    }
+
+    async fn read_event_gaps(
+        &self,
+        run: &str,
+    ) -> orch_core::store::Result<Vec<orch_core::store::events::EventGap>> {
+        self.inner.read_event_gaps(run).await
+    }
+}
+
+#[async_trait::async_trait]
+impl orch_core::store::leases::LeaseRead for PagedView {
+    async fn read_lease(&self, task: &str) -> orch_core::store::Result<Option<Lease>> {
+        self.inner.read_lease(task).await
+    }
+
+    async fn read_agent_lease(&self, agent: &str) -> orch_core::store::Result<Option<Lease>> {
+        self.inner.read_agent_lease(agent).await
+    }
+
+    async fn read_leases(&self) -> orch_core::store::Result<Vec<Lease>> {
+        self.inner.read_leases().await
+    }
+}
+
+#[async_trait::async_trait]
+impl orch_core::store::retries::RetryRead for PagedView {
+    async fn read_retry(
+        &self,
+        task: &str,
+    ) -> orch_core::store::Result<Option<orch_core::store::retries::Retry>> {
+        self.inner.read_retry(task).await
+    }
+
+    async fn read_due_retries(
+        &self,
+        now_ms: i64,
+        limit: usize,
+    ) -> orch_core::store::Result<Vec<orch_core::store::retries::Retry>> {
+        self.inner.read_due_retries(now_ms, limit).await
+    }
+
+    async fn read_retries(
+        &self,
+        after: Option<&orch_core::store::retries::RetryCursor>,
+        limit: usize,
+    ) -> orch_core::store::Result<orch_core::store::retries::RetryPage> {
+        self.inner.read_retries(after, limit).await
+    }
+}
+
+#[async_trait::async_trait]
+impl ReadSnapshot for PagedView {
+    fn caller(&self) -> &Caller {
+        self.inner.caller()
+    }
+
+    async fn get(&self, kind: EntityKind, id: &str) -> orch_core::store::Result<Option<Record>> {
+        self.inner.get(kind, id).await
+    }
+
+    async fn list(
+        &self,
+        filter: &Filter,
+        page: &PageRequest,
+    ) -> orch_core::store::Result<orch_core::store::Page<Record>> {
+        self.inner.list(filter, page).await
+    }
+}
+
+use crate::orchestrator::lifecycle_v2::finish::owner::INVENTORY_PAGE;
+use orch_core::store::intents::{Intent, IntentPayload};
+
+/// Every pending intent, oldest first.
+async fn pending(storage: &dyn Storage) -> Vec<Intent> {
+    let view = storage.read(caller()).await.unwrap();
+    view.read_pending_intents(0, 1_000).await.unwrap()
+}
+
+fn is_removal(intent: &Intent) -> bool {
+    matches!(intent.payload, IntentPayload::WorkspaceRemove { .. })
+}
+
+/// A finish that committed its removal intent and retired its spool record in an
+/// earlier process leaves a pending row and no ticket. A fresh Owner must still
+/// report it, keep claims closed and leave the row and the workspace alone.
+async fn fresh_owner_after_a_retired_finish(kind: &str) {
+    let mut case = Case::new(kind, Damage::WellFormed).await;
+    let run = case.stage.record.run.clone();
+    case.spool.persist(case.stage.record.clone()).await.unwrap();
+    let first = case.runtime(case.spool.clone());
+    let report = first.recover_startup().await.expect("first process");
+    assert_counts(kind, &report.finish, 0, 0, 1);
+    assert_eq!(
+        report.finish.historical_removals, 0,
+        "{kind}: a ticket is not history"
+    );
+    let intent = case.intent(&first, &run).await;
+    first.shutdown().await;
+    drop(first);
+    assert!(
+        case.spool
+            .select_exact(case.stage.record.clone())
+            .await
+            .unwrap()
+            .is_none(),
+        "{kind}: the spool record is retired"
+    );
+
+    let writes: Arc<dyn Storage> = case.writes.clone();
+    let fresh = case.restarted(writes, case.spool.clone());
+    let report = fresh
+        .recover_startup()
+        .await
+        .expect("a fresh owner recovers");
+    let finish = &report.finish;
+    assert_eq!(finish.historical_removals, 1, "{kind}: the row is reported");
+    assert!(!finish.inventory_incomplete);
+    assert_eq!(
+        (
+            finish.held_acknowledgements,
+            finish.awaiting_handoff,
+            finish.refused_replays
+        ),
+        (0, 0, 0),
+        "{kind}: no ticket exists, so no ticket is counted"
+    );
+    assert!(finish.recovery_required && !finish.claims_allowed());
+    assert_eq!(report.pending_disposals, 0);
+    assert!(
+        fresh.finish.workspace_intent(&run).await.is_none(),
+        "{kind}: a stored row is never a ticket"
+    );
+    assert!(matches!(
+        fresh.admit_claim().await.unwrap(),
+        Err(Blocked::Recovery)
+    ));
+    // Nothing was written or removed.
+    assert_eq!(pending(case.f.storage.as_ref()).await, vec![intent]);
+    assert_eq!(case.submits(), 1, "{kind}: the finish is not repeated");
+    assert!(case.probe.cleanups().is_empty());
+    assert!(case.stage.path.is_dir());
+    let report = fresh.shutdown().await;
+    assert_eq!(report.finish.historical_removals, 1);
+    assert!(!report.finish.claims_allowed());
+    case.close().await;
+}
+
+/// With nothing pending the inventory is empty and claims are not held back by
+/// it. A removal row written afterwards, as the process's own exhaustion writer
+/// does, belongs to this Owner's process; a restarted Owner finds it historical.
+async fn clean_startup_has_no_historical_removals(kind: &str) {
+    let mut case = Case::new(kind, Damage::WellFormed).await;
+    let runtime = case.runtime(case.spool.clone());
+    let report = runtime.recover_startup().await.expect("clean startup");
+    assert_eq!(report.finish.historical_removals, 0);
+    assert!(!report.finish.inventory_incomplete);
+    assert!(!report.finish.recovery_required);
+    assert!(report.finish.claims_allowed(), "{kind}: claims stay open");
+    assert!(pending(case.f.storage.as_ref()).await.is_empty());
+
+    let own = case
+        .f
+        .storage
+        .transaction(caller(), Lane::Entities, |unit| {
+            unit.add_intent(
+                &IntentPayload::WorkspaceRemove {
+                    task: "tsk_exhausted".into(),
+                },
+                2_000,
+            )
+        })
+        .await
+        .unwrap();
+    let report = runtime.recover_startup().await.expect("same process");
+    assert_eq!(report.finish.historical_removals, 0, "{kind}: its own row");
+    assert!(report.finish.claims_allowed());
+    runtime.shutdown().await;
+    drop(runtime);
+
+    let writes: Arc<dyn Storage> = case.writes.clone();
+    let restarted = case.restarted(writes, case.spool.clone());
+    let report = restarted.recover_startup().await.expect("restart");
+    assert_eq!(report.finish.historical_removals, 1, "{kind}: now older");
+    assert!(!report.finish.claims_allowed());
+    assert_eq!(pending(case.f.storage.as_ref()).await, vec![own]);
+    restarted.shutdown().await;
+    case.close().await;
+}
+
+/// Two removals from an earlier process, a backlog of over two pages beside rows
+/// of other kinds and a finished removal, and one ticket this Owner replays:
+/// each pending removal is counted once, a failed page never lowers the count,
+/// and retry reaches the exact total.
+async fn paged_inventory_counts_each_removal_once_through_failure_and_retry(kind: &str) {
+    let mut case = Case::held(
+        kind,
+        Damage::WellFormed,
+        &[Damage::WellFormed, Damage::WellFormed],
+    )
+    .await;
+    let (a, b, c) = (
+        case.stage.record.clone(),
+        case.extra[0].record.clone(),
+        case.extra[1].record.clone(),
+    );
+    case.spool.persist(a).await.unwrap();
+    case.spool.persist(b).await.unwrap();
+    let first = case.runtime(case.spool.clone());
+    let report = first.recover_startup().await.expect("first process");
+    assert_counts(kind, &report.finish, 0, 0, 2);
+    first.shutdown().await;
+    drop(first);
+
+    let backlog = 2 * INVENTORY_PAGE + 3;
+    case.f
+        .storage
+        .transaction(caller(), Lane::Entities, move |unit| {
+            for n in 0..backlog {
+                unit.add_intent(
+                    &IntentPayload::WorkspaceRemove {
+                        task: format!("tsk_old{n}"),
+                    },
+                    1_000,
+                )?;
+            }
+            for hash in ['a', 'b'] {
+                unit.add_intent(
+                    &IntentPayload::BlobDelete {
+                        hash: hash.to_string().repeat(64),
+                    },
+                    1_000,
+                )?;
+            }
+            let done = unit.add_intent(
+                &IntentPayload::WorkspaceRemove {
+                    task: "tsk_finished".into(),
+                },
+                1_000,
+            )?;
+            unit.finish_intent(done.id, 1_001)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let before = pending(case.f.storage.as_ref()).await;
+    assert!(before.len() > 2 * INVENTORY_PAGE);
+
+    case.spool.persist(c.clone()).await.unwrap();
+    let pages = Arc::new(Pages::default());
+    let paged = Arc::new(PagedStorage {
+        inner: case.writes.clone(),
+        pages: pages.clone(),
+    });
+    let fresh = case.restarted(paged, case.spool.clone());
+    // The second page fails: what the first page counted is all that is known.
+    pages.fail_at.store(2, Ordering::SeqCst);
+    assert!(
+        fresh.recover_startup().await.is_err(),
+        "{kind}: page failure"
+    );
+    let live = fresh.finish.report().await;
+    let ticket = fresh
+        .finish
+        .workspace_intent(&c.run)
+        .await
+        .expect("c's ticket");
+    let first_page = before[..INVENTORY_PAGE]
+        .iter()
+        .filter(|row| is_removal(row))
+        .count();
+    assert_eq!(live.historical_removals, first_page, "{kind}: lower bound");
+    assert!(live.inventory_incomplete && live.recovery_required);
+    assert!(!live.claims_allowed());
+    assert!(live.last_error.is_some());
+    assert_eq!(
+        (
+            live.held_acknowledgements,
+            live.awaiting_handoff,
+            live.refused_replays
+        ),
+        (0, 0, 1),
+        "{kind}: the judged ticket is not hidden by the failed inventory"
+    );
+
+    // Retry: one count per row, the replayed ticket excluded.
+    pages.fail_at.store(0, Ordering::SeqCst);
+    pages.calls.store(0, Ordering::SeqCst);
+    let report = fresh.recover_startup().await.expect("retry");
+    let rows = pending(case.f.storage.as_ref()).await;
+    let expected = rows.iter().filter(|row| is_removal(row)).count() - 1;
+    assert!(rows.contains(&ticket));
+    assert_eq!(
+        rows.len(),
+        before.len() + 1,
+        "{kind}: only c's finish added a row"
+    );
+    assert_eq!(report.finish.historical_removals, expected);
+    assert!(expected > 2 * INVENTORY_PAGE);
+    assert!(!report.finish.inventory_incomplete);
+    assert_counts(kind, &report.finish, 0, 0, 1);
+    assert_eq!(
+        report.finish.historical_removals + report.finish.refused_replays,
+        rows.iter().filter(|row| is_removal(row)).count(),
+        "{kind}: every pending removal is counted once"
+    );
+    assert_eq!(
+        pages.calls.load(Ordering::SeqCst),
+        rows.len().div_ceil(INVENTORY_PAGE) + 1,
+        "{kind}: bounded pages, then the empty one"
+    );
+    assert_eq!(pages.widest.load(Ordering::SeqCst), INVENTORY_PAGE);
+
+    // A later failure keeps the count and closes claims again until it is read.
+    pages.calls.store(0, Ordering::SeqCst);
+    pages.fail_at.store(1, Ordering::SeqCst);
+    assert!(fresh.admit_claim().await.is_err());
+    let live = fresh.finish.report().await;
+    assert_eq!(live.historical_removals, expected);
+    assert!(live.inventory_incomplete && !live.claims_allowed());
+    pages.fail_at.store(0, Ordering::SeqCst);
+    assert!(matches!(
+        fresh.admit_claim().await.unwrap(),
+        Err(Blocked::Recovery)
+    ));
+    let report = fresh.shutdown().await;
+    assert_eq!(report.finish.historical_removals, expected);
+    assert!(!report.finish.inventory_incomplete);
+    assert_counts(kind, &report.finish, 0, 0, 1);
+    assert_eq!(report.pending_disposals, 0);
+
+    // Counting changed nothing: same rows, no disposal, no repeated finish.
+    assert_eq!(pending(case.f.storage.as_ref()).await, rows);
+    assert_eq!(case.submits(), 3, "{kind}: one finish each");
+    assert!(case.probe.cleanups().is_empty());
+    for staged in std::iter::once(&case.stage).chain(&case.extra) {
+        assert!(staged.path.is_dir());
+    }
+    case.close().await;
+}
+
+per_store!(
+    a_fresh_owner_reports_a_pending_removal_left_by_a_retired_finish_and_keeps_claims_closed,
+    fresh_owner_after_a_retired_finish
+);
+per_store!(
+    a_clean_startup_has_no_historical_removals_and_admits_claims,
+    clean_startup_has_no_historical_removals
+);
+per_store!(
+    a_paged_inventory_counts_each_pending_removal_once_through_failure_and_retry,
+    paged_inventory_counts_each_removal_once_through_failure_and_retry
+);
+
+/// The same-process schedule the replay path once covered: the finish has
+/// committed and its acknowledgement is held, then the attempt advances before
+/// the handoff. The replay is refused anyway, with no workspace call.
+async fn stale_attempt_at_the_held_acknowledgement(kind: &str) {
+    let mut case = Case::new(kind, Damage::WellFormed).await;
+    let (run, task) = (
+        case.stage.record.run.clone(),
+        case.stage.record.task.clone(),
+    );
+    let barrier = Arc::new(AckBarrier {
+        hold_ack_retry_return: true,
+        ..Default::default()
+    });
+    let spool = ack_spool(&case, &barrier);
+    spool.persist(case.stage.record.clone()).await.unwrap();
+    let runtime = case.runtime(spool);
+    let mut recovery = std::pin::pin!(runtime.recover_startup());
+    tokio::select! {
+        () = barrier.return_held.notified() => {}
+        report = &mut recovery => panic!("{kind}: startup returned before the acknowledgement: {report:?}"),
+    }
+    // Committed, acknowledged, not yet judged: advance the attempt now.
+    let original = runtime
+        .finish
+        .workspace_intent(&run)
+        .await
+        .expect("the finish issued a removal intent");
+    let advanced = {
+        let task = task.clone();
+        case.f
+            .storage
+            .transaction(caller(), Lane::Entities, move |unit| {
+                let Record {
+                    entity: Entity::Task(mut row),
+                    revision,
+                    ..
+                } = unit.get(EntityKind::Task, &task)?.unwrap()
+                else {
+                    unreachable!()
+                };
+                row.attempts += 1;
+                let attempts = row.attempts;
+                unit.update(Entity::Task(row), revision)?;
+                Ok(attempts)
+            })
+            .await
+            .unwrap()
+    };
+    barrier.return_release.notify_one();
+    let report = recovery.await.expect("{kind}: recovery completes");
+    assert_counts(kind, &report.finish, 0, 0, 1);
+    assert!(report.finish.recovery_required);
+    assert_eq!(report.pending_disposals, 0, "{kind}: nothing registered");
+    assert!(
+        !runtime
+            .continuations
+            .disposals
+            .holds(&case.stage.lease, &original)
+    );
+    assert!(
+        case.probe.cleanups().is_empty(),
+        "{kind}: zero workspace calls"
+    );
+    assert!(case.stage.path.is_dir());
+    assert_eq!(case.submits(), 1, "{kind}: one settlement");
+    assert_eq!(barrier.publications.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        runtime.finish.workspace_intent(&run).await.as_ref(),
+        Some(&original),
+        "{kind}: the original ticket"
+    );
+    let stored = case
+        .f
+        .storage
+        .read(caller())
+        .await
+        .unwrap()
+        .read_intent(original.id)
+        .await
+        .unwrap();
+    assert_eq!(stored.as_ref(), Some(&original), "{kind}: intent pending");
+    assert_eq!(case.open_intents().await, 1);
+    assert!(
+        case.spool
+            .select_exact(case.stage.record.clone())
+            .await
+            .unwrap()
+            .is_none(),
+        "{kind}: the settled finish is retired exactly"
+    );
+    let view = case.f.storage.read(caller()).await.unwrap();
+    assert!(
+        matches!(view.get(EntityKind::Task, &task).await.unwrap().unwrap().entity,
+            Entity::Task(row) if row.attempts == advanced),
+        "{kind}: the advance persists"
+    );
+    drop(view);
+    assert!(matches!(
+        runtime.admit_claim().await.unwrap(),
+        Err(Blocked::Recovery)
+    ));
+    let report = runtime.shutdown().await;
+    assert_counts(kind, &report.finish, 0, 0, 1);
+    assert_eq!(case.open_intents().await, 1);
+    assert!(case.probe.cleanups().is_empty());
+    assert_eq!(case.submits(), 1);
+    case.close().await;
+}
+
+per_store!(
+    an_attempt_advanced_at_the_held_acknowledgement_is_refused_with_no_workspace_call,
+    stale_attempt_at_the_held_acknowledgement
+);
+
+/// What changes between the live removal and its completion write.
+#[derive(Clone, Copy, Debug)]
+enum Intervening {
+    /// The task leaves `Done`.
+    TaskStatus,
+    /// Another writer completes the same removal intent.
+    IntentFinished,
+}
+
+/// Runs the real checked removal, then commits one intervening change, so the
+/// completion write that follows meets state it did not authorize.
+struct Intervene {
+    inner: Arc<dyn TaskWorkspaceManager>,
+    storage: Arc<dyn Storage>,
+    change: Intervening,
+    ran: AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl TaskWorkspaceManager for Intervene {
+    async fn prepare_for_task(
+        &self,
+        _: &Task,
+        _: &Agent,
+        _: &OrchestratorConfig,
+    ) -> orch_core::Result<LocalWorkspace> {
+        panic!("a live completion only removes")
+    }
+
+    async fn changed_files_for_task(&self, _: &str, _: &str) -> orch_core::Result<Vec<String>> {
+        panic!("a live completion only removes")
+    }
+
+    async fn merge_back_for_task(&self, _: &str, _: &str) -> orch_core::Result<MergeResult> {
+        panic!("a live completion only removes")
+    }
+
+    async fn cleanup_for_task(&self, task: &str, branch: Option<&str>) -> orch_core::Result<()> {
+        self.inner.cleanup_for_task(task, branch).await?;
+        if self.ran.swap(true, Ordering::SeqCst) {
+            return Ok(());
+        }
+        let (task, change) = (task.to_owned(), self.change);
+        self.storage
+            .transaction(caller(), Lane::Entities, move |unit| {
+                match change {
+                    Intervening::TaskStatus => {
+                        let Record {
+                            entity: Entity::Task(mut row),
+                            revision,
+                            ..
+                        } = unit.get(EntityKind::Task, &task)?.unwrap()
+                        else {
+                            unreachable!()
+                        };
+                        assert_eq!(row.status, TaskStatus::Done);
+                        row.status = TaskStatus::Review;
+                        unit.update(Entity::Task(row), revision)?;
+                    }
+                    Intervening::IntentFinished => {
+                        let removal = unit
+                            .list_pending_intents(0, 16)?
+                            .into_iter()
+                            .find(is_removal)
+                            .expect("the removal intent is open");
+                        unit.finish_intent(removal.id, 7_001)?;
+                    }
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|_| orch_core::Error::other("synthetic intervening change failed"))
+    }
+}
+
+/// A genuinely authorized live completion removes the workspace, then meets a
+/// real intervening change on its completion write: the write is fenced, the
+/// original ticket stays registered and claims stay closed.
+async fn stale_state_at_the_authorized_completion(kind: &str, change: Intervening) {
+    use crate::orchestrator::lifecycle_v2::completion::Effects;
+
+    let mut case = Case::new(kind, Damage::WellFormed).await;
+    let intervene = Arc::new(Intervene {
+        inner: case.probe.clone(),
+        storage: case.f.storage.clone(),
+        change,
+        ran: AtomicBool::new(false),
+    });
+    case.deps.as_mut().unwrap().workspace = intervene.clone();
+    let runtime = case.runtime(case.spool.clone());
+    let run = case.stage.record.run.clone();
+    let out = {
+        let _gate = runtime.serial.lock().await;
+        settle_completed(
+            &runtime.deps,
+            &runtime.finish,
+            &runtime.continuations.disposals,
+            case.stage.lease.clone(),
+            Ok(Effects {
+                branch: case.stage.branch.clone(),
+                approved: true,
+                remove: true,
+            }),
+            case.stage.record.clone(),
+            Collector::default(),
+        )
+        .await
+    };
+    let label = format!("{kind} {change:?}");
+    assert!(
+        matches!(&out, Err(Error::Completion {
+            primary,
+            finish: Disposition::Committed,
+            cleanup: None,
+        }) if matches!(**primary, Error::Store(StoreError::StaleEpoch))),
+        "{label}: {out:?}"
+    );
+    assert!(
+        intervene.ran.load(Ordering::SeqCst),
+        "{label}: the change ran"
+    );
+    let original = runtime
+        .finish
+        .workspace_intent(&run)
+        .await
+        .expect("the owner keeps the run's intent");
+    assert!(original.done_at.is_none());
+    assert!(
+        runtime
+            .continuations
+            .disposals
+            .holds(&case.stage.lease, &original),
+        "{label}: the original ticket stays registered"
+    );
+    assert!(matches!(
+        runtime.admit_claim().await.unwrap(),
+        Err(Blocked::Recovery)
+    ));
+    assert_eq!(
+        case.probe.cleanups().len(),
+        1,
+        "{label}: one effect, no repeat"
+    );
+    assert!(!case.stage.path.exists(), "{label}: the effect ran");
+    assert_eq!(
+        case.submits(),
+        2,
+        "{label}: the finish and the fenced write"
+    );
+    let view = case.f.storage.read(caller()).await.unwrap();
+    let stored = view.read_intent(original.id).await.unwrap().unwrap();
+    let row = view
+        .get(EntityKind::Task, &case.stage.record.task)
+        .await
+        .unwrap()
+        .unwrap();
+    drop(view);
+    match change {
+        Intervening::TaskStatus => {
+            assert_eq!(stored, original, "{label}: the intent is not retired");
+            assert!(matches!(row.entity, Entity::Task(task) if task.status == TaskStatus::Review));
+        }
+        Intervening::IntentFinished => {
+            let mut expected = original.clone();
+            expected.done_at = Some(7_001);
+            assert_eq!(stored, expected, "{label}: only the other writer's change");
+            assert!(matches!(row.entity, Entity::Task(task) if task.status == TaskStatus::Done));
+        }
+    }
+    // Explicit resolution after the state is restored retires the intent once.
+    if matches!(change, Intervening::TaskStatus) {
+        let task_id = case.stage.record.task.clone();
+        case.f
+            .storage
+            .transaction(caller(), Lane::Entities, move |unit| {
+                let Record {
+                    entity: Entity::Task(mut row),
+                    revision,
+                    ..
+                } = unit.get(EntityKind::Task, &task_id)?.unwrap()
+                else {
+                    unreachable!()
+                };
+                row.status = TaskStatus::Done;
+                unit.update(Entity::Task(row), revision)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+    runtime
+        .resolve_disposal(&run, original.id)
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert!(!runtime.continuations.disposals.pending(), "{label}");
+    assert!(runtime.finish.workspace_intent(&run).await.is_none());
+    let view = case.f.storage.read(caller()).await.unwrap();
+    assert!(
+        view.read_intent(original.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .done_at
+            .is_some(),
+        "{label}: retired by the explicit resolution"
+    );
+    runtime.shutdown().await;
+    case.close().await;
+}
+
+async fn stale_task_status_at_the_authorized_completion(kind: &str) {
+    stale_state_at_the_authorized_completion(kind, Intervening::TaskStatus).await;
+}
+
+async fn stale_intent_at_the_authorized_completion(kind: &str) {
+    stale_state_at_the_authorized_completion(kind, Intervening::IntentFinished).await;
+}
+
+per_store!(
+    a_task_that_leaves_done_before_the_authorized_completion_keeps_the_original_ticket,
+    stale_task_status_at_the_authorized_completion
+);
+per_store!(
+    an_intent_completed_elsewhere_before_the_authorized_completion_keeps_the_original_ticket,
+    stale_intent_at_the_authorized_completion
+);
