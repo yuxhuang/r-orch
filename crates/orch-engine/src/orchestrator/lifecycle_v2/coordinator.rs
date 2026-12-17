@@ -1133,7 +1133,7 @@ impl Runtime {
         workers.report.restart_remaining =
             self.continuations.restart_remaining.load(Ordering::Acquire);
         workers.report.pending_disposals = self.continuations.disposals.len();
-        workers.report.finish = self.finish.report().await;
+        workers.report.finish = self.finish.joined_report().await;
         workers.report.clone()
     }
     pub(super) async fn take_results(&self) -> Vec<Completion> {
@@ -1291,7 +1291,7 @@ pub(super) async fn task_blocker(
 }
 async fn replay(finish: &Arc<Owner>) -> Result<FinishReport> {
     loop {
-        let report = finish
+        let recovered = finish
             .recover_with(|owner| async move {
                 // A replayed finish has no independent evidence of the branch its
                 // attempt used: the task proof is mutable and nothing else binds a
@@ -1304,15 +1304,20 @@ async fn replay(finish: &Arc<Owner>) -> Result<FinishReport> {
                 }
                 Handoff { refused }
             })
-            .await
-            .map_err(|failure| Error::Finish {
-                failure,
-                primary: None,
-            })?;
-        if report.historical_removals != 0 || report.inventory_incomplete {
-            // Counts are in the report; no identity or path is logged (#834).
-            tracing::warn!("pending workspace removals need resolution");
-        }
+            .await;
+        let report = match recovered {
+            Ok(report) => report,
+            Err(failure) => {
+                // A failed inventory keeps the count it reached: say so before the
+                // failure is returned and the pass is lost.
+                note_unowned(&finish.report().await);
+                return Err(Error::Finish {
+                    failure,
+                    primary: None,
+                });
+            }
+        };
+        note_unowned(&report);
         if report.claims_allowed() || report.recovery_required || report.failed {
             return Ok(report);
         }
@@ -1320,6 +1325,22 @@ async fn replay(finish: &Arc<Owner>) -> Result<FinishReport> {
             return Ok(report);
         }
         tokio::task::yield_now().await;
+    }
+}
+/// Fixed text and counts only, never an identity, payload, path or error text
+/// (#834). A failed inventory is reported too: a bound startup that fails on it
+/// returns before it can yield a runtime, so this is where its counts survive.
+fn note_unowned(report: &FinishReport) {
+    if report.unowned_removals != 0 || report.inventory_incomplete {
+        tracing::warn!(
+            unowned_removals = report.unowned_removals,
+            inventory_incomplete = report.inventory_incomplete,
+            held_acknowledgements = report.held_acknowledgements,
+            awaiting_handoff = report.awaiting_handoff,
+            refused_replays = report.refused_replays,
+            claims_allowed = report.claims_allowed(),
+            "pending workspace removals need resolution"
+        );
     }
 }
 fn request_hash(request: &Dispatch) -> Result<String> {

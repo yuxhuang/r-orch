@@ -2,7 +2,8 @@
 //! faults, a detached handoff stays visible, and a replayed removal is refused
 //! because nothing independent binds a branch to the finished attempt (#834).
 //! Counts come from the tickets, so a failed pass can neither erase nor hide one.
-//! A fresh Owner counts the store's pending removals no ticket accounts for.
+//! The Owner counts the store's pending removals no ticket accounts for, whether
+//! an earlier process left them or this process's own exhaustion writer did.
 //! Both genuine stores, one real checked workspace per finish.
 use super::replay::{R2_OUTER, store_retirement_start};
 use super::*;
@@ -872,7 +873,7 @@ fn each_unresolved_custody_count_closes_claims_on_its_own() {
         ..clean.clone()
     };
     let historical = Report {
-        historical_removals: 1,
+        unowned_removals: 1,
         ..clean.clone()
     };
     let incomplete = Report {
@@ -897,6 +898,9 @@ struct Pages {
     widest: AtomicUsize,
     /// Fail the call with this number, counted from one; zero fails none.
     fail_at: AtomicUsize,
+    /// Serve the first page again whatever the cursor says: a store whose pages
+    /// do not advance. Calls beyond the sixth fail so a missing check ends.
+    stuck: AtomicBool,
 }
 
 struct PagedStorage {
@@ -953,11 +957,18 @@ impl orch_core::store::intents::IntentRead for PagedView {
     ) -> orch_core::store::Result<Vec<Intent>> {
         let call = self.pages.calls.fetch_add(1, Ordering::SeqCst) + 1;
         self.pages.widest.fetch_max(limit, Ordering::SeqCst);
-        if call == self.pages.fail_at.load(Ordering::SeqCst) {
+        if call == self.pages.fail_at.load(Ordering::SeqCst)
+            || (self.pages.stuck.load(Ordering::SeqCst) && call > 6)
+        {
             return Err(StoreError::Backend(orch_core::Error::other(
                 "synthetic page refusal",
             )));
         }
+        let after = if self.pages.stuck.load(Ordering::SeqCst) {
+            0
+        } else {
+            after
+        };
         self.inner.read_pending_intents(after, limit).await
     }
 }
@@ -1133,7 +1144,7 @@ async fn fresh_owner_after_a_retired_finish(kind: &str) {
     let report = first.recover_startup().await.expect("first process");
     assert_counts(kind, &report.finish, 0, 0, 1);
     assert_eq!(
-        report.finish.historical_removals, 0,
+        report.finish.unowned_removals, 0,
         "{kind}: a ticket is not history"
     );
     let intent = case.intent(&first, &run).await;
@@ -1155,7 +1166,7 @@ async fn fresh_owner_after_a_retired_finish(kind: &str) {
         .await
         .expect("a fresh owner recovers");
     let finish = &report.finish;
-    assert_eq!(finish.historical_removals, 1, "{kind}: the row is reported");
+    assert_eq!(finish.unowned_removals, 1, "{kind}: the row is reported");
     assert!(!finish.inventory_incomplete);
     assert_eq!(
         (
@@ -1182,51 +1193,574 @@ async fn fresh_owner_after_a_retired_finish(kind: &str) {
     assert!(case.probe.cleanups().is_empty());
     assert!(case.stage.path.is_dir());
     let report = fresh.shutdown().await;
-    assert_eq!(report.finish.historical_removals, 1);
+    assert_eq!(report.finish.unowned_removals, 1);
     assert!(!report.finish.claims_allowed());
     case.close().await;
 }
 
-/// With nothing pending the inventory is empty and claims are not held back by
-/// it. A removal row written afterwards, as the process's own exhaustion writer
-/// does, belongs to this Owner's process; a restarted Owner finds it historical.
-async fn clean_startup_has_no_historical_removals(kind: &str) {
-    let mut case = Case::new(kind, Damage::WellFormed).await;
-    let runtime = case.runtime(case.spool.clone());
-    let report = runtime.recover_startup().await.expect("clean startup");
-    assert_eq!(report.finish.historical_removals, 0);
-    assert!(!report.finish.inventory_incomplete);
-    assert!(!report.finish.recovery_required);
-    assert!(report.finish.claims_allowed(), "{kind}: claims stay open");
-    assert!(pending(case.f.storage.as_ref()).await.is_empty());
+/// A project exhaustion: one root task with a `Retrying` budget spent, exactly as
+/// the local and the outbound claim paths find it, and any tasks that wait on it.
+/// Returns the root's row.
+async fn exhausted_root(storage: &dyn Storage, id: &str, dependents: &[&str]) -> Record {
+    let (id, dependents) = (
+        id.to_owned(),
+        dependents
+            .iter()
+            .map(|d| (*d).to_owned())
+            .collect::<Vec<_>>(),
+    );
+    storage
+        .transaction(caller(), Lane::Entities, move |unit| {
+            let mut root = orch_core::test_support::make_task();
+            root.id = id.clone();
+            root.status = TaskStatus::Retrying;
+            root.assignee = None;
+            root.attempts = 3;
+            root.max_attempts = 3;
+            let row = unit.create(Entity::Task(Box::new(root.clone())))?;
+            for dependent in dependents {
+                let mut task = root.clone();
+                task.id = dependent;
+                task.status = TaskStatus::Todo;
+                task.attempts = 0;
+                task.depends_on = vec![id.clone()];
+                unit.create(Entity::Task(Box::new(task)))?;
+            }
+            Ok(row)
+        })
+        .await
+        .unwrap()
+}
 
-    let own = case
-        .f
-        .storage
+async fn seed_idle_agent(storage: &dyn Storage) {
+    storage
         .transaction(caller(), Lane::Entities, |unit| {
-            unit.add_intent(
-                &IntentPayload::WorkspaceRemove {
-                    task: "tsk_exhausted".into(),
-                },
-                2_000,
-            )
+            let mut agent = orch_core::test_support::make_agent();
+            agent.id = "agent".into();
+            agent.adapter = "shell".into();
+            agent.status = orch_domain::AgentStatus::Idle;
+            agent.current_task = None;
+            unit.create(Entity::Agent(Box::new(agent)))?;
+            Ok(())
         })
         .await
         .unwrap();
-    let report = runtime.recover_startup().await.expect("same process");
-    assert_eq!(report.finish.historical_removals, 0, "{kind}: its own row");
+}
+
+/// A runtime with no staged finish, no lease and an empty spool: the clean
+/// startup of a project whose later work is its own.
+struct Bare {
+    f: Fixture,
+    _root: BoundFixture,
+    deps: Dependencies,
+    runtime: Runtime,
+    spool: Arc<dyn FinishSpool>,
+}
+
+impl Bare {
+    async fn new(kind: &str) -> Self {
+        let root = BoundFixture::new();
+        root.init_git();
+        let f = Fixture::new(kind).await;
+        let deps = elapsed_stop::dependencies_for(&f, root.root.path()).await;
+        let spool = disposal_test_spool(&f).await;
+        let runtime =
+            Runtime::new(deps.rebound(f.storage.clone()), spool.clone(), "p-1".into()).unwrap();
+        Self {
+            f,
+            _root: root,
+            deps,
+            runtime,
+            spool,
+        }
+    }
+
+    /// A second runtime over the same store: a restart's fresh Owner.
+    fn restarted(&self) -> Runtime {
+        Runtime::new(
+            self.deps.rebound(self.f.storage.clone()),
+            self.spool.clone(),
+            "p-2".into(),
+        )
+        .unwrap()
+    }
+
+    async fn close(self) {
+        if let Some(sqlite) = &self.f.sqlite {
+            sqlite.close().await.unwrap();
+        }
+    }
+}
+
+/// With nothing pending the inventory is empty and claims are not held back by
+/// it. Then the real local exhaustion writer commits a pending removal and hands
+/// back events, not a ticket: the next admission of the same process counts it
+/// with no restart in between and later claims are refused, and so do the joined
+/// reports of a drain and of a shutdown for rows written after that admission.
+/// Counting writes nothing, and a restarted Owner agrees.
+async fn clean_startup_then_real_exhaustion_is_counted_in_process(kind: &str) {
+    let bare = Bare::new(kind).await;
+    let runtime = &bare.runtime;
+    let storage = bare.f.storage.as_ref();
+    seed_idle_agent(storage).await;
+
+    let report = runtime.recover_startup().await.expect("clean startup");
+    assert_eq!(report.finish.unowned_removals, 0);
+    assert!(!report.finish.inventory_incomplete && !report.finish.recovery_required);
+    assert!(report.finish.claims_allowed(), "{kind}: claims stay open");
+    assert!(pending(storage).await.is_empty());
+    drop(
+        runtime
+            .admit_claim()
+            .await
+            .unwrap()
+            .expect("a clean startup admits a claim"),
+    );
+
+    exhausted_root(storage, "tsk_exhausted", &[]).await;
+    let result = runtime
+        .dispatch(Dispatch {
+            task: "tsk_exhausted".into(),
+            agent: "agent".into(),
+            key: "synthetic-exhaustion-own".into(),
+            explicit: false,
+        })
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert!(
+        matches!(result.as_ref(), Ok(Outcome::Exhausted(1))),
+        "{kind}: {result:?}"
+    );
+    let rows = pending(storage).await;
+    assert_eq!(rows.len(), 1, "{kind}: the writer left one pending removal");
+    assert!(matches!(
+        &rows[0].payload,
+        IntentPayload::WorkspaceRemove { task } if task == "tsk_exhausted"
+    ));
+    assert_eq!(
+        runtime.continuations.disposals.len(),
+        0,
+        "{kind}: the writer registered no disposal"
+    );
+
+    // The next admission counts it: no restart, and claims are refused.
+    assert!(matches!(
+        runtime.admit_claim().await.unwrap(),
+        Err(Blocked::Recovery)
+    ));
+    let live = runtime.finish.report().await;
+    assert_eq!(live.unowned_removals, 1, "{kind}: counted once");
+    assert!(live.recovery_required && !live.claims_allowed());
+    storage
+        .transaction(caller(), Lane::Entities, |unit| {
+            let mut task = orch_core::test_support::make_task();
+            task.id = "tsk_next".into();
+            task.status = TaskStatus::Todo;
+            task.assignee = None;
+            task.attempts = 0;
+            unit.create(Entity::Task(Box::new(task)))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let next = runtime
+        .dispatch(Dispatch {
+            task: "tsk_next".into(),
+            agent: "agent".into(),
+            key: "synthetic-after-exhaustion".into(),
+            explicit: false,
+        })
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert!(
+        matches!(next.as_ref(), Ok(Outcome::Blocked(Blocked::Recovery))),
+        "{kind}: {next:?}"
+    );
+    let view = storage.read(caller()).await.unwrap();
+    assert!(
+        view.read_leases().await.unwrap().is_empty(),
+        "{kind}: no claim"
+    );
+    drop(view);
+
+    // A removal written after the last admission is in the next joined report,
+    // and one written after that is in the shutdown's: neither needs an admission.
+    let writer = |id: &'static str| async move {
+        let row = exhausted_root(storage, id, &[]).await;
+        crate::orchestrator::lifecycle_v2::permanent_failure::exhausted(
+            runtime.deps.storage.as_ref(),
+            runtime.deps.caller.clone(),
+            row,
+            "retry budget exhausted".into(),
+            runtime.deps.clock.now_ms(),
+        )
+        .await
+        .unwrap();
+    };
+    writer("tsk_second").await;
+    let joined = runtime.drain().await;
+    assert_eq!(joined.failed, 0);
+    assert_eq!(joined.finish.unowned_removals, 2, "{kind}: joined");
+    assert!(!joined.finish.inventory_incomplete && !joined.finish.claims_allowed());
+    assert_eq!(joined.pending_disposals, 0);
+    writer("tsk_late").await;
+    let report = runtime.shutdown().await;
+    assert_eq!(report.finish.unowned_removals, 3, "{kind}: shutdown");
+    assert!(!report.finish.claims_allowed());
+    // The Owner's own shutdown re-reads the inventory too, rather than relying
+    // on the drain the runtime ran just before it.
+    writer("tsk_owner").await;
+    let owned = runtime.finish.shutdown().await.expect("owner shutdown");
+    assert_eq!(owned.unowned_removals, 4, "{kind}: owner shutdown");
+    // Counting changed nothing, and a restarted Owner reaches the same count.
+    let all = pending(storage).await;
+    assert_eq!(all.len(), 4);
+    assert_eq!(all[0], rows[0], "{kind}: the first row is untouched");
+    let restarted = bare.restarted();
+    let report = restarted.recover_startup().await.expect("restart");
+    assert_eq!(
+        report.finish.unowned_removals, 4,
+        "{kind}: same after restart"
+    );
+    restarted.shutdown().await;
+    bare.close().await;
+}
+
+/// The outbound claim path hands its exhausted row to the same writer with the
+/// same arguments (`outbound.rs`), so what it leaves is the same pending removal
+/// with no ticket. A cascade of one root and two dependents counts three rows,
+/// once each, and so does an unowned twin of the tracked ticket's payload, beside
+/// a genuine tracked replay ticket that must not count twice.
+async fn outbound_style_exhaustion_beside_a_tracked_ticket_is_counted_once(kind: &str) {
+    let mut case = Case::new(kind, Damage::WellFormed).await;
+    case.spool.persist(case.stage.record.clone()).await.unwrap();
+    let run = case.stage.record.run.clone();
+    let runtime = case.runtime(case.spool.clone());
+    let report = runtime.recover_startup().await.expect("first pass");
+    assert_counts(kind, &report.finish, 0, 0, 1);
+    assert_eq!(
+        report.finish.unowned_removals, 0,
+        "{kind}: a ticket is owned"
+    );
+    let ticket = case.intent(&runtime, &run).await;
+
+    let root = exhausted_root(
+        case.f.storage.as_ref(),
+        "tsk_outbound",
+        &["tsk_dep1", "tsk_dep2"],
+    )
+    .await;
+    let events = crate::orchestrator::lifecycle_v2::permanent_failure::exhausted(
+        runtime.deps.storage.as_ref(),
+        runtime.deps.caller.clone(),
+        root,
+        "retry budget exhausted".into(),
+        runtime.deps.clock.now_ms(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(
+                event,
+                orch_domain::OrchestratorEvent::TaskStatusChanged { .. }
+            ))
+            .count(),
+        3,
+        "{kind}: the writer failed the root and both dependents"
+    );
+    // A second, unowned row with the very payload of the tracked ticket: custody
+    // is the exact intent id with its payload, not the payload alone.
+    let twin = {
+        let payload = ticket.payload.clone();
+        case.f
+            .storage
+            .transaction(caller(), Lane::Entities, move |unit| {
+                unit.add_intent(&payload, 2_000)
+            })
+            .await
+            .unwrap()
+    };
+    assert_ne!(twin.id, ticket.id);
+    assert_eq!(twin.payload, ticket.payload);
+    let rows = pending(case.f.storage.as_ref()).await;
+    assert_eq!(rows.iter().filter(|row| is_removal(row)).count(), 5);
+    assert!(rows.contains(&ticket) && rows.contains(&twin));
+
+    let joined = runtime.drain().await;
+    assert_eq!(joined.finish.unowned_removals, 4, "{kind}: joined");
+    assert_counts(kind, &joined.finish, 0, 0, 1);
+    assert!(matches!(
+        runtime.admit_claim().await.unwrap(),
+        Err(Blocked::Recovery)
+    ));
+    let live = runtime.finish.report().await;
+    assert_eq!(live.unowned_removals, 4, "{kind}: each unowned row once");
+    assert_eq!(
+        live.unowned_removals + live.refused_replays,
+        rows.len(),
+        "{kind}: every pending removal is counted once"
+    );
+    let report = runtime.shutdown().await;
+    assert_eq!(report.finish.unowned_removals, 4);
+    assert_counts(kind, &report.finish, 0, 0, 1);
+    assert_eq!(pending(case.f.storage.as_ref()).await, rows);
+    assert!(case.probe.cleanups().is_empty());
+    assert!(case.stage.path.is_dir());
+    case.close().await;
+}
+
+/// Reads the Owner's joined report from inside the real cleanup call of a live
+/// completion, where the removal is open and its ticket is registered.
+struct Watch {
+    inner: Arc<dyn TaskWorkspaceManager>,
+    owner: std::sync::OnceLock<Arc<crate::orchestrator::lifecycle_v2::finish::owner::Owner>>,
+    storage: Arc<dyn Storage>,
+    seen: std::sync::Mutex<Vec<(usize, usize)>>,
+}
+
+#[async_trait::async_trait]
+impl TaskWorkspaceManager for Watch {
+    async fn prepare_for_task(
+        &self,
+        _: &Task,
+        _: &Agent,
+        _: &OrchestratorConfig,
+    ) -> orch_core::Result<LocalWorkspace> {
+        panic!("a live completion only removes")
+    }
+
+    async fn changed_files_for_task(&self, _: &str, _: &str) -> orch_core::Result<Vec<String>> {
+        panic!("a live completion only removes")
+    }
+
+    async fn merge_back_for_task(&self, _: &str, _: &str) -> orch_core::Result<MergeResult> {
+        panic!("a live completion only removes")
+    }
+
+    async fn cleanup_for_task(&self, task: &str, branch: Option<&str>) -> orch_core::Result<()> {
+        let report = self.owner.get().expect("owner").joined_report().await;
+        let open = pending(self.storage.as_ref()).await.len();
+        self.seen
+            .lock()
+            .unwrap()
+            .push((report.unowned_removals, open));
+        self.inner.cleanup_for_task(task, branch).await
+    }
+}
+
+/// Tracked live work is deducted by its exact ticket while its disposal is in
+/// flight, and leaves no debt once the disposal completes.
+async fn live_work_is_deducted_in_flight_and_leaves_no_debt(kind: &str) {
+    use crate::orchestrator::lifecycle_v2::completion::Effects;
+
+    let mut case = Case::new(kind, Damage::WellFormed).await;
+    let watch = Arc::new(Watch {
+        inner: case.probe.clone(),
+        owner: Default::default(),
+        storage: case.f.storage.clone(),
+        seen: Default::default(),
+    });
+    case.deps.as_mut().unwrap().workspace = watch.clone();
+    let runtime = case.runtime(case.spool.clone());
+    assert!(watch.owner.set(runtime.finish.clone()).is_ok());
+    runtime.recover_startup().await.expect("startup");
+    let run = case.stage.record.run.clone();
+    let out = {
+        let _gate = runtime.serial.lock().await;
+        settle_completed(
+            &runtime.deps,
+            &runtime.finish,
+            &runtime.continuations.disposals,
+            case.stage.lease.clone(),
+            Ok(Effects {
+                branch: case.stage.branch.clone(),
+                approved: true,
+                remove: true,
+            }),
+            case.stage.record.clone(),
+            Collector::default(),
+        )
+        .await
+    };
+    assert!(
+        matches!(out, Ok(Outcome::Finished(Disposition::Committed))),
+        "{kind}: {out:?}"
+    );
+    assert_eq!(
+        *watch.seen.lock().unwrap(),
+        vec![(0, 1)],
+        "{kind}: one open removal, owned by the live ticket, counted as none"
+    );
+    assert!(runtime.finish.workspace_intent(&run).await.is_none());
+    assert!(pending(case.f.storage.as_ref()).await.is_empty());
+    // Nothing is left to count, and the next admission is not held back by it.
+    let report = runtime.recover_startup().await.expect("after completion");
+    assert_eq!(report.restart_remaining, 0);
+    assert_eq!(report.finish.unowned_removals, 0, "{kind}: no false debt");
     assert!(report.finish.claims_allowed());
+    drop(
+        runtime
+            .admit_claim()
+            .await
+            .unwrap()
+            .expect("a completed live disposal leaves no debt"),
+    );
+    let report = runtime.shutdown().await;
+    assert_eq!(report.finish.unowned_removals, 0);
+    assert_eq!(case.probe.cleanups().len(), 1);
+    case.close().await;
+}
+
+/// Collects the fields of every warning as `name=value` text, with no formatter
+/// in between to hide what the log would actually contain.
+struct Warnings(Arc<std::sync::Mutex<Vec<String>>>);
+
+impl tracing::Subscriber for Warnings {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Fields(String);
+        impl tracing::field::Visit for Fields {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0.push_str(&format!("{}={value:?} ", field.name()));
+            }
+        }
+        let mut fields = Fields(String::new());
+        event.record(&mut fields);
+        self.0.lock().unwrap().push(fields.0);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// A bound startup whose inventory fails on a later page returns before it can
+/// yield a runtime, and its Owner goes with it. The counts the inventory reached
+/// are surfaced first, as one fixed warning carrying only counts and flags,
+/// while the error the constructor returns stays the generic storage failure.
+/// Run through the real bound constructor on each store.
+async fn failed_bound_startup_surfaces_redacted_counts(kind: &str) {
+    use crate::container::restart_authority::Authority;
+
+    let root = BoundFixture::new();
+    root.init_git();
+    let f = Fixture::new(kind).await;
+    let held = steady_authority(&f, kind).await;
+    let (authority, storage) = (held.authority.clone(), held.storage.clone());
+    let backlog = INVENTORY_PAGE + 3;
+    storage
+        .transaction(caller(), Lane::Entities, move |unit| {
+            for n in 0..backlog {
+                unit.add_intent(
+                    &IntentPayload::WorkspaceRemove {
+                        task: format!("tsk_secret{n}"),
+                    },
+                    1_000,
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let pages = Arc::new(Pages::default());
+    let probe = Arc::new(BoundProbe::default());
+    let construct = async |authority: Arc<Authority>| {
+        let pages = pages.clone();
+        *probe.install.lock().unwrap() = Some(Box::new(move |deps, spool| {
+            deps.storage = Arc::new(PagedStorage {
+                inner: deps.storage.clone(),
+                pages: pages.clone(),
+            });
+            spool
+        }));
+        let deps = elapsed_stop::dependencies_for(&f, root.root.path()).await;
+        let spool = disposal_test_spool(&f).await;
+        BOUND_TEST
+            .scope(probe.clone(), Runtime::new_bound(deps, spool, authority))
+            .await
+    };
+
+    // The second page fails: the first page's count is a lower bound.
+    pages.fail_at.store(2, Ordering::SeqCst);
+    let warnings = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let failure = {
+        let _logs = tracing::subscriber::set_default(Warnings(warnings.clone()));
+        construct(authority.clone())
+            .await
+            .err()
+            .expect("startup fails with the inventory")
+    };
+    assert_eq!(
+        failure.to_string(),
+        "finish failed: Storage; primary: None",
+        "{kind}: the failure class stays the generic storage one"
+    );
+    let logged = warnings.lock().unwrap().clone();
+    assert_eq!(logged.len(), 1, "{kind}: one warning: {logged:?}");
+    let text = &logged[0];
+    for fixed in [
+        "message=pending workspace removals need resolution ",
+        &format!("unowned_removals={INVENTORY_PAGE} "),
+        "inventory_incomplete=true ",
+        "held_acknowledgements=0 ",
+        "awaiting_handoff=0 ",
+        "refused_replays=0 ",
+        "claims_allowed=false ",
+    ] {
+        assert!(
+            text.contains(fixed),
+            "{kind}: {fixed:?} missing from {text:?}"
+        );
+    }
+    // Counts and flags only: no identity, payload, path or error detail.
+    for leaked in [
+        "tsk_secret",
+        "WorkspaceRemove",
+        "synthetic page refusal",
+        "run_",
+        "/",
+    ] {
+        assert!(
+            !text.contains(leaked),
+            "{kind}: {leaked:?} leaked into {text:?}"
+        );
+    }
+    assert_eq!(
+        pages.calls.load(Ordering::SeqCst),
+        2,
+        "{kind}: stopped at the failure"
+    );
+
+    // Exact retry: the same constructor reads every row once and counts them all.
+    pages.fail_at.store(0, Ordering::SeqCst);
+    pages.calls.store(0, Ordering::SeqCst);
+    let runtime = construct(authority.clone()).await.expect("retry");
+    let report = runtime.finish.report().await;
+    assert_eq!(report.unowned_removals, backlog, "{kind}: exact retry");
+    assert!(!report.inventory_incomplete && !report.claims_allowed());
+    assert!(matches!(
+        runtime.admit_claim().await.unwrap(),
+        Err(Blocked::Recovery)
+    ));
     runtime.shutdown().await;
     drop(runtime);
-
-    let writes: Arc<dyn Storage> = case.writes.clone();
-    let restarted = case.restarted(writes, case.spool.clone());
-    let report = restarted.recover_startup().await.expect("restart");
-    assert_eq!(report.finish.historical_removals, 1, "{kind}: now older");
-    assert!(!report.finish.claims_allowed());
-    assert_eq!(pending(case.f.storage.as_ref()).await, vec![own]);
-    restarted.shutdown().await;
-    case.close().await;
+    if let Some(sqlite) = &f.sqlite {
+        sqlite.close().await.unwrap();
+    }
 }
 
 /// Two removals from an earlier process, a backlog of over two pages beside rows
@@ -1310,7 +1844,7 @@ async fn paged_inventory_counts_each_removal_once_through_failure_and_retry(kind
         .iter()
         .filter(|row| is_removal(row))
         .count();
-    assert_eq!(live.historical_removals, first_page, "{kind}: lower bound");
+    assert_eq!(live.unowned_removals, first_page, "{kind}: lower bound");
     assert!(live.inventory_incomplete && live.recovery_required);
     assert!(!live.claims_allowed());
     assert!(live.last_error.is_some());
@@ -1336,12 +1870,12 @@ async fn paged_inventory_counts_each_removal_once_through_failure_and_retry(kind
         before.len() + 1,
         "{kind}: only c's finish added a row"
     );
-    assert_eq!(report.finish.historical_removals, expected);
+    assert_eq!(report.finish.unowned_removals, expected);
     assert!(expected > 2 * INVENTORY_PAGE);
     assert!(!report.finish.inventory_incomplete);
     assert_counts(kind, &report.finish, 0, 0, 1);
     assert_eq!(
-        report.finish.historical_removals + report.finish.refused_replays,
+        report.finish.unowned_removals + report.finish.refused_replays,
         rows.iter().filter(|row| is_removal(row)).count(),
         "{kind}: every pending removal is counted once"
     );
@@ -1357,7 +1891,7 @@ async fn paged_inventory_counts_each_removal_once_through_failure_and_retry(kind
     pages.fail_at.store(1, Ordering::SeqCst);
     assert!(fresh.admit_claim().await.is_err());
     let live = fresh.finish.report().await;
-    assert_eq!(live.historical_removals, expected);
+    assert_eq!(live.unowned_removals, expected);
     assert!(live.inventory_incomplete && !live.claims_allowed());
     pages.fail_at.store(0, Ordering::SeqCst);
     assert!(matches!(
@@ -1365,7 +1899,7 @@ async fn paged_inventory_counts_each_removal_once_through_failure_and_retry(kind
         Err(Blocked::Recovery)
     ));
     let report = fresh.shutdown().await;
-    assert_eq!(report.finish.historical_removals, expected);
+    assert_eq!(report.finish.unowned_removals, expected);
     assert!(!report.finish.inventory_incomplete);
     assert_counts(kind, &report.finish, 0, 0, 1);
     assert_eq!(report.pending_disposals, 0);
@@ -1380,13 +1914,77 @@ async fn paged_inventory_counts_each_removal_once_through_failure_and_retry(kind
     case.close().await;
 }
 
+/// A page that does not advance never ends and would count its rows again: the
+/// inventory refuses it as incomplete, keeping the count of the first page only.
+async fn a_page_that_does_not_advance_is_incomplete_and_counts_each_row_once(kind: &str) {
+    let bare = Bare::new(kind).await;
+    let storage = bare.f.storage.as_ref();
+    storage
+        .transaction(caller(), Lane::Entities, move |unit| {
+            for n in 0..INVENTORY_PAGE + 3 {
+                unit.add_intent(
+                    &IntentPayload::WorkspaceRemove {
+                        task: format!("tsk_stuck{n}"),
+                    },
+                    1_000,
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let pages = Arc::new(Pages::default());
+    pages.stuck.store(true, Ordering::SeqCst);
+    let paged = Arc::new(PagedStorage {
+        inner: bare.f.storage.clone(),
+        pages: pages.clone(),
+    });
+    let runtime = Runtime::new(
+        bare.deps.rebound(paged),
+        bare.spool.clone(),
+        "p-stuck".into(),
+    )
+    .unwrap();
+    assert!(runtime.recover_startup().await.is_err(), "{kind}: refused");
+    let live = runtime.finish.report().await;
+    assert_eq!(
+        live.unowned_removals, INVENTORY_PAGE,
+        "{kind}: the first page counted once"
+    );
+    assert!(live.inventory_incomplete && !live.claims_allowed());
+    assert_eq!(
+        pages.calls.load(Ordering::SeqCst),
+        2,
+        "{kind}: stopped at once"
+    );
+    runtime.shutdown().await;
+    bare.close().await;
+}
+
+per_store!(
+    a_page_that_does_not_advance_is_incomplete_and_counts_each_row_once,
+    a_page_that_does_not_advance_is_incomplete_and_counts_each_row_once
+);
+
 per_store!(
     a_fresh_owner_reports_a_pending_removal_left_by_a_retired_finish_and_keeps_claims_closed,
     fresh_owner_after_a_retired_finish
 );
 per_store!(
-    a_clean_startup_has_no_historical_removals_and_admits_claims,
-    clean_startup_has_no_historical_removals
+    a_clean_startup_then_a_real_exhaustion_is_counted_in_process_and_refuses_claims,
+    clean_startup_then_real_exhaustion_is_counted_in_process
+);
+per_store!(
+    an_outbound_style_exhaustion_beside_a_tracked_ticket_is_counted_once,
+    outbound_style_exhaustion_beside_a_tracked_ticket_is_counted_once
+);
+per_store!(
+    live_work_is_deducted_in_flight_and_leaves_no_debt,
+    live_work_is_deducted_in_flight_and_leaves_no_debt
+);
+per_store!(
+    a_failed_bound_startup_surfaces_redacted_counts_and_keeps_the_storage_failure,
+    failed_bound_startup_surfaces_redacted_counts
 );
 per_store!(
     a_paged_inventory_counts_each_pending_removal_once_through_failure_and_retry,

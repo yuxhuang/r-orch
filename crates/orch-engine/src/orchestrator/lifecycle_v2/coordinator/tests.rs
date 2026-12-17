@@ -48,6 +48,75 @@ impl FinishSpool for ObservedFinishSpool {
     }
 }
 
+/// A restart authority over a store of the named kind with a steady elapsed
+/// reading, for a bound startup that must not depend on the host clock. The
+/// file kind gets its own native store under a held data directory, because the
+/// authority needs the concrete store. The concrete store types are named here,
+/// which `ENGINE_INFRA_SITES` allows, and nowhere in `disposal`.
+pub(in crate::orchestrator::lifecycle_v2) struct SteadyAuthority {
+    pub authority: Arc<crate::container::restart_authority::Authority>,
+    pub storage: Arc<dyn Storage>,
+    _hold: Option<(tempfile::TempDir, Arc<orch_infra::data_dir::DataDir>)>,
+}
+
+pub(in crate::orchestrator::lifecycle_v2) async fn steady_authority(
+    f: &Fixture,
+    kind: &str,
+) -> SteadyAuthority {
+    use crate::container::restart_authority::Authority;
+    use orch_core::clock::{ElapsedOrigin, ElapsedSample};
+
+    #[derive(Debug)]
+    struct Steady;
+    impl orch_infra::clock::ElapsedSource for Steady {
+        fn read(&mut self, session: &str) -> std::io::Result<ElapsedSample> {
+            Ok(ElapsedSample {
+                origin: ElapsedOrigin {
+                    boot_id: "00000000-0000-4000-8000-000000000001".into(),
+                    session: session.to_owned(),
+                },
+                millis: 1_000,
+            })
+        }
+    }
+
+    if kind == "sqlite" {
+        let sqlite = f.sqlite.as_ref().unwrap();
+        let authority =
+            Authority::begin_with_source(Arc::new(sqlite.clone()), caller(), Box::new(Steady))
+                .await
+                .unwrap();
+        return SteadyAuthority {
+            authority: Arc::new(authority),
+            storage: f.storage.clone(),
+            _hold: None,
+        };
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let data = Arc::new(
+        orch_infra::data_dir::DataDir::acquire(
+            &dir.path().join("data"),
+            &orch_infra::data_dir::Holder {
+                kind: orch_infra::data_dir::LockKind::Daemon,
+                pid: std::process::id(),
+                started_at: "synthetic".into(),
+                binary_version: "test".into(),
+                executable: "/synthetic".into(),
+            },
+        )
+        .unwrap(),
+    );
+    let file = Arc::new(orch_infra::storage::v2::FileStorage::native(&data).unwrap());
+    let authority = Authority::begin_file(file.clone(), caller(), Some(Box::new(Steady)))
+        .await
+        .unwrap();
+    SteadyAuthority {
+        authority: Arc::new(authority),
+        storage: file,
+        _hold: Some((dir, data)),
+    }
+}
+
 #[test]
 fn criterion_launch_custody_preserves_failure_type_without_overriding_fatal_primaries() {
     let record = LaunchRecord::new();
@@ -753,6 +822,19 @@ pub(in crate::orchestrator::lifecycle_v2) async fn native_owned_runtime() {
                 if criteria == 2 {
                     assert!(!working.join("criteria-marker").exists());
                 }
+                // The exhaustion writer's pending workspace removal has no ticket,
+                // so the next admission counts it and refuses every claim until it
+                // is resolved (#834). Resolve it here, as that work will, so the
+                // rest of the schedule runs.
+                f.storage
+                    .transaction(caller(), Lane::Entities, |u| {
+                        let open = u.list_pending_intents(0, 16)?;
+                        assert_eq!(open.len(), 1, "the exhaustion left one removal");
+                        u.finish_intent(open[0].id, 9_000)?;
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
                 f.storage
                     .transaction(caller(), Lane::Entities, |u| {
                         u.create(Entity::Config(orch_core::store::ConfigEntry {

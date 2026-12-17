@@ -53,10 +53,12 @@ pub(in crate::orchestrator::lifecycle_v2) struct Report {
     pub refused_replays: usize,
     /// Acknowledged replay tickets no completed handoff has judged yet.
     pub awaiting_handoff: usize,
-    /// Pending workspace removals in the store that no ticket of this Owner
-    /// accounts for and that are older than this Owner, as of the last completed
-    /// inventory (#834 resolves them). A failed inventory never lowers it.
-    pub historical_removals: usize,
+    /// Pending workspace removals in the project that no ticket of this Owner
+    /// accounts for, whatever their age, as of the last completed inventory
+    /// (#834 resolves them). Rows left by an earlier process and rows a writer
+    /// of this process committed without handing back custody (the prelaunch
+    /// exhaustion writers) count alike. A failed inventory never lowers it.
+    pub unowned_removals: usize,
     /// The last inventory of those removals did not finish, so none can be ruled out.
     pub inventory_incomplete: bool,
 }
@@ -68,7 +70,7 @@ impl Report {
             && self.held_acknowledgements == 0
             && self.awaiting_handoff == 0
             && self.refused_replays == 0
-            && self.historical_removals == 0
+            && self.unowned_removals == 0
             && !self.inventory_incomplete
             && !self.recovery_required
             && !self.failed
@@ -107,10 +109,11 @@ struct State {
     cursor: FinishTraversal,
     pass_blocked: bool,
     exhausted: BTreeSet<(String, String, u64)>,
-    /// The highest pending intent id the first complete inventory saw. Rows
-    /// after it were written while this Owner's process ran, by writers that
-    /// keep their own custody; rows up to it are older than this Owner.
-    inventory_baseline: Option<u64>,
+    /// A completed pass reached the end of the spool with nothing unexamined, so
+    /// every committed finish in it has its ticket. This process's own finishes
+    /// register theirs when they commit, so it stays true until a later
+    /// completed pass finds something unexamined.
+    examined: bool,
 }
 impl State {
     /// Counts derived from the tickets themselves, never carried across passes.
@@ -122,6 +125,29 @@ impl State {
             .values()
             .filter(|ticket| ticket.acknowledged_replay && !ticket.handed_off)
             .count();
+    }
+    /// Take one inventory result into the report. A completed one is exact; a
+    /// failed one is a lower bound that never lowers an earlier count and
+    /// leaves the inventory incomplete. Only the failure comes back.
+    fn absorb_inventory(
+        &mut self,
+        inventory: std::result::Result<usize, (usize, Failure)>,
+    ) -> Option<Failure> {
+        match inventory {
+            Ok(count) => {
+                self.report.unowned_removals = count;
+                self.report.inventory_incomplete = false;
+                if count != 0 {
+                    self.report.recovery_required = true;
+                }
+                None
+            }
+            Err((counted, failure)) => {
+                self.report.unowned_removals = self.report.unowned_removals.max(counted);
+                self.report.inventory_incomplete = true;
+                Some(failure)
+            }
+        }
     }
 }
 /// The exact rows committed by the finish that issued the removal intent.
@@ -779,12 +805,16 @@ impl Owner {
             // Only a traversal that reached its end with nothing unexamined has
             // given every committed finish its ticket, so only then can the
             // store's pending removals be reconciled with this Owner's tickets.
-            let inventory =
-                if matches!(result, Ok(true)) && owner.state.lock().await.report.unexamined == 0 {
-                    Some(owner.inventory_removals().await)
-                } else {
-                    None
-                };
+            // Every pass reads them again: a writer of this process that keeps no
+            // ticket (the prelaunch exhaustion writers) is seen by the next
+            // admission, with no restart in between.
+            let examined =
+                matches!(result, Ok(true)) && owner.state.lock().await.report.unexamined == 0;
+            let inventory = if examined {
+                Some(owner.inventory_removals().await)
+            } else {
+                None
+            };
             let answer = {
                 let mut state = owner.state.lock().await;
                 state.report.active -= 1;
@@ -797,24 +827,12 @@ impl Owner {
                         state.report.recovery_required = true;
                     }
                 }
+                if result.is_ok() {
+                    state.examined = examined;
+                }
                 let mut result = result.map(|_| ());
-                match inventory {
-                    Some(Ok((count, highest))) => {
-                        state.inventory_baseline.get_or_insert(highest);
-                        state.report.historical_removals = count;
-                        state.report.inventory_incomplete = false;
-                        if count != 0 {
-                            state.report.recovery_required = true;
-                        }
-                    }
-                    Some(Err((counted, failure))) => {
-                        // What was counted before the failure is a lower bound.
-                        state.report.historical_removals =
-                            state.report.historical_removals.max(counted);
-                        state.report.inventory_incomplete = true;
-                        result = result.and(Err(failure));
-                    }
-                    None => {}
+                if let Some(failure) = inventory.and_then(|read| state.absorb_inventory(read)) {
+                    result = result.and(Err(failure));
                 }
                 if let Err(error) = &result {
                     state.report.last_error = Some(*error);
@@ -829,28 +847,26 @@ impl Owner {
         receive.await.map_err(|_| Failure::Stopped)?
     }
     /// Pending workspace removals the store holds for this project that none of
-    /// this Owner's tickets accounts for and that are older than this Owner: a
-    /// finish that committed its removal intent and retired its spool record in
-    /// an earlier process leaves exactly that. Rows written after the first
-    /// complete inventory belong to this process, whose writers keep their own
-    /// custody. They are counted from bounded pages, each once, by exact intent
-    /// identity. A row is never turned into authority and nothing is written. On
-    /// failure the count so far comes back with the failure; on success, with the
-    /// highest pending id seen.
-    async fn inventory_removals(&self) -> std::result::Result<(usize, u64), (usize, Failure)> {
+    /// this Owner's tickets accounts for, whatever their age. A finish that
+    /// committed its removal intent and retired its spool record in an earlier
+    /// process leaves one; so does a writer of this process that returns its
+    /// events and keeps no ticket (`permanent_failure::exhausted`). A row is
+    /// deducted only by a ticket with its exact id and typed payload, so tracked
+    /// live work is not counted twice. Rows are read in bounded pages, each
+    /// counted once; a page that does not advance is a failure. A row is never
+    /// turned into authority and nothing is written. On failure the count so far
+    /// comes back with the failure.
+    async fn inventory_removals(&self) -> std::result::Result<usize, (usize, Failure)> {
         use orch_core::store::intents::IntentPayload;
 
-        let (known, baseline): (Vec<_>, _) = {
-            let state = self.state.lock().await;
-            (
-                state
-                    .workspace_intents
-                    .values()
-                    .map(|ticket| ticket.intent.clone())
-                    .collect(),
-                state.inventory_baseline,
-            )
-        };
+        let known: Vec<_> = self
+            .state
+            .lock()
+            .await
+            .workspace_intents
+            .values()
+            .map(|ticket| ticket.intent.clone())
+            .collect();
         let view = self
             .storage
             .read(self.caller.clone())
@@ -863,7 +879,7 @@ impl Owner {
                 .await
                 .map_err(|_| (counted, Failure::Storage))?;
             if page.is_empty() {
-                return Ok((counted, after));
+                return Ok(counted);
             }
             // A page that does not advance would never end: it is incomplete.
             if page.iter().any(|row| row.id <= after) || page.windows(2).any(|w| w[0].id >= w[1].id)
@@ -873,7 +889,6 @@ impl Owner {
             after = page[page.len() - 1].id;
             counted += page
                 .iter()
-                .filter(|row| baseline.is_none_or(|older| row.id <= older))
                 .filter(|row| matches!(row.payload, IntentPayload::WorkspaceRemove { .. }))
                 .filter(|row| {
                     !known
@@ -881,11 +896,30 @@ impl Owner {
                         .any(|ticket| ticket.id == row.id && ticket.payload == row.payload)
                 })
                 .count();
-            // Everything after the baseline is this process's own.
-            if baseline.is_some_and(|older| after >= older) {
-                return Ok((counted, after));
-            }
         }
+    }
+    /// The report a joined caller reads. Once recovery has examined every
+    /// finish, the removals written since the last admission are counted first,
+    /// so a drain or shutdown reports what the store holds without a restart.
+    /// Waiting on the serial lock lets any admitted worker settle its tickets.
+    pub(in crate::orchestrator::lifecycle_v2) async fn joined_report(&self) -> Report {
+        let _serial = self.serial.lock().await;
+        let examined = {
+            let state = self.state.lock().await;
+            state.examined && state.report.unexamined == 0
+        };
+        let inventory = if examined {
+            Some(self.inventory_removals().await)
+        } else {
+            None
+        };
+        let mut state = self.state.lock().await;
+        if let Some(failure) = inventory.and_then(|read| state.absorb_inventory(read)) {
+            state.report.last_error = Some(failure);
+            state.report.recovery_required = true;
+        }
+        state.tally();
+        state.report.clone()
     }
     async fn restore_footprint(&self, run: &str) -> OwnedResult<bool> {
         let snapshot = self
@@ -1080,7 +1114,8 @@ impl Owner {
                 state.report.active = state.report.active.saturating_sub(1);
             }
         }
-        let report = self.report().await;
+        drop(workers);
+        let report = self.joined_report().await;
         if report.failed {
             Err(Failure::Stopped)
         } else {
