@@ -108,8 +108,17 @@ fn event_parser(clock: Arc<dyn Clock>) -> impl FnMut(&str) -> Option<AgentEvent>
             && let Some((previous, known)) = &mut last_error
             && previous == &message
         {
-            if !known.update(&observation) {
+            let first_legacy_tokens = observation.has_legacy_tokens && !known.has_legacy_tokens;
+            if !known.update(&observation) && !first_legacy_tokens {
                 return None;
+            }
+            // The collector replaces its legacy snapshot on every error with
+            // tokens. A nullable correction can be useful even when its legacy
+            // snapshot is sparse or has defaulted counters.
+            if first_legacy_tokens {
+                known.has_legacy_tokens = true;
+            } else {
+                event.tokens = None;
             }
             // The first diagnostic already contains the original provider data.
             // Retain only the observed fields on a repeat the old parser dropped.
@@ -171,10 +180,6 @@ impl ErrorObservation {
         }
         if supplied.model.is_some() && self.model != supplied.model {
             self.model.clone_from(&supplied.model);
-            changed = true;
-        }
-        if supplied.has_legacy_tokens && !self.has_legacy_tokens {
-            self.has_legacy_tokens = true;
             changed = true;
         }
         changed
@@ -622,6 +627,136 @@ mod tests {
         assert_eq!(emitted.data["message"], expected.data["message"]);
         assert!(parse(failed).is_none());
         assert!(parse(sparse).is_none());
+    }
+
+    #[test]
+    fn admitted_failure_corrections_keep_the_first_collector_snapshot() {
+        const FIRST: &str = r#"{"type":"turn.failed","error":{"message":"synthetic"},"usage":{"input_tokens":5,"output_tokens":2}}"#;
+        let clock = system_clock();
+        let original = parse_event(FIRST, clock.as_ref()).unwrap();
+        let mut parse = event_parser(clock);
+        let first = parse(FIRST).unwrap();
+        assert_eq!(first.data, original.data);
+        assert_eq!(first.error_kind, original.error_kind);
+        assert_eq!(first.tokens, original.tokens);
+
+        let mut observed = RunUsage::default();
+        observed.observe_event("codex", &first);
+        let mut failure_tokens = first.tokens.unwrap();
+        let corrections = [
+            (
+                "missing output",
+                serde_json::json!({
+                    "input_tokens": 5, "cache_creation_input_tokens": 3,
+                    "cache_write_input_tokens": 4, "other": "synthetic-marker"
+                }),
+                None,
+                Some(3),
+                Some(4),
+                (5, 2),
+            ),
+            (
+                "malformed output",
+                serde_json::json!({"input_tokens": 5, "output_tokens": "bad"}),
+                Some("synthetic/model"),
+                None,
+                None,
+                (5, 2),
+            ),
+            (
+                "fractional input",
+                serde_json::json!({"input_tokens": 1.5, "output_tokens": 6}),
+                None,
+                None,
+                None,
+                (5, 6),
+            ),
+            (
+                "negative output",
+                serde_json::json!({"input_tokens": 8, "output_tokens": -1}),
+                None,
+                None,
+                None,
+                (8, 6),
+            ),
+            (
+                "explicit zero correction",
+                serde_json::json!({"input_tokens": 0, "output_tokens": 0}),
+                None,
+                None,
+                None,
+                (0, 0),
+            ),
+        ];
+        for (case, usage, model, cache_write, native_cache_write, (input, output)) in corrections {
+            let line = serde_json::json!({
+                "type": "turn.failed", "error": {"message": "synthetic"},
+                "usage": usage, "model": model, "other": "synthetic-marker",
+            })
+            .to_string();
+            let repeat = parse(&line).unwrap_or_else(|| panic!("{case} was suppressed"));
+            assert_eq!(repeat.kind, AgentEventKind::Error, "{case}");
+            assert_eq!(repeat.error_kind, first.error_kind, "{case}");
+            assert_eq!(repeat.data["message"], first.data["message"], "{case}");
+            assert!(
+                !repeat.data.to_string().contains("synthetic-marker"),
+                "{case}"
+            );
+            assert_eq!(
+                repeat.data["raw"]["usage"]["cache_write_input_tokens"].as_i64(),
+                native_cache_write,
+                "{case}"
+            );
+            observed.observe_event("codex", &repeat);
+            assert_eq!(observed.tokens_input, Some(input), "{case}");
+            assert_eq!(observed.tokens_output, Some(output), "{case}");
+            if let Some(cache_write) = cache_write {
+                assert_eq!(observed.tokens_cache_write, Some(cache_write), "{case}");
+            }
+            if let Some(model) = model {
+                assert_eq!(observed.model.as_deref(), Some(model), "{case}");
+            }
+            // The legacy collector replaces its snapshot on an Error with tokens.
+            if let Some(tokens) = repeat.tokens {
+                failure_tokens = tokens;
+            }
+            assert_eq!(
+                (failure_tokens.input, failure_tokens.output),
+                (5, 2),
+                "{case}"
+            );
+            assert!(parse(&line).is_none(), "{case} replay");
+        }
+        assert_eq!(failure_tokens, original.tokens.unwrap());
+    }
+
+    #[test]
+    fn first_zero_failure_snapshot_survives_observation_corrections_until_recovery() {
+        let mut parse = event_parser(system_clock());
+        let diagnostic = r#"{"type":"error","message":"synthetic"}"#;
+        let invalid = r#"{"type":"turn.failed","error":{"message":"synthetic"},"usage":{"input_tokens":-1.5,"output_tokens":-2},"model":"synthetic/model"}"#;
+        let zero = r#"{"type":"turn.failed","error":{"message":"synthetic"},"usage":{"input_tokens":0,"output_tokens":0}}"#;
+        let correction = r#"{"type":"turn.failed","error":{"message":"synthetic"},"usage":{"input_tokens":5,"output_tokens":2}}"#;
+        let recovered = r#"{"type":"turn.completed","result":"recovered","usage":{"input_tokens":9,"output_tokens":4}}"#;
+
+        assert!(parse(diagnostic).unwrap().tokens.is_none());
+        let invalid = parse(invalid).unwrap();
+        assert_eq!(invalid.data["raw"]["model"], "synthetic/model");
+        assert!(invalid.tokens.is_none());
+
+        let zero = parse(zero).unwrap().tokens.unwrap();
+        assert_eq!((zero.input, zero.output), (0, 0));
+        assert!(parse(correction).unwrap().tokens.is_none());
+
+        let done = parse(recovered).unwrap();
+        assert_eq!(done.kind, AgentEventKind::Done);
+        assert_eq!(done.data["result"], "recovered");
+        let success = done.tokens.unwrap();
+        assert_eq!((success.input, success.output), (9, 4));
+
+        assert!(parse(diagnostic).unwrap().tokens.is_none());
+        let next = parse(correction).unwrap().tokens.unwrap();
+        assert_eq!((next.input, next.output), (5, 2));
     }
 
     #[test]
