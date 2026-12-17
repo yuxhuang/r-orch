@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use orch_core::RunUsage;
 use orch_core::adapter::{
     Adapter, AdapterError, AdapterTestResult, AgentEvent, AgentEventKind, ExecuteHandle,
     ExecuteParams,
@@ -89,35 +90,110 @@ fn write_prompt(stdin: Option<ChildWriter>, prompt: String) {
 }
 
 /// Codex reports the same provider failure twice (once as an `error` record,
-/// once inside `turn.failed`). Compare the unwrapped message, but retain
-/// a report that adds or changes usage metadata before the process exits.
+/// once inside `turn.failed`). Retain corrections to the usable observations
+/// supplied for that message, including when different records carry them.
 fn event_parser(clock: Arc<dyn Clock>) -> impl FnMut(&str) -> Option<AgentEvent> + Send + 'static {
-    let mut last_error = None;
+    let mut last_error: Option<(String, ErrorObservation)> = None;
 
     move |line| {
-        let event = parse_event(line, clock.as_ref())?;
+        let mut event = parse_event(line, clock.as_ref())?;
         if event.kind != AgentEventKind::Error {
             last_error = None;
             return Some(event);
         }
 
         let message = extract_error_message(&event.data);
-        let raw = &event.data["raw"];
-        let usage = raw.get("usage").filter(|value| value.is_object()).cloned();
-        let model = raw.get("model").and_then(Value::as_str).map(str::to_owned);
+        let observation = ErrorObservation::from_event(&event);
         if !message.is_empty()
-            && last_error
-                .as_ref()
-                .is_some_and(|(previous, old_usage, old_model)| {
-                    *previous == message
-                        && (usage.is_none() || usage == *old_usage)
-                        && (model.is_none() || model == *old_model)
-                })
+            && let Some((previous, known)) = &mut last_error
+            && previous == &message
         {
-            return None;
+            if !known.update(&observation) {
+                return None;
+            }
+            // The first diagnostic already contains the original provider data.
+            // Retain only the observed fields on a repeat the old parser dropped.
+            event.data["raw"] = observation.into_raw(event.data["raw"]["type"].clone());
+        } else {
+            last_error = Some((message, observation));
         }
-        last_error = Some((message, usage, model));
         Some(event)
+    }
+}
+
+const ERROR_COUNTER_KEYS: [&str; 6] = [
+    "input_tokens",
+    "output_tokens",
+    "reasoning_output_tokens",
+    "cached_input_tokens",
+    "cache_creation_input_tokens",
+    "cache_write_input_tokens",
+];
+
+struct ErrorObservation {
+    counters: [Option<i64>; ERROR_COUNTER_KEYS.len()],
+    model: Option<String>,
+    has_legacy_tokens: bool,
+}
+
+impl ErrorObservation {
+    fn from_event(event: &AgentEvent) -> Self {
+        let mut usage = RunUsage::default();
+        usage.observe_event("codex", event);
+        // Native cache-write has no normalized column mapping yet. Keep it
+        // independently for the same validated, nullable comparison.
+        let cache_write = event.data["raw"]["usage"]["cache_write_input_tokens"]
+            .as_u64()
+            .and_then(|value| i64::try_from(value).ok());
+        Self {
+            counters: [
+                usage.tokens_input,
+                usage.tokens_output,
+                usage.tokens_reasoning,
+                usage.tokens_cache_read,
+                usage.tokens_cache_write,
+                cache_write,
+            ],
+            model: usage
+                .model
+                .filter(|model| !model.chars().any(char::is_control)),
+            has_legacy_tokens: event.tokens.is_some() && usage.tokens_input.is_some(),
+        }
+    }
+
+    fn update(&mut self, supplied: &Self) -> bool {
+        let mut changed = false;
+        for (previous, current) in self.counters.iter_mut().zip(supplied.counters) {
+            if current.is_some() && *previous != current {
+                *previous = current;
+                changed = true;
+            }
+        }
+        if supplied.model.is_some() && self.model != supplied.model {
+            self.model.clone_from(&supplied.model);
+            changed = true;
+        }
+        if supplied.has_legacy_tokens && !self.has_legacy_tokens {
+            self.has_legacy_tokens = true;
+            changed = true;
+        }
+        changed
+    }
+
+    fn into_raw(self, kind: Value) -> Value {
+        let counters = ERROR_COUNTER_KEYS
+            .into_iter()
+            .zip(self.counters)
+            .filter_map(|(key, count)| Some((key.to_owned(), Value::from(count?))))
+            .collect::<Map<_, _>>();
+        let mut raw = Map::from_iter([("type".to_owned(), kind)]);
+        if !counters.is_empty() {
+            raw.insert("usage".to_owned(), Value::Object(counters));
+        }
+        if let Some(model) = self.model {
+            raw.insert("model".to_owned(), Value::String(model));
+        }
+        Value::Object(raw)
     }
 }
 
@@ -464,6 +540,88 @@ mod tests {
         assert_eq!(usage, before);
         assert!(stream.next().await.unwrap().is_err());
         assert!(stream.next().await.is_none());
+    }
+
+    #[test]
+    fn duplicate_error_retains_sparse_observations_and_accepts_corrections_until_reset() {
+        let mut parse = event_parser(system_clock());
+        let model = r#"{"type":"error","message":"synthetic","model":"synthetic/model"}"#;
+        let usage = r#"{"type":"turn.failed","error":{"message":"synthetic"},"usage":{"output_tokens":0,"provider_detail":"usage-marker"},"provider_detail":"wrapper-marker"}"#;
+        let correction = r#"{"type":"turn.failed","error":{"message":"synthetic"},"usage":{"output_tokens":"bad","outputTokens":2,"cache_write_input_tokens":0}}"#;
+        let alias = r#"{"type":"error","message":"synthetic","usage":{"output_tokens":2,"cache_write_input_tokens":0}}"#;
+        let other = r#"{"type":"error","message":"different error"}"#;
+        let done = r#"{"type":"turn.completed","result":"recovered"}"#;
+
+        let mut observed = RunUsage::default();
+        observed.observe_event("codex", &parse(model).unwrap());
+        let event = parse(usage).unwrap();
+        assert_eq!(event.kind, AgentEventKind::Error);
+        assert_eq!(
+            event.data,
+            serde_json::json!({"message":"synthetic","raw":{"type":"turn.failed","usage":{"output_tokens":0}}})
+        );
+        observed.observe_event("codex", &event);
+        assert_eq!(observed.model.as_deref(), Some("synthetic/model"));
+        assert_eq!(observed.tokens_output, Some(0));
+        assert!(parse(model).is_none());
+        assert!(parse(usage).is_none());
+
+        let event = parse(correction).unwrap();
+        assert_eq!(event.data["raw"]["usage"]["cache_write_input_tokens"], 0);
+        observed.observe_event("codex", &event);
+        assert_eq!(observed.tokens_output, Some(2));
+        assert!(parse(alias).is_none());
+        assert!(parse(model).is_none());
+        assert!(parse(correction).is_none());
+
+        // A genuine correction can restore a value from before the latest report.
+        assert!(parse(usage).is_some());
+        assert_eq!(parse(done).unwrap().kind, AgentEventKind::Done);
+        assert!(parse(usage).is_some());
+        assert!(parse(other).is_some());
+        assert!(parse(model).is_some());
+    }
+
+    #[test]
+    fn duplicate_error_rejects_metadata_that_cannot_supply_an_observation() {
+        let mut parse = event_parser(system_clock());
+        const ERROR: &str = r#"{"type":"error","message":"synthetic"}"#;
+        assert!(parse(ERROR).is_some());
+        for raw in [
+            r#"{"type":"error","message":"synthetic","usage":{}}"#,
+            r#"{"type":"error","message":"synthetic","usage":[],"model":17}"#,
+            r#"{"type":"error","message":"synthetic","usage":{"note":"usage-marker"},"model":" "}"#,
+            r#"{"type":"error","message":"synthetic","usage":{"input_tokens":-1,"output_tokens":1.5,"cached_input_tokens":9223372036854775808},"model":"bad\u001bmodel"}"#,
+            r#"{"type":"error","message":"synthetic","usage":{"output_tokens":"0","cache_write_input_tokens":-1},"model":null}"#,
+        ] {
+            assert!(parse(raw).is_none(), "{raw}");
+        }
+        let event = parse(
+            r#"{"type":"error","message":"synthetic","usage":{"input_tokens":0,"note":"usage-marker"},"model":"bad\u001bmodel"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            event.data,
+            serde_json::json!({"message":"synthetic","raw":{"type":"error","usage":{"input_tokens":0}}})
+        );
+    }
+
+    #[test]
+    fn duplicate_failed_turn_preserves_first_legacy_token_report() {
+        let mut parse = event_parser(system_clock());
+        let diagnostic = r#"{"type":"error","message":"synthetic","usage":{"input_tokens":5,"output_tokens":2}}"#;
+        let failed = r#"{"type":"turn.failed","error":{"message":"synthetic"},"usage":{"input_tokens":5,"output_tokens":2}}"#;
+        let sparse =
+            r#"{"type":"turn.failed","error":{"message":"synthetic"},"usage":{"input_tokens":5}}"#;
+        assert!(parse(diagnostic).unwrap().tokens.is_none());
+        let expected = parse_event(failed, system_clock().as_ref()).unwrap();
+        let emitted = parse(failed).unwrap();
+        assert!(emitted.tokens.is_some());
+        assert_eq!(emitted.tokens, expected.tokens);
+        assert_eq!(emitted.error_kind, expected.error_kind);
+        assert_eq!(emitted.data["message"], expected.data["message"]);
+        assert!(parse(failed).is_none());
+        assert!(parse(sparse).is_none());
     }
 
     #[test]
