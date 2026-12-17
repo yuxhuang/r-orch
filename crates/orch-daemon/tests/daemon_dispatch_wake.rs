@@ -48,6 +48,10 @@ const WAKE_BOUND: Duration = Duration::from_secs(5);
 /// It must stay well under [`POLL_MS`]: only then is a step reached inside it
 /// the wake's doing.
 const TICK_BOUND: Duration = Duration::from_secs(30);
+/// The whole real-time vector must end inside this budget. `capture_test_output`
+/// kills the scenario at 60 s with no assertion message, so every wait is also
+/// capped by it and a stall is named by the milestone that never came instead.
+const VECTOR_BUDGET: Duration = Duration::from_secs(50);
 
 // ---------------------------------------------------------------------------
 // A fake process manager that records launches and holds exits
@@ -686,37 +690,85 @@ async fn writes_during_the_wake_tick_cause_at_most_one_follow_up_tick() {
     // counted from the previous one, and names the first that never came.
     // The deadline is far above the 500 ms wake yet below the 60 s poll, so a
     // milestone reached inside it was caused by the wake, not by the poll.
+    //
+    // Three things are recorded apart, so that a stall can be read as slow
+    // progress or as a lost signal: the milestone events (a wake tick that has
+    // started), the tick-completion event, and whether the subscriber itself
+    // dropped events (`skipped`). Every step lands in `trace` with its offset
+    // from the start of the vector, and a stall reports the trace, the drop
+    // count and what the daemon's own store says happened.
     type Milestone<'a> = (&'a str, &'a dyn Fn(&OrchestratorEvent) -> bool);
-    async fn completed_tick(fx: &mut Fx, why: &str, milestones: &[Milestone<'_>]) -> Instant {
+    struct Watch {
+        began: Instant,
+        trace: Vec<String>,
+        /// The task whose launch and completion the vector follows.
+        task: String,
+    }
+    impl Watch {
+        fn note(&mut self, what: impl std::fmt::Display) {
+            self.trace
+                .push(format!("+{:?} {what}", Instant::now() - self.began));
+        }
+
+        async fn stalled(&mut self, fx: &mut Fx, why: &str, next: &str, after: &str) -> ! {
+            let stored = tokio::time::timeout(
+                Duration::from_secs(5),
+                support::task_status(&mut fx.raw, &self.task),
+            )
+            .await
+            .unwrap_or_else(|_| "(no reply within 5 s)".to_owned());
+            // `skipped` > 0 means this observer lost events (a lost signal on
+            // the observer's side); 0 with a stored effect that has no event
+            // yet means the daemon is slow, not that anything was dropped.
+            panic!(
+                "{why}: {next} never came within the bound of {after}; events skipped by this \
+                 subscriber: {}; ticks seen: {}; spawns of {}: {}; stored status of {}: \
+                 {stored}; trace: [{}]",
+                fx.bus.skipped(),
+                fx.seen,
+                self.task,
+                fx.pm.launches_of(&self.task),
+                self.task,
+                self.trace.join("; "),
+            )
+        }
+    }
+
+    async fn completed_tick(
+        fx: &mut Fx,
+        watch: &mut Watch,
+        why: &str,
+        milestones: &[Milestone<'_>],
+    ) -> Instant {
         let mut reached = 0;
         let mut since = Instant::now();
         loop {
             let next = milestones
                 .get(reached)
                 .map_or("the tick's completion", |m| m.0);
-            let event = tokio::time::timeout_at(since + TICK_BOUND, fx.bus.recv())
-                .await
-                .unwrap_or_else(|_| {
-                    panic!(
-                        "{why}: {next} never came within {TICK_BOUND:?} of {}",
-                        if reached == 0 {
-                            "the wait began"
-                        } else {
-                            milestones[reached - 1].0
-                        },
-                    )
-                })
-                .unwrap_or_else(|| panic!("{why}: the event bus closed"));
+            let deadline = (since + TICK_BOUND).min(watch.began + VECTOR_BUDGET);
+            let Ok(received) = tokio::time::timeout_at(deadline, fx.bus.recv()).await else {
+                let after = if reached == 0 {
+                    "the wait beginning".to_owned()
+                } else {
+                    milestones[reached - 1].0.to_owned()
+                };
+                watch.stalled(fx, why, next, &after).await
+            };
+            let event = received.unwrap_or_else(|| panic!("{why}: the event bus closed"));
             if is_tick(&event) {
+                watch.note(format_args!("{why}: tick completed"));
                 assert_eq!(
                     reached,
                     milestones.len(),
-                    "{why}: a tick completed before {next}"
+                    "{why}: a tick completed before {next}; trace: [{}]",
+                    watch.trace.join("; ")
                 );
                 fx.seen += 1;
                 return Instant::now();
             }
             if milestones.get(reached).is_some_and(|m| m.1(&event)) {
+                watch.note(format_args!("{why}: {}", milestones[reached].0));
                 reached += 1;
                 since = Instant::now();
             }
@@ -774,6 +826,11 @@ async fn writes_during_the_wake_tick_cause_at_most_one_follow_up_tick() {
     fx.settle().await;
     let base = fx.ticks();
     let id = fx.task("slow to start", json!({"assignee": agent})).await;
+    let mut watch = Watch {
+        began: Instant::now(),
+        trace: Vec::new(),
+        task: id.clone(),
+    };
     tokio::time::timeout(Duration::from_secs(10), fx.pm.entered.notified())
         .await
         .expect("the wake tick never reached external preparation within 10 s");
@@ -797,20 +854,32 @@ async fn writes_during_the_wake_tick_cause_at_most_one_follow_up_tick() {
         base,
         "the first tick must remain in flight until all writers acknowledge"
     );
+    watch.note("writers acknowledged, the probe opens");
     fx.pm.open_gate();
     let launched = |event: &OrchestratorEvent| matches!(event, OrchestratorEvent::AgentStarted { task_id, .. } if *task_id == id);
     let completed = completed_tick(
         &mut fx,
+        &mut watch,
         "in-flight tick completion",
         &[("the launch of the queued task", &launched)],
     )
     .await;
     assert_eq!(fx.pm.launches_of(&id), 1, "exactly one launch");
-    let follow_up = completed_tick(&mut fx, "one follow-up for in-flight commits", &[]).await;
-    println!("follow-up latency: {:?}", follow_up - completed);
+    let follow_up = completed_tick(
+        &mut fx,
+        &mut watch,
+        "one follow-up for in-flight commits",
+        &[],
+    )
+    .await;
+    watch.note(format_args!(
+        "follow-up latency {:?} after the first tick",
+        follow_up - completed
+    ));
     assert_eq!(fx.seen - base, 2, "the wake tick and exactly one follow-up");
     quiet(&mut fx, "in-flight commits").await;
 
+    watch.note("the held child is released");
     fx.pm.release(&id);
     // The collector's commit, then the wake tick it causes. That tick picks up
     // the queued tasks the writers left, so a later launch shows it started.
@@ -824,6 +893,7 @@ async fn writes_during_the_wake_tick_cause_at_most_one_follow_up_tick() {
     let woke = |event: &OrchestratorEvent| matches!(event, OrchestratorEvent::AgentStarted { task_id, .. } if *task_id != id);
     completed_tick(
         &mut fx,
+        &mut watch,
         "collector completion wake",
         &[
             ("the collector's completion commit", &committed),
@@ -837,6 +907,15 @@ async fn writes_during_the_wake_tick_cause_at_most_one_follow_up_tick() {
         "one independent collector completion wake"
     );
     quiet(&mut fx, "collector completion").await;
+    // The counts above are only as good as the observer: a dropped tick event
+    // would hide an extra tick, so the subscriber must have lost nothing.
+    assert_eq!(
+        fx.bus.skipped(),
+        0,
+        "the observer lost events, so the tick counts are not evidence; trace: [{}]",
+        watch.trace.join("; ")
+    );
+    println!("wake vector timeline: [{}]", watch.trace.join("; "));
     fx.finish().await;
 }
 
