@@ -16,80 +16,6 @@ pub(super) struct Effects {
     pub approved: bool,
     pub remove: bool,
 }
-
-/// R145 (1) and R106: a recorded branch is the whole name the daemon would give
-/// this task's run, judged against the task the engine bound to the call. The
-/// adapter checks it again against the repository's own listing.
-pub(super) fn recorded_branch_names_task(task_id: &str, branch: &str) -> bool {
-    let valid_id = !task_id.is_empty()
-        && task_id != "."
-        && task_id != ".."
-        && task_id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
-    let slug = branch
-        .strip_prefix("orchestry/")
-        .and_then(|rest| rest.strip_prefix(task_id))
-        .and_then(|rest| rest.strip_prefix('/'));
-    valid_id
-        && slug.is_some_and(|slug| {
-            slug == task_id
-                || (!slug.is_empty()
-                    && slug.len() <= 40
-                    && slug
-                        .bytes()
-                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'))
-        })
-}
-
-/// The branch a replayed removal may name, or a refusal before any port call.
-///
-/// Replay has no process-local directory capability, so the authority is the
-/// evidence the finished attempt itself wrote when it started: the run's
-/// workspace display path, the task's recorded workspace and the recorded
-/// branch are published together (`start.rs`, one transaction), and the run's
-/// attempt number is the task's. Every piece must be present and agree with
-/// the other and with the task the lease binds. Equality of two absent values
-/// authorizes nothing, and a stored path selects no filesystem object: the
-/// adapter still opens the directory by id and checks its identity and ref.
-pub(super) fn replay_branch(
-    lease: &Lease,
-    run: &orch_domain::Run,
-    task: &orch_domain::Task,
-) -> Result<String> {
-    let refused = || Error::from(StoreError::StaleEpoch);
-    let bound = run.id == lease.run
-        && run.task_id == lease.task
-        && run.agent_id == lease.agent
-        && task.id == lease.task
-        && task.attempts == run.attempt;
-    let branch = task
-        .proof
-        .as_ref()
-        .and_then(|proof| proof.branch.as_deref());
-    let Some(branch) = branch.filter(|branch| recorded_branch_names_task(&lease.task, branch))
-    else {
-        return Err(refused());
-    };
-    let path = std::path::Path::new(&run.workspace_path);
-    let mut names = path.components().rev();
-    let named = path.is_absolute()
-        && !run.workspace_path.is_empty()
-        && path.components().all(|part| {
-            matches!(
-                part,
-                std::path::Component::RootDir
-                    | std::path::Component::Prefix(_)
-                    | std::path::Component::Normal(_)
-            )
-        })
-        && matches!(names.next(), Some(std::path::Component::Normal(name)) if name == lease.task.as_str())
-        && matches!(names.next(), Some(std::path::Component::Normal(name)) if name == "workspaces");
-    if !bound || !named || task.workspace.as_deref() != Some(run.workspace_path.as_str()) {
-        return Err(refused());
-    }
-    Ok(branch.to_owned())
-}
 struct ProofEvidence {
     caller: Caller,
     before: Record,
@@ -243,7 +169,6 @@ pub(super) async fn cleanup(
     lease: &Lease,
     effects: &Effects,
     intent: Option<orch_core::store::intents::Intent>,
-    attempt: Option<&(Record, Record)>,
 ) -> Result<()> {
     if !effects.remove {
         return Ok(());
@@ -252,29 +177,11 @@ pub(super) async fn cleanup(
     if view.read_lease(&lease.task).await?.is_some() {
         return Err(StoreError::StaleEpoch.into());
     }
-    let task = view.get(EntityKind::Task, &lease.task).await?;
-    if !matches!(&task, Some(Record { entity: Entity::Task(task), .. })
-        if task.status == TaskStatus::Done
-            && task.proof.as_ref().and_then(|proof| proof.branch.as_ref()) == effects.branch.as_ref())
-    {
-        return Err(StoreError::StaleEpoch.into());
-    }
-    if let Some((run, finished_task)) = attempt
-        && (task.as_ref() != Some(finished_task)
-            || view.get(EntityKind::Run, &lease.run).await?.as_ref() != Some(run))
+    if !matches!(view.get(EntityKind::Task,&lease.task).await?,Some(Record{entity:Entity::Task(task),..}) if task.status==TaskStatus::Done && task.proof.as_ref().and_then(|p|p.branch.as_ref())==effects.branch.as_ref())
     {
         return Err(StoreError::StaleEpoch.into());
     }
     drop(view);
-    if let Some((run, finished_task)) = attempt {
-        // Immediately before the port: independent of how the ticket was built.
-        let (Entity::Run(run), Entity::Task(task)) = (&run.entity, &finished_task.entity) else {
-            return Err(StoreError::StaleEpoch.into());
-        };
-        if replay_branch(lease, run, task)?.as_str() != effects.branch.as_deref().unwrap_or("") {
-            return Err(StoreError::StaleEpoch.into());
-        }
-    }
     let intent = intent.ok_or(StoreError::StaleEpoch)?;
     if intent.payload
         != (orch_core::store::intents::IntentPayload::WorkspaceRemove {
@@ -297,7 +204,6 @@ pub(super) async fn cleanup(
     });
     let task = lease.task.clone();
     let branch = effects.branch.clone();
-    let attempt = attempt.cloned();
     deps.storage
         .write_daemon_owned(
             deps.caller.clone(),
@@ -308,14 +214,8 @@ pub(super) async fn cleanup(
                 {
                     return Err(StoreError::StaleEpoch);
                 }
-                let current_task = unit.get(EntityKind::Task, &task)?;
-                if let Some((run, finished_task)) = &attempt
-                    && (current_task.as_ref() != Some(finished_task)
-                        || unit.get(EntityKind::Run, run.entity.id())?.as_ref() != Some(run))
-                {
-                    return Err(StoreError::StaleEpoch);
-                }
-                if !matches!(current_task, Some(Record { entity: Entity::Task(task), .. })
+                if !matches!(unit.get(EntityKind::Task, &task)?,
+                    Some(Record { entity: Entity::Task(task), .. })
                         if task.status == TaskStatus::Done
                             && task.proof.as_ref().and_then(|proof| proof.branch.as_ref()) == branch.as_ref())
                 {

@@ -48,8 +48,11 @@ pub(in crate::orchestrator::lifecycle_v2) struct Report {
     pub unknown_names: usize,
     /// Settled replays whose spool entry is not yet durably retired.
     pub held_acknowledgements: usize,
-    /// Replay tickets the last handoff refused before they reached disposal.
+    /// Replay tickets the last completed handoff refused. A pass that fails
+    /// before its handoff leaves this count as it was.
     pub refused_replays: usize,
+    /// Acknowledged replay tickets no completed handoff has judged yet.
+    pub awaiting_handoff: usize,
 }
 impl Report {
     pub(in crate::orchestrator::lifecycle_v2) fn claims_allowed(&self) -> bool {
@@ -57,6 +60,7 @@ impl Report {
             && self.active == 0
             && self.unspooled == 0
             && self.held_acknowledgements == 0
+            && self.awaiting_handoff == 0
             && self.refused_replays == 0
             && !self.recovery_required
             && !self.failed
@@ -67,10 +71,8 @@ impl Report {
 /// or error text.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in crate::orchestrator::lifecycle_v2) struct Handoff {
-    /// Replay tickets refused before they were registered for disposal.
+    /// Acknowledged replay tickets refused, with the removal intent left pending.
     pub refused: usize,
-    /// A registered disposal ended without success; the registry holds it.
-    pub parked: bool,
 }
 struct Volatile {
     record: FinishRecord,
@@ -98,6 +100,18 @@ struct State {
     pass_blocked: bool,
     exhausted: BTreeSet<(String, String, u64)>,
 }
+impl State {
+    /// Counts derived from the tickets themselves, never carried across passes.
+    fn tally(&mut self) {
+        self.report.unspooled = self.volatile.values().filter(|v| !v.published).count();
+        self.report.held_acknowledgements = self.settled.len();
+        self.report.awaiting_handoff = self
+            .workspace_intents
+            .values()
+            .filter(|ticket| ticket.acknowledged_replay && !ticket.handed_off)
+            .count();
+    }
+}
 /// The exact rows committed by the finish that issued the removal intent.
 #[derive(Clone)]
 pub(in crate::orchestrator::lifecycle_v2) struct WorkspaceDisposal {
@@ -105,6 +119,8 @@ pub(in crate::orchestrator::lifecycle_v2) struct WorkspaceDisposal {
     pub run: orch_core::store::Record,
     pub task: Option<orch_core::store::Record>,
     acknowledged_replay: bool,
+    /// A completed recovery handoff has judged this acknowledged ticket.
+    handed_off: bool,
     pub intent: orch_core::store::intents::Intent,
 }
 
@@ -233,8 +249,7 @@ impl Owner {
     }
     pub(in crate::orchestrator::lifecycle_v2) async fn report(&self) -> Report {
         let mut state = self.state.lock().await;
-        state.report.unspooled = state.volatile.values().filter(|v| !v.published).count();
-        state.report.held_acknowledgements = state.settled.len();
+        state.tally();
         state.report.clone()
     }
 
@@ -588,6 +603,7 @@ impl Owner {
                                     run: finished.run.clone(),
                                     task: finished.task.clone(),
                                     acknowledged_replay: false,
+                                    handed_off: false,
                                     intent: intent.clone(),
                                 },
                             );
@@ -738,21 +754,30 @@ impl Owner {
             let _permit = permit;
             let _serial = owner.serial.lock().await;
             let result = owner.recover_pass().await;
+            // A pass that failed before its handoff has judged nothing: it must
+            // neither replace an earlier refusal count nor hide a ticket it
+            // acknowledged, so only a completed handoff assigns the count.
             let left = match &result {
-                Ok(()) => handoff(owner.clone()).await,
-                Err(_) => Handoff::default(),
+                Ok(()) => Some(handoff(owner.clone()).await),
+                Err(_) => None,
             };
             let answer = {
                 let mut state = owner.state.lock().await;
                 state.report.active -= 1;
-                state.report.refused_replays = left.refused;
-                if left.refused != 0 || left.parked {
-                    state.report.recovery_required = true;
+                if let Some(left) = left {
+                    state.report.refused_replays = left.refused;
+                    for ticket in state.workspace_intents.values_mut() {
+                        ticket.handed_off |= ticket.acknowledged_replay;
+                    }
+                    if left.refused != 0 {
+                        state.report.recovery_required = true;
+                    }
                 }
                 if let Err(error) = &result {
                     state.report.last_error = Some(*error);
                     state.report.recovery_required = true;
                 }
+                state.tally();
                 result.map(|()| state.report.clone())
             };
             let _ = send.send(answer);

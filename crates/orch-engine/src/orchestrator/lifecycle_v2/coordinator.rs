@@ -883,7 +883,7 @@ impl Runtime {
         if let Some(authority) = &self.authority {
             sampled(authority)?;
         }
-        let finish = replay(&self.finish, &self.deps, &self.continuations).await?;
+        let finish = replay(&self.finish).await?;
         let view = self.deps.storage.read(self.deps.caller.clone()).await?;
         let remaining = view.read_leases().await?.len();
         self.continuations
@@ -891,7 +891,6 @@ impl Runtime {
             .store(remaining, Ordering::Release);
         Ok(Report {
             restart_remaining: remaining,
-            pending_disposals: self.continuations.disposals.len(),
             finish,
             ..Report::default()
         })
@@ -1084,10 +1083,7 @@ impl Runtime {
             // The admission sample is the typed stop (E148), not StaleEpoch.
             sampled(authority)?;
         }
-        if !replay(&self.finish, &self.deps, &self.continuations)
-            .await?
-            .claims_allowed()
-        {
+        if !replay(&self.finish).await?.claims_allowed() {
             return Ok(Err(Blocked::Recovery));
         }
         Ok(Ok(gate))
@@ -1159,10 +1155,6 @@ impl Runtime {
             Ok(finish) => report.finish = finish,
             Err(_) => report.failed += 1,
         }
-        // A detached recovery handoff can register or park a disposal until the
-        // owner has joined it. Read the registry only after that join; the count
-        // is assigned, never added, so nothing is counted twice.
-        report.pending_disposals = self.continuations.disposals.len();
         report
     }
 }
@@ -1297,36 +1289,20 @@ pub(super) async fn task_blocker(
     }
     Ok(Ok(tasks))
 }
-async fn replay(
-    finish: &Arc<Owner>,
-    deps: &Arc<Dependencies>,
-    continuations: &Arc<Continuations>,
-) -> Result<FinishReport> {
+async fn replay(finish: &Arc<Owner>) -> Result<FinishReport> {
     loop {
-        let deps = deps.clone();
-        let continuations = continuations.clone();
         let report = finish
-            .recover_with(move |owner| async move {
-                let mut left = Handoff::default();
-                for ticket in owner.replay_disposals().await {
-                    match PendingDisposal::replay(ticket) {
-                        Ok(pending) => {
-                            if continuations
-                                .disposals
-                                .run(&deps, &owner, pending)
-                                .await
-                                .is_err()
-                            {
-                                left.parked = true;
-                            }
-                        }
-                        Err(_) => left.refused += 1,
-                    }
-                }
-                if left != Handoff::default() {
+            .recover_with(|owner| async move {
+                // A replayed finish has no independent evidence of the branch its
+                // attempt used: the task proof is mutable and nothing else binds a
+                // branch to the attempt (#834). Every acknowledged replay ticket is
+                // therefore refused before any conversion or workspace call; its
+                // intent stays pending and the count joins the shared report.
+                let refused = owner.replay_disposals().await.len();
+                if refused != 0 {
                     tracing::warn!("recovered workspace disposal requires resolution");
                 }
-                left
+                Handoff { refused }
             })
             .await
             .map_err(|failure| Error::Finish {
@@ -1366,10 +1342,7 @@ async fn execute(
     if let Some(authority) = &authority {
         sampled(authority)?;
     }
-    if !replay(&finish, &deps, &continuations)
-        .await?
-        .claims_allowed()
-    {
+    if !replay(&finish).await?.claims_allowed() {
         return Ok(Outcome::Blocked(Blocked::Recovery));
     }
     let hash = request_hash(&request)?;

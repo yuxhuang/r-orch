@@ -2054,9 +2054,6 @@ impl orch_core::workspace::TaskWorkspaceManager for E7Workspace {
     }
 
     async fn cleanup_for_task(&self, task: &str, branch: Option<&str>) -> orch_core::Result<()> {
-        if task == "tsk_join_e2" && self.gate.selection.get().is_none() {
-            return self.inner.cleanup_for_task(task, branch).await;
-        }
         let target = self
             .gate
             .selection
@@ -2136,7 +2133,7 @@ async fn bound_r2_e7_original_recovery_waits_through_disposal_and_succeeds() {
         .expect("e7 controller deadline")
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
     assert_eq!(recovery.restart_remaining, 0);
-    assert!(recovery.finish.claims_allowed());
+    assert_only_e2_refused(&recovery.finish);
 }
 
 struct StagedWorkspaceFinish {
@@ -2282,12 +2279,6 @@ async fn staged_e7(
     .await
 }
 
-fn reopen_disposal_file_storage(fixture: &Fixture) -> Arc<dyn Storage> {
-    Arc::new(orch_infra::storage::v2::FileStorage::new(
-        fixture.root.path().join("file"),
-    ))
-}
-
 async fn staged_e2(
     runtime: &Runtime,
     spool: &ObservedFinishSpool,
@@ -2298,7 +2289,7 @@ async fn staged_e2(
 ) {
     let stage =
         stage_workspace_finish(&runtime.deps, "run_join_e2", "tsk_join_e2", "agt_join_e2").await;
-    let intent = replay_staged_e2(runtime, spool, &stage, None).await;
+    let intent = replay_staged_e2(runtime, spool, &stage).await;
     (stage.record, intent, stage.path)
 }
 
@@ -2306,70 +2297,46 @@ async fn replay_staged_e2(
     runtime: &Runtime,
     spool: &ObservedFinishSpool,
     stage: &StagedWorkspaceFinish,
-    gate: Option<&E7Gate>,
 ) -> orch_core::store::intents::Intent {
     let fresh = &stage.record;
     spool.persist(fresh.clone()).await.unwrap();
-    let mut admission = std::pin::pin!(runtime.admit_claim());
-    let id = if let Some(gate) = gate {
-        tokio::select! {
-            () = gate.cleanup_entered.notified() => {}
-            result = &mut admission => panic!("e2 returned before checked cleanup: {result:?}"),
-        }
-        let before = runtime.finish.workspace_intent(&fresh.run).await.unwrap();
-        assert!(runtime.continuations.disposals.holds(&stage.lease, &before));
-        assert!(stage.path.is_dir());
-        let view = runtime.deps.storage.read(caller()).await.unwrap();
-        let done_task = view
-            .get(EntityKind::Task, &fresh.task)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            view.read_intent(before.id).await.unwrap().as_ref(),
-            Some(&before)
-        );
-        let mut after = before.clone();
-        after.done_at = Some(runtime.deps.clock.now_ms());
-        assert!(
-            gate.completion
-                .set(E7Completion {
-                    before: before.clone(),
-                    after,
-                    done_task
-                })
-                .is_ok()
-        );
-        gate.cleanup_release.add_permits(1);
-        before.id
-    } else {
-        // The standalone e7 fixture stages e2 first in an empty intent table.
-        1
-    };
-    drop(
-        admission
-            .await
-            .unwrap()
-            .expect("e2 actual replay admission"),
+    // Nothing independent binds a branch to e2's finished attempt (#834), so its
+    // replayed removal is refused: the replay is judged once, claims stay closed.
+    assert!(
+        matches!(runtime.admit_claim().await.unwrap(), Err(Blocked::Recovery)),
+        "e2 actual replay admission"
     );
-    let view = runtime.deps.storage.read(caller()).await.unwrap();
-    let intent = view.read_intent(id).await.unwrap().unwrap();
-    assert!(intent.done_at.is_some());
-    assert_eq!(
-        intent.payload,
-        orch_core::store::intents::IntentPayload::WorkspaceRemove {
-            task: fresh.task.clone()
-        }
+    let intent = runtime.finish.workspace_intent(&fresh.run).await.unwrap();
+    assert!(
+        !runtime.continuations.disposals.holds(&stage.lease, &intent),
+        "e2 ticket must not imply a registered disposal"
     );
-    assert!(runtime.finish.workspace_intent(&fresh.run).await.is_none());
-    assert!(!runtime.continuations.disposals.pending());
     assert!(matches!(
         runtime.resolve_disposal(&fresh.run, intent.id).await,
         Err(Error::Store(StoreError::StaleEpoch))
     ));
-    assert!(!stage.path.exists());
+    assert!(stage.path.is_dir());
     assert!(spool.select_exact(fresh.clone()).await.unwrap().is_none());
+    assert_only_e2_refused(&runtime.finish.report().await);
     intent
+}
+
+/// e2's replayed ticket is the only unresolved custody: refused, its intent
+/// pending and its workspace untouched. It alone keeps claims closed.
+#[track_caller]
+fn assert_only_e2_refused(report: &super::super::finish::owner::Report) {
+    assert!(!report.failed);
+    assert_eq!((report.active, report.unspooled), (0, 0));
+    assert_eq!(
+        (
+            report.held_acknowledgements,
+            report.awaiting_handoff,
+            report.refused_replays
+        ),
+        (0, 0, 1)
+    );
+    assert!(report.recovery_required);
+    assert!(!report.claims_allowed());
 }
 
 async fn finish_staged_e7(
@@ -2585,8 +2552,11 @@ async fn finish_staged_e7(
         spool.submissions.load(Ordering::SeqCst),
         publications_before + 1
     );
-    assert!(runtime.finish.workspace_intent(&fresh.run).await.is_none());
-    assert!(!retained.exists());
+    assert_eq!(
+        runtime.finish.workspace_intent(&fresh.run).await.as_ref(),
+        Some(&fresh_intent)
+    );
+    assert!(retained.is_dir());
     assert!(
         storage
             .read(caller())
@@ -2614,7 +2584,7 @@ async fn finish_staged_e7(
         .unwrap();
     let repeated = runtime.recover_startup().await.unwrap();
     assert_eq!(repeated.restart_remaining, 0);
-    assert!(repeated.finish.claims_allowed());
+    assert_only_e2_refused(&repeated.finish);
     let after = storage.read(caller()).await.unwrap();
     assert_eq!(after.read_totals().await.unwrap(), before);
     assert_eq!(gate.terminal_reentries.load(Ordering::SeqCst), 0);
@@ -2623,7 +2593,7 @@ async fn finish_staged_e7(
         after.read_intent(fresh_intent.id).await.unwrap().as_ref(),
         Some(&fresh_intent)
     );
-    assert!(!retained.exists());
+    assert!(retained.is_dir());
     report
 }
 
@@ -2634,7 +2604,7 @@ fn require_e7_recovery(retired_under_guard: bool, original: Option<Report>) -> R
     );
     let report = original.expect("e7 missing success from the original pending recovery future");
     assert_eq!(report.restart_remaining, 0);
-    assert!(report.finish.claims_allowed());
+    assert_only_e2_refused(&report.finish);
     report
 }
 

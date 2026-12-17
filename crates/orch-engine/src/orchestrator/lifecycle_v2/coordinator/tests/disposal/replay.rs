@@ -42,43 +42,6 @@ impl Storage for CorpusStorage {
     }
 }
 
-/// What the attempt's own start publishes (`start.rs`): the recorded branch and one
-/// workspace display path on both the task and the run. Replay disposal needs it.
-fn replay_branch_of(task: &str) -> String {
-    format!("orchestry/{task}/synthetic")
-}
-
-async fn publish_attempt_evidence(storage: &dyn Storage, record: &FinishRecord, display: String) {
-    let (task, run) = (record.task.clone(), record.run.clone());
-    storage
-        .transaction(caller(), Lane::Entities, move |unit| {
-            let Record {
-                entity: Entity::Task(mut row),
-                revision,
-                ..
-            } = unit.get(EntityKind::Task, &task)?.unwrap()
-            else {
-                unreachable!()
-            };
-            row.workspace = Some(display.clone());
-            row.proof.get_or_insert_with(Default::default).branch = Some(replay_branch_of(&task));
-            unit.update(Entity::Task(row), revision)?;
-            let Record {
-                entity: Entity::Run(mut row),
-                revision,
-                ..
-            } = unit.get(EntityKind::Run, &run)?.unwrap()
-            else {
-                unreachable!()
-            };
-            row.workspace_path = display;
-            unit.update(Entity::Run(row), revision)?;
-            Ok(())
-        })
-        .await
-        .unwrap();
-}
-
 struct CorpusCleanup(std::collections::BTreeMap<String, Arc<Cleanup>>);
 
 #[async_trait::async_trait]
@@ -101,10 +64,7 @@ impl TaskWorkspaceManager for CorpusCleanup {
     }
 
     async fn cleanup_for_task(&self, task: &str, branch: Option<&str>) -> orch_core::Result<()> {
-        // Only the replayed episode carries a recorded branch; the others are live.
-        let recorded = (task == "tsk_e0000002").then(|| replay_branch_of(task));
-        assert_eq!(branch, recorded.as_deref());
-        self.0[task].cleanup_for_task(task, None).await
+        self.0[task].cleanup_for_task(task, branch).await
     }
 }
 
@@ -168,11 +128,6 @@ async fn replay_corpus() {
         record.policy.decision = Some(DecisionContext::ExplicitOverride);
         let path = f.root.path().join(&task);
         std::fs::create_dir(&path).unwrap();
-        if index == 2 {
-            let display = f.root.path().join("workspaces").join(&task);
-            publish_attempt_evidence(storage.as_ref(), &record, display.display().to_string())
-                .await;
-        }
         let (entered, calls) = mpsc::unbounded_channel();
         workspaces.insert(
             task.clone(),
@@ -207,6 +162,7 @@ async fn replay_corpus() {
         Arc::new(Runtime::new(deps, runtime_spool.clone(), corpus[0].0.lineage.clone()).unwrap());
 
     let mut finished = Vec::new();
+    let mut fresh_intent = None;
     let mut finish_callbacks = 0;
     let mut deliveries = 0;
     let mut completions = 0;
@@ -217,15 +173,15 @@ async fn replay_corpus() {
         let lease = lease.as_ref().unwrap();
         let workspace = &cleanup.0[&record.task];
         let cut = match episode {
-            2 | 3 | 4 | 6 | 7 => Some(Arc::new(Cut {
+            3 | 4 | 6 | 7 => Some(Arc::new(Cut {
                 control: control.clone(),
                 fault: if episode == 4 {
                     CommitFault::RolledBackUnknown
                 } else {
                     CommitFault::CommittedUnknown
                 },
-                submission: if matches!(episode, 2 | 6) { 2 } else { 1 },
-                finish: !matches!(episode, 2 | 6),
+                submission: if episode == 6 { 2 } else { 1 },
+                finish: episode != 6,
                 expect_removal: false,
                 entered: Notify::new(),
                 release: Notify::new(),
@@ -278,62 +234,29 @@ async fn replay_corpus() {
                 corpus_footprint(storage.as_ref(), record).await.0.as_ref(),
                 Some(lease)
             );
-            let admission = runtime.admit_claim();
-            tokio::pin!(admission);
-            tokio::select! {
-                call = calls.recv() => assert_eq!(call, Some(1)),
-                result = &mut admission => panic!("replay returned before checked disposal: {result:?}"),
-            }
-            let intent = runtime.finish.workspace_intent(&record.run).await.unwrap();
+            // The settled replay has no independent attempt evidence (#834): its
+            // removal is refused, so claims stay closed from here on.
+            let admission = runtime.admit_claim().await.unwrap();
+            assert!(
+                matches!(admission, Err(Blocked::Recovery)),
+                "fresh replay settled and refused"
+            );
+            let intent = runtime
+                .finish
+                .workspace_intent(&record.run)
+                .await
+                .expect("fresh replay intent");
             assert!(ack.traversed.lock().unwrap().contains(&record.run));
-            assert!(runtime.continuations.disposals.holds(lease, &intent));
-            assert_eq!(
-                storage
-                    .read(caller())
-                    .await
-                    .unwrap()
-                    .read_intent(intent.id)
-                    .await
-                    .unwrap(),
-                Some(intent.clone())
-            );
-            assert!(
-                !runtime_spool
-                    .select_exact(record.clone())
-                    .await
-                    .unwrap()
-                    .is_some()
-            );
-            workspace.release_first.notify_one();
-            let cut = cut.as_ref().unwrap();
-            tokio::select! {
-                () = cut.entered.notified() => {}
-                result = &mut admission => panic!("replay returned without confirming the disposal commit: {result:?}"),
-            }
-            assert!(runtime.continuations.disposals.holds(lease, &intent));
-            assert_eq!(
-                runtime.finish.workspace_intent(&record.run).await.as_ref(),
-                Some(&intent)
-            );
-            let view = storage.read(caller()).await.unwrap();
-            assert!(
-                view.read_intent(intent.id)
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .done_at
-                    .is_some()
-            );
-            drop(view);
-            cut.release.notify_one();
-            drop(admission.await.unwrap().expect("fresh replay disposed"));
-            assert!(runtime.finish.workspace_intent(&record.run).await.is_none());
+            assert!(!runtime.continuations.disposals.holds(lease, &intent));
             assert!(matches!(
                 runtime.resolve_disposal(&record.run, intent.id).await,
                 Err(Error::Store(StoreError::StaleEpoch))
             ));
-            assert!(!workspace.path.exists());
-            completions += 1;
+            assert!(calls.try_recv().is_err());
+            eprintln!(
+                "R2 e2: claim admission traversed and settled fresh spool; explicit resolution refused the unregistered disposal"
+            );
+            fresh_intent = Some((record.run.clone(), intent.clone()));
             intent
         } else {
             let mut settlement = tokio::spawn({
@@ -509,7 +432,7 @@ async fn replay_corpus() {
             if episode == 7 {
                 let report = recovery.await.unwrap();
                 assert_eq!(report.restart_remaining, 0);
-                assert!(report.finish.claims_allowed());
+                assert_only_e2_refused(&report.finish);
                 eprintln!(
                     "R2 e7: the waiting startup admission entered real recovery after settlement"
                 );
@@ -540,7 +463,7 @@ async fn replay_corpus() {
             }
         }
         finish_callbacks += physical_finishes;
-        let expected_writes = physical_finishes + 1;
+        let expected_writes = physical_finishes + usize::from(episode != 2);
         assert_eq!(
             writes.submits.load(Ordering::SeqCst),
             expected_writes,
@@ -558,13 +481,10 @@ async fn replay_corpus() {
             .await
             .unwrap();
         assert!(matches!(duplicate.as_ref(), Ok(Outcome::Replay(Some(run))) if run == &record.run));
-        drop(
-            runtime
-                .admit_claim()
-                .await
-                .unwrap()
-                .expect("duplicate claim offer inert"),
-        );
+        // From e2 on its refused replay keeps claims closed; the offer is inert.
+        let claim = runtime.admit_claim().await.unwrap();
+        assert_eq!(claim.is_ok(), episode < 2, "R2 e{episode}: claim admission");
+        drop(claim);
         assert_eq!(
             writes.submits.load(Ordering::SeqCst),
             expected_writes,
@@ -595,9 +515,9 @@ async fn replay_corpus() {
                     (durable.id, durable.created_at, &durable.payload),
                     (intent.id, intent.created_at, &intent.payload)
                 );
-                assert!(durable.done_at.is_some());
-                assert!(ticket.is_none());
-                assert!(!cleanup.0[&offered.task].path.exists());
+                assert_eq!(durable.done_at.is_some(), i != 1);
+                assert_eq!(ticket.as_ref(), (i == 1).then_some(intent));
+                assert_eq!(cleanup.0[&offered.task].path.is_dir(), i == 1);
             } else {
                 assert_eq!(held.as_ref(), original_lease.as_ref());
                 assert_eq!((&run, &task), (original_run, original_task));
@@ -616,13 +536,15 @@ async fn replay_corpus() {
             selected.len()
         );
     }
-    assert_eq!((finish_callbacks, deliveries, completions), (8, 6, 7));
+    assert_eq!((finish_callbacks, deliveries, completions), (8, 6, 6));
     assert_eq!(ack.attempts.load(Ordering::SeqCst), 9);
     assert_eq!(ack.removals.load(Ordering::SeqCst), 7);
     assert_eq!(*ack.traversed.lock().unwrap(), [corpus[1].0.run.clone()]);
     assert_eq!(ack.publications.load(Ordering::SeqCst), 7);
     assert_eq!(std::fs::read(&canary).unwrap(), b"untouched");
     assert!(!runtime.continuations.disposals.pending());
+    let (run, intent) = fresh_intent.unwrap();
+    assert_eq!(runtime.finish.workspace_intent(&run).await, Some(intent));
     let view = storage.read(caller()).await.unwrap();
     assert_eq!(view.read_totals().await.unwrap().runs, 7);
     assert!(view.read_leases().await.unwrap().is_empty());
@@ -632,123 +554,6 @@ async fn replay_corpus() {
     drop(router);
     drop(storage);
     assert_skipped_landing(sql, corpus.len()).await;
-}
-
-#[tokio::test]
-async fn startup_replay_disposes_the_checked_workspace_after_reopening_file_storage() {
-    let workspace = BoundFixture::new();
-    workspace.init_git();
-    let file = Fixture::new("file").await;
-    let deps = elapsed_stop::dependencies_for(&file, workspace.root.path()).await;
-    let stage = stage_workspace_finish(&deps, "run_replay", "tsk_replay", "agt_replay").await;
-    let unrelated = disposal_record_for(
-        file.storage.as_ref(),
-        "p",
-        "run_other",
-        "tsk_other",
-        "agt_other",
-    )
-    .await;
-    let unrelated_before = corpus_footprint(file.storage.as_ref(), &unrelated).await;
-    let spool = disposal_test_spool(&file).await;
-    spool.persist(stage.record.clone()).await.unwrap();
-
-    let reopen = || reopen_disposal_file_storage(&file);
-    let runtime = Runtime::new(
-        deps.rebound(reopen()),
-        spool.clone(),
-        stage.record.lineage.clone(),
-    )
-    .unwrap();
-    let report = runtime.recover_startup().await.unwrap();
-    assert!(report.finish.claims_allowed());
-    assert_eq!(report.restart_remaining, 1);
-    assert_eq!(report.pending_disposals, 0);
-    assert!(!stage.path.exists());
-    assert!(
-        spool
-            .select_exact(stage.record.clone())
-            .await
-            .unwrap()
-            .is_none()
-    );
-    let storage = reopen();
-    let snapshot = storage.read(caller()).await.unwrap();
-    let intent = snapshot.read_intent(1).await.unwrap().unwrap();
-    assert_eq!(
-        intent.payload,
-        orch_core::store::intents::IntentPayload::WorkspaceRemove {
-            task: stage.record.task.clone()
-        }
-    );
-    assert!(intent.done_at.is_some());
-    assert_eq!(
-        corpus_footprint(storage.as_ref(), &unrelated).await,
-        unrelated_before
-    );
-    runtime.shutdown().await;
-    drop(runtime);
-
-    let restarted =
-        Runtime::new(deps.rebound(reopen()), spool, stage.record.lineage.clone()).unwrap();
-    assert_eq!(restarted.recover_startup().await.unwrap().finish.removed, 0);
-    let snapshot = storage.read(caller()).await.unwrap();
-    assert_eq!(snapshot.read_intent(intent.id).await.unwrap(), Some(intent));
-    assert_eq!(
-        corpus_footprint(storage.as_ref(), &unrelated).await,
-        unrelated_before
-    );
-    restarted.shutdown().await;
-}
-
-#[tokio::test]
-async fn startup_replay_refuses_a_changed_attempt_before_workspace_cleanup() {
-    tokio::time::timeout(R2_OUTER, async {
-        let fixture = BoundFixture::new();
-        fixture.init_git();
-        let file = Fixture::new("file").await;
-        let deps = elapsed_stop::dependencies_for(&file, fixture.root.path()).await;
-        let stage = stage_workspace_finish(&deps, "run_replay", "tsk_replay", "agt_replay").await;
-        let unrelated = disposal_record_for(
-            file.storage.as_ref(), "p", "run_other", "tsk_other", "agt_other",
-        ).await;
-        let unrelated_before = corpus_footprint(file.storage.as_ref(), &unrelated).await;
-        let barrier = Arc::new(AckBarrier {
-            hold_ack_retry_return: true,
-            ..Default::default()
-        });
-        let spool = Arc::new(AckSpool {
-            inner: disposal_test_spool(&file).await,
-            barrier: barrier.clone(),
-        });
-        spool.persist(stage.record.clone()).await.unwrap();
-        let runtime = Runtime::new(deps, spool.clone(), stage.record.lineage.clone()).unwrap();
-        let mut recovery = std::pin::pin!(runtime.recover_startup());
-        tokio::select! {
-            () = barrier.return_held.notified() => {}
-            report = &mut recovery => panic!("startup returned before replay acknowledgement: {report:?}"),
-        }
-        let intent = runtime.finish.workspace_intent(&stage.record.run).await.unwrap();
-        let task_id = stage.record.task.clone();
-        file.storage.transaction(caller(), Lane::Entities, move |unit| {
-            let row = unit.get(EntityKind::Task, &task_id)?.unwrap();
-            let Entity::Task(mut task) = row.entity else { unreachable!() };
-            task.attempts += 1;
-            unit.update(Entity::Task(task), row.revision)
-        }).await.unwrap();
-        barrier.return_release.notify_one();
-        let report = recovery.await.unwrap();
-        assert!(report.finish.recovery_required);
-        assert!(!report.finish.claims_allowed());
-        assert_eq!(report.restart_remaining, 1);
-        assert!(stage.path.is_dir());
-        assert!(runtime.continuations.disposals.holds(&stage.lease, &intent));
-        assert_eq!(runtime.finish.workspace_intent(&stage.record.run).await.as_ref(), Some(&intent));
-        let view = file.storage.read(caller()).await.unwrap();
-        assert_eq!(view.read_intent(intent.id).await.unwrap(), Some(intent));
-        assert_eq!(corpus_footprint(file.storage.as_ref(), &unrelated).await, unrelated_before);
-        runtime.shutdown().await;
-    }).await.expect("startup replay test deadline");
 }
 
 #[derive(Default)]
@@ -839,18 +644,15 @@ impl TaskWorkspaceManager for NativeCorpusWorkspace {
     }
 
     async fn cleanup_for_task(&self, task: &str, branch: Option<&str>) -> orch_core::Result<()> {
-        match self.episode.selected() {
-            Some(gate) => {
-                E7Workspace {
-                    inner: self.inner.clone(),
-                    gate,
-                }
-                .cleanup_for_task(task, branch)
-                .await
-            }
-            None if task == "tsk_join_e2" => self.inner.cleanup_for_task(task, branch).await,
-            None => panic!("cleanup owns the selected episode"),
+        E7Workspace {
+            inner: self.inner.clone(),
+            gate: self
+                .episode
+                .selected()
+                .expect("cleanup owns the selected episode"),
         }
+        .cleanup_for_task(task, branch)
+        .await
     }
 }
 
@@ -941,7 +743,7 @@ async fn bound_r2_native_seven_episodes_and_outbound_b6_contest() {
         .expect("composed R2 watchdog")
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
     assert_eq!(report.restart_remaining, 0);
-    assert!(report.finish.claims_allowed());
+    assert_only_e2_refused(&report.finish);
 }
 
 type B6Outbound<'a> = (
@@ -987,16 +789,15 @@ impl JoinedR2 {
                 let fresh =
                     stage_workspace_finish(&runtime.deps, &run, "tsk_join_e2", "agt_join_e2").await;
                 select_native_finish(&gate, &fresh, writer.as_ref());
-                let ticket = replay_staged_e2(runtime, &spool, &fresh, Some(&gate)).await;
-                assert!(matches!(
-                    &observed.lock().unwrap()[before..],
-                    [crate::orchestrator::lifecycle_v2::finish::owner::FinishEvent::Forgot(run, id)]
-                        if run == &fresh.record.run && *id == ticket.id
-                ));
+                let ticket = replay_staged_e2(runtime, &spool, &fresh).await;
+                assert_eq!(
+                    observed.lock().unwrap().len(),
+                    before,
+                    "e2 was an opaque traversal without live B7"
+                );
                 assert_eq!(gate.executes.load(Ordering::SeqCst), 1);
-                assert_eq!(gate.completions.load(Ordering::SeqCst), 1);
-                assert_eq!(gate.cleanup_calls.load(Ordering::SeqCst), 1);
-                totals[2] += 1;
+                assert_eq!(gate.completions.load(Ordering::SeqCst), 0);
+                assert_eq!(gate.cleanup_calls.load(Ordering::SeqCst), 0);
                 verify_native_terminal(runtime, &fresh).await;
                 e2 = Some((fresh.record, ticket, fresh.path));
                 totals[0] += 1;
@@ -1056,8 +857,11 @@ impl JoinedR2 {
             }
             runs.push(run);
             if let Some((record, ticket, path)) = &e2 {
-                assert!(runtime.finish.workspace_intent(&record.run).await.is_none());
-                assert!(!path.exists());
+                assert_eq!(
+                    runtime.finish.workspace_intent(&record.run).await.as_ref(),
+                    Some(ticket)
+                );
+                assert!(path.is_dir());
                 let view = runtime.deps.storage.read(caller()).await.unwrap();
                 assert_eq!(
                     view.read_intent(ticket.id).await.unwrap().as_ref(),
@@ -1078,7 +882,7 @@ impl JoinedR2 {
                     .unwrap();
                 let report = runtime.recover_startup().await.unwrap();
                 assert_eq!(report.restart_remaining, 0);
-                assert!(report.finish.claims_allowed());
+                assert_only_e2_refused(&report.finish);
                 let view = runtime.deps.storage.read(caller()).await.unwrap();
                 assert_eq!(view.read_totals().await.unwrap(), before);
                 assert_eq!(*corpus.ack.acknowledged.lock().unwrap(), runs);
@@ -1095,7 +899,7 @@ impl JoinedR2 {
             spool,
             spool_dir,
             Arc::new(std::sync::Mutex::new(Vec::new())),
-            e2.expect("e2 completed its exact ticket"),
+            e2.expect("e2 retired with a retained ticket"),
         )
         .await;
         totals[0] += gate.executes.load(Ordering::SeqCst);
@@ -1114,7 +918,7 @@ impl JoinedR2 {
                 .chain(runs)
                 .collect::<Vec<_>>()
         );
-        assert_eq!(totals, [8, 6, 7]);
+        assert_eq!(totals, [8, 6, 6]);
         eprintln!(
             "R2 {adapter}: seven distinct publications; {} finish callbacks, {} B7 deliveries, {} B9 completions, 7 removals in 9 attempts",
             totals[0], totals[1], totals[2]
@@ -1203,7 +1007,7 @@ async fn exercise_file_r2(recovery_only: bool) {
         .expect("FileStorage R2 watchdog")
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
     assert_eq!(report.restart_remaining, 0);
-    assert!(report.finish.claims_allowed());
+    assert_only_e2_refused(&report.finish);
 }
 
 async fn file_lineage(file: &Fixture) -> String {
@@ -1449,7 +1253,7 @@ async fn native_live_episode(
                 }
                 let report = recovery.await.unwrap();
                 assert_eq!(report.restart_remaining, 0);
-                assert!(report.finish.claims_allowed());
+                assert_only_e2_refused(&report.finish);
                 assert_eq!(
                     gate.terminal_reentries.load(Ordering::SeqCst),
                     0,
@@ -1495,7 +1299,7 @@ async fn native_live_episode(
                 }
                 let report = recovery.await.unwrap();
                 assert_eq!(report.restart_remaining, 0);
-                assert!(report.finish.claims_allowed());
+                assert_only_e2_refused(&report.finish);
                 assert_eq!(gate.executes.load(Ordering::SeqCst), 2);
                 assert_eq!(gate.terminal_reentries.load(Ordering::SeqCst), 0);
             }
@@ -1799,10 +1603,12 @@ async fn outbound_waits_at_b6(
     assert!(futures::poll!(&mut dispatch).is_pending());
     claim_at_cleanup.notify_one();
     let (result, report) = tokio::join!(dispatch, recovery);
-    assert_eq!(result.unwrap(), Dispatched::Blocked("unavailable"));
+    // e2's refused replay keeps claims closed (#834), so the outbound claim ends at
+    // the recovery gate instead of reaching the peer's own "unavailable" answer.
+    assert_eq!(result.unwrap(), Dispatched::Blocked("recovery"));
     let report = report.unwrap();
     assert_eq!(report.restart_remaining, 0);
-    assert!(report.finish.claims_allowed());
+    assert_only_e2_refused(&report.finish);
     let view = runtime.deps.storage.read(caller()).await.unwrap();
     assert!(
         view.read_peer_reservation("fixture", key)
