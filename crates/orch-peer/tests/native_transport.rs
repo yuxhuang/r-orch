@@ -3075,6 +3075,7 @@ mod r39 {
     /// order it exercises is the required one: the transport is joined first.
     mod adverse {
         use super::*;
+        use orch_core::remote::{RemoteExecuteHandle, RemoteSubmit};
         use orch_core::store::{
             Filter, PageRequest,
             leases::{Lease, restart::PeerReservationState},
@@ -3722,12 +3723,113 @@ mod r39 {
 
         const TASK_WIDE: &str = "tsk_r39_wide";
 
+        const READINESS_PIN: &str = "r39-readiness-only";
+
+        #[derive(Debug, PartialEq, Eq)]
+        struct SubmitAttempt {
+            alias: String,
+            key: String,
+            accepted: bool,
+        }
+
+        #[derive(Clone, Default)]
+        struct SubmitLedger(Arc<Mutex<Vec<SubmitAttempt>>>);
+
+        impl SubmitLedger {
+            fn accepted_count(&self) -> usize {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|row| row.accepted)
+                    .count()
+            }
+
+            fn assert_attempt(&self, run: Option<&str>, accepted: bool, tag: &str) {
+                let expected = run.map(|key| SubmitAttempt {
+                    alias: ALIAS.into(),
+                    key: key.into(),
+                    accepted,
+                });
+                assert_eq!(
+                    self.0.lock().unwrap().as_slice(),
+                    expected.as_slice(),
+                    "{tag}: original Submit attempts"
+                );
+            }
+        }
+
+        // Record the native authority's answer at the enqueue boundary. The
+        // socket reader records delivery independently.
+        struct ObservedAuthority {
+            inner: Arc<dyn RemoteExecutionAuthority>,
+            submits: SubmitLedger,
+        }
+
+        #[async_trait]
+        impl RemoteExecutionAuthority for ObservedAuthority {
+            fn pin_original(&self, alias: &str, key: &str) -> Result<()> {
+                self.inner.pin_original(alias, key)
+            }
+
+            fn pin_selected(&self, alias: &str, key: &str, worker: &str) -> Result<()> {
+                self.inner.pin_selected(alias, key, worker)
+            }
+
+            fn preflight_original(&self, request: &RemoteSubmit) -> Result<()> {
+                self.inner.preflight_original(request)
+            }
+
+            fn submit_original(&self, request: RemoteSubmit) -> Result<RemoteExecuteHandle> {
+                let alias = request.alias.clone();
+                let key = request.exec_key.clone();
+                let result = self.inner.submit_original(request);
+                self.submits.0.lock().unwrap().push(SubmitAttempt {
+                    alias,
+                    key,
+                    accepted: result.is_ok(),
+                });
+                result
+            }
+
+            fn original_binding(
+                &self,
+                alias: &str,
+                key: &str,
+            ) -> Result<orch_core::store::leases::restart::ExecutionIdentity> {
+                self.inner.original_binding(alias, key)
+            }
+
+            fn rehydrate_original(
+                &self,
+                binding: orch_core::store::leases::restart::ExecutionIdentity,
+            ) -> Result<RemoteExecuteHandle> {
+                self.inner.rehydrate_original(binding)
+            }
+
+            fn acknowledge_closed(&self, closure: &KnownPeerClosure) -> Result<()> {
+                self.inner.acknowledge_closed(closure)
+            }
+
+            async fn observe_terminal(
+                &self,
+                transition: PeerTransition,
+            ) -> Result<Arc<RemoteOutcome>> {
+                self.inner.observe_terminal(transition).await
+            }
+
+            async fn observe(&self, transition: PeerTransition) -> Result<()> {
+                self.inner.observe(transition).await
+            }
+        }
+
         /// The same construction as `open`, with `extra` tasks seeded beside
         /// the three, and the first task's description as given.
         async fn open_with(
             listener: &tokio::net::TcpListener,
             extra: Vec<Entity>,
             one: String,
+            submits: Option<SubmitLedger>,
         ) -> Live {
             let (root, data) = owner::root();
             let mut tasks = vec![
@@ -3791,12 +3893,15 @@ mod r39 {
                     .unwrap();
             let bridge = transport.bridge();
             let authority = transport.execution_authority();
+            let installed: Arc<dyn RemoteExecutionAuthority> = match submits {
+                Some(submits) => Arc::new(ObservedAuthority {
+                    inner: authority.clone(),
+                    submits,
+                }),
+                None => authority.clone(),
+            };
             runtime
-                .install_transport(
-                    bridge.clone(),
-                    authority.clone(),
-                    transport.take_recovered(),
-                )
+                .install_transport(bridge.clone(), installed, transport.take_recovered())
                 .unwrap();
             transport.start();
             let (io, _controller) = tokio::time::timeout(
@@ -3825,19 +3930,24 @@ mod r39 {
             }
         }
 
-        /// `open`, and then the worker is selectable. A request whose Submit
-        /// cannot fit one frame is refused as `Unsendable` only after the worker
-        /// has been selected and before any claim, so it proves readiness and
-        /// leaves nothing behind. A dispatch that follows then has no "not ready"
-        /// attempt to retry, and every poll it takes is on the claim's own path,
-        /// which does not depend on how long the link took to come up.
         async fn open_ready(listener: &tokio::net::TcpListener, weight: Weight) -> Live {
+            open_ready_with(listener, weight, None).await
+        }
+
+        async fn open_ready_with(
+            listener: &tokio::net::TcpListener,
+            weight: Weight,
+            submits: Option<SubmitLedger>,
+        ) -> Live {
             let live = open_with(
                 listener,
                 vec![owner::task(TASK_WIDE, "\\".repeat(560_000))],
                 weight.description(),
+                submits,
             )
             .await;
+            let authority = live.authority.as_ref().unwrap();
+            let mut pin_refusal = None;
             tokio::time::timeout(Duration::from_secs(10), async {
                 loop {
                     match live
@@ -3852,10 +3962,32 @@ mod r39 {
                         other => panic!("the readiness probe was {other:?}"),
                     }
                 }
+
+                // An oversized request never reaches the pin. Require the
+                // selected instance to accept a disposable key before polling
+                // the measured call. This key never gets a claim or Submit.
+                loop {
+                    match authority.pin_selected(ALIAS, READINESS_PIN, owner::WORKER) {
+                        Ok(()) => break,
+                        Err(refusal) => pin_refusal = Some(refusal),
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
             })
             .await
-            .expect("the worker became selectable");
+            .unwrap_or_else(|_| {
+                panic!("the selected worker never accepted a pin: {pin_refusal:?}")
+            });
             live
+        }
+
+        async fn open_observed(
+            listener: &tokio::net::TcpListener,
+            weight: Weight,
+        ) -> (Live, SubmitLedger) {
+            let submits = SubmitLedger::default();
+            let live = open_ready_with(listener, weight, Some(submits.clone())).await;
+            (live, submits)
         }
 
         /// How heavy the claimed task is. A heavy task's description, and so
@@ -3883,14 +4015,20 @@ mod r39 {
         /// last.
         async fn polls_to_finish(weight: Weight) -> usize {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let live = open_ready(&listener, weight).await;
+            let (mut live, submits) = open_observed(&listener, weight).await;
             let (outcome, polls) = drive(
                 live.runtime()
                     .dispatch_remote(remote(TASK_ONE, "calibration")),
                 usize::MAX,
             )
             .await;
-            submitted(TASK_ONE, outcome.expect("driven to its end").unwrap());
+            let (_, run, _) = submitted(TASK_ONE, outcome.expect("driven to its end").unwrap());
+            live.until_submits(1).await;
+            live.transport.take().unwrap().shutdown().await;
+            live.until_eof().await;
+            live.runtime().shutdown().await;
+            submits.assert_attempt(Some(&run), true, "live calibration");
+            assert_eq!(live.submitted_keys(), vec![run], "live calibration");
             polls
         }
 
@@ -4133,15 +4271,95 @@ mod r39 {
             );
         }
 
-        /// Where the claim of a lost caller ended, as the worker and the
-        /// durable rows say.
+        struct ParkedClaim<F> {
+            claim: Claim,
+            release: tokio::sync::oneshot::Sender<()>,
+            caller: Option<F>,
+        }
+
+        async fn park_claim(
+            runtime: &NativeRuntime,
+            key: &'static str,
+            keep: bool,
+        ) -> ParkedClaim<
+            impl Future<Output = std::result::Result<NativeRemoteOutcome, NativeRemoteError>>,
+        > {
+            let (admitted, admission) = tokio::sync::oneshot::channel();
+            let (proceed, caller_lost) = tokio::sync::oneshot::channel();
+            let (committed, commitment) = tokio::sync::oneshot::channel();
+            let (release, released) = tokio::sync::oneshot::channel();
+            let mut dispatch = Box::pin(
+                orch_engine::peer_facade::R39ClaimBarrier {
+                    admitted,
+                    caller_lost,
+                    committed,
+                    release: released,
+                }
+                .scope(runtime.dispatch_remote(remote(TASK_ONE, key))),
+            );
+            tokio::select! {
+                arrived = admission => arrived.expect("the claim was admitted"),
+                reply = &mut dispatch => panic!("dispatch returned before admission: {reply:?}"),
+                _ = tokio::time::sleep(Duration::from_secs(10)) => panic!("claim admission timed out"),
+            }
+            let caller = if keep {
+                Some(dispatch)
+            } else {
+                drop(dispatch);
+                None
+            };
+            // In the kept case this signal only lets the barrier report the
+            // commit. The dispatch future is still owned by the test.
+            proceed
+                .send(())
+                .expect("admitted phase still owns the barrier");
+            let identity = tokio::time::timeout(Duration::from_secs(10), commitment)
+                .await
+                .expect("the claim committed")
+                .expect("the claim reached the barrier");
+            assert_eq!(identity.0, TASK_ONE);
+            assert!(!identity.1.is_empty());
+            assert!(identity.2 > 0);
+            ParkedClaim {
+                claim: Claim::named(identity),
+                release,
+                caller,
+            }
+        }
+
+        fn release_after_join(
+            live: &Live,
+            submits: &SubmitLedger,
+            release: tokio::sync::oneshot::Sender<()>,
+            tag: &str,
+        ) {
+            assert_handles_revoked(live, tag);
+            submits.assert_attempt(None, false, tag);
+            assert!(
+                live.submitted_keys().is_empty(),
+                "{tag}: wire before release"
+            );
+            release
+                .send(())
+                .expect("claim still parked after transport join");
+        }
+
+        fn assert_wire(keys: &[String], accepted: Option<&str>, require_delivery: bool, tag: &str) {
+            match keys {
+                [] if !require_delivery => {}
+                [key] if Some(key.as_str()) == accepted => {}
+                _ => panic!("{tag}: wire keys {keys:?} for accepted enqueue {accepted:?}"),
+            }
+        }
+
+        /// Where a claim ended, as the enqueue boundary and durable rows say.
         #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
         enum Ended {
             /// No lease, no Run, no Submit.
             Nowhere,
             /// Committed, and the stopped transport refused the one Submit.
             HeldUnsent,
-            /// Committed, and the one Submit crossed before the transport stopped.
+            /// Committed, and the transport accepted the one Submit.
             Submitted,
         }
 
@@ -4181,21 +4399,50 @@ mod r39 {
             drain: Drain,
             weight: Weight,
         ) -> (Ended, bool) {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let mut live = open_ready(&listener, weight).await;
-            let canaries = Canaries::of(&live);
-            let tag = format!("{weight:?}, {stop:?}, {drain:?}, lost after {polls} polls");
+            lost_caller_at(Some(polls), stop, drain, weight).await
+        }
 
-            let (lost, _) = drive(
-                live.runtime().dispatch_remote(remote(TASK_ONE, "lost")),
-                polls,
-            )
-            .await;
-            if stop == Stop::AfterFirstPhasePoll {
-                turns(1).await;
-            }
-            begin_stop(live.transport.take().unwrap()).await;
-            live.until_eof().await;
+        async fn lost_caller_at(
+            polls: Option<usize>,
+            stop: Stop,
+            drain: Drain,
+            weight: Weight,
+        ) -> (Ended, bool) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (mut live, submits) = open_observed(&listener, weight).await;
+            let canaries = Canaries::of(&live);
+            let point = polls.map_or_else(|| "commit".into(), |n| format!("poll {n}"));
+            let tag = format!("{weight:?}, {stop:?}, {drain:?}, lost at {point}");
+
+            let (lost, committed) = if let Some(polls) = polls {
+                let (lost, _) = drive(
+                    live.runtime().dispatch_remote(remote(TASK_ONE, "lost")),
+                    polls,
+                )
+                .await;
+                if matches!(lost, Some(Ok(NativeRemoteOutcome::Submitted { .. }))) {
+                    live.until_submits(1).await;
+                }
+                if stop == Stop::AfterFirstPhasePoll {
+                    turns(1).await;
+                }
+                begin_stop(live.transport.take().unwrap()).await;
+                live.until_eof().await;
+                (lost, None)
+            } else {
+                let parked = park_claim(live.runtime.as_ref().unwrap(), "lost", false).await;
+                submits.assert_attempt(None, false, &tag);
+                tokio::time::timeout(
+                    Duration::from_secs(10),
+                    live.transport.take().unwrap().shutdown(),
+                )
+                .await
+                .expect("transport joins while the lost claim is parked");
+                live.until_eof().await;
+                canaries.assert_held(&tag);
+                release_after_join(&live, &submits, parked.release, &tag);
+                (None, Some(parked.claim))
+            };
             assert_handles_revoked(&live, &tag);
             canaries.assert_held(&format!("{tag}: transport joined, owner not drained"));
             let submits_at_join = live.submits();
@@ -4238,43 +4485,42 @@ mod r39 {
                 "{tag}: the stopped transport sent nothing after it was joined"
             );
             let rows = terminal(&canaries.root, &canaries.seeded).await;
-            let (ended, mut claims) = match (rows.leases.len(), keys.len()) {
+            let (ended, mut claims) = match (rows.leases.len(), submits.accepted_count()) {
                 (0, 0) => (Ended::Nowhere, vec![]),
                 (1, 0) => (Ended::HeldUnsent, vec![Claim::lost(TASK_ONE)]),
-                (1, 1) => (
-                    Ended::Submitted,
-                    vec![Claim {
-                        task: TASK_ONE.into(),
-                        run: Some(keys[0].clone()),
-                        epoch: None,
-                    }],
-                ),
-                other => panic!("{tag}: leases and Submits {other:?}: {rows:?}"),
+                (1, 1) => (Ended::Submitted, vec![Claim::lost(TASK_ONE)]),
+                other => panic!("{tag}: leases and accepted Submits {other:?}: {rows:?}"),
             };
-            // A Submit that crossed was the finished dispatch's own, and the
-            // stopped transport was refused the one it had not yet sent. What
-            // that dispatch was told is every field it carries, and the run
-            // it names is the one the worker decoded.
+            let run = rows.lease(TASK_ONE).map(|lease| lease.run.as_str());
+            submits.assert_attempt(run, ended == Ended::Submitted, &tag);
+            assert_wire(
+                &keys,
+                run.filter(|_| ended == Ended::Submitted),
+                lost.is_some(),
+                &tag,
+            );
             if let Some(finished) = &lost {
-                assert_eq!(
-                    (ended, finished.is_ok()),
-                    (Ended::Submitted, true),
-                    "{tag}: {finished:?}"
-                );
-                let told = finished.as_ref().expect("checked above");
+                assert_eq!(ended, Ended::Submitted, "{tag}: {finished:?}");
+                let told = finished.as_ref().expect("the finished dispatch succeeded");
                 assert!(
                     matches!(told, NativeRemoteOutcome::Submitted { .. }),
-                    "{tag}: a Submit crossed and the caller was told {told:?}"
+                    "{tag}: an enqueue succeeded and the caller was told {told:?}"
                 );
-                let named = named_reply(TASK_ONE, told, &tag).expect("a Submitted names it");
-                assert_eq!(
-                    named.run.as_deref(),
-                    Some(keys[0].as_str()),
-                    "{tag}: the reply names another run than the Submit"
-                );
-                claims = vec![named];
+                claims = vec![named_reply(TASK_ONE, told, &tag).expect("a Submitted names it")];
+            }
+            let parked = committed.is_some();
+            if let Some(committed) = committed {
+                assert_eq!(ended, Ended::HeldUnsent, "{tag}: parked committed claim");
+                claims = vec![committed];
             }
             rows.assert_claims(&claims, &tag);
+            if parked {
+                assert_eq!(
+                    rows.reservations[0].as_ref().unwrap().state,
+                    PeerReservationState::Uncertain,
+                    "{tag}: the unsent claim stays uncertain for recovery"
+                );
+            }
             // The owner reports the outcome of the phase it joined: a claim
             // whose Submit was refused is the one typed failure here.
             assert_eq!(
@@ -4302,10 +4548,9 @@ mod r39 {
                 seen.insert(ended);
             }
             eprintln!("R39 a dispatch takes {total} polls; ended {seen:?}");
-            assert!(
-                seen.contains(&Ended::HeldUnsent),
-                "no point left an admitted claim whose Submit the stopped transport refused: {seen:?}"
-            );
+            let (parked, _) =
+                lost_caller_at(None, Stop::AfterFirstPhasePoll, Drain::Once, Weight::Light).await;
+            assert_eq!(parked, Ended::HeldUnsent);
         }
 
         #[tokio::test]
@@ -4363,13 +4608,14 @@ mod r39 {
         /// begins after the phase's first poll, as in the lost-caller sweep.
         /// What the caller is told is exact, so it binds the durable rows: a
         /// `Held` or `Submitted` names task, run and epoch.
-        async fn kept_caller_then_transport_first(polls: usize) -> Ended {
+        async fn kept_caller_then_transport_first(polls: Option<usize>) -> Ended {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let mut live = open_ready(&listener, Weight::Light).await;
+            let (mut live, submits) = open_observed(&listener, Weight::Light).await;
             let canaries = Canaries::of(&live);
-            let tag = format!("kept caller, {polls} polls before the stop");
+            let point = polls.map_or_else(|| "commit".into(), |n| format!("poll {n}"));
+            let tag = format!("kept caller, stop at {point}");
 
-            let outcome = {
+            let (outcome, committed, live_delivery) = if let Some(polls) = polls {
                 let runtime = live.runtime.as_ref().expect("the owner is held");
                 let hand = Hand::new();
                 let mut dispatch = Box::pin(runtime.dispatch_remote(remote(TASK_ONE, "kept")));
@@ -4385,15 +4631,36 @@ mod r39 {
                 }
                 match early {
                     Some(outcome) => {
+                        let live_delivery =
+                            matches!(outcome, Ok(NativeRemoteOutcome::Submitted { .. }));
+                        if live_delivery {
+                            live.until_submits(1).await;
+                        }
                         live.transport.take().unwrap().shutdown().await;
-                        outcome
+                        (outcome, None, live_delivery)
                     }
                     None => {
                         turns(1).await;
                         begin_stop(live.transport.take().unwrap()).await;
-                        dispatch.await
+                        (dispatch.await, None, false)
                     }
                 }
+            } else {
+                let parked = park_claim(live.runtime.as_ref().unwrap(), "kept", true).await;
+                submits.assert_attempt(None, false, &tag);
+                tokio::time::timeout(
+                    Duration::from_secs(10),
+                    live.transport.take().unwrap().shutdown(),
+                )
+                .await
+                .expect("transport joins while the kept claim is parked");
+                live.until_eof().await;
+                canaries.assert_held(&tag);
+                release_after_join(&live, &submits, parked.release, &tag);
+                let reply = tokio::time::timeout(Duration::from_secs(10), parked.caller.unwrap())
+                    .await
+                    .expect("kept caller receives the refused enqueue");
+                (reply, Some(parked.claim), false)
             };
             live.until_eof().await;
             assert_handles_revoked(&live, &tag);
@@ -4423,11 +4690,6 @@ mod r39 {
                 }
                 Ok(reply @ NativeRemoteOutcome::Submitted { .. }) => {
                     let named = named_reply(TASK_ONE, &reply, &tag).expect("a Submitted names it");
-                    assert_eq!(
-                        keys,
-                        vec![named.run.clone().expect("a reply names its run")],
-                        "{tag}"
-                    );
                     (Ended::Submitted, vec![named])
                 }
                 // A refusal before any commit: nothing at all, and an error
@@ -4438,7 +4700,28 @@ mod r39 {
                 }
                 other => panic!("{tag}: the kept caller was told {other:?}"),
             };
+            let run = claims.first().and_then(|claim| claim.run.as_deref());
+            submits.assert_attempt(run, ended == Ended::Submitted, &tag);
+            assert_wire(
+                &keys,
+                run.filter(|_| ended == Ended::Submitted),
+                live_delivery,
+                &tag,
+            );
             rows.assert_claims(&claims, &tag);
+            if let Some(committed) = committed {
+                assert_eq!(ended, Ended::HeldUnsent, "{tag}: parked committed claim");
+                assert_eq!(
+                    (&claims[0].run, claims[0].epoch),
+                    (&committed.run, committed.epoch),
+                    "{tag}: the Held reply names the parked claim"
+                );
+                assert_eq!(
+                    rows.reservations[0].as_ref().unwrap().state,
+                    PeerReservationState::Uncertain,
+                    "{tag}: the unsent claim stays uncertain for recovery"
+                );
+            }
             assert_eq!(
                 report.failed,
                 usize::from(ended == Ended::HeldUnsent),
@@ -4453,12 +4736,12 @@ mod r39 {
             let total = polls_to_finish(Weight::Light).await;
             let mut seen = std::collections::BTreeSet::new();
             for polls in loss_polls(total) {
-                seen.insert(kept_caller_then_transport_first(polls).await);
+                seen.insert(kept_caller_then_transport_first(Some(polls)).await);
             }
             eprintln!("R39 a dispatch takes {total} polls; ended {seen:?}");
-            assert!(
-                seen.contains(&Ended::HeldUnsent),
-                "no point told the caller its claim was held unsent: {seen:?}"
+            assert_eq!(
+                kept_caller_then_transport_first(None).await,
+                Ended::HeldUnsent
             );
         }
 
