@@ -113,9 +113,23 @@ const EXCEPTIONS: &[(&str, usize, &str)] = &[
          kill-on-drop bound cleanup",
     ),
     (
-        "orch-engine/src/orchestrator/lifecycle_v2/coordinator/tests.rs",
+        "orch-engine/src/container.rs",
         1,
-        "cfg(test) synthetic Git setup; env_clear, private HOME and disabled global config; synchronous output wait",
+        "cfg(test) restart_authority::tests::FileFixture::document runs /usr/bin/sha256sum \
+         with a path argument inside a #[cfg(test)] module whose parent is inactive, \
+         cfg(target_os = \"linux\") restart_authority; only test bodies call it, the \
+         synchronous output wait reaps the child, and the non-test library holds no such command. \
+         The exception is bound to that exact function body: a construction anywhere else in the \
+         mixed-build file, or in the fixture module once its #[cfg(test)] is gone, is rejected \
+         even when the file count stays one",
+    ),
+    (
+        "orch-engine/src/orchestrator/lifecycle_v2/coordinator/tests.rs",
+        2,
+        "cfg(test) synthetic Git setup, two sites; env_clear, private HOME and disabled global config; synchronous output wait. \
+         The second is NativeFixture::new in the #[cfg(test)] file_native module (the file is itself #[cfg(test)] pub(super) mod tests): \
+         /usr/bin/git init and an empty base commit in the fixture root with env_clear, HOME set to that root and GIT_CONFIG_NOSYSTEM; \
+         only test bodies construct the fixture",
     ),
     (
         "orch-engine/src/orchestrator/lifecycle_v2/coordinator/tests/regressions.rs",
@@ -331,6 +345,83 @@ fn constructions(t: &[String], names: &BTreeSet<String>) -> Vec<usize> {
         .collect()
 }
 
+const CONTAINER: &str = "orch-engine/src/container.rs";
+
+// Index of the brace that closes the one opened at `open`.
+fn closing(t: &[String], open: usize) -> usize {
+    let mut depth = 0;
+    for (i, s) in t.iter().enumerate().skip(open) {
+        if s == "{" {
+            depth += 1;
+        } else if s == "}" {
+            depth -= 1;
+            if depth == 0 {
+                return i;
+            }
+        }
+    }
+    panic!("unterminated block opened at token {open}");
+}
+
+// Bodies of the items whose header tokens, then `{`, sit directly in `within`
+// (not inside any nested block). Like the other guards, this reads tokens, so a
+// comment or string cannot supply a header and an attribute cannot be implied.
+fn direct_bodies(
+    t: &[String],
+    within: std::ops::Range<usize>,
+    header: &[&str],
+) -> Vec<std::ops::Range<usize>> {
+    let mut bodies = Vec::new();
+    let mut depth = 0usize;
+    let mut i = within.start;
+    while i < within.end {
+        let end = i + header.len();
+        if depth == 0
+            && end < within.end
+            && t[i..end].iter().zip(header).all(|(a, b)| a == b)
+            && t[end] == "{"
+        {
+            let close = closing(t, end);
+            bodies.push(end + 1..close);
+            i = close + 1;
+            continue;
+        }
+        match t[i].as_str() {
+            "{" => depth += 1,
+            "}" => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
+    }
+    bodies
+}
+
+// The mixed-build file `container.rs` may hold one construction, and only inside
+// `restart_authority::tests::FileFixture::document`: a `#[cfg(test)]` module
+// whose attribute sits directly on its header, one `impl FileFixture` and that
+// one function. The count alone would accept the same single construction
+// moved to production code, so the site must lie inside this body. A construction
+// elsewhere in the file, or in the module once its cfg(test) is removed, lies outside.
+fn reviewed_fixture_scope(relative: &str, t: &[String]) -> Option<Vec<std::ops::Range<usize>>> {
+    if relative != CONTAINER {
+        return None;
+    }
+    let module = ["pub", "(", "crate", ")", "mod", "restart_authority"];
+    let tests = ["#", "[", "cfg", "(", "test", ")", "]", "mod", "tests"];
+    let document = [
+        "fn", "document", "(", "&", "self", ")", "-", ">", "(", "String", ",", "u64", ")",
+    ];
+    let mut scope = Vec::new();
+    for module in direct_bodies(t, 0..t.len(), &module) {
+        for tests in direct_bodies(t, module, &tests) {
+            for fixture in direct_bodies(t, tests, &["impl", "FileFixture"]) {
+                scope.extend(direct_bodies(t, fixture, &document));
+            }
+        }
+    }
+    Some(scope)
+}
+
 #[test]
 fn daemon_linked_process_constructions_are_gated_or_explicitly_excluded() {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
@@ -362,6 +453,7 @@ fn daemon_linked_process_constructions_are_gated_or_explicitly_excluded() {
     let mut gated = BTreeMap::<String, usize>::new();
     for (relative, t) in &parsed {
         let ranges = gated_sections(t);
+        let fixture = reviewed_fixture_scope(relative, t);
         for site in constructions(t, &names) {
             if ranges.iter().any(|r| r.contains(&site)) {
                 *gated.entry(relative.clone()).or_default() += 1;
@@ -378,6 +470,13 @@ fn daemon_linked_process_constructions_are_gated_or_explicitly_excluded() {
                     .any(|(file, _, _)| *file == relative.as_str()),
                 "ungated process Command construction in {relative}, token {site}"
             );
+            if let Some(fixture) = &fixture {
+                assert!(
+                    fixture.iter().any(|r| r.contains(&site)),
+                    "process Command construction in {relative}, token {site}, is outside its \
+                     reviewed cfg(test) fixture function"
+                );
+            }
             *excluded.entry(relative.clone()).or_default() += 1;
         }
     }
@@ -424,4 +523,96 @@ fn guard_sees_aliases_and_ignores_literals_and_comments() {
         "use std::process::Command as Child; Child::new(p); // Command::new(x)\nlet s = r#\"Command::new(x) }\"#;",
     );
     assert_eq!(constructions(&t, &command_names(&[&t])).len(), 1);
+}
+
+// Synthetic container.rs: `restart_authority`, its `#[cfg(test)] mod tests`,
+// `impl FileFixture` and `fn document` around the given pieces.
+fn container_source(tests_cfg: &str, document: &str, sibling: &str, outside: &str) -> String {
+    format!(
+        "{outside} pub(crate) mod restart_authority {{ {sibling} {tests_cfg} mod tests {{ \
+         struct FileFixture; impl FileFixture {{ fn other(&self) {{ }} \
+         fn document(&self) -> (String, u64) {{ {document} }} }} }} }}"
+    )
+}
+
+// Whether each construction in `source` lies inside the reviewed fixture function.
+fn container_sites_in_scope(source: &str) -> Vec<bool> {
+    let t = tokens(source);
+    let names = command_names(&[&t]);
+    let scope = reviewed_fixture_scope(CONTAINER, &t).unwrap();
+    constructions(&t, &names)
+        .into_iter()
+        .map(|site| scope.iter().any(|r| r.contains(&site)))
+        .collect()
+}
+
+#[test]
+fn container_exception_is_bound_to_the_reviewed_fixture_function() {
+    const CALL: &str = "let _ = std::process::Command::new(p);";
+    const CFG: &str = "#[cfg(test)]";
+    fn case(tests_cfg: &str, document: &str, sibling: &str, outside: &str) -> Vec<bool> {
+        container_sites_in_scope(&container_source(tests_cfg, document, sibling, outside))
+    }
+    assert_eq!(case(CFG, CALL, "", ""), [true], "the reviewed site passes");
+    // Each of these keeps the single construction, so the file count alone passes.
+    assert_eq!(
+        case(CFG, "", "", &format!("fn production() {{ {CALL} }}")),
+        [false],
+        "moved to file level"
+    );
+    assert_eq!(
+        case(CFG, "", &format!("fn production() {{ {CALL} }}"), ""),
+        [false],
+        "moved into restart_authority outside the test module"
+    );
+    assert_eq!(
+        case(CFG, &format!("fn nested() {{ {CALL} }}"), "", ""),
+        [true],
+        "a nested item inside the reviewed body stays inside it"
+    );
+    assert_eq!(
+        case("", CALL, "", ""),
+        [false],
+        "the fixture module lost its cfg(test)"
+    );
+    assert_eq!(
+        case("#[cfg(not(test))]", CALL, "", ""),
+        [false],
+        "the fixture module is not cfg(test)"
+    );
+    // A second construction is counted by EXCEPTIONS, and is itself outside the body.
+    assert_eq!(
+        case(CFG, CALL, &format!("fn production() {{ {CALL} }}"), ""),
+        [false, true],
+        "an extra construction beside the reviewed one"
+    );
+    let sibling_fn = container_source(CFG, "", "", "").replace(
+        "fn other(&self) { }",
+        &format!("fn other(&self) {{ {CALL} }}"),
+    );
+    assert_eq!(
+        container_sites_in_scope(&sibling_fn),
+        [false],
+        "moved to another function of the fixture impl"
+    );
+    let renamed = container_source(CFG, CALL, "", "").replace("restart_authority", "unreviewed");
+    assert_eq!(
+        container_sites_in_scope(&renamed),
+        [false],
+        "the same fixture chain under another module"
+    );
+    let deeper = "fn run() { #[cfg(test)] mod tests { struct FileFixture; \
+                  impl FileFixture { fn document(&self) -> (String, u64) { \
+                  let _ = std::process::Command::new(p); } } } }";
+    let nested = container_source(CFG, "", deeper, "");
+    assert_eq!(
+        container_sites_in_scope(&nested),
+        [false],
+        "a look-alike module nested inside a function is not the reviewed one"
+    );
+    assert_eq!(
+        reviewed_fixture_scope("orch-engine/src/lib.rs", &tokens("fn f() {}")),
+        None,
+        "no other file gains a location binding"
+    );
 }

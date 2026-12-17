@@ -24,6 +24,7 @@ tracing.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 orch-core = { workspace = true, features = ["test-support"] }
+orch-engine = { workspace = true, features = ["r39-test-barrier"] }
 tokio = { workspace = true, features = ["test-util"] }
 
 [lints]

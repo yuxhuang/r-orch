@@ -27,6 +27,44 @@ use std::{
 };
 use tokio::{sync::oneshot, task::JoinSet};
 
+#[cfg(feature = "r39-test-barrier")]
+tokio::task_local! {
+    static R39_CLAIM: std::cell::Cell<Option<R39ClaimBarrier>>;
+}
+
+/// One integration fixture's claim handshake, scoped to its dispatch future.
+#[cfg(feature = "r39-test-barrier")]
+pub struct R39ClaimBarrier {
+    pub admitted: oneshot::Sender<()>,
+    pub caller_lost: oneshot::Receiver<()>,
+    pub committed: oneshot::Sender<(String, String, u64)>,
+    pub release: oneshot::Receiver<()>,
+}
+
+#[cfg(feature = "r39-test-barrier")]
+impl R39ClaimBarrier {
+    pub async fn scope<F: std::future::Future>(self, future: F) -> F::Output {
+        R39_CLAIM
+            .scope(std::cell::Cell::new(Some(self)), future)
+            .await
+    }
+}
+
+#[cfg(feature = "r39-test-barrier")]
+async fn park_r39_claim(
+    caller_lost: oneshot::Receiver<()>,
+    committed: oneshot::Sender<(String, String, u64)>,
+    release: oneshot::Receiver<()>,
+    lease: &Lease,
+    execution_key: &str,
+) {
+    caller_lost.await.expect("R39 caller dropped");
+    committed
+        .send((lease.task.clone(), execution_key.to_owned(), lease.epoch))
+        .expect("R39 fixture observes the committed claim");
+    release.await.expect("R39 fixture releases the claim");
+}
+
 type Result<T> = std::result::Result<T, Error>;
 pub(crate) type PhaseCompletion = Arc<Result<Phase>>;
 pub(crate) type JoinedPhase = std::result::Result<PhaseCompletion, Arc<tokio::task::JoinError>>;
@@ -403,8 +441,18 @@ impl PeerRuns {
         {
             return Err(Error::Association);
         }
+        #[cfg(feature = "r39-test-barrier")]
+        let barrier = R39_CLAIM.try_with(std::cell::Cell::take).ok().flatten();
         self.phase(move |owner, transport| {
             Box::pin(async move {
+                #[cfg(feature = "r39-test-barrier")]
+                let barrier = barrier.map(|barrier| {
+                    barrier
+                        .admitted
+                        .send(())
+                        .expect("R39 fixture awaits admission");
+                    (barrier.caller_lost, barrier.committed, barrier.release)
+                });
                 // The typed stop at the phase's own sample, before any claim
                 // state, pin or write. Nothing was admitted, so nothing is
                 // released.
@@ -474,6 +522,17 @@ impl PeerRuns {
                     .remove(&key);
                 if !valid {
                     return Err(Error::Association);
+                }
+                #[cfg(feature = "r39-test-barrier")]
+                if let Some((caller_lost, committed, release)) = barrier {
+                    park_r39_claim(
+                        caller_lost,
+                        committed,
+                        release,
+                        &created.lease,
+                        &request.exec_key,
+                    )
+                    .await;
                 }
                 // Success is a positive enqueue on the pinned link. A refusal
                 // after the commit keeps the fenced reservation held and is

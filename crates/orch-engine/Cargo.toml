@@ -8,6 +8,9 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+r39-test-barrier = []
+
 [dependencies]
 orch-domain.workspace = true
 orch-core.workspace = true
