@@ -15,7 +15,9 @@
 
 use std::collections::BTreeSet;
 
-use orch_domain::{Agent, Task};
+use orch_domain::{Agent, RunStatus, Task};
+
+use crate::store::{Entity, Record, leases::Lease, retries::Retry};
 
 /// A task as the scheduler sees it, with its place in the store's order.
 #[derive(Debug, Clone, PartialEq)]
@@ -27,6 +29,20 @@ pub struct SchedTask {
     pub task: Task,
 }
 
+impl SchedTask {
+    /// The task a stored record holds, ordered by the record's `position`. A
+    /// record of another kind is not a task and gives `None`.
+    pub fn from_record(record: Record) -> Option<Self> {
+        match record.entity {
+            Entity::Task(task) => Some(Self {
+                ordinal: record.position,
+                task: *task,
+            }),
+            _ => None,
+        }
+    }
+}
+
 /// An agent as the scheduler sees it, with its place in the store's order.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SchedAgent {
@@ -36,6 +52,20 @@ pub struct SchedAgent {
     /// own ordinal; a repeat is broken by agent id.
     pub ordinal: u64,
     pub agent: Agent,
+}
+
+impl SchedAgent {
+    /// The agent a stored record holds, ordered by the record's `position`. A
+    /// record of another kind is not an agent and gives `None`.
+    pub fn from_record(record: Record) -> Option<Self> {
+        match record.entity {
+            Entity::Agent(agent) => Some(Self {
+                ordinal: record.position,
+                agent: *agent,
+            }),
+            _ => None,
+        }
+    }
 }
 
 /// How far a task has got once something holds it. Every phase keeps the task
@@ -68,6 +98,34 @@ pub struct LeaseView {
     pub remote: bool,
 }
 
+impl LeaseView {
+    /// The view of a stored lease. `run` is the status of the run the lease
+    /// names, or `None` when no such run is recorded, and `remote` says whether
+    /// the leased agent is a peer's. The lease says what holds the task; the
+    /// run says how far it has got: a preparing run is `Preparing`, a running
+    /// one `Running`, one that has ended while the lease is still held (its
+    /// output is being collected) `Draining`, and a lease with no run `Claimed`.
+    pub fn from_lease(lease: &Lease, run: Option<RunStatus>, remote: bool) -> Self {
+        let phase = match run {
+            None => LeasePhase::Claimed,
+            Some(RunStatus::Preparing) => LeasePhase::Preparing,
+            Some(RunStatus::Running) => LeasePhase::Running,
+            Some(
+                RunStatus::Succeeded
+                | RunStatus::Failed
+                | RunStatus::TimedOut
+                | RunStatus::Cancelled,
+            ) => LeasePhase::Draining,
+        };
+        Self {
+            task_id: lease.task.clone(),
+            agent_id: Some(lease.agent.clone()),
+            phase,
+            remote,
+        }
+    }
+}
+
 /// A retry that is queued and not yet due.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RetryWait {
@@ -75,6 +133,17 @@ pub struct RetryWait {
     /// When the retry comes due. An entry whose time cannot be read is left out
     /// by the adapter: 1.0 never held a task back for one.
     pub due_at_ms: i64,
+}
+
+impl From<&Retry> for RetryWait {
+    /// The stored row says when the retry comes due, and nothing else of it
+    /// reaches the scheduler: the budget is the task's own count.
+    fn from(retry: &Retry) -> Self {
+        Self {
+            task_id: retry.task.clone(),
+            due_at_ms: retry.due_at,
+        }
+    }
 }
 
 /// What the caller asks for.
