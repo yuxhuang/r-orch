@@ -846,3 +846,58 @@ pub(super) async fn acknowledge(
     }
     Ok(())
 }
+
+#[cfg(test)]
+pub(super) mod recovery_fixture {
+    use super::*;
+    use orch_infra::{
+        data_dir::{DataDir, Holder, LockKind},
+        sqlite::{
+            SqliteStorage, StorageOptions,
+            test_support::{CommitControl, OfflineDatabase, open},
+        },
+        storage::v2::FileStorage,
+    };
+    use std::path::Path;
+
+    pub(in crate::orchestrator::lifecycle_v2) fn data(path: &Path) -> Arc<DataDir> {
+        Arc::new(
+            DataDir::acquire(
+                path,
+                &Holder {
+                    kind: LockKind::Daemon,
+                    pid: std::process::id(),
+                    started_at: "synthetic".into(),
+                    binary_version: "test".into(),
+                    executable: "/synthetic".into(),
+                },
+            )
+            .unwrap(),
+        )
+    }
+
+    pub(in crate::orchestrator::lifecycle_v2) fn sqlite(
+        data: &Arc<DataDir>,
+    ) -> (Arc<SqliteStorage>, CommitControl) {
+        let (store, controls) = open(data.clone(), StorageOptions::default()).unwrap();
+        (Arc::new(store), controls)
+    }
+
+    pub(in crate::orchestrator::lifecycle_v2) async fn restore(store: &SqliteStorage) {
+        let mut offline = OfflineDatabase::close(store.clone()).await.unwrap();
+        tokio::task::spawn_blocking(move || {
+            let image = offline.backup().unwrap();
+            offline.restore(image).unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    pub(in crate::orchestrator::lifecycle_v2) async fn file(
+        data: &Arc<DataDir>,
+        caller: Caller,
+    ) -> Authority {
+        let storage = Arc::new(FileStorage::native(data).unwrap());
+        Authority::begin_file(storage, caller, None).await.unwrap()
+    }
+}
