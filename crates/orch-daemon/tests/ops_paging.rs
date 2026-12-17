@@ -359,4 +359,16 @@ async fn a_read_the_adapter_expired_or_could_not_serve_is_typed() {
             "{token}"
         );
     }
+    let error = list_page(
+        &Failing("storage_unavailable_extra: fixture path"),
+        owner("me", "p"),
+        &list("task.list", "{}"),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        (error.code, error.execution),
+        (ErrorCode::General, Execution::Unknown)
+    );
+    assert_eq!(error.message.as_str(), "storage operation failed");
 }

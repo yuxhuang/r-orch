@@ -7,7 +7,8 @@ use orch_core::store::attention::AttentionFacts;
 use orch_core::store::{Entity, EntityKind, Lane, Storage, StorageExt, StoreError, UnitOfWork};
 use orch_core::test_support::{make_agent, make_run};
 use orch_daemon::ops::protocol3::{
-    Executed, ack_attention, execute_change, get_versioned, store_error, update_entity, versioned,
+    Executed, ack_attention, execute_reference_change as execute_change, get_versioned,
+    store_error, update_entity, versioned,
 };
 use orch_proto::error::{ErrorCode, Execution, exit};
 use orch_proto::v3::revision::Revision;
@@ -201,11 +202,7 @@ async fn a_missing_entity_is_stale_for_an_expected_revision_and_unnamed_for_none
         Execution::Unknown,
         "an error the port does not name"
     );
-    assert!(
-        body.message.contains("does not exist"),
-        "{:?}",
-        body.message
-    );
+    assert_eq!(body.message.as_str(), "storage operation failed");
 }
 
 #[tokio::test]
@@ -390,7 +387,7 @@ fn the_four_codes_come_from_the_ports_fixed_tokens() {
     ] {
         let body = store_error(&backend(text));
         assert_eq!(body.code, code, "{text}");
-        assert_eq!(body.execution, Execution::NotExecuted, "{text}");
+        assert_eq!(body.execution, Execution::Unknown, "{text}");
         assert_eq!(
             body.exit_code,
             if code == ErrorCode::Overloaded {
@@ -410,22 +407,72 @@ fn the_four_codes_come_from_the_ports_fixed_tokens() {
 }
 
 #[test]
-fn a_token_is_a_whole_word_at_the_start_of_the_message() {
-    for text in [
-        "the storage_unavailable thing",
-        "storage_unavailable_extra",
-        "snapshot_expiredX",
-        "xoverloaded",
-        "",
-        "disk full",
+fn storage_diagnostics_never_forward_backend_or_validation_details() {
+    let secret = "/private/db/fixture-key-01\n\x1b[31m";
+    for error in [
+        backend(secret),
+        backend(&format!("storage_unavailable: {secret}")),
+        StoreError::InvalidRequestKey(secret.into()),
+        StoreError::Backend(orch_core::Error::invalid_arguments(secret)),
+        StoreError::Backend(orch_core::Error::io(
+            "storage_unavailable",
+            secret,
+            std::io::Error::other("private fixture"),
+        )),
     ] {
-        let body = store_error(&backend(text));
-        assert_eq!(body.code, ErrorCode::General, "{text:?}");
-        assert_eq!(
-            body.execution,
-            Execution::Unknown,
-            "{text:?}: never implies a rollback it cannot prove"
-        );
+        let response = serde_json::to_string(&store_error(&error)).unwrap();
+        assert!(!response.contains("/private/db"), "{response}");
+    }
+    let io_with_token_like_context = orch_core::Error::io(
+        "storage_unavailable",
+        secret,
+        std::io::Error::other("private fixture"),
+    );
+    assert_eq!(
+        store_error(&StoreError::Backend(io_with_token_like_context)).code,
+        ErrorCode::General
+    );
+}
+
+#[test]
+fn stale_revision_escapes_and_bounds_the_entity_but_keeps_both_revisions() {
+    let body = store_error(&StoreError::StaleRevision {
+        kind: EntityKind::Task,
+        id: format!("tsk_{}-unreported-tail", "\x1b".repeat(200)),
+        expected: orch_core::store::Revision::ONE,
+        actual: Some(orch_core::store::Revision::ONE.next().unwrap()),
+    });
+    let message = body.message.as_str();
+    assert!(message.starts_with(r"stale revision for task tsk_\u{1b}"));
+    assert!(!message.chars().any(char::is_control));
+    assert!(!message.contains("unreported-tail"));
+    assert!(message.ends_with("expected revision 1, stored revision 2"));
+}
+
+#[test]
+fn a_token_is_a_whole_word_at_the_start_of_the_message() {
+    for token in [
+        "storage_unavailable",
+        "snapshot_expired",
+        "quota_exceeded",
+        "overloaded",
+    ] {
+        let expected = store_error(&backend(token));
+        for text in [format!("{token} private"), format!("{token}: private")] {
+            assert_eq!(store_error(&backend(&text)), expected, "{text:?}");
+        }
+        for text in [
+            format!("the {token}"),
+            format!("{token}_extra"),
+            format!("{token}\tprivate"),
+            format!(" {token}"),
+            token.to_uppercase(),
+        ] {
+            let body = store_error(&backend(&text));
+            assert_eq!(body.code, ErrorCode::General, "{text:?}");
+            assert_eq!(body.execution, Execution::Unknown, "{text:?}");
+            assert!(body.hint.is_none(), "{text:?}");
+        }
     }
 }
 

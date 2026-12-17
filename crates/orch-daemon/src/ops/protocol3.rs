@@ -3,8 +3,8 @@
 //! Nothing here is reachable from a session yet: the daemon decodes
 //! [`orch_proto::frame::RequestFrame`] and runs on the 1.0 file engine, and this
 //! module is not called by [`ServiceHandler`](super::ServiceHandler). It is the
-//! part of the protocol-3 dispatcher that needs only the storage port, and it is
-//! tested against the port's reference implementation:
+//! part of the protocol-3 dispatcher that uses the storage port and SQLite
+//! write receipts:
 //!
 //! - [`request_hash`] and [`canonical_json`]: what a request key is bound to;
 //! - [`execute_change`]: authorize, look the key up, run the change and store the
@@ -19,12 +19,17 @@
 //! from the authenticated connection, call the authorization matrix (T18) before
 //! [`execute_change`], and choose the clock.
 
+use std::future::Future;
+use std::time::{Duration, Instant};
+
 use orch_core::store::attention::Attention;
 use orch_core::store::request_keys::{KeyCheck, RequestScope};
 use orch_core::store::{
-    self, Caller, Entity, EntityKind, Filter, Lane, PageRequest, Record, Storage, StorageExt,
-    StoreError, UnitOfWork,
+    self, Caller, Entity, EntityKind, Filter, Lane, PageRequest, Record, Storage, StoreError,
+    UnitOfWork, WriteWork,
 };
+use orch_domain::DomainError;
+use orch_infra::sqlite::{SqliteStorage, WriteOutcome};
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
 use orch_proto::ops::Request;
 use orch_proto::v3::page::{Cursor, Page, Sort, invalid_cursor_error};
@@ -106,104 +111,138 @@ fn stored(actual: Option<store::Revision>) -> String {
     )
 }
 
-/// The leading word of a backend failure that the storage adapters spell as a
-/// fixed token, or `None`. `storage_unavailable` may continue after a colon with
-/// the connection and the cause (spec "Protocol 3 and errors").
-fn backend_token(message: &str) -> Option<&'static str> {
-    const TOKENS: [&str; 4] = [
-        "storage_unavailable",
-        "snapshot_expired",
-        "overloaded",
-        "quota_exceeded",
-    ];
-    let head = message.split([':', ' ']).next().unwrap_or("");
-    TOKENS.into_iter().find(|token| *token == head)
+fn display_entity_id(id: &str) -> String {
+    // Leave room for both revisions even if every identifier character escapes.
+    let mut chars = id.chars();
+    let prefix: String = chars.by_ref().take(128).collect();
+    let mut escaped = orch_proto::path::escape_controls(&prefix);
+    if chars.next().is_some() {
+        escaped.push('…');
+    }
+    escaped
 }
 
-/// How an error of the storage port is worded on the wire (spec R51).
-///
-/// The port carries the writer and reader failures as `Backend` errors whose text
-/// starts with a fixed token (`orch-infra`'s `sqlite::storage`: `backend("snapshot_expired")`,
-/// `overloaded`, `storage_unavailable: …`); they are told apart by that token,
-/// which is the representation plan "Reader snapshots on SQLite", step 4, leaves
-/// to this contract. A failure the port does not name is `Execution::Unknown`:
-/// the daemon never implies a rollback it cannot prove.
-///
-/// `InvalidCursor` is `invalid_arguments` with the one message a walker restarts
-/// on (R49); protocol 3 adds no fifth code for it.
+/// Only the adapter's token carrier may select a public backend category.
+/// A suffix after an ASCII space or colon is diagnostic input, never public text.
+fn backend_category(error: &StoreError) -> Option<(ErrorCode, &'static str)> {
+    let StoreError::Backend(orch_core::Error::Domain(DomainError::Other(text))) = error else {
+        return None;
+    };
+    match text.split([':', ' ']).next()? {
+        "storage_unavailable" => Some((ErrorCode::StorageUnavailable, "storage unavailable")),
+        "snapshot_expired" => Some((ErrorCode::SnapshotExpired, "snapshot expired")),
+        "overloaded" => Some((ErrorCode::Overloaded, "storage overloaded")),
+        "quota_exceeded" => Some((ErrorCode::QuotaExceeded, "storage quota exceeded")),
+        _ => None,
+    }
+}
+
+fn domain_category(domain: &DomainError) -> (ErrorCode, &'static str) {
+    use ErrorCode::*;
+    match domain {
+        DomainError::InvalidArguments(_) => (InvalidArguments, "invalid storage arguments"),
+        DomainError::NotInitialized => (NotInitialized, "storage is not initialized"),
+        DomainError::LockConflict(_) => (LockConflict, "storage lock conflict"),
+        DomainError::AgentAdapter { .. } => (AgentAdapter, "agent adapter unavailable"),
+        DomainError::Workspace { .. } => (Workspace, "workspace operation failed"),
+        DomainError::TaskNotFound(_)
+        | DomainError::AgentNotFound(_)
+        | DomainError::GoalNotFound(_)
+        | DomainError::TeamNotFound(_)
+        | DomainError::MessageNotFound(_) => (NotFound, "entity not found"),
+        DomainError::TaskAlreadyRunning { .. }
+        | DomainError::InvalidTransition { .. }
+        | DomainError::GoalHasPendingTasks { .. } => {
+            (Conflict, "storage operation conflicts with current state")
+        }
+        DomainError::NoAgents => (General, "no agents configured"),
+        DomainError::Other(_) => (General, "storage operation failed"),
+    }
+}
+
+/// Public storage diagnostics (R51). Backend tokens identify the category only.
 pub fn store_error(error: &StoreError) -> ErrorBody {
-    use ErrorCode::{Conflict, General, InvalidArguments};
-    let not_executed = Execution::NotExecuted;
-    match error {
+    let execution = match error {
+        StoreError::Backend(_) => Execution::Unknown,
+        _ => Execution::NotExecuted,
+    };
+    store_error_with_execution(error, execution)
+}
+
+fn store_error_with_execution(error: &StoreError, execution: Execution) -> ErrorBody {
+    use ErrorCode::{Conflict, General, InvalidArguments, StaleRevision};
+    let (code, message) = match error {
         StoreError::StaleRevision {
             kind,
             id,
             expected,
             actual,
-        } => ErrorBody::new(
-            ErrorCode::StaleRevision,
-            &format!(
-                "stale revision for {} {id}: expected revision {}, stored revision {}",
-                kind_name(*kind),
-                expected.get(),
-                stored(*actual)
-            ),
-            not_executed,
-        ),
+        } => {
+            return ErrorBody::new(
+                StaleRevision,
+                &format!(
+                    "stale revision for {} {}: expected revision {}, stored revision {}",
+                    kind_name(*kind),
+                    display_entity_id(id),
+                    expected.get(),
+                    stored(*actual),
+                ),
+                execution,
+            );
+        }
         StoreError::StaleAttentionRevision {
             id,
             expected,
             actual,
-        } => ErrorBody::new(
-            ErrorCode::StaleRevision,
-            &format!(
-                "stale revision for attention {id}: expected revision {}, stored revision {}",
-                expected.get(),
-                stored(*actual)
-            ),
-            not_executed,
+        } => {
+            return ErrorBody::new(
+                StaleRevision,
+                &format!(
+                    "stale revision for attention {id}: expected revision {}, stored revision {}",
+                    expected.get(),
+                    stored(*actual),
+                ),
+                execution,
+            );
+        }
+        StoreError::InvalidCursor => {
+            let mut body = invalid_cursor_error();
+            body.execution = execution;
+            return body;
+        }
+        StoreError::AlreadyExists { .. } => (Conflict, "entity already exists"),
+        StoreError::IdAlias { .. } => (
+            Conflict,
+            "task identifier conflicts with an existing identifier",
         ),
-        StoreError::InvalidCursor => invalid_cursor_error(),
-        StoreError::AlreadyExists { .. } | StoreError::IdAlias { .. } | StoreError::StaleEpoch => {
-            ErrorBody::new(Conflict, &error.to_string(), not_executed)
-        }
-        StoreError::InvalidPage(_)
-        | StoreError::InvalidFinish(_)
-        | StoreError::InvalidEvents(_)
-        | StoreError::InvalidIntent(_)
-        | StoreError::InvalidRetry(_)
-        | StoreError::InvalidRequestKey(_)
-        | StoreError::InvalidAttention(_)
-        | StoreError::Unrepresentable => {
-            ErrorBody::new(InvalidArguments, &error.to_string(), not_executed)
-        }
-        StoreError::CounterExhausted => ErrorBody::new(General, &error.to_string(), not_executed),
-        // `orch_core::Error::other` is `DomainError::Other`, which is how the adapters
-        // spell their fixed tokens, so only the other domain errors keep their own mapping.
-        StoreError::Backend(orch_core::Error::Domain(domain))
-            if !matches!(domain, orch_domain::DomainError::Other(_)) =>
-        {
-            ErrorBody::from_domain(domain, Execution::Unknown)
-        }
-        StoreError::Backend(backend) => {
-            let text = backend.to_string();
-            let code = match backend_token(&text) {
-                Some("storage_unavailable") => ErrorCode::StorageUnavailable,
-                Some("snapshot_expired") => ErrorCode::SnapshotExpired,
-                Some("quota_exceeded") => ErrorCode::QuotaExceeded,
-                Some("overloaded") => ErrorCode::Overloaded,
-                _ => return ErrorBody::new(General, &text, Execution::Unknown),
-            };
-            let body = ErrorBody::new(code, &text, not_executed);
-            match code {
-                ErrorCode::StorageUnavailable => body.with_hint("restart the daemon"),
-                ErrorCode::SnapshotExpired => {
-                    body.with_hint("run the read again on a new snapshot")
-                }
-                _ => body,
-            }
-        }
+        StoreError::StaleEpoch => (Conflict, "stale lease lineage or epoch"),
+        StoreError::InvalidPage(_) => (InvalidArguments, "invalid page"),
+        StoreError::InvalidFinish(_) => (InvalidArguments, "invalid finish"),
+        StoreError::InvalidEvents(_) => (InvalidArguments, "invalid events"),
+        StoreError::InvalidIntent(_) => (InvalidArguments, "invalid intent"),
+        StoreError::InvalidRetry(_) => (InvalidArguments, "invalid retry"),
+        StoreError::InvalidRequestKey(_) => (InvalidArguments, "invalid request key"),
+        StoreError::InvalidAttention(_) => (InvalidArguments, "invalid attention"),
+        StoreError::Unrepresentable => (InvalidArguments, "input cannot be represented by storage"),
+        StoreError::CounterExhausted => (General, "storage counter exhausted"),
+        StoreError::Backend(backend) => backend_category(error).unwrap_or_else(|| match backend {
+            orch_core::Error::Domain(domain) => domain_category(domain),
+            _ => (General, "storage operation failed"),
+        }),
+    };
+    let body = ErrorBody::new(code, message, execution);
+    match code {
+        ErrorCode::StorageUnavailable => body.with_hint("restart the daemon"),
+        ErrorCode::SnapshotExpired => body.with_hint("run the read again on a new snapshot"),
+        _ => body,
     }
+}
+
+fn read_error(error: &StoreError) -> ErrorBody {
+    if backend_category(error).is_some() {
+        return store_error_with_execution(error, Execution::NotExecuted);
+    }
+    store_error(error)
 }
 
 // -- revisions -------------------------------------------------------------
@@ -260,8 +299,8 @@ pub async fn get_versioned<S: Storage + ?Sized>(
     kind: EntityKind,
     id: &str,
 ) -> Result<Option<Versioned<Value>>, ErrorBody> {
-    let snapshot = storage.read(caller).await.map_err(|e| store_error(&e))?;
-    let record = snapshot.get(kind, id).await.map_err(|e| store_error(&e))?;
+    let snapshot = storage.read(caller).await.map_err(|e| read_error(&e))?;
+    let record = snapshot.get(kind, id).await.map_err(|e| read_error(&e))?;
     record.as_ref().map(versioned).transpose()
 }
 
@@ -284,11 +323,7 @@ pub fn update_entity(
             .map(|record| record.revision)
             .ok_or_else(|| {
                 StoreError::Backend(orch_core::Error::Domain(orch_domain::DomainError::Other(
-                    format!(
-                        "{} {} does not exist",
-                        kind_name(entity.kind()),
-                        entity.id()
-                    ),
+                    "entity does not exist".into(),
                 )))
             })?,
     };
@@ -309,9 +344,7 @@ pub fn ack_attention(
         None => unit
             .get_attention(id)?
             .map(|row| row.revision)
-            .ok_or_else(|| {
-                StoreError::InvalidAttention(format!("attention {id} does not exist"))
-            })?,
+            .ok_or_else(|| StoreError::InvalidAttention("attention does not exist".into()))?,
     };
     unit.ack_attention(id, expected, at)
 }
@@ -372,8 +405,64 @@ enum Outcome {
 ///
 /// `change` returns the result as JSON text. The caller is the authenticated
 /// principal of the connection: its run and epoch, for a task, are the lease's and
-/// never the request's.
-pub async fn execute_change<S: Storage + ?Sized>(
+/// never the request's. An unknown receipt ends this invocation without
+/// resubmitting it. Reconciliation after reconnect uses the original caller
+/// and key so that a committed change returns its original result.
+pub async fn execute_change(
+    storage: &SqliteStorage,
+    caller: Caller,
+    authorize: impl FnOnce(&Caller) -> Result<(), ErrorBody>,
+    request: &RequestFrame3,
+    now_ms: i64,
+    change: impl FnOnce(&mut dyn UnitOfWork) -> store::Result<String> + Send + 'static,
+) -> Result<Executed, ErrorBody> {
+    execute_change_with(
+        |caller, work| sqlite_change_write(storage, caller, work),
+        caller,
+        authorize,
+        request,
+        now_ms,
+        change,
+    )
+    .await
+}
+
+async fn sqlite_change_write(
+    storage: &SqliteStorage,
+    caller: Caller,
+    work: WriteWork,
+) -> Result<(), ErrorBody> {
+    // Match SQLite Storage::write's interactive Entities admission deadline.
+    let deadline = Instant::now() + Duration::from_millis(200);
+    let mut write = storage.retained_write(caller, Lane::Entities, Some(deadline));
+    let attempt = write.attempt(work).await.map_err(|error| {
+        // These bare errors can leave the retained API without a receipt only
+        // during availability/admission checks. A lost receipt uses a different
+        // error and cannot establish nonexecution.
+        let execution = match &error {
+            StoreError::Backend(orch_core::Error::Domain(DomainError::Other(token)))
+                if matches!(token.as_str(), "storage_unavailable" | "overloaded") =>
+            {
+                Execution::NotExecuted
+            }
+            _ => Execution::Unknown,
+        };
+        store_error_with_execution(&error, execution)
+    })?;
+    attempt.result.map_err(|error| {
+        let execution = match attempt.outcome {
+            WriteOutcome::NotStarted | WriteOutcome::RolledBack => Execution::NotExecuted,
+            WriteOutcome::Unknown => Execution::Unknown,
+            WriteOutcome::Committed => Execution::Completed,
+        };
+        store_error_with_execution(&error, execution)
+    })
+}
+
+/// Exercise the shared executor against the port's reference implementation.
+/// The SQLite entry uses retained receipts to classify the write disposition.
+#[doc(hidden)]
+pub async fn execute_reference_change<S: Storage + ?Sized>(
     storage: &S,
     caller: Caller,
     authorize: impl FnOnce(&Caller) -> Result<(), ErrorBody>,
@@ -381,6 +470,33 @@ pub async fn execute_change<S: Storage + ?Sized>(
     now_ms: i64,
     change: impl FnOnce(&mut dyn UnitOfWork) -> store::Result<String> + Send + 'static,
 ) -> Result<Executed, ErrorBody> {
+    execute_change_with(
+        |caller, work| async move {
+            storage
+                .write(caller, Lane::Entities, work)
+                .await
+                .map_err(|e| store_error(&e))
+        },
+        caller,
+        authorize,
+        request,
+        now_ms,
+        change,
+    )
+    .await
+}
+
+async fn execute_change_with<F>(
+    write: impl FnOnce(Caller, WriteWork) -> F,
+    caller: Caller,
+    authorize: impl FnOnce(&Caller) -> Result<(), ErrorBody>,
+    request: &RequestFrame3,
+    now_ms: i64,
+    change: impl FnOnce(&mut dyn UnitOfWork) -> store::Result<String> + Send + 'static,
+) -> Result<Executed, ErrorBody>
+where
+    F: Future<Output = Result<(), ErrorBody>>,
+{
     authorize(&caller)?;
     let keyed = match request.effective_key() {
         None => None,
@@ -389,24 +505,37 @@ pub async fn execute_change<S: Storage + ?Sized>(
             Some((scope, request.req.name().to_owned(), request_hash(request)?))
         }
     };
-    let outcome = storage
-        .transaction(caller, Lane::Entities, move |unit| {
-            let Some((scope, op, hash)) = keyed else {
-                return change(unit).map(Outcome::Applied);
-            };
-            match unit.check_request_key(&scope, &op, &hash, now_ms)? {
-                KeyCheck::New => {
-                    let result = change(unit)?;
-                    unit.store_request_key(&scope, &op, &hash, &result, now_ms)?;
-                    Ok(Outcome::Applied(result))
+    let (reply, outcome) = tokio::sync::oneshot::channel();
+    write(
+        caller,
+        Box::new(move |unit| {
+            let outcome = match keyed {
+                Some((scope, op, hash)) => {
+                    match unit.check_request_key(&scope, &op, &hash, now_ms)? {
+                        KeyCheck::New => {
+                            let result = change(unit)?;
+                            unit.store_request_key(&scope, &op, &hash, &result, now_ms)?;
+                            Outcome::Applied(result)
+                        }
+                        KeyCheck::Replay(result) => Outcome::Replayed(Some(result)),
+                        KeyCheck::ReplayWithoutResult => Outcome::Replayed(None),
+                        KeyCheck::Mismatch => Outcome::Conflict,
+                    }
                 }
-                KeyCheck::Replay(result) => Ok(Outcome::Replayed(Some(result))),
-                KeyCheck::ReplayWithoutResult => Ok(Outcome::Replayed(None)),
-                KeyCheck::Mismatch => Ok(Outcome::Conflict),
-            }
-        })
-        .await
-        .map_err(|e| store_error(&e))?;
+                None => Outcome::Applied(change(unit)?),
+            };
+            let _ = reply.send(outcome);
+            Ok(())
+        }),
+    )
+    .await?;
+    let outcome = outcome.await.map_err(|_| {
+        ErrorBody::new(
+            ErrorCode::General,
+            "write completed without its result",
+            Execution::Unknown,
+        )
+    })?;
     match outcome {
         Outcome::Applied(result) => Ok(Executed::Applied(result)),
         Outcome::Replayed(result) => Ok(Executed::Replayed(result)),
@@ -496,11 +625,11 @@ pub async fn list_page<S: Storage + ?Sized>(
         sort: port_sort(args.sort),
         with_count: args.with_count,
     };
-    let snapshot = storage.read(caller).await.map_err(|e| store_error(&e))?;
+    let snapshot = storage.read(caller).await.map_err(|e| read_error(&e))?;
     let found = snapshot
         .list(&filter, &page)
         .await
-        .map_err(|e| store_error(&e))?;
+        .map_err(|e| read_error(&e))?;
     let items = found
         .items
         .iter()

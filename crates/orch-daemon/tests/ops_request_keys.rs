@@ -8,7 +8,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use orch_core::store::request_keys::{KEY_TTL_MS, MAX_RESULT_BYTES};
 use orch_core::store::{Entity, StoreError, UnitOfWork};
-use orch_daemon::ops::protocol3::{Executed, canonical_json, execute_change, request_hash};
+use orch_daemon::ops::protocol3::{
+    Executed, canonical_json, execute_reference_change as execute_change, request_hash,
+};
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
 use orch_proto::v3::request::RequestFrame3;
 use protocol3_support::*;
@@ -650,4 +652,126 @@ fn canonical_json_sorts_every_object_and_keeps_array_order() {
         canonical_json(&value),
         r#"{"a":{"x":"é","y":null},"b":[{"a":2,"z":1},3]}"#
     );
+}
+
+mod sqlite {
+    use super::*;
+    use orch_daemon::ops::protocol3::execute_change;
+    use orch_infra::{
+        data_dir::{DataDir, Holder, LockKind},
+        sqlite::{FailureSource, FatalCause, SqliteStorage, StorageOptions},
+    };
+
+    fn data(root: &tempfile::TempDir) -> Arc<DataDir> {
+        Arc::new(
+            DataDir::acquire(
+                &root.path().join("data"),
+                &Holder {
+                    kind: LockKind::Daemon,
+                    pid: std::process::id(),
+                    started_at: "synthetic".into(),
+                    binary_version: "test".into(),
+                    executable: "/synthetic/orch".into(),
+                },
+            )
+            .unwrap(),
+        )
+    }
+
+    fn latch(storage: &SqliteStorage) {
+        storage
+            .failure_state()
+            .latch(FailureSource::Writer, FatalCause::SettlementFailed);
+    }
+
+    #[tokio::test]
+    async fn a_latched_sqlite_writer_refuses_before_the_callback() {
+        let root = tempfile::tempdir().unwrap();
+        let data = data(&root);
+        let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+        let me = owner("me", "p");
+        let request = keyed(KEY, &assign("tsk_1", "agt_1"));
+        let runs = Arc::new(AtomicUsize::new(0));
+
+        latch(&storage);
+        let refused = execute_change(
+            &storage,
+            me.clone(),
+            allow,
+            &request,
+            T0,
+            creating(&runs, "tsk_1"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            code(&refused),
+            (ErrorCode::StorageUnavailable, Execution::NotExecuted)
+        );
+        assert_eq!(
+            refused.hint.as_ref().map(|hint| hint.as_str()),
+            Some("restart the daemon")
+        );
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+
+        storage.close().await.unwrap();
+        let reopened = SqliteStorage::open(data, StorageOptions::default()).unwrap();
+        assert_eq!(revision_of(&reopened, &me, "tsk_1").await, None);
+        let result = execute_change(&reopened, me, allow, &request, T0, creating(&runs, "tsk_1"))
+            .await
+            .unwrap();
+        assert!(matches!(result, Executed::Applied(_)));
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        reopened.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sqlite_key_store_failure_rolls_back_the_change() {
+        let root = tempfile::tempdir().unwrap();
+        let data = data(&root);
+        let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+        let me = owner("me", "p");
+        let request = keyed(KEY, &assign("tsk_1", "agt_1"));
+        let runs = Arc::new(AtomicUsize::new(0));
+
+        // Lookup accepts this clock value. Only storing the key computes the
+        // overflowing expiry, after the real domain row has been written.
+        let refused = execute_change(
+            &storage,
+            me.clone(),
+            allow,
+            &request,
+            i64::MAX,
+            creating(&runs, "tsk_1"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            code(&refused),
+            (ErrorCode::InvalidArguments, Execution::NotExecuted)
+        );
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        storage.close().await.unwrap();
+
+        let reopened = SqliteStorage::open(data, StorageOptions::default()).unwrap();
+        assert_eq!(revision_of(&reopened, &me, "tsk_1").await, None);
+        let first = execute_change(
+            &reopened,
+            me.clone(),
+            allow,
+            &request,
+            T0,
+            creating(&runs, "tsk_1"),
+        )
+        .await
+        .unwrap();
+        let replay = execute_change(&reopened, me, allow, &request, T0, |_| {
+            panic!("replayed callback")
+        })
+        .await
+        .unwrap();
+        assert_eq!(replay, Executed::Replayed(Some(applied(first))));
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+        reopened.close().await.unwrap();
+    }
 }
