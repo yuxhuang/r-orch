@@ -34,6 +34,8 @@ tempfile = { workspace = true, optional = true }
 nix = { workspace = true, features = ["dir", "fs", "process", "user"] }
 
 [dev-dependencies]
+# The port's reference storage for the inactive protocol-3 tests (plan T17).
+orch-core = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "test-util"] }
 tempfile.workspace = true
 
