@@ -2189,11 +2189,6 @@ async fn stage_workspace_finish(
         .unwrap();
     let view = storage.read(caller()).await.unwrap();
     let lease = view.read_lease(&record.task).await.unwrap().unwrap();
-    let run = view
-        .get(EntityKind::Run, &record.run)
-        .await
-        .unwrap()
-        .unwrap();
     let task = view
         .get(EntityKind::Task, &record.task)
         .await
@@ -2222,9 +2217,13 @@ async fn stage_workspace_finish(
     };
     let path = std::path::PathBuf::from(display_path);
     assert!(path.is_dir());
-    let task = storage
+    // What the attempt's own start publishes in one transaction (`start.rs`): the
+    // recorded branch, and the same display path on the task and on the run.
+    let (task, run) = storage
         .transaction(caller(), Lane::Entities, {
             let branch = branch.clone();
+            let display = path.display().to_string();
+            let run_id = record.run.clone();
             move |unit| {
                 let Record {
                     entity: Entity::Task(mut task),
@@ -2234,8 +2233,19 @@ async fn stage_workspace_finish(
                 else {
                     unreachable!()
                 };
+                task.workspace = Some(display.clone());
                 task.proof.get_or_insert_with(Default::default).branch = branch;
-                unit.update(Entity::Task(task), revision)
+                let task = unit.update(Entity::Task(task), revision)?;
+                let Record {
+                    entity: Entity::Run(mut run),
+                    revision,
+                    ..
+                } = unit.get(EntityKind::Run, &run_id)?.unwrap()
+                else {
+                    unreachable!()
+                };
+                run.workspace_path = display;
+                Ok((task, unit.update(Entity::Run(run), revision)?))
             }
         })
         .await

@@ -42,6 +42,43 @@ impl Storage for CorpusStorage {
     }
 }
 
+/// What the attempt's own start publishes (`start.rs`): the recorded branch and one
+/// workspace display path on both the task and the run. Replay disposal needs it.
+fn replay_branch_of(task: &str) -> String {
+    format!("orchestry/{task}/synthetic")
+}
+
+async fn publish_attempt_evidence(storage: &dyn Storage, record: &FinishRecord, display: String) {
+    let (task, run) = (record.task.clone(), record.run.clone());
+    storage
+        .transaction(caller(), Lane::Entities, move |unit| {
+            let Record {
+                entity: Entity::Task(mut row),
+                revision,
+                ..
+            } = unit.get(EntityKind::Task, &task)?.unwrap()
+            else {
+                unreachable!()
+            };
+            row.workspace = Some(display.clone());
+            row.proof.get_or_insert_with(Default::default).branch = Some(replay_branch_of(&task));
+            unit.update(Entity::Task(row), revision)?;
+            let Record {
+                entity: Entity::Run(mut row),
+                revision,
+                ..
+            } = unit.get(EntityKind::Run, &run)?.unwrap()
+            else {
+                unreachable!()
+            };
+            row.workspace_path = display;
+            unit.update(Entity::Run(row), revision)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
 struct CorpusCleanup(std::collections::BTreeMap<String, Arc<Cleanup>>);
 
 #[async_trait::async_trait]
@@ -64,7 +101,10 @@ impl TaskWorkspaceManager for CorpusCleanup {
     }
 
     async fn cleanup_for_task(&self, task: &str, branch: Option<&str>) -> orch_core::Result<()> {
-        self.0[task].cleanup_for_task(task, branch).await
+        // Only the replayed episode carries a recorded branch; the others are live.
+        let recorded = (task == "tsk_e0000002").then(|| replay_branch_of(task));
+        assert_eq!(branch, recorded.as_deref());
+        self.0[task].cleanup_for_task(task, None).await
     }
 }
 
@@ -91,7 +131,7 @@ async fn corpus_footprint(
 /// signal (a barrier entered, a cleanup call received, a settlement returned) and
 /// the assertions check the order and the custody that resulted, never how long
 /// any step took.
-const R2_OUTER: std::time::Duration = std::time::Duration::from_secs(300);
+pub(super) const R2_OUTER: std::time::Duration = std::time::Duration::from_secs(300);
 
 #[tokio::test]
 async fn r2_one_runtime_replays_the_remaining_corpus_and_preserves_exact_custody() {
@@ -128,6 +168,11 @@ async fn replay_corpus() {
         record.policy.decision = Some(DecisionContext::ExplicitOverride);
         let path = f.root.path().join(&task);
         std::fs::create_dir(&path).unwrap();
+        if index == 2 {
+            let display = f.root.path().join("workspaces").join(&task);
+            publish_attempt_evidence(storage.as_ref(), &record, display.display().to_string())
+                .await;
+        }
         let (entered, calls) = mpsc::unbounded_channel();
         workspaces.insert(
             task.clone(),
@@ -1275,7 +1320,11 @@ fn check_native_episode_events(
     (deliveries, forgets)
 }
 
-async fn store_retirement_start(runtime: &Runtime, record: &FinishRecord, key: &str) -> Dispatch {
+pub(super) async fn store_retirement_start(
+    runtime: &Runtime,
+    record: &FinishRecord,
+    key: &str,
+) -> Dispatch {
     let offer = Dispatch {
         task: record.task.clone(),
         agent: record.agent.clone(),

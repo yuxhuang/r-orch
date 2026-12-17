@@ -1,7 +1,7 @@
 //! Live custody of an already-settled finish's workspace removal.
 use super::super::finish::owner::WorkspaceDisposal;
 use super::{Dependencies, Error, Owner, Result, StoreError};
-use crate::orchestrator::lifecycle_v2::completion::{Effects, cleanup};
+use crate::orchestrator::lifecycle_v2::completion::{Effects, cleanup, replay_branch};
 use orch_core::store::{Entity, Record, intents::Intent, leases::Lease};
 use std::{
     collections::BTreeMap,
@@ -43,16 +43,9 @@ impl PendingDisposal {
         else {
             return Err(StoreError::StaleEpoch.into());
         };
-        if run.id != ticket.lease.run
-            || run.task_id != ticket.lease.task
-            || run.agent_id != ticket.lease.agent
-            || task.id != ticket.lease.task
-            || task.attempts != run.attempt
-        {
-            return Err(StoreError::StaleEpoch.into());
-        }
+        let branch = replay_branch(&ticket.lease, run, task)?;
         let effects = Effects {
-            branch: task.proof.as_ref().and_then(|proof| proof.branch.clone()),
+            branch: Some(branch),
             approved: true,
             remove: true,
         };

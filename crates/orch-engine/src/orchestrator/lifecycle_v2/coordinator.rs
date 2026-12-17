@@ -4,7 +4,7 @@
 use super::{
     finish::{
         collector::Collector,
-        owner::{Disposition, Failure as FinishFailure, Owner, Report as FinishReport},
+        owner::{Disposition, Failure as FinishFailure, Handoff, Owner, Report as FinishReport},
     },
     start::{
         self, AdapterLifecycleOutcome, PrepareOutcome, PreparedAdapterLaunch, StartError,
@@ -1159,6 +1159,10 @@ impl Runtime {
             Ok(finish) => report.finish = finish,
             Err(_) => report.failed += 1,
         }
+        // A detached recovery handoff can register or park a disposal until the
+        // owner has joined it. Read the registry only after that join; the count
+        // is assigned, never added, so nothing is counted twice.
+        report.pending_disposals = self.continuations.disposals.len();
         report
     }
 }
@@ -1302,18 +1306,27 @@ async fn replay(
         let deps = deps.clone();
         let continuations = continuations.clone();
         let report = finish
-            .recover_with(move |owner, mut report| async move {
+            .recover_with(move |owner| async move {
+                let mut left = Handoff::default();
                 for ticket in owner.replay_disposals().await {
-                    let result = match PendingDisposal::replay(ticket) {
-                        Ok(pending) => continuations.disposals.run(&deps, &owner, pending).await,
-                        Err(error) => Err(error),
-                    };
-                    if result.is_err() {
-                        tracing::warn!("recovered workspace disposal requires resolution");
-                        report.recovery_required = true;
+                    match PendingDisposal::replay(ticket) {
+                        Ok(pending) => {
+                            if continuations
+                                .disposals
+                                .run(&deps, &owner, pending)
+                                .await
+                                .is_err()
+                            {
+                                left.parked = true;
+                            }
+                        }
+                        Err(_) => left.refused += 1,
                     }
                 }
-                report
+                if left != Handoff::default() {
+                    tracing::warn!("recovered workspace disposal requires resolution");
+                }
+                left
             })
             .await
             .map_err(|failure| Error::Finish {

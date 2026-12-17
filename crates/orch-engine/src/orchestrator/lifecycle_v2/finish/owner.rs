@@ -1,7 +1,7 @@
 //! Owned lifecycle operations, inactive until the executable acceptance gate.
 use super::*;
 use crate::container::finish_spool::port::{
-    FinishSpool, FinishTraversal, SpoolError, StoredFinish,
+    FinishSpool, FinishTraversal, SelectedFinish, SpoolError, StoredFinish,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -46,15 +46,31 @@ pub(in crate::orchestrator::lifecycle_v2) struct Report {
     pub removed: usize,
     pub terminal_removed: usize,
     pub unknown_names: usize,
+    /// Settled replays whose spool entry is not yet durably retired.
+    pub held_acknowledgements: usize,
+    /// Replay tickets the last handoff refused before they reached disposal.
+    pub refused_replays: usize,
 }
 impl Report {
     pub(in crate::orchestrator::lifecycle_v2) fn claims_allowed(&self) -> bool {
         self.recovered
             && self.active == 0
             && self.unspooled == 0
+            && self.held_acknowledgements == 0
+            && self.refused_replays == 0
             && !self.recovery_required
             && !self.failed
     }
+}
+
+/// What a recovery handoff left unresolved. Counts only: never identities, paths
+/// or error text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::orchestrator::lifecycle_v2) struct Handoff {
+    /// Replay tickets refused before they were registered for disposal.
+    pub refused: usize,
+    /// A registered disposal ended without success; the registry holds it.
+    pub parked: bool,
 }
 struct Volatile {
     record: FinishRecord,
@@ -65,10 +81,17 @@ struct Parked {
     kind: Disposition,
     next: Instant,
 }
+/// A replayed finish the writer has settled, kept with the exact selected spool
+/// entry until its acknowledgement is durable. It is never submitted again.
+struct Settled {
+    selected: Arc<dyn SelectedFinish>,
+    answer: Disposition,
+}
 #[derive(Default)]
 struct State {
     report: Report,
     workspace_intents: BTreeMap<String, WorkspaceDisposal>,
+    settled: BTreeMap<String, Settled>,
     volatile: BTreeMap<String, Volatile>,
     parked: BTreeMap<(String, String, u64), Parked>,
     cursor: FinishTraversal,
@@ -211,6 +234,7 @@ impl Owner {
     pub(in crate::orchestrator::lifecycle_v2) async fn report(&self) -> Report {
         let mut state = self.state.lock().await;
         state.report.unspooled = state.volatile.values().filter(|v| !v.published).count();
+        state.report.held_acknowledgements = state.settled.len();
         state.report.clone()
     }
 
@@ -677,17 +701,19 @@ impl Owner {
     pub(in crate::orchestrator::lifecycle_v2) async fn recover(
         self: &Arc<Self>,
     ) -> OwnedResult<Report> {
-        self.recover_with(|_, report| async move { report }).await
+        self.recover_with(|_| async { Handoff::default() }).await
     }
 
-    /// Keep the recovery handoff owned if the admission waiter is dropped.
+    /// Keep the recovery handoff owned if the admission waiter is dropped. The
+    /// worker stays active through the handoff and records what it left
+    /// unresolved in the shared report, so a dropped waiter loses no diagnostic.
     pub(in crate::orchestrator::lifecycle_v2) async fn recover_with<F, Fut>(
         self: &Arc<Self>,
         handoff: F,
     ) -> OwnedResult<Report>
     where
-        F: FnOnce(Arc<Self>, Report) -> Fut + Send + 'static,
-        Fut: std::future::Future<Output = Report> + Send,
+        F: FnOnce(Arc<Self>) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Handoff> + Send,
     {
         let permit = self
             .capacity
@@ -705,13 +731,6 @@ impl Owner {
                 state.report.active = state.report.active.saturating_sub(1);
             }
         }
-        while let Some(result) = workers.tasks.try_join_next() {
-            if result.is_err() {
-                let mut state = self.state.lock().await;
-                state.report.failed = true;
-                state.report.active = state.report.active.saturating_sub(1);
-            }
-        }
         self.state.lock().await.report.active += 1;
         let owner = self.clone();
         let (send, receive) = oneshot::channel();
@@ -719,18 +738,22 @@ impl Owner {
             let _permit = permit;
             let _serial = owner.serial.lock().await;
             let result = owner.recover_pass().await;
-            let report = {
+            let left = match &result {
+                Ok(()) => handoff(owner.clone()).await,
+                Err(_) => Handoff::default(),
+            };
+            let answer = {
                 let mut state = owner.state.lock().await;
                 state.report.active -= 1;
+                state.report.refused_replays = left.refused;
+                if left.refused != 0 || left.parked {
+                    state.report.recovery_required = true;
+                }
                 if let Err(error) = &result {
                     state.report.last_error = Some(*error);
                     state.report.recovery_required = true;
                 }
-                state.report.clone()
-            };
-            let answer = match result {
-                Ok(()) => Ok(handoff(owner.clone(), report).await),
-                Err(error) => Err(error),
+                result.map(|()| state.report.clone())
             };
             let _ = send.send(answer);
         });
@@ -768,8 +791,45 @@ impl Owner {
             Ok(Disposition::RecoveryRequired)
         }
     }
+    /// Retry only the exact acknowledgement of a replay the writer has settled.
+    /// A checked acknowledgement of an entry that is already gone is the durable
+    /// absence barrier, so one retry covers a failure before the unlink and one
+    /// after it. Neither can submit the finish again, and only a durable
+    /// acknowledgement makes the removal ticket eligible for disposal.
+    async fn discharge(&self, run: &str) -> OwnedResult<()> {
+        let Some((selected, answer)) = self
+            .state
+            .lock()
+            .await
+            .settled
+            .get(run)
+            .map(|held| (held.selected.clone(), held.answer))
+        else {
+            return Ok(());
+        };
+        selected.acknowledge().await.map_err(Failure::Spool)?;
+        let mut state = self.state.lock().await;
+        state.settled.remove(run);
+        state.report.held_acknowledgements = state.settled.len();
+        state.report.removed = state.report.removed.saturating_add(1);
+        if answer == Disposition::Committed
+            && let StoredFinish::V2(record) = selected.record()
+            && let Some(ticket) = state.workspace_intents.get_mut(&record.run)
+            && ticket.lease.lineage == record.lineage
+            && ticket.lease.epoch == record.epoch
+            && ticket.lease.task == record.task
+            && ticket.lease.agent == record.agent
+        {
+            ticket.acknowledged_replay = true;
+        }
+        Ok(())
+    }
     async fn recover_pass(&self) -> OwnedResult<()> {
         self.state.lock().await.report.recovered = false;
+        let held: Vec<_> = self.state.lock().await.settled.keys().cloned().collect();
+        for run in held {
+            self.discharge(&run).await?;
+        }
         let retry: Vec<_> = self
             .state
             .lock()
@@ -821,23 +881,29 @@ impl Owner {
                             Disposition::Committed
                             | Disposition::Closed
                             | Disposition::RestoreClosed => {
-                                selected.acknowledge().await.map_err(Failure::Spool)?;
-                                let mut state = self.state.lock().await;
-                                state.report.removed = state.report.removed.saturating_add(1);
-                                if answer == Disposition::Committed
-                                    && let StoredFinish::V2(record) = selected.record()
-                                    && let Some(ticket) =
-                                        state.workspace_intents.get_mut(&record.run)
-                                    && ticket.lease.lineage == record.lineage
-                                    && ticket.lease.epoch == record.epoch
-                                    && ticket.lease.task == record.task
-                                    && ticket.lease.agent == record.agent
-                                {
-                                    ticket.acknowledged_replay = true;
-                                }
-                                if matches!(selected.record(), StoredFinish::Damaged) {
-                                    state.report.terminal_removed =
-                                        state.report.terminal_removed.saturating_add(1);
+                                if let StoredFinish::V2(record) = selected.record() {
+                                    // The writer has settled this finish. Keep its
+                                    // exact entry until the acknowledgement is durable.
+                                    let run = record.run.clone();
+                                    let mut state = self.state.lock().await;
+                                    state.settled.insert(
+                                        run.clone(),
+                                        Settled {
+                                            selected: selected.clone(),
+                                            answer,
+                                        },
+                                    );
+                                    state.report.held_acknowledgements = state.settled.len();
+                                    drop(state);
+                                    self.discharge(&run).await?;
+                                } else {
+                                    selected.acknowledge().await.map_err(Failure::Spool)?;
+                                    let mut state = self.state.lock().await;
+                                    state.report.removed = state.report.removed.saturating_add(1);
+                                    if matches!(selected.record(), StoredFinish::Damaged) {
+                                        state.report.terminal_removed =
+                                            state.report.terminal_removed.saturating_add(1);
+                                    }
                                 }
                             }
                             Disposition::CounterExhausted => {
