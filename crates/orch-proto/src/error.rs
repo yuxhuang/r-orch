@@ -92,6 +92,12 @@ impl ErrorCode {
         ErrorCode::StorageUnavailable,
         ErrorCode::SnapshotExpired,
     ];
+
+    /// Whether protocol 2 has this code. A frame of protocol 2 that carries any
+    /// other is refused on decode.
+    pub fn in_protocol_2(self) -> bool {
+        !Self::NEW_IN_PROTOCOL_3.contains(&self)
+    }
 }
 
 impl ErrorCode {

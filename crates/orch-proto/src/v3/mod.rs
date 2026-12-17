@@ -6,8 +6,9 @@
 //! the activation (plan T24) switches on: the pieces that do not need a SQLite
 //! daemon to be specified and tested.
 //!
-//! - [`key`]: the request key of a request frame, which operations take one and
-//!   which never may (R45, R134).
+//! - [`key`]: the request key of a request frame, and the table that says which
+//!   operations take one, which are never resent and which never may have one
+//!   (R45, R134).
 //! - [`revision`]: the `revision` an entity carries and the `expected_revision` a
 //!   change may name (R48).
 //! - [`page`]: `limit`, `cursor`, `sort` and `with_count` in, `items`,
@@ -15,10 +16,11 @@
 //! - [`request`]: the request frame of protocol 3 and the codec that maps it onto
 //!   the closed protocol-2 [`crate::ops::Request`] without touching its structs.
 //! - [`response`]: the terminal `ok` frame with `replayed` and `result_truncated`
-//!   (R47).
+//!   (R47), and the `err` frame that reads all sixteen error codes (R51).
 //!
 //! The four new error codes (R51) are in [`crate::error::ErrorCode`]: a daemon of
-//! protocol 2 never emits them, so adding them does not change the active wire.
+//! protocol 2 never emits them, and the frame of protocol 2 refuses them on
+//! decode, so adding them does not change the active wire.
 //!
 //! Protocol 3 carries no operation of its own yet. The twelve planned operations
 //! are only named, in [`FUTURE_OPERATIONS`], so that the rules above are checked

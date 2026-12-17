@@ -473,6 +473,190 @@ fn an_error_never_echoes_the_request() {
     assert!(!error.contains(secret), "{error}");
 }
 
+// -- the envelope: one object-only, bounded, non-echoing boundary ----------
+
+/// Every way into the decoder a daemon or a test can take.
+fn routes(line: &str) -> [(&'static str, Result<RequestFrame3, String>); 3] {
+    [
+        ("parse", parse(line).map_err(|e| e.to_string())),
+        (
+            "serde",
+            serde_json::from_str::<RequestFrame3>(line).map_err(|e| e.to_string()),
+        ),
+        (
+            "ndjson",
+            orch_proto::ndjson::decode::<RequestFrame3>(line.as_bytes()).map_err(|e| e.to_string()),
+        ),
+    ]
+}
+
+#[test]
+fn an_envelope_error_never_echoes_what_was_sent() {
+    // A marker in every position the outer or inner envelope reads: an unknown
+    // member name, a wrongly typed id, a wrongly typed key and an unknown member
+    // of `req`.
+    let marker = "S3CRET-ENVELOPE-MARKER";
+    for (what, line) in [
+        (
+            "unknown outer member",
+            format!(r#"{{"id":7,"{marker}":1,"req":{{"op":"task.get","args":{{"id":"t"}}}}}}"#),
+        ),
+        (
+            "unknown req member",
+            format!(r#"{{"id":7,"req":{{"op":"task.get","args":{{"id":"t"}},"{marker}":1}}}}"#),
+        ),
+        (
+            "id of the wrong type",
+            format!(r#"{{"id":"{marker}","req":{{"op":"task.get","args":{{"id":"t"}}}}}}"#),
+        ),
+        (
+            "key of the wrong type",
+            format!(
+                r#"{{"id":7,"key":["{marker}"],"req":{{"op":"task.get","args":{{"id":"t"}}}}}}"#
+            ),
+        ),
+        (
+            "key of the wrong shape",
+            format!(
+                r#"{{"id":7,"key":"{marker}!","req":{{"op":"task.get","args":{{"id":"t"}}}}}}"#
+            ),
+        ),
+        (
+            "op of the wrong type",
+            format!(r#"{{"id":7,"req":{{"op":["{marker}"],"args":{{}}}}}}"#),
+        ),
+        (
+            "unknown operation",
+            format!(r#"{{"id":7,"req":{{"op":"{marker}","args":{{}}}}}}"#),
+        ),
+    ] {
+        for (route, outcome) in routes(&line) {
+            let error = outcome.expect_err(&format!("{what} via {route}"));
+            assert!(!error.contains(marker), "{what} via {route}: {error}");
+        }
+    }
+}
+
+#[test]
+fn only_an_object_is_an_envelope() {
+    // serde's struct visitors also read a JSON array positionally. A frame or a
+    // request in that form is not protocol 3.
+    for (what, line) in [
+        (
+            "array frame",
+            r#"[7,null,{"op":"task.get","args":{"id":"t"}}]"#,
+        ),
+        (
+            "array frame without a key",
+            r#"[7,{"op":"task.get","args":{"id":"t"}}]"#,
+        ),
+        ("array req", r#"{"id":7,"req":["task.get",{"id":"t"}]}"#),
+        (
+            "array args",
+            r#"{"id":7,"req":{"op":"task.get","args":["t"]}}"#,
+        ),
+        ("scalar frame", "7"),
+        ("null frame", "null"),
+    ] {
+        for (route, outcome) in routes(line) {
+            assert!(outcome.is_err(), "{what} via {route}");
+        }
+    }
+}
+
+#[test]
+fn a_repeated_envelope_member_is_refused() {
+    for (what, line) in [
+        (
+            "id",
+            r#"{"id":7,"id":8,"req":{"op":"task.get","args":{"id":"t"}}}"#,
+        ),
+        (
+            "key",
+            r#"{"id":7,"key":"0123456789abcdef","key":"0123456789abcdeg","req":{"op":"task.get","args":{"id":"t"}}}"#,
+        ),
+        (
+            "req",
+            r#"{"id":7,"req":{"op":"task.get","args":{"id":"t"}},"req":{"op":"task.get","args":{"id":"u"}}}"#,
+        ),
+        (
+            "op",
+            r#"{"id":7,"req":{"op":"task.get","op":"task.list","args":{"id":"t"}}}"#,
+        ),
+        (
+            "args",
+            r#"{"id":7,"req":{"op":"task.get","args":{"id":"t"},"args":{"id":"u"}}}"#,
+        ),
+    ] {
+        for (route, outcome) in routes(line) {
+            assert!(outcome.is_err(), "duplicate {what} via {route}");
+        }
+    }
+}
+
+#[test]
+fn the_boundary_holds_the_frame_to_the_transport_limits() {
+    use orch_proto::frame::{MAX_DEPTH, MAX_FRAME_BYTES};
+    let line = frame(r#"{"op":"task.get","args":{"id":"t"}}"#);
+    // Whitespace is JSON, so a frame can be padded to the byte.
+    let padded = |total: usize| format!("{line}{}", " ".repeat(total - line.len()));
+    assert!(RequestFrame3::decode(padded(MAX_FRAME_BYTES).as_bytes()).is_ok());
+    assert_eq!(
+        RequestFrame3::decode(padded(MAX_FRAME_BYTES + 1).as_bytes()),
+        Err(RequestError::TooLarge)
+    );
+    assert_eq!(
+        parse(&padded(MAX_FRAME_BYTES + 1)),
+        Err(RequestError::TooLarge)
+    );
+    // Nesting: the limit is inclusive, one deeper is refused before any parsing.
+    let nested = |depth: usize| {
+        // The frame, `req` and `args` are three levels; the rest is in a member.
+        let extra = depth - 3;
+        format!(
+            r#"{{"id":7,"req":{{"op":"task.get","args":{{"id":"t","x":{}{}}}}}}}"#,
+            "[".repeat(extra),
+            "]".repeat(extra)
+        )
+    };
+    assert_ne!(
+        RequestFrame3::decode(nested(MAX_DEPTH).as_bytes()),
+        Err(RequestError::TooDeep)
+    );
+    assert_eq!(
+        RequestFrame3::decode(nested(MAX_DEPTH + 1).as_bytes()),
+        Err(RequestError::TooDeep)
+    );
+    // Brackets inside a string are not nesting.
+    let brackets = frame(&format!(
+        r#"{{"op":"task.get","args":{{"id":"{}"}}}}"#,
+        "[".repeat(MAX_DEPTH + 10)
+    ));
+    assert_ne!(parse(&brackets), Err(RequestError::TooDeep));
+    // Not UTF-8, not JSON, not an object.
+    for bytes in [
+        &b"\xff\xfe"[..],
+        b"{\"id\":7,\"req\":{\"op\":\"task.get\",\"args\":{\"id\":\"\xff\"}}}",
+        b"",
+        b"   ",
+        b"{",
+    ] {
+        assert_eq!(
+            RequestFrame3::decode(bytes),
+            Err(RequestError::Shape),
+            "{bytes:?}"
+        );
+    }
+    // Its answers are fixed text.
+    for error in [
+        RequestError::TooLarge,
+        RequestError::TooDeep,
+        RequestError::SortNeedsTask,
+    ] {
+        assert!(!error.to_string().is_empty());
+    }
+}
+
 // -- R49: paging -----------------------------------------------------------
 
 #[test]
@@ -598,6 +782,127 @@ fn run_list_takes_its_limit_as_the_page_limit() {
 }
 
 #[test]
+fn a_default_run_list_encodes_and_round_trips() {
+    // W1: the typed `limit: None` of the protocol-2 arguments serializes as
+    // `"limit":null`; that is not a legacy limit and must not refuse the frame.
+    let parsed = parse(&frame(r#"{"op":"run.list","args":{}}"#)).unwrap();
+    assert_eq!(parsed.page, Some(PageArgs::default()));
+    let text = serde_json::to_string(&parsed).expect("a valid run.list encodes");
+    assert_eq!(parse(&text).unwrap(), parsed);
+    let args: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        args["req"]["args"]["limit"], 100,
+        "the page owns the one limit"
+    );
+}
+
+#[test]
+fn a_run_list_with_every_page_argument_round_trips() {
+    for args in [
+        r#"{"task_id":"t","limit":5,"sort":"attempt"}"#,
+        r#"{"task_id":"t","agent_id":"a","since_ms":9,"limit":1000,"cursor":"c1","sort":"attempt","with_count":true}"#,
+        r#"{"agent_id":"a","cursor":"opaque","sort":"id"}"#,
+        r#"{"since_ms":60000,"with_count":true}"#,
+    ] {
+        let parsed = parse(&frame(&format!(r#"{{"op":"run.list","args":{args}}}"#))).unwrap();
+        let text = serde_json::to_string(&parsed).unwrap_or_else(|e| panic!("{args}: {e}"));
+        assert_eq!(parse(&text).unwrap(), parsed, "{args}");
+        // And through the transport codec the daemon reads with.
+        let bytes =
+            orch_proto::ndjson::encode(&parsed, orch_proto::frame::MAX_FRAME_BYTES).unwrap();
+        let back: RequestFrame3 = orch_proto::ndjson::decode(&bytes[..bytes.len() - 1]).unwrap();
+        assert_eq!(back, parsed, "{args}");
+    }
+}
+
+#[test]
+fn no_list_argument_struct_collides_with_a_page_argument() {
+    // The encoder inserts `limit`, `cursor`, `sort` and `with_count` into `args`.
+    // A protocol-2 list that already serialized one of them would be overwritten
+    // or refused: only run.list has such a member, its legacy `limit`.
+    for op in v3::page::PAGED_OPS {
+        if v3::FUTURE_OPERATIONS.iter().any(|(n, _)| n == op) {
+            continue;
+        }
+        let args = if *op == "goal.tasks" {
+            r#"{"id":"g"}"#
+        } else {
+            "{}"
+        };
+        let parsed = parse(&frame(&format!(r#"{{"op":"{op}","args":{args}}}"#))).unwrap();
+        let serde_json::Value::Object(typed) = serde_json::to_value(&parsed.req).unwrap() else {
+            panic!("{op}")
+        };
+        let members = typed["args"].as_object().unwrap();
+        for name in ["cursor", "sort", "with_count"] {
+            assert!(!members.contains_key(name), "{op} already has `{name}`");
+        }
+        assert_eq!(members.contains_key("limit"), *op == "run.list", "{op}");
+    }
+}
+
+#[test]
+fn a_legacy_run_list_limit_is_refused_with_or_without_a_page() {
+    let parsed = parse(&frame(r#"{"op":"run.list","args":{"task_id":"t"}}"#)).unwrap();
+    for with_page in [true, false] {
+        let mut legacy = parsed.clone();
+        let Request::RunList(a) = &mut legacy.req else {
+            panic!()
+        };
+        a.limit = Some(9);
+        if !with_page {
+            legacy.page = None;
+        }
+        let error = serde_json::to_string(&legacy).unwrap_err().to_string();
+        assert!(error.contains("page limit"), "{error}");
+    }
+}
+
+#[test]
+fn sorting_runs_by_attempt_needs_a_task() {
+    // W3: the port offers `Attempt` only for a task-scoped run list.
+    for scoped in [
+        r#"{"task_id":"t","sort":"attempt"}"#,
+        r#"{"task_id":"t","agent_id":"a","sort":"attempt"}"#,
+    ] {
+        let parsed = parse(&frame(&format!(r#"{{"op":"run.list","args":{scoped}}}"#))).unwrap();
+        assert_eq!(
+            parsed.page.as_ref().unwrap().sort,
+            Sort::Attempt,
+            "{scoped}"
+        );
+        assert!(serde_json::to_string(&parsed).is_ok(), "{scoped}");
+    }
+    for unscoped in [
+        r#"{"sort":"attempt"}"#,
+        r#"{"agent_id":"a","sort":"attempt"}"#,
+        r#"{"agent_id":"a","since_ms":5,"sort":"attempt","limit":3}"#,
+    ] {
+        let line = frame(&format!(r#"{{"op":"run.list","args":{unscoped}}}"#));
+        assert!(parse(&line).is_err(), "decode {unscoped}");
+        assert!(
+            serde_json::from_str::<RequestFrame3>(&line).is_err(),
+            "{unscoped}"
+        );
+    }
+    // A frame built in memory is held to the same rule when it is encoded.
+    let mut built = parse(&frame(r#"{"op":"run.list","args":{"agent_id":"a"}}"#)).unwrap();
+    built.page = Some(PageArgs {
+        sort: Sort::Attempt,
+        ..PageArgs::default()
+    });
+    assert!(serde_json::to_string(&built).is_err());
+    // The default and `id` sorts need no task.
+    for sort in [Sort::Default, Sort::Id] {
+        built.page = Some(PageArgs {
+            sort,
+            ..PageArgs::default()
+        });
+        assert!(serde_json::to_string(&built).is_ok(), "{sort:?}");
+    }
+}
+
+#[test]
 fn a_page_cannot_be_encoded_for_an_operation_that_does_not_page() {
     let mut parsed = parse(&frame(r#"{"op":"task.get","args":{"id":"t"}}"#)).unwrap();
     parsed.page = Some(PageArgs::default());
@@ -671,6 +976,40 @@ fn the_flags_of_an_answer_are_consistent() {
         r#"{"id":0,"ok":1,"commit_seq":1}"#,
     ] {
         assert!(serde_json::from_str::<OkFrame3>(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn an_answer_that_its_own_decoder_refuses_cannot_be_encoded() {
+    // W4: the flags and the body are public, so a caller can build a state the
+    // decoder refuses. Encoding must refuse it too, not emit a frame no client reads.
+    let mut inconsistent = [
+        OkFrame3::applied(rid(), raw(r#"{"a":1}"#), 1),
+        OkFrame3::replay(rid(), raw(r#"{"a":1}"#), 1),
+    ];
+    for frame in &mut inconsistent {
+        frame.result_truncated = true;
+    }
+    for frame in &inconsistent {
+        assert!(serde_json::to_string(frame).is_err(), "{frame:?}");
+    }
+    let mut not_a_replay = OkFrame3::replay_without_result(rid(), 1);
+    not_a_replay.replayed = false;
+    assert!(serde_json::to_string(&not_a_replay).is_err());
+    // The three supported outcomes still encode and decode to themselves.
+    for ok in [
+        OkFrame3::applied(rid(), raw(r#"{"a":1}"#), 1),
+        OkFrame3::replay(rid(), raw(r#"{"a":1}"#), 2),
+        OkFrame3::replay(rid(), raw("null"), 3),
+        OkFrame3::replay_without_result(rid(), 4),
+    ] {
+        let text = serde_json::to_string(&ok).unwrap();
+        let back: OkFrame3 = serde_json::from_str(&text).unwrap();
+        assert_eq!(serde_json::to_string(&back).unwrap(), text);
+        assert_eq!(
+            (back.replayed, back.result_truncated),
+            (ok.replayed, ok.result_truncated)
+        );
     }
 }
 

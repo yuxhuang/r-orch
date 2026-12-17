@@ -17,11 +17,19 @@
 //! a duplicate field and an oversize value are refused exactly as before. A field
 //! at the top of `args` that appears twice is refused here too, which a pass
 //! through `serde_json::Value` would not do.
+//!
+//! The boundary is [`RequestFrame3::decode`] (and [`RequestFrame3::parse`] for a
+//! `&str`): it holds the frame to the byte and depth limits of the transport,
+//! reads only objects (never serde's positional form of a struct from an array),
+//! and answers a fixed [`RequestError`] that names the rule and never the
+//! content. The `Deserialize` impl follows the same rules for a caller that
+//! reaches the frame through `ndjson::decode` or `serde_json` directly.
 
 use super::key::{CREDENTIAL_OPERATIONS, KeyRule, RequestKey, key_rule};
 use super::page::{Cursor, PageArgs, PageError, Sort, sorts_of};
 use super::revision::{Revision, accepts_expected_revision};
-use crate::frame::RequestId;
+use crate::frame::{MAX_DEPTH, MAX_FRAME_BYTES, RequestId};
+use crate::ndjson::check_depth;
 use crate::ops::Request;
 use serde::de::{self, Deserializer, MapAccess, Visitor};
 use serde::ser::{self, Serializer};
@@ -59,6 +67,12 @@ pub enum RequestError {
     Arguments,
     #[error("run.list takes its limit as a page limit; set the page, not the argument")]
     AmbiguousLimit,
+    #[error("run.list sorts by attempt only for the runs of one task: name task_id")]
+    SortNeedsTask,
+    #[error("a request frame is at most {MAX_FRAME_BYTES} bytes")]
+    TooLarge,
+    #[error("a request frame nests at most {MAX_DEPTH} deep")]
+    TooDeep,
 }
 
 /// One request frame of protocol 3.
@@ -85,20 +99,111 @@ impl RequestFrame3 {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+/// The outer object of a frame. Read from a map only: serde's derived struct
+/// would also accept a JSON array in field order, and would put the name of an
+/// unknown member in its error.
 struct FrameWire {
     id: RequestId,
-    #[serde(default)]
     key: Option<RequestKey>,
     req: Box<RawValue>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+/// `req`, read the same way.
 struct ReqWire {
     op: String,
     args: Box<RawValue>,
+}
+
+/// Every error of the two envelopes is the same fixed one, so none can carry
+/// what the sender wrote.
+fn envelope_error<E: de::Error>() -> E {
+    E::custom(RequestError::Shape)
+}
+
+impl<'de> Deserialize<'de> for FrameWire {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = FrameWire;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a request frame object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<FrameWire, A::Error> {
+                let (mut id, mut key, mut req) = (None, None, None);
+                while let Some(name) = map.next_key::<String>().map_err(|_| envelope_error())? {
+                    match name.as_str() {
+                        "id" if id.is_none() => {
+                            id = Some(
+                                map.next_value::<RequestId>()
+                                    .map_err(|_| envelope_error())?,
+                            );
+                        }
+                        "key" if key.is_none() => {
+                            key = Some(
+                                map.next_value::<Option<RequestKey>>()
+                                    .map_err(|_| envelope_error())?,
+                            );
+                        }
+                        "req" if req.is_none() => {
+                            req = Some(
+                                map.next_value::<Box<RawValue>>()
+                                    .map_err(|_| envelope_error())?,
+                            );
+                        }
+                        // An unknown member, or one that appears twice.
+                        _ => return Err(envelope_error()),
+                    }
+                }
+                match (id, req) {
+                    (Some(id), Some(req)) => Ok(FrameWire {
+                        id,
+                        key: key.flatten(),
+                        req,
+                    }),
+                    _ => Err(envelope_error()),
+                }
+            }
+        }
+        deserializer
+            .deserialize_map(V)
+            .map_err(|_| envelope_error())
+    }
+}
+
+impl<'de> Deserialize<'de> for ReqWire {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = ReqWire;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a request object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<ReqWire, A::Error> {
+                let (mut op, mut args) = (None, None);
+                while let Some(name) = map.next_key::<String>().map_err(|_| envelope_error())? {
+                    match name.as_str() {
+                        "op" if op.is_none() => {
+                            op = Some(map.next_value::<String>().map_err(|_| envelope_error())?);
+                        }
+                        "args" if args.is_none() => {
+                            args = Some(
+                                map.next_value::<Box<RawValue>>()
+                                    .map_err(|_| envelope_error())?,
+                            );
+                        }
+                        _ => return Err(envelope_error()),
+                    }
+                }
+                match (op, args) {
+                    (Some(op), Some(args)) => Ok(ReqWire { op, args }),
+                    _ => Err(envelope_error()),
+                }
+            }
+        }
+        deserializer
+            .deserialize_map(V)
+            .map_err(|_| envelope_error())
+    }
 }
 
 /// The top-level members of an object in order, refusing a repeated name.
@@ -205,19 +310,52 @@ fn decode_args(
     let name = serde_json::to_string(op).map_err(|_| RequestError::Shape)?;
     let request = serde_json::from_str::<Request>(&format!(r#"{{"op":{name},"args":{text}}}"#))
         .map_err(|_| RequestError::Arguments)?;
+    if let Some(page) = &page {
+        check_sort_scope(&request, page)?;
+    }
     Ok((request, expected_revision, page))
+}
+
+/// `Sort::Attempt` is the numeric attempt order of the runs of one task (spec
+/// "Run and goal default order"): the port offers it for a run list whose filter
+/// names a task, with or without an agent, and refuses it for any other. The
+/// codec holds a request to that on decode and on encode, so the refusal does not
+/// first reach storage.
+fn check_sort_scope(request: &Request, page: &PageArgs) -> Result<(), RequestError> {
+    match (request, page.sort) {
+        (Request::RunList(args), Sort::Attempt) if args.task_id.is_none() => {
+            Err(RequestError::SortNeedsTask)
+        }
+        _ => Ok(()),
+    }
 }
 
 impl RequestFrame3 {
     /// Decode one frame line. Errors name the rule and never echo content.
     pub fn parse(line: &str) -> Result<Self, RequestError> {
-        Self::parse_with(CREDENTIAL_OPERATIONS, line)
+        Self::decode(line.as_bytes())
     }
 
     /// [`RequestFrame3::parse`] with the list of credential operations given, so
     /// that a test can stand one in while the real list is empty (R134).
     pub fn parse_with(credential_operations: &[&str], line: &str) -> Result<Self, RequestError> {
-        let wire = serde_json::from_str::<FrameWire>(line).map_err(|_| RequestError::Shape)?;
+        Self::decode_with(credential_operations, line.as_bytes())
+    }
+
+    /// Decode one frame from the bytes of a line, without its LF: the transport
+    /// boundary. The line is at most [`MAX_FRAME_BYTES`], nests at most
+    /// [`MAX_DEPTH`], and is one JSON object whose `req` is one too.
+    pub fn decode(line: &[u8]) -> Result<Self, RequestError> {
+        Self::decode_with(CREDENTIAL_OPERATIONS, line)
+    }
+
+    /// [`RequestFrame3::decode`] with the list of credential operations given.
+    pub fn decode_with(credential_operations: &[&str], line: &[u8]) -> Result<Self, RequestError> {
+        if line.len() > MAX_FRAME_BYTES {
+            return Err(RequestError::TooLarge);
+        }
+        check_depth(line, MAX_DEPTH).map_err(|_| RequestError::TooDeep)?;
+        let wire = serde_json::from_slice::<FrameWire>(line).map_err(|_| RequestError::Shape)?;
         Self::from_wire(credential_operations, wire)
     }
 
@@ -268,13 +406,20 @@ impl Serialize for RequestFrame3 {
             }
             args.insert("expected_revision".into(), Value::from(revision.get()));
         }
+        if self.page.is_some() && sorts_of(name).is_none() {
+            return Err(refuse(RequestError::NotPaged));
+        }
+        if sorts_of(name).is_some() {
+            // The protocol-2 `limit` of `run.list` serializes as `null` when it is
+            // absent, which is not a limit. A value is a legacy limit, and the page
+            // limit is the only one protocol 3 has: refuse it, with a page or not.
+            match args.remove("limit") {
+                None | Some(Value::Null) => {}
+                Some(_) => return Err(refuse(RequestError::AmbiguousLimit)),
+            }
+        }
         if let Some(page) = &self.page {
-            if sorts_of(name).is_none() {
-                return Err(refuse(RequestError::NotPaged));
-            }
-            if args.contains_key("limit") {
-                return Err(refuse(RequestError::AmbiguousLimit));
-            }
+            check_sort_scope(&self.req, page).map_err(refuse)?;
             PageArgs::check(
                 name,
                 Some(u64::from(page.limit)),
@@ -294,8 +439,6 @@ impl Serialize for RequestFrame3 {
             if page.with_count {
                 args.insert("with_count".into(), Value::Bool(true));
             }
-        } else if sorts_of(name).is_some() && args.contains_key("limit") {
-            return Err(refuse(RequestError::AmbiguousLimit));
         }
         let mut frame = serde_json::Map::new();
         frame.insert("id".into(), Value::from(self.id.0.get()));
