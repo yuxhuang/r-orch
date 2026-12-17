@@ -33,6 +33,7 @@ pub mod handshake;
 pub mod ndjson;
 pub mod ops;
 pub mod path;
+pub mod v3;
 
 /// Re-exported so [`for_each_op!`] can name domain result types from any crate.
 #[doc(hidden)]
