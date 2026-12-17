@@ -1,7 +1,11 @@
 //! Pin only the mixed live/legacy boundaries. The compiler and doctests prove
 //! exclusion of the private helpers and public scheduler surface respectively.
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 const RETRY: &str = r#"
         #[cfg(test)]
@@ -68,6 +72,64 @@ const MAILBOX: &str = r#"
                         .unwrap_or_default()),
 "#;
 
+// The peer native-transport integration test scopes this Linux-only API to one
+// dispatch future. The crate-graph guard permits the feature on the peer dev
+// edge only. The handshake parks that fixture's claim after commit and before
+// Submit, so it can observe transport shutdown after the waiting caller drops.
+const PEER_BARRIER_EXPORT: &[&str] = &[r#"
+#[cfg(all(target_os = "linux", feature = "r39-test-barrier"))]
+#[doc(hidden)]
+pub use runtime::R39ClaimBarrier;
+"#];
+
+const PEER_BARRIER_RUNTIME: &[&str] = &[
+    r#"
+#[cfg(feature = "r39-test-barrier")]
+tokio::task_local! {
+    static R39_CLAIM: std::cell::Cell<Option<R39ClaimBarrier>>;
+}
+"#,
+    r#"
+#[cfg(feature = "r39-test-barrier")]
+pub struct R39ClaimBarrier {
+"#,
+    r#"
+#[cfg(feature = "r39-test-barrier")]
+impl R39ClaimBarrier {
+"#,
+    r#"
+#[cfg(feature = "r39-test-barrier")]
+async fn park_r39_claim(
+"#,
+    r#"
+        #[cfg(feature = "r39-test-barrier")]
+        let barrier = R39_CLAIM.try_with(std::cell::Cell::take).ok().flatten();
+"#,
+    r#"
+                #[cfg(feature = "r39-test-barrier")]
+                let barrier = barrier.map(|barrier| {
+                    barrier
+                        .admitted
+                        .send(())
+                        .expect("R39 fixture awaits admission");
+                    (barrier.caller_lost, barrier.committed, barrier.release)
+                });
+"#,
+    r#"
+                #[cfg(feature = "r39-test-barrier")]
+                if let Some((caller_lost, committed, release)) = barrier {
+                    park_r39_claim(
+                        caller_lost,
+                        committed,
+                        release,
+                        &created.lease,
+                        &request.exec_key,
+                    )
+                    .await;
+                }
+"#,
+];
+
 fn compact(text: &str) -> String {
     text.split_whitespace().collect()
 }
@@ -131,8 +193,24 @@ fn rust_files(dir: &Path, files: &mut Vec<PathBuf>) {
     }
 }
 
-fn no_features(source: &str, manifest: &str) -> bool {
-    !compact(source).contains("feature=") && !compact(manifest).contains("[features]")
+fn feature_gates(source: &str, reviewed: &[&str]) -> Result<(), String> {
+    let mut remaining = format!("\n{source}\n");
+    for site in reviewed {
+        if remaining.matches(site).count() != 1 {
+            return Err(format!(
+                "missing, changed, or repeated reviewed gate:{site}"
+            ));
+        }
+        remaining = remaining.replacen(site, "\n", 1);
+    }
+    if compact(&remaining).contains("feature=") {
+        return Err("unreviewed feature gate".into());
+    }
+    Ok(())
+}
+
+fn only_barrier_feature(features: &serde_json::Value) -> bool {
+    *features == serde_json::json!({ "r39-test-barrier": [] })
 }
 
 fn unused_allow_count(source: &str) -> usize {
@@ -234,23 +312,49 @@ fn boundary_checks_reject_missing_misplaced_and_unconditional_gates() {
 #[test]
 fn normal_library_has_no_feature_escape_or_unused_allowance() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let manifest_path = root.join("Cargo.toml");
-    let manifest = read(&manifest_path);
+    // Ask Cargo for the closed feature set, including defaults and forwarding.
+    let output = Command::new(env!("CARGO"))
+        .current_dir(root)
+        .args(["metadata", "--format-version=1", "--no-deps", "--frozen"])
+        .output()
+        .expect("read Cargo feature declarations");
     assert!(
-        no_features("", &manifest),
-        "feature table in {}",
-        manifest_path.display()
+        output.status.success(),
+        "cargo metadata: {}",
+        String::from_utf8_lossy(&output.stderr)
     );
+    let metadata: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let engine = metadata["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|package| package["name"] == "orch-engine")
+        .expect("orch-engine package");
+    assert!(
+        only_barrier_feature(&engine["features"]),
+        "unreviewed orch-engine feature declaration: {}",
+        engine["features"]
+    );
+
+    let src = root.join("src");
     let mut files = Vec::new();
-    rust_files(&root.join("src"), &mut files);
+    rust_files(&src, &mut files);
     assert!(files.len() > 50, "empty or incomplete source scan");
+    let mut reviewed_by_path = BTreeMap::from([
+        (Path::new("peer_facade.rs"), PEER_BARRIER_EXPORT),
+        (Path::new("peer_facade_runtime.rs"), PEER_BARRIER_RUNTIME),
+    ]);
     for path in files {
-        assert!(
-            no_features(&read(&path), ""),
-            "feature gate in {}",
-            path.display()
-        );
+        let relative = path.strip_prefix(&src).unwrap();
+        let reviewed = reviewed_by_path.remove(relative).unwrap_or_default();
+        feature_gates(&read(&path), reviewed)
+            .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
     }
+    assert!(
+        reviewed_by_path.is_empty(),
+        "missing source for reviewed gates: {:?}",
+        reviewed_by_path.keys().collect::<Vec<_>>()
+    );
     // Pin per-file counts, so an allowance cannot move to hide another item.
     for file in [
         "orchestrator.rs",
@@ -270,12 +374,36 @@ fn normal_library_has_no_feature_escape_or_unused_allowance() {
 
 #[test]
 fn policy_checks_have_positive_controls() {
-    assert!(no_features("#[cfg(test)] fn legacy() {}", "[dependencies]"));
-    assert!(!no_features(
-        "#[cfg(feature = \"legacy\")] fn legacy() {}",
-        ""
+    assert!(feature_gates("#[cfg(test)] fn legacy() {}", &[]).is_ok());
+    assert!(feature_gates(r#"#[cfg(feature = "legacy")] fn legacy() {}"#, &[]).is_err());
+    assert!(feature_gates(PEER_BARRIER_EXPORT[0], PEER_BARRIER_EXPORT).is_ok());
+    assert!(
+        feature_gates(
+            &format!(
+                "{}#[cfg(feature = \"r39-test-barrier\")] fn legacy() {{}}",
+                PEER_BARRIER_EXPORT[0]
+            ),
+            PEER_BARRIER_EXPORT
+        )
+        .is_err()
+    );
+    assert!(
+        feature_gates(
+            &PEER_BARRIER_EXPORT[0].replace("all(target_os = \"linux\", ", "all("),
+            PEER_BARRIER_EXPORT
+        )
+        .is_err()
+    );
+    assert!(only_barrier_feature(
+        &serde_json::json!({ "r39-test-barrier": [] })
     ));
-    assert!(!no_features("", "[features]\nlegacy = []"));
+    for unreviewed in [
+        serde_json::json!({ "r39-test-barrier": [], "legacy": [] }),
+        serde_json::json!({ "r39-test-barrier": [], "default": ["r39-test-barrier"] }),
+        serde_json::json!({ "r39-test-barrier": ["orch-core/test-support"] }),
+    ] {
+        assert!(!only_barrier_feature(&unreviewed));
+    }
     assert_eq!(unused_allow_count("#[cfg(test)] fn legacy() {}"), 0);
     for kind in ["allow", "expect"] {
         assert_eq!(

@@ -7513,6 +7513,16 @@ mod file_native {
             .unwrap();
             for args in [
                 &["init", "-b", "main"][..],
+                // The preapproved cases merge in this repository with the
+                // workspace tool's cleared environment, so the identity must
+                // live in the repository, not on the host.
+                &["config", "--local", "user.name", "Synthetic"][..],
+                &[
+                    "config",
+                    "--local",
+                    "user.email",
+                    "synthetic@example.invalid",
+                ][..],
                 &[
                     "-c",
                     "user.name=Synthetic",

@@ -400,6 +400,29 @@ const LEDGER: &[(&str, Verdict)] = &[
         Verdict::PerProcess("a process-global advisory-lock table and the unit lock over it"),
     ),
     (
+        NATIVE_STORAGE,
+        Verdict::PerProcess(
+            "The guard pins STARTED and NATIVE as the only two matches, both inside \
+             `mod native`, which is cfg(any(test, feature = \"test-support\")) and so is \
+             not in a product build: orch-infra declares test-support as a feature that \
+             product dependencies never enable, and its one enabler, orch-engine's \
+             [dev-dependencies], is a dev edge that `cargo xtask crate-graph` keeps off \
+             the product graph. The only callers of FileStorage::native and \
+             native_with_probe are the cfg(test) build_file_native in \
+             orch-engine/src/container/assembly.rs and a cfg(test) fixture in \
+             container.rs, and orch-infra's own cfg(test) native_restart_tests. Each \
+             registry holds only Weak pointers (Weak<DataDir>, Weak<State>) compared by \
+             identity or by the file_root of a live in-process State; dead entries are \
+             pruned on every use. Nothing in `mod native` reads the environment, a \
+             socket, a port, a pid or /proc, and the data directory each test opens is \
+             its own tempdir under its own exclusive DataDir lock, so no state is shared \
+             outside the process. Nextest gives each test its own process, so each \
+             registry starts empty, and a neighbour can neither fill nor consume it: the \
+             one-begin-per-lock and one-writer-per-root refusals depend only on \
+             what this test itself held",
+        ),
+    ),
+    (
         "crates/orch-infra/src/workspace/checked.rs",
         Verdict::Production(
             "the runtime project-lock registry is keyed by the held project root's \
@@ -615,6 +638,38 @@ const WATCH_SHUTDOWN_OBSERVATIONS: &[&str] = &[
     r#"with open("/proc/thread-self/children", "rb") as children:"#,
     r#"snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);"#,
 ];
+
+const NATIVE_STORAGE: &str = "crates/orch-infra/src/storage/v2.rs";
+const NATIVE_STORAGE_CFG: &str = r#"#[cfg(any(test, feature = "test-support"))]"#;
+const NATIVE_STORAGE_REGISTRIES: &[&str] = &[
+    "    static STARTED: OnceLock<Mutex<Vec<Weak<DataDir>>>> = OnceLock::new();",
+    "    static NATIVE: OnceLock<Mutex<Vec<Weak<State>>>> = OnceLock::new();",
+];
+
+fn assert_native_storage_registry_scope(lines: &[String], found: &[usize]) {
+    let body_start = lines
+        .windows(2)
+        .position(|header| header[0] == NATIVE_STORAGE_CFG && header[1] == "mod native {")
+        .expect(
+            "the native registry cfg must remain #[cfg(any(test, feature = \"test-support\"))]",
+        )
+        + 2;
+    // Pin rustfmt's top-level module boundary and direct-child declarations.
+    let body_end = body_start
+        + lines[body_start..]
+            .iter()
+            .position(|line| line == "}")
+            .expect("the native registry module must have a top-level closing brace");
+    let declarations: Vec<_> = found.iter().map(|&line| lines[line - 1].as_str()).collect();
+    assert!(
+        declarations == NATIVE_STORAGE_REGISTRIES
+            && found
+                .iter()
+                .all(|&line| (body_start..body_end).contains(&(line - 1))),
+        "{NATIVE_STORAGE}:{found:?}: only the reviewed STARTED and NATIVE declarations \
+         inside the test-only native module are classified PerProcess"
+    );
+}
 
 /// This Scoped row covers one observation, not every future read in the file.
 /// Pin the helper's executable shape (ignoring whitespace), so predicates left
@@ -878,6 +933,9 @@ fn every_isolation_pattern_is_classified_and_the_configuration_matches() {
             assert_retry_descriptor_scope(lines);
         }
         let found = hits(lines);
+        if path == NATIVE_STORAGE {
+            assert_native_storage_registry_scope(lines, &found);
+        }
         if path == WATCH_SHUTDOWN {
             let observations: Vec<_> = found.iter().map(|&line| lines[line - 1].trim()).collect();
             assert_eq!(

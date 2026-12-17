@@ -22,6 +22,9 @@ const TEST_FILES: &[&str] = &[
     "crates/orch-infra/src/process/gate/synthetic_tests.rs",
 ];
 
+const ASSEMBLY: &str = "crates/orch-engine/src/container/assembly.rs";
+const WORKSPACE_DOMAIN: &str = ".with_spawn_domain(domain.clone()),";
+
 // Exact approved lines, including definitions, imports, refusal probes and default
 // forwarding. A duplicate on another line, even in these files, is rejected.
 const PRODUCTION: &[(&str, &[&str])] = &[
@@ -73,12 +76,9 @@ const PRODUCTION: &[(&str, &[&str])] = &[
             "let registry = build_registry_with_clock_spawn_domain_and_prompt_directory(",
         ],
     ),
-    // Normal inactive assembly shares its default process domain with the
-    // adapter registries, workspace manager and tracked lifecycle admission.
-    (
-        "crates/orch-engine/src/container/assembly.rs",
-        &[".with_spawn_domain(domain.clone()),"],
-    ),
+    // In build_gated, the inactive SQLite assembly shares its default process
+    // domain with the adapter registries, workspace and tracked lifecycle.
+    (ASSEMBLY, &[WORKSPACE_DOMAIN]),
     (
         "crates/orch-infra/src/adapters/opencode.rs",
         &["pub fn with_spawn_domain(mut self, domain: SpawnDomain) -> Self {"],
@@ -145,6 +145,31 @@ fn references(source: &str) -> BTreeMap<String, usize> {
     lines
 }
 
+fn assembly_references(source: &str) -> BTreeMap<String, usize> {
+    // The file builder is compiled only for tests. Assembly startup tests and
+    // coordinator restart tests call it with the default process domain shared
+    // by the workspace and the tracked lifecycle. Pin its reference separately
+    // so it cannot be moved into normal code while preserving the file count.
+    const FILE_BUILDER: &str = r#"#[cfg(test)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the inactive file fixture supplies the same assembly inputs and hold gate"
+)]
+pub(crate) async fn build_file_native("#;
+    let (before, builder) = source
+        .split_once(FILE_BUILDER)
+        .expect("missing cfg(test) file-native assembly builder");
+    let (builder, after) = builder
+        .split_once("\n}\n")
+        .expect("missing end of file-native assembly builder");
+    assert_eq!(
+        references(builder),
+        references(WORKSPACE_DOMAIN),
+        "unreviewed selector site in the file-native assembly builder"
+    );
+    references(&format!("{before}\n{after}"))
+}
+
 #[test]
 fn synthetic_capability_references_stay_within_exact_reviewed_sites() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -172,7 +197,12 @@ fn synthetic_capability_references_stay_within_exact_reviewed_sites() {
         if TEST_FILES.contains(&relative) {
             continue;
         }
-        let actual = references(&std::fs::read_to_string(&path).unwrap());
+        let source = std::fs::read_to_string(&path).unwrap();
+        let actual = if relative == ASSEMBLY {
+            assembly_references(&source)
+        } else {
+            references(&source)
+        };
         if let Some((_, lines)) = PRODUCTION.iter().find(|(file, _)| *file == relative) {
             let expected = references(&lines.join("\n"));
             assert_eq!(actual, expected, "unreviewed selector site in {relative}");
