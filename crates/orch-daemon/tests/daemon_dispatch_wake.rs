@@ -48,10 +48,140 @@ const WAKE_BOUND: Duration = Duration::from_secs(5);
 /// It must stay well under [`POLL_MS`]: only then is a step reached inside it
 /// the wake's doing.
 const TICK_BOUND: Duration = Duration::from_secs(30);
-/// The whole real-time vector must end inside this budget. `capture_test_output`
-/// kills the scenario at 60 s with no assertion message, so every wait is also
-/// capped by it and a stall is named by the milestone that never came instead.
-const VECTOR_BUDGET: Duration = Duration::from_secs(50);
+/// The seconds `capture_test_output` lets the child process run before it kills
+/// it with no assertion message. The limit is private to
+/// `src/testing/output.rs`, so it is mirrored here and must follow it.
+const PARENT_LIMIT_SECS: u64 = 60;
+/// Seconds of the parent's limit kept back for the stall report: the optional
+/// store read, the panic and the unwind after it.
+const REPORT_RESERVE_SECS: u64 = 15;
+/// Each milestone wait of the real-time vector ends by this long after the test
+/// body began, whatever its own step bound says, so that the stall report is
+/// built and the panic is raised while the parent is still waiting. The budget
+/// is counted from entry to the test body in the child process; the child's
+/// own start-up before that is not covered.
+///
+/// It caps only the waits that call [`step_deadline`] or [`capped`]. It does not
+/// cover the fixture, settling and agent creation before the task is created
+/// (they also count against it), the 20 serial writer-session handshakes, the
+/// two 1.5 s quiet windows, or the shutdown after the last milestone. A stall
+/// in any of those can still outlast the parent's limit without a report.
+const VECTOR_BUDGET: Duration = Duration::from_secs(PARENT_LIMIT_SECS - REPORT_RESERVE_SECS);
+/// The most the optional read of the stored task status may take in a report.
+const STATUS_READ_BOUND: Duration = Duration::from_secs(3);
+/// Seconds before the parent's limit by which a report must be on its way out
+/// (the status read never runs past it).
+const UNWIND_RESERVE_SECS: u64 = 5;
+const _: () = assert!(
+    VECTOR_BUDGET.as_secs() + STATUS_READ_BOUND.as_secs() + UNWIND_RESERVE_SECS
+        <= PARENT_LIMIT_SECS,
+    "a stall at the vector budget plus its status read must leave the unwind inside the parent's limit"
+);
+
+// ---------------------------------------------------------------------------
+// Stall reporting for the real-time vector
+// ---------------------------------------------------------------------------
+
+/// Which limit ended a wait.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Limit {
+    /// The wait's own [`TICK_BOUND`] from the previous milestone.
+    Step,
+    /// The [`VECTOR_BUDGET`] from the start of the test body.
+    Vector,
+}
+
+impl std::fmt::Display for Limit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Limit::Step => write!(f, "limit reached: the step bound of {TICK_BOUND:?}"),
+            Limit::Vector => write!(
+                f,
+                "limit reached: the vector budget of {VECTOR_BUDGET:?} from the start of the test"
+            ),
+        }
+    }
+}
+
+/// The deadline of a milestone wait that began at `since` in a test body that
+/// began at `began`: the step bound, unless the vector budget ends first. A
+/// step that begins late is therefore cut by the budget, not by the step bound
+/// (a step beginning 30 s in would otherwise run to 60 s, the parent's kill).
+fn step_deadline(began: Instant, since: Instant) -> (Instant, Limit) {
+    let step = since + TICK_BOUND;
+    let vector = began + VECTOR_BUDGET;
+    if vector < step {
+        (vector, Limit::Vector)
+    } else {
+        (step, Limit::Step)
+    }
+}
+
+/// The deadline of a setup wait of at most `within`, never past the vector budget.
+fn capped(began: Instant, within: Duration) -> Instant {
+    (Instant::now() + within).min(began + VECTOR_BUDGET)
+}
+
+/// How long the optional status read of a report may take at `now`: at most
+/// [`STATUS_READ_BOUND`], and nothing once fewer than [`UNWIND_RESERVE_SECS`]
+/// remain of the parent's limit.
+fn status_read_bound(began: Instant, now: Instant) -> Duration {
+    (began + Duration::from_secs(PARENT_LIMIT_SECS - UNWIND_RESERVE_SECS))
+        .saturating_duration_since(now)
+        .min(STATUS_READ_BOUND)
+}
+
+/// The text of an optional read made only for a report. It cannot raise: a read
+/// that fails, finds nothing, does not answer within `bound`, or has no time
+/// left is described instead.
+async fn read_for_report<S: std::fmt::Display, E: std::fmt::Display>(
+    read: impl std::future::Future<Output = Result<Option<S>, E>>,
+    bound: Duration,
+) -> String {
+    if bound.is_zero() {
+        return "(not read: no reporting time left)".to_owned();
+    }
+    match tokio::time::timeout(bound, read).await {
+        Ok(Ok(Some(found))) => found.to_string(),
+        Ok(Ok(None)) => "(no such task)".to_owned(),
+        Ok(Err(error)) => format!("(read failed: {error})"),
+        Err(_) => format!("(no reply within {bound:?})"),
+    }
+}
+
+/// What a stalled wait reports before anything optional is attempted.
+struct Stall<'a> {
+    why: &'a str,
+    next: &'a str,
+    after: &'a str,
+    limit: Limit,
+    elapsed: Duration,
+    skipped: u64,
+    ticks_seen: usize,
+    task: &'a str,
+    spawns: usize,
+    trace: &'a [String],
+}
+
+impl std::fmt::Display for Stall<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}: {} never came within the bound of {}; {}; {:?} into the test; events skipped \
+             by this subscriber so far: {}; ticks seen: {}; spawns of {}: {}; trace: [{}]",
+            self.why,
+            self.next,
+            self.after,
+            self.limit,
+            self.elapsed,
+            self.skipped,
+            self.ticks_seen,
+            self.task,
+            self.spawns,
+            self.trace.join("; ")
+        )
+    }
+}
 
 // ---------------------------------------------------------------------------
 // A fake process manager that records launches and holds exits
@@ -681,6 +811,9 @@ async fn writes_during_the_wake_tick_cause_at_most_one_follow_up_tick() {
     ) {
         return;
     }
+    // The start of the test body in the child process: the anchor of the
+    // vector budget and of every offset in the trace.
+    let entered = Instant::now();
     // Unlike Fx::next_tick, do not drain already queued tick events: opening
     // the probe may complete the in-flight tick before this future is polled.
     //
@@ -691,14 +824,18 @@ async fn writes_during_the_wake_tick_cause_at_most_one_follow_up_tick() {
     // The deadline is far above the 500 ms wake yet below the 60 s poll, so a
     // milestone reached inside it was caused by the wake, not by the poll.
     //
-    // Three things are recorded apart, so that a stall can be read as slow
-    // progress or as a lost signal: the milestone events (a wake tick that has
-    // started), the tick-completion event, and whether the subscriber itself
-    // dropped events (`skipped`). Every step lands in `trace` with its offset
-    // from the start of the vector, and a stall reports the trace, the drop
-    // count and what the daemon's own store says happened.
+    // A stall reports three observations apart: the milestone events (what
+    // happened, in `trace`), the tick-completion events, and the number of
+    // events this subscriber has been told it lost (`skipped`, which is the lag
+    // already reported on receive or drain; it is not refreshed by the
+    // report). Every step lands in `trace` with its offset from `entered`. The
+    // report is built from those and emitted before anything optional is tried.
+    // The `VECTOR_BUDGET` ends each milestone wait early enough for that: see
+    // its documentation for what the budget does and does not cover.
     type Milestone<'a> = (&'a str, &'a dyn Fn(&OrchestratorEvent) -> bool);
     struct Watch {
+        /// The start of the test body, not of the task: every offset and the
+        /// vector budget count from it.
         began: Instant,
         trace: Vec<String>,
         /// The task whose launch and completion the vector follows.
@@ -710,26 +847,53 @@ async fn writes_during_the_wake_tick_cause_at_most_one_follow_up_tick() {
                 .push(format!("+{:?} {what}", Instant::now() - self.began));
         }
 
-        async fn stalled(&mut self, fx: &mut Fx, why: &str, next: &str, after: &str) -> ! {
-            let stored = tokio::time::timeout(
-                Duration::from_secs(5),
-                support::task_status(&mut fx.raw, &self.task),
+        async fn stalled(
+            &mut self,
+            fx: &mut Fx,
+            why: &str,
+            next: &str,
+            after: &str,
+            limit: Limit,
+        ) -> ! {
+            let report = Stall {
+                why,
+                next,
+                after,
+                limit,
+                elapsed: Instant::now() - self.began,
+                skipped: fx.bus.skipped(),
+                ticks_seen: fx.seen,
+                task: &self.task,
+                spawns: fx.pm.launches_of(&self.task),
+                trace: &self.trace,
+            }
+            .to_string();
+            // The parent may kill this process soon, so the report goes out
+            // before the optional read below, which can neither fail the report
+            // nor outlast `status_read_bound`.
+            eprintln!("wake vector stall: {report}");
+            // One read of the daemon's store, in process so that a closed
+            // connection or an error reply cannot panic ahead of the report.
+            // Read it as an observation, not a cause: a task stored as Done
+            // with one spawn of the original task is what a suppressed
+            // collector wake and a merely late one both leave behind, so it
+            // cannot tell them apart. Only an independent observation of the
+            // wake or tick that follows could.
+            let stored = read_for_report(
+                async {
+                    fx.daemon
+                        .engine()
+                        .tasks
+                        .get(&self.task)
+                        .await
+                        .map(|task| task.map(|task| task.status))
+                },
+                status_read_bound(self.began, Instant::now()),
             )
-            .await
-            .unwrap_or_else(|_| "(no reply within 5 s)".to_owned());
-            // `skipped` > 0 means this observer lost events (a lost signal on
-            // the observer's side); 0 with a stored effect that has no event
-            // yet means the daemon is slow, not that anything was dropped.
+            .await;
             panic!(
-                "{why}: {next} never came within the bound of {after}; events skipped by this \
-                 subscriber: {}; ticks seen: {}; spawns of {}: {}; stored status of {}: \
-                 {stored}; trace: [{}]",
-                fx.bus.skipped(),
-                fx.seen,
-                self.task,
-                fx.pm.launches_of(&self.task),
-                self.task,
-                self.trace.join("; "),
+                "{report}; stored status of {} when read once after the stall: {stored}",
+                self.task
             )
         }
     }
@@ -746,14 +910,14 @@ async fn writes_during_the_wake_tick_cause_at_most_one_follow_up_tick() {
             let next = milestones
                 .get(reached)
                 .map_or("the tick's completion", |m| m.0);
-            let deadline = (since + TICK_BOUND).min(watch.began + VECTOR_BUDGET);
+            let (deadline, limit) = step_deadline(watch.began, since);
             let Ok(received) = tokio::time::timeout_at(deadline, fx.bus.recv()).await else {
                 let after = if reached == 0 {
                     "the wait beginning".to_owned()
                 } else {
                     milestones[reached - 1].0.to_owned()
                 };
-                watch.stalled(fx, why, next, &after).await
+                watch.stalled(fx, why, next, &after, limit).await
             };
             let event = received.unwrap_or_else(|| panic!("{why}: the event bus closed"));
             if is_tick(&event) {
@@ -775,6 +939,8 @@ async fn writes_during_the_wake_tick_cause_at_most_one_follow_up_tick() {
         }
     }
 
+    // A window of 1.5 s, not 5 s: it excludes an extra tick that completes
+    // inside it, not one that is delayed past it.
     async fn quiet(fx: &mut Fx, why: &str) {
         let before = fx.seen;
         let extra = tokio::time::timeout(Duration::from_millis(1_500), async {
@@ -827,13 +993,17 @@ async fn writes_during_the_wake_tick_cause_at_most_one_follow_up_tick() {
     let base = fx.ticks();
     let id = fx.task("slow to start", json!({"assignee": agent})).await;
     let mut watch = Watch {
-        began: Instant::now(),
+        began: entered,
         trace: Vec::new(),
         task: id.clone(),
     };
-    tokio::time::timeout(Duration::from_secs(10), fx.pm.entered.notified())
-        .await
-        .expect("the wake tick never reached external preparation within 10 s");
+    watch.note("the task is created");
+    tokio::time::timeout_at(
+        capped(entered, Duration::from_secs(10)),
+        fx.pm.entered.notified(),
+    )
+    .await
+    .expect("the wake tick never reached external preparation within 10 s or the vector budget");
 
     let mut writers = Vec::new();
     for n in 0..20 {
@@ -842,13 +1012,16 @@ async fn writes_during_the_wake_tick_cause_at_most_one_follow_up_tick() {
             support::task(&mut other, &format!("during the tick {n}"), json!({})).await;
         }));
     }
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout_at(capped(entered, Duration::from_secs(10)), async {
         for writer in writers {
             writer.await.unwrap();
         }
     })
     .await
-    .expect("writers cannot commit while the tick is held at the external probe");
+    .expect(
+        "writers cannot commit while the tick is held at the external probe, within 10 s or \
+         the vector budget",
+    );
     assert_eq!(
         fx.ticks(),
         base,
@@ -908,7 +1081,8 @@ async fn writes_during_the_wake_tick_cause_at_most_one_follow_up_tick() {
     );
     quiet(&mut fx, "collector completion").await;
     // The counts above are only as good as the observer: a dropped tick event
-    // would hide an extra tick, so the subscriber must have lost nothing.
+    // would hide an extra tick, so the subscriber must not have been told of
+    // any lag (the count is of lag reported on receive or drain).
     assert_eq!(
         fx.bus.skipped(),
         0,
@@ -1062,4 +1236,171 @@ async fn run_all_runs_every_currently_eligible_task_and_reports_once() {
         "a finite run left a batch or switch behind"
     );
     daemon.shutdown().await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// The stall report of the real-time vector (paused clock: nothing sleeps)
+// ---------------------------------------------------------------------------
+
+/// Reviewed counter-example: a step beginning 30 s into the test would have run
+/// to 60 s, the parent's kill, before it named anything.
+#[tokio::test(start_paused = true)]
+async fn a_wait_that_begins_late_is_ended_by_the_vector_budget() {
+    let began = Instant::now();
+    let (deadline, limit) = step_deadline(began, began + TICK_BOUND);
+    assert_eq!((deadline - began, limit), (VECTOR_BUDGET, Limit::Vector));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wait_that_begins_early_is_ended_by_its_own_step_bound() {
+    let began = Instant::now();
+    let since = began + Duration::from_secs(1);
+    assert_eq!(
+        step_deadline(began, since),
+        (since + TICK_BOUND, Limit::Step)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stall_report_fits_inside_the_parent_limit_whenever_the_wait_began() {
+    let began = Instant::now();
+    let latest = (0..=PARENT_LIMIT_SECS)
+        .map(|second| step_deadline(began, began + Duration::from_secs(second)).0 - began)
+        .max()
+        .unwrap();
+    assert!(
+        latest + STATUS_READ_BOUND + Duration::from_secs(UNWIND_RESERVE_SECS)
+            <= Duration::from_secs(PARENT_LIMIT_SECS),
+        "a wait that began at some second ends at {latest:?}, too late to report and unwind"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_setup_wait_is_ended_by_its_own_bound_while_the_budget_has_time() {
+    let began = Instant::now();
+    assert_eq!(
+        capped(began, Duration::from_secs(10)) - began,
+        Duration::from_secs(10)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_setup_wait_is_ended_by_the_vector_budget_when_that_comes_first() {
+    let began = Instant::now();
+    tokio::time::advance(VECTOR_BUDGET - Duration::from_secs(1)).await;
+    assert_eq!(
+        capped(began, Duration::from_secs(10)) - began,
+        VECTOR_BUDGET
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_status_read_gets_its_full_bound_while_there_is_time() {
+    let began = Instant::now();
+    let now = began + VECTOR_BUDGET;
+    assert_eq!(status_read_bound(began, now), STATUS_READ_BOUND);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_status_read_is_cut_to_the_time_left_before_the_unwind_reserve() {
+    let began = Instant::now();
+    let now = began + Duration::from_secs(PARENT_LIMIT_SECS - UNWIND_RESERVE_SECS - 1);
+    assert_eq!(status_read_bound(began, now), Duration::from_secs(1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_status_read_is_skipped_once_the_unwind_reserve_is_reached() {
+    let began = Instant::now();
+    let now = began + Duration::from_secs(PARENT_LIMIT_SECS);
+    assert_eq!(status_read_bound(began, now), Duration::ZERO);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_status_read_that_never_answers_is_named_after_exactly_its_bound() {
+    let start = Instant::now();
+    let text = read_for_report(
+        std::future::pending::<Result<Option<String>, String>>(),
+        STATUS_READ_BOUND,
+    )
+    .await;
+    assert_eq!(
+        (text, Instant::now() - start),
+        ("(no reply within 3s)".to_owned(), STATUS_READ_BOUND)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_status_read_that_fails_is_described_not_raised() {
+    let text = read_for_report(
+        async { Err::<Option<String>, _>("connection closed") },
+        STATUS_READ_BOUND,
+    )
+    .await;
+    assert_eq!(text, "(read failed: connection closed)");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_status_read_that_finds_no_task_says_so() {
+    let text = read_for_report(
+        async { Ok::<Option<String>, String>(None) },
+        STATUS_READ_BOUND,
+    )
+    .await;
+    assert_eq!(text, "(no such task)");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_status_read_that_answers_reports_what_it_found() {
+    let text = read_for_report(
+        async { Ok::<_, String>(Some(TaskStatus::InProgress)) },
+        STATUS_READ_BOUND,
+    )
+    .await;
+    assert_eq!(text, "in_progress");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_status_read_with_no_time_left_is_not_started() {
+    let polled = std::sync::atomic::AtomicBool::new(false);
+    let text = read_for_report(
+        async {
+            polled.store(true, Ordering::SeqCst);
+            Ok::<Option<String>, String>(None)
+        },
+        Duration::ZERO,
+    )
+    .await;
+    assert_eq!(
+        (text, polled.load(Ordering::SeqCst)),
+        ("(not read: no reporting time left)".to_owned(), false)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stall_report_names_the_missing_step_the_limit_and_the_trace() {
+    let trace = vec![
+        "+1s the task is created".to_owned(),
+        "+3s writers acknowledged, the probe opens".to_owned(),
+    ];
+    let report = Stall {
+        why: "in-flight tick completion",
+        next: "the launch of the queued task",
+        after: "the wait beginning",
+        limit: Limit::Vector,
+        elapsed: Duration::from_secs(45),
+        skipped: 0,
+        ticks_seen: 1,
+        task: "tsk_example",
+        spawns: 0,
+        trace: &trace,
+    }
+    .to_string();
+    assert_eq!(
+        report,
+        "in-flight tick completion: the launch of the queued task never came within the bound \
+         of the wait beginning; limit reached: the vector budget of 45s from the start of the \
+         test; 45s into the test; events skipped by this subscriber so far: 0; ticks seen: 1; \
+         spawns of tsk_example: 0; trace: [+1s the task is created; +3s writers acknowledged, \
+         the probe opens]"
+    );
 }
