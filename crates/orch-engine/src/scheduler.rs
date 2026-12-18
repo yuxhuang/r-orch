@@ -14,6 +14,8 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+pub mod metrics;
+
 use orch_core::scheduler::{
     Assignment, Decision, Held, HoldReason, LeasePhase, Request, SchedAgent, SchedTask, Scheduler,
     SchedulerView,
