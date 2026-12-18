@@ -227,6 +227,9 @@ impl Storage for CountWrites {
 #[derive(Default)]
 struct AckBarrier {
     refusals: usize,
+    /// A refused acknowledgement first unlinks the entry, like a failed
+    /// directory sync after the removal.
+    unlink_before_refusal: bool,
     retry_refused: Notify,
     hold_retry_success: bool,
     hold_finish_return: bool,
@@ -269,6 +272,9 @@ impl SelectedFinish for AckSelection {
                 .push(record.run.clone());
         }
         if count < self.barrier.refusals {
+            if self.barrier.unlink_before_refusal {
+                self.inner.acknowledge().await?;
+            }
             if count == 0 {
                 self.barrier.entered.notify_one();
                 self.barrier.release.notified().await;
@@ -954,6 +960,7 @@ async fn check(retry: Retry) {
     eprintln!("SQLite terminal task landing_state=skipped with one task row");
 }
 
+mod custody;
 mod replay;
 
 /// Two selected acknowledgement refusals before the exact spool removal. The

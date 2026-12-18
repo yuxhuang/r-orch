@@ -48,6 +48,75 @@ impl FinishSpool for ObservedFinishSpool {
     }
 }
 
+/// A restart authority over a store of the named kind with a steady elapsed
+/// reading, for a bound startup that must not depend on the host clock. The
+/// file kind gets its own native store under a held data directory, because the
+/// authority needs the concrete store. The concrete store types are named here,
+/// which `ENGINE_INFRA_SITES` allows, and nowhere in `disposal`.
+pub(in crate::orchestrator::lifecycle_v2) struct SteadyAuthority {
+    pub authority: Arc<crate::container::restart_authority::Authority>,
+    pub storage: Arc<dyn Storage>,
+    _hold: Option<(tempfile::TempDir, Arc<orch_infra::data_dir::DataDir>)>,
+}
+
+pub(in crate::orchestrator::lifecycle_v2) async fn steady_authority(
+    f: &Fixture,
+    kind: &str,
+) -> SteadyAuthority {
+    use crate::container::restart_authority::Authority;
+    use orch_core::clock::{ElapsedOrigin, ElapsedSample};
+
+    #[derive(Debug)]
+    struct Steady;
+    impl orch_infra::clock::ElapsedSource for Steady {
+        fn read(&mut self, session: &str) -> std::io::Result<ElapsedSample> {
+            Ok(ElapsedSample {
+                origin: ElapsedOrigin {
+                    boot_id: "00000000-0000-4000-8000-000000000001".into(),
+                    session: session.to_owned(),
+                },
+                millis: 1_000,
+            })
+        }
+    }
+
+    if kind == "sqlite" {
+        let sqlite = f.sqlite.as_ref().unwrap();
+        let authority =
+            Authority::begin_with_source(Arc::new(sqlite.clone()), caller(), Box::new(Steady))
+                .await
+                .unwrap();
+        return SteadyAuthority {
+            authority: Arc::new(authority),
+            storage: f.storage.clone(),
+            _hold: None,
+        };
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let data = Arc::new(
+        orch_infra::data_dir::DataDir::acquire(
+            &dir.path().join("data"),
+            &orch_infra::data_dir::Holder {
+                kind: orch_infra::data_dir::LockKind::Daemon,
+                pid: std::process::id(),
+                started_at: "synthetic".into(),
+                binary_version: "test".into(),
+                executable: "/synthetic".into(),
+            },
+        )
+        .unwrap(),
+    );
+    let file = Arc::new(orch_infra::storage::v2::FileStorage::native(&data).unwrap());
+    let authority = Authority::begin_file(file.clone(), caller(), Some(Box::new(Steady)))
+        .await
+        .unwrap();
+    SteadyAuthority {
+        authority: Arc::new(authority),
+        storage: file,
+        _hold: Some((dir, data)),
+    }
+}
+
 #[test]
 fn criterion_launch_custody_preserves_failure_type_without_overriding_fatal_primaries() {
     let record = LaunchRecord::new();
@@ -753,6 +822,19 @@ pub(in crate::orchestrator::lifecycle_v2) async fn native_owned_runtime() {
                 if criteria == 2 {
                     assert!(!working.join("criteria-marker").exists());
                 }
+                // The exhaustion writer's pending workspace removal has no ticket,
+                // so the next admission counts it and refuses every claim until it
+                // is resolved (#834). Resolve it here, as that work will, so the
+                // rest of the schedule runs.
+                f.storage
+                    .transaction(caller(), Lane::Entities, |u| {
+                        let open = u.list_pending_intents(0, 16)?;
+                        assert_eq!(open.len(), 1, "the exhaustion left one removal");
+                        u.finish_intent(open[0].id, 9_000)?;
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
                 f.storage
                     .transaction(caller(), Lane::Entities, |u| {
                         u.create(Entity::Config(orch_core::store::ConfigEntry {
@@ -2133,7 +2215,7 @@ async fn bound_r2_e7_original_recovery_waits_through_disposal_and_succeeds() {
         .expect("e7 controller deadline")
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
     assert_eq!(recovery.restart_remaining, 0);
-    assert!(recovery.finish.claims_allowed());
+    assert_only_e2_refused(&recovery.finish);
 }
 
 struct StagedWorkspaceFinish {
@@ -2186,11 +2268,6 @@ async fn stage_workspace_finish(
         .unwrap();
     let view = storage.read(caller()).await.unwrap();
     let lease = view.read_lease(&record.task).await.unwrap().unwrap();
-    let run = view
-        .get(EntityKind::Run, &record.run)
-        .await
-        .unwrap()
-        .unwrap();
     let task = view
         .get(EntityKind::Task, &record.task)
         .await
@@ -2219,9 +2296,13 @@ async fn stage_workspace_finish(
     };
     let path = std::path::PathBuf::from(display_path);
     assert!(path.is_dir());
-    let task = storage
+    // What the attempt's own start publishes in one transaction (`start.rs`): the
+    // recorded branch, and the same display path on the task and on the run.
+    let (task, run) = storage
         .transaction(caller(), Lane::Entities, {
             let branch = branch.clone();
+            let display = path.display().to_string();
+            let run_id = record.run.clone();
             move |unit| {
                 let Record {
                     entity: Entity::Task(mut task),
@@ -2231,8 +2312,19 @@ async fn stage_workspace_finish(
                 else {
                     unreachable!()
                 };
+                task.workspace = Some(display.clone());
                 task.proof.get_or_insert_with(Default::default).branch = branch;
-                unit.update(Entity::Task(task), revision)
+                let task = unit.update(Entity::Task(task), revision)?;
+                let Record {
+                    entity: Entity::Run(mut run),
+                    revision,
+                    ..
+                } = unit.get(EntityKind::Run, &run_id)?.unwrap()
+                else {
+                    unreachable!()
+                };
+                run.workspace_path = display;
+                Ok((task, unit.update(Entity::Run(run), revision)?))
             }
         })
         .await
@@ -2290,12 +2382,11 @@ async fn replay_staged_e2(
 ) -> orch_core::store::intents::Intent {
     let fresh = &stage.record;
     spool.persist(fresh.clone()).await.unwrap();
-    drop(
-        runtime
-            .admit_claim()
-            .await
-            .unwrap()
-            .expect("e2 actual replay admission"),
+    // Nothing independent binds a branch to e2's finished attempt (#834), so its
+    // replayed removal is refused: the replay is judged once, claims stay closed.
+    assert!(
+        matches!(runtime.admit_claim().await.unwrap(), Err(Blocked::Recovery)),
+        "e2 actual replay admission"
     );
     let intent = runtime.finish.workspace_intent(&fresh.run).await.unwrap();
     assert!(
@@ -2308,7 +2399,26 @@ async fn replay_staged_e2(
     ));
     assert!(stage.path.is_dir());
     assert!(spool.select_exact(fresh.clone()).await.unwrap().is_none());
+    assert_only_e2_refused(&runtime.finish.report().await);
     intent
+}
+
+/// e2's replayed ticket is the only unresolved custody: refused, its intent
+/// pending and its workspace untouched. It alone keeps claims closed.
+#[track_caller]
+fn assert_only_e2_refused(report: &super::super::finish::owner::Report) {
+    assert!(!report.failed);
+    assert_eq!((report.active, report.unspooled), (0, 0));
+    assert_eq!(
+        (
+            report.held_acknowledgements,
+            report.awaiting_handoff,
+            report.refused_replays
+        ),
+        (0, 0, 1)
+    );
+    assert!(report.recovery_required);
+    assert!(!report.claims_allowed());
 }
 
 async fn finish_staged_e7(
@@ -2556,7 +2666,7 @@ async fn finish_staged_e7(
         .unwrap();
     let repeated = runtime.recover_startup().await.unwrap();
     assert_eq!(repeated.restart_remaining, 0);
-    assert!(repeated.finish.claims_allowed());
+    assert_only_e2_refused(&repeated.finish);
     let after = storage.read(caller()).await.unwrap();
     assert_eq!(after.read_totals().await.unwrap(), before);
     assert_eq!(gate.terminal_reentries.load(Ordering::SeqCst), 0);
@@ -2576,7 +2686,7 @@ fn require_e7_recovery(retired_under_guard: bool, original: Option<Report>) -> R
     );
     let report = original.expect("e7 missing success from the original pending recovery future");
     assert_eq!(report.restart_remaining, 0);
-    assert!(report.finish.claims_allowed());
+    assert_only_e2_refused(&report.finish);
     report
 }
 
@@ -9597,7 +9707,7 @@ exit 72"#.into());
             drop(guard);
             let recovered = recovery.await.unwrap();
             assert_eq!(recovered.restart_remaining, 0);
-            assert!(recovered.finish.claims_allowed());
+            assert_only_e2_refused(&recovered.finish);
             let after_recovery = snapshot(fixture).await;
             assert_eq!(after_recovery.raw, durable.raw);
             if let Some(e2) = e2 {
@@ -9646,13 +9756,13 @@ exit 72"#.into());
             assert!(stage.path.is_dir());
             if number == 2 {
                 spool.persist(stage.record.clone()).await.unwrap();
-                drop(
-                    runtime
-                        .admit_claim()
-                        .await
-                        .unwrap()
-                        .expect("opaque e2 replay must settle"),
+                // Nothing independent binds a branch to e2's finished attempt (#834),
+                // so its replayed removal is refused: judged once, claims stay closed.
+                assert!(
+                    matches!(runtime.admit_claim().await.unwrap(), Err(Blocked::Recovery)),
+                    "opaque e2 replay must be refused"
                 );
+                assert_only_e2_refused(&runtime.finish.report().await);
                 let retained = runtime.finish.workspace_intent(&run).await.unwrap();
                 assert!(
                     !runtime

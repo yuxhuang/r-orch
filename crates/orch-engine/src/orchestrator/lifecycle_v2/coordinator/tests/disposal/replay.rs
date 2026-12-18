@@ -91,7 +91,7 @@ async fn corpus_footprint(
 /// signal (a barrier entered, a cleanup call received, a settlement returned) and
 /// the assertions check the order and the custody that resulted, never how long
 /// any step took.
-const R2_OUTER: std::time::Duration = std::time::Duration::from_secs(300);
+pub(super) const R2_OUTER: std::time::Duration = std::time::Duration::from_secs(300);
 
 #[tokio::test]
 async fn r2_one_runtime_replays_the_remaining_corpus_and_preserves_exact_custody() {
@@ -234,12 +234,13 @@ async fn replay_corpus() {
                 corpus_footprint(storage.as_ref(), record).await.0.as_ref(),
                 Some(lease)
             );
-            let admission = runtime
-                .admit_claim()
-                .await
-                .unwrap()
-                .expect("fresh replay settled");
-            drop(admission);
+            // The settled replay has no independent attempt evidence (#834): its
+            // removal is refused, so claims stay closed from here on.
+            let admission = runtime.admit_claim().await.unwrap();
+            assert!(
+                matches!(admission, Err(Blocked::Recovery)),
+                "fresh replay settled and refused"
+            );
             let intent = runtime
                 .finish
                 .workspace_intent(&record.run)
@@ -431,7 +432,7 @@ async fn replay_corpus() {
             if episode == 7 {
                 let report = recovery.await.unwrap();
                 assert_eq!(report.restart_remaining, 0);
-                assert!(report.finish.claims_allowed());
+                assert_only_e2_refused(&report.finish);
                 eprintln!(
                     "R2 e7: the waiting startup admission entered real recovery after settlement"
                 );
@@ -480,13 +481,10 @@ async fn replay_corpus() {
             .await
             .unwrap();
         assert!(matches!(duplicate.as_ref(), Ok(Outcome::Replay(Some(run))) if run == &record.run));
-        drop(
-            runtime
-                .admit_claim()
-                .await
-                .unwrap()
-                .expect("duplicate claim offer inert"),
-        );
+        // From e2 on its refused replay keeps claims closed; the offer is inert.
+        let claim = runtime.admit_claim().await.unwrap();
+        assert_eq!(claim.is_ok(), episode < 2, "R2 e{episode}: claim admission");
+        drop(claim);
         assert_eq!(
             writes.submits.load(Ordering::SeqCst),
             expected_writes,
@@ -745,7 +743,7 @@ async fn bound_r2_native_seven_episodes_and_outbound_b6_contest() {
         .expect("composed R2 watchdog")
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
     assert_eq!(report.restart_remaining, 0);
-    assert!(report.finish.claims_allowed());
+    assert_only_e2_refused(&report.finish);
 }
 
 type B6Outbound<'a> = (
@@ -884,7 +882,7 @@ impl JoinedR2 {
                     .unwrap();
                 let report = runtime.recover_startup().await.unwrap();
                 assert_eq!(report.restart_remaining, 0);
-                assert!(report.finish.claims_allowed());
+                assert_only_e2_refused(&report.finish);
                 let view = runtime.deps.storage.read(caller()).await.unwrap();
                 assert_eq!(view.read_totals().await.unwrap(), before);
                 assert_eq!(*corpus.ack.acknowledged.lock().unwrap(), runs);
@@ -1009,7 +1007,7 @@ async fn exercise_file_r2(recovery_only: bool) {
         .expect("FileStorage R2 watchdog")
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
     assert_eq!(report.restart_remaining, 0);
-    assert!(report.finish.claims_allowed());
+    assert_only_e2_refused(&report.finish);
 }
 
 async fn file_lineage(file: &Fixture) -> String {
@@ -1126,7 +1124,11 @@ fn check_native_episode_events(
     (deliveries, forgets)
 }
 
-async fn store_retirement_start(runtime: &Runtime, record: &FinishRecord, key: &str) -> Dispatch {
+pub(super) async fn store_retirement_start(
+    runtime: &Runtime,
+    record: &FinishRecord,
+    key: &str,
+) -> Dispatch {
     let offer = Dispatch {
         task: record.task.clone(),
         agent: record.agent.clone(),
@@ -1251,7 +1253,7 @@ async fn native_live_episode(
                 }
                 let report = recovery.await.unwrap();
                 assert_eq!(report.restart_remaining, 0);
-                assert!(report.finish.claims_allowed());
+                assert_only_e2_refused(&report.finish);
                 assert_eq!(
                     gate.terminal_reentries.load(Ordering::SeqCst),
                     0,
@@ -1297,7 +1299,7 @@ async fn native_live_episode(
                 }
                 let report = recovery.await.unwrap();
                 assert_eq!(report.restart_remaining, 0);
-                assert!(report.finish.claims_allowed());
+                assert_only_e2_refused(&report.finish);
                 assert_eq!(gate.executes.load(Ordering::SeqCst), 2);
                 assert_eq!(gate.terminal_reentries.load(Ordering::SeqCst), 0);
             }
@@ -1601,10 +1603,12 @@ async fn outbound_waits_at_b6(
     assert!(futures::poll!(&mut dispatch).is_pending());
     claim_at_cleanup.notify_one();
     let (result, report) = tokio::join!(dispatch, recovery);
-    assert_eq!(result.unwrap(), Dispatched::Blocked("unavailable"));
+    // e2's refused replay keeps claims closed (#834), so the outbound claim ends at
+    // the recovery gate instead of reaching the peer's own "unavailable" answer.
+    assert_eq!(result.unwrap(), Dispatched::Blocked("recovery"));
     let report = report.unwrap();
     assert_eq!(report.restart_remaining, 0);
-    assert!(report.finish.claims_allowed());
+    assert_only_e2_refused(&report.finish);
     let view = runtime.deps.storage.read(caller()).await.unwrap();
     assert!(
         view.read_peer_reservation("fixture", key)

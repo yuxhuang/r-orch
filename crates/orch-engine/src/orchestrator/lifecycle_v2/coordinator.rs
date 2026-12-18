@@ -4,7 +4,7 @@
 use super::{
     finish::{
         collector::Collector,
-        owner::{Disposition, Failure as FinishFailure, Owner, Report as FinishReport},
+        owner::{Disposition, Failure as FinishFailure, Handoff, Owner, Report as FinishReport},
     },
     start::{
         self, AdapterLifecycleOutcome, PrepareOutcome, PreparedAdapterLaunch, StartError,
@@ -478,6 +478,9 @@ pub(super) struct Seams {
     pub(super) renewal: Arc<crate::container::restart_authority::renewal_witness::RenewalWitness>,
     pub(super) finish_submissions: std::sync::atomic::AtomicUsize,
     pub(super) before_hold: StartBarrier,
+    /// Parks an exhausted start before its removals are written, with the
+    /// admission gate held.
+    pub(super) before_exhaustion: StartBarrier,
     pub(super) after_hold: StartBarrier,
     pub(super) ordinary_factory: std::sync::Mutex<Option<Arc<Factory>>>,
     pub(super) after_criterion_hold: StartBarrier,
@@ -790,9 +793,20 @@ tokio::task_local! {
     static BOUND_TEST: Arc<tests::BoundProbe>;
 }
 
+/// Test probe of the claim admissions at the gate: how many reached it and how
+/// many took it, so a test can tell a waiting admission from one that passed.
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct ClaimGate {
+    pub(super) arrived: std::sync::atomic::AtomicUsize,
+    pub(super) passed: std::sync::atomic::AtomicUsize,
+}
+
 pub(super) struct Runtime {
     #[cfg(test)]
     bound_test: Option<Arc<tests::BoundProbe>>,
+    #[cfg(test)]
+    claim_gate: ClaimGate,
 
     deps: Arc<Dependencies>,
     finish: Arc<Owner>,
@@ -828,6 +842,8 @@ impl Runtime {
         Ok(Self {
             #[cfg(test)]
             bound_test: None,
+            #[cfg(test)]
+            claim_gate: ClaimGate::default(),
             authority: None,
             continuations: Arc::new(Continuations::default()),
             deps: Arc::new(deps),
@@ -1115,7 +1131,15 @@ impl Runtime {
         if let Some(probe) = &self.bound_test {
             probe.observe_claim_wait();
         }
+        #[cfg(test)]
+        self.claim_gate
+            .arrived
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let gate = self.serial.clone().lock_owned().await;
+        #[cfg(test)]
+        self.claim_gate
+            .passed
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if self.closed.load(Ordering::Acquire) || self.admission_failed() {
             return Err(Error::Stopped);
         }
@@ -1178,7 +1202,7 @@ impl Runtime {
         workers.report.restart_remaining =
             self.continuations.restart_remaining.load(Ordering::Acquire);
         workers.report.pending_disposals = self.continuations.disposals.len();
-        workers.report.finish = self.finish.report().await;
+        workers.report.finish = self.finish.joined_report().await;
         workers.report.clone()
     }
     pub(super) async fn take_results(&self) -> Vec<Completion> {
@@ -1336,10 +1360,33 @@ pub(super) async fn task_blocker(
 }
 async fn replay(finish: &Arc<Owner>) -> Result<FinishReport> {
     loop {
-        let report = finish.recover().await.map_err(|failure| Error::Finish {
-            failure,
-            primary: None,
-        })?;
+        let recovered = finish
+            .recover_with(|owner| async move {
+                // A replayed finish has no independent evidence of the branch its
+                // attempt used: the task proof is mutable and nothing else binds a
+                // branch to the attempt (#834). Every acknowledged replay ticket is
+                // therefore refused before any conversion or workspace call; its
+                // intent stays pending and the count joins the shared report.
+                let refused = owner.replay_disposals().await.len();
+                if refused != 0 {
+                    tracing::warn!("recovered workspace disposal requires resolution");
+                }
+                Handoff { refused }
+            })
+            .await;
+        let report = match recovered {
+            Ok(report) => report,
+            Err(failure) => {
+                // A failed inventory keeps the count it reached: say so before the
+                // failure is returned and the pass is lost.
+                note_unowned(&finish.report().await);
+                return Err(Error::Finish {
+                    failure,
+                    primary: None,
+                });
+            }
+        };
+        note_unowned(&report);
         if report.claims_allowed() || report.recovery_required || report.failed {
             return Ok(report);
         }
@@ -1347,6 +1394,22 @@ async fn replay(finish: &Arc<Owner>) -> Result<FinishReport> {
             return Ok(report);
         }
         tokio::task::yield_now().await;
+    }
+}
+/// Fixed text and counts only, never an identity, payload, path or error text
+/// (#834). A failed inventory is reported too: a bound startup that fails on it
+/// returns before it can yield a runtime, so this is where its counts survive.
+fn note_unowned(report: &FinishReport) {
+    if report.unowned_removals != 0 || report.inventory_incomplete {
+        tracing::warn!(
+            unowned_removals = report.unowned_removals,
+            inventory_incomplete = report.inventory_incomplete,
+            held_acknowledgements = report.held_acknowledgements,
+            awaiting_handoff = report.awaiting_handoff,
+            refused_replays = report.refused_replays,
+            claims_allowed = report.claims_allowed(),
+            "pending workspace removals need resolution"
+        );
     }
 }
 fn request_hash(request: &Dispatch) -> Result<String> {
@@ -1554,14 +1617,23 @@ async fn execute(
         deps.process.clone(),
     )
     .await;
-    drop(gate);
     let started = match started {
-        Ok(AdapterLifecycleOutcome::Released(started)) => started,
+        Ok(AdapterLifecycleOutcome::Released(started)) => {
+            drop(gate);
+            started
+        }
         Ok(AdapterLifecycleOutcome::NotStarted(outcome)) => {
             return Ok(match outcome {
                 PrepareOutcome::Replay(receipt) => Outcome::Replay(receipt),
                 PrepareOutcome::AtCapacity => Outcome::AtCapacity,
                 PrepareOutcome::Exhausted(row) => {
+                    // Exhaustion commits pending removals that the inventory under
+                    // this gate did not see. Keep the gate until they are durable,
+                    // as the outbound claim does, so no admission can read the
+                    // inventory before the debt exists and claim after it does. It
+                    // is released before the events are published.
+                    #[cfg(test)]
+                    Control::start_barrier(&control.seams.before_exhaustion).await;
                     let events = super::permanent_failure::exhausted(
                         deps.storage.as_ref(),
                         deps.caller.clone(),
@@ -1570,6 +1642,7 @@ async fn execute(
                         deps.clock.now_ms(),
                     )
                     .await?;
+                    drop(gate);
                     let affected = events
                         .iter()
                         .filter(|event| {
@@ -1588,6 +1661,8 @@ async fn execute(
             });
         }
         Err(StartError::AfterClaim(failure)) => {
+            // Settlement takes the gate itself.
+            drop(gate);
             return settle_failed_start(
                 &deps,
                 &finish,

@@ -1,7 +1,7 @@
 //! Owned lifecycle operations, inactive until the executable acceptance gate.
 use super::*;
 use crate::container::finish_spool::port::{
-    FinishSpool, FinishTraversal, SpoolError, StoredFinish,
+    FinishSpool, FinishTraversal, SelectedFinish, SpoolError, StoredFinish,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -46,15 +46,43 @@ pub(in crate::orchestrator::lifecycle_v2) struct Report {
     pub removed: usize,
     pub terminal_removed: usize,
     pub unknown_names: usize,
+    /// Settled replays whose spool entry is not yet durably retired.
+    pub held_acknowledgements: usize,
+    /// Replay tickets the last completed handoff refused. A pass that fails
+    /// before its handoff leaves this count as it was.
+    pub refused_replays: usize,
+    /// Acknowledged replay tickets no completed handoff has judged yet.
+    pub awaiting_handoff: usize,
+    /// Pending workspace removals in the project that no ticket of this Owner
+    /// accounts for, whatever their age, as of the last completed inventory
+    /// (#834 resolves them). Rows left by an earlier process and rows a writer
+    /// of this process committed without handing back custody (the prelaunch
+    /// exhaustion writers) count alike. A failed inventory never lowers it.
+    pub unowned_removals: usize,
+    /// The last inventory of those removals did not finish, so none can be ruled out.
+    pub inventory_incomplete: bool,
 }
 impl Report {
     pub(in crate::orchestrator::lifecycle_v2) fn claims_allowed(&self) -> bool {
         self.recovered
             && self.active == 0
             && self.unspooled == 0
+            && self.held_acknowledgements == 0
+            && self.awaiting_handoff == 0
+            && self.refused_replays == 0
+            && self.unowned_removals == 0
+            && !self.inventory_incomplete
             && !self.recovery_required
             && !self.failed
     }
+}
+
+/// What a recovery handoff left unresolved. Counts only: never identities, paths
+/// or error text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::orchestrator::lifecycle_v2) struct Handoff {
+    /// Acknowledged replay tickets refused, with the removal intent left pending.
+    pub refused: usize,
 }
 struct Volatile {
     record: FinishRecord,
@@ -65,16 +93,78 @@ struct Parked {
     kind: Disposition,
     next: Instant,
 }
+/// A replayed finish the writer has settled, kept with the exact selected spool
+/// entry until its acknowledgement is durable. It is never submitted again.
+struct Settled {
+    selected: Arc<dyn SelectedFinish>,
+    answer: Disposition,
+}
 #[derive(Default)]
 struct State {
     report: Report,
-    workspace_intents: BTreeMap<String, orch_core::store::intents::Intent>,
+    workspace_intents: BTreeMap<String, WorkspaceDisposal>,
+    settled: BTreeMap<String, Settled>,
     volatile: BTreeMap<String, Volatile>,
     parked: BTreeMap<(String, String, u64), Parked>,
     cursor: FinishTraversal,
     pass_blocked: bool,
     exhausted: BTreeSet<(String, String, u64)>,
+    /// A completed pass reached the end of the spool with nothing unexamined, so
+    /// every committed finish in it has its ticket. This process's own finishes
+    /// register theirs when they commit, so it stays true until a later
+    /// completed pass finds something unexamined.
+    examined: bool,
 }
+impl State {
+    /// Counts derived from the tickets themselves, never carried across passes.
+    fn tally(&mut self) {
+        self.report.unspooled = self.volatile.values().filter(|v| !v.published).count();
+        self.report.held_acknowledgements = self.settled.len();
+        self.report.awaiting_handoff = self
+            .workspace_intents
+            .values()
+            .filter(|ticket| ticket.acknowledged_replay && !ticket.handed_off)
+            .count();
+    }
+    /// Take one inventory result into the report. A completed one is exact; a
+    /// failed one is a lower bound that never lowers an earlier count and
+    /// leaves the inventory incomplete. Only the failure comes back.
+    fn absorb_inventory(
+        &mut self,
+        inventory: std::result::Result<usize, (usize, Failure)>,
+    ) -> Option<Failure> {
+        match inventory {
+            Ok(count) => {
+                self.report.unowned_removals = count;
+                self.report.inventory_incomplete = false;
+                if count != 0 {
+                    self.report.recovery_required = true;
+                }
+                None
+            }
+            Err((counted, failure)) => {
+                self.report.unowned_removals = self.report.unowned_removals.max(counted);
+                self.report.inventory_incomplete = true;
+                Some(failure)
+            }
+        }
+    }
+}
+/// The exact rows committed by the finish that issued the removal intent.
+#[derive(Clone)]
+pub(in crate::orchestrator::lifecycle_v2) struct WorkspaceDisposal {
+    pub lease: orch_core::store::leases::Lease,
+    pub run: orch_core::store::Record,
+    pub task: Option<orch_core::store::Record>,
+    acknowledged_replay: bool,
+    /// A completed recovery handoff has judged this acknowledged ticket.
+    handed_off: bool,
+    pub intent: orch_core::store::intents::Intent,
+}
+
+/// Most intents one inventory page asks the store for.
+pub(in crate::orchestrator::lifecycle_v2) const INVENTORY_PAGE: usize = 256;
+
 struct Workers {
     closed: bool,
     tasks: JoinSet<()>,
@@ -163,8 +253,25 @@ impl Owner {
         &self,
         run: &str,
     ) -> Option<orch_core::store::intents::Intent> {
-        self.state.lock().await.workspace_intents.get(run).cloned()
+        self.state
+            .lock()
+            .await
+            .workspace_intents
+            .get(run)
+            .map(|ticket| ticket.intent.clone())
     }
+    pub(in crate::orchestrator::lifecycle_v2) async fn replay_disposals(
+        &self,
+    ) -> Vec<WorkspaceDisposal> {
+        let state = self.state.lock().await;
+        state
+            .workspace_intents
+            .values()
+            .filter(|ticket| ticket.acknowledged_replay)
+            .cloned()
+            .collect()
+    }
+
     pub(in crate::orchestrator::lifecycle_v2) async fn forget_workspace_intent(
         &self,
         run: &str,
@@ -174,7 +281,7 @@ impl Owner {
         if state
             .workspace_intents
             .get(run)
-            .is_some_and(|intent| intent.id == id)
+            .is_some_and(|ticket| ticket.intent.id == id)
         {
             state.workspace_intents.remove(run);
             #[cfg(test)]
@@ -183,7 +290,7 @@ impl Owner {
     }
     pub(in crate::orchestrator::lifecycle_v2) async fn report(&self) -> Report {
         let mut state = self.state.lock().await;
-        state.report.unspooled = state.volatile.values().filter(|v| !v.published).count();
+        state.tally();
         state.report.clone()
     }
 
@@ -343,7 +450,7 @@ impl Owner {
         if !state
             .workspace_intents
             .get(run)
-            .is_some_and(|intent| intent.id == intent_id)
+            .is_some_and(|ticket| ticket.intent.id == intent_id)
         {
             return Err(Failure::Invalid);
         }
@@ -530,11 +637,17 @@ impl Owner {
                         if let FinishOutcome::Finished(finished) = &attempt.outcome
                             && let Some(intent) = &finished.workspace_intent
                         {
-                            self.state
-                                .lock()
-                                .await
-                                .workspace_intents
-                                .insert(record.run.clone(), intent.clone());
+                            self.state.lock().await.workspace_intents.insert(
+                                record.run.clone(),
+                                WorkspaceDisposal {
+                                    lease: finished.released.clone(),
+                                    run: finished.run.clone(),
+                                    task: finished.task.clone(),
+                                    acknowledged_replay: false,
+                                    handed_off: false,
+                                    intent: intent.clone(),
+                                },
+                            );
                         }
                         Ok(match attempt.outcome {
                             FinishOutcome::Refused(FinishRefusal::EarlierLineage) => {
@@ -645,6 +758,20 @@ impl Owner {
     pub(in crate::orchestrator::lifecycle_v2) async fn recover(
         self: &Arc<Self>,
     ) -> OwnedResult<Report> {
+        self.recover_with(|_| async { Handoff::default() }).await
+    }
+
+    /// Keep the recovery handoff owned if the admission waiter is dropped. The
+    /// worker stays active through the handoff and records what it left
+    /// unresolved in the shared report, so a dropped waiter loses no diagnostic.
+    pub(in crate::orchestrator::lifecycle_v2) async fn recover_with<F, Fut>(
+        self: &Arc<Self>,
+        handoff: F,
+    ) -> OwnedResult<Report>
+    where
+        F: FnOnce(Arc<Self>) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Handoff> + Send,
+    {
         let permit = self
             .capacity
             .clone()
@@ -661,13 +788,6 @@ impl Owner {
                 state.report.active = state.report.active.saturating_sub(1);
             }
         }
-        while let Some(result) = workers.tasks.try_join_next() {
-            if result.is_err() {
-                let mut state = self.state.lock().await;
-                state.report.failed = true;
-                state.report.active = state.report.active.saturating_sub(1);
-            }
-        }
         self.state.lock().await.report.active += 1;
         let owner = self.clone();
         let (send, receive) = oneshot::channel();
@@ -675,17 +795,131 @@ impl Owner {
             let _permit = permit;
             let _serial = owner.serial.lock().await;
             let result = owner.recover_pass().await;
-            let mut state = owner.state.lock().await;
-            state.report.active -= 1;
-            if let Err(error) = &result {
-                state.report.last_error = Some(*error);
-                state.report.recovery_required = true;
-            }
-            let answer = result.map(|()| state.report.clone());
+            // A pass that failed before its handoff has judged nothing: it must
+            // neither replace an earlier refusal count nor hide a ticket it
+            // acknowledged, so only a completed handoff assigns the count.
+            let left = match &result {
+                Ok(_) => Some(handoff(owner.clone()).await),
+                Err(_) => None,
+            };
+            // Only a traversal that reached its end with nothing unexamined has
+            // given every committed finish its ticket, so only then can the
+            // store's pending removals be reconciled with this Owner's tickets.
+            // Every pass reads them again: a writer of this process that keeps no
+            // ticket (the prelaunch exhaustion writers) is seen by the next
+            // admission, with no restart in between.
+            let examined =
+                matches!(result, Ok(true)) && owner.state.lock().await.report.unexamined == 0;
+            let inventory = if examined {
+                Some(owner.inventory_removals().await)
+            } else {
+                None
+            };
+            let answer = {
+                let mut state = owner.state.lock().await;
+                state.report.active -= 1;
+                if let Some(left) = left {
+                    state.report.refused_replays = left.refused;
+                    for ticket in state.workspace_intents.values_mut() {
+                        ticket.handed_off |= ticket.acknowledged_replay;
+                    }
+                    if left.refused != 0 {
+                        state.report.recovery_required = true;
+                    }
+                }
+                if result.is_ok() {
+                    state.examined = examined;
+                }
+                let mut result = result.map(|_| ());
+                if let Some(failure) = inventory.and_then(|read| state.absorb_inventory(read)) {
+                    result = result.and(Err(failure));
+                }
+                if let Err(error) = &result {
+                    state.report.last_error = Some(*error);
+                    state.report.recovery_required = true;
+                }
+                state.tally();
+                result.map(|()| state.report.clone())
+            };
             let _ = send.send(answer);
         });
         drop(workers);
         receive.await.map_err(|_| Failure::Stopped)?
+    }
+    /// Pending workspace removals the store holds for this project that none of
+    /// this Owner's tickets accounts for, whatever their age. A finish that
+    /// committed its removal intent and retired its spool record in an earlier
+    /// process leaves one; so does a writer of this process that returns its
+    /// events and keeps no ticket (`permanent_failure::exhausted`). A row is
+    /// deducted only by a ticket with its exact id and typed payload, so tracked
+    /// live work is not counted twice. Rows are read in bounded pages, each
+    /// counted once; a page that does not advance is a failure. A row is never
+    /// turned into authority and nothing is written. On failure the count so far
+    /// comes back with the failure.
+    async fn inventory_removals(&self) -> std::result::Result<usize, (usize, Failure)> {
+        use orch_core::store::intents::IntentPayload;
+
+        let known: Vec<_> = self
+            .state
+            .lock()
+            .await
+            .workspace_intents
+            .values()
+            .map(|ticket| ticket.intent.clone())
+            .collect();
+        let view = self
+            .storage
+            .read(self.caller.clone())
+            .await
+            .map_err(|_| (0, Failure::Storage))?;
+        let (mut after, mut counted) = (0, 0);
+        loop {
+            let page = view
+                .read_pending_intents(after, INVENTORY_PAGE)
+                .await
+                .map_err(|_| (counted, Failure::Storage))?;
+            if page.is_empty() {
+                return Ok(counted);
+            }
+            // A page that does not advance would never end: it is incomplete.
+            if page.iter().any(|row| row.id <= after) || page.windows(2).any(|w| w[0].id >= w[1].id)
+            {
+                return Err((counted, Failure::Storage));
+            }
+            after = page[page.len() - 1].id;
+            counted += page
+                .iter()
+                .filter(|row| matches!(row.payload, IntentPayload::WorkspaceRemove { .. }))
+                .filter(|row| {
+                    !known
+                        .iter()
+                        .any(|ticket| ticket.id == row.id && ticket.payload == row.payload)
+                })
+                .count();
+        }
+    }
+    /// The report a joined caller reads. Once recovery has examined every
+    /// finish, the removals written since the last admission are counted first,
+    /// so a drain or shutdown reports what the store holds without a restart.
+    /// Waiting on the serial lock lets any admitted worker settle its tickets.
+    pub(in crate::orchestrator::lifecycle_v2) async fn joined_report(&self) -> Report {
+        let _serial = self.serial.lock().await;
+        let examined = {
+            let state = self.state.lock().await;
+            state.examined && state.report.unexamined == 0
+        };
+        let inventory = if examined {
+            Some(self.inventory_removals().await)
+        } else {
+            None
+        };
+        let mut state = self.state.lock().await;
+        if let Some(failure) = inventory.and_then(|read| state.absorb_inventory(read)) {
+            state.report.last_error = Some(failure);
+            state.report.recovery_required = true;
+        }
+        state.tally();
+        state.report.clone()
     }
     async fn restore_footprint(&self, run: &str) -> OwnedResult<bool> {
         let snapshot = self
@@ -718,8 +952,46 @@ impl Owner {
             Ok(Disposition::RecoveryRequired)
         }
     }
-    async fn recover_pass(&self) -> OwnedResult<()> {
+    /// Retry only the exact acknowledgement of a replay the writer has settled.
+    /// A checked acknowledgement of an entry that is already gone is the durable
+    /// absence barrier, so one retry covers a failure before the unlink and one
+    /// after it. Neither can submit the finish again, and only a durable
+    /// acknowledgement makes the removal ticket eligible for disposal.
+    async fn discharge(&self, run: &str) -> OwnedResult<()> {
+        let Some((selected, answer)) = self
+            .state
+            .lock()
+            .await
+            .settled
+            .get(run)
+            .map(|held| (held.selected.clone(), held.answer))
+        else {
+            return Ok(());
+        };
+        selected.acknowledge().await.map_err(Failure::Spool)?;
+        let mut state = self.state.lock().await;
+        state.settled.remove(run);
+        state.report.held_acknowledgements = state.settled.len();
+        state.report.removed = state.report.removed.saturating_add(1);
+        if answer == Disposition::Committed
+            && let StoredFinish::V2(record) = selected.record()
+            && let Some(ticket) = state.workspace_intents.get_mut(&record.run)
+            && ticket.lease.lineage == record.lineage
+            && ticket.lease.epoch == record.epoch
+            && ticket.lease.task == record.task
+            && ticket.lease.agent == record.agent
+        {
+            ticket.acknowledged_replay = true;
+        }
+        Ok(())
+    }
+    /// Whether the traversal reached its end, as opposed to its per-call bound.
+    async fn recover_pass(&self) -> OwnedResult<bool> {
         self.state.lock().await.report.recovered = false;
+        let held: Vec<_> = self.state.lock().await.settled.keys().cloned().collect();
+        for run in held {
+            self.discharge(&run).await?;
+        }
         let retry: Vec<_> = self
             .state
             .lock()
@@ -771,12 +1043,29 @@ impl Owner {
                             Disposition::Committed
                             | Disposition::Closed
                             | Disposition::RestoreClosed => {
-                                selected.acknowledge().await.map_err(Failure::Spool)?;
-                                let mut state = self.state.lock().await;
-                                state.report.removed = state.report.removed.saturating_add(1);
-                                if matches!(selected.record(), StoredFinish::Damaged) {
-                                    state.report.terminal_removed =
-                                        state.report.terminal_removed.saturating_add(1);
+                                if let StoredFinish::V2(record) = selected.record() {
+                                    // The writer has settled this finish. Keep its
+                                    // exact entry until the acknowledgement is durable.
+                                    let run = record.run.clone();
+                                    let mut state = self.state.lock().await;
+                                    state.settled.insert(
+                                        run.clone(),
+                                        Settled {
+                                            selected: selected.clone(),
+                                            answer,
+                                        },
+                                    );
+                                    state.report.held_acknowledgements = state.settled.len();
+                                    drop(state);
+                                    self.discharge(&run).await?;
+                                } else {
+                                    selected.acknowledge().await.map_err(Failure::Spool)?;
+                                    let mut state = self.state.lock().await;
+                                    state.report.removed = state.report.removed.saturating_add(1);
+                                    if matches!(selected.record(), StoredFinish::Damaged) {
+                                        state.report.terminal_removed =
+                                            state.report.terminal_removed.saturating_add(1);
+                                    }
                                 }
                             }
                             Disposition::CounterExhausted => {
@@ -797,10 +1086,10 @@ impl Owner {
                 state.report.recovered = exhausted;
                 state.cursor = FinishTraversal::default();
                 state.pass_blocked = false;
-                return Ok(());
+                return Ok(true);
             }
         }
-        Ok(())
+        Ok(false)
     }
     /// The authorized stop renderer uses identities only for the explicitly
     /// requested loss inventory; routine diagnostics remain counts/classes.
@@ -825,7 +1114,8 @@ impl Owner {
                 state.report.active = state.report.active.saturating_sub(1);
             }
         }
-        let report = self.report().await;
+        drop(workers);
+        let report = self.joined_report().await;
         if report.failed {
             Err(Failure::Stopped)
         } else {
