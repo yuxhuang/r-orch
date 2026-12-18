@@ -179,14 +179,24 @@ impl Hello {
     /// `Err` when this hello's versions differ from this build's, in either
     /// direction. Call before [`Hello::session_identity`].
     pub fn check_versions(&self) -> Result<(), VersionSkew> {
-        if self.protocol == LOCAL_PROTOCOL && self.binary.as_str() == BINARY_VERSION {
+        self.check_versions_against(LOCAL_PROTOCOL, BINARY_VERSION)
+    }
+
+    /// [`Hello::check_versions`] for a daemon of the given versions, so that the
+    /// refusal of protocol 3 (spec R50) can be tested before it is `LOCAL_PROTOCOL`.
+    pub fn check_versions_against(
+        &self,
+        daemon_protocol: u32,
+        daemon_binary: &str,
+    ) -> Result<(), VersionSkew> {
+        if self.protocol == daemon_protocol && self.binary.as_str() == daemon_binary {
             return Ok(());
         }
         Err(VersionSkew {
             client_protocol: self.protocol,
             client_binary: self.binary.to_string(),
-            daemon_protocol: LOCAL_PROTOCOL,
-            daemon_binary: BINARY_VERSION.to_owned(),
+            daemon_protocol,
+            daemon_binary: daemon_binary.to_owned(),
         })
     }
 

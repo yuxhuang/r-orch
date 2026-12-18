@@ -1,0 +1,777 @@
+//! Request keys at the dispatcher (spec R45 to R47, R134), inactive: the keyed
+//! executor of `orch_daemon::ops::protocol3` against the port's reference storage.
+
+mod protocol3_support;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use orch_core::store::request_keys::{KEY_TTL_MS, MAX_RESULT_BYTES};
+use orch_core::store::{Entity, StoreError, UnitOfWork};
+use orch_daemon::ops::protocol3::{
+    Executed, canonical_json, execute_reference_change as execute_change, request_hash,
+};
+use orch_proto::error::{ErrorBody, ErrorCode, Execution};
+use orch_proto::v3::request::RequestFrame3;
+use protocol3_support::*;
+use sha2::{Digest, Sha256};
+
+/// A change that creates the task a `task.assign` names, counting its runs.
+fn creating(
+    runs: &Arc<AtomicUsize>,
+    id: &str,
+) -> impl FnOnce(&mut dyn UnitOfWork) -> orch_core::store::Result<String> + Send + 'static {
+    let runs = Arc::clone(runs);
+    let id = id.to_owned();
+    move |unit| {
+        runs.fetch_add(1, Ordering::SeqCst);
+        unit.create(Entity::Task(Box::new(task(&id))))?;
+        Ok(format!(r#"{{"created":"{id}"}}"#))
+    }
+}
+
+fn applied(executed: Executed) -> String {
+    match executed {
+        Executed::Applied(text) => text,
+        other => panic!("expected the change to run, got {other:?}"),
+    }
+}
+
+fn code(error: &ErrorBody) -> (ErrorCode, Execution) {
+    (error.code, error.execution)
+}
+
+#[tokio::test]
+async fn a_repeated_change_runs_once() {
+    let storage = Counting::new();
+    let me = owner("me", "p");
+    let request = keyed(KEY, &assign("tsk_1", "agt_1"));
+    let runs = Arc::new(AtomicUsize::new(0));
+
+    let first = execute_change(
+        &*storage,
+        me.clone(),
+        allow,
+        &request,
+        T0,
+        creating(&runs, "tsk_1"),
+    )
+    .await
+    .unwrap();
+    let text = applied(first);
+    let again = execute_change(
+        &*storage,
+        me.clone(),
+        allow,
+        &request,
+        T0 + 1,
+        creating(&runs, "tsk_1"),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        again,
+        Executed::Replayed(Some(text.clone())),
+        "the first result, as a replay"
+    );
+    assert_eq!(runs.load(Ordering::SeqCst), 1, "the change ran once");
+    assert_eq!(task_ids(&*storage, &me).await, ["tsk_1"]);
+    assert_eq!(revision_of(&*storage, &me, "tsk_1").await, Some(1));
+    let ok = again.into_ok(&request, 9).unwrap();
+    assert!(ok.replayed && !ok.result_truncated);
+    assert_eq!(ok.ok.get(), text);
+}
+
+#[tokio::test]
+async fn a_reply_lost_before_delivery_is_replayed() {
+    let storage = Counting::new();
+    let me = owner("me", "p");
+    let runs = Arc::new(AtomicUsize::new(0));
+    // The reply never reaches the client: the first answer is dropped unseen.
+    drop(
+        execute_change(
+            &*storage,
+            me.clone(),
+            allow,
+            &keyed(KEY, &assign("tsk_1", "agt_1")),
+            T0,
+            creating(&runs, "tsk_1"),
+        )
+        .await
+        .unwrap(),
+    );
+    // The client resends the same body with the same key: a new request id on a new connection.
+    let resent = RequestFrame3::parse(&format!(
+        r#"{{"id":99,"key":"{KEY}","req":{}}}"#,
+        assign("tsk_1", "agt_1")
+    ))
+    .unwrap();
+    let again = execute_change(
+        &*storage,
+        me.clone(),
+        allow,
+        &resent,
+        T0 + 5_000,
+        creating(&runs, "tsk_1"),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(again, Executed::Replayed(Some(_))));
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    let ok = again.into_ok(&resent, 3).unwrap();
+    assert_eq!(ok.id, resent.id, "the answer carries the id of the resend");
+}
+
+#[tokio::test]
+async fn same_key_with_a_different_body_is_refused() {
+    let storage = Counting::new();
+    let me = owner("me", "p");
+    let runs = Arc::new(AtomicUsize::new(0));
+    let first = keyed(KEY, &assign("tsk_1", "agt_1"));
+    let text = applied(
+        execute_change(
+            &*storage,
+            me.clone(),
+            allow,
+            &first,
+            T0,
+            creating(&runs, "tsk_1"),
+        )
+        .await
+        .unwrap(),
+    );
+    for other in [
+        keyed(KEY, &assign("tsk_1", "agt_2")),
+        keyed(KEY, r#"{"op":"task.retry","args":{"id":"tsk_1"}}"#),
+    ] {
+        let error = execute_change(
+            &*storage,
+            me.clone(),
+            allow,
+            &other,
+            T0 + 1,
+            creating(&runs, "tsk_2"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(code(&error), (ErrorCode::Conflict, Execution::NotExecuted));
+        assert!(
+            !error.message.contains(&text),
+            "a refusal shows no stored result"
+        );
+    }
+    assert_eq!(runs.load(Ordering::SeqCst), 1, "no refused request ran");
+    assert_eq!(task_ids(&*storage, &me).await, ["tsk_1"]);
+    // The refusal changed nothing: the original is still replayable.
+    let again = execute_change(
+        &*storage,
+        me,
+        allow,
+        &first,
+        T0 + 2,
+        creating(&runs, "tsk_1"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(again, Executed::Replayed(Some(text)));
+}
+
+#[tokio::test]
+async fn key_and_change_commit_together() {
+    let storage = Counting::new();
+    let me = owner("me", "p");
+    let request = keyed(KEY, &assign("tsk_1", "agt_1"));
+    let runs = Arc::new(AtomicUsize::new(0));
+
+    // A change that fails after it has written leaves neither the row nor the key.
+    let failing = {
+        let runs = Arc::clone(&runs);
+        move |unit: &mut dyn UnitOfWork| {
+            runs.fetch_add(1, Ordering::SeqCst);
+            unit.create(Entity::Task(Box::new(task("tsk_1"))))?;
+            Err::<String, _>(StoreError::CounterExhausted)
+        }
+    };
+    let error = execute_change(&*storage, me.clone(), allow, &request, T0, failing)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::General);
+    assert!(
+        task_ids(&*storage, &me).await.is_empty(),
+        "the failed change left no row"
+    );
+
+    // So the same key is new: the change runs, and now the row and the key are both there.
+    applied(
+        execute_change(
+            &*storage,
+            me.clone(),
+            allow,
+            &request,
+            T0 + 1,
+            creating(&runs, "tsk_1"),
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(runs.load(Ordering::SeqCst), 2);
+    assert_eq!(task_ids(&*storage, &me).await, ["tsk_1"]);
+    let replay = execute_change(
+        &*storage,
+        me.clone(),
+        allow,
+        &request,
+        T0 + 2,
+        creating(&runs, "tsk_1"),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(replay, Executed::Replayed(Some(_))));
+    assert_eq!(runs.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn a_key_expires_after_an_hour() {
+    let storage = Counting::new();
+    let me = owner("me", "p");
+    let request = keyed(KEY, &assign("tsk_1", "agt_1"));
+    let runs = Arc::new(AtomicUsize::new(0));
+    applied(
+        execute_change(
+            &*storage,
+            me.clone(),
+            allow,
+            &request,
+            T0,
+            creating(&runs, "tsk_1"),
+        )
+        .await
+        .unwrap(),
+    );
+
+    // One millisecond before the hour is up it is still a replay.
+    let before = execute_change(
+        &*storage,
+        me.clone(),
+        allow,
+        &request,
+        T0 + KEY_TTL_MS - 1,
+        creating(&runs, "tsk_2"),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(before, Executed::Replayed(_)));
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+    // At the hour the key is as good as absent, even though no job has removed it.
+    applied(
+        execute_change(
+            &*storage,
+            me.clone(),
+            allow,
+            &request,
+            T0 + KEY_TTL_MS,
+            creating(&runs, "tsk_2"),
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(runs.load(Ordering::SeqCst), 2);
+    assert_eq!(task_ids(&*storage, &me).await, ["tsk_1", "tsk_2"]);
+}
+
+#[tokio::test]
+async fn a_result_over_64_kib_is_not_kept() {
+    let storage = Counting::new();
+    let me = owner("me", "p");
+    let request = keyed(KEY, &assign("tsk_1", "agt_1"));
+    let runs = Arc::new(AtomicUsize::new(0));
+    let big = format!("\"{}\"", "x".repeat(MAX_RESULT_BYTES));
+    assert!(big.len() > MAX_RESULT_BYTES);
+    let change = {
+        let runs = Arc::clone(&runs);
+        let big = big.clone();
+        move |_: &mut dyn UnitOfWork| {
+            runs.fetch_add(1, Ordering::SeqCst);
+            Ok(big)
+        }
+    };
+    // The first caller gets the whole result.
+    let first = execute_change(&*storage, me.clone(), allow, &request, T0, change)
+        .await
+        .unwrap();
+    assert_eq!(first, Executed::Applied(big));
+    // The replay says that the result was not kept, and runs nothing.
+    let again = execute_change(
+        &*storage,
+        me,
+        allow,
+        &request,
+        T0 + 1,
+        creating(&runs, "tsk_9"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(again, Executed::Replayed(None));
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    let ok = again.into_ok(&request, 1).unwrap();
+    assert_eq!(
+        serde_json::to_string(&ok).unwrap(),
+        r#"{"id":7,"ok":null,"commit_seq":1,"replayed":true,"result_truncated":true}"#
+    );
+    // Exactly at the bound it is kept.
+    let storage = Counting::new();
+    let edge = format!("\"{}\"", "y".repeat(MAX_RESULT_BYTES - 2));
+    assert_eq!(edge.len(), MAX_RESULT_BYTES);
+    let keep = {
+        let edge = edge.clone();
+        move |_: &mut dyn UnitOfWork| Ok(edge)
+    };
+    execute_change(&*storage, owner("me", "p"), allow, &request, T0, keep)
+        .await
+        .unwrap();
+    let again = execute_change(
+        &*storage,
+        owner("me", "p"),
+        allow,
+        &request,
+        T0 + 1,
+        creating(&runs, "tsk_9"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(again, Executed::Replayed(Some(edge)));
+}
+
+#[tokio::test]
+async fn a_key_is_not_shared_across_identity_project_run_or_epoch() {
+    let storage = Counting::new();
+    let request = keyed(KEY, &assign("tsk_1", "agt_1"));
+    let runs = Arc::new(AtomicUsize::new(0));
+    let callers = [
+        owner("me", "p"),
+        owner("you", "p"),                     // another identity
+        owner("me", "q"),                      // another project
+        task_principal("me", "p", "run_1", 1), // a task, which an owner's scope is not
+        task_principal("me", "p", "run_2", 1), // another run
+        task_principal("me", "p", "run_1", 2), // another epoch
+    ];
+    for (n, caller) in callers.iter().enumerate() {
+        let first = execute_change(&*storage, caller.clone(), allow, &request, T0, {
+            let runs = Arc::clone(&runs);
+            move |_: &mut dyn UnitOfWork| {
+                runs.fetch_add(1, Ordering::SeqCst);
+                Ok(format!("{n}"))
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            first,
+            Executed::Applied(format!("{n}")),
+            "caller {n} did not find another's result"
+        );
+    }
+    assert_eq!(runs.load(Ordering::SeqCst), callers.len());
+    // Each finds its own, and only its own.
+    for (n, caller) in callers.iter().enumerate() {
+        let again = execute_change(
+            &*storage,
+            caller.clone(),
+            allow,
+            &request,
+            T0 + 1,
+            |_: &mut dyn UnitOfWork| Ok("never".into()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            again,
+            Executed::Replayed(Some(format!("{n}"))),
+            "caller {n}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn lease_fields_in_a_request_are_ignored() {
+    // A request has no field for a run or an epoch, in the frame or in the
+    // arguments, so a client cannot write itself into another scope (R134).
+    for line in [
+        format!(
+            r#"{{"id":7,"key":"{KEY}","run":"run_1","req":{}}}"#,
+            assign("tsk_1", "a")
+        ),
+        format!(
+            r#"{{"id":7,"key":"{KEY}","epoch":3,"req":{}}}"#,
+            assign("tsk_1", "a")
+        ),
+        format!(
+            r#"{{"id":7,"key":"{KEY}","req":{{"op":"task.assign","args":{{"id":"t","agent_id":"a","run":"run_1"}}}}}}"#
+        ),
+        format!(
+            r#"{{"id":7,"key":"{KEY}","req":{{"op":"task.assign","args":{{"id":"t","agent_id":"a","epoch":3}}}}}}"#
+        ),
+        format!(
+            r#"{{"id":7,"key":"{KEY}","req":{{"op":"task.assign","args":{{"id":"t","agent_id":"a","identity":"you"}}}}}}"#
+        ),
+    ] {
+        assert!(RequestFrame3::parse(&line).is_err(), "{line}");
+    }
+    // The scope is the connection's: an owner's key finds a task principal's
+    // result for the same identity and project only if the lease says so, and it
+    // does not (the previous test), so the one body is two scopes.
+    let storage = Counting::new();
+    let request = keyed(KEY, &assign("tsk_1", "agt_1"));
+    let as_owner = execute_change(
+        &*storage,
+        owner("me", "p"),
+        allow,
+        &request,
+        T0,
+        |_: &mut dyn UnitOfWork| Ok("owner".into()),
+    )
+    .await
+    .unwrap();
+    let as_task = execute_change(
+        &*storage,
+        task_principal("me", "p", "run_1", 1),
+        allow,
+        &request,
+        T0,
+        |_: &mut dyn UnitOfWork| Ok("task".into()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        (as_owner, as_task),
+        (
+            Executed::Applied("owner".into()),
+            Executed::Applied("task".into())
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_refused_principal_gets_no_replay() {
+    let storage = Counting::new();
+    let me = owner("me", "p");
+    let request = keyed(KEY, &assign("tsk_1", "agt_1"));
+    let runs = Arc::new(AtomicUsize::new(0));
+    applied(
+        execute_change(
+            &*storage,
+            me.clone(),
+            allow,
+            &request,
+            T0,
+            creating(&runs, "tsk_1"),
+        )
+        .await
+        .unwrap(),
+    );
+    let touched = storage.touches();
+
+    for (why, refusal) in [
+        (
+            "not allowed the operation",
+            ErrorBody::new(
+                ErrorCode::NotPermitted,
+                "not permitted",
+                Execution::NotExecuted,
+            ),
+        ),
+        (
+            "expired or revoked",
+            ErrorBody::new(
+                ErrorCode::NotPermitted,
+                "the lease has expired",
+                Execution::NotExecuted,
+            ),
+        ),
+    ] {
+        let error = execute_change(
+            &*storage,
+            me.clone(),
+            |_: &orch_core::store::Caller| Err(refusal.clone()),
+            &request,
+            T0 + 1,
+            creating(&runs, "tsk_1"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, refusal, "{why}");
+        assert!(
+            !error.message.contains("created"),
+            "{why}: the refusal does not carry the stored result"
+        );
+    }
+    assert_eq!(
+        storage.touches(),
+        touched,
+        "a refused principal never reaches the lookup"
+    );
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_key_that_does_not_apply_is_ignored() {
+    // A read, a control and an excluded operation carry a key and run every time.
+    let storage = Counting::new();
+    let me = owner("me", "p");
+    let runs = Arc::new(AtomicUsize::new(0));
+    for req in [
+        r#"{"op":"task.get","args":{"id":"t"}}"#,
+        r#"{"op":"dispatch.tick","args":{}}"#,
+    ] {
+        let request = keyed(KEY, req);
+        assert!(request.key.is_some() && request.effective_key().is_none());
+        for _ in 0..2 {
+            let runs = Arc::clone(&runs);
+            let ran = execute_change(
+                &*storage,
+                me.clone(),
+                allow,
+                &request,
+                T0,
+                move |_: &mut dyn UnitOfWork| {
+                    runs.fetch_add(1, Ordering::SeqCst);
+                    Ok("null".into())
+                },
+            )
+            .await
+            .unwrap();
+            assert!(matches!(ran, Executed::Applied(_)));
+        }
+    }
+    assert_eq!(runs.load(Ordering::SeqCst), 4);
+    // And nothing was stored: a unit of work finds no key.
+    assert!(task_ids(&*storage, &me).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_malformed_scope_is_refused_before_anything_runs() {
+    // A task principal without a run or epoch cannot hold a scope (the port's rule).
+    let storage = Counting::new();
+    let request = keyed(KEY, &assign("tsk_1", "agt_1"));
+    for caller in [
+        task_principal("me", "p", "", 1),
+        task_principal("me", "p", "run_1", 0),
+    ] {
+        let error = execute_change(
+            &*storage,
+            caller,
+            allow,
+            &request,
+            T0,
+            |_: &mut dyn UnitOfWork| Ok("x".into()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            code(&error),
+            (ErrorCode::InvalidArguments, Execution::NotExecuted)
+        );
+    }
+    assert_eq!(storage.writes.load(Ordering::SeqCst), 0);
+}
+
+// -- the hash the key is bound to ------------------------------------------
+
+fn hash_of(request: &RequestFrame3) -> String {
+    request_hash(request).unwrap()
+}
+
+#[test]
+fn the_hash_is_sha256_of_the_operation_and_its_canonical_arguments() {
+    let request = frame(&assign("tsk_1", "agt_1"));
+    let canonical = r#"{"args":{"agent_id":"agt_1","id":"tsk_1"},"op":"task.assign"}"#;
+    let expected: String = Sha256::digest(canonical.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(hash_of(&request), expected);
+    assert_eq!(expected.len(), 64);
+}
+
+#[test]
+fn field_order_spacing_and_an_explicit_null_do_not_change_the_hash() {
+    let a = frame(r#"{"op":"task.list","args":{"status":"todo","goal_id":"g"}}"#);
+    let b = frame(
+        "{ \"op\" : \"task.list\" , \"args\" : { \"goal_id\" : \"g\" , \"status\" : \"todo\" } }",
+    );
+    let c = frame(
+        r#"{"op":"task.list","args":{"goal_id":"g","status":"todo","limit":5,"cursor":"c"}}"#,
+    );
+    assert_eq!(hash_of(&a), hash_of(&b));
+    // Paging fields are not part of a change's body.
+    assert_eq!(hash_of(&a), hash_of(&c));
+    let d = frame(r#"{"op":"task.assign","args":{"id":"t","agent_id":"a"}}"#);
+    let e =
+        frame(r#"{"op":"task.assign","args":{"agent_id":"a","id":"t","expected_revision":null}}"#);
+    assert_eq!(hash_of(&d), hash_of(&e));
+}
+
+#[test]
+fn another_value_operation_or_expected_revision_changes_the_hash_and_the_key_does_not() {
+    let base = frame(&assign("tsk_1", "agt_1"));
+    let hashes = [
+        hash_of(&base),
+        hash_of(&frame(&assign("tsk_2", "agt_1"))),
+        hash_of(&frame(&assign("tsk_1", "agt_2"))),
+        hash_of(&frame(r#"{"op":"task.retry","args":{"id":"tsk_1"}}"#)),
+        hash_of(&frame(
+            r#"{"op":"task.assign","args":{"id":"tsk_1","agent_id":"agt_1","expected_revision":1}}"#,
+        )),
+        hash_of(&frame(
+            r#"{"op":"task.assign","args":{"id":"tsk_1","agent_id":"agt_1","expected_revision":2}}"#,
+        )),
+    ];
+    for (i, a) in hashes.iter().enumerate() {
+        for b in &hashes[i + 1..] {
+            assert_ne!(a, b);
+        }
+    }
+    assert_eq!(
+        hash_of(&base),
+        hash_of(&keyed(KEY, &assign("tsk_1", "agt_1"))),
+        "the key is not in the hash"
+    );
+    assert_eq!(
+        hash_of(&base),
+        hash_of(&keyed(OTHER_KEY, &assign("tsk_1", "agt_1")))
+    );
+}
+
+#[test]
+fn canonical_json_sorts_every_object_and_keeps_array_order() {
+    let value: serde_json::Value =
+        serde_json::from_str(r#"{"b":[{"z":1,"a":2},3],"a":{"y":null,"x":"é"}}"#).unwrap();
+    assert_eq!(
+        canonical_json(&value),
+        r#"{"a":{"x":"é","y":null},"b":[{"a":2,"z":1},3]}"#
+    );
+}
+
+mod sqlite {
+    use super::*;
+    use orch_daemon::ops::protocol3::execute_change;
+    use orch_infra::{
+        data_dir::{DataDir, Holder, LockKind},
+        sqlite::{FailureSource, FatalCause, SqliteStorage, StorageOptions},
+    };
+
+    fn data(root: &tempfile::TempDir) -> Arc<DataDir> {
+        Arc::new(
+            DataDir::acquire(
+                &root.path().join("data"),
+                &Holder {
+                    kind: LockKind::Daemon,
+                    pid: std::process::id(),
+                    started_at: "synthetic".into(),
+                    binary_version: "test".into(),
+                    executable: "/synthetic/orch".into(),
+                },
+            )
+            .unwrap(),
+        )
+    }
+
+    fn latch(storage: &SqliteStorage) {
+        storage
+            .failure_state()
+            .latch(FailureSource::Writer, FatalCause::SettlementFailed);
+    }
+
+    #[tokio::test]
+    async fn a_latched_sqlite_writer_refuses_before_the_callback() {
+        let root = tempfile::tempdir().unwrap();
+        let data = data(&root);
+        let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+        let me = owner("me", "p");
+        let request = keyed(KEY, &assign("tsk_1", "agt_1"));
+        let runs = Arc::new(AtomicUsize::new(0));
+
+        latch(&storage);
+        let refused = execute_change(
+            &storage,
+            me.clone(),
+            allow,
+            &request,
+            T0,
+            creating(&runs, "tsk_1"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            code(&refused),
+            (ErrorCode::StorageUnavailable, Execution::NotExecuted)
+        );
+        assert_eq!(
+            refused.hint.as_ref().map(|hint| hint.as_str()),
+            Some("restart the daemon")
+        );
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+
+        storage.close().await.unwrap();
+        let reopened = SqliteStorage::open(data, StorageOptions::default()).unwrap();
+        assert_eq!(revision_of(&reopened, &me, "tsk_1").await, None);
+        let result = execute_change(&reopened, me, allow, &request, T0, creating(&runs, "tsk_1"))
+            .await
+            .unwrap();
+        assert!(matches!(result, Executed::Applied(_)));
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        reopened.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sqlite_key_store_failure_rolls_back_the_change() {
+        let root = tempfile::tempdir().unwrap();
+        let data = data(&root);
+        let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+        let me = owner("me", "p");
+        let request = keyed(KEY, &assign("tsk_1", "agt_1"));
+        let runs = Arc::new(AtomicUsize::new(0));
+
+        // Lookup accepts this clock value. Only storing the key computes the
+        // overflowing expiry, after the real domain row has been written.
+        let refused = execute_change(
+            &storage,
+            me.clone(),
+            allow,
+            &request,
+            i64::MAX,
+            creating(&runs, "tsk_1"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            code(&refused),
+            (ErrorCode::InvalidArguments, Execution::NotExecuted)
+        );
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        storage.close().await.unwrap();
+
+        let reopened = SqliteStorage::open(data, StorageOptions::default()).unwrap();
+        assert_eq!(revision_of(&reopened, &me, "tsk_1").await, None);
+        let first = execute_change(
+            &reopened,
+            me.clone(),
+            allow,
+            &request,
+            T0,
+            creating(&runs, "tsk_1"),
+        )
+        .await
+        .unwrap();
+        let replay = execute_change(&reopened, me, allow, &request, T0, |_| {
+            panic!("replayed callback")
+        })
+        .await
+        .unwrap();
+        assert_eq!(replay, Executed::Replayed(Some(applied(first))));
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+        reopened.close().await.unwrap();
+    }
+}

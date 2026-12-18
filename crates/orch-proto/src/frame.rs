@@ -79,11 +79,36 @@ pub struct OkFrame {
 }
 
 /// `{"id":1,"err":{...}}`.
+///
+/// Decoding refuses an error code that protocol 2 did not have, exactly as the
+/// daemons and clients before protocol 3 do: the four codes of protocol 3 travel
+/// in [`crate::v3::response::ErrFrame3`] (spec R51), so a stream that claims to be
+/// protocol 2 and carries one is refused and not half-understood.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "ErrFrameWire")]
 pub struct ErrFrame {
     pub id: RequestId,
     pub err: ErrorBody,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ErrFrameWire {
+    id: RequestId,
+    err: ErrorBody,
+}
+
+impl TryFrom<ErrFrameWire> for ErrFrame {
+    type Error = &'static str;
+    fn try_from(wire: ErrFrameWire) -> Result<Self, Self::Error> {
+        if !wire.err.code.in_protocol_2() {
+            return Err("this error code is not in protocol 2");
+        }
+        Ok(ErrFrame {
+            id: wire.id,
+            err: wire.err,
+        })
+    }
 }
 
 /// `{"id":1,"part":{...}}`: one item of a streamed response.

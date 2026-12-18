@@ -51,6 +51,53 @@ pub enum ErrorCode {
     /// The operation is in the catalogue but this build does not implement it
     /// yet (PR 1 skeleton only).
     Unimplemented,
+    /// Protocol 3 (spec R48, R51): the change named an `expected_revision`
+    /// that is not the stored one. Execution `not_executed`. No daemon of
+    /// protocol 2 emits it.
+    StaleRevision,
+    /// Protocol 3 (R51, R85): the disk floor refuses new work. Execution
+    /// `not_executed`.
+    QuotaExceeded,
+    /// Protocol 3 (R51, R128): the writer has failed and a restart is needed.
+    /// Execution `not_executed`.
+    StorageUnavailable,
+    /// Protocol 3 (R51, R127): a read was interrupted, or its snapshot was
+    /// released while idle. The read may be run again on a new snapshot.
+    SnapshotExpired,
+}
+
+/// The twelve codes of protocol 2, in declaration order. Protocol 3 adds
+/// [`ErrorCode::NEW_IN_PROTOCOL_3`] and changes no meaning or exit code here
+/// (spec R51).
+impl ErrorCode {
+    pub const PROTOCOL_2: [ErrorCode; 12] = [
+        ErrorCode::General,
+        ErrorCode::InvalidArguments,
+        ErrorCode::NotInitialized,
+        ErrorCode::LockConflict,
+        ErrorCode::AgentAdapter,
+        ErrorCode::Workspace,
+        ErrorCode::NotFound,
+        ErrorCode::Conflict,
+        ErrorCode::NotPermitted,
+        ErrorCode::Overloaded,
+        ErrorCode::ShuttingDown,
+        ErrorCode::Unimplemented,
+    ];
+
+    /// The four codes protocol 3 adds. Each exits 1.
+    pub const NEW_IN_PROTOCOL_3: [ErrorCode; 4] = [
+        ErrorCode::StaleRevision,
+        ErrorCode::QuotaExceeded,
+        ErrorCode::StorageUnavailable,
+        ErrorCode::SnapshotExpired,
+    ];
+
+    /// Whether protocol 2 has this code. A frame of protocol 2 that carries any
+    /// other is refused on decode.
+    pub fn in_protocol_2(self) -> bool {
+        !Self::NEW_IN_PROTOCOL_3.contains(&self)
+    }
 }
 
 impl ErrorCode {
@@ -65,7 +112,11 @@ impl ErrorCode {
             ErrorCode::General
             | ErrorCode::NotFound
             | ErrorCode::Conflict
-            | ErrorCode::Unimplemented => exit::GENERAL,
+            | ErrorCode::Unimplemented
+            | ErrorCode::StaleRevision
+            | ErrorCode::QuotaExceeded
+            | ErrorCode::StorageUnavailable
+            | ErrorCode::SnapshotExpired => exit::GENERAL,
         }
     }
 }

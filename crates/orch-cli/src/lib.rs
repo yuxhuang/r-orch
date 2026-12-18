@@ -18,6 +18,7 @@ pub mod editor;
 #[cfg(target_os = "linux")]
 mod held_bootstrap;
 mod import_runtime;
+pub mod list_paging;
 pub mod logs;
 mod mcp;
 pub mod output;

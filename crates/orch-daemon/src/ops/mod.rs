@@ -12,6 +12,7 @@ mod control;
 mod core;
 mod lifetime;
 mod peripheral;
+pub mod protocol3;
 mod transport;
 #[cfg(feature = "testing")]
 pub use control::RunAllPassHook;
