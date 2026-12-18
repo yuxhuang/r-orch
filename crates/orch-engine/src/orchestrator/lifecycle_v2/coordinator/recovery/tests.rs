@@ -1,14 +1,20 @@
 use super::*;
+use crate::container::{
+    diagnostic_fixture::{self, NativeRuntimePorts},
+    held_launch::tests::{factory_for, real as held_manager},
+};
 use crate::orchestrator::lifecycle_v2::{
     assembly::recovery_fixture as real,
+    coordinator::{Dependencies, Runtime},
     finish::{CommitControl, CommitFault, disposal_record_for},
 };
 use orch_core::{
     process::{
-        HeldChild, HeldSpawn, IdentifiedStop, ProcessIdentity, ProcessStart, SpawnReservation,
+        HeldChild, HeldSpawn, IdentifiedStop, NoopSpawnAdmission, ProcessIdentity, ProcessStart,
+        SpawnReservation,
     },
     store::{Lane, Principal, StorageExt},
-    test_support::FixedClock,
+    test_support::{FakeSkillLoader, FixedClock, SeqIdGenerator},
 };
 use orch_domain::{AgentStatus, TaskStatus};
 use std::{
@@ -37,6 +43,11 @@ struct Processes {
 }
 
 impl Processes {
+    fn set_observation(&self, identity: Option<&str>) {
+        *self.observed.lock().unwrap() =
+            identity.map(|value| ProcessStart::from_recorded(value).unwrap());
+    }
+
     fn new(identity: Option<&str>) -> Self {
         Self {
             observed: Mutex::new(identity.map(|value| ProcessStart::from_recorded(value).unwrap())),
@@ -145,34 +156,16 @@ struct Durable {
     pending: Vec<u64>,
     task: TaskStatus,
     agent: AgentStatus,
+    revisions: [Revision; 3],
 }
 
 async fn readback(storage: &dyn Storage) -> Durable {
     let view = storage.read(caller()).await.unwrap();
-    let Entity::Run(run) = view
-        .get(EntityKind::Run, "r1")
-        .await
-        .unwrap()
-        .unwrap()
-        .entity
-    else {
-        unreachable!()
-    };
-    let Entity::Task(task) = view
-        .get(EntityKind::Task, "t1")
-        .await
-        .unwrap()
-        .unwrap()
-        .entity
-    else {
-        unreachable!()
-    };
-    let Entity::Agent(agent) = view
-        .get(EntityKind::Agent, "a1")
-        .await
-        .unwrap()
-        .unwrap()
-        .entity
+    let run_row = view.get(EntityKind::Run, "r1").await.unwrap().unwrap();
+    let task_row = view.get(EntityKind::Task, "t1").await.unwrap().unwrap();
+    let agent_row = view.get(EntityKind::Agent, "a1").await.unwrap().unwrap();
+    let (Entity::Run(run), Entity::Task(task), Entity::Agent(agent)) =
+        (run_row.entity, task_row.entity, agent_row.entity)
     else {
         unreachable!()
     };
@@ -190,6 +183,7 @@ async fn readback(storage: &dyn Storage) -> Durable {
             .collect(),
         task: task.status,
         agent: agent.status,
+        revisions: [run_row.revision, task_row.revision, agent_row.revision],
     }
 }
 
@@ -203,16 +197,12 @@ fn startup<'a>(
 }
 
 fn assert_settled(actual: &Durable, original: &Durable, retain: bool, now: i64) {
-    assert!(actual.pending.is_empty());
-    assert_eq!(actual.intent.done_at, Some(now));
-    assert_eq!(actual.intent.payload, original.intent.payload);
     if retain {
-        assert_eq!(actual.lease, original.lease);
-        assert_eq!(actual.status, RunStatus::Running);
-        assert_eq!(actual.finished, None);
-        assert_eq!(actual.task, TaskStatus::InProgress);
-        assert_eq!(actual.agent, AgentStatus::Running);
+        assert_eq!(actual, original);
     } else {
+        assert!(actual.pending.is_empty());
+        assert_eq!(actual.intent.done_at, Some(now));
+        assert_eq!(actual.intent.payload, original.intent.payload);
         assert_eq!(actual.lease, None);
         assert_eq!(actual.status, RunStatus::Cancelled);
         assert_eq!(actual.finished, Some(iso_from_epoch_ms(now)));
@@ -281,18 +271,42 @@ async fn an_unfinished_run_without_a_lease_is_ended_without_a_signal() {
     storage.close().await.unwrap();
 }
 
+async fn runtime(
+    fixture: &diagnostic_fixture::Fixture,
+    ports: NativeRuntimePorts,
+    authority: Arc<Authority>,
+    process: Arc<Processes>,
+    clock: Arc<FixedClock>,
+) -> Runtime {
+    let (manager, _work, _seal) = held_manager(fixture.root.path());
+    Runtime::new_bound_r41(
+        Dependencies {
+            storage: authority.storage(&caller()).unwrap(),
+            caller: caller(),
+            scratch: fixture.scratch.clone(),
+            process,
+            factory: Arc::new(factory_for(ports.process, manager, 2)),
+            admission: Arc::new(NoopSpawnAdmission),
+            workspace: ports.workspace,
+            config: orch_domain::default_config(),
+            normal: None,
+            inbound: None,
+            templates: ports.templates,
+            skills: Arc::new(FakeSkillLoader::new()),
+            clock,
+            ids: Arc::new(SeqIdGenerator::new()),
+            events: Arc::new(crate::events::EventBus::new()),
+            drop_completion_workspace: false,
+        },
+        ports.spool,
+        authority,
+    )
+    .await
+    .unwrap()
+}
+
 #[tokio::test]
 async fn a_spooled_finish_is_applied_before_recovery_judges_the_run() {
-    use crate::container::{
-        diagnostic_fixture,
-        held_launch::tests::{factory_for, real as held_manager},
-    };
-    use crate::orchestrator::lifecycle_v2::coordinator::{Dependencies, Runtime};
-    use orch_core::{
-        process::NoopSpawnAdmission,
-        test_support::{FakeSkillLoader, SeqIdGenerator},
-    };
-
     for earlier_lineage in [false, true] {
         let fixture = diagnostic_fixture::Fixture::new("sqlite").await;
         let storage = Arc::new(fixture.sqlite.as_ref().unwrap().clone());
@@ -303,33 +317,16 @@ async fn a_spooled_finish_is_applied_before_recovery_judges_the_run() {
             record.lineage = "earlier-synthetic-lineage".into();
         }
         let ports = diagnostic_fixture::native_runtime_ports(fixture.root.path()).await;
-        let (manager, _work, _seal) = held_manager(fixture.root.path());
         let process = Arc::new(Vector::Alive.process());
         ports.spool.persist(record.clone()).await.unwrap();
-        let runtime = Runtime::new_bound_r41(
-            Dependencies {
-                storage: storage.clone(),
-                caller: caller(),
-                scratch: fixture.scratch.clone(),
-                process: process.clone(),
-                factory: Arc::new(factory_for(ports.process, manager, 2)),
-                admission: Arc::new(NoopSpawnAdmission),
-                workspace: ports.workspace,
-                config: orch_domain::default_config(),
-                normal: None,
-                inbound: None,
-                templates: ports.templates,
-                skills: Arc::new(FakeSkillLoader::new()),
-                clock: Arc::new(FixedClock::at(100)),
-                ids: Arc::new(SeqIdGenerator::new()),
-                events: Arc::new(crate::events::EventBus::new()),
-                drop_completion_workspace: false,
-            },
-            ports.spool,
+        let runtime = runtime(
+            &fixture,
+            ports,
             authority,
+            process.clone(),
+            Arc::new(FixedClock::at(100)),
         )
-        .await
-        .unwrap();
+        .await;
         let actual = readback(storage.as_ref()).await;
         if earlier_lineage {
             assert_eq!(actual, before);
@@ -410,7 +407,7 @@ async fn a_start_intent_of_an_earlier_generation_is_not_performed() {
                 }
                 assert_eq!(
                     process.probes.load(Ordering::SeqCst),
-                    usize::from(vector.should_probe())
+                    usize::from(vector.should_probe()) + usize::from(vector.should_retain())
                 );
             }
             if schedule == Schedule::RollbackThenRestart {
@@ -482,12 +479,166 @@ async fn a_start_intent_of_an_earlier_generation_is_not_performed() {
             clock.set_ms(300);
             current.settle_start(cached).await.unwrap();
             assert_eq!(readback(storage.as_ref()).await, actual);
-            let probe_attempts = 1 + usize::from(schedule == Schedule::RollbackThenRestart);
+            let probes = if vector.should_retain() {
+                // A live start is still pending after every pass, including
+                // the cached scan. Reopening preserves that recovery entry.
+                2 + 2 * usize::from(settled_before_restart)
+                    + usize::from(schedule == Schedule::RollbackThenRestart)
+            } else {
+                (1 + usize::from(schedule == Schedule::RollbackThenRestart))
+                    * usize::from(vector.should_probe())
+            };
+            assert_eq!(process.probes.load(Ordering::SeqCst), probes);
+            storage.close().await.unwrap();
+        }
+    }
+}
+
+async fn replace_lease(storage: &dyn Storage) -> Lease {
+    storage
+        .transaction(caller(), Lane::Entities, |u| {
+            let old = u.get_lease("t1")?.unwrap();
+            u.release_lease("t1", &old.lineage, old.epoch)?;
+            let mut run = orch_core::test_support::make_run();
+            run.id = "r2".into();
+            run.task_id = "t1".into();
+            run.agent_id = "a1".into();
+            let orch_core::store::leases::ClaimedRunOutcome::Granted { lease, .. } =
+                u.allocate_claimed_run(run, 1)?
+            else {
+                unreachable!()
+            };
+            Ok(lease)
+        })
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn inactive_startup_reconciles_retained_live_run_after_exit() {
+    for kind in ["file", "sqlite"] {
+        for (after_exit, replace) in [
+            (None, false),
+            (Some("different-start-2"), false),
+            (Some("different-start-2"), true),
+        ] {
+            eprintln!("{kind} after_exit={after_exit:?} replace={replace}");
+            let fixture = diagnostic_fixture::Fixture::new("memory").await;
+            let path = fixture.root.path().join("recovery-data");
+            let holder = real::data(&path);
+            let (previous, sqlite) = if kind == "file" {
+                (real::file(&holder, caller()).await, None)
+            } else {
+                let (storage, _) = real::sqlite(&holder);
+                let authority = Authority::begin(storage.clone(), caller()).await.unwrap();
+                (authority, Some(storage))
+            };
+            let storage = previous.storage(&caller()).unwrap();
+            let (_, intent) = seed(storage.as_ref(), Vector::Alive).await;
+            let original = readback(storage.as_ref()).await;
+            let prior_session = previous.session.clone();
+            if let Some(sqlite) = sqlite {
+                sqlite.close().await.unwrap();
+            }
+            drop((storage, previous, holder));
+
+            let holder = real::data(&path);
+            let (current, sqlite) = if kind == "file" {
+                (real::file(&holder, caller()).await, None)
+            } else {
+                let (storage, _) = real::sqlite(&holder);
+                let authority = Authority::begin(storage.clone(), caller()).await.unwrap();
+                (authority, Some(storage))
+            };
+            assert_eq!(current.session.previous, Some(prior_session.sequence));
+            assert_eq!(current.session.lineage, prior_session.lineage);
+            let storage = current.storage(&caller()).unwrap();
+            let process = Arc::new(Vector::Alive.process());
+            let clock = Arc::new(FixedClock::at(100));
+            let ports = diagnostic_fixture::native_runtime_ports(fixture.root.path()).await;
+            let runtime = runtime(
+                &fixture,
+                ports,
+                Arc::new(current),
+                process.clone(),
+                clock.clone(),
+            )
+            .await;
+            assert_eq!(runtime.drain().await.restart_remaining, 1);
+            assert_eq!(readback(storage.as_ref()).await, original);
+            assert_eq!(process.probes.load(Ordering::SeqCst), 1);
+
+            clock.set_ms(150);
+            assert_eq!(
+                runtime
+                    .recover_startup_r41()
+                    .await
+                    .unwrap()
+                    .restart_remaining,
+                1
+            );
+            assert_eq!(readback(storage.as_ref()).await, original);
+            assert_eq!(process.probes.load(Ordering::SeqCst), 2);
+
+            let replacement = if replace {
+                Some(replace_lease(storage.as_ref()).await)
+            } else {
+                None
+            };
+            let view = storage.read(caller()).await.unwrap();
+            let successor = view.get(EntityKind::Run, "r2").await.unwrap();
+            let totals = view.read_totals().await.unwrap();
+            drop(view);
+
+            process.set_observation(after_exit);
+            clock.set_ms(200);
+            let report = runtime.recover_startup_r41().await.unwrap();
+            assert_eq!(report.restart_remaining, usize::from(replace));
+            let closed = readback(storage.as_ref()).await;
+            assert_eq!(closed.finished, Some(iso_from_epoch_ms(200)));
+            assert_eq!(closed.status, RunStatus::Cancelled);
+            assert_eq!(closed.lease, replacement);
+            assert_eq!(
+                closed.intent,
+                Intent {
+                    done_at: Some(200),
+                    ..intent
+                }
+            );
+            assert!(closed.pending.is_empty());
+            assert_ne!(closed.revisions[0], original.revisions[0]);
+            if replace {
+                assert_eq!(closed.revisions[1..], original.revisions[1..]);
+                assert_eq!(closed.task, original.task);
+                assert_eq!(closed.agent, original.agent);
+            } else {
+                assert_eq!(closed.task, TaskStatus::Cancelled);
+                assert_eq!(closed.agent, AgentStatus::Idle);
+            }
+
+            clock.set_ms(300);
+            for _ in 0..2 {
+                let report = runtime.recover_startup_r41().await.unwrap();
+                assert_eq!(report.restart_remaining, usize::from(replace));
+                assert_eq!(readback(storage.as_ref()).await, closed);
+            }
             assert_eq!(
                 process.probes.load(Ordering::SeqCst),
-                probe_attempts * usize::from(vector.should_probe())
+                2 + usize::from(!replace)
             );
-            storage.close().await.unwrap();
+
+            let view = storage.read(caller()).await.unwrap();
+            assert_eq!(view.get(EntityKind::Run, "r2").await.unwrap(), successor);
+            assert_eq!(view.read_totals().await.unwrap(), totals);
+            assert!(view.read_intent(2).await.unwrap().is_none());
+            assert!(view.read_run_result("r1").await.unwrap().is_none());
+            assert!(view.read_events_tail("r1", 10).await.unwrap().is_empty());
+            assert!(view.read_event_gaps("r1").await.unwrap().is_empty());
+            drop(view);
+            runtime.shutdown().await;
+            if let Some(sqlite) = sqlite {
+                sqlite.close().await.unwrap();
+            }
         }
     }
 }
@@ -527,23 +678,7 @@ async fn stale_process_identity_and_replacement_do_not_inherit_ownership() {
                 .await
                 .unwrap()
                 .unwrap();
-            let successor = storage
-                .transaction(caller.clone(), Lane::Entities, |u| {
-                    let old = u.get_lease("t1")?.unwrap();
-                    u.release_lease("t1", &old.lineage, old.epoch)?;
-                    let mut run = orch_core::test_support::make_run();
-                    run.id = "r2".into();
-                    run.task_id = "t1".into();
-                    run.agent_id = "a1".into();
-                    let orch_core::store::leases::ClaimedRunOutcome::Granted { lease, .. } =
-                        u.allocate_claimed_run(run, 1)?
-                    else {
-                        unreachable!()
-                    };
-                    Ok(lease)
-                })
-                .await
-                .unwrap();
+            let successor = replace_lease(storage.as_ref()).await;
             assert!(matches!(
                 recovery.commit(intent, candidate, false).await,
                 Err(Error::Store(StoreError::StaleEpoch))

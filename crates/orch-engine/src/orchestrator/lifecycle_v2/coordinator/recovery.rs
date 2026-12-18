@@ -103,7 +103,12 @@ impl<'a> PendingStarts<'a> {
             {
                 return Err(StoreError::StaleEpoch);
             }
-            if !retained && current.unfinished() {
+            if retained {
+                // The original intent locates this run on the next pass, even
+                // after another restart. It carries no launch authority.
+                return Ok(());
+            }
+            if current.unfinished() {
                 let end = iso_from_epoch_ms(now_ms);
                 super::super::finish::close_recovered(
                     unit,
@@ -112,8 +117,7 @@ impl<'a> PendingStarts<'a> {
                     &end,
                 )?;
             }
-            // Both the judgment and the completed row become visible at this
-            // commit. A retained live run leaves the lease exactly as found.
+            // Publish the closure and the completed intent together.
             unit.finish_intent(intent.id, now_ms)?;
             Ok(())
         })
