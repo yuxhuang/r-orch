@@ -189,8 +189,13 @@ async fn runtime(
 }
 
 async fn seed(f: &Fixture) {
+    seed_requesting(f, None).await;
+}
+
+/// `seed`, the agent requesting `model`.
+pub(super) async fn seed_requesting(f: &Fixture, model: Option<&'static str>) {
     f.storage
-        .transaction(caller(), Lane::Entities, |u| {
+        .transaction(caller(), Lane::Entities, move |u| {
             let mut task = orch_core::test_support::make_task();
             task.id = "tsk_stop0001".into();
             task.status = TaskStatus::Todo;
@@ -200,6 +205,7 @@ async fn seed(f: &Fixture) {
             let mut agent = orch_core::test_support::make_agent();
             agent.id = "agent".into();
             agent.adapter = "shell".into();
+            agent.config.model = model.map(str::to_owned);
             agent.status = orch_domain::AgentStatus::Idle;
             agent.current_task = None;
             u.create(Entity::Agent(Box::new(agent)))?;
@@ -1608,6 +1614,13 @@ impl Storage for LatchAfterReadback {
 
 /// A claimed, Preparing start bound to `authority`, as the worker builds it.
 async fn claimed(f: &Fixture, authority: &Arc<Authority>) -> start::PreparedStart {
+    let mut prepared = unbound_claim(f).await;
+    prepared.restart = Some(authority.clone());
+    prepared
+}
+
+/// The same claim before any restart authority is bound to it.
+pub(super) async fn unbound_claim(f: &Fixture) -> start::PreparedStart {
     let task = f
         .storage
         .read(caller())
@@ -1652,7 +1665,6 @@ async fn claimed(f: &Fixture, authority: &Arc<Authority>) -> start::PreparedStar
         panic!("not prepared")
     };
     prepared.admission = None;
-    prepared.restart = Some(authority.clone());
     *prepared
 }
 

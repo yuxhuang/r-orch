@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 mod disposal;
 mod elapsed_stop;
+mod prespawn_usage;
 mod regressions;
 mod renewal_overload;
 
@@ -522,6 +523,7 @@ pub(in crate::orchestrator::lifecycle_v2) async fn native_owned_runtime() {
                     let mut agent = orch_core::test_support::make_agent();
                     agent.id = "agent".into();
                     agent.adapter = "shell".into();
+                    agent.config.model = Some(prespawn_usage::REQUESTED.into());
                     agent.status = orch_domain::AgentStatus::Idle;
                     agent.current_task = None;
                     agent.config.command = Some(if worktree {"printf x >> marker; /usr/bin/git add marker; /usr/bin/git -c user.name=Synthetic -c user.email=synthetic@example.invalid commit -m produced >/dev/null; printf actual-output"}else{"printf x >> marker; printf actual-output"}.into());
@@ -690,6 +692,14 @@ pub(in crate::orchestrator::lifecycle_v2) async fn native_owned_runtime() {
                     matches!(run.entity,Entity::Run(r) if r.status == if cancel {RunStatus::Cancelled} else {RunStatus::Succeeded})
                 );
                 assert!(view.read_leases().await.unwrap().is_empty());
+                // The shell child reports no usage or model: the stored usage is
+                // the requested model beside unknown counters, as on a run that
+                // never spawned.
+                assert_eq!(
+                    view.read_run_usage("run_0000001").await.unwrap(),
+                    Some(prespawn_usage::requested_only()),
+                    "{kind} cancel={cancel}"
+                );
                 if approve && !cancel {
                     let row = view
                         .get(EntityKind::Task, "tsk_rt00001")
