@@ -871,4 +871,134 @@ mod sqlite {
         assert_eq!(runs.load(Ordering::SeqCst), 2);
         reopened.close().await.unwrap();
     }
+
+    /// What one keyed change that answers `text` leaves behind after the store
+    /// is closed and reopened, and what its first resend then gets.
+    struct Retention {
+        first: Executed,
+        replay: Executed,
+        /// The resend's answer as it goes on the wire.
+        wire: String,
+        runs: usize,
+    }
+
+    /// Runs the change once, drops the reply, closes the store and reopens it
+    /// over the same data directory, then resends the key as a new frame. The
+    /// resend is the first look at the key since the commit.
+    async fn answer_then_resend_after_reopen(text: &str) -> Retention {
+        let root = tempfile::tempdir().unwrap();
+        let data = data(&root);
+        let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+        let me = owner("me", "p");
+        let request = keyed(KEY, &assign("tsk_1", "agt_1"));
+        let runs = Arc::new(AtomicUsize::new(0));
+        let change = {
+            let runs = Arc::clone(&runs);
+            let text = text.to_owned();
+            move |unit: &mut dyn UnitOfWork| {
+                runs.fetch_add(1, Ordering::SeqCst);
+                unit.create(Entity::Task(Box::new(task("tsk_1"))))?;
+                Ok(text)
+            }
+        };
+        let first = execute_change(&storage, me.clone(), allow, &request, T0, change)
+            .await
+            .unwrap();
+        storage.close().await.unwrap();
+
+        let reopened = SqliteStorage::open(data, StorageOptions::default()).unwrap();
+        let resent = RequestFrame3::parse(&format!(
+            r#"{{"id":99,"key":"{KEY}","req":{}}}"#,
+            assign("tsk_1", "agt_1")
+        ))
+        .unwrap();
+        let replay = execute_change(
+            &reopened,
+            me.clone(),
+            allow,
+            &resent,
+            T0 + 5_000,
+            creating(&runs, "tsk_2"),
+        )
+        .await
+        .unwrap();
+        let wire = serde_json::to_string(&replay.clone().into_ok(&resent, 3).unwrap()).unwrap();
+        assert_eq!(
+            task_ids(&reopened, &me).await,
+            ["tsk_1"],
+            "the resend wrote nothing"
+        );
+        assert_eq!(revision_of(&reopened, &me, "tsk_1").await, Some(1));
+        reopened.close().await.unwrap();
+        Retention {
+            first,
+            replay,
+            wire,
+            runs: runs.load(Ordering::SeqCst),
+        }
+    }
+
+    /// A JSON string literal of exactly `len` bytes, `filler` repeated and then
+    /// padded with ASCII `x`.
+    fn json_string_of_len(len: usize, filler: &str) -> String {
+        let room = len - 2;
+        let mut body = filler.repeat(room / filler.len());
+        body.push_str(&"x".repeat(room % filler.len()));
+        let text = format!("\"{body}\"");
+        assert_eq!(text.len(), len);
+        serde_json::from_str::<serde_json::Value>(&text).expect("valid serialized JSON");
+        text
+    }
+
+    #[tokio::test]
+    async fn a_result_of_exactly_the_bound_is_replayed_whole_after_sqlite_reopen() {
+        let text = json_string_of_len(MAX_RESULT_BYTES, "x");
+
+        let kept = answer_then_resend_after_reopen(&text).await;
+
+        assert_eq!(
+            kept.first,
+            Executed::Applied(text.clone()),
+            "the whole result"
+        );
+        assert_eq!(kept.replay, Executed::Replayed(Some(text.clone())));
+        assert_eq!(
+            kept.wire,
+            format!(r#"{{"id":99,"ok":{text},"commit_seq":3,"replayed":true}}"#),
+            "a kept result carries no truncation flag"
+        );
+        assert_eq!(kept.runs, 1, "the resend did not run the change");
+    }
+
+    #[tokio::test]
+    async fn a_result_one_byte_over_the_bound_is_replayed_as_not_kept_after_sqlite_reopen() {
+        let text = json_string_of_len(MAX_RESULT_BYTES + 1, "x");
+
+        let dropped = answer_then_resend_after_reopen(&text).await;
+
+        assert_eq!(
+            dropped.first,
+            Executed::Applied(text.clone()),
+            "the first caller still gets the whole result"
+        );
+        assert_eq!(dropped.replay, Executed::Replayed(None));
+        assert_eq!(
+            dropped.wire,
+            r#"{"id":99,"ok":null,"commit_seq":3,"replayed":true,"result_truncated":true}"#
+        );
+        assert_eq!(dropped.runs, 1, "the resend did not run the change");
+    }
+
+    #[tokio::test]
+    async fn a_multibyte_result_over_the_bound_in_bytes_is_not_kept_after_sqlite_reopen() {
+        // Under the bound in characters (about 32,800), over it in bytes.
+        let text = json_string_of_len(MAX_RESULT_BYTES + 1, "é");
+        assert!(text.chars().count() < MAX_RESULT_BYTES);
+
+        let dropped = answer_then_resend_after_reopen(&text).await;
+
+        assert_eq!(dropped.first, Executed::Applied(text));
+        assert_eq!(dropped.replay, Executed::Replayed(None));
+        assert_eq!(dropped.runs, 1, "the resend did not run the change");
+    }
 }
