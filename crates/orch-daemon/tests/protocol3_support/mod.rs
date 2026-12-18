@@ -1,18 +1,21 @@
-//! Shared by the inactive protocol-3 tests (plan T17): the port's reference storage,
-//! principals, a storage that counts how often it is touched, and frames.
+//! Shared by the inactive protocol-3 tests (plan T17): the port's file reference storage
+//! over a temporary directory, principals, a storage that counts how often it is touched,
+//! frames, and local copies of the core entity factories (the daemon's tests take no
+//! `orch-core/test-support` dependency).
 #![allow(dead_code, reason = "each test binary uses some of these")]
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
-use orch_core::store::fake::FakeStorage;
 use orch_core::store::{
     Caller, CommitEvidence, Entity, EntityKind, Lane, Principal, ReadSnapshot,
     Result as StoreResult, Storage, StorageExt, WriteWork,
 };
-use orch_core::test_support::make_task;
-use orch_domain::Task;
+use orch_domain::{
+    Agent, AgentConfig, AgentStats, AgentStatus, ApprovalPolicy, Run, RunStatus, Task, TaskStatus,
+};
+use orch_infra::storage::v2::FileStorage;
 use orch_proto::error::ErrorBody;
 use orch_proto::v3::request::RequestFrame3;
 
@@ -53,6 +56,94 @@ pub fn keyed(key: &str, req: &str) -> RequestFrame3 {
 
 pub fn assign(id: &str, agent: &str) -> String {
     format!(r#"{{"op":"task.assign","args":{{"id":"{id}","agent_id":"{agent}"}}}}"#)
+}
+
+/// The timestamp the core factories hard-code.
+const FACTORY_TIMESTAMP: &str = "2025-01-01T00:00:00.000Z";
+
+/// Field for field the same value as `orch_core::test_support::make_task`.
+pub fn make_task() -> Task {
+    Task {
+        id: "tsk_test1".into(),
+        title: "Test task".into(),
+        description: "desc".into(),
+        status: TaskStatus::Todo,
+        priority: 3,
+        assignee: None,
+        labels: Vec::new(),
+        depends_on: Vec::new(),
+        created_at: FACTORY_TIMESTAMP.into(),
+        updated_at: FACTORY_TIMESTAMP.into(),
+        attempts: 0,
+        max_attempts: 3,
+        workspace_mode: None,
+        workspace: None,
+        proof: None,
+        review_criteria: None,
+        review_results: None,
+        scope: None,
+        feedback: None,
+        goal_id: None,
+        attachments: None,
+    }
+}
+
+/// Field for field the same value as `orch_core::test_support::make_agent`.
+pub fn make_agent() -> Agent {
+    Agent {
+        id: "agt_test1".into(),
+        name: "TestAgent".into(),
+        adapter: "shell".into(),
+        role: None,
+        config: AgentConfig {
+            command: None,
+            model: None,
+            effort: None,
+            approval_policy: Some(ApprovalPolicy::Auto),
+            max_turns: Some(50),
+            timeout_ms: Some(3_600_000),
+            stall_timeout_ms: Some(300_000),
+            env: None,
+            system_prompt: None,
+            workspace_mode: None,
+            skills: None,
+            prompt_mode: None,
+            role_summary: None,
+        },
+        status: AgentStatus::Idle,
+        current_task: None,
+        autonomous: None,
+        stats: AgentStats {
+            tasks_completed: 0,
+            tasks_failed: 0,
+            total_runs: 0,
+            total_runtime_ms: 0,
+            tokens_used: None,
+        },
+        last_error: None,
+        capabilities: Vec::new(),
+        remote: None,
+    }
+}
+
+/// Field for field the same value as `orch_core::test_support::make_run`.
+pub fn make_run() -> Run {
+    Run {
+        id: "run_test1".into(),
+        task_id: "tsk_test1".into(),
+        agent_id: "agt_test1".into(),
+        attempt: 1,
+        status: RunStatus::Preparing,
+        started_at: FACTORY_TIMESTAMP.into(),
+        finished_at: None,
+        workspace_path: "/tmp/ws".into(),
+        prompt: "do stuff".into(),
+        pid: None,
+        process_start: None,
+        error: None,
+        error_kind: None,
+        tokens: None,
+    }
 }
 
 pub fn task(id: &str) -> Task {
@@ -111,17 +202,21 @@ pub fn allow(_: &Caller) -> Result<(), ErrorBody> {
     Ok(())
 }
 
-/// A storage that says how often it was entered.
+/// A storage that says how often it was entered. The file reference keeps its state in a
+/// temporary directory that lives as long as the storage.
 pub struct Counting {
-    pub inner: FakeStorage,
+    pub inner: FileStorage,
+    _root: tempfile::TempDir,
     pub reads: AtomicUsize,
     pub writes: AtomicUsize,
 }
 
 impl Counting {
     pub fn new() -> Arc<Self> {
+        let root = tempfile::tempdir().expect("a temporary directory");
         Arc::new(Self {
-            inner: FakeStorage::default(),
+            inner: FileStorage::new(root.path()),
+            _root: root,
             reads: AtomicUsize::new(0),
             writes: AtomicUsize::new(0),
         })

@@ -5,7 +5,6 @@ mod protocol3_support;
 use orch_core::storage::ContextEntry;
 use orch_core::store::attention::AttentionFacts;
 use orch_core::store::{Entity, EntityKind, Lane, Storage, StorageExt, StoreError, UnitOfWork};
-use orch_core::test_support::{make_agent, make_run};
 use orch_daemon::ops::protocol3::{
     Executed, ack_attention, execute_reference_change as execute_change, get_versioned,
     store_error, update_entity, versioned,
