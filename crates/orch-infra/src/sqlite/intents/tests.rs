@@ -490,6 +490,114 @@ fn real_writer_reopen_retains_the_counter_after_every_row_is_pruned() {
 }
 
 #[test]
+fn process_start_reopens_with_its_lease_and_keeps_the_first_completion() {
+    use crate::data_dir::DataDir;
+    use crate::sqlite::{ReadPool, WriterHandle};
+    use orch_core::store::leases::ClaimOutcome;
+    use std::time::{Duration, Instant};
+
+    fn with_writer<T>(data: &DataDir, body: impl FnOnce(&WriterHandle) -> T) -> T {
+        struct Close<'a>(&'a WriterHandle);
+        impl Drop for Close<'_> {
+            fn drop(&mut self) {
+                self.0.close();
+            }
+        }
+
+        let (writer, handle) = Writer::open(data, Synchronous::Normal, 4).unwrap();
+        std::thread::scope(|threads| {
+            let _close = Close(&handle);
+            threads.spawn(move || writer.run());
+            body(&handle)
+        })
+    }
+
+    let (_temp, data) = test_data();
+    let mut connection =
+        open_connection(&data, ConnectionRole::Writer, Synchronous::Normal).unwrap();
+    migrations::migrate(&data, &mut connection).unwrap();
+    drop(connection);
+
+    let (lease, mut start) = with_writer(&data, |handle| {
+        handle
+            .submit(Lane::Entities, None, |tx| {
+                let who = caller("p");
+                let claim = NewLease {
+                    task: "t".into(),
+                    agent: "a".into(),
+                    run: "r".into(),
+                };
+                let ClaimOutcome::Granted(lease) = leases::claim_lease(tx, &who, &claim, 10)?
+                else {
+                    panic!("the fresh database must grant the lease");
+                };
+                let payload = IntentPayload::ProcessStart { run: claim.run };
+                let start = Intents::new(tx, &who).add_intent(&payload, 20)?;
+                assert_eq!(
+                    start,
+                    Intent {
+                        id: 1,
+                        payload,
+                        created_at: 20,
+                        done_at: None
+                    }
+                );
+                Ok((lease, start))
+            })
+            .unwrap()
+            .wait()
+            .unwrap()
+    });
+    let id = start.id;
+    with_writer(&data, |handle| {
+        let pool = ReadPool::open(&data, Synchronous::Normal, 1).unwrap();
+        pool.read(Instant::now() + Duration::from_secs(5), |tx| {
+            let who = caller("p");
+            let intents = Intents::new(tx, &who);
+            assert_eq!(intents.list_pending_intents(0, 10)?, [start.clone()]);
+            let reopened_lease = leases::get_lease(tx, &who, "t")?.unwrap();
+            assert_eq!(start.payload.run(), Some(reopened_lease.run.as_str()));
+            assert_eq!(reopened_lease, lease);
+            Ok(())
+        })
+        .unwrap();
+        let result = handle
+            .submit(Lane::Entities, None, move |tx| {
+                Intents::new(tx, &caller("p")).finish_intent(id, 30)
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert_eq!(result, FinishOutcome::Finished);
+    });
+
+    start.done_at = Some(30);
+    with_writer(&data, |handle| {
+        let pool = ReadPool::open(&data, Synchronous::Normal, 1).unwrap();
+        let read_completed = || {
+            pool.read(Instant::now() + Duration::from_secs(5), |tx| {
+                let who = caller("p");
+                let intents = Intents::new(tx, &who);
+                assert!(intents.list_pending_intents(0, 10)?.is_empty());
+                assert_eq!(intents.get_intent(id)?, Some(start.clone()));
+                Ok(())
+            })
+            .unwrap();
+        };
+        read_completed();
+        let result = handle
+            .submit(Lane::Entities, None, move |tx| {
+                Intents::new(tx, &caller("p")).finish_intent(id, 40)
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert_eq!(result, FinishOutcome::AlreadyDone);
+        read_completed();
+    });
+}
+
+#[test]
 fn read_pool_keeps_pending_snapshot_across_writer_completion_and_retention() {
     use crate::sqlite::ReadPool;
     use std::time::{Duration, Instant};
