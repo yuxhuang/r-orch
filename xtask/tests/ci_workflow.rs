@@ -9,7 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 const CI: &str = include_str!("../../.github/workflows/ci.yml");
 const TEST_IF: &str = "${{ !cancelled() && (github.event_name != 'pull_request' || (needs.preflight.result == 'success' && needs.preflight.outputs.merge != '' && needs.preflight.outputs.base != '')) && github.event_name != 'schedule' && needs.changes.result == 'success' && (needs.changes.outputs.mode == 'packages' || needs.changes.outputs.mode == 'all') }}";
-const AMBIENT_IF: &str = "github.event_name == 'push' && github.ref == 'refs/heads/main'";
+const AMBIENT_IF: &str =
+    "${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}";
 /// The workspace's path inside a job container, on GitHub-hosted and
 /// self-hosted runners alike. The `github.workspace` context holds the host's
 /// path instead, which does not exist inside the container.
@@ -149,7 +150,14 @@ fn contract(ci: &str) {
         "if: needs.changes.outputs.mode == 'docs-only'\n        run: cargo build --workspace"
     ));
     assert!(test.contains(&format!("    if: {TEST_IF}\n")));
-    assert!(ambient.contains(&format!("    if: {AMBIENT_IF}\n")));
+    assert!(
+        ambient.contains("    needs: test\n"),
+        "ambient must wait for test"
+    );
+    assert!(
+        ambient.contains(&format!("    if: {AMBIENT_IF}\n")),
+        "ambient must run on main pushes even after a failed or skipped test, unless cancelled"
+    );
     assert_eq!(
         ci.matches("./xtask/gate.sh pr --part suite --receipt")
             .count(),
@@ -523,6 +531,20 @@ fn classification_guard_executes_fail_closed_truth_table() {
 #[test]
 fn workflow_mutants_are_discriminated() {
     contract(CI);
+    let ambient = job(CI, "ambient");
+    for (old, new) in [
+        ("    needs: test\n", ""),
+        ("!cancelled()", "success()"),
+        ("!cancelled() && ", ""),
+    ] {
+        let changed = ambient.replacen(old, new, 1);
+        assert_ne!(changed, ambient);
+        let mutant = CI.replacen(ambient, &changed, 1);
+        assert!(
+            std::panic::catch_unwind(|| contract(&mutant)).is_err(),
+            "survived ambient dependency or condition change {old:?} to {new:?}"
+        );
+    }
     let preflight = job(CI, "preflight");
     for (old, new) in [
         ("      contents: read\n", "      contents: write\n"),

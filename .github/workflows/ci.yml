@@ -339,7 +339,9 @@ jobs:
           retention-days: 30
 
   ambient:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    # Let the folded suite finish first. Its failure or skip must not suppress ambient.
+    needs: test
+    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     runs-on: ${{ vars.CI_SELF_HOSTED_RUNNER || 'ubuntu-latest' }}
     container:
       image: docker.io/library/rust:1-trixie@sha256:e84068000361bf3d4a5ba2b7647f62893528b1eb9f847d7a23b493f5ce8ea254
