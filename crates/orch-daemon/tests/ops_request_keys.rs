@@ -725,6 +725,103 @@ mod sqlite {
         reopened.close().await.unwrap();
     }
 
+    /// Spec R45 across a restart: the key and its result were committed with the change, so
+    /// a client that never saw the reply and resends after the daemon's store was closed and
+    /// reopened gets the stored result under the id of the resend, and nothing runs again.
+    /// (The tests around it cover a key that never committed and a replay in one session.)
+    #[tokio::test]
+    async fn a_keyed_change_is_replayed_after_sqlite_reopen_and_a_changed_body_conflicts() {
+        let root = tempfile::tempdir().unwrap();
+        let data = data(&root);
+        let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+        let me = owner("me", "p");
+        let runs = Arc::new(AtomicUsize::new(0));
+
+        let first = keyed(KEY, &assign("tsk_1", "agt_1"));
+        let executed = execute_change(
+            &storage,
+            me.clone(),
+            allow,
+            &first,
+            T0,
+            creating(&runs, "tsk_1"),
+        )
+        .await
+        .unwrap();
+        // The reply is lost: only the stored result, kept here to compare, survives it.
+        let original = applied(executed);
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        let revision = revision_of(&storage, &me, "tsk_1").await;
+        assert_eq!(revision, Some(1));
+        storage.close().await.unwrap();
+
+        let reopened = SqliteStorage::open(data, StorageOptions::default()).unwrap();
+        assert_eq!(
+            revision_of(&reopened, &me, "tsk_1").await,
+            revision,
+            "the row came back at the revision it was committed at"
+        );
+
+        // First replay ever, on a fresh frame id.
+        let resent = RequestFrame3::parse(&format!(
+            r#"{{"id":99,"key":"{KEY}","req":{}}}"#,
+            assign("tsk_1", "agt_1")
+        ))
+        .unwrap();
+        assert_ne!(resent.id, first.id);
+        let again = execute_change(
+            &reopened,
+            me.clone(),
+            allow,
+            &resent,
+            T0 + 5_000,
+            creating(&runs, "tsk_1"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(again, Executed::Replayed(Some(original.clone())));
+        let ok = again.into_ok(&resent, 3).unwrap();
+        assert_eq!(ok.id, resent.id, "the answer carries the id of the resend");
+        assert!(ok.replayed && !ok.result_truncated);
+        assert_eq!(ok.ok.get(), original);
+        assert_eq!(runs.load(Ordering::SeqCst), 1, "no second callback");
+        assert_eq!(revision_of(&reopened, &me, "tsk_1").await, revision);
+        assert_eq!(task_ids(&reopened, &me).await, ["tsk_1"]);
+
+        // The same key with other arguments is a conflict (R46): refused, unrun, result unshown.
+        let changed = RequestFrame3::parse(&format!(
+            r#"{{"id":100,"key":"{KEY}","req":{}}}"#,
+            assign("tsk_1", "agt_2")
+        ))
+        .unwrap();
+        let refused = execute_change(
+            &reopened,
+            me.clone(),
+            allow,
+            &changed,
+            T0 + 5_001,
+            creating(&runs, "tsk_2"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            code(&refused),
+            (ErrorCode::Conflict, Execution::NotExecuted)
+        );
+        assert!(
+            !refused.message.contains(&original),
+            "a refusal shows no stored result"
+        );
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            1,
+            "the refused request did not run"
+        );
+        assert_eq!(revision_of(&reopened, &me, "tsk_1").await, revision);
+        assert_eq!(task_ids(&reopened, &me).await, ["tsk_1"]);
+        reopened.close().await.unwrap();
+    }
+
     #[tokio::test]
     async fn sqlite_key_store_failure_rolls_back_the_change() {
         let root = tempfile::tempdir().unwrap();
