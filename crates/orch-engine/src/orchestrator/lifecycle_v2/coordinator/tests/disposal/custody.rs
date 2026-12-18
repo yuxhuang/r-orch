@@ -1247,6 +1247,91 @@ async fn seed_idle_agent(storage: &dyn Storage) {
         .unwrap();
 }
 
+/// Parks one daemon-owned write inside its unit of work, on the writer's own
+/// thread: after the request's closure staged its rows, before the writer's
+/// COMMIT, which is the last act the closure can delay. Reads are never parked,
+/// as on both real stores, where only writers are serialized.
+struct ParkWrite {
+    inner: Arc<dyn Storage>,
+    /// Pending removals the parked unit itself saw, staged and uncommitted.
+    staged: Arc<AtomicUsize>,
+    park: std::sync::Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            std::sync::mpsc::Receiver<()>,
+        )>,
+    >,
+}
+
+impl ParkWrite {
+    fn new(inner: Arc<dyn Storage>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            staged: Arc::new(AtomicUsize::new(0)),
+            park: std::sync::Mutex::new(None),
+        })
+    }
+
+    /// Parks the next daemon-owned write. The returned receiver fires when that
+    /// write is on the writer with its rows staged; sending on, or dropping, the
+    /// returned sender lets it go on to COMMIT.
+    fn arm(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (entered, entry) = tokio::sync::oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        let previous = self.park.lock().unwrap().replace((entered, held));
+        assert!(previous.is_none(), "a write is already armed");
+        (entry, release)
+    }
+}
+
+#[async_trait::async_trait]
+impl Storage for ParkWrite {
+    async fn read(&self, caller: Caller) -> orch_core::store::Result<Box<dyn ReadSnapshot>> {
+        self.inner.read(caller).await
+    }
+
+    async fn write(
+        &self,
+        caller: Caller,
+        lane: Lane,
+        work: WriteWork,
+    ) -> orch_core::store::Result<()> {
+        self.inner.write(caller, lane, work).await
+    }
+
+    async fn write_daemon_owned(
+        &self,
+        caller: Caller,
+        lane: Lane,
+        work: WriteWork,
+        evidence: Arc<dyn CommitEvidence>,
+    ) -> orch_core::store::Result<()> {
+        let parked = self.park.lock().unwrap().take();
+        let work: WriteWork = match parked {
+            None => work,
+            Some((entered, held)) => {
+                let staged = self.staged.clone();
+                Box::new(move |unit| {
+                    work(unit)?;
+                    staged.store(unit.list_pending_intents(0, 1_000)?.len(), Ordering::SeqCst);
+                    let _ = entered.send(());
+                    // A dropped sender (the test failed) releases the writer too.
+                    let _ = held.recv();
+                    Ok(())
+                })
+            }
+        };
+        self.inner
+            .write_daemon_owned(caller, lane, work, evidence)
+            .await
+    }
+}
+
 /// A runtime with no staged finish, no lease and an empty spool: the clean
 /// startup of a project whose later work is its own.
 struct Bare {
@@ -1259,13 +1344,23 @@ struct Bare {
 
 impl Bare {
     async fn new(kind: &str) -> Self {
+        Self::over(kind, |storage| storage).await
+    }
+
+    /// The runtime reaches the store through `view`; the fixture and any
+    /// restarted runtime keep the store itself.
+    async fn over(kind: &str, view: impl FnOnce(Arc<dyn Storage>) -> Arc<dyn Storage>) -> Self {
         let root = BoundFixture::new();
         root.init_git();
         let f = Fixture::new(kind).await;
         let deps = elapsed_stop::dependencies_for(&f, root.root.path()).await;
         let spool = disposal_test_spool(&f).await;
-        let runtime =
-            Runtime::new(deps.rebound(f.storage.clone()), spool.clone(), "p-1".into()).unwrap();
+        let runtime = Runtime::new(
+            deps.rebound(view(f.storage.clone())),
+            spool.clone(),
+            "p-1".into(),
+        )
+        .unwrap();
         Self {
             f,
             _root: root,
@@ -1517,6 +1612,155 @@ async fn local_exhaustion_holds_the_admission_gate_until_its_removals_are_durabl
     assert!(
         view.read_leases().await.unwrap().is_empty(),
         "{kind}: no lease"
+    );
+    drop(view);
+    assert!(
+        runtime.serial.try_lock().is_ok(),
+        "{kind}: the gate is released"
+    );
+    let live = runtime.finish.report().await;
+    assert_eq!(live.unowned_removals, 1, "{kind}: counted once");
+    assert!(!live.claims_allowed());
+    let joined = runtime.drain().await;
+    assert_eq!(joined.failed, 0);
+    assert_eq!(joined.finish.unowned_removals, 1, "{kind}: joined");
+    assert!(!joined.finish.claims_allowed());
+    runtime.shutdown().await;
+    bare.close().await;
+}
+
+/// The real local exhaustion write is parked on the writer after the start has
+/// crossed `before_exhaustion` and before COMMIT, with its removal staged, and a
+/// competing claim admission is polled in that interval (#782). A pending
+/// admission alone proves nothing there: its claim write would queue behind the
+/// parked writer on both stores whatever holds the gate, and its inventory read
+/// is not parked at all. What shows the admission gate excludes it, independent
+/// of storage serialization, is that the admission has reached the gate and has
+/// not passed it, and that the start still holds the gate. A contender past the
+/// gate would read an inventory with no debt and claim after the commit.
+///
+/// A gate released after the barrier and before the writer fails the passed
+/// check: the contender's first poll takes the free gate.
+async fn pending_local_exhaustion_write_keeps_the_competing_admission_at_the_gate(kind: &str) {
+    let mut parked = None;
+    let bare = Bare::over(kind, |storage| {
+        let view = ParkWrite::new(storage);
+        parked = Some(view.clone());
+        view
+    })
+    .await;
+    let parked = parked.expect("the view wraps the runtime's store");
+    let runtime = &bare.runtime;
+    let storage = bare.f.storage.as_ref();
+    seed_idle_agent(storage).await;
+    runtime.recover_startup().await.expect("clean startup");
+    assert!(pending(storage).await.is_empty());
+    exhausted_root(storage, "tsk_exhausted", &[]).await;
+
+    let job = runtime
+        .dispatch(Dispatch {
+            task: "tsk_exhausted".into(),
+            agent: "agent".into(),
+            key: "synthetic-exhaustion-pending-write".into(),
+            explicit: false,
+        })
+        .await
+        .unwrap();
+    // The worker has not been polled yet (single-threaded test runtime, no await
+    // since the spawn), so the barrier is in place before it can reach the write.
+    let (reached_send, reached) = tokio::sync::oneshot::channel();
+    let (proceed, wait) = tokio::sync::oneshot::channel();
+    *runtime
+        .cancels
+        .lock()
+        .unwrap()
+        .get("tsk_exhausted")
+        .expect("the dispatched start's control")
+        .seams
+        .before_exhaustion
+        .lock()
+        .unwrap() = Some((reached_send, wait));
+    reached
+        .await
+        .expect("the exhausted start reached its removal write");
+
+    // Cross the barrier and park the write the start then makes: the next
+    // daemon-owned write through this store is the exhaustion writer's.
+    let (entered, release) = parked.arm();
+    proceed.send(()).unwrap();
+    entered
+        .await
+        .expect("the exhaustion write entered the writer");
+    assert_eq!(
+        parked.staged.load(Ordering::SeqCst),
+        1,
+        "{kind}: the parked unit holds its staged removal"
+    );
+
+    // Inside the pending write nothing is durable and reads are not held up.
+    assert!(
+        pending(storage).await.is_empty(),
+        "{kind}: nothing is durable while the write is pending"
+    );
+    let gate = &runtime.claim_gate;
+    let (arrived, passed) = (
+        gate.arrived.load(Ordering::SeqCst),
+        gate.passed.load(Ordering::SeqCst),
+    );
+    let mut contender = Box::pin(runtime.admit_claim());
+    for round in 0..3 {
+        assert!(
+            futures::poll!(contender.as_mut()).is_pending(),
+            "{kind}: round {round}: the competing admission waits"
+        );
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        gate.arrived.load(Ordering::SeqCst),
+        arrived + 1,
+        "{kind}: the competing admission reached the gate"
+    );
+    assert_eq!(
+        gate.passed.load(Ordering::SeqCst),
+        passed,
+        "{kind}: the competing admission passed the gate while the exhaustion write was pending"
+    );
+    assert!(
+        runtime.serial.try_lock().is_err(),
+        "{kind}: the start still holds the admission gate"
+    );
+    assert!(
+        pending(storage).await.is_empty(),
+        "{kind}: still nothing durable after the polls"
+    );
+
+    // Let the write commit: the start settles, releases the gate, and only then
+    // does the contender read the inventory, which now carries the debt.
+    release.send(()).unwrap();
+    let result = job.wait().await.unwrap();
+    assert!(
+        matches!(result.as_ref(), Ok(Outcome::Exhausted(1))),
+        "{kind}: {result:?}"
+    );
+    assert!(
+        matches!(contender.await.unwrap(), Err(Blocked::Recovery)),
+        "{kind}: the competing admission is refused"
+    );
+    assert_eq!(
+        gate.passed.load(Ordering::SeqCst),
+        passed + 1,
+        "{kind}: the competing admission took the gate once it was released"
+    );
+    let rows = pending(storage).await;
+    assert_eq!(rows.len(), 1, "{kind}: the committed removal is intact");
+    assert!(matches!(
+        &rows[0].payload,
+        IntentPayload::WorkspaceRemove { task } if task == "tsk_exhausted"
+    ));
+    let view = storage.read(caller()).await.unwrap();
+    assert!(
+        view.read_leases().await.unwrap().is_empty(),
+        "{kind}: no claim and no lease"
     );
     drop(view);
     assert!(
@@ -2130,6 +2374,10 @@ per_store!(
 per_store!(
     local_exhaustion_holds_the_admission_gate_until_its_removals_are_durable,
     local_exhaustion_holds_the_admission_gate_until_its_removals_are_durable
+);
+per_store!(
+    a_pending_local_exhaustion_write_keeps_the_competing_admission_at_the_gate,
+    pending_local_exhaustion_write_keeps_the_competing_admission_at_the_gate
 );
 per_store!(
     a_claim_guard_held_through_the_exhaustion_writer_orders_the_next_admission,

@@ -792,9 +792,20 @@ tokio::task_local! {
     static BOUND_TEST: Arc<tests::BoundProbe>;
 }
 
+/// Test probe of the claim admissions at the gate: how many reached it and how
+/// many took it, so a test can tell a waiting admission from one that passed.
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct ClaimGate {
+    pub(super) arrived: std::sync::atomic::AtomicUsize,
+    pub(super) passed: std::sync::atomic::AtomicUsize,
+}
+
 pub(super) struct Runtime {
     #[cfg(test)]
     bound_test: Option<Arc<tests::BoundProbe>>,
+    #[cfg(test)]
+    claim_gate: ClaimGate,
 
     deps: Arc<Dependencies>,
     finish: Arc<Owner>,
@@ -830,6 +841,8 @@ impl Runtime {
         Ok(Self {
             #[cfg(test)]
             bound_test: None,
+            #[cfg(test)]
+            claim_gate: ClaimGate::default(),
             authority: None,
             continuations: Arc::new(Continuations::default()),
             deps: Arc::new(deps),
@@ -1073,7 +1086,15 @@ impl Runtime {
         if let Some(probe) = &self.bound_test {
             probe.observe_claim_wait();
         }
+        #[cfg(test)]
+        self.claim_gate
+            .arrived
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let gate = self.serial.clone().lock_owned().await;
+        #[cfg(test)]
+        self.claim_gate
+            .passed
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if self.closed.load(Ordering::Acquire) || self.admission_failed() {
             return Err(Error::Stopped);
         }
