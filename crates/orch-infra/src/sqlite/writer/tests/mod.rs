@@ -384,6 +384,98 @@ fn claims_precede_queued_work_and_other_lanes_use_deadlines() {
 }
 
 #[test]
+fn queued_claims_leave_the_schedule_in_arrival_order_ahead_of_every_other_lane() {
+    if !in_scenario_child(
+        "sqlite::writer::tests::queued_claims_leave_the_schedule_in_arrival_order_ahead_of_every_other_lane",
+    ) {
+        return;
+    }
+    // Arrival order is the order the requests were pushed. Other lanes sit
+    // between the claims, and the claims arrive ten seconds after the
+    // maintenance request, so the maintenance deadline (+5 s) is earlier than
+    // every claim deadline (about +10.05 s) while the entity and events
+    // deadlines (about +10.2 s and +11 s) are later: only the claim lane's
+    // priority puts the claims ahead of maintenance, and only arrival order
+    // sorts them.
+    let start = Instant::now();
+    let at = |millis| start + Duration::from_millis(millis);
+    let mut queue = Schedule::new(8);
+    queue.push(Lane::Maintenance, at(0), 10).unwrap(); // deadline +5s
+    queue.push(Lane::Claims, at(10_000), 1).unwrap();
+    queue.push(Lane::Entities, at(10_001), 20).unwrap();
+    queue.push(Lane::Claims, at(10_002), 2).unwrap();
+    queue.push(Lane::Events, at(10_003), 30).unwrap();
+    queue.push(Lane::Claims, at(10_004), 3).unwrap();
+    assert_eq!(queue.pop(), Some(1));
+    assert_eq!(queue.pop(), Some(2));
+    assert_eq!(queue.pop(), Some(3));
+    // Only after the last claim does a deadline decide.
+    assert_eq!(queue.pop(), Some(10));
+    assert_eq!(queue.pop(), Some(20));
+    assert_eq!(queue.pop(), Some(30));
+    assert_eq!(queue.pop(), None);
+}
+
+#[test]
+fn three_claims_queued_behind_a_running_request_run_in_submission_order_before_other_work() {
+    if !in_scenario_child(
+        "sqlite::writer::tests::three_claims_queued_behind_a_running_request_run_in_submission_order_before_other_work",
+    ) {
+        return;
+    }
+    let (_temp, data) = test_data();
+    let (writer, handle) = Writer::open(&data, Synchronous::Normal, 8).unwrap();
+    let ran: Arc<Mutex<Vec<&'static str>>> = Arc::default();
+    let (release, released) = mpsc::channel::<()>();
+    let (started, running) = mpsc::channel::<()>();
+    let record = |name: &'static str| {
+        let ran = Arc::clone(&ran);
+        move |_: &rusqlite::Transaction<'_>| {
+            ran.lock().unwrap().push(name);
+            Ok(())
+        }
+    };
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(move || writer.run());
+        let _close = CloseOnDrop(&handle);
+        let first = handle
+            .submit(Lane::Entities, None, move |_| {
+                started.send(()).unwrap();
+                released.recv_timeout(BOUND).expect("released");
+                Ok(())
+            })
+            .unwrap();
+        // Everything below queues while the worker is held by the first request.
+        running.recv_timeout(BOUND).expect("running");
+        let queued = [
+            (Lane::Maintenance, "maintenance"),
+            (Lane::Claims, "claim 1"),
+            (Lane::Entities, "entity"),
+            (Lane::Claims, "claim 2"),
+            (Lane::Events, "events"),
+            (Lane::Claims, "claim 3"),
+        ]
+        .map(|(lane, name)| handle.submit(lane, None, record(name)).unwrap());
+        release.send(()).unwrap();
+        first.wait_bounded().unwrap();
+        for receipt in queued {
+            receipt.wait_bounded().unwrap();
+        }
+        handle.close();
+        worker.join().unwrap();
+    });
+    let ran = ran.lock().unwrap();
+    assert_eq!(
+        ran[..3],
+        ["claim 1", "claim 2", "claim 3"],
+        "claims run in submission order, ahead of everything queued before them: {ran:?}"
+    );
+    let mut rest = ran[3..].to_vec();
+    rest.sort();
+    assert_eq!(rest, ["entity", "events", "maintenance"], "{ran:?}");
+}
+
+#[test]
 fn bounded_queue_and_single_pending_event_transaction() {
     if !in_scenario_child(
         "sqlite::writer::tests::bounded_queue_and_single_pending_event_transaction",
