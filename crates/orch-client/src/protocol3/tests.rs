@@ -1,0 +1,1696 @@
+use super::*;
+use orch_proto::bounded::{BoundedString, Id};
+use orch_proto::error::{ErrorBody, ErrorCode, Execution};
+use orch_proto::handshake::{self, CallerKind, HandshakeReply, HelloFrame, Welcome};
+use orch_proto::ndjson::FrameReader;
+use std::collections::VecDeque;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
+use tokio::io::{
+    AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader, DuplexStream, ReadBuf,
+};
+
+struct Harness {
+    _root: tempfile::TempDir,
+    project: Project,
+    caller: Caller,
+}
+
+impl Harness {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join(".orchestry")).unwrap();
+        let project = Project::discover(root.path(), None).unwrap();
+        Self {
+            _root: root,
+            project,
+            caller: Caller {
+                kind: CallerKind::Cli,
+                agent_id: None,
+                pid: None,
+            },
+        }
+    }
+
+    async fn invoke(
+        &self,
+        frame: RequestFrame3,
+        connections: &mut VecDeque<Wire>,
+    ) -> Result<OkFrame3, ClientError> {
+        invoke_with_transport(
+            &self.project,
+            &self.caller,
+            SessionMode::Normal,
+            frame,
+            async || Ok(connections.pop_front().expect("unexpected dial")),
+        )
+        .await
+    }
+
+    /// The same call against a scripted clock. An extra dial panics.
+    async fn invoke_clocked(
+        &self,
+        frame: RequestFrame3,
+        connections: &mut VecDeque<Wire>,
+        clock: &dyn Clock,
+    ) -> Result<OkFrame3, ClientError> {
+        invoke_inner(
+            &self.project,
+            &self.caller,
+            SessionMode::Normal,
+            frame,
+            clock,
+            Queue(connections),
+        )
+        .await
+    }
+}
+
+/// The scripted connections, in the order they are dialed.
+struct Queue<'a>(&'a mut VecDeque<Wire>);
+
+impl Connect for Queue<'_> {
+    async fn connect(&mut self) -> Result<(Box<dyn Transport>, Option<u32>), ClientError> {
+        let wire = self.0.pop_front().expect("unexpected dial");
+        Ok((Box::new(wire), None))
+    }
+}
+
+/// Faults a peer arms after it has read the hello or the request.
+struct Faults {
+    /// Every later write by the client fails.
+    break_writes: AtomicBool,
+    /// An end of stream is reported to the client as this error.
+    read_error: Mutex<Option<ErrorKind>>,
+    /// How many more bytes the client's writes may pass before they stall.
+    write_room: AtomicUsize,
+    /// The client's flush stalls.
+    hold_flush: AtomicBool,
+    /// Most bytes one ready write passes. A write that is cut short stays ready.
+    chunk: AtomicUsize,
+    /// Every write reports that it passed no bytes.
+    zero_writes: AtomicBool,
+    /// Set once the request may follow: only writes and flushes after it count.
+    counting: AtomicBool,
+    /// Writes the client polled, and flushes, since `counting` was set.
+    writes: AtomicUsize,
+    flushes: AtomicUsize,
+    /// The client's last stalled poll, woken by `release`.
+    parked: Mutex<Option<Waker>>,
+    /// Signalled whenever a client write or flush stalls on the gate.
+    stalled: tokio::sync::Notify,
+}
+
+impl Default for Faults {
+    fn default() -> Self {
+        Self {
+            break_writes: AtomicBool::new(false),
+            read_error: Mutex::new(None),
+            write_room: AtomicUsize::new(usize::MAX),
+            hold_flush: AtomicBool::new(false),
+            chunk: AtomicUsize::new(usize::MAX),
+            zero_writes: AtomicBool::new(false),
+            counting: AtomicBool::new(false),
+            writes: AtomicUsize::new(0),
+            flushes: AtomicUsize::new(0),
+            parked: Mutex::new(None),
+            stalled: tokio::sync::Notify::new(),
+        }
+    }
+}
+
+/// A stall the peer arms once it has read the hello, before the welcome.
+#[derive(Clone, Copy)]
+enum Gate {
+    Open,
+    /// The client may write this many request bytes and then stalls.
+    Write(usize),
+    /// The client may write the whole request and then stalls in its flush.
+    Flush,
+    /// Every write is ready and passes at most this many bytes, so the client
+    /// never waits and a request takes several writes.
+    Chunks(usize),
+    /// Every write is ready and passes nothing.
+    ZeroWrite,
+}
+
+impl Faults {
+    fn arm(&self, gate: Gate) {
+        match gate {
+            Gate::Open => {}
+            Gate::Write(bytes) => self.write_room.store(bytes, Ordering::SeqCst),
+            Gate::Flush => self.hold_flush.store(true, Ordering::SeqCst),
+            Gate::Chunks(bytes) => self.chunk.store(bytes, Ordering::SeqCst),
+            Gate::ZeroWrite => self.zero_writes.store(true, Ordering::SeqCst),
+        }
+        self.counting.store(true, Ordering::SeqCst);
+    }
+
+    fn writes(&self) -> usize {
+        self.writes.load(Ordering::SeqCst)
+    }
+
+    fn flushes(&self) -> usize {
+        self.flushes.load(Ordering::SeqCst)
+    }
+
+    fn park(&self, cx: &Context<'_>) {
+        *self.parked.lock().unwrap() = Some(cx.waker().clone());
+        self.stalled.notify_one();
+    }
+
+    /// Open the gate and wake the stalled poll.
+    fn release(&self) {
+        self.write_room.store(usize::MAX, Ordering::SeqCst);
+        self.hold_flush.store(false, Ordering::SeqCst);
+        if let Some(waker) = self.parked.lock().unwrap().take() {
+            waker.wake();
+        }
+    }
+}
+
+/// The client's end of an in-process connection.
+struct Wire {
+    inner: DuplexStream,
+    faults: Arc<Faults>,
+}
+
+impl AsyncRead for Wire {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let polled = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if matches!(polled, Poll::Ready(Ok(())))
+            && buf.filled().len() == before
+            && let Some(kind) = *self.faults.read_error.lock().unwrap()
+        {
+            return Poll::Ready(Err(kind.into()));
+        }
+        polled
+    }
+}
+
+impl AsyncWrite for Wire {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        if self.faults.break_writes.load(Ordering::SeqCst) {
+            return Poll::Ready(Err(ErrorKind::BrokenPipe.into()));
+        }
+        if self.faults.counting.load(Ordering::SeqCst) {
+            self.faults.writes.fetch_add(1, Ordering::SeqCst);
+        }
+        if self.faults.zero_writes.load(Ordering::SeqCst) {
+            return Poll::Ready(Ok(0));
+        }
+        let room = self.faults.write_room.load(Ordering::SeqCst);
+        if room == 0 {
+            self.faults.park(cx);
+            return Poll::Pending;
+        }
+        let room = room.min(self.faults.chunk.load(Ordering::SeqCst));
+        let polled = Pin::new(&mut self.inner).poll_write(cx, &buf[..buf.len().min(room)]);
+        if let Poll::Ready(Ok(written)) = polled
+            && self.faults.write_room.load(Ordering::SeqCst) != usize::MAX
+        {
+            self.faults.write_room.fetch_sub(written, Ordering::SeqCst);
+        }
+        polled
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        if self.faults.counting.load(Ordering::SeqCst) {
+            self.faults.flushes.fetch_add(1, Ordering::SeqCst);
+        }
+        if self.faults.hold_flush.load(Ordering::SeqCst) {
+            self.faults.park(cx);
+            return Poll::Pending;
+        }
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+// The reference point of every scripted reading, and the readings themselves.
+const T0: Duration = Duration::from_secs(1_000);
+const LAST_WRITE_START: Duration = Duration::from_secs(595);
+
+/// What each clock shows, in absolute terms; the first reading is the start.
+#[derive(Clone, Copy)]
+struct Reading {
+    mono: Duration,
+    /// Milliseconds of the wall clock, which may step back.
+    wall: i64,
+}
+
+impl Reading {
+    /// `elapsed` after the first write, both clocks agreeing.
+    fn after(elapsed: Duration) -> Self {
+        Self {
+            mono: T0 + elapsed,
+            wall: (T0 + elapsed).as_millis() as i64,
+        }
+    }
+
+    /// `elapsed` on the monotonic clock and `wall` milliseconds on the wall clock.
+    fn clocks(elapsed: Duration, wall: i64) -> Self {
+        Self {
+            mono: T0 + elapsed,
+            wall: T0.as_millis() as i64 + wall,
+        }
+    }
+}
+
+/// Answers `now` from a script, one reading per call, and counts the calls. A
+/// script that runs out fails the test.
+struct FakeClock {
+    base: Instant,
+    script: Mutex<VecDeque<Reading>>,
+    calls: AtomicUsize,
+}
+
+impl FakeClock {
+    fn new(script: impl IntoIterator<Item = Reading>) -> Self {
+        Self {
+            base: Instant::now(),
+            script: Mutex::new(script.into_iter().collect()),
+            calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+/// The two clocks' readings as a stamp.
+fn stamp(base: Instant, reading: Reading) -> Stamp {
+    let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let millis = Duration::from_millis(reading.wall.unsigned_abs());
+    Stamp {
+        mono: base + reading.mono,
+        wall: if reading.wall >= 0 {
+            wall + millis
+        } else {
+            wall - millis
+        },
+    }
+}
+
+impl Clock for FakeClock {
+    fn now(&self) -> Stamp {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let reading = self
+            .script
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("unscripted reading");
+        stamp(self.base, reading)
+    }
+}
+
+/// Shows whatever the test last set, so that time can move while a call is
+/// suspended in the middle of a write. Each reading is counted.
+struct LiveClock {
+    base: Instant,
+    shown: Mutex<Reading>,
+    calls: AtomicUsize,
+}
+
+impl LiveClock {
+    fn new(reading: Reading) -> Self {
+        Self {
+            base: Instant::now(),
+            shown: Mutex::new(reading),
+            calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn set(&self, reading: Reading) {
+        *self.shown.lock().unwrap() = reading;
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+impl Clock for LiveClock {
+    fn now(&self) -> Stamp {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        stamp(self.base, *self.shown.lock().unwrap())
+    }
+}
+
+enum Reply {
+    Drop,
+    Partial,
+    Replay,
+    Applied,
+    Refusal(ErrorCode, Execution),
+    Malformed,
+    /// A reply line longer than any frame, which the reader refuses.
+    Oversized,
+    WrongId,
+    WrongVersion,
+    WrongProject,
+    WrongBinary,
+    DropBeforeWelcome,
+    /// The reply is lost as this read error after the request arrived.
+    ReadError(ErrorKind),
+    /// The client's writes fail once the welcome is sent.
+    BreakWrites,
+    /// The welcome is sent and nothing more is read.
+    Stall,
+    /// The welcome is sent and no request may follow it.
+    NoRequest,
+    /// The welcome is sent, and every byte the client sends until it closes the
+    /// connection is returned, complete frame or not.
+    Collect,
+}
+
+const NOT_PERMITTED: Reply = Reply::Refusal(ErrorCode::NotPermitted, Execution::NotExecuted);
+
+fn peer(reply: Reply) -> (Wire, tokio::task::JoinHandle<Option<Vec<u8>>>) {
+    peer_with(reply, Gate::Open)
+}
+
+fn peer_with(reply: Reply, gate: Gate) -> (Wire, tokio::task::JoinHandle<Option<Vec<u8>>>) {
+    let (client, server) = tokio::io::duplex(4096);
+    let faults = Arc::new(Faults::default());
+    let wire = Wire {
+        inner: client,
+        faults: faults.clone(),
+    };
+    let task = tokio::spawn(async move {
+        let (reader, mut writer) = tokio::io::split(server);
+        let mut io = FrameReader::new(BufReader::new(reader));
+        let HelloFrame { hello } = io
+            .read(handshake::MAX_HANDSHAKE_BYTES)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(hello.protocol, PROTOCOL);
+        assert_eq!(hello.binary.as_str(), orch_proto::BINARY_VERSION);
+        assert_eq!(
+            hello.session_identity().unwrap().caller.kind,
+            CallerKind::Cli
+        );
+        if matches!(reply, Reply::DropBeforeWelcome) {
+            return None;
+        }
+        if matches!(reply, Reply::BreakWrites) {
+            faults.break_writes.store(true, Ordering::SeqCst);
+        }
+        // The client has sent its hello and sends nothing more before the welcome.
+        faults.arm(gate);
+
+        let project_id = if matches!(reply, Reply::WrongProject) {
+            handshake::ProjectId {
+                ino: hello.project_id.ino ^ 1,
+                ..hello.project_id
+            }
+        } else {
+            hello.project_id
+        };
+        let welcome = Welcome {
+            protocol: if matches!(reply, Reply::WrongVersion) {
+                orch_proto::LOCAL_PROTOCOL
+            } else {
+                PROTOCOL
+            },
+            binary: BoundedString::new(if matches!(reply, Reply::WrongBinary) {
+                "0.0.0-fixture-skew"
+            } else {
+                orch_proto::BINARY_VERSION
+            })
+            .unwrap(),
+            project_id,
+            project_root: hello.project_root,
+            instance: Id::new("test-instance").unwrap(),
+            pid: 1,
+            compatible: true,
+            stop_state: None,
+        };
+        ndjson::write_frame(
+            &mut writer,
+            &HandshakeReply::welcome(welcome),
+            handshake::MAX_HANDSHAKE_BYTES,
+        )
+        .await
+        .unwrap();
+
+        match reply {
+            Reply::BreakWrites => return None,
+            Reply::Stall => std::future::pending().await,
+            Reply::Collect => {
+                let mut reader = io.into_inner();
+                let mut received = Vec::new();
+                let mut chunk = [0; 1024];
+                loop {
+                    let read = reader.read(&mut chunk).await.unwrap();
+                    received.extend_from_slice(&chunk[..read]);
+                    // End of stream, or a complete frame: either way nothing more
+                    // is read, and the client sees the connection close.
+                    if read == 0 || received.ends_with(b"\n") {
+                        return Some(received);
+                    }
+                }
+            }
+            _ => {}
+        }
+        let bytes = io.read_line(MAX_FRAME_BYTES).await.unwrap();
+        if matches!(
+            reply,
+            Reply::WrongVersion | Reply::WrongProject | Reply::WrongBinary | Reply::NoRequest
+        ) {
+            assert!(bytes.is_none(), "sent a request that must not be sent");
+            return None;
+        }
+        let bytes = bytes.unwrap();
+        let request = RequestFrame3::decode(&bytes).unwrap();
+        match reply {
+            Reply::Drop => {}
+            Reply::Partial => writer.write_all(b"{\"id\":").await.unwrap(),
+            Reply::Replay | Reply::Applied => {
+                let body = serde_json::value::to_raw_value(&"original result").unwrap();
+                let frame = if matches!(reply, Reply::Replay) {
+                    OkFrame3::replay(request.id, body, 42)
+                } else {
+                    OkFrame3::applied(request.id, body, 42)
+                };
+                ndjson::write_frame(&mut writer, &frame, MAX_FRAME_BYTES)
+                    .await
+                    .unwrap();
+            }
+            Reply::ReadError(kind) => *faults.read_error.lock().unwrap() = Some(kind),
+            Reply::Refusal(..) | Reply::WrongId => {
+                let (id, code, execution) = match reply {
+                    Reply::Refusal(code, execution) => (request.id, code, execution),
+                    _ => (
+                        orch_proto::frame::RequestId(std::num::NonZeroU64::new(9).unwrap()),
+                        ErrorCode::NotPermitted,
+                        Execution::NotExecuted,
+                    ),
+                };
+                let frame = ErrFrame3 {
+                    id,
+                    err: ErrorBody::new(code, "fixture refusal", execution),
+                };
+                ndjson::write_frame(&mut writer, &frame, MAX_FRAME_BYTES)
+                    .await
+                    .unwrap();
+            }
+            Reply::Malformed => writer.write_all(b"{}\n").await.unwrap(),
+            Reply::Oversized => {
+                // The client stops reading at the limit, so this write may fail.
+                let _ = writer.write_all(&vec![b'x'; MAX_FRAME_BYTES + 2]).await;
+            }
+            Reply::WrongVersion
+            | Reply::WrongProject
+            | Reply::WrongBinary
+            | Reply::DropBeforeWelcome
+            | Reply::BreakWrites
+            | Reply::Stall
+            | Reply::NoRequest
+            | Reply::Collect => unreachable!(),
+        }
+        Some(bytes)
+    });
+    (wire, task)
+}
+
+fn keyed_request() -> RequestFrame3 {
+    RequestFrame3::parse(
+        r#"{"id":1,"req":{"op":"task.delete","args":{"id":"tsk_fixture","expected_revision":4}}}"#,
+    )
+    .unwrap()
+}
+
+fn assert_unknown(error: ClientError) {
+    assert!(
+        matches!(
+            error,
+            ClientError::Connection(crate::NoDaemon::NoDaemon {
+                detail: NoDaemonDetail::RequestOutcomeUnknown,
+                ..
+            })
+        ),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn resends_exact_frame_once_and_returns_the_replay() {
+    let harness = Harness::new();
+    let mut previous_key = None;
+    for reply in [Reply::Drop, Reply::Partial] {
+        let frame = keyed_request();
+        let (first, sent) = peer(reply);
+        let (second, resent) = peer(Reply::Replay);
+
+        let replay = harness
+            .invoke(frame.clone(), &mut VecDeque::from([first, second]))
+            .await
+            .unwrap();
+        let sent = sent.await.unwrap().unwrap();
+        assert_eq!(sent, resent.await.unwrap().unwrap());
+        let actual = RequestFrame3::decode(&sent).unwrap();
+        let key = actual.effective_key().unwrap();
+        assert_ne!(Some(key), previous_key.as_ref());
+        assert_eq!(
+            (actual.id, actual.req, actual.expected_revision),
+            (frame.id, frame.req, frame.expected_revision)
+        );
+        assert_eq!(
+            (replay.replayed, replay.result_truncated, replay.commit_seq),
+            (true, false, 42)
+        );
+        assert_eq!(replay.ok.get(), "\"original result\"");
+        previous_key = actual.key;
+    }
+}
+
+#[tokio::test]
+async fn eligible_mutation_sends_a_key_and_accepts_first_success() {
+    let harness = Harness::new();
+    let frame = RequestFrame3::parse(
+        r#"{"id":1,"req":{"op":"context.set","args":{"key":"fixture","value":"value"}}}"#,
+    )
+    .unwrap();
+    let (stream, sent) = peer(Reply::Applied);
+    let outcome = harness
+        .invoke(frame, &mut VecDeque::from([stream]))
+        .await
+        .unwrap();
+    assert!(!outcome.replayed);
+    let sent = sent.await.unwrap().unwrap();
+    assert!(
+        RequestFrame3::decode(&sent)
+            .unwrap()
+            .effective_key()
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn second_drop_keeps_outcome_unknown_and_stops() {
+    let harness = Harness::new();
+    let (first, sent) = peer(Reply::Drop);
+    let (second, resent) = peer(Reply::Drop);
+    let mut frame = keyed_request();
+    let key = RequestKey::new("fixture-override-key").unwrap();
+    frame.key = Some(key.clone());
+    let error = harness
+        .invoke(frame, &mut VecDeque::from([first, second]))
+        .await
+        .unwrap_err();
+    assert_unknown(error);
+    let sent = sent.await.unwrap().unwrap();
+    assert_eq!(sent, resent.await.unwrap().unwrap());
+    assert_eq!(RequestFrame3::decode(&sent).unwrap().key, Some(key));
+}
+
+#[tokio::test]
+async fn definitive_refusal_is_returned_without_resend() {
+    let harness = Harness::new();
+    let (stream, sent) = peer(NOT_PERMITTED);
+    let error = harness
+        .invoke(keyed_request(), &mut VecDeque::from([stream]))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ClientError::Remote(err) if err.code == ErrorCode::NotPermitted));
+    assert!(sent.await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn reads_controls_and_excluded_writes_are_not_keyed_or_resent() {
+    let harness = Harness::new();
+    for req in [
+        r#"{"op":"task.get","args":{"id":"tsk_fixture"}}"#,
+        r#"{"op":"dispatch.tick","args":{}}"#,
+        r#"{"op":"agent.stop","args":{"id":"agt_fixture"}}"#,
+        r#"{"op":"maintenance.expire_context","args":{}}"#,
+    ] {
+        let frame = RequestFrame3::parse(&format!(r#"{{"id":1,"req":{req}}}"#)).unwrap();
+        for key in [None, Some(RequestKey::new("fixture-override-key").unwrap())] {
+            let (stream, sent) = peer(Reply::Drop);
+            let mut frame = frame.clone();
+            frame.key = key;
+            let error = harness
+                .invoke(frame, &mut VecDeque::from([stream]))
+                .await
+                .unwrap_err();
+            assert_unknown(error);
+            let bytes = sent.await.unwrap().unwrap();
+            assert!(
+                RequestFrame3::decode(&bytes).unwrap().key.is_none(),
+                "{req}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn invalid_terminal_replies_do_not_trigger_resend() {
+    let harness = Harness::new();
+    for reply in [Reply::Malformed, Reply::Oversized, Reply::WrongId] {
+        let (stream, sent) = peer(reply);
+        let error = harness
+            .invoke(keyed_request(), &mut VecDeque::from([stream]))
+            .await
+            .unwrap_err();
+        assert_unknown(error);
+        assert!(sent.await.unwrap().is_some());
+    }
+}
+
+#[tokio::test]
+async fn failure_before_request_send_does_not_trigger_resend() {
+    let harness = Harness::new();
+    let (stream, sent) = peer(Reply::DropBeforeWelcome);
+    let error = harness
+        .invoke(keyed_request(), &mut VecDeque::from([stream]))
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        ClientError::Connection(crate::NoDaemon::Busy { .. })
+    ));
+    assert!(sent.await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn reconnect_checks_project_and_version_before_resend() {
+    let harness = Harness::new();
+    for reply in [Reply::WrongProject, Reply::WrongVersion, Reply::WrongBinary] {
+        let (first, sent) = peer(Reply::Drop);
+        let (second, refused) = peer(reply);
+        let error = harness
+            .invoke(keyed_request(), &mut VecDeque::from([first, second]))
+            .await
+            .unwrap_err();
+        assert_unknown(error);
+        assert!(sent.await.unwrap().is_some());
+        assert!(refused.await.unwrap().is_none());
+    }
+}
+
+// -- the second attempt cannot settle the first ------------------------------
+
+#[tokio::test]
+async fn a_refusal_of_the_resend_leaves_the_outcome_unknown() {
+    // The first reply is lost, and the first attempt may have committed. A caller
+    // revoked in between is refused before the key is looked up (R134), so the
+    // matching refusal says nothing about the first attempt.
+    let harness = Harness::new();
+    for (code, execution) in [
+        (ErrorCode::NotPermitted, Execution::NotExecuted),
+        (ErrorCode::Conflict, Execution::NotExecuted),
+        (ErrorCode::StaleRevision, Execution::NotExecuted),
+        (ErrorCode::General, Execution::Unknown),
+    ] {
+        let frame = keyed_request();
+        let (first, sent) = peer(Reply::Drop);
+        let (second, resent) = peer(Reply::Refusal(code, execution));
+        // A third dial would panic: the queue holds exactly two connections.
+        let error = harness
+            .invoke(frame, &mut VecDeque::from([first, second]))
+            .await
+            .unwrap_err();
+        assert_unknown(error);
+        let sent = sent.await.unwrap().unwrap();
+        assert_eq!(sent, resent.await.unwrap().unwrap(), "{code:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_refusal_of_the_first_attempt_is_unchanged_and_not_resent() {
+    let harness = Harness::new();
+    for code in [ErrorCode::NotPermitted, ErrorCode::StaleRevision] {
+        let (stream, sent) = peer(Reply::Refusal(code, Execution::NotExecuted));
+        let error = harness
+            .invoke(keyed_request(), &mut VecDeque::from([stream]))
+            .await
+            .unwrap_err();
+        assert!(matches!(&error, ClientError::Remote(err) if err.code == code));
+        assert!(sent.await.unwrap().is_some());
+    }
+}
+
+// -- request write and read boundaries (all after a valid welcome) -----------
+
+#[tokio::test]
+async fn a_failed_request_write_is_not_resent() {
+    let harness = Harness::new();
+    let (stream, sent) = peer(Reply::BreakWrites);
+    let error = harness
+        .invoke(keyed_request(), &mut VecDeque::from([stream]))
+        .await
+        .unwrap_err();
+    assert_unknown(error);
+    assert!(sent.await.unwrap().is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stalled_partial_request_write_is_not_resent() {
+    // The request is larger than the connection's buffer and nobody reads it, so
+    // only the first part is accepted before the write timeout.
+    let harness = Harness::new();
+    let value = "x".repeat(16 * 1024);
+    let frame = RequestFrame3::parse(&format!(
+        r#"{{"id":1,"req":{{"op":"context.set","args":{{"key":"fixture","value":"{value}"}}}}}}"#
+    ))
+    .unwrap();
+    let (stream, stalled) = peer(Reply::Stall);
+    let started = tokio::time::Instant::now();
+    let error = harness
+        .invoke(frame, &mut VecDeque::from([stream]))
+        .await
+        .unwrap_err();
+    assert_unknown(error);
+    // Paused time moves only when a timer fires: this was the write timeout.
+    assert_eq!(started.elapsed(), WRITE_TIMEOUT);
+    stalled.abort();
+}
+
+#[tokio::test]
+async fn a_reset_or_abort_after_the_request_is_resent_once() {
+    let harness = Harness::new();
+    for kind in [ErrorKind::ConnectionReset, ErrorKind::ConnectionAborted] {
+        let (first, sent) = peer(Reply::ReadError(kind));
+        let (second, resent) = peer(Reply::Replay);
+        let replay = harness
+            .invoke(keyed_request(), &mut VecDeque::from([first, second]))
+            .await
+            .unwrap();
+        assert!(replay.replayed, "{kind:?}");
+        assert_eq!(sent.await.unwrap(), resent.await.unwrap(), "{kind:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_reset_or_abort_of_the_resend_is_unknown_without_a_third_attempt() {
+    let harness = Harness::new();
+    for kind in [ErrorKind::ConnectionReset, ErrorKind::ConnectionAborted] {
+        let (first, sent) = peer(Reply::ReadError(kind));
+        let (second, resent) = peer(Reply::ReadError(kind));
+        let error = harness
+            .invoke(keyed_request(), &mut VecDeque::from([first, second]))
+            .await
+            .unwrap_err();
+        assert_unknown(error);
+        assert_eq!(sent.await.unwrap(), resent.await.unwrap(), "{kind:?}");
+    }
+}
+
+#[tokio::test]
+async fn other_read_errors_are_not_resent() {
+    let harness = Harness::new();
+    for kind in [ErrorKind::BrokenPipe, ErrorKind::TimedOut, ErrorKind::Other] {
+        let (stream, sent) = peer(Reply::ReadError(kind));
+        let error = harness
+            .invoke(keyed_request(), &mut VecDeque::from([stream]))
+            .await
+            .unwrap_err();
+        assert_unknown(error);
+        assert!(sent.await.unwrap().is_some(), "{kind:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_failed_second_dial_is_unknown_and_sends_nothing_more() {
+    let harness = Harness::new();
+    let (first, sent) = peer(Reply::Drop);
+    let mut first = Some(first);
+    let mut dials = 0;
+    let error = invoke_with_transport(
+        &harness.project,
+        &harness.caller,
+        SessionMode::Normal,
+        keyed_request(),
+        async || {
+            dials += 1;
+            first.take().ok_or_else(|| {
+                ClientError::from(harness.project.failure(NoDaemonDetail::PermissionDenied))
+            })
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_unknown(error);
+    assert_eq!(dials, 2);
+    assert!(sent.await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn binary_skew_on_the_first_dial_is_the_skew_and_nothing_is_sent() {
+    let harness = Harness::new();
+    let (stream, refused) = peer(Reply::WrongBinary);
+    let error = harness
+        .invoke(keyed_request(), &mut VecDeque::from([stream]))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            ClientError::Connection(crate::NoDaemon::VersionSkew { .. })
+        ),
+        "{error:?}"
+    );
+    assert!(refused.await.unwrap().is_none());
+}
+
+// -- the resend budget (R47) -------------------------------------------------
+
+#[test]
+fn the_budget_is_a_fraction_of_the_key_lifetime_with_the_longest_write_inside() {
+    // R47 keeps a key for one hour; the client cannot read that figure.
+    assert!(RESEND_BUDGET * 6 <= Duration::from_secs(3_600));
+    assert_eq!(RESEND_BUDGET - WRITE_TIMEOUT, LAST_WRITE_START);
+}
+
+#[tokio::test]
+async fn a_resend_that_fits_the_budget_is_taken_and_a_replay_needs_no_third_reading() {
+    // Both checks sit exactly on the boundary: the last write may start when its
+    // whole timeout still ends inside the budget.
+    let harness = Harness::new();
+    let clock = FakeClock::new([
+        Reading::after(Duration::ZERO),
+        Reading::after(LAST_WRITE_START),
+        Reading::after(LAST_WRITE_START),
+        Reading::after(LAST_WRITE_START),
+    ]);
+    let (first, sent) = peer(Reply::Drop);
+    let (second, resent) = peer(Reply::Replay);
+    let replay = harness
+        .invoke_clocked(
+            keyed_request(),
+            &mut VecDeque::from([first, second]),
+            &clock,
+        )
+        .await
+        .unwrap();
+    assert!(replay.replayed);
+    assert_eq!(sent.await.unwrap(), resent.await.unwrap());
+    // The loss, the write and the flush of the resend, after the start.
+    assert_eq!(clock.calls(), 4);
+}
+
+#[tokio::test]
+async fn a_loss_after_the_budget_is_not_resent() {
+    let harness = Harness::new();
+    let late = LAST_WRITE_START + Duration::from_nanos(1);
+    let clock = FakeClock::new([Reading::after(Duration::ZERO), Reading::after(late)]);
+    let (first, sent) = peer(Reply::Drop);
+    // Exactly one dial: a second one panics.
+    let error = harness
+        .invoke_clocked(keyed_request(), &mut VecDeque::from([first]), &clock)
+        .await
+        .unwrap_err();
+    assert_unknown(error);
+    assert!(sent.await.unwrap().is_some());
+    assert_eq!(clock.calls(), 2);
+}
+
+#[tokio::test]
+async fn a_reconnect_that_outlasts_the_budget_writes_nothing() {
+    // The loss was early, but dialing and the handshake took until the write
+    // could no longer end inside the budget.
+    let harness = Harness::new();
+    let late = LAST_WRITE_START + Duration::from_nanos(1);
+    let clock = FakeClock::new([
+        Reading::after(Duration::ZERO),
+        Reading::after(Duration::from_secs(1)),
+        Reading::after(late),
+    ]);
+    let (first, sent) = peer(Reply::Drop);
+    let (second, refused) = peer(Reply::NoRequest);
+    let error = harness
+        .invoke_clocked(
+            keyed_request(),
+            &mut VecDeque::from([first, second]),
+            &clock,
+        )
+        .await
+        .unwrap_err();
+    assert_unknown(error);
+    assert!(sent.await.unwrap().is_some());
+    assert!(refused.await.unwrap().is_none());
+    assert_eq!(clock.calls(), 3);
+}
+
+#[tokio::test]
+async fn a_fresh_application_of_the_resend_counts_only_inside_the_budget() {
+    // The reply to the resend says "applied", not "replayed". The client returns
+    // it only if it arrives while the budget still allows. A later arrival says
+    // nothing about when the daemon looked the key up, so it is unknown.
+    let harness = Harness::new();
+    for (arrival, trusted) in [
+        (RESEND_BUDGET, true),
+        (RESEND_BUDGET + Duration::from_nanos(1), false),
+    ] {
+        let clock = FakeClock::new([
+            Reading::after(Duration::ZERO),
+            Reading::after(Duration::from_secs(1)),
+            Reading::after(Duration::from_secs(1)),
+            Reading::after(Duration::from_secs(1)),
+            Reading::after(arrival),
+        ]);
+        let (first, sent) = peer(Reply::Drop);
+        let (second, resent) = peer(Reply::Applied);
+        let outcome = harness
+            .invoke_clocked(
+                keyed_request(),
+                &mut VecDeque::from([first, second]),
+                &clock,
+            )
+            .await;
+        match (outcome, trusted) {
+            (Ok(applied), true) => assert!(!applied.replayed),
+            (Err(error), false) => assert_unknown(error),
+            (other, _) => panic!("{arrival:?}: {other:?}"),
+        }
+        assert_eq!(sent.await.unwrap(), resent.await.unwrap());
+        assert_eq!(clock.calls(), 5);
+    }
+}
+
+#[tokio::test]
+async fn a_stored_replay_is_returned_whatever_the_time() {
+    // A replay is returned as it is: no reading follows the send.
+    let harness = Harness::new();
+    let clock = FakeClock::new([
+        Reading::after(Duration::ZERO),
+        Reading::after(Duration::from_secs(1)),
+        Reading::after(Duration::from_secs(1)),
+        Reading::after(Duration::from_secs(1)),
+    ]);
+    let (first, _sent) = peer(Reply::Drop);
+    let (second, _resent) = peer(Reply::Replay);
+    let replay = harness
+        .invoke_clocked(
+            keyed_request(),
+            &mut VecDeque::from([first, second]),
+            &clock,
+        )
+        .await
+        .unwrap();
+    assert!(replay.replayed);
+    assert_eq!(clock.calls(), 4);
+}
+
+#[tokio::test]
+async fn a_first_reply_is_accepted_however_late_it_comes() {
+    // Only a resend is bounded; the answer to the first attempt is its own.
+    let harness = Harness::new();
+    let clock = FakeClock::new([Reading::after(Duration::ZERO)]);
+    let (stream, _sent) = peer(Reply::Applied);
+    let outcome = harness
+        .invoke_clocked(keyed_request(), &mut VecDeque::from([stream]), &clock)
+        .await
+        .unwrap();
+    assert!(!outcome.replayed);
+    assert_eq!(clock.calls(), 1);
+}
+
+#[tokio::test]
+async fn suspend_and_clock_steps_use_the_larger_elapsed_reading() {
+    // The wall clock is the daemon's and counts suspended time; the monotonic one
+    // does not. A wall clock that lags the monotonic one is not trusted.
+    let harness = Harness::new();
+    let seconds = Duration::from_secs;
+    let hour = 3_600_000;
+    // (case, monotonic elapsed, wall milliseconds elapsed, resent)
+    let cases = [
+        ("suspend or a forward step", seconds(2), hour, false),
+        ("wall stepped back", seconds(2), -hour, false),
+        ("only monotonic moved", seconds(3_600), 2_000, false),
+        ("wall lags past the tolerance", seconds(10), 7_999, false),
+        (
+            "wall lags by exactly the tolerance",
+            seconds(10),
+            8_000,
+            true,
+        ),
+        ("wall ahead within the budget", seconds(10), 12_000, true),
+    ];
+    for (name, mono, wall, resent) in cases {
+        let loss = Reading::clocks(mono, wall);
+        let (first, _sent) = peer(Reply::Drop);
+        let (outcome, calls) = if resent {
+            let (second, _resent) = peer(Reply::Replay);
+            let clock = FakeClock::new([Reading::after(Duration::ZERO), loss, loss, loss]);
+            let outcome = harness
+                .invoke_clocked(
+                    keyed_request(),
+                    &mut VecDeque::from([first, second]),
+                    &clock,
+                )
+                .await;
+            (outcome, clock.calls())
+        } else {
+            let clock = FakeClock::new([Reading::after(Duration::ZERO), loss]);
+            let outcome = harness
+                .invoke_clocked(keyed_request(), &mut VecDeque::from([first]), &clock)
+                .await;
+            (outcome, clock.calls())
+        };
+        match (outcome, resent) {
+            (Ok(replay), true) => assert!(replay.replayed, "{name}"),
+            (Err(error), false) => assert_unknown(error),
+            (other, _) => panic!("{name}: {other:?}"),
+        }
+        assert_eq!(calls, if resent { 4 } else { 2 }, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn a_forward_wall_step_counts_even_when_the_monotonic_clock_is_early() {
+    // Elapsed time is the larger reading: here the wall clock alone puts the loss
+    // past the last moment a write may start, so nothing is dialed.
+    let harness = Harness::new();
+    let wall = (LAST_WRITE_START + Duration::from_millis(1)).as_millis() as i64;
+    let clock = FakeClock::new([
+        Reading::after(Duration::ZERO),
+        Reading::clocks(Duration::from_secs(1), wall),
+    ]);
+    let (first, sent) = peer(Reply::Drop);
+    let error = harness
+        .invoke_clocked(keyed_request(), &mut VecDeque::from([first]), &clock)
+        .await
+        .unwrap_err();
+    assert_unknown(error);
+    assert!(sent.await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn a_monotonic_clock_that_runs_backwards_fails_closed() {
+    let harness = Harness::new();
+    let back = Reading {
+        mono: T0 - Duration::from_secs(1),
+        ..Reading::after(Duration::ZERO)
+    };
+    let clock = FakeClock::new([Reading::after(Duration::ZERO), back]);
+    let (first, sent) = peer(Reply::Drop);
+    let error = harness
+        .invoke_clocked(keyed_request(), &mut VecDeque::from([first]), &clock)
+        .await
+        .unwrap_err();
+    assert_unknown(error);
+    assert!(sent.await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn operations_that_are_never_resent_never_read_the_clock() {
+    let harness = Harness::new();
+    let clock = FakeClock::new([]);
+    let frame =
+        RequestFrame3::parse(r#"{"id":1,"req":{"op":"task.get","args":{"id":"tsk_fixture"}}}"#)
+            .unwrap();
+    let (stream, _sent) = peer(Reply::Drop);
+    let error = harness
+        .invoke_clocked(frame, &mut VecDeque::from([stream]), &clock)
+        .await
+        .unwrap_err();
+    assert_unknown(error);
+    assert_eq!(clock.calls(), 0);
+}
+
+#[test]
+fn the_system_clock_moves_forward_and_its_clocks_agree() {
+    let (a, b) = (SystemClock.now(), SystemClock.now());
+    assert!(b.mono >= a.mono && b.wall >= a.wall);
+    let mono = b.mono.duration_since(a.mono);
+    assert!(
+        signed_since(b.wall, a.wall) + (CLOCK_TOLERANCE.as_nanos() as i128)
+            >= mono.as_nanos() as i128
+    );
+}
+
+// -- a resend write that is pending while time passes ------------------------
+
+/// How many request bytes pass before the scripted stall.
+const PREFIX: usize = 100;
+
+/// A request with a key of its own and the exact bytes that every attempt must
+/// send for it. It is small enough for the connection to take whatever is left
+/// in one poll, so once the gate opens only the checks stand between the prefix
+/// and a complete frame.
+fn fixture_request() -> (RequestFrame3, Vec<u8>) {
+    let value = "x".repeat(1024);
+    let mut frame = RequestFrame3::parse(&format!(
+        r#"{{"id":1,"req":{{"op":"context.set","args":{{"key":"fixture","value":"{value}"}}}}}}"#
+    ))
+    .unwrap();
+    frame.key = Some(RequestKey::new("fixture-pending-key").unwrap());
+    let bytes = ndjson::encode(&frame, MAX_FRAME_BYTES).unwrap();
+    assert!(bytes.len() > PREFIX * 4 && bytes.len() < 4096 && bytes.ends_with(b"\n"));
+    (frame, bytes)
+}
+
+/// What a resend with a stalled write did.
+struct Resend {
+    outcome: Result<OkFrame3, ClientError>,
+    /// Tokio time that passed during the whole call.
+    elapsed: Duration,
+    /// Everything the first and the second connection received.
+    first: Vec<u8>,
+    second: Vec<u8>,
+}
+
+/// The first connection reads the request and loses its reply. The second takes
+/// `reply` and stalls at `gate`. Once that write is pending, `then` changes the
+/// clock, the gate opens, and tokio time moves by `advance`. The stalled poll is
+/// woken in the same step, so readiness and the time that passed arrive together.
+async fn resend_with_a_stalled_write(
+    reply: Reply,
+    gate: Gate,
+    clock: &LiveClock,
+    then: impl FnOnce(&LiveClock),
+    advance: Duration,
+) -> Resend {
+    let harness = Harness::new();
+    let (frame, _) = fixture_request();
+    let (first, first_got) = peer(Reply::Drop);
+    let (second, second_got) = peer_with(reply, gate);
+    let faults = second.faults.clone();
+    let mut connections = VecDeque::from([first, second]);
+    let started = tokio::time::Instant::now();
+    let (outcome, ()) = tokio::join!(
+        harness.invoke_clocked(frame, &mut connections, clock),
+        async {
+            faults.stalled.notified().await;
+            then(clock);
+            faults.release();
+            if !advance.is_zero() {
+                tokio::time::advance(advance).await;
+            }
+        }
+    );
+    let elapsed = started.elapsed();
+    Resend {
+        outcome,
+        elapsed,
+        first: first_got.await.unwrap().unwrap(),
+        second: second_got.await.unwrap().unwrap(),
+    }
+}
+
+/// A frame as the peer's line reader returns it, without its newline.
+fn line(frame: &[u8]) -> &[u8] {
+    frame.strip_suffix(b"\n").unwrap()
+}
+
+/// Byte equality that reports where two frames differ, not the frames.
+#[track_caller]
+fn assert_same_bytes(actual: &[u8], expected: &[u8]) {
+    let at = actual.iter().zip(expected).position(|(a, b)| a != b);
+    assert!(
+        actual == expected,
+        "lengths {} and {}, first difference at {at:?}",
+        actual.len(),
+        expected.len()
+    );
+}
+
+/// The part of the resend that reached the peer is only a prefix of the frame.
+fn assert_only_a_prefix(received: &[u8], expected: &[u8]) {
+    assert_eq!(received.len(), PREFIX, "only what passed before the stall");
+    assert!(!received.ends_with(b"\n"));
+    assert_same_bytes(received, &expected[..PREFIX]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pending_resend_write_that_turns_ready_late_never_completes_the_frame() {
+    // The second write has sent a prefix and waits for room. While it waits the
+    // clocks move past the cutoff and the write becomes ready in the same step;
+    // tokio's own timer, which stopped or has not reached its deadline, allows it.
+    // The check runs first, so the rest of the frame is never written.
+    let (_, expected) = fixture_request();
+    let cutoff = LAST_WRITE_START.as_millis() as i64;
+    let back = Reading {
+        mono: T0 - Duration::from_secs(1),
+        ..Reading::after(Duration::ZERO)
+    };
+    let cases = [
+        (
+            "wall clock past the cutoff",
+            Reading::clocks(Duration::from_secs(1), cutoff + 1),
+        ),
+        (
+            "suspend: monotonic early, wall an hour on",
+            Reading::clocks(Duration::from_secs(1), 3_600_000),
+        ),
+        (
+            "monotonic clock past the cutoff",
+            Reading::after(LAST_WRITE_START + Duration::from_nanos(1)),
+        ),
+        (
+            "wall stepped back beyond the tolerance",
+            Reading::clocks(Duration::from_secs(10), -3_600_000),
+        ),
+        ("monotonic clock ran backwards", back),
+    ];
+    for (name, later) in cases {
+        let clock = LiveClock::new(Reading::after(Duration::ZERO));
+        let resend = resend_with_a_stalled_write(
+            Reply::Collect,
+            Gate::Write(PREFIX),
+            &clock,
+            |clock| clock.set(later),
+            Duration::ZERO,
+        )
+        .await;
+        assert_unknown(resend.outcome.unwrap_err());
+        assert_only_a_prefix(&resend.second, &expected);
+        assert_eq!(resend.second.len(), PREFIX, "{name}");
+        assert_same_bytes(&resend.first, line(&expected));
+        // Tokio time never moved: its write timeout was nowhere near.
+        assert!(resend.elapsed < WRITE_TIMEOUT, "{name}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pending_resend_write_may_finish_exactly_on_the_cutoff_and_not_after() {
+    let (_, expected) = fixture_request();
+    for (late, finished) in [(Duration::ZERO, true), (Duration::from_nanos(1), false)] {
+        let clock = LiveClock::new(Reading::after(Duration::ZERO));
+        let reply = if finished {
+            Reply::Replay
+        } else {
+            Reply::Collect
+        };
+        let resend = resend_with_a_stalled_write(
+            reply,
+            Gate::Write(PREFIX),
+            &clock,
+            |clock| clock.set(Reading::after(LAST_WRITE_START + late)),
+            Duration::ZERO,
+        )
+        .await;
+        assert_same_bytes(&resend.first, line(&expected));
+        if finished {
+            assert!(resend.outcome.unwrap().replayed);
+            assert_same_bytes(&resend.second, line(&expected));
+        } else {
+            assert_unknown(resend.outcome.unwrap_err());
+            assert_only_a_prefix(&resend.second, &expected);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn early_partial_progress_that_finishes_sends_the_same_bytes() {
+    // The stall ends with the budget intact: the rest of the frame follows the
+    // prefix and the peer reads exactly the bytes of the first attempt.
+    let (_, expected) = fixture_request();
+    for room in [1, PREFIX, expected.len() - 1] {
+        let gate = Gate::Write(room);
+        let clock = LiveClock::new(Reading::after(Duration::ZERO));
+        let resend = resend_with_a_stalled_write(
+            Reply::Replay,
+            gate,
+            &clock,
+            |clock| clock.set(Reading::after(Duration::from_secs(1))),
+            Duration::ZERO,
+        )
+        .await;
+        assert!(resend.outcome.unwrap().replayed);
+        assert_same_bytes(&resend.first, line(&expected));
+        assert_same_bytes(&resend.second, line(&expected));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_write_deadline_and_readiness_together_stop_a_resend() {
+    // The write timeout ends at the very step in which the write becomes ready.
+    // Ready I/O must not win: tokio's own timeout would poll the write first.
+    let (_, expected) = fixture_request();
+    let clock = LiveClock::new(Reading::after(Duration::ZERO));
+    let resend = resend_with_a_stalled_write(
+        Reply::Collect,
+        Gate::Write(PREFIX),
+        &clock,
+        |_| {},
+        WRITE_TIMEOUT,
+    )
+    .await;
+    assert_unknown(resend.outcome.unwrap_err());
+    assert_only_a_prefix(&resend.second, &expected);
+    assert_eq!(resend.elapsed, WRITE_TIMEOUT);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_write_deadline_and_readiness_together_stop_a_first_write_too() {
+    let harness = Harness::new();
+    let (frame, expected) = fixture_request();
+    let (stream, got) = peer_with(Reply::Collect, Gate::Write(PREFIX));
+    let faults = stream.faults.clone();
+    let clock = LiveClock::new(Reading::after(Duration::ZERO));
+    // A second dial would panic: the first write is not resent.
+    let mut connections = VecDeque::from([stream]);
+    let (outcome, ()) = tokio::join!(
+        harness.invoke_clocked(frame, &mut connections, &clock),
+        async {
+            faults.stalled.notified().await;
+            faults.release();
+            tokio::time::advance(WRITE_TIMEOUT).await;
+        }
+    );
+    assert_unknown(outcome.unwrap_err());
+    assert_only_a_prefix(&got.await.unwrap().unwrap(), &expected);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_flush_of_a_resend_is_checked_like_the_write() {
+    // A flush that has to wait is a poll like any other. The frame has already
+    // been handed over by then, so the outcome is unknown rather than lost.
+    let (_, expected) = fixture_request();
+    for (late, finished) in [(false, true), (true, false)] {
+        let clock = LiveClock::new(Reading::after(Duration::ZERO));
+        let resend = resend_with_a_stalled_write(
+            Reply::Replay,
+            Gate::Flush,
+            &clock,
+            |clock| {
+                if late {
+                    clock.set(Reading::after(LAST_WRITE_START + Duration::from_nanos(1)));
+                }
+            },
+            Duration::ZERO,
+        )
+        .await;
+        assert_same_bytes(&resend.second, line(&expected));
+        match (resend.outcome, finished) {
+            (Ok(replay), true) => assert!(replay.replayed),
+            (Err(error), false) => assert_unknown(error),
+            (other, _) => panic!("{late}: {other:?}"),
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_first_write_is_not_cut_by_the_resend_budget() {
+    // Only a resend is bounded: the key is new when the first frame arrives,
+    // however long that write took.
+    let harness = Harness::new();
+    let (frame, expected) = fixture_request();
+    let (stream, got) = peer_with(Reply::Applied, Gate::Write(PREFIX));
+    let faults = stream.faults.clone();
+    let clock = LiveClock::new(Reading::after(Duration::ZERO));
+    let mut connections = VecDeque::from([stream]);
+    let (outcome, ()) = tokio::join!(
+        harness.invoke_clocked(frame, &mut connections, &clock),
+        async {
+            faults.stalled.notified().await;
+            clock.set(Reading::after(RESEND_BUDGET * 2));
+            faults.release();
+        }
+    );
+    assert!(!outcome.unwrap().replayed);
+    assert_same_bytes(&got.await.unwrap().unwrap(), line(&expected));
+    assert_eq!(clock.calls(), 1);
+}
+
+// -- every underlying write and flush poll is guarded ------------------------
+
+/// What a resend did when every write is ready and the clock is scripted.
+struct ReadyResend {
+    outcome: Result<OkFrame3, ClientError>,
+    first: Vec<u8>,
+    second: Vec<u8>,
+    /// The second connection's writes, flushes and stalls.
+    wire: Arc<Faults>,
+}
+
+/// The first connection reads the request and loses its reply. The second takes
+/// `reply` under `gate`, which never leaves a write pending, so the client is
+/// never suspended and only its own checks stand between one ready write and the
+/// next. A third dial panics.
+async fn resend_with_ready_io(reply: Reply, gate: Gate, clock: &FakeClock) -> ReadyResend {
+    let harness = Harness::new();
+    let (frame, _) = fixture_request();
+    let (first, first_got) = peer(Reply::Drop);
+    let (second, second_got) = peer_with(reply, gate);
+    let wire = second.faults.clone();
+    let outcome = harness
+        .invoke_clocked(frame, &mut VecDeque::from([first, second]), clock)
+        .await;
+    ReadyResend {
+        outcome,
+        first: first_got.await.unwrap().unwrap(),
+        second: second_got.await.unwrap().unwrap(),
+        wire,
+    }
+}
+
+/// The start, the loss, the check before the first write, and then `later` before
+/// every further write and the flush of a frame sent in `writes` writes.
+fn script_crossing(later: Reading, writes: usize) -> Vec<Reading> {
+    let early = Reading::after(Duration::from_secs(1));
+    let mut script = vec![Reading::after(Duration::ZERO), early, early];
+    script.extend(std::iter::repeat_n(later, writes));
+    script
+}
+
+/// The ways in which the clocks can show that the cutoff has passed.
+fn past_the_cutoff() -> [(&'static str, Reading); 5] {
+    let cutoff = LAST_WRITE_START.as_millis() as i64;
+    let back = Reading {
+        mono: T0 - Duration::from_secs(1),
+        ..Reading::after(Duration::ZERO)
+    };
+    [
+        (
+            "wall clock past the cutoff",
+            Reading::clocks(Duration::from_secs(1), cutoff + 1),
+        ),
+        (
+            "suspend: monotonic early, wall an hour on",
+            Reading::clocks(Duration::from_secs(1), 3_600_000),
+        ),
+        (
+            "monotonic clock past the cutoff",
+            Reading::after(LAST_WRITE_START + Duration::from_nanos(1)),
+        ),
+        (
+            "wall stepped back beyond the tolerance",
+            Reading::clocks(Duration::from_secs(10), -3_600_000),
+        ),
+        ("monotonic clock ran backwards", back),
+    ]
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cutoff_crossed_between_ready_writes_sends_no_suffix() {
+    // The first write passes a prefix and is ready, and so is the next one. The
+    // cutoff passes between them, with no stall and no wakeup in between: the
+    // check before the second write is the only thing that can stop it.
+    let (_, expected) = fixture_request();
+    for (name, later) in past_the_cutoff() {
+        let clock = FakeClock::new(script_crossing(later, 1));
+        let resend = resend_with_ready_io(Reply::Collect, Gate::Chunks(PREFIX), &clock).await;
+        assert_unknown(resend.outcome.unwrap_err());
+        assert_same_bytes(&resend.first, line(&expected));
+        assert_only_a_prefix(&resend.second, &expected);
+        assert_eq!(resend.wire.writes(), 1, "{name}: no second write");
+        assert_eq!(resend.wire.flushes(), 0, "{name}: no flush");
+        assert!(resend.wire.parked.lock().unwrap().is_none(), "{name}");
+        // The start, the loss, the first write, and the stop before the second.
+        assert_eq!(clock.calls(), 4, "{name}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn ready_writes_may_finish_exactly_on_the_cutoff_and_not_after() {
+    let (_, expected) = fixture_request();
+    let writes = expected.len().div_ceil(PREFIX);
+    for (late, finished) in [(Duration::ZERO, true), (Duration::from_nanos(1), false)] {
+        let later = Reading::after(LAST_WRITE_START + late);
+        let clock = FakeClock::new(script_crossing(later, writes));
+        let reply = if finished {
+            Reply::Replay
+        } else {
+            Reply::Collect
+        };
+        let resend = resend_with_ready_io(reply, Gate::Chunks(PREFIX), &clock).await;
+        assert_same_bytes(&resend.first, line(&expected));
+        if finished {
+            assert!(resend.outcome.unwrap().replayed);
+            assert_same_bytes(&resend.second, line(&expected));
+            assert_eq!(resend.wire.writes(), writes);
+            assert_eq!(resend.wire.flushes(), 1);
+            assert_eq!(clock.calls(), 2 + 1 + writes);
+        } else {
+            assert_unknown(resend.outcome.unwrap_err());
+            assert_only_a_prefix(&resend.second, &expected);
+            assert_eq!(resend.wire.writes(), 1);
+            assert_eq!(resend.wire.flushes(), 0);
+            assert_eq!(clock.calls(), 4);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cutoff_crossed_just_before_the_first_flush_never_flushes() {
+    // The whole frame is handed over in one ready write, and the cutoff passes
+    // before the flush that follows it. The frame cannot be taken back, but the
+    // flush is not polled and the stream is dropped with the outcome unknown.
+    let (_, expected) = fixture_request();
+    for (name, later) in past_the_cutoff() {
+        let clock = FakeClock::new(script_crossing(later, 1));
+        let resend = resend_with_ready_io(Reply::Collect, Gate::Open, &clock).await;
+        assert_unknown(resend.outcome.unwrap_err());
+        assert_same_bytes(&resend.second, &expected);
+        assert_eq!(resend.wire.writes(), 1, "{name}");
+        assert_eq!(resend.wire.flushes(), 0, "{name}: the flush was polled");
+        assert_eq!(clock.calls(), 4, "{name}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_flush_may_start_exactly_on_the_cutoff_and_not_after() {
+    let (_, expected) = fixture_request();
+    for (late, flushed) in [(Duration::ZERO, true), (Duration::from_nanos(1), false)] {
+        let later = Reading::after(LAST_WRITE_START + late);
+        let clock = FakeClock::new(script_crossing(later, 1));
+        let reply = if flushed {
+            Reply::Replay
+        } else {
+            Reply::Collect
+        };
+        let resend = resend_with_ready_io(reply, Gate::Open, &clock).await;
+        assert_eq!(resend.wire.flushes(), usize::from(flushed));
+        if flushed {
+            assert!(resend.outcome.unwrap().replayed);
+            assert_same_bytes(&resend.second, line(&expected));
+        } else {
+            assert_unknown(resend.outcome.unwrap_err());
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn short_ready_writes_inside_the_budget_send_the_same_bytes() {
+    // Each write is cut short and ready, every check passes: the offset carries
+    // on from where the last write stopped, one check per write and one for the
+    // flush, and the peer reads exactly the bytes of the first attempt.
+    let (_, expected) = fixture_request();
+    // Few writes each: tokio makes a task that polls many ready I/Os in a row
+    // yield now and then, and every resumption is checked too, so a very small
+    // chunk would add readings that depend on that bound, not on the frame.
+    for chunk in [PREFIX, 300, expected.len() - 1, expected.len()] {
+        let writes = expected.len().div_ceil(chunk);
+        let early = Reading::after(Duration::from_secs(1));
+        let clock = FakeClock::new(script_crossing(early, writes));
+        let resend = resend_with_ready_io(Reply::Replay, Gate::Chunks(chunk), &clock).await;
+        assert!(resend.outcome.unwrap().replayed, "chunk {chunk}");
+        assert_same_bytes(&resend.first, line(&expected));
+        assert_same_bytes(&resend.second, line(&expected));
+        assert_eq!(resend.wire.writes(), writes, "chunk {chunk}");
+        assert_eq!(resend.wire.flushes(), 1, "chunk {chunk}");
+        assert_eq!(clock.calls(), 2 + 1 + writes, "chunk {chunk}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_write_of_zero_bytes_fails_the_send_before_any_flush() {
+    // `write_all` fails a write that passes nothing; so must the loop that
+    // replaced it, on either attempt, instead of polling it forever.
+    let harness = Harness::new();
+    let (frame, _) = fixture_request();
+    let (stream, got) = peer_with(Reply::Collect, Gate::ZeroWrite);
+    let wire = stream.faults.clone();
+    let clock = FakeClock::new([Reading::after(Duration::ZERO)]);
+    // A second dial would panic: a failed first write is not resent.
+    let error = harness
+        .invoke_clocked(frame, &mut VecDeque::from([stream]), &clock)
+        .await
+        .unwrap_err();
+    assert_unknown(error);
+    assert!(got.await.unwrap().unwrap().is_empty());
+    assert_eq!((wire.writes(), wire.flushes()), (1, 0));
+
+    let clock = FakeClock::new(script_crossing(Reading::after(Duration::ZERO), 0));
+    let resend = resend_with_ready_io(Reply::Collect, Gate::ZeroWrite, &clock).await;
+    assert_unknown(resend.outcome.unwrap_err());
+    assert!(resend.second.is_empty());
+    assert_eq!((resend.wire.writes(), resend.wire.flushes()), (1, 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn short_ready_writes_of_the_first_attempt_read_no_clock() {
+    // Only a resend is bounded. The first attempt's ready writes and flush are
+    // not cut by the budget, so after its start no reading is taken, however far
+    // the clocks have moved.
+    let harness = Harness::new();
+    let (frame, expected) = fixture_request();
+    let (stream, got) = peer_with(Reply::Applied, Gate::Chunks(PREFIX));
+    let wire = stream.faults.clone();
+    let clock = FakeClock::new([Reading::after(Duration::ZERO)]);
+    let outcome = harness
+        .invoke_clocked(frame, &mut VecDeque::from([stream]), &clock)
+        .await
+        .unwrap();
+    assert!(!outcome.replayed);
+    assert_same_bytes(&got.await.unwrap().unwrap(), line(&expected));
+    assert_eq!(wire.writes(), expected.len().div_ceil(PREFIX));
+    assert_eq!(wire.flushes(), 1);
+    assert_eq!(clock.calls(), 1);
+}
+
+// -- the public invocation futures can be spawned ----------------------------
+
+fn assert_send<T: Send>(_: &T) {}
+
+#[test]
+fn the_clock_can_be_shared_between_threads() {
+    fn assert_sync<T: Sync + ?Sized>() {}
+    assert_sync::<dyn Clock>();
+    assert_sync::<SystemClock>();
+    assert_sync::<FakeClock>();
+    assert_sync::<LiveClock>();
+}
+
+#[test]
+fn the_public_invocation_futures_are_send() {
+    // Compile-time: a future that is not `Send` cannot be spawned on the
+    // multi-threaded runtime. Nothing here is polled.
+    let config = ClientConfig {
+        cwd: std::path::PathBuf::from("."),
+        project_root: None,
+        socket: None,
+        test_socket_root: None,
+        caller: Caller {
+            kind: CallerKind::Cli,
+            agent_id: None,
+            pid: None,
+        },
+        mode: SessionMode::Normal,
+        agent_context: false,
+    };
+    assert_send(&invoke(&config, keyed_request()));
+
+    let harness = Harness::new();
+    assert_send(&invoke_with_transport(
+        &harness.project,
+        &harness.caller,
+        SessionMode::Normal,
+        keyed_request(),
+        async || Ok::<Wire, ClientError>(peer(Reply::Drop).0),
+    ));
+    let mut connections = VecDeque::new();
+    assert_send(&harness.invoke_clocked(keyed_request(), &mut connections, &SystemClock));
+}
