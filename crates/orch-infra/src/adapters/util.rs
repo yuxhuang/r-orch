@@ -502,6 +502,8 @@ pub fn parse_stream_json_line(
         Some("tool_use") => AgentEvent::new(AgentEventKind::ToolCall, timestamp, parsed),
         Some("tool_result") => AgentEvent::new(AgentEventKind::Output, timestamp, parsed),
         Some("error") => {
+            // This value is also used as the diagnostic. Wrapping it can change
+            // finish semantics and expose envelope metadata in the retry tail.
             let data = coalesce(&parsed, "error");
             let message = error_message_of(&data);
             error_event(timestamp, data, &message)
@@ -556,6 +558,151 @@ pub fn classify(message: &str) -> AdapterErrorKind {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn stream_event(raw: &Value, claude: bool) -> AgentEvent {
+        let mut event = parse_stream_json_line(&raw.to_string(), system_clock().as_ref(), claude)
+            .expect("stream event");
+        event.timestamp.clear();
+        event
+    }
+
+    #[test]
+    fn nested_stream_errors_keep_original_observations_and_classification() {
+        let nested = json!({
+            "type": "error",
+            "message": "HTTP 401 unauthorized",
+            "usage": {"output_tokens": 0, "input_tokens": "invalid", "inputTokens": 3},
+            "stats": {"usage": {"input_tokens": 8}},
+            "model": "synthetic/inner",
+        });
+        for (adapter, claude) in [("claude", true), ("cursor", false)] {
+            for model in [json!("synthetic/outer"), json!(" "), json!(3)] {
+                let raw = json!({
+                    "type": "error", "error": nested, "model": model,
+                    "usage": {"output_tokens": 9, "unrelated": "outer-usage-marker"},
+                });
+                let event = stream_event(&raw, claude);
+                assert_eq!(event.kind, AgentEventKind::Error);
+                assert_eq!(event.error_kind, Some(AdapterErrorKind::AuthFailed));
+                assert_eq!(event.data.to_string(), nested.to_string());
+                assert!(event.tokens.is_none());
+
+                let mut usage = orch_core::RunUsage::default();
+                usage.observe_event(adapter, &event);
+                assert_eq!(usage.tokens_output, Some(0));
+                assert_eq!(usage.tokens_input, Some(3));
+                assert_eq!(usage.tokens_reasoning, None);
+                assert_eq!(usage.model.as_deref(), Some("synthetic/inner"));
+            }
+
+            for direct in [None, Some(Value::Null), Some(json!("invalid"))] {
+                let mut detail = json!({
+                    "type": "error", "stats": {"usage": {"input_tokens": 8, "output_tokens": 0}},
+                });
+                if let Some(direct) = &direct {
+                    detail["usage"] = direct.clone();
+                }
+                let event = stream_event(
+                    &json!({"type": "error", "error": detail, "model": "synthetic/outer"}),
+                    claude,
+                );
+                assert_eq!(event.data.to_string(), detail.to_string());
+                let mut usage = orch_core::RunUsage::default();
+                usage.observe_event(adapter, &event);
+                let stats_observed = claude && direct.is_none();
+                assert_eq!(usage.tokens_input, stats_observed.then_some(8));
+                assert_eq!(usage.tokens_output, stats_observed.then_some(0));
+                assert_eq!(usage.model, None);
+            }
+        }
+    }
+
+    #[test]
+    fn nested_stream_errors_keep_diagnostic_bytes_at_collector_caps() {
+        for claude in [true, false] {
+            for size in [4096, 4400, 8192] {
+                let diagnostic = "x".repeat(size);
+                let raw = json!({
+                    "type": "error", "error": diagnostic, "model": "synthetic/outer",
+                    "usage": {"output_tokens": 0, "unrelated": "outer-usage-marker"},
+                });
+                let event = stream_event(&raw, claude);
+                assert_eq!(event.data.as_str(), Some(diagnostic.as_str()), "{size}");
+                assert!(event.data.get("message").is_none());
+                assert!(event.tokens.is_none());
+            }
+            for message in [Value::Null, json!(42), json!("HTTP 401 unauthorized")] {
+                let detail = json!({"type": "authentication_error", "message": message});
+                let plain = stream_event(&json!({"type": "error", "error": detail}), claude);
+                let enriched = stream_event(
+                    &json!({"type": "error", "error": detail, "usage": {"output_tokens": 0}}),
+                    claude,
+                );
+                assert_eq!(plain, enriched);
+                assert_eq!(enriched.data.to_string(), detail.to_string());
+                assert_eq!(
+                    enriched.data.get("message").and_then(Value::as_str),
+                    message.as_str()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn stream_error_envelopes_without_a_detail_keep_existing_observations() {
+        for (adapter, claude) in [("claude", true), ("cursor", false)] {
+            for detail in [None, Some(Value::Null)] {
+                let mut raw = json!({
+                    "type": "error", "message": "synthetic", "model": "synthetic/model",
+                    "usage": {"output_tokens": 0},
+                });
+                if let Some(detail) = detail {
+                    raw["error"] = detail;
+                }
+                let event = stream_event(&raw, claude);
+                assert_eq!(event.data.to_string(), raw.to_string());
+                let mut usage = orch_core::RunUsage::default();
+                usage.observe_event(adapter, &event);
+                assert_eq!(usage.tokens_output, Some(0));
+                assert_eq!(usage.model.as_deref(), Some("synthetic/model"));
+            }
+        }
+    }
+
+    #[test]
+    fn assistant_snapshots_keep_original_identity_and_usage_bytes() {
+        for (adapter, claude) in [("claude", true), ("cursor", false)] {
+            for (id, parent, inner_parent, input) in [
+                ("msg_a", Some(Value::Null), None, 0),
+                ("msg_a", Some(Value::Null), None, 0),
+                (
+                    "msg_b",
+                    Some(json!("wrapper-lineage-marker")),
+                    Some(json!("inner")),
+                    17,
+                ),
+                ("msg_c", Some(json!(3)), Some(Value::Null), 23),
+                ("msg_d", None, None, 0),
+            ] {
+                let mut raw = json!({"type": "assistant", "message": {
+                    "id": id, "role": "assistant", "usage": {"input_tokens": input},
+                }});
+                if let Some(parent) = parent {
+                    raw["parent_tool_use_id"] = parent;
+                }
+                if let Some(parent) = inner_parent {
+                    raw["message"]["parent_tool_use_id"] = parent;
+                }
+                let event = stream_event(&raw, claude);
+                assert_eq!(event.kind, AgentEventKind::Output);
+                assert_eq!(event.data.to_string(), raw["message"].to_string());
+                let mut usage = orch_core::RunUsage::default();
+                usage.observe_event(adapter, &event);
+                assert_eq!(usage.tokens_input, Some(input));
+                assert_eq!(usage.tokens_output, None);
+            }
+        }
+    }
 
     #[test]
     fn returns_the_user_prompt_when_there_is_no_system_prompt() {

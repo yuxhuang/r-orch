@@ -312,7 +312,8 @@ fn parse_event(line: &str, clock: &dyn Clock) -> Option<AgentEvent> {
                         Value::Object(data),
                     ))
                 }
-                // `stop`, `max_tokens`, anything else, or absent → done.
+                // Terminal events keep the original part for diagnostics.
+                // The outer model needs a separate observation path.
                 _ => {
                     let mut event = AgentEvent::new(AgentEventKind::Done, timestamp, part);
                     event.tokens = tokens;
@@ -833,5 +834,68 @@ mod effort_tests {
                 .iter()
                 .all(|(_, exit)| exit.try_get().is_some())
         );
+    }
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::*;
+    use orch_domain::AdapterErrorKind;
+    use serde_json::json;
+
+    #[test]
+    fn terminal_steps_keep_original_diagnostic_and_usage_bytes() {
+        let clock = system_clock();
+        for (reason, kind) in [
+            ("stop", AgentEventKind::Done),
+            ("error", AgentEventKind::Error),
+        ] {
+            for (part_model, expected) in [
+                (None, None),
+                (Some(json!(" ")), None),
+                (Some(json!(3)), None),
+                (
+                    Some(json!("synthetic/part-model")),
+                    Some("synthetic/part-model"),
+                ),
+            ] {
+                for wrapper_model in [json!("wrapper-model-marker"), json!(" "), json!(3)] {
+                    let mut raw = serde_json::json!({
+                        "type": "step_finish",
+                        "model": wrapper_model,
+                        "part": {
+                            "reason": reason, "error": "HTTP 401 unauthorized",
+                            "tokens": {"output": 0, "cache": {"write": 2}},
+                        },
+                    });
+                    if let Some(model) = &part_model {
+                        raw["part"]["model"] = model.clone();
+                    }
+                    let event =
+                        parse_event(&raw.to_string(), clock.as_ref()).expect("terminal step");
+                    assert_eq!(event.kind, kind);
+                    assert_eq!(event.data.to_string(), raw["part"].to_string());
+                    assert!(event.data.get("message").is_none());
+                    assert_eq!(
+                        event.error_kind,
+                        (kind == AgentEventKind::Error).then_some(AdapterErrorKind::AuthFailed)
+                    );
+                    assert!(event.tokens.is_none());
+
+                    let mut usage = orch_core::RunUsage::default();
+                    usage.observe_event("opencode", &event);
+                    assert_eq!(usage.model.as_deref(), expected);
+                    assert_eq!(usage.tokens_input, None);
+                    assert_eq!(usage.tokens_output, Some(0));
+                    assert_eq!(usage.tokens_cache_write, Some(2));
+
+                    raw["part"]["tokens"]["input"] = serde_json::json!(12);
+                    let event =
+                        parse_event(&raw.to_string(), clock.as_ref()).expect("legacy tokens");
+                    assert_eq!(event.tokens, extract_opencode_tokens(&raw["part"]));
+                    assert!(event.tokens.is_some());
+                }
+            }
+        }
     }
 }
