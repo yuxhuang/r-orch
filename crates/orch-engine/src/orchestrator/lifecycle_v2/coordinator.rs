@@ -477,6 +477,9 @@ pub(super) struct Seams {
     pub(super) renewal: Arc<crate::container::restart_authority::renewal_witness::RenewalWitness>,
     pub(super) finish_submissions: std::sync::atomic::AtomicUsize,
     pub(super) before_hold: StartBarrier,
+    /// Parks an exhausted start before its removals are written, with the
+    /// admission gate held.
+    pub(super) before_exhaustion: StartBarrier,
     pub(super) after_hold: StartBarrier,
     pub(super) ordinary_factory: std::sync::Mutex<Option<Arc<Factory>>>,
     pub(super) after_criterion_hold: StartBarrier,
@@ -1548,14 +1551,23 @@ async fn execute(
         deps.process.clone(),
     )
     .await;
-    drop(gate);
     let started = match started {
-        Ok(AdapterLifecycleOutcome::Released(started)) => started,
+        Ok(AdapterLifecycleOutcome::Released(started)) => {
+            drop(gate);
+            started
+        }
         Ok(AdapterLifecycleOutcome::NotStarted(outcome)) => {
             return Ok(match outcome {
                 PrepareOutcome::Replay(receipt) => Outcome::Replay(receipt),
                 PrepareOutcome::AtCapacity => Outcome::AtCapacity,
                 PrepareOutcome::Exhausted(row) => {
+                    // Exhaustion commits pending removals that the inventory under
+                    // this gate did not see. Keep the gate until they are durable,
+                    // as the outbound claim does, so no admission can read the
+                    // inventory before the debt exists and claim after it does. It
+                    // is released before the events are published.
+                    #[cfg(test)]
+                    Control::start_barrier(&control.seams.before_exhaustion).await;
                     let events = super::permanent_failure::exhausted(
                         deps.storage.as_ref(),
                         deps.caller.clone(),
@@ -1564,6 +1576,7 @@ async fn execute(
                         deps.clock.now_ms(),
                     )
                     .await?;
+                    drop(gate);
                     let affected = events
                         .iter()
                         .filter(|event| {
@@ -1582,6 +1595,8 @@ async fn execute(
             });
         }
         Err(StartError::AfterClaim(failure)) => {
+            // Settlement takes the gate itself.
+            drop(gate);
             return settle_failed_start(
                 &deps,
                 &finish,
