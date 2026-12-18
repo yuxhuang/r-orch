@@ -190,6 +190,78 @@ mod tests {
         }
     }
 
+    /// One piece of state that the clock and the scheduler share, and a log of
+    /// who touched it. A scripted clock cannot tell a read before the decision
+    /// from one after it; here only a read taken after the decision sees the
+    /// time the decision took.
+    struct Witness(Mutex<(Duration, Vec<Touch>)>);
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Touch {
+        Read(Duration),
+        Decide,
+    }
+
+    impl Witness {
+        fn at(ms: u64) -> Self {
+            Self(Mutex::new((Duration::from_millis(ms), Vec::new())))
+        }
+
+        fn log(&self) -> Vec<Touch> {
+            self.0.lock().unwrap().1.clone()
+        }
+    }
+
+    impl MonotonicClock for &Witness {
+        fn now(&self) -> Duration {
+            let mut state = self.0.lock().unwrap();
+            let now = state.0;
+            state.1.push(Touch::Read(now));
+            now
+        }
+    }
+
+    /// A scheduler that decides nothing and spends `cost` of the witness's
+    /// time doing it, so the time a tick reports can only come from the clock
+    /// being read on both sides of this call.
+    struct Spending<'a> {
+        witness: &'a Witness,
+        cost: Duration,
+    }
+
+    impl Scheduler for Spending<'_> {
+        fn decide(&self, _view: &SchedulerView) -> Decision {
+            let mut state = self.witness.0.lock().unwrap();
+            state.1.push(Touch::Decide);
+            state.0 += self.cost;
+            Decision::default()
+        }
+    }
+
+    /// One tick over `tasks` that costs 25 ms: the clock is read, the
+    /// scheduler decides, the clock is read, in that order and no other.
+    fn assert_the_clock_brackets_the_decision(tasks: Vec<SchedTask>) -> TickSample {
+        let witness = Witness::at(1_000);
+        let scheduler = Spending {
+            witness: &witness,
+            cost: Duration::from_millis(25),
+        };
+        let mut recorder = TickRecorder::new(&witness);
+        recorder.decide(&scheduler, &tick(tasks));
+        assert_eq!(
+            witness.log(),
+            [
+                Touch::Read(Duration::from_millis(1_000)),
+                Touch::Decide,
+                Touch::Read(Duration::from_millis(1_025)),
+            ],
+            "one read before the decision, one after, none elsewhere"
+        );
+        let sample = recorder.last().unwrap().clone();
+        assert_eq!(sample.duration, Duration::from_millis(25));
+        sample
+    }
+
     fn task(id: &str, status: TaskStatus) -> SchedTask {
         SchedTask {
             ordinal: 0,
@@ -245,6 +317,21 @@ mod tests {
         recorder.decide(&LegacyScheduler, &tick(Vec::new()));
         assert_eq!(recorder.last().unwrap().duration, Duration::from_millis(25));
         assert_eq!(clock.unread(), 0, "a tick reads the clock exactly twice");
+    }
+
+    #[test]
+    fn the_clock_is_read_before_and_after_the_decision() {
+        let sample = assert_the_clock_brackets_the_decision(vec![
+            task("a", TaskStatus::Todo),
+            task("b", TaskStatus::Review),
+        ]);
+        assert_eq!(sample.open_tasks.total(), 2);
+    }
+
+    #[test]
+    fn an_empty_tick_still_brackets_the_decision() {
+        let sample = assert_the_clock_brackets_the_decision(Vec::new());
+        assert_eq!(sample.open_tasks.total(), 0);
     }
 
     #[test]
