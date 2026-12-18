@@ -2924,6 +2924,7 @@ async fn criterion_custody_case(
                 let mut agent = orch_core::test_support::make_agent();
                 agent.id = agent_id.into();
                 agent.adapter = "shell".into();
+                agent.config.model = Some(super::prespawn_usage::REQUESTED.into());
                 agent.status = orch_domain::AgentStatus::Idle;
                 agent.current_task = None;
                 agent.config.command = Some(
@@ -3176,6 +3177,11 @@ async fn criterion_custody_case(
             view.get(EntityKind::Run, RUN).await.unwrap().unwrap().entity,
             Entity::Run(run) if run.status == RunStatus::Failed && run.pid.is_none()
         ));
+        // The run never spawned: the finish carries the requested model only.
+        assert_eq!(
+            view.read_run_usage(RUN).await.unwrap(),
+            Some(super::prespawn_usage::requested_only())
+        );
         drop(view);
         criterion_within("shutdown", runtime.shutdown()).await;
         criterion_within("close SQLite", f.sqlite.as_ref().unwrap().close())
@@ -3976,6 +3982,10 @@ async fn criterion_custody_case(
             assert!(
                 matches!(view.get(EntityKind::Run, RUN).await.unwrap().unwrap().entity,
                 Entity::Run(run) if run.status == RunStatus::Cancelled)
+            );
+            assert_eq!(
+                view.read_run_usage(RUN).await.unwrap(),
+                Some(super::prespawn_usage::requested_only())
             );
             drop(view);
             assert!(!root.path().join("agent-ready").exists());

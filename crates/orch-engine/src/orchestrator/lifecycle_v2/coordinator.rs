@@ -1754,7 +1754,7 @@ async fn execute(
             );
         }
     }
-    let mut usage = orch_core::RunUsage::new(agent.config.model.as_deref(), None);
+    let mut usage = requested_usage(&agent);
     let mut error = None;
     let mut result = None;
     let mut error_kind = None;
@@ -2492,7 +2492,9 @@ async fn settle_failed_start(
             },
             error: Some(failure.cause.to_string()),
             result: None,
-            usage: orch_core::RunUsage::default(),
+            // No adapter event exists before a spawn, so only the requested
+            // model is known: counters and version stay unknown, not zero.
+            usage: requested_usage(agent),
             runtime_ms: started.elapsed().as_millis() as u64,
             now_ms: deps.clock.now_ms(),
             error_kind: None,
@@ -2624,6 +2626,15 @@ fn reap_failure(
             cleanup,
         },
     }
+}
+
+/// What a run's usage holds before any adapter event: the model the agent
+/// requests and nothing else. Counters stay unknown (never zero) and the CLI
+/// version stays unknown until a cached probe supplies one. Every finish of a
+/// run starts from this, so a failure or cancellation before the spawn still
+/// records the requested model.
+fn requested_usage(agent: &Agent) -> orch_core::RunUsage {
+    orch_core::RunUsage::new(agent.config.model.as_deref(), None)
 }
 
 struct Terminal {
