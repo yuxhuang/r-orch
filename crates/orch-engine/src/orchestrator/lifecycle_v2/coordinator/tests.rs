@@ -1521,6 +1521,8 @@ async fn exercise_bound_child_advisory(
     // the runtime, including when an assertion in the selected window fails.
     let mut handle = None;
     let mut proofs = None;
+    let stage = X5Stage::new(("scenario entered", "original readiness"));
+    let mut competitor_observed = None;
     let mut named_outcome = false;
     let mut competitor_teardown = None;
     let scenario = AssertUnwindSafe(async {
@@ -1538,6 +1540,7 @@ async fn exercise_bound_child_advisory(
         marker(root, "original.ready", b"ready").await;
         let before_original = running_footprint(owner.storage.as_ref(), &original_lease, &original_proof).await;
 
+        stage.set(("original running footprint", "competitor readiness"));
         let competitor_job = owner.lifecycle.dispatch(child_request(COMPETING_TASK)).await.unwrap();
         let competitor_control = competitor.control.await.unwrap();
         let second = held.recv().await.expect("held competitor");
@@ -1549,8 +1552,12 @@ async fn exercise_bound_child_advisory(
         let (competitor_lease, competitor_proof) = competitor.proof.await.unwrap();
         let competitor_proof = competitor_proof.unwrap();
         assert_eq!(competitor_proof.identity(), &competitor_id);
+        if joined.is_some() {
+            competitor_observed = Some((competitor_proof.clone(), competitor_control.clone()));
+        }
         marker(root, "competitor.ready", b"ready").await;
         let before_competitor = running_footprint(owner.storage.as_ref(), &competitor_lease, &competitor_proof).await;
+        stage.set(("both running footprints", "both children pending at readiness"));
         proofs = Some((original_proof.clone(), competitor_proof.clone()));
         assert_eq!(faults.release_frames(), [original_id.clone(), competitor_id.clone()]);
         eprintln!(
@@ -1582,6 +1589,7 @@ async fn exercise_bound_child_advisory(
                     || faults.settle_paused_at().is_some(),
             };
             if readiness.classify().is_ok() {
+                stage.set(("early renewal refusal witnessed", "original fail-closed return"));
                 // The coordinator failed closed: no finish was committed and
                 // both Running rows and exact leases are as they were.
                 assert_eq!(running_footprint(owner.storage.as_ref(), &original_lease, &original_proof).await, before_original);
@@ -1593,6 +1601,7 @@ async fn exercise_bound_child_advisory(
                     competitor_proof.clone(),
                 );
                 renewal_overload::announce(&readiness);
+                stage.set(("early renewal refusal and fail-closed return", "teardown error inventory"));
                 named_outcome = true;
                 return;
             }
@@ -1605,6 +1614,7 @@ async fn exercise_bound_child_advisory(
         assert!(!root.join("original.exit").exists());
         assert!(!root.join("competitor.exit").exists());
 
+        stage.set(("both children pending at readiness", "reap fault arm"));
         if matches!(fault, NativeAdvisory::Normal) {
             assert!(bounded.is_none() && !wrong_exit);
             drop(original.trigger);
@@ -1613,18 +1623,20 @@ async fn exercise_bound_child_advisory(
                 joined.select(&original_lease, &before_original, &writer);
             }
             std::fs::write(root.join("original.exit"), []).unwrap();
+            stage.set(("original exit requested", "original finish readback"));
             let result = if let Some(joined) = &joined {
                 joined.await_retirement(
                     original_job,
                     joined.complete(
                         &owner, &fixture, &original_lease, &original_proof,
-                        &competitor_lease, &competitor_proof, &before_competitor,
+                        &competitor_lease, &competitor_proof, &before_competitor, &stage,
                     ),
                     &original_lease.run,
                 ).await
             } else {
                 original_job.wait().await.unwrap()
             };
+            stage.set(("original retirement and return", "competitor liveness after retirement"));
             assert!(!result.failed() && !result.blocked(), "{result:?}");
             assert!(matches!(original_proof.state(), Proof::Reaped(_)));
             assert!(faults.advisory_dropped_before_proof().is_empty());
@@ -1641,6 +1653,7 @@ async fn exercise_bound_child_advisory(
             assert!(view.read_lease(ORIGINAL_TASK).await.unwrap().is_none());
             drop(view);
             std::fs::write(root.join("competitor.exit"), []).unwrap();
+            stage.set(("competitor exit requested", "competitor completion"));
             let result = competitor_job.wait().await.unwrap();
             assert!(!result.failed() && !result.blocked(), "{result:?}");
             return;
@@ -1673,6 +1686,7 @@ async fn exercise_bound_child_advisory(
             NativeAdvisory::ProofBeforeDrop => faults.drop_advisory_notifier(),
         }
         std::fs::write(root.join(exit), []).unwrap();
+        stage.set(("reap fault armed and exit requested", "selected advisory consumption"));
         let (lease, consumed_by, value) = advisory.await.expect("selected Control consumed advisory");
         assert_eq!((&lease, &consumed_by), (selected_lease, selected_id));
         let exit_receipt = std::fs::read(root.join(exit.replace(".exit", ".exiting"))).ok();
@@ -1708,6 +1722,7 @@ async fn exercise_bound_child_advisory(
             assert_ne!(consumed_by, original_id, "the exact identity rejects competitor attribution");
             assert!(matches!(original_advisory.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
         }
+        stage.set(("selected advisory consumed", "independent child liveness and running footprint"));
         std::fs::write(root.join(format!("{waiting}.ping")), []).unwrap();
         marker(root, &format!("{waiting}.alive"), b"alive").await;
         assert!(!root.join(format!("{waiting}.exit")).exists());
@@ -1748,12 +1763,13 @@ async fn exercise_bound_child_advisory(
             drop(original.trigger);
             drop(competitor.trigger);
             std::fs::write(root.join("original.exit"), []).unwrap();
+            stage.set(("original exit requested", "original finish readback"));
             let result = if let Some(joined) = &joined {
                 joined.await_retirement(
                     original_job,
                     joined.complete(
                         &owner, &fixture, &original_lease, &original_proof,
-                        &competitor_lease, &competitor_proof, &before_competitor,
+                        &competitor_lease, &competitor_proof, &before_competitor, &stage,
                     ),
                     &original_lease.run,
                 ).await
@@ -1764,6 +1780,7 @@ async fn exercise_bound_child_advisory(
         }
         // Even a death after the exit receipt could consume the shared fault.
         // Require definitive proof of the requested exit before teardown.
+        stage.set(("original retirement and return", "definitive selected exit"));
         let selected_proof = if wrong_exit { &competitor_proof } else { &original_proof };
         // The enclosing scenario guards this wait along with the readiness checks.
         let selected_outcome = loop {
@@ -1780,10 +1797,20 @@ async fn exercise_bound_child_advisory(
         );
         eprintln!("definitive selected exit: child={selected_id:?}, outcome={selected_outcome:?}");
         std::fs::write(root.join("competitor.exit"), []).unwrap();
+        stage.set(("competitor exit requested", "competitor completion"));
         let result = competitor_job.wait().await.unwrap();
         assert!(!result.failed() && !result.blocked(), "{result:?}");
     }).catch_unwind();
     let scenario = tokio::time::timeout(HANG_GUARD, scenario).await;
+
+    let diagnose = |stage, observation| {
+        if let Some(joined) = &joined {
+            joined.diagnose(stage, observation, competitor_observed.as_ref());
+        }
+    };
+    if !matches!(&scenario, Ok(Ok(()))) {
+        diagnose(stage.get(), "scenario failure");
+    }
 
     if let Some(faults) = &handle {
         faults.resume_reap();
@@ -1793,18 +1820,39 @@ async fn exercise_bound_child_advisory(
     }
     std::fs::write(root.join("original.exit"), []).unwrap();
     std::fs::write(root.join("competitor.exit"), []).unwrap();
-    let report = tokio::time::timeout(HANG_GUARD, owner.lifecycle.shutdown())
-        .await
-        .expect("joined native lifecycle during teardown");
+    let report = tokio::time::timeout(HANG_GUARD, owner.lifecycle.shutdown()).await;
+    if report.is_err() {
+        diagnose(
+            ("teardown requested", "lifecycle shutdown join"),
+            "teardown failure",
+        );
+    }
+    let report = report.expect("joined native lifecycle during teardown");
     if let Some((original, competitor)) = proofs {
         for proof in [original, competitor] {
             let outcome = proof.wait_within(HANG_GUARD).await;
             eprintln!("joined child: {:?} {outcome:?}", proof.identity());
+            if !matches!(outcome, Proof::Reaped(_)) {
+                diagnose(
+                    ("lifecycle shutdown joined", "exact child reap"),
+                    "teardown failure",
+                );
+            }
             assert!(matches!(outcome, Proof::Reaped(_)));
         }
     }
+    if !matches!(&scenario, Ok(Ok(()))) {
+        diagnose(stage.get(), "after teardown joins");
+    }
     if let Some(faults) = handle {
-        assert!(faults.unproved().is_empty());
+        let settled = faults.unproved().is_empty();
+        if !settled {
+            diagnose(
+                ("child joins checked", "no unproved reap"),
+                "teardown failure",
+            );
+        }
+        assert!(settled);
     }
     if named_outcome {
         // Shutdown has joined the workers, so a missing witness is ambiguous.
@@ -1818,8 +1866,13 @@ async fn exercise_bound_child_advisory(
             .iter()
             .map(|error| error.typed())
             .collect::<Vec<_>>();
+        let accepted =
+            renewal_overload::only_the_named_outcome_and_its_teardown(&errors, competitor);
+        if !accepted || report.failed() != errors.len() {
+            diagnose(stage.get(), "teardown failure");
+        }
         assert!(
-            renewal_overload::only_the_named_outcome_and_its_teardown(&errors, competitor),
+            accepted,
             "retained errors: {errors:?}; competitor teardown: {competitor:?}"
         );
         assert_eq!(report.failed(), errors.len(), "{report:?}");
@@ -1836,6 +1889,12 @@ async fn exercise_bound_child_advisory(
         std::panic::resume_unwind(panic);
     }
     if !named_outcome {
+        if report.completed() != if bounded.is_some() { 1 } else { 2 } {
+            diagnose(
+                ("data-directory custody released", "completion inventory"),
+                "teardown failure",
+            );
+        }
         assert_eq!(
             report.completed(),
             if bounded.is_some() { 1 } else { 2 },
@@ -7011,8 +7070,106 @@ mod peer_contest {
 
 type ChildFootprint = (Record, Record);
 
+// The controller owns these labels. The current check is set before the
+// existing wait or assertion, so a failure retains the previous observation.
+type X5Stage = std::cell::Cell<(&'static str, &'static str)>;
+
+const X5_INJECTED_ACK: usize = 1;
+const X5_INNER_ACK: usize = 2;
+const X5_INNER_SELECT: usize = 4;
+
+tokio::task_local! {
+    // Scoped to one exact selection's acknowledgement, including any awaits
+    // inside BoundAck. Another worker's inner call cannot mark this attempt.
+    static X5_INNER_ACK_ENTERED: std::cell::Cell<bool>;
+}
+
+struct X5AckSpool {
+    inner: Arc<dyn FinishSpool>,
+    failures: Arc<AtomicUsize>,
+    injected_layer: bool,
+}
+
+#[async_trait::async_trait]
+impl FinishSpool for X5AckSpool {
+    async fn persist(&self, record: FinishRecord) -> spool_port::Result<()> {
+        self.inner.persist(record).await
+    }
+
+    async fn select(&self) -> spool_port::Result<spool_port::Selection> {
+        self.inner.select().await
+    }
+
+    async fn traverse(
+        &self,
+        cursor: &spool_port::FinishTraversal,
+    ) -> spool_port::Result<spool_port::TraversalStep> {
+        self.inner.traverse(cursor).await
+    }
+
+    async fn select_exact(
+        &self,
+        record: FinishRecord,
+    ) -> spool_port::Result<Option<Arc<dyn spool_port::SelectedFinish>>> {
+        let competitor = record.task == COMPETING_TASK;
+        let result = self.inner.select_exact(record).await;
+        if !competitor {
+            return result;
+        }
+        if !self.injected_layer && result.is_err() {
+            self.failures.fetch_or(X5_INNER_SELECT, Ordering::SeqCst);
+        }
+        result.map(|selected| {
+            selected.map(|inner| {
+                Arc::new(X5AckSelection {
+                    inner,
+                    failures: self.failures.clone(),
+                    injected_layer: self.injected_layer,
+                }) as Arc<dyn spool_port::SelectedFinish>
+            })
+        })
+    }
+}
+
+struct X5AckSelection {
+    inner: Arc<dyn spool_port::SelectedFinish>,
+    failures: Arc<AtomicUsize>,
+    injected_layer: bool,
+}
+
+#[async_trait::async_trait]
+impl spool_port::SelectedFinish for X5AckSelection {
+    fn record(&self) -> &spool_port::StoredFinish {
+        self.inner.record()
+    }
+
+    async fn acknowledge(&self) -> spool_port::Result<()> {
+        if self.injected_layer {
+            X5_INNER_ACK_ENTERED
+                .scope(std::cell::Cell::new(false), async {
+                    let result = self.inner.acknowledge().await;
+                    // BoundAck's only error before calling its selected inner
+                    // acknowledgement is the fixture's injected refusal.
+                    if result.is_err() && !X5_INNER_ACK_ENTERED.with(std::cell::Cell::get) {
+                        self.failures.fetch_or(X5_INJECTED_ACK, Ordering::SeqCst);
+                    }
+                    result
+                })
+                .await
+        } else {
+            let _ = X5_INNER_ACK_ENTERED.try_with(|entered| entered.set(true));
+            let result = self.inner.acknowledge().await;
+            if result.is_err() {
+                self.failures.fetch_or(X5_INNER_ACK, Ordering::SeqCst);
+            }
+            result
+        }
+    }
+}
+
 struct JoinedChildFinish {
     ack: disposal::BoundAck,
+    ack_failures: Arc<AtomicUsize>,
     held_return: Option<disposal::BoundReturn>,
     cut: Arc<E7Gate>,
     events: Arc<std::sync::Mutex<Vec<super::super::finish::owner::FinishEvent>>>,
@@ -7030,6 +7187,7 @@ impl JoinedChildFinish {
         use super::super::finish::owner::FinishEvent;
         fixture.init_git();
         let ack = disposal::BoundAck::install(&fixture.probe, held_return);
+        let ack_failures = Arc::new(AtomicUsize::new(0));
         let cut = Arc::new(E7Gate {
             evidence_refusals: 0,
             native_child_finish: true,
@@ -7045,6 +7203,7 @@ impl JoinedChildFinish {
         let wrap_ack = install.take().unwrap();
         *install = Some(Box::new({
             let cut = cut.clone();
+            let failures = ack_failures.clone();
             move |deps, spool| {
                 deps.storage = Arc::new(E7Storage {
                     inner: deps.storage.clone(),
@@ -7054,7 +7213,17 @@ impl JoinedChildFinish {
                     inner: deps.workspace.clone(),
                     gate: cut,
                 });
-                wrap_ack(deps, spool)
+                let inner = Arc::new(X5AckSpool {
+                    inner: spool,
+                    failures: failures.clone(),
+                    injected_layer: false,
+                });
+                let outer = wrap_ack(deps, inner);
+                Arc::new(X5AckSpool {
+                    inner: outer,
+                    failures,
+                    injected_layer: true,
+                })
             }
         }));
         *fixture.probe.observe.lock().unwrap() = Some(Box::new({
@@ -7098,11 +7267,47 @@ impl JoinedChildFinish {
         }));
         Self {
             ack,
+            ack_failures,
             held_return,
             cut,
             events,
             selected,
         }
+    }
+
+    fn diagnose(
+        &self,
+        (last, stalled): (&str, &str),
+        observation: &str,
+        competitor: Option<&(OriginalProof, Arc<Control>)>,
+    ) {
+        let exit = competitor.map(|(proof, _)| proof.state());
+        let cancelled = competitor.is_some_and(|(proof, control)| {
+            control
+                .seams
+                .renewal
+                .snapshot()
+                .reaps
+                .iter()
+                .any(|reap| &reap.child == proof.identity() && reap.cancelled)
+        });
+        let (status, signal) = match exit {
+            Some(Proof::Reaped(outcome)) => (outcome.code, outcome.signal),
+            _ => (None, None),
+        };
+        let exit = if status.is_some() || signal.is_some() {
+            "observed"
+        } else {
+            "unknown"
+        };
+        let cancellation = if cancelled { "witnessed" } else { "unknown" };
+        let failures = self.ack_failures.load(Ordering::SeqCst);
+        eprintln!(
+            "X5 {observation}: last={last}; stalled={stalled}; competitor exit={exit} status={status:?} signal={signal:?} cancellation={cancellation}; competitor exact spool failures observed: injected ack={}, inner ack={}, inner select={}",
+            failures & X5_INJECTED_ACK != 0,
+            failures & X5_INNER_ACK != 0,
+            failures & X5_INNER_SELECT != 0,
+        );
     }
 
     fn select(
@@ -7177,6 +7382,7 @@ impl JoinedChildFinish {
         competitor: &Lease,
         competing_proof: &OriginalProof,
         competing_before: &ChildFootprint,
+        stage: &X5Stage,
     ) {
         use super::super::finish::owner::FinishEvent;
         tokio::time::timeout(
@@ -7185,6 +7391,10 @@ impl JoinedChildFinish {
         )
         .await
         .expect("X5 original proof consumption did not reach finish readback");
+        stage.set((
+            "original finish readback entered",
+            "readback custody and competitor liveness",
+        ));
         assert_eq!(self.cut.executes.load(Ordering::SeqCst), 1);
         assert_eq!(self.cut.evidence.load(Ordering::SeqCst), 1);
         assert_eq!(self.cut.cleanup_calls.load(Ordering::SeqCst), 0);
@@ -7219,9 +7429,14 @@ impl JoinedChildFinish {
         assert!(workspace.is_dir());
         self.cut.evidence_release.add_permits(1);
         if self.held_return != Some(disposal::BoundReturn::Ordinary) {
+            stage.set((
+                "original finish readback verified",
+                "first injected ack refusal",
+            ));
             self.ack.first().await;
             assert_eq!(self.cut.cleanup_calls.load(Ordering::SeqCst), 0);
             self.ack.release();
+            stage.set(("first injected ack entered", "ack retry refusal"));
             self.ack.retry_refused().await;
         }
         let exact_file = fixture
@@ -7230,6 +7445,12 @@ impl JoinedChildFinish {
             .join("data/spool/finish")
             .join(finish_file_name(&record.project, &record.run));
         if let Some(held_return) = self.held_return {
+            let last = if held_return == disposal::BoundReturn::Ordinary {
+                "original finish readback verified"
+            } else {
+                "ack retry refusal observed"
+            };
+            stage.set((last, "selected coordinator or ack retry return gate"));
             tokio::select! {
                 biased;
                 () = self.cut.cleanup_entered.notified() => {
@@ -7237,6 +7458,10 @@ impl JoinedChildFinish {
                 }
                 () = self.ack.return_held() => {}
             }
+            stage.set((
+                "selected return held",
+                "held-return custody and competitor liveness",
+            ));
             let pending = self.events.lock().unwrap().clone();
             assert!(
                 matches!(&pending[..2], [
@@ -7280,7 +7505,17 @@ impl JoinedChildFinish {
             drop(held);
             self.ack.release_return();
         }
+        let last = if self.held_return.is_some() {
+            "selected return released"
+        } else {
+            "ack retry refusal observed"
+        };
+        stage.set((last, "workspace removal entry"));
         self.cut.cleanup_entered.notified().await;
+        stage.set((
+            "workspace removal entered",
+            "ack and cleanup intent verification",
+        ));
         let before_remove = self.events.lock().unwrap().clone();
         let view = owner.storage.read(caller()).await.unwrap();
         let id = match before_remove.as_slice() {
@@ -7360,6 +7595,10 @@ impl JoinedChildFinish {
         self.ack.verify(&original.run);
 
         self.cut.cleanup_release.add_permits(1);
+        stage.set((
+            "ack verified and removal released",
+            "retirement and competitor liveness",
+        ));
         // A B7 receiver can finish before a retained acknowledgement and
         // disposal return. Wait on the real forget event and then read storage.
         loop {
@@ -7382,6 +7621,7 @@ impl JoinedChildFinish {
         assert_eq!(competing_proof.state(), Proof::Pending);
         assert_eq!(self.events.lock().unwrap().len(), before_remove.len() + 1);
         assert!(fixture.root.path().join("original.exiting").is_file());
+        stage.set(("retirement verified", "original job return"));
         eprintln!(
             "X5 original {:?}: definitive exit before B6, one physical finish, ordered B11 retry and checked retirement with competitor {:?} live",
             proof.identity(),
