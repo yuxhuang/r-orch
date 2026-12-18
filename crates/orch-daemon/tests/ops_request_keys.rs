@@ -678,6 +678,63 @@ mod sqlite {
         )
     }
 
+    #[tokio::test]
+    async fn a_key_replays_only_its_own_scope_after_sqlite_reopen() {
+        let root = tempfile::tempdir().unwrap();
+        let data = data(&root);
+        let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+        let request = keyed(KEY, &assign("tsk_1", "agt_1"));
+        let runs = Arc::new(AtomicUsize::new(0));
+        // Exercise the storage scopes with synthetic callers on the inactive executor.
+        let callers = [
+            owner("me", "p"),
+            owner("you", "p"),
+            owner("me", "q"),
+            task_principal("me", "p", "run_1", 1),
+            task_principal("me", "p", "run_2", 1),
+            task_principal("me", "p", "run_1", 2),
+        ];
+
+        for (n, caller) in callers.iter().enumerate() {
+            let runs = Arc::clone(&runs);
+            let first = execute_change(&storage, caller.clone(), allow, &request, T0, move |_| {
+                runs.fetch_add(1, Ordering::SeqCst);
+                Ok(n.to_string())
+            })
+            .await
+            .unwrap();
+            assert_eq!(first, Executed::Applied(n.to_string()), "scope {caller:?}");
+        }
+        assert_eq!(runs.load(Ordering::SeqCst), callers.len());
+        storage.close().await.unwrap();
+        drop(storage);
+
+        let reopened = SqliteStorage::open(data, StorageOptions::default()).unwrap();
+        for (n, caller) in callers.iter().enumerate().rev() {
+            let runs = Arc::clone(&runs);
+            let replay = execute_change(
+                &reopened,
+                caller.clone(),
+                allow,
+                &request,
+                T0 + 1,
+                move |_| {
+                    runs.fetch_add(1, Ordering::SeqCst);
+                    Ok("null".into())
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                replay,
+                Executed::Replayed(Some(n.to_string())),
+                "scope {caller:?}"
+            );
+        }
+        assert_eq!(runs.load(Ordering::SeqCst), callers.len());
+        reopened.close().await.unwrap();
+    }
+
     fn latch(storage: &SqliteStorage) {
         storage
             .failure_state()
