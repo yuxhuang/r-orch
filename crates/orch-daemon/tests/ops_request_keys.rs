@@ -684,6 +684,115 @@ mod sqlite {
             .latch(FailureSource::Writer, FatalCause::SettlementFailed);
     }
 
+    /// What one keyed resend found: its outcome, and the task rows afterwards.
+    #[derive(Debug)]
+    struct Seen {
+        executed: Executed,
+        tasks: Vec<String>,
+        first_revision: Option<u64>,
+    }
+
+    /// The same keyed `task.assign` sent at `now`, each time to a freshly opened
+    /// storage over the same data directory and closed again, so that nothing but
+    /// the database carries the key from one send to the next. The callback creates
+    /// `id` and counts in `runs`. No cleanup job is started.
+    async fn resend(data: &Arc<DataDir>, now: i64, id: &str, runs: &Arc<AtomicUsize>) -> Seen {
+        let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+        let me = owner("me", "p");
+        let request = keyed(KEY, &assign("tsk_1", "agt_1"));
+        let executed = execute_change(
+            &storage,
+            me.clone(),
+            allow,
+            &request,
+            now,
+            creating(runs, id),
+        )
+        .await
+        .unwrap();
+        let seen = Seen {
+            executed,
+            tasks: task_ids(&storage, &me).await,
+            first_revision: revision_of(&storage, &me, "tsk_1").await,
+        };
+        storage.close().await.unwrap();
+        seen
+    }
+
+    fn created(id: &str) -> String {
+        format!(r#"{{"created":"{id}"}}"#)
+    }
+
+    #[tokio::test]
+    async fn a_key_one_millisecond_before_the_hour_is_replayed_after_sqlite_reopen() {
+        let root = tempfile::tempdir().unwrap();
+        let data = data(&root);
+        let runs = Arc::new(AtomicUsize::new(0));
+        let first = resend(&data, T0, "tsk_1", &runs).await;
+        assert_eq!(first.executed, Executed::Applied(created("tsk_1")));
+
+        let before = resend(&data, T0 + KEY_TTL_MS - 1, "tsk_2", &runs).await;
+
+        assert_eq!(before.executed, Executed::Replayed(Some(created("tsk_1"))));
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            (before.tasks, before.first_revision),
+            (["tsk_1"].map(String::from).to_vec(), Some(1))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_key_at_exactly_the_hour_runs_afresh_once_after_sqlite_reopen_without_cleanup() {
+        let root = tempfile::tempdir().unwrap();
+        let data = data(&root);
+        let runs = Arc::new(AtomicUsize::new(0));
+        resend(&data, T0, "tsk_1", &runs).await;
+
+        let at = resend(&data, T0 + KEY_TTL_MS, "tsk_2", &runs).await;
+
+        assert_eq!(at.executed, Executed::Applied(created("tsk_2")));
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+        assert_eq!(at.tasks, ["tsk_1", "tsk_2"]);
+        assert_eq!(at.first_revision, Some(1));
+    }
+
+    #[tokio::test]
+    async fn the_replacement_of_an_expired_key_replays_its_own_result_after_sqlite_reopen() {
+        let root = tempfile::tempdir().unwrap();
+        let data = data(&root);
+        let runs = Arc::new(AtomicUsize::new(0));
+        resend(&data, T0, "tsk_1", &runs).await;
+        resend(&data, T0 + KEY_TTL_MS, "tsk_2", &runs).await;
+
+        // After the first key's own hour, only the replacement can be answering.
+        let again = resend(&data, T0 + KEY_TTL_MS + 5_000, "tsk_3", &runs).await;
+
+        assert_eq!(again.executed, Executed::Replayed(Some(created("tsk_2"))));
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+        assert_eq!(again.tasks, ["tsk_1", "tsk_2"]);
+    }
+
+    #[tokio::test]
+    async fn the_replacement_key_lasts_an_hour_from_its_own_start_across_sqlite_reopens() {
+        let root = tempfile::tempdir().unwrap();
+        let data = data(&root);
+        let runs = Arc::new(AtomicUsize::new(0));
+        resend(&data, T0, "tsk_1", &runs).await;
+        resend(&data, T0 + KEY_TTL_MS, "tsk_2", &runs).await;
+
+        let last_live = resend(&data, T0 + 2 * KEY_TTL_MS - 1, "tsk_3", &runs).await;
+        assert_eq!(
+            last_live.executed,
+            Executed::Replayed(Some(created("tsk_2")))
+        );
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+
+        let expired = resend(&data, T0 + 2 * KEY_TTL_MS, "tsk_3", &runs).await;
+        assert_eq!(expired.executed, Executed::Applied(created("tsk_3")));
+        assert_eq!(runs.load(Ordering::SeqCst), 3);
+        assert_eq!(expired.tasks, ["tsk_1", "tsk_2", "tsk_3"]);
+    }
+
     #[tokio::test]
     async fn a_latched_sqlite_writer_refuses_before_the_callback() {
         let root = tempfile::tempdir().unwrap();
