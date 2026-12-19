@@ -15,20 +15,21 @@ use orch_core::{
         HeldChild, HeldSpawn, IdentifiedStop, NoopSpawnAdmission, ProcessIdentity, ProcessStart,
         SpawnReservation,
     },
-    store::{Lane, Principal, StorageExt},
+    store::{Lane, Principal, Record, StorageExt},
     test_support::{FakeSkillLoader, FixedClock, SeqIdGenerator},
 };
 use orch_domain::{AgentStatus, TaskStatus};
 use std::{
     sync::{
         Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
 
 const PID: u32 = 12345;
 const IDENTITY: &str = "synthetic-start-1";
+const OBSERVATION_FAULT: &str = "synthetic observation fault";
 
 fn caller() -> Caller {
     Caller {
@@ -43,6 +44,7 @@ struct Processes {
     observed: Mutex<Option<ProcessStart>>,
     probes: AtomicUsize,
     absent_pid: Option<u32>,
+    fail_next_observation: AtomicBool,
 }
 
 impl Processes {
@@ -56,6 +58,7 @@ impl Processes {
             observed: Mutex::new(identity.map(|value| ProcessStart::from_recorded(value).unwrap())),
             probes: AtomicUsize::new(0),
             absent_pid: None,
+            fail_next_observation: AtomicBool::new(false),
         }
     }
 }
@@ -76,6 +79,9 @@ impl HeldProcessManager for Processes {
             return Ok(None);
         }
         assert_eq!(pid, PID);
+        if self.fail_next_observation.swap(false, Ordering::SeqCst) {
+            return Err(orch_core::Error::other(OBSERVATION_FAULT));
+        }
         Ok(self.observed.lock().unwrap().clone())
     }
 
@@ -163,7 +169,7 @@ struct Durable {
     pending: Vec<u64>,
     task: TaskStatus,
     agent: AgentStatus,
-    revisions: [Revision; 3],
+    records: [Record; 3],
 }
 
 async fn readback(storage: &dyn Storage) -> Durable {
@@ -172,13 +178,13 @@ async fn readback(storage: &dyn Storage) -> Durable {
     let task_row = view.get(EntityKind::Task, "t1").await.unwrap().unwrap();
     let agent_row = view.get(EntityKind::Agent, "a1").await.unwrap().unwrap();
     let (Entity::Run(run), Entity::Task(task), Entity::Agent(agent)) =
-        (run_row.entity, task_row.entity, agent_row.entity)
+        (&run_row.entity, &task_row.entity, &agent_row.entity)
     else {
         unreachable!()
     };
     Durable {
         status: run.status,
-        finished: run.finished_at,
+        finished: run.finished_at.clone(),
         lease: view.read_lease("t1").await.unwrap(),
         intent: view.read_intent(1).await.unwrap().unwrap(),
         pending: view
@@ -190,7 +196,7 @@ async fn readback(storage: &dyn Storage) -> Durable {
             .collect(),
         task: task.status,
         agent: agent.status,
-        revisions: [run_row.revision, task_row.revision, agent_row.revision],
+        records: [run_row, task_row, agent_row],
     }
 }
 
@@ -613,9 +619,9 @@ async fn inactive_startup_reconciles_retained_live_run_after_exit() {
                 }
             );
             assert!(closed.pending.is_empty());
-            assert_ne!(closed.revisions[0], original.revisions[0]);
+            assert_ne!(closed.records[0].revision, original.records[0].revision);
             if replace {
-                assert_eq!(closed.revisions[1..], original.revisions[1..]);
+                assert_eq!(closed.records[1..], original.records[1..]);
                 assert_eq!(closed.task, original.task);
                 assert_eq!(closed.agent, original.agent);
             } else {
@@ -755,6 +761,115 @@ async fn unowned_preparing_run_ends_without_updating_task_or_agent() {
             Some(rows.1)
         );
         drop(view);
+        storage.close().await.unwrap();
+    }
+}
+
+/// The observation fails before any judgment: nothing is settled, released or
+/// written, and the error reaches the caller untouched.
+async fn assert_observation_error_changes_nothing(
+    authority: &Authority,
+    storage: &dyn Storage,
+    process: &Processes,
+    original: &Durable,
+) {
+    let caller = caller();
+    let clock = FixedClock::at(100);
+    let error = startup(authority, process, &caller, &clock)
+        .settle()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, Error::Process(source) if source.to_string() == OBSERVATION_FAULT),
+        "{error:?}"
+    );
+    assert_eq!(process.probes.load(Ordering::SeqCst), 1);
+    let after = readback(storage).await;
+    assert_eq!(after.pending, vec![1]);
+    assert_eq!(after.intent.done_at, None);
+    assert_eq!(after.status, RunStatus::Running);
+    assert_eq!(after.finished, None);
+    assert!(after.lease.is_some());
+    assert_eq!(&after, original);
+}
+
+/// A known dead observation converges once. A later pass finds nothing to judge.
+async fn assert_retry_converges_once(
+    authority: &Authority,
+    storage: &dyn Storage,
+    process: &Processes,
+    original: &Durable,
+) {
+    let caller = caller();
+    assert_eq!(&readback(storage).await, original);
+    let clock = FixedClock::at(200);
+    let recovery = startup(authority, process, &caller, &clock);
+    recovery.settle().await.unwrap();
+    assert_eq!(process.probes.load(Ordering::SeqCst), 2);
+    let settled = readback(storage).await;
+    assert_settled(&settled, original, false, 200);
+    clock.set_ms(300);
+    recovery.settle().await.unwrap();
+    assert_eq!(readback(storage).await, settled);
+    assert_eq!(process.probes.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn file_startup_retries_dead_start_once_after_observation_error() {
+    for restart in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("file-store");
+        let holder = real::data(&path);
+        let owner = real::file(&holder, caller()).await;
+        let storage = owner.storage(&caller()).unwrap();
+        seed(storage.as_ref(), Vector::Dead).await;
+        let original = readback(storage.as_ref()).await;
+        let process = Vector::Dead.process();
+        process.fail_next_observation.store(true, Ordering::SeqCst);
+        assert_observation_error_changes_nothing(&owner, storage.as_ref(), &process, &original)
+            .await;
+        let (owner, storage, _holder) = if restart {
+            let session = owner.session.clone();
+            drop((storage, owner, holder));
+            let holder = real::data(&path);
+            let owner = real::file(&holder, caller()).await;
+            assert_eq!(owner.session.previous, Some(session.sequence));
+            let storage = owner.storage(&caller()).unwrap();
+            (owner, storage, holder)
+        } else {
+            (owner, storage, holder)
+        };
+        assert_retry_converges_once(&owner, storage.as_ref(), &process, &original).await;
+    }
+}
+
+#[tokio::test]
+async fn sqlite_startup_retries_dead_start_once_after_observation_error() {
+    for restart in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("sqlite");
+        let holder = real::data(&path);
+        let (storage, _) = real::sqlite(&holder);
+        let authority = Authority::begin(storage.clone(), caller()).await.unwrap();
+        seed(storage.as_ref(), Vector::Dead).await;
+        let original = readback(storage.as_ref()).await;
+        let process = Vector::Dead.process();
+        process.fail_next_observation.store(true, Ordering::SeqCst);
+        assert_observation_error_changes_nothing(&authority, storage.as_ref(), &process, &original)
+            .await;
+        let (authority, storage, _holder) = if restart {
+            let session = authority.session.clone();
+            storage.close().await.unwrap();
+            drop((authority, storage, holder));
+            let holder = real::data(&path);
+            let (storage, _) = real::sqlite(&holder);
+            let authority = Authority::begin(storage.clone(), caller()).await.unwrap();
+            assert_eq!(authority.session.previous, Some(session.sequence));
+            (authority, storage, holder)
+        } else {
+            (authority, storage, holder)
+        };
+        assert_retry_converges_once(&authority, storage.as_ref(), &process, &original).await;
         storage.close().await.unwrap();
     }
 }
