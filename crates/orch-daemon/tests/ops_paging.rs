@@ -1,5 +1,6 @@
 //! Cursor-paged lists at the dispatcher (spec R9, R10, R49), inactive: the list
-//! executor of `orch_daemon::ops::protocol3` against the port's reference storage.
+//! executor of `orch_daemon::ops::protocol3` against the port's reference storage and, in
+//! `sqlite_reopen`, a real SQLite database closed and opened again.
 
 mod protocol3_support;
 
@@ -1001,4 +1002,180 @@ async fn a_read_the_adapter_expired_or_could_not_serve_is_typed() {
         (ErrorCode::General, Execution::Unknown)
     );
     assert_eq!(error.message.as_str(), "storage operation failed");
+}
+
+/// A real SQLite `task.list` cursor across a close and a reopen of the same data directory
+/// (R10, R41, R49, P-E4). A Task cursor is stateless: it holds no snapshot and binds the
+/// project, the filter, the sort and the daemon generation, and it expires after 24 hours.
+mod sqlite_reopen {
+    use super::*;
+    use orch_infra::{
+        data_dir::{DataDir, Holder, LockKind},
+        sqlite::{SqliteStorage, StorageOptions},
+    };
+
+    const GENERATION: &str = "synthetic-generation-1";
+
+    fn data(root: &tempfile::TempDir) -> Arc<DataDir> {
+        Arc::new(
+            DataDir::acquire(
+                &root.path().join("data"),
+                &Holder {
+                    kind: LockKind::Daemon,
+                    pid: std::process::id(),
+                    started_at: "synthetic".into(),
+                    binary_version: "test".into(),
+                    executable: "/synthetic/orch".into(),
+                },
+            )
+            .unwrap(),
+        )
+    }
+
+    /// Opens with a stated generation; `None` is the product's way, a fresh one per start.
+    fn open(data: &Arc<DataDir>, generation: Option<&str>) -> SqliteStorage {
+        let mut options = StorageOptions::default();
+        if let Some(generation) = generation {
+            options.generation = generation.into();
+        }
+        SqliteStorage::open(Arc::clone(data), options).unwrap()
+    }
+
+    async fn page(
+        storage: &SqliteStorage,
+        me: &Caller,
+        args: &str,
+    ) -> Result<
+        orch_proto::v3::page::Page<orch_proto::v3::revision::Versioned<serde_json::Value>>,
+        orch_proto::error::ErrorBody,
+    > {
+        list_page(storage, me.clone(), &list("task.list", args)).await
+    }
+
+    fn assert_restart_refusal(
+        result: Result<
+            orch_proto::v3::page::Page<orch_proto::v3::revision::Versioned<serde_json::Value>>,
+            orch_proto::error::ErrorBody,
+        >,
+        what: &str,
+    ) {
+        let error = result.expect_err(what);
+        assert!(is_invalid_cursor(&error), "{what}: {error:?}");
+        assert_eq!(
+            (error.code, error.execution),
+            (ErrorCode::InvalidArguments, Execution::NotExecuted),
+            "{what}"
+        );
+    }
+
+    /// Five tasks in a database that is closed and opened again after the first page of two.
+    async fn first_page_then_reopen(
+        generation_after: Option<&str>,
+    ) -> (
+        tempfile::TempDir,
+        Caller,
+        String,
+        SqliteStorage,
+        Arc<DataDir>,
+    ) {
+        let root = tempfile::tempdir().unwrap();
+        let data = data(&root);
+        let storage = open(&data, Some(GENERATION));
+        let me = owner("me", "p");
+        tasks(
+            &storage,
+            &me,
+            &["tsk_e", "tsk_c", "tsk_a", "tsk_d", "tsk_b"],
+        )
+        .await;
+        let first = page(
+            &storage,
+            &me,
+            r#"{"limit":2,"sort":"id","with_count":true}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ids(&first), ["tsk_a", "tsk_b"]);
+        assert_eq!(first.total, Some(5));
+        let cursor = first.next_cursor.expect("more rows remain");
+        storage.close().await.unwrap();
+        drop(storage);
+        let reopened = open(&data, generation_after);
+        (root, me, cursor.as_str().to_owned(), reopened, data)
+    }
+
+    /// A cursor holds no snapshot, so given the same generation value it outlives the reopen:
+    /// another sort or filter is the typed restart refusal, a refusal leaves the cursor
+    /// usable, and the walk it came from returns every remaining row exactly once. The
+    /// product never reopens with a generation it has used (R41); the test passes the value
+    /// only to show that the refusals come from the binding and not from the reopen.
+    #[tokio::test]
+    async fn a_reopen_within_a_generation_refuses_another_sort_or_filter_and_resumes_the_walk() {
+        let (_root, me, cursor, storage, _data) = first_page_then_reopen(Some(GENERATION)).await;
+
+        for args in [
+            format!(r#"{{"limit":2,"sort":"priority","cursor":"{cursor}"}}"#),
+            format!(r#"{{"limit":2,"sort":"id","status":"done","cursor":"{cursor}"}}"#),
+            format!(r#"{{"limit":2,"sort":"id","status":"todo","cursor":"{cursor}"}}"#),
+        ] {
+            assert_restart_refusal(page(&storage, &me, &args).await, &args);
+        }
+
+        let second = page(
+            &storage,
+            &me,
+            &format!(r#"{{"limit":2,"sort":"id","with_count":true,"cursor":"{cursor}"}}"#),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ids(&second), ["tsk_c", "tsk_d"]);
+        assert_eq!(second.total, Some(5));
+        let next = second.next_cursor.expect("one row remains");
+        let third = page(
+            &storage,
+            &me,
+            &format!(
+                r#"{{"limit":2,"sort":"id","with_count":true,"cursor":"{}"}}"#,
+                next.as_str()
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ids(&third), ["tsk_e"]);
+        assert!(third.next_cursor.is_none(), "the walk ends with the rows");
+        storage.close().await.unwrap();
+    }
+
+    /// A start takes a new generation (R41), so the cursor of the earlier start is the typed
+    /// restart refusal for its own sort and filter too, and a walk from the first page then
+    /// returns every row exactly once, its cursors valid in the new generation.
+    #[tokio::test]
+    async fn a_reopen_with_a_new_generation_ends_the_cursor_and_a_restarted_walk_is_complete() {
+        let (_root, me, cursor, storage, _data) = first_page_then_reopen(None).await;
+
+        assert_restart_refusal(
+            page(
+                &storage,
+                &me,
+                &format!(r#"{{"limit":2,"sort":"id","cursor":"{cursor}"}}"#),
+            )
+            .await,
+            "the cursor of the earlier generation",
+        );
+
+        let mut seen = Vec::new();
+        let mut next: Option<String> = None;
+        for _ in 0..3 {
+            let args = match &next {
+                None => r#"{"limit":2,"sort":"id"}"#.to_owned(),
+                Some(c) => format!(r#"{{"limit":2,"sort":"id","cursor":"{c}"}}"#),
+            };
+            let walked = page(&storage, &me, &args).await.unwrap();
+            seen.extend(ids(&walked));
+            next = walked.next_cursor.map(|c| c.as_str().to_owned());
+        }
+        assert_eq!(seen, ["tsk_a", "tsk_b", "tsk_c", "tsk_d", "tsk_e"]);
+        assert!(next.is_none(), "the restarted walk ends with the rows");
+        storage.close().await.unwrap();
+    }
 }
