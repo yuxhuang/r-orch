@@ -3104,7 +3104,8 @@ impl Parent {
         within: Duration,
     ) -> std::result::Result<serde_json::Value, String> {
         let path = self.control().join("helper.json");
-        let deadline = tokio::time::Instant::now() + within;
+        let started = tokio::time::Instant::now();
+        let deadline = started + within;
         loop {
             match std::fs::read_to_string(&path) {
                 Ok(text) => {
@@ -3118,13 +3119,19 @@ impl Parent {
                 Some(Ok(None)) => {}
                 Some(Ok(Some(status))) => {
                     self.status = Some(status);
-                    return Err(format!("the parent ended ({status}) without announcing"));
+                    return Err(format!(
+                        "the parent ended ({status}) after {:?} before an announcement was observed (deadline {within:?})",
+                        started.elapsed()
+                    ));
                 }
                 Some(Err(e)) => return Err(format!("wait for the parent: {e}")),
                 None => return Err("the parent is gone".into()),
             }
             if tokio::time::Instant::now() >= deadline {
-                return Err(format!("no announcement within {within:?}"));
+                return Err(format!(
+                    "no announcement within {within:?}; parent still running at last poll after {:?}",
+                    started.elapsed()
+                ));
             }
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
@@ -3813,6 +3820,7 @@ async fn an_interruption_after_acquisition_and_before_the_announcement_keeps_the
 /// failing as well, the parent is killed and waited for all the same.
 #[tokio::test]
 async fn an_announcement_that_is_not_an_identity_is_named_and_cleanup_goes_on_during_an_unwind() {
+    const CONTROLLER_FAILED: &str = "the controller failed while it held a parent";
     let observer_root = fixture_root();
     image(observer_root.path());
     let observer = Observer::of(observer_root.path());
@@ -3831,6 +3839,7 @@ async fn an_announcement_that_is_not_an_identity_is_named_and_cleanup_goes_on_du
     ] {
         let why = try_identity_of(&invalid["helper"]).expect_err("not an identity");
         for stop_fails in [false, true] {
+            let case = format!("{invalid} stop_fails={stop_fails}");
             let sink = Sink::default();
             let seen = Arc::new(Mutex::new(None));
             let unwound = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(async {
@@ -3846,38 +3855,67 @@ async fn an_announcement_that_is_not_an_identity_is_named_and_cleanup_goes_on_du
                 let control = parent.control();
                 // Bounded: a stalled setup fails inside this future, so the
                 // guard settles and the test ends instead of waiting for ever.
-                let valid = parent
-                    .observe_announcement(WAIT)
-                    .await
-                    .expect("the acquired helper's announcement");
+                let started = tokio::time::Instant::now();
+                let valid = parent.observe_announcement(WAIT).await.unwrap_or_else(|why| {
+                    // These reads are a snapshot after the wait's decision. The
+                    // parent can still progress before cleanup takes over.
+                    let [dispatching, temporary, published] =
+                        ["dispatching", "helper.json.tmp", "helper.json"]
+                            .map(|name| std::fs::exists(control.join(name)));
+                    panic!(
+                        "{case}: {why}; publication snapshot: dispatching={dispatching:?}, temporary={temporary:?}, published={published:?}"
+                    );
+                });
+                let announced_after = started.elapsed();
                 // The acquired helper is a live process, observed here by the
                 // test itself: the invalid announcement that replaces its
                 // identity does not describe it.
                 let helper = identity_of(&valid["helper"]);
-                *seen.lock().unwrap() =
-                    Some((parent.root().to_path_buf(), observer.alive(&helper), helper));
+                *seen.lock().unwrap() = Some((
+                    parent.root().to_path_buf(),
+                    announced_after,
+                    observer.alive(&helper),
+                    helper,
+                ));
                 publish(&control, "helper.json", invalid.clone());
                 assert!(parent.helper.is_none(), "the guard cached nothing");
-                panic!("the controller failed while it held a parent");
+                std::panic::panic_any(CONTROLLER_FAILED);
             }))
             .await;
-            assert!(
-                unwound.is_err(),
-                "the unwind ran to its end, and so did the process"
-            );
-            let (root, alive, helper) = seen.lock().unwrap().take().unwrap();
+            let panic = unwound.expect_err("the controller should unwind");
+            // A setup panic also runs cleanup. Propagate it with its original
+            // diagnostic instead of treating it as the intended unwind.
+            if panic.downcast_ref::<&str>() != Some(&CONTROLLER_FAILED) {
+                let closed = sink
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                use std::io::Write;
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "{case}: cleanup after unexpected unwind: {closed:?}"
+                );
+                std::panic::resume_unwind(panic);
+            }
+            let (root, announced_after, alive, helper) =
+                seen.lock().unwrap().take().unwrap_or_else(|| {
+                    panic!("{case}: the intended unwind had no helper observation")
+                });
             let closed = sink
                 .lock()
                 .unwrap()
                 .take()
-                .expect("the unwind settled the parent");
-            let label = format!("{invalid} stop_fails={stop_fails}: {closed:?}");
+                .unwrap_or_else(|| panic!("{case}: the unwind did not settle the parent"));
+            let label = format!(
+                "{case}: announcement observed after {announced_after:?} (deadline {WAIT:?}), helper alive before unwind: {alive}; {closed:?}"
+            );
             assert!(alive, "{label}: the acquired helper was live");
             // The announcement is named, with the decoder's own reason, and the
             // failure is not hidden by the others: the stop either answered or
             // failed by itself.
             assert!(
-                closed.errors[0].ends_with(&format!("helper.json: not a helper identity: {why}")),
+                closed.errors.first().is_some_and(|error| {
+                    error.ends_with(&format!("helper.json: not a helper identity: {why}"))
+                }),
                 "{label}"
             );
             assert_eq!(closed.errors.len(), 1 + usize::from(stop_fails), "{label}");
