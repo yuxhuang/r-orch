@@ -288,6 +288,391 @@ async fn a_cursor_used_with_another_sort_or_filter_is_the_restart_refusal() {
     assert!(is_invalid_cursor(&error), "{error:?}");
 }
 
+/// A real SQLite `context.list` walk through the inactive dispatcher (R9, R10, R49, and
+/// "Cursors of the eight families other than Task"). A context entry is identified by its key,
+/// and the key never changes: the order is the key's original bytes ascending, whatever else of
+/// the entry is rewritten, and a walk must return every key exactly once, with its value and
+/// revision, at any page size, with the count of the filter when asked, and no cursor once the
+/// keys are exhausted. The page step itself is tested through `Storage` in `orch-infra`; this is
+/// the dispatcher's page arguments, rows, count and cursor over that adapter.
+mod sqlite_context_keys {
+    use super::*;
+    use orch_core::store::EntityKind;
+    use orch_infra::{
+        data_dir::{DataDir, Holder, LockKind},
+        sqlite::{SqliteStorage, StorageOptions},
+    };
+    use std::hash::{DefaultHasher, Hash, Hasher};
+
+    type Page = orch_proto::v3::page::Page<orch_proto::v3::revision::Versioned<serde_json::Value>>;
+
+    /// The longest key that a row keeps inline; one byte more is stored behind its digest.
+    const INLINE_KEY_BYTES: usize = 65_536;
+
+    /// Distinct keys in no particular order, chosen so that their bytes disagree with a
+    /// case-folding, length-first or number-aware order: upper case before lower, a key before
+    /// the keys that it begins, `k10` before `k2`, the empty key first, a NUL inside a key, and
+    /// non-ASCII keys after every ASCII one.
+    fn scrambled() -> Vec<String> {
+        [
+            "k2", "b", "é", "a b", "k10", "B", "k", "a\0b", "k00", "😀", "a-b", "", "Z", "ab", "a",
+            "aB", "€", "k0", "z", "k1", "A",
+        ]
+        .map(str::to_owned)
+        .to_vec()
+    }
+
+    /// The keys in the order of the sort `id`: their bytes ascending, computed here and never
+    /// by SQL.
+    fn ordered(keys: &[String]) -> Vec<String> {
+        let mut sorted = keys.to_vec();
+        sorted.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+        sorted.dedup();
+        assert_eq!(sorted.len(), keys.len(), "the keys are distinct");
+        // Labels only name a key in a failure message, but they name it unambiguously.
+        let mut named = labels(keys);
+        named.sort();
+        named.dedup();
+        assert_eq!(
+            named.len(),
+            keys.len(),
+            "the labels of the keys are distinct"
+        );
+        assert_ne!(sorted, keys, "the keys are seeded out of order");
+        sorted.reverse();
+        assert_ne!(
+            sorted, keys,
+            "the keys are not seeded in reverse order either"
+        );
+        sorted.reverse();
+        sorted
+    }
+
+    /// The value of a key, distinct for each key of a dataset and bound to the key's bytes.
+    fn value_of(key: &str) -> String {
+        let mut hasher = DefaultHasher::new();
+        key.hash(&mut hasher);
+        format!("{} bytes, {:016x}", key.len(), hasher.finish())
+    }
+
+    fn entry(key: &str, value: &str) -> ContextEntry {
+        ContextEntry {
+            key: key.into(),
+            value: value.into(),
+            created_at: "2026-12-19T00:00:00.000Z".into(),
+            updated_at: "2026-12-19T00:00:00.000Z".into(),
+            ttl_ms: None,
+            expires_at: None,
+        }
+    }
+
+    fn open(root: &tempfile::TempDir) -> SqliteStorage {
+        let data = DataDir::acquire(
+            &root.path().join("data"),
+            &Holder {
+                kind: LockKind::Daemon,
+                pid: std::process::id(),
+                started_at: "synthetic".into(),
+                binary_version: "test".into(),
+                executable: "/synthetic/orch".into(),
+            },
+        )
+        .unwrap();
+        SqliteStorage::open(Arc::new(data), StorageOptions::default()).unwrap()
+    }
+
+    /// A database holding `keys`, created one transaction each in the order given.
+    async fn seeded(root: &tempfile::TempDir, me: &Caller, keys: &[String]) -> SqliteStorage {
+        let storage = open(root);
+        for key in keys {
+            let entity = Entity::Context(entry(key, &value_of(key)));
+            storage
+                .transaction(me.clone(), Lane::Entities, move |unit| {
+                    unit.create(entity).map(|_| ())
+                })
+                .await
+                .unwrap();
+        }
+        storage
+    }
+
+    fn args(limit: usize, sort: Option<&str>, cursor: Option<&str>, count: bool) -> String {
+        let sort = sort.map_or_else(String::new, |s| format!(r#","sort":"{s}""#));
+        let cursor = cursor.map_or_else(String::new, |c| format!(r#","cursor":"{c}""#));
+        format!(r#"{{"limit":{limit}{sort}{cursor},"with_count":{count}}}"#)
+    }
+
+    async fn page(storage: &SqliteStorage, me: &Caller, args: &str) -> Page {
+        list_page(storage, me.clone(), &list("context.list", args))
+            .await
+            .unwrap_or_else(|e| panic!("{args}: {e:?}"))
+    }
+
+    /// Every page of a walk, first to last, each asked for with the same arguments.
+    async fn walk(
+        storage: &SqliteStorage,
+        me: &Caller,
+        limit: usize,
+        sort: Option<&str>,
+        count: bool,
+    ) -> Vec<Page> {
+        let mut pages = vec![page(storage, me, &args(limit, sort, None, count)).await];
+        while let Some(cursor) = pages.last().unwrap().next_cursor.clone() {
+            assert!(pages.len() < 1000, "the walk does not end");
+            let next = args(limit, sort, Some(cursor.as_str()), count);
+            pages.push(page(storage, me, &next).await);
+        }
+        pages
+    }
+
+    /// A key as a failure message shows it: whole when short, else its length and its end, so
+    /// that two keys of 65,536 bytes are not printed in full. A label only describes a key and
+    /// is never compared: two different long keys can share one.
+    fn labels(keys: &[String]) -> Vec<String> {
+        keys.iter()
+            .map(|key| match key.len() {
+                0..=32 => format!("{key:?}"),
+                len => {
+                    let end: Vec<char> = key.chars().rev().take(3).collect();
+                    format!(
+                        "{len} bytes ending {:?}",
+                        end.into_iter().rev().collect::<String>()
+                    )
+                }
+            })
+            .collect()
+    }
+
+    /// `seen` holds exactly the keys of `expected`, in order, compared byte for byte. A failure
+    /// names the first position and byte at which they differ, because the labels of two long
+    /// keys that differ in the middle read the same.
+    fn assert_keys(seen: &[String], expected: &[String], at: &str) {
+        if seen == expected {
+            return;
+        }
+        let position = seen
+            .iter()
+            .zip(expected)
+            .position(|(a, b)| a != b)
+            .unwrap_or(seen.len().min(expected.len()));
+        let byte = seen
+            .get(position)
+            .zip(expected.get(position))
+            .map(|(a, b)| {
+                a.bytes()
+                    .zip(b.bytes())
+                    .position(|(x, y)| x != y)
+                    .unwrap_or(a.len().min(b.len()))
+            });
+        panic!(
+            "{at}: every key once, by bytes: saw {:?}, expected {:?}; first difference at key \
+             {position}, byte {byte:?}",
+            labels(seen),
+            labels(expected)
+        );
+    }
+
+    fn keys_of(page: &Page) -> Vec<String> {
+        page.items
+            .iter()
+            .map(|i| i.entity["key"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    /// A walk that returned every key of `expected` once, in order, with the value of each key
+    /// and revision 1, in `ceil(n / limit)` full pages and a last one, a cursor on every page
+    /// but the last, and the count of the filter on every page exactly when it was asked for.
+    fn assert_exact_walk(pages: &[Page], expected: &[String], limit: usize, count: bool) {
+        let at = format!("limit {limit}, count {count}");
+        assert_eq!(pages.len(), expected.len().div_ceil(limit), "{at}: pages");
+        let mut seen = Vec::new();
+        let mut cursors = Vec::new();
+        for (position, page) in pages.iter().enumerate() {
+            let last = position + 1 == pages.len();
+            let rest = expected.len() - position * limit;
+            assert_eq!(
+                page.items.len(),
+                rest.min(limit),
+                "{at}: page {position} is full"
+            );
+            assert_eq!(
+                page.next_cursor.is_none(),
+                last,
+                "{at}: cursor of page {position}"
+            );
+            assert_eq!(
+                page.total,
+                count.then_some(expected.len() as u64),
+                "{at}: count"
+            );
+            for item in &page.items {
+                let key = item.entity["key"].as_str().unwrap();
+                assert_eq!(
+                    item.entity["value"],
+                    value_of(key),
+                    "{at}: value of {key:?}"
+                );
+                assert_eq!(item.revision.get(), 1, "{at}: revision of {key:?}");
+            }
+            seen.extend(keys_of(page));
+            cursors.extend(page.next_cursor.iter().map(|c| c.as_str().to_owned()));
+        }
+        assert_keys(&seen, expected, &at);
+        assert!(
+            cursors.iter().all(|c| !c.is_empty()),
+            "{at}: cursors are text"
+        );
+        cursors.sort();
+        cursors.dedup();
+        assert_eq!(
+            cursors.len(),
+            pages.len() - 1,
+            "{at}: each cursor names its own place"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_walk_by_key_returns_every_key_once_in_byte_order_at_every_page_size() {
+        let root = tempfile::tempdir().unwrap();
+        let me = owner("me", "p");
+        let keys = scrambled();
+        let storage = seeded(&root, &me, &keys).await;
+        let expected = ordered(&keys);
+        let n = expected.len();
+        for sort in [Some("id"), None] {
+            for limit in [1, 2, 3, 4, 5, 7, 10, n - 1, n, n + 1] {
+                let pages = walk(&storage, &me, limit, sort, true).await;
+                assert_exact_walk(&pages, &expected, limit, true);
+            }
+            let pages = walk(&storage, &me, 2, sort, false).await;
+            assert_exact_walk(&pages, &expected, 2, false);
+        }
+        // Without paging arguments a list is one page of up to 100 rows.
+        let all = page(&storage, &me, "{}").await;
+        assert_keys(&keys_of(&all), &expected, "no paging arguments");
+        assert!(all.next_cursor.is_none() && all.total.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_walk_by_key_crosses_the_inline_key_limit_and_shared_prefixes_exactly_once() {
+        let root = tempfile::tempdir().unwrap();
+        let me = owner("me", "p");
+        let inline = "x".repeat(INLINE_KEY_BYTES);
+        // Keys behind a digest share the 65,536 bytes of an inline key: only the original bytes
+        // order them, and their digests order them differently.
+        let keys: Vec<String> = [
+            format!("{inline}b"),
+            "Z".to_owned(),
+            inline.clone(),
+            "a".to_owned(),
+            format!("{inline}a"),
+            "é".to_owned(),
+            format!("{inline}{}", "a".repeat(5)),
+            "x".repeat(INLINE_KEY_BYTES - 1),
+            format!("{inline}é"),
+        ]
+        .to_vec();
+        assert!(keys.iter().any(|k| k.len() == INLINE_KEY_BYTES));
+        assert_eq!(
+            keys.iter().filter(|k| k.len() > INLINE_KEY_BYTES).count(),
+            4
+        );
+        let storage = seeded(&root, &me, &keys).await;
+        let expected = ordered(&keys);
+        for limit in [1, 2, 3, 4, expected.len()] {
+            let pages = walk(&storage, &me, limit, Some("id"), true).await;
+            assert_exact_walk(&pages, &expected, limit, true);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_walk_by_key_is_stable_while_values_change_and_keys_come_and_go_between_pages() {
+        let root = tempfile::tempdir().unwrap();
+        let me = owner("me", "p");
+        let keys: Vec<String> = ["k5", "k1", "k8", "k3", "k6", "k2", "k7", "k4"]
+            .map(str::to_owned)
+            .to_vec();
+        let storage = seeded(&root, &me, &keys).await;
+        let first = page(&storage, &me, &args(2, Some("id"), None, true)).await;
+        assert_eq!(keys_of(&first), ["k1", "k2"]);
+        assert_eq!(first.total, Some(8));
+        // Between the pages: the value of a returned key and of one not yet reached change, the
+        // key that ends the page and the next one are deleted, and keys are created before the
+        // cursor, between it and the next row, and after the last row.
+        let changed = storage
+            .transaction(me.clone(), Lane::Entities, |unit| {
+                for (key, value) in [("k1", "rewritten k1"), ("k5", "rewritten k5")] {
+                    let rev = unit.get(EntityKind::Context, key)?.unwrap().revision;
+                    unit.update(Entity::Context(entry(key, value)), rev)?;
+                }
+                for key in ["k2", "k3"] {
+                    let rev = unit.get(EntityKind::Context, key)?.unwrap().revision;
+                    unit.delete(EntityKind::Context, key, rev)?;
+                }
+                for key in ["k0", "k25", "k9"] {
+                    unit.create(Entity::Context(entry(key, &value_of(key))))?;
+                }
+                Ok(())
+            })
+            .await;
+        changed.unwrap();
+        let mut resumed = Vec::new();
+        let mut shapes = Vec::new();
+        let mut cursor = first.next_cursor.map(|c| c.as_str().to_owned());
+        while let Some(c) = cursor {
+            assert!(
+                shapes.len() < 4,
+                "the resumed walk ends after four pages; so far {shapes:?}"
+            );
+            let next = page(&storage, &me, &args(2, Some("id"), Some(&c), true)).await;
+            shapes.push((next.items.len(), next.next_cursor.is_some()));
+            assert_eq!(
+                next.total,
+                Some(9),
+                "the count is of the filter as it now is"
+            );
+            resumed.extend(next.items.iter().map(|i| {
+                (
+                    i.entity["key"].as_str().unwrap().to_owned(),
+                    i.entity["value"].as_str().unwrap().to_owned(),
+                    i.revision.get(),
+                )
+            }));
+            cursor = next.next_cursor.map(|c| c.as_str().to_owned());
+        }
+        // Seven rows at two a page: three full pages with a cursor, then one row and none.
+        assert_eq!(
+            shapes,
+            [(2, true), (2, true), (2, true), (1, false)],
+            "the resumed pages: rows, and whether a cursor follows"
+        );
+        let current = |key: &str, rev: u64| (key.to_owned(), value_of(key), rev);
+        assert_eq!(
+            resumed,
+            [
+                current("k25", 1),
+                current("k4", 1),
+                ("k5".to_owned(), "rewritten k5".to_owned(), 2),
+                current("k6", 1),
+                current("k7", 1),
+                current("k8", 1),
+                current("k9", 1),
+            ],
+            "after the cursor: every key present throughout once, new keys included, and no key \
+             of before it"
+        );
+        // A new walk is in key order, so a rewritten key keeps its place.
+        let fresh = walk(&storage, &me, 3, Some("id"), true).await;
+        let fresh_keys: Vec<String> = fresh.iter().flat_map(keys_of).collect();
+        assert_eq!(
+            fresh_keys,
+            ["k0", "k1", "k25", "k4", "k5", "k6", "k7", "k8", "k9"]
+        );
+        assert_eq!(fresh[0].items[1].entity["value"], "rewritten k1");
+        assert_eq!(fresh[0].items[1].revision.get(), 2);
+    }
+}
+
 #[tokio::test]
 async fn a_page_that_cannot_be_exact_is_refused_before_the_storage_is_read() {
     let storage = Counting::new();
