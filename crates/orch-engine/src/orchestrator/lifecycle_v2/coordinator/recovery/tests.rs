@@ -1,3 +1,5 @@
+mod pagination;
+
 use super::*;
 use crate::container::{
     diagnostic_fixture::{self, NativeRuntimePorts},
@@ -40,6 +42,7 @@ fn caller() -> Caller {
 struct Processes {
     observed: Mutex<Option<ProcessStart>>,
     probes: AtomicUsize,
+    absent_pid: Option<u32>,
 }
 
 impl Processes {
@@ -52,6 +55,7 @@ impl Processes {
         Self {
             observed: Mutex::new(identity.map(|value| ProcessStart::from_recorded(value).unwrap())),
             probes: AtomicUsize::new(0),
+            absent_pid: None,
         }
     }
 }
@@ -67,8 +71,11 @@ impl HeldProcessManager for Processes {
     }
 
     fn observe(&self, pid: u32) -> orch_core::Result<Option<ProcessStart>> {
-        assert_eq!(pid, PID);
         self.probes.fetch_add(1, Ordering::SeqCst);
+        if self.absent_pid == Some(pid) {
+            return Ok(None);
+        }
+        assert_eq!(pid, PID);
         Ok(self.observed.lock().unwrap().clone())
     }
 
