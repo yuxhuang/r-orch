@@ -196,6 +196,252 @@ async fn every_paged_family_pages_by_the_sort_id() {
     assert!(context.next_cursor.is_some());
 }
 
+/// A real SQLite `task.list` walk by `id` over task IDs that share a long prefix and are longer
+/// than a cursor token can carry whole (R9, R10, R49, the `Cursor` row). The token of such an ID
+/// is a reference to the row and holds a prefix, a length and a digest; the walk through the
+/// inactive dispatcher must still return every row exactly once, in byte order, with a bounded
+/// cursor, the count of the filter and an exhausted cursor at the end.
+mod sqlite_long_ids {
+    use super::*;
+    use orch_domain::TaskStatus;
+    use orch_infra::{
+        data_dir::{DataDir, Holder, LockKind},
+        sqlite::{SqliteStorage, StorageOptions},
+    };
+
+    type Page = orch_proto::v3::page::Page<orch_proto::v3::revision::Versioned<serde_json::Value>>;
+
+    /// Bytes of ID that a token of `sort = id` carries whole: its 256 raw bytes less the
+    /// 26-byte header (spec, `Cursor` row). One byte more and the token holds a reference.
+    const INLINE_ID_BYTES: usize = 230;
+    /// A token is at most 512 bytes of text.
+    const TOKEN_BYTES: usize = 512;
+    /// The longest stored ID.
+    const MAX_ID_BYTES: usize = 65_536;
+
+    /// An ID of exactly `len` bytes that begins with `tag`.
+    fn id_of(len: usize, tag: &str) -> String {
+        format!("{tag}{}", "k".repeat(len - tag.len()))
+    }
+
+    /// Distinct IDs in no particular order: two short ones that bracket the rest; consecutive
+    /// lengths on both sides of the inline capacity, each the prefix of the next; a prefix of 400
+    /// bytes that is an ID itself and four siblings that it begins, three of one length (only
+    /// the digest tells those apart); and three of the longest length that share all but their
+    /// last byte.
+    fn dataset() -> Vec<String> {
+        let mut ids = vec!["tsk_z".to_owned(), "tsk_a".to_owned()];
+        for len in [
+            INLINE_ID_BYTES + 2,
+            INLINE_ID_BYTES - 1,
+            INLINE_ID_BYTES + 1,
+            INLINE_ID_BYTES,
+        ] {
+            ids.push(id_of(len, "tsk_b"));
+        }
+        let shared = format!("tsk_s{}", "s".repeat(395));
+        for tail in ["3", "", "22", "1", "2"] {
+            ids.push(format!("{shared}{tail}"));
+        }
+        let longest = format!("tsk_q{}", "q".repeat(MAX_ID_BYTES - 6));
+        for tail in ["b", "c", "a"] {
+            ids.push(format!("{longest}{tail}"));
+        }
+        ids
+    }
+
+    /// The dataset in the order of the sort `id`, the bytes of the IDs ascending.
+    fn ordered() -> Vec<String> {
+        let mut ids = dataset();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), dataset().len(), "the dataset's IDs are distinct");
+        ids
+    }
+
+    /// Every second row of the order is done: the filters then skip over rows of the other
+    /// status, as a page boundary on a long ID rarely falls on the next row of the filter.
+    fn status_of(position: usize) -> TaskStatus {
+        if position.is_multiple_of(2) {
+            TaskStatus::Todo
+        } else {
+            TaskStatus::Done
+        }
+    }
+
+    fn open(root: &tempfile::TempDir) -> SqliteStorage {
+        let data = DataDir::acquire(
+            &root.path().join("data"),
+            &Holder {
+                kind: LockKind::Daemon,
+                pid: std::process::id(),
+                started_at: "synthetic".into(),
+                binary_version: "test".into(),
+                executable: "/synthetic/orch".into(),
+            },
+        )
+        .unwrap();
+        SqliteStorage::open(Arc::new(data), StorageOptions::default()).unwrap()
+    }
+
+    async fn seeded(root: &tempfile::TempDir, me: &Caller) -> SqliteStorage {
+        let storage = open(root);
+        for (position, id) in ordered().into_iter().enumerate().rev() {
+            let mut entity = task(&id);
+            entity.status = status_of(position);
+            storage
+                .transaction(me.clone(), Lane::Entities, move |unit| {
+                    unit.create(Entity::Task(Box::new(entity))).map(|_| ())
+                })
+                .await
+                .unwrap();
+        }
+        storage
+    }
+
+    async fn page(storage: &SqliteStorage, me: &Caller, args: &str) -> Page {
+        list_page(storage, me.clone(), &list("task.list", args))
+            .await
+            .unwrap_or_else(|e| panic!("{args}: {e:?}"))
+    }
+
+    /// The first two hex digits of a token are its kind: 1 holds the last ID whole and 2 holds
+    /// a reference to it (the layout of `task_adapter/cursor.rs`).
+    fn kind(token: &str) -> &str {
+        &token[..2]
+    }
+
+    /// Walks `task.list` by `id` in pages of `limit`, with the status filter `status` if any,
+    /// and checks every page against `expected`, the rows of the filter in order.
+    async fn walk(
+        storage: &SqliteStorage,
+        me: &Caller,
+        status: Option<&str>,
+        limit: usize,
+        with_count: bool,
+        expected: &[String],
+    ) -> Vec<(Vec<String>, Option<String>)> {
+        let filter = status.map_or_else(String::new, |s| format!(r#","status":"{s}""#));
+        let mut pages = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let resume = cursor
+                .as_ref()
+                .map_or_else(String::new, |c| format!(r#","cursor":"{c}""#));
+            let args = format!(
+                r#"{{"limit":{limit},"sort":"id"{filter},"with_count":{with_count}{resume}}}"#
+            );
+            let page = page(storage, me, &args).await;
+            assert_eq!(
+                page.total,
+                with_count.then(|| u64::try_from(expected.len()).unwrap()),
+                "{args}: the count is of the whole filter, and only when asked"
+            );
+            assert!(page.items.iter().all(|i| i.revision.get() == 1), "{args}");
+            cursor = page.next_cursor.as_ref().map(|c| c.as_str().to_owned());
+            pages.push((ids(&page), cursor.clone()));
+            assert!(
+                pages.len() <= expected.len(),
+                "{args}: the walk does not end"
+            );
+            if cursor.is_none() {
+                break;
+            }
+        }
+        let got: Vec<_> = pages.iter().flat_map(|(ids, _)| ids.clone()).collect();
+        assert_eq!(
+            got, expected,
+            "{status:?} limit {limit}: every row once, in byte order"
+        );
+        assert_eq!(
+            pages.len(),
+            expected.len().div_ceil(limit),
+            "{status:?} {limit}"
+        );
+        for (n, (page, token)) in pages.iter().enumerate() {
+            let last = n + 1 == pages.len();
+            assert!(!page.is_empty(), "no empty page, even at the end");
+            assert!(last || page.len() == limit, "a short page is the last");
+            // Exhausted exactly with the rows, a full last page included.
+            assert_eq!(token.is_none(), last, "{status:?} limit {limit} page {n}");
+            let Some(token) = token else { continue };
+            assert!(token.len() <= TOKEN_BYTES, "{} bytes", token.len());
+            assert!(
+                token
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            );
+            let whole = page.last().unwrap().len() <= INLINE_ID_BYTES;
+            assert_eq!(kind(token), if whole { "01" } else { "02" }, "page {n}");
+        }
+        pages
+    }
+
+    #[tokio::test]
+    async fn a_walk_by_id_crosses_the_inline_capacity_and_shared_prefixes_exactly_once() {
+        let root = tempfile::tempdir().unwrap();
+        let me = owner("me", "p");
+        let storage = seeded(&root, &me).await;
+        let all = ordered();
+        assert!(all.iter().any(|id| id.len() == MAX_ID_BYTES));
+        assert!(all.iter().any(|id| id.len() == INLINE_ID_BYTES));
+        assert!(all.iter().any(|id| id.len() == INLINE_ID_BYTES + 1));
+
+        // The sibling IDs of the 400-byte prefix sort by bytes, the prefix itself first.
+        let siblings: Vec<_> = all.iter().filter(|id| id.starts_with("tsk_ss")).collect();
+        assert_eq!(siblings.len(), 5);
+        assert_eq!(siblings[0].len(), 400);
+        assert!(
+            siblings[1..]
+                .iter()
+                .all(|id| (401..=402).contains(&id.len()))
+        );
+
+        // Page sizes that end a page on every kind of row, and 7 and 14, which divide the rows.
+        for limit in [1, 2, 3, 4, 7, 14] {
+            let pages = walk(&storage, &me, None, limit, true, &all).await;
+            if limit == 1 {
+                // Every row is a page end, so both kinds of token and every sibling of a prefix.
+                let kinds: Vec<_> = pages.iter().filter_map(|p| p.1.as_deref()).collect();
+                assert_eq!(kinds.len(), all.len() - 1);
+                // Ten IDs are longer than the capacity: two of the boundary run, the five
+                // siblings of the prefix and the three of the longest length.
+                assert_eq!(kinds.iter().filter(|t| kind(t) == "02").count(), 10);
+                assert_eq!(kinds.iter().filter(|t| kind(t) == "01").count(), 3);
+                // A cursor holds no snapshot: presented again, it returns the same page.
+                for (n, token) in kinds.iter().enumerate() {
+                    let args = format!(r#"{{"limit":1,"sort":"id","cursor":"{token}"}}"#);
+                    assert_eq!(ids(&page(&storage, &me, &args).await), pages[n + 1].0);
+                }
+            }
+        }
+        // A count only when asked, and nothing else changes.
+        walk(&storage, &me, None, 2, false, &all).await;
+        storage.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_filtered_walk_by_id_over_long_ids_returns_the_rows_of_the_filter_once() {
+        let root = tempfile::tempdir().unwrap();
+        let me = owner("me", "p");
+        let storage = seeded(&root, &me).await;
+        let all = ordered();
+        for (status, parity) in [("todo", 0), ("done", 1)] {
+            let expected: Vec<_> = all
+                .iter()
+                .enumerate()
+                .filter(|(position, _)| position % 2 == parity)
+                .map(|(_, id)| id.clone())
+                .collect();
+            assert_eq!(expected.len(), all.len() / 2);
+            for limit in [1, 2, 3, 7] {
+                walk(&storage, &me, Some(status), limit, true, &expected).await;
+            }
+        }
+        storage.close().await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn a_walk_returns_each_row_present_throughout_exactly_once() {
     let storage = Counting::new();
