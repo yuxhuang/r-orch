@@ -2,25 +2,32 @@
 //!
 //! Inactive: these tests drive `MeasuredTick` directly. Nothing in the daemon's
 //! tick calls it.
+//!
+//! The first group hands the walk a context of its own making (`tick`). The
+//! second, from "Leases and retries" on, takes one snapshot and a tick time
+//! (`tick_snapshot`) and reads the leases, the runs they name and every retry
+//! from that same snapshot (#860).
 
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use orch_core::scheduler::{Decision, Scheduler, SchedulerView};
+use orch_core::scheduler::{Decision, LeasePhase, LeaseView, RetryWait, Scheduler, SchedulerView};
+use orch_core::store::leases::{Lease, NewLease};
+use orch_core::store::retries::{Retry, RetryCursor, RetryPage};
 use orch_core::store::{
     Caller, Entity, EntityKind, Filter, Lane, Page, PageRequest, Principal, ReadSnapshot, Record,
     Revision, Sort, Storage, StorageExt, StoreError,
 };
-use orch_core::test_support::{make_agent, make_task};
+use orch_core::test_support::{make_agent, make_run, make_task};
 use orch_domain::TaskStatus::{self, Cancelled, Done, Failed, InProgress, Retrying, Review, Todo};
-use orch_domain::{Agent, Task};
+use orch_domain::{Agent, RemoteRef, Run, RunStatus, Task};
 use orch_engine::scheduler::LegacyScheduler;
 use orch_engine::scheduler::metrics::{MonotonicClock, TickSample};
 use orch_engine::scheduler::stored::{
-    Defect, MeasuredTick, PageSource, StoredInputError, TickContext,
+    Defect, MeasuredTick, PageSource, StoredInputError, TickContext, TickSettings, TickSource,
 };
 use orch_infra::data_dir::{DataDir, Holder, LockKind};
 use orch_infra::sqlite::{SqliteStorage, StorageOptions};
@@ -640,6 +647,641 @@ async fn the_duration_is_the_decision_alone(storage: &dyn Storage) {
     assert_eq!(clock.reads(), 4);
 }
 
+// ── Leases and retries from one snapshot (#860) ─────────────────────────────
+
+async fn put_runs(storage: &dyn Storage, runs: Vec<Run>) {
+    storage
+        .transaction(caller(), Lane::Entities, move |unit| {
+            for run in runs {
+                unit.create(Entity::Run(Box::new(run)))?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+fn run(id: &str, task: &str, agent: &str, status: RunStatus) -> Run {
+    Run {
+        id: id.into(),
+        task_id: task.into(),
+        agent_id: agent.into(),
+        status,
+        ..make_run()
+    }
+}
+
+async fn claim(storage: &dyn Storage, task: &str, agent: &str, run: &str) -> Lease {
+    let new = NewLease {
+        task: task.into(),
+        agent: agent.into(),
+        run: run.into(),
+    };
+    match storage
+        .transaction(caller(), Lane::Claims, move |unit| {
+            unit.claim_lease(&new, 0)
+        })
+        .await
+        .unwrap()
+    {
+        orch_core::store::leases::ClaimOutcome::Granted(lease) => lease,
+        held => panic!("the claim was refused: {held:?}"),
+    }
+}
+
+fn retry(task: &str, due_at: i64) -> Retry {
+    Retry {
+        task: task.into(),
+        attempt: 1,
+        due_at,
+        error: "synthetic".into(),
+    }
+}
+
+async fn put_retries(storage: &dyn Storage, rows: Vec<Retry>) {
+    storage
+        .transaction(caller(), Lane::Entities, move |unit| {
+            for row in &rows {
+                unit.put_retry(row)?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+fn retrying(id: &str) -> Task {
+    Task {
+        attempts: 1,
+        ..task(id, Retrying)
+    }
+}
+
+fn remote_agent(id: &str) -> Agent {
+    Agent {
+        remote: Some(RemoteRef {
+            alias: "synthetic-peer".into(),
+            online: true,
+        }),
+        ..agent(id)
+    }
+}
+
+/// The 1.0 selection, keeping the last view it was asked to decide.
+#[derive(Clone, Default)]
+struct Capture(Arc<Mutex<Option<SchedulerView>>>);
+
+impl Capture {
+    fn view(&self) -> SchedulerView {
+        self.0.lock().unwrap().take().expect("a tick was decided")
+    }
+}
+
+impl Scheduler for Capture {
+    fn decide(&self, view: &SchedulerView) -> Decision {
+        *self.0.lock().unwrap() = Some(view.clone());
+        LegacyScheduler.decide(view)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Read {
+    Leases,
+    Run,
+    Retries,
+}
+
+type ReshapeLeases = fn(&mut Vec<Lease>);
+type ReshapeRetries = fn(call: usize, &mut RetryPage);
+
+/// A snapshot as a stored tick sees it, counting the reads of each kind and
+/// optionally failing the n-th of one kind or reshaping what a read returned.
+struct Tap<'a> {
+    inner: &'a dyn ReadSnapshot,
+    pages: AtomicUsize,
+    leases: AtomicUsize,
+    runs: AtomicUsize,
+    retries: AtomicUsize,
+    fail: Option<(Read, usize)>,
+    reshape_leases: Option<ReshapeLeases>,
+    reshape_retries: Option<ReshapeRetries>,
+    run_of_another_kind: bool,
+}
+
+impl<'a> Tap<'a> {
+    fn of(inner: &'a dyn ReadSnapshot) -> Self {
+        Self {
+            inner,
+            pages: AtomicUsize::new(0),
+            leases: AtomicUsize::new(0),
+            runs: AtomicUsize::new(0),
+            retries: AtomicUsize::new(0),
+            fail: None,
+            reshape_leases: None,
+            reshape_retries: None,
+            run_of_another_kind: false,
+        }
+    }
+
+    fn count(&self, kind: Read) -> Result<usize, StoreError> {
+        let counter = match kind {
+            Read::Leases => &self.leases,
+            Read::Run => &self.runs,
+            Read::Retries => &self.retries,
+        };
+        let call = counter.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.fail == Some((kind, call)) {
+            return Err(StoreError::InvalidPage("injected read failure".into()));
+        }
+        Ok(call)
+    }
+
+    fn reads(&self) -> [usize; 4] {
+        [&self.pages, &self.leases, &self.runs, &self.retries].map(|n| n.load(Ordering::SeqCst))
+    }
+}
+
+#[async_trait]
+impl PageSource for Tap<'_> {
+    async fn list(
+        &self,
+        filter: &Filter,
+        request: &PageRequest,
+    ) -> Result<Page<Record>, StoreError> {
+        self.pages.fetch_add(1, Ordering::SeqCst);
+        ReadSnapshot::list(self.inner, filter, request).await
+    }
+}
+
+#[async_trait]
+impl TickSource for Tap<'_> {
+    async fn leases(&self) -> Result<Vec<Lease>, StoreError> {
+        self.count(Read::Leases)?;
+        let mut rows = self.inner.read_leases().await?;
+        if let Some(reshape) = self.reshape_leases {
+            reshape(&mut rows);
+        }
+        Ok(rows)
+    }
+
+    async fn run(&self, id: &str) -> Result<Option<Record>, StoreError> {
+        self.count(Read::Run)?;
+        if self.run_of_another_kind {
+            return Ok(Some(page_one_row()));
+        }
+        ReadSnapshot::get(self.inner, EntityKind::Run, id).await
+    }
+
+    async fn retries(
+        &self,
+        after: Option<&RetryCursor>,
+        limit: usize,
+    ) -> Result<RetryPage, StoreError> {
+        let call = self.count(Read::Retries)?;
+        let mut page = self.inner.read_retries(after, limit).await?;
+        if let Some(reshape) = self.reshape_retries {
+            reshape(call, &mut page);
+        }
+        Ok(page)
+    }
+}
+
+/// One tick of `storage` over a fresh snapshot, with `max_local_runs` slots.
+async fn snapshot_tick(
+    storage: &dyn Storage,
+    measured: &mut MeasuredTick<impl Scheduler, Shared>,
+    now_ms: i64,
+    max_local_runs: usize,
+) -> Result<Decision, StoredInputError> {
+    let snapshot = storage.read(caller()).await.unwrap();
+    measured
+        .tick_snapshot(snapshot.as_ref(), now_ms, TickSettings::new(max_local_runs))
+        .await
+}
+
+fn lease_view(task: &str, agent: &str, phase: LeasePhase, remote: bool) -> LeaseView {
+    LeaseView {
+        task_id: task.into(),
+        agent_id: Some(agent.into()),
+        phase,
+        remote,
+    }
+}
+
+fn wait(task: &str, due_at_ms: i64) -> RetryWait {
+    RetryWait {
+        task_id: task.into(),
+        due_at_ms,
+    }
+}
+
+/// An agent holds a running lease, another is free, three retries wait beyond
+/// the first page of two, and a control is runnable. The reserved agent comes
+/// first in the agent order, so only its lease keeps the control off it, and the
+/// retry of the page after the first is the one a short walk would lose.
+async fn seed_reserved_agent_and_waiting_retries(storage: &dyn Storage) {
+    seed(
+        storage,
+        vec![
+            task("tsk_leased", InProgress),
+            retrying("tsk_wait_a"),
+            retrying("tsk_wait_b"),
+            retrying("tsk_wait_c"),
+            task("tsk_control", Todo),
+        ],
+        vec![agent("agt_reserved"), agent("agt_other")],
+    )
+    .await;
+    put_runs(
+        storage,
+        vec![run(
+            "run_leased",
+            "tsk_leased",
+            "agt_reserved",
+            RunStatus::Running,
+        )],
+    )
+    .await;
+    claim(storage, "tsk_leased", "agt_reserved", "run_leased").await;
+    // Due order is c, b, a: the task that is first to dispatch is the last to wait.
+    put_retries(
+        storage,
+        vec![
+            retry("tsk_wait_a", 7_000),
+            retry("tsk_wait_b", 6_000),
+            retry("tsk_wait_c", 5_000),
+        ],
+    )
+    .await;
+}
+
+async fn a_reserved_agent_and_a_future_retry_decide_the_tick(storage: &dyn Storage) {
+    seed_reserved_agent_and_waiting_retries(storage).await;
+    let capture = Capture::default();
+    let clock = Shared::default();
+    let mut measured = MeasuredTick::new(capture.clone(), clock.clone()).with_page_limit(2);
+
+    // Before any retry is due, and with the only free agent being `agt_other`.
+    let snapshot = storage.read(caller()).await.unwrap();
+    let tap = Tap::of(snapshot.as_ref());
+    let decision = measured
+        .tick_snapshot(&tap, 1_000, TickSettings::new(3))
+        .await
+        .unwrap();
+    let view = capture.view();
+    assert_eq!(
+        view.leases,
+        [lease_view(
+            "tsk_leased",
+            "agt_reserved",
+            LeasePhase::Running,
+            false
+        )]
+    );
+    assert_eq!(
+        view.retries,
+        [
+            wait("tsk_wait_c", 5_000),
+            wait("tsk_wait_b", 6_000),
+            wait("tsk_wait_a", 7_000)
+        ],
+        "every retry, the last of them after the first page, in due order"
+    );
+    assert_eq!((view.now_ms, view.max_local_runs), (1_000, 3));
+    assert!(view.paused_goals.is_empty() && view.controller.is_none());
+    assert_eq!(
+        view.tasks
+            .iter()
+            .map(|t| t.task.id.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "tsk_leased",
+            "tsk_wait_a",
+            "tsk_wait_b",
+            "tsk_wait_c",
+            "tsk_control"
+        ]
+    );
+    assert_eq!(
+        view.agents
+            .iter()
+            .map(|a| a.agent.id.as_str())
+            .collect::<Vec<_>>(),
+        ["agt_reserved", "agt_other"]
+    );
+    // Five tasks and two agents over pages of two, then one lease, its run and
+    // two pages of retries, all of the one snapshot.
+    assert_eq!(tap.reads(), [3 + 1, 1, 1, 2]);
+    // The reservation keeps the control off the first agent, and the three
+    // retrying tasks, which sort ahead of it, are all still waiting.
+    assert_eq!(pairs(&decision), [("tsk_control", "agt_other")]);
+    assert!(decision.held.is_empty(), "{decision:?}");
+    assert_eq!(clock.reads(), 2);
+
+    // At the last deadline every retry is due, and the first in dispatch order
+    // takes the one agent that is free.
+    let decision = snapshot_tick(storage, &mut measured, 7_000, 3)
+        .await
+        .unwrap();
+    assert_eq!(pairs(&decision), [("tsk_wait_a", "agt_other")]);
+    assert_eq!(capture.view().retries.len(), 3, "a due retry is still read");
+}
+
+async fn lease_phase_and_locality_come_from_the_same_snapshot(storage: &dyn Storage) {
+    seed(
+        storage,
+        vec![
+            task("tsk_running", InProgress),
+            task("tsk_preparing", InProgress),
+            task("tsk_remote", InProgress),
+            task("tsk_claimed", InProgress),
+            task("tsk_draining", InProgress),
+            task("tsk_control_1", Todo),
+            task("tsk_control_2", Todo),
+            task("tsk_control_3", Todo),
+        ],
+        vec![
+            agent("agt_1_run"),
+            agent("agt_2_prep"),
+            remote_agent("agt_3_remote_run"),
+            agent("agt_4_claim"),
+            agent("agt_5_drain"),
+            remote_agent("agt_6_remote_free"),
+        ],
+    )
+    .await;
+    put_runs(
+        storage,
+        vec![
+            run("run_1", "tsk_running", "agt_1_run", RunStatus::Running),
+            run("run_2", "tsk_preparing", "agt_2_prep", RunStatus::Preparing),
+            run(
+                "run_3",
+                "tsk_remote",
+                "agt_3_remote_run",
+                RunStatus::Running,
+            ),
+            run("run_5", "tsk_draining", "agt_5_drain", RunStatus::Succeeded),
+        ],
+    )
+    .await;
+    claim(storage, "tsk_running", "agt_1_run", "run_1").await;
+    claim(storage, "tsk_preparing", "agt_2_prep", "run_2").await;
+    claim(storage, "tsk_remote", "agt_3_remote_run", "run_3").await;
+    // A claim with no run recorded.
+    claim(storage, "tsk_claimed", "agt_4_claim", "run_4").await;
+    claim(storage, "tsk_draining", "agt_5_drain", "run_5").await;
+
+    let capture = Capture::default();
+    let mut measured = MeasuredTick::new(capture.clone(), Shared::default()).with_page_limit(3);
+    // Two local slots are in use of three. The first control takes the third on
+    // the agent whose claim holds no agent; the second finds the local slots
+    // full and goes to the free peer's agent.
+    let decision = snapshot_tick(storage, &mut measured, 0, 3).await.unwrap();
+    assert_eq!(
+        capture.view().leases,
+        [
+            lease_view("tsk_claimed", "agt_4_claim", LeasePhase::Claimed, false),
+            lease_view("tsk_draining", "agt_5_drain", LeasePhase::Draining, false),
+            lease_view("tsk_preparing", "agt_2_prep", LeasePhase::Preparing, false),
+            lease_view("tsk_remote", "agt_3_remote_run", LeasePhase::Running, true),
+            lease_view("tsk_running", "agt_1_run", LeasePhase::Running, false),
+        ]
+    );
+    assert_eq!(
+        pairs(&decision),
+        [
+            ("tsk_control_1", "agt_4_claim"),
+            ("tsk_control_2", "agt_6_remote_free")
+        ]
+    );
+}
+
+async fn a_pinned_snapshot_keeps_its_leases_and_retries_across_a_later_write(
+    storage: &dyn Storage,
+) {
+    seed(
+        storage,
+        vec![
+            task("tsk_held", InProgress),
+            retrying("tsk_waits"),
+            task("tsk_next", InProgress),
+            retrying("tsk_waits_later"),
+            task("tsk_control", Todo),
+        ],
+        vec![agent("agt_first"), agent("agt_second")],
+    )
+    .await;
+    put_runs(
+        storage,
+        vec![
+            run("run_held", "tsk_held", "agt_first", RunStatus::Running),
+            run("run_next", "tsk_next", "agt_second", RunStatus::Running),
+        ],
+    )
+    .await;
+    let held = claim(storage, "tsk_held", "agt_first", "run_held").await;
+    put_retries(
+        storage,
+        vec![retry("tsk_waits", 9_000), retry("tsk_waits_later", 20_000)],
+    )
+    .await;
+
+    let capture = Capture::default();
+    let mut measured = MeasuredTick::new(capture.clone(), Shared::default());
+    let pinned = storage.read(caller()).await.unwrap();
+    let before = measured
+        .tick_snapshot(pinned.as_ref(), 0, TickSettings::new(3))
+        .await
+        .unwrap();
+    let before_view = capture.view();
+    assert_eq!(
+        before_view.leases,
+        [lease_view(
+            "tsk_held",
+            "agt_first",
+            LeasePhase::Running,
+            false
+        )]
+    );
+    assert_eq!(
+        before_view.retries,
+        [wait("tsk_waits", 9_000), wait("tsk_waits_later", 20_000)]
+    );
+    assert_eq!(pairs(&before), [("tsk_control", "agt_second")]);
+
+    // The lease and one retry go, a second lease arrives and the other retry
+    // comes due sooner.
+    storage
+        .transaction(caller(), Lane::Claims, move |unit| {
+            unit.release_lease(&held.task, &held.lineage, held.epoch)?;
+            unit.delete_retry("tsk_waits")?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    claim(storage, "tsk_next", "agt_second", "run_next").await;
+    put_retries(storage, vec![retry("tsk_waits_later", 8_000)]).await;
+
+    // The snapshot taken first still holds the state it had.
+    let after = measured
+        .tick_snapshot(pinned.as_ref(), 0, TickSettings::new(3))
+        .await
+        .unwrap();
+    assert_eq!(capture.view(), before_view);
+    assert_eq!(after, before);
+
+    // A fresh tick holds the state written since.
+    let fresh = snapshot_tick(storage, &mut measured, 0, 3).await.unwrap();
+    let fresh_view = capture.view();
+    assert_eq!(
+        fresh_view.leases,
+        [lease_view(
+            "tsk_next",
+            "agt_second",
+            LeasePhase::Running,
+            false
+        )]
+    );
+    assert_eq!(fresh_view.retries, [wait("tsk_waits_later", 8_000)]);
+    assert_eq!(pairs(&fresh), [("tsk_waits", "agt_first")]);
+}
+
+/// A good tick first, then one over `tap`; afterwards the sample is the good
+/// tick's and the clock was not read for the failed one.
+async fn refused_snapshot_tick(
+    storage: &dyn Storage,
+    configure: impl FnOnce(&mut Tap<'_>),
+) -> StoredInputError {
+    let clock = Shared::default();
+    let mut measured = MeasuredTick::new(LegacyScheduler, clock.clone()).with_page_limit(2);
+    snapshot_tick(storage, &mut measured, 1_000, 3)
+        .await
+        .unwrap();
+    let sample = measured.last().cloned().unwrap();
+    assert_eq!(clock.reads(), 2);
+
+    let snapshot = storage.read(caller()).await.unwrap();
+    let mut tap = Tap::of(snapshot.as_ref());
+    configure(&mut tap);
+    let error = measured
+        .tick_snapshot(&tap, 1_000, TickSettings::new(3))
+        .await
+        .expect_err("the tick must be refused");
+    assert_eq!(measured.last(), Some(&sample), "no partial sample");
+    assert_eq!(clock.reads(), 2, "an undecided tick reads no clock");
+    error
+}
+
+async fn a_failed_lease_run_or_retry_read_decides_and_records_nothing(storage: &dyn Storage) {
+    seed_reserved_agent_and_waiting_retries(storage).await;
+    // The retries are read in two pages of two rows each.
+    for (read, call, list) in [
+        (Read::Leases, 1, "leases"),
+        (Read::Run, 1, "runs"),
+        (Read::Retries, 1, "retries"),
+        (Read::Retries, 2, "retries"),
+    ] {
+        let error = refused_snapshot_tick(storage, |tap| tap.fail = Some((read, call))).await;
+        match error {
+            StoredInputError::Read {
+                list: failed,
+                source: StoreError::InvalidPage(_),
+            } => assert_eq!(failed, list, "{read:?} call {call}"),
+            other => panic!("{read:?} call {call}: {other:?}"),
+        }
+    }
+
+    // The first tick of all, refused: there is still no sample to hold.
+    let clock = Shared::default();
+    let mut measured = MeasuredTick::new(LegacyScheduler, clock.clone()).with_page_limit(2);
+    let snapshot = storage.read(caller()).await.unwrap();
+    let mut tap = Tap::of(snapshot.as_ref());
+    tap.fail = Some((Read::Retries, 2));
+    assert!(
+        measured
+            .tick_snapshot(&tap, 0, TickSettings::new(3))
+            .await
+            .is_err()
+    );
+    assert!(measured.last().is_none());
+    assert_eq!(clock.reads(), 0);
+}
+
+async fn an_incomplete_lease_or_retry_set_decides_and_records_nothing(storage: &dyn Storage) {
+    seed_reserved_agent_and_waiting_retries(storage).await;
+    let incomplete = |error: StoredInputError| match error {
+        StoredInputError::Incomplete { list, defect } => (list, defect),
+        other => panic!("{other:?}"),
+    };
+
+    // A lease read twice.
+    let error = refused_snapshot_tick(storage, |tap| {
+        tap.reshape_leases = Some(|rows| rows.push(rows[0].clone()));
+    })
+    .await;
+    assert_eq!(
+        incomplete(error),
+        ("leases", Defect::Repeated("tsk_leased".into()))
+    );
+
+    // A lease whose agent is not in the agent list: its locality is unknown.
+    let error = refused_snapshot_tick(storage, |tap| {
+        tap.reshape_leases = Some(|rows| rows[0].agent = "agt_unlisted".into());
+    })
+    .await;
+    assert_eq!(
+        incomplete(error),
+        ("leases", Defect::UnknownAgent("tsk_leased".into()))
+    );
+
+    // The run a lease names is a row of another kind.
+    let error = refused_snapshot_tick(storage, |tap| tap.run_of_another_kind = true).await;
+    assert_eq!(
+        incomplete(error),
+        ("runs", Defect::WrongKind("tsk_a".into()))
+    );
+
+    // A page of retries with no rows names a next page.
+    let error = refused_snapshot_tick(storage, |tap| {
+        tap.reshape_retries = Some(|call, page| {
+            if call == 1 {
+                page.rows.clear();
+            }
+        });
+    })
+    .await;
+    assert_eq!(incomplete(error), ("retries", Defect::EmptyPage));
+
+    // Retries out of due order.
+    let error = refused_snapshot_tick(storage, |tap| {
+        tap.reshape_retries = Some(|call, page| {
+            if call == 1 {
+                page.rows.swap(0, 1);
+            }
+        });
+    })
+    .await;
+    assert_eq!(
+        incomplete(error),
+        ("retries", Defect::OutOfOrder("tsk_wait_c".into()))
+    );
+
+    // The last page repeats a row of the first: the walk still ends.
+    let error = refused_snapshot_tick(storage, |tap| {
+        tap.reshape_retries = Some(|call, page| {
+            if call == 2 {
+                page.rows[0] = retry("tsk_wait_c", 5_000);
+            }
+        });
+    })
+    .await;
+    assert_eq!(
+        incomplete(error),
+        ("retries", Defect::Repeated("tsk_wait_c".into()))
+    );
+}
+
 fn sqlite(root: &Path) -> SqliteStorage {
     let data_dir = DataDir::acquire(
         &root.join("data"),
@@ -686,4 +1328,9 @@ on_both_stores!(
     a_failed_read_decides_and_records_nothing,
     an_incomplete_walk_decides_and_records_nothing,
     the_duration_is_the_decision_alone,
+    a_reserved_agent_and_a_future_retry_decide_the_tick,
+    lease_phase_and_locality_come_from_the_same_snapshot,
+    a_pinned_snapshot_keeps_its_leases_and_retries_across_a_later_write,
+    a_failed_lease_run_or_retry_read_decides_and_records_nothing,
+    an_incomplete_lease_or_retry_set_decides_and_records_nothing,
 );

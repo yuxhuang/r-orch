@@ -16,8 +16,23 @@
 //! not taken, the clock is not read and the last sample stays as it was, so a
 //! sample never describes part of a tick.
 //!
-//! Leases, retries, paused goals, the controller and the local run cap are not
-//! in these two lists. The caller supplies them in a [`TickContext`].
+//! Count, uniqueness and order prove completeness only against one stable
+//! view. Pages read from different views could swap one row for another and
+//! keep all three. Both stores give every read of a [`ReadSnapshot`] one
+//! committed state (the file store loads one private project, SQLite pins its
+//! connection before it acknowledges the snapshot), and
+//! [`MeasuredTick::tick_snapshot`] reads only from the snapshot it is given: it
+//! opens no second read and takes no later view. [`MeasuredTick::tick`] takes a
+//! [`PageSource`] and a caller-built [`TickContext`], so it makes no such
+//! promise about what it is given.
+//!
+//! Besides the tasks and agents, [`MeasuredTick::tick_snapshot`] reads the
+//! leases, the status of the run each lease names and every retry from the same
+//! snapshot, and the agent of a lease says whether it holds a local slot. It
+//! does not guess what it cannot read: a lease whose agent is not in the agent
+//! list has no known locality and refuses the tick. Paused goals, the
+//! controller and the local run cap are not stored with these; the caller
+//! supplies them in [`TickSettings`].
 
 use std::collections::BTreeSet;
 
@@ -25,7 +40,11 @@ use async_trait::async_trait;
 use orch_core::scheduler::{
     Decision, LeaseView, Request, RetryWait, SchedAgent, SchedTask, Scheduler, SchedulerView,
 };
-use orch_core::store::{Filter, Page, PageRequest, ReadSnapshot, Record, Sort, StoreError};
+use orch_core::store::leases::Lease;
+use orch_core::store::retries::{MAX_DUE_RETRIES, RetryCursor, RetryPage};
+use orch_core::store::{
+    Entity, EntityKind, Filter, Page, PageRequest, ReadSnapshot, Record, Sort, StoreError,
+};
 
 use super::metrics::{MonotonicClock, TickRecorder, TickSample};
 
@@ -44,6 +63,47 @@ impl<T: ReadSnapshot + ?Sized> PageSource for T {
     }
 }
 
+/// What a stored tick reads of a snapshot besides the pages: the leases, the
+/// run a lease names and the retries. Every [`ReadSnapshot`] is one; like
+/// [`PageSource`], a double that wraps a snapshot can fail a read or reshape a
+/// result without implementing the rest of the read port.
+#[async_trait]
+pub trait TickSource: PageSource {
+    /// Every lease, as [`LeaseRead::read_leases`].
+    ///
+    /// [`LeaseRead::read_leases`]: orch_core::store::leases::LeaseRead::read_leases
+    async fn leases(&self) -> Result<Vec<Lease>, StoreError>;
+    /// The stored run of that id, whatever its kind turns out to be.
+    async fn run(&self, id: &str) -> Result<Option<Record>, StoreError>;
+    /// One page of every retry, as [`RetryRead::read_retries`].
+    ///
+    /// [`RetryRead::read_retries`]: orch_core::store::retries::RetryRead::read_retries
+    async fn retries(
+        &self,
+        after: Option<&RetryCursor>,
+        limit: usize,
+    ) -> Result<RetryPage, StoreError>;
+}
+
+#[async_trait]
+impl<T: ReadSnapshot + ?Sized> TickSource for T {
+    async fn leases(&self) -> Result<Vec<Lease>, StoreError> {
+        orch_core::store::leases::LeaseRead::read_leases(self).await
+    }
+
+    async fn run(&self, id: &str) -> Result<Option<Record>, StoreError> {
+        ReadSnapshot::get(self, EntityKind::Run, id).await
+    }
+
+    async fn retries(
+        &self,
+        after: Option<&RetryCursor>,
+        limit: usize,
+    ) -> Result<RetryPage, StoreError> {
+        orch_core::store::retries::RetryRead::read_retries(self, after, limit).await
+    }
+}
+
 /// How a walk fell short of the complete, ordered set.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Defect {
@@ -59,6 +119,8 @@ pub enum Defect {
     OutOfOrder(String),
     #[error("row {0} is not of the kind listed")]
     WrongKind(String),
+    #[error("the lease of task {0} names an agent that is not in the agent list")]
+    UnknownAgent(String),
 }
 
 /// Why a tick was not decided. In every case nothing was recorded.
@@ -169,13 +231,31 @@ async fn walk<P: PageSource + ?Sized>(
     Ok(rows)
 }
 
-/// The view of a tick: all the tasks by stored position and all the agents by
-/// the agent default order, read through pages of `page_limit` rows.
-pub async fn assemble_tick_view<P: PageSource + ?Sized>(
+/// What a snapshot tick reads besides the snapshot.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TickSettings {
+    pub paused_goals: BTreeSet<String>,
+    pub controller: Option<String>,
+    pub max_local_runs: usize,
+}
+
+impl TickSettings {
+    /// No paused goal and no controller.
+    pub fn new(max_local_runs: usize) -> Self {
+        Self {
+            paused_goals: BTreeSet::new(),
+            controller: None,
+            max_local_runs,
+        }
+    }
+}
+
+/// All the tasks by stored position and all the agents by the agent default
+/// order, read through pages of `page_limit` rows.
+async fn walk_rows<P: PageSource + ?Sized>(
     source: &P,
     page_limit: usize,
-    context: TickContext,
-) -> Result<SchedulerView, StoredInputError> {
+) -> Result<(Vec<SchedTask>, Vec<SchedAgent>), StoredInputError> {
     let task_filter = Filter::Tasks {
         status: None,
         goal: None,
@@ -187,29 +267,158 @@ pub async fn assemble_tick_view<P: PageSource + ?Sized>(
         list,
         defect: Defect::WrongKind(id.to_owned()),
     };
-    Ok(SchedulerView {
+    let tasks = tasks
+        .into_iter()
+        .map(|row| {
+            let id = row.entity.id().to_owned();
+            SchedTask::from_record(row).ok_or_else(|| wrong_kind("tasks", &id))
+        })
+        .collect::<Result<_, _>>()?;
+    let agents = agents
+        .into_iter()
+        .map(|row| {
+            let id = row.entity.id().to_owned();
+            SchedAgent::from_record(row).ok_or_else(|| wrong_kind("agents", &id))
+        })
+        .collect::<Result<_, _>>()?;
+    Ok((tasks, agents))
+}
+
+fn view_of(tasks: Vec<SchedTask>, agents: Vec<SchedAgent>, context: TickContext) -> SchedulerView {
+    SchedulerView {
         request: Request::Tick,
         now_ms: context.now_ms,
-        tasks: tasks
-            .into_iter()
-            .map(|row| {
-                let id = row.entity.id().to_owned();
-                SchedTask::from_record(row).ok_or_else(|| wrong_kind("tasks", &id))
-            })
-            .collect::<Result<_, _>>()?,
-        agents: agents
-            .into_iter()
-            .map(|row| {
-                let id = row.entity.id().to_owned();
-                SchedAgent::from_record(row).ok_or_else(|| wrong_kind("agents", &id))
-            })
-            .collect::<Result<_, _>>()?,
+        tasks,
+        agents,
         leases: context.leases,
         retries: context.retries,
         paused_goals: context.paused_goals,
         controller: context.controller,
         max_local_runs: context.max_local_runs,
-    })
+    }
+}
+
+/// The view of a tick: all the tasks by stored position and all the agents by
+/// the agent default order, read through pages of `page_limit` rows.
+pub async fn assemble_tick_view<P: PageSource + ?Sized>(
+    source: &P,
+    page_limit: usize,
+    context: TickContext,
+) -> Result<SchedulerView, StoredInputError> {
+    let (tasks, agents) = walk_rows(source, page_limit).await?;
+    Ok(view_of(tasks, agents, context))
+}
+
+/// The leases of the snapshot as the scheduler sees them. Each lease says what
+/// holds its task; the run it names says how far it has got (no such run is a
+/// bare claim), and its agent says whether it is a peer's. An agent that is not
+/// in the list has no locality to read, and nothing stands in for it.
+async fn lease_views<P: TickSource + ?Sized>(
+    source: &P,
+    agents: &[SchedAgent],
+) -> Result<Vec<LeaseView>, StoredInputError> {
+    let read = |list| move |source| StoredInputError::Read { list, source };
+    let leases = source.leases().await.map_err(read("leases"))?;
+    let mut seen = BTreeSet::new();
+    let mut views = Vec::with_capacity(leases.len());
+    for lease in &leases {
+        let incomplete = |defect| StoredInputError::Incomplete {
+            list: "leases",
+            defect,
+        };
+        if !seen.insert(lease.task.as_str()) {
+            return Err(incomplete(Defect::Repeated(lease.task.clone())));
+        }
+        let Some(holder) = agents.iter().find(|a| a.agent.id == lease.agent) else {
+            return Err(incomplete(Defect::UnknownAgent(lease.task.clone())));
+        };
+        let run = match source.run(&lease.run).await.map_err(read("runs"))? {
+            None => None,
+            Some(Record {
+                entity: Entity::Run(run),
+                ..
+            }) => Some(run.status),
+            Some(row) => {
+                return Err(StoredInputError::Incomplete {
+                    list: "runs",
+                    defect: Defect::WrongKind(row.entity.id().to_owned()),
+                });
+            }
+        };
+        views.push(LeaseView::from_lease(
+            lease,
+            run,
+            holder.agent.remote.is_some(),
+        ));
+    }
+    Ok(views)
+}
+
+/// Every retry of the snapshot, earliest deadline first, or the reason it is
+/// not all of them. The store gives no total, so completeness is the cursor
+/// running out: each page must hold a row, and the rows must rise strictly in
+/// their sort key and name no task twice.
+async fn retry_waits<P: TickSource + ?Sized>(
+    source: &P,
+    page_limit: usize,
+) -> Result<Vec<RetryWait>, StoredInputError> {
+    let incomplete = |defect| StoredInputError::Incomplete {
+        list: "retries",
+        defect,
+    };
+    let limit = page_limit.min(MAX_DUE_RETRIES);
+    let mut waits: Vec<RetryWait> = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut after: Option<RetryCursor> = None;
+    loop {
+        let page = source
+            .retries(after.as_ref(), limit)
+            .await
+            .map_err(|source| StoredInputError::Read {
+                list: "retries",
+                source,
+            })?;
+        if page.rows.is_empty() && page.next.is_some() {
+            return Err(incomplete(Defect::EmptyPage));
+        }
+        for retry in &page.rows {
+            if !seen.insert(retry.task.clone()) {
+                return Err(incomplete(Defect::Repeated(retry.task.clone())));
+            }
+            if let Some(last) = waits.last()
+                && (last.due_at_ms, last.task_id.as_str()) >= (retry.due_at, retry.task.as_str())
+            {
+                return Err(incomplete(Defect::OutOfOrder(retry.task.clone())));
+            }
+            waits.push(RetryWait::from(retry));
+        }
+        let Some(next) = page.next else {
+            return Ok(waits);
+        };
+        after = Some(next);
+    }
+}
+
+/// The view of a tick at `now_ms` over one snapshot: the tasks and agents of
+/// [`assemble_tick_view`], and the leases and retries the same snapshot holds.
+pub async fn assemble_snapshot_view<P: TickSource + ?Sized>(
+    snapshot: &P,
+    page_limit: usize,
+    now_ms: i64,
+    settings: TickSettings,
+) -> Result<SchedulerView, StoredInputError> {
+    let (tasks, agents) = walk_rows(snapshot, page_limit).await?;
+    let leases = lease_views(snapshot, &agents).await?;
+    let retries = retry_waits(snapshot, page_limit).await?;
+    let context = TickContext {
+        now_ms,
+        leases,
+        retries,
+        paused_goals: settings.paused_goals,
+        controller: settings.controller,
+        max_local_runs: settings.max_local_runs,
+    };
+    Ok(view_of(tasks, agents, context))
 }
 
 /// A scheduler that decides over the complete stored inputs and records what the
@@ -238,8 +447,22 @@ impl<S: Scheduler, C: MonotonicClock> MeasuredTick<S, C> {
         self
     }
 
-    /// Read the snapshot's tasks and agents, decide, and record the tick. On an
-    /// error nothing was decided or recorded.
+    /// Read the snapshot's tasks, agents, leases and retries, decide at `now_ms`,
+    /// and record the tick. Everything comes from `snapshot`, so the view is the
+    /// one committed state it holds. On an error nothing was decided or recorded.
+    pub async fn tick_snapshot<P: TickSource + ?Sized>(
+        &mut self,
+        snapshot: &P,
+        now_ms: i64,
+        settings: TickSettings,
+    ) -> Result<Decision, StoredInputError> {
+        let view = assemble_snapshot_view(snapshot, self.page_limit, now_ms, settings).await?;
+        Ok(self.recorder.decide(&self.scheduler, &view))
+    }
+
+    /// Read the snapshot's tasks and agents, decide with the leases and retries
+    /// the caller built, and record the tick. On an error nothing was decided
+    /// or recorded.
     pub async fn tick<P: PageSource + ?Sized>(
         &mut self,
         snapshot: &P,
