@@ -41,6 +41,7 @@
 mod api;
 mod call;
 mod discovery;
+pub mod protocol3;
 mod subscription;
 #[cfg(any(test, debug_assertions))]
 pub mod testing;
@@ -69,6 +70,7 @@ use tokio::io::{AsyncRead, AsyncWrite, BufReader, ReadHalf, WriteHalf};
 use tokio::net::UnixStream;
 
 type Reader = FrameReader<BufReader<ReadHalf<Box<dyn Transport>>>>;
+type Writer = WriteHalf<Box<dyn Transport>>;
 
 /// Safe, frontend-neutral failures; connection text is owned by orch-proto.
 #[derive(Debug, thiserror::Error)]
@@ -197,7 +199,7 @@ impl<T: AsyncRead + AsyncWrite + Send + Unpin> Transport for T {}
 /// A failed lane is closed permanently; no mutation is ever replayed.
 pub struct Client {
     io: Reader,
-    writer: WriteHalf<Box<dyn Transport>>,
+    writer: Writer,
     project: Project,
     pub welcome: Welcome,
     next_id: u64,
@@ -276,14 +278,45 @@ impl Client {
         mode: SessionMode,
         intent: Intent,
     ) -> Result<Self, ClientError> {
+        let (io, writer, welcome) = Self::handshake_io(
+            &project,
+            stream,
+            pid,
+            caller,
+            mode,
+            intent,
+            orch_proto::LOCAL_PROTOCOL,
+        )
+        .await?;
+        Ok(Self {
+            io,
+            writer,
+            project,
+            welcome,
+            next_id: 1,
+            last_commit_seq: None,
+            request_may_have_been_sent: false,
+        })
+    }
+
+    async fn handshake_io(
+        project: &Project,
+        stream: Box<dyn Transport>,
+        pid: Option<u32>,
+        caller: &Caller,
+        mode: SessionMode,
+        intent: Intent,
+        protocol: u32,
+    ) -> Result<(Reader, Writer, Welcome), ClientError> {
         let path = WirePath::new(project.root.clone()).map_err(|_| {
             ClientError::InvalidArguments("project path exceeds the protocol limit".into())
         })?;
-        let hello = if intent == Intent::Stop {
+        let mut hello = if intent == Intent::Stop {
             Hello::stop(path, project.id)
         } else {
             Hello::session(path, project.id, caller, mode)
         };
+        hello.protocol = protocol;
         let (reader, mut writer) = tokio::io::split(stream);
         let mut io = FrameReader::new(BufReader::new(reader));
         let welcome = tokio::time::timeout(handshake::HANDSHAKE_TIMEOUT, async {
@@ -299,14 +332,14 @@ impl Client {
                         .failure(NoDaemonDetail::RequestOutcomeUnknown)
                         .into()
                 } else {
-                    closed_before_reply(&project, pid)
+                    closed_before_reply(project, pid)
                 }
             })?;
-            read_reply(&mut io, &project, pid, intent)
+            read_reply(&mut io, project, pid, intent)
                 .await
                 .map_err(|error| {
                     if intent == Intent::Stop {
-                        unknown_outcome(error, &project, NoDaemonDetail::RequestOutcomeUnknown)
+                        unknown_outcome(error, project, NoDaemonDetail::RequestOutcomeUnknown)
                     } else {
                         error
                     }
@@ -321,15 +354,14 @@ impl Client {
             })
         })??;
         if intent == Intent::Session {
-            if welcome.protocol != orch_proto::LOCAL_PROTOCOL
-                || welcome.binary.as_str() != orch_proto::BINARY_VERSION
+            if welcome.protocol != protocol || welcome.binary.as_str() != orch_proto::BINARY_VERSION
             {
                 return Err(NoDaemon::VersionSkew {
                     project_root: orch_proto::path::escape_controls(
                         &project.root.to_string_lossy(),
                     ),
                     skew: VersionSkew {
-                        client_protocol: orch_proto::LOCAL_PROTOCOL,
+                        client_protocol: protocol,
                         client_binary: orch_proto::BINARY_VERSION.into(),
                         daemon_protocol: welcome.protocol,
                         daemon_binary: welcome.binary.to_string(),
@@ -345,15 +377,7 @@ impl Client {
                 .failure(NoDaemonDetail::RequestOutcomeUnknown)
                 .into());
         }
-        Ok(Self {
-            io,
-            writer,
-            project,
-            welcome,
-            next_id: 1,
-            last_commit_seq: None,
-            request_may_have_been_sent: false,
-        })
+        Ok((io, writer, welcome))
     }
 
     /// The project this session is bound to.
@@ -490,6 +514,14 @@ async fn wait_for_owner_release(
 
 async fn dial(config: &ClientConfig) -> Result<(Project, UnixStream, Option<u32>), ClientError> {
     let project = config.project()?;
+    let (stream, pid) = dial_project(config, &project).await?;
+    Ok((project, stream, pid))
+}
+
+async fn dial_project(
+    config: &ClientConfig,
+    project: &Project,
+) -> Result<(UnixStream, Option<u32>), ClientError> {
     let socket = match &config.socket {
         Some(path) => path.clone(),
         None => project.read_record()?.socket.into_path_buf(),
@@ -518,8 +550,8 @@ async fn dial(config: &ClientConfig) -> Result<(Project, UnixStream, Option<u32>
                 _ => NoDaemonDetail::PermissionDenied,
             })
         })?;
-    let pid = authenticate_peer(&stream, &project, nix::unistd::geteuid().as_raw())?;
-    Ok((project, stream, pid))
+    let pid = authenticate_peer(&stream, project, nix::unistd::geteuid().as_raw())?;
+    Ok((stream, pid))
 }
 
 fn authenticate_peer(

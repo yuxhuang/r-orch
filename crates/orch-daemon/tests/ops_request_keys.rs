@@ -678,10 +678,176 @@ mod sqlite {
         )
     }
 
+    #[tokio::test]
+    async fn a_key_replays_only_its_own_scope_after_sqlite_reopen() {
+        let root = tempfile::tempdir().unwrap();
+        let data = data(&root);
+        let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+        let request = keyed(KEY, &assign("tsk_1", "agt_1"));
+        let runs = Arc::new(AtomicUsize::new(0));
+        // Exercise the storage scopes with synthetic callers on the inactive executor.
+        let callers = [
+            owner("me", "p"),
+            owner("you", "p"),
+            owner("me", "q"),
+            task_principal("me", "p", "run_1", 1),
+            task_principal("me", "p", "run_2", 1),
+            task_principal("me", "p", "run_1", 2),
+        ];
+
+        for (n, caller) in callers.iter().enumerate() {
+            let runs = Arc::clone(&runs);
+            let first = execute_change(&storage, caller.clone(), allow, &request, T0, move |_| {
+                runs.fetch_add(1, Ordering::SeqCst);
+                Ok(n.to_string())
+            })
+            .await
+            .unwrap();
+            assert_eq!(first, Executed::Applied(n.to_string()), "scope {caller:?}");
+        }
+        assert_eq!(runs.load(Ordering::SeqCst), callers.len());
+        storage.close().await.unwrap();
+        drop(storage);
+
+        let reopened = SqliteStorage::open(data, StorageOptions::default()).unwrap();
+        for (n, caller) in callers.iter().enumerate().rev() {
+            let runs = Arc::clone(&runs);
+            let replay = execute_change(
+                &reopened,
+                caller.clone(),
+                allow,
+                &request,
+                T0 + 1,
+                move |_| {
+                    runs.fetch_add(1, Ordering::SeqCst);
+                    Ok("null".into())
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                replay,
+                Executed::Replayed(Some(n.to_string())),
+                "scope {caller:?}"
+            );
+        }
+        assert_eq!(runs.load(Ordering::SeqCst), callers.len());
+        reopened.close().await.unwrap();
+    }
+
     fn latch(storage: &SqliteStorage) {
         storage
             .failure_state()
             .latch(FailureSource::Writer, FatalCause::SettlementFailed);
+    }
+
+    /// What one keyed resend found: its outcome, and the task rows afterwards.
+    #[derive(Debug)]
+    struct Seen {
+        executed: Executed,
+        tasks: Vec<String>,
+        first_revision: Option<u64>,
+    }
+
+    /// The same keyed `task.assign` sent at `now`, each time to a freshly opened
+    /// storage over the same data directory and closed again, so that nothing but
+    /// the database carries the key from one send to the next. The callback creates
+    /// `id` and counts in `runs`. No cleanup job is started.
+    async fn resend(data: &Arc<DataDir>, now: i64, id: &str, runs: &Arc<AtomicUsize>) -> Seen {
+        let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+        let me = owner("me", "p");
+        let request = keyed(KEY, &assign("tsk_1", "agt_1"));
+        let executed = execute_change(
+            &storage,
+            me.clone(),
+            allow,
+            &request,
+            now,
+            creating(runs, id),
+        )
+        .await
+        .unwrap();
+        let seen = Seen {
+            executed,
+            tasks: task_ids(&storage, &me).await,
+            first_revision: revision_of(&storage, &me, "tsk_1").await,
+        };
+        storage.close().await.unwrap();
+        seen
+    }
+
+    fn created(id: &str) -> String {
+        format!(r#"{{"created":"{id}"}}"#)
+    }
+
+    #[tokio::test]
+    async fn a_key_one_millisecond_before_the_hour_is_replayed_after_sqlite_reopen() {
+        let root = tempfile::tempdir().unwrap();
+        let data = data(&root);
+        let runs = Arc::new(AtomicUsize::new(0));
+        let first = resend(&data, T0, "tsk_1", &runs).await;
+        assert_eq!(first.executed, Executed::Applied(created("tsk_1")));
+
+        let before = resend(&data, T0 + KEY_TTL_MS - 1, "tsk_2", &runs).await;
+
+        assert_eq!(before.executed, Executed::Replayed(Some(created("tsk_1"))));
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            (before.tasks, before.first_revision),
+            (["tsk_1"].map(String::from).to_vec(), Some(1))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_key_at_exactly_the_hour_runs_afresh_once_after_sqlite_reopen_without_cleanup() {
+        let root = tempfile::tempdir().unwrap();
+        let data = data(&root);
+        let runs = Arc::new(AtomicUsize::new(0));
+        resend(&data, T0, "tsk_1", &runs).await;
+
+        let at = resend(&data, T0 + KEY_TTL_MS, "tsk_2", &runs).await;
+
+        assert_eq!(at.executed, Executed::Applied(created("tsk_2")));
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+        assert_eq!(at.tasks, ["tsk_1", "tsk_2"]);
+        assert_eq!(at.first_revision, Some(1));
+    }
+
+    #[tokio::test]
+    async fn the_replacement_of_an_expired_key_replays_its_own_result_after_sqlite_reopen() {
+        let root = tempfile::tempdir().unwrap();
+        let data = data(&root);
+        let runs = Arc::new(AtomicUsize::new(0));
+        resend(&data, T0, "tsk_1", &runs).await;
+        resend(&data, T0 + KEY_TTL_MS, "tsk_2", &runs).await;
+
+        // After the first key's own hour, only the replacement can be answering.
+        let again = resend(&data, T0 + KEY_TTL_MS + 5_000, "tsk_3", &runs).await;
+
+        assert_eq!(again.executed, Executed::Replayed(Some(created("tsk_2"))));
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+        assert_eq!(again.tasks, ["tsk_1", "tsk_2"]);
+    }
+
+    #[tokio::test]
+    async fn the_replacement_key_lasts_an_hour_from_its_own_start_across_sqlite_reopens() {
+        let root = tempfile::tempdir().unwrap();
+        let data = data(&root);
+        let runs = Arc::new(AtomicUsize::new(0));
+        resend(&data, T0, "tsk_1", &runs).await;
+        resend(&data, T0 + KEY_TTL_MS, "tsk_2", &runs).await;
+
+        let last_live = resend(&data, T0 + 2 * KEY_TTL_MS - 1, "tsk_3", &runs).await;
+        assert_eq!(
+            last_live.executed,
+            Executed::Replayed(Some(created("tsk_2")))
+        );
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+
+        let expired = resend(&data, T0 + 2 * KEY_TTL_MS, "tsk_3", &runs).await;
+        assert_eq!(expired.executed, Executed::Applied(created("tsk_3")));
+        assert_eq!(runs.load(Ordering::SeqCst), 3);
+        assert_eq!(expired.tasks, ["tsk_1", "tsk_2", "tsk_3"]);
     }
 
     #[tokio::test]
@@ -722,6 +888,103 @@ mod sqlite {
             .unwrap();
         assert!(matches!(result, Executed::Applied(_)));
         assert_eq!(runs.load(Ordering::SeqCst), 1);
+        reopened.close().await.unwrap();
+    }
+
+    /// Spec R45 across a restart: the key and its result were committed with the change, so
+    /// a client that never saw the reply and resends after the daemon's store was closed and
+    /// reopened gets the stored result under the id of the resend, and nothing runs again.
+    /// (The tests around it cover a key that never committed and a replay in one session.)
+    #[tokio::test]
+    async fn a_keyed_change_is_replayed_after_sqlite_reopen_and_a_changed_body_conflicts() {
+        let root = tempfile::tempdir().unwrap();
+        let data = data(&root);
+        let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+        let me = owner("me", "p");
+        let runs = Arc::new(AtomicUsize::new(0));
+
+        let first = keyed(KEY, &assign("tsk_1", "agt_1"));
+        let executed = execute_change(
+            &storage,
+            me.clone(),
+            allow,
+            &first,
+            T0,
+            creating(&runs, "tsk_1"),
+        )
+        .await
+        .unwrap();
+        // The reply is lost: only the stored result, kept here to compare, survives it.
+        let original = applied(executed);
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        let revision = revision_of(&storage, &me, "tsk_1").await;
+        assert_eq!(revision, Some(1));
+        storage.close().await.unwrap();
+
+        let reopened = SqliteStorage::open(data, StorageOptions::default()).unwrap();
+        assert_eq!(
+            revision_of(&reopened, &me, "tsk_1").await,
+            revision,
+            "the row came back at the revision it was committed at"
+        );
+
+        // First replay ever, on a fresh frame id.
+        let resent = RequestFrame3::parse(&format!(
+            r#"{{"id":99,"key":"{KEY}","req":{}}}"#,
+            assign("tsk_1", "agt_1")
+        ))
+        .unwrap();
+        assert_ne!(resent.id, first.id);
+        let again = execute_change(
+            &reopened,
+            me.clone(),
+            allow,
+            &resent,
+            T0 + 5_000,
+            creating(&runs, "tsk_1"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(again, Executed::Replayed(Some(original.clone())));
+        let ok = again.into_ok(&resent, 3).unwrap();
+        assert_eq!(ok.id, resent.id, "the answer carries the id of the resend");
+        assert!(ok.replayed && !ok.result_truncated);
+        assert_eq!(ok.ok.get(), original);
+        assert_eq!(runs.load(Ordering::SeqCst), 1, "no second callback");
+        assert_eq!(revision_of(&reopened, &me, "tsk_1").await, revision);
+        assert_eq!(task_ids(&reopened, &me).await, ["tsk_1"]);
+
+        // The same key with other arguments is a conflict (R46): refused, unrun, result unshown.
+        let changed = RequestFrame3::parse(&format!(
+            r#"{{"id":100,"key":"{KEY}","req":{}}}"#,
+            assign("tsk_1", "agt_2")
+        ))
+        .unwrap();
+        let refused = execute_change(
+            &reopened,
+            me.clone(),
+            allow,
+            &changed,
+            T0 + 5_001,
+            creating(&runs, "tsk_2"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            code(&refused),
+            (ErrorCode::Conflict, Execution::NotExecuted)
+        );
+        assert!(
+            !refused.message.contains(&original),
+            "a refusal shows no stored result"
+        );
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            1,
+            "the refused request did not run"
+        );
+        assert_eq!(revision_of(&reopened, &me, "tsk_1").await, revision);
+        assert_eq!(task_ids(&reopened, &me).await, ["tsk_1"]);
         reopened.close().await.unwrap();
     }
 
@@ -773,5 +1036,135 @@ mod sqlite {
         assert_eq!(replay, Executed::Replayed(Some(applied(first))));
         assert_eq!(runs.load(Ordering::SeqCst), 2);
         reopened.close().await.unwrap();
+    }
+
+    /// What one keyed change that answers `text` leaves behind after the store
+    /// is closed and reopened, and what its first resend then gets.
+    struct Retention {
+        first: Executed,
+        replay: Executed,
+        /// The resend's answer as it goes on the wire.
+        wire: String,
+        runs: usize,
+    }
+
+    /// Runs the change once, drops the reply, closes the store and reopens it
+    /// over the same data directory, then resends the key as a new frame. The
+    /// resend is the first look at the key since the commit.
+    async fn answer_then_resend_after_reopen(text: &str) -> Retention {
+        let root = tempfile::tempdir().unwrap();
+        let data = data(&root);
+        let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+        let me = owner("me", "p");
+        let request = keyed(KEY, &assign("tsk_1", "agt_1"));
+        let runs = Arc::new(AtomicUsize::new(0));
+        let change = {
+            let runs = Arc::clone(&runs);
+            let text = text.to_owned();
+            move |unit: &mut dyn UnitOfWork| {
+                runs.fetch_add(1, Ordering::SeqCst);
+                unit.create(Entity::Task(Box::new(task("tsk_1"))))?;
+                Ok(text)
+            }
+        };
+        let first = execute_change(&storage, me.clone(), allow, &request, T0, change)
+            .await
+            .unwrap();
+        storage.close().await.unwrap();
+
+        let reopened = SqliteStorage::open(data, StorageOptions::default()).unwrap();
+        let resent = RequestFrame3::parse(&format!(
+            r#"{{"id":99,"key":"{KEY}","req":{}}}"#,
+            assign("tsk_1", "agt_1")
+        ))
+        .unwrap();
+        let replay = execute_change(
+            &reopened,
+            me.clone(),
+            allow,
+            &resent,
+            T0 + 5_000,
+            creating(&runs, "tsk_2"),
+        )
+        .await
+        .unwrap();
+        let wire = serde_json::to_string(&replay.clone().into_ok(&resent, 3).unwrap()).unwrap();
+        assert_eq!(
+            task_ids(&reopened, &me).await,
+            ["tsk_1"],
+            "the resend wrote nothing"
+        );
+        assert_eq!(revision_of(&reopened, &me, "tsk_1").await, Some(1));
+        reopened.close().await.unwrap();
+        Retention {
+            first,
+            replay,
+            wire,
+            runs: runs.load(Ordering::SeqCst),
+        }
+    }
+
+    /// A JSON string literal of exactly `len` bytes, `filler` repeated and then
+    /// padded with ASCII `x`.
+    fn json_string_of_len(len: usize, filler: &str) -> String {
+        let room = len - 2;
+        let mut body = filler.repeat(room / filler.len());
+        body.push_str(&"x".repeat(room % filler.len()));
+        let text = format!("\"{body}\"");
+        assert_eq!(text.len(), len);
+        serde_json::from_str::<serde_json::Value>(&text).expect("valid serialized JSON");
+        text
+    }
+
+    #[tokio::test]
+    async fn a_result_of_exactly_the_bound_is_replayed_whole_after_sqlite_reopen() {
+        let text = json_string_of_len(MAX_RESULT_BYTES, "x");
+
+        let kept = answer_then_resend_after_reopen(&text).await;
+
+        assert_eq!(
+            kept.first,
+            Executed::Applied(text.clone()),
+            "the whole result"
+        );
+        assert_eq!(kept.replay, Executed::Replayed(Some(text.clone())));
+        assert_eq!(
+            kept.wire,
+            format!(r#"{{"id":99,"ok":{text},"commit_seq":3,"replayed":true}}"#),
+            "a kept result carries no truncation flag"
+        );
+        assert_eq!(kept.runs, 1, "the resend did not run the change");
+    }
+
+    #[tokio::test]
+    async fn a_result_one_byte_over_the_bound_is_replayed_as_not_kept_after_sqlite_reopen() {
+        let text = json_string_of_len(MAX_RESULT_BYTES + 1, "x");
+
+        let dropped = answer_then_resend_after_reopen(&text).await;
+
+        assert_eq!(
+            dropped.first,
+            Executed::Applied(text.clone()),
+            "the first caller still gets the whole result"
+        );
+        assert_eq!(dropped.replay, Executed::Replayed(None));
+        assert_eq!(
+            dropped.wire,
+            r#"{"id":99,"ok":null,"commit_seq":3,"replayed":true,"result_truncated":true}"#
+        );
+        assert_eq!(dropped.runs, 1, "the resend did not run the change");
+    }
+
+    #[tokio::test]
+    async fn a_multibyte_result_over_the_bound_in_bytes_is_not_kept_after_sqlite_reopen() {
+        // Under the bound in characters (about 32,800), over it in bytes.
+        let text = json_string_of_len(MAX_RESULT_BYTES + 1, "é");
+        assert!(text.chars().count() < MAX_RESULT_BYTES);
+
+        let dropped = answer_then_resend_after_reopen(&text).await;
+
+        assert_eq!(dropped.first, Executed::Applied(text));
+        assert_eq!(dropped.replay, Executed::Replayed(None));
+        assert_eq!(dropped.runs, 1, "the resend did not run the change");
     }
 }
