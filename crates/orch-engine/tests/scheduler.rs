@@ -1239,6 +1239,177 @@ mod stored {
         assert_eq!(pairs(&decide(&view)), [("tsk_b", "agt_2")]);
     }
 
+    // ── R55: a stale pair that names another agent starts no run ─────────
+
+    /// Which of two stale pairs for one task commits first.
+    #[derive(Clone, Copy, Debug)]
+    enum Winner {
+        /// The pair of the newer view, which sees the better agent free again.
+        NewerView,
+        /// The pair of the older view, which sees only the other agent free.
+        OlderView,
+    }
+
+    async fn set_agent_status(storage: &dyn Storage, id: &str, status: AgentStatus) {
+        let Record {
+            entity: Entity::Agent(mut agent),
+            revision,
+            ..
+        } = record(storage, EntityKind::Agent, id).await
+        else {
+            panic!("an agent")
+        };
+        agent.status = status;
+        storage
+            .transaction(caller(), Lane::Entities, move |unit| {
+                unit.update(Entity::Agent(agent), revision)
+            })
+            .await
+            .unwrap();
+    }
+
+    /// Two ticks decide the same task for different agents, because the better
+    /// agent was busy when the older one read the snapshot and idle again when
+    /// the newer one did. One claim commits; the other, submitted afterwards
+    /// with the revisions its own tick read, is refused as stale. Its agent is
+    /// a valid, unchanged and unclaimed agent, and the task is still there, so
+    /// only the task revision can stop it.
+    async fn a_stale_pair_for_another_agent_starts_no_run(storage: &dyn Storage, winner: Winner) {
+        // `agt_1` scores higher whenever it is idle, so the two views differ by
+        // availability alone.
+        seed(
+            storage,
+            vec![stored_task("tsk_a"), stored_task("tsk_b")],
+            vec![
+                Agent {
+                    status: AgentStatus::Running,
+                    ..with_stats("agt_1", 10, 0)
+                },
+                agent("agt_2"),
+            ],
+        )
+        .await;
+
+        // The older tick sees `agt_1` busy and so chooses `agt_2`.
+        let older = decide(&tick_view(storage, NOW).await);
+        assert_eq!(pairs(&older), [("tsk_a", "agt_2")]);
+        let older_request = request_for(storage, &older.assignments[0], "run_older", NOW).await;
+
+        // `agt_1` frees up. The newer tick chooses it for the same task.
+        set_agent_status(storage, "agt_1", AgentStatus::Idle).await;
+        let newer = decide(&tick_view(storage, NOW).await);
+        assert_eq!(
+            pairs(&newer),
+            [("tsk_a", "agt_1"), ("tsk_b", "agt_2")],
+            "the newer view is valid too and disagrees on the agent"
+        );
+        let newer_request = request_for(storage, &newer.assignments[0], "run_newer", NOW).await;
+        assert_eq!(
+            older_request.task_revision, newer_request.task_revision,
+            "both views read the same task"
+        );
+
+        let ((won, winning_id, winning_agent), (lost, losing_id, losing_agent)) = match winner {
+            Winner::NewerView => (
+                (newer_request, "run_newer", "agt_1"),
+                (older_request, "run_older", "agt_2"),
+            ),
+            Winner::OlderView => (
+                (older_request, "run_older", "agt_2"),
+                (newer_request, "run_newer", "agt_1"),
+            ),
+        };
+        let agents_before = (
+            record(storage, EntityKind::Agent, "agt_1").await,
+            record(storage, EntityKind::Agent, "agt_2").await,
+        );
+
+        let ClaimResult::Reserved { task, run, lease } =
+            claim(storage, caller(), won).await.unwrap()
+        else {
+            panic!("the first claim of a todo task is granted")
+        };
+        assert_eq!(
+            (&lease.task[..], &lease.agent[..], &lease.run[..]),
+            ("tsk_a", winning_agent, winning_id)
+        );
+        let leases = storage.read(caller()).await.unwrap().read_leases().await;
+        assert_eq!(leases.unwrap(), std::slice::from_ref(&lease));
+
+        // The stale pair is refused for its task and for nothing else.
+        let outcome = claim(storage, caller(), lost.clone()).await;
+        let Err(StoreError::StaleRevision {
+            kind,
+            id,
+            expected,
+            actual,
+        }) = outcome
+        else {
+            panic!("the stale pair is refused and not granted or turned away: {outcome:?}")
+        };
+        assert_eq!(
+            (kind, id.as_str(), expected, actual),
+            (
+                EntityKind::Task,
+                "tsk_a",
+                lost.task_revision,
+                Some(task.revision)
+            ),
+            "the task it read is not the task the winner left"
+        );
+
+        // One run and one lease stand, and they are the winner's.
+        assert_eq!(
+            runs(storage).await,
+            [winning_id],
+            "{losing_id} was not made"
+        );
+        let leases = storage.read(caller()).await.unwrap().read_leases().await;
+        assert_eq!(
+            leases.unwrap(),
+            [lease],
+            "the lease is the winner's, as it was"
+        );
+        assert_eq!(record(storage, EntityKind::Task, "tsk_a").await, *task);
+        assert_eq!(record(storage, EntityKind::Run, winning_id).await, *run);
+        let Entity::Task(claimed) = task.entity else {
+            panic!("task")
+        };
+        assert_eq!(
+            (
+                claimed.status,
+                claimed.assignee.as_deref(),
+                claimed.attempts
+            ),
+            (TaskStatus::InProgress, Some(winning_agent), 1),
+            "one attempt is spent and the winner is the assignee"
+        );
+
+        // Neither agent changed: the loser was not touched, and the winner's
+        // lease, not its status, is what holds it.
+        assert_eq!(
+            (
+                record(storage, EntityKind::Agent, "agt_1").await,
+                record(storage, EntityKind::Agent, "agt_2").await
+            ),
+            agents_before
+        );
+
+        // A fresh decision leaves the claimed task alone, offers the loser's
+        // agent and not the winner's, and gives it the next task.
+        let fresh = tick_view(storage, NOW).await;
+        assert_eq!(fresh.leases.len(), 1);
+        assert_eq!(pairs(&decide(&fresh)), [("tsk_b", losing_agent)]);
+    }
+
+    async fn a_stale_pair_of_the_newer_view_starts_no_run(storage: &dyn Storage) {
+        a_stale_pair_for_another_agent_starts_no_run(storage, Winner::OlderView).await;
+    }
+
+    async fn a_stale_pair_of_the_older_view_starts_no_run(storage: &dyn Storage) {
+        a_stale_pair_for_another_agent_starts_no_run(storage, Winner::NewerView).await;
+    }
+
     // ── The run a lease names says how far the claim has got ─────────────
 
     async fn the_view_follows_the_run_a_lease_names(storage: &dyn Storage) {
@@ -1555,6 +1726,8 @@ mod stored {
     }
 
     on_each_backend!(
+        a_stale_pair_of_the_newer_view_starts_no_run,
+        a_stale_pair_of_the_older_view_starts_no_run,
         the_view_follows_the_run_a_lease_names,
         a_retry_is_assigned_exactly_when_its_claim_accepts_it,
         a_failed_or_cancelled_dependency_still_holds_its_dependent,
