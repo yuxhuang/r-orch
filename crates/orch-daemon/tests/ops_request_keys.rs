@@ -989,6 +989,82 @@ mod sqlite {
     }
 
     #[tokio::test]
+    async fn a_canonically_equal_frame_replays_the_original_result_after_each_sqlite_reopen() {
+        use orch_core::store::{Caller, EntityKind, Record, Storage};
+
+        async fn stored(storage: &SqliteStorage, caller: &Caller) -> Option<Record> {
+            let snapshot = storage.read(caller.clone()).await.unwrap();
+            snapshot.get(EntityKind::Task, "tsk_1").await.unwrap()
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let data = data(&root);
+        let me = owner("me", "p");
+        let runs = Arc::new(AtomicUsize::new(0));
+
+        let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+        let first = execute_change(
+            &storage,
+            me.clone(),
+            allow,
+            &keyed(KEY, &assign("tsk_1", "agt_1")),
+            T0,
+            creating(&runs, "tsk_1"),
+        )
+        .await
+        .unwrap();
+        let text = applied(first);
+        let original = stored(&storage, &me).await.expect("the created task");
+        storage.close().await.unwrap();
+        drop(storage);
+
+        // Same operation, same arguments: only the spelling differs (field order,
+        // spacing, an explicit null for the absent `expected_revision`). Each
+        // resend is a new request id, as a client's retry is.
+        let spellings = [
+            r#"{"args":{"agent_id":"agt_1","id":"tsk_1"},"op":"task.assign"}"#,
+            r#"{ "op" : "task.assign" , "args" : { "id" : "tsk_1" , "agent_id" : "agt_1" } }"#,
+            r#"{"op":"task.assign","args":{"id":"tsk_1","agent_id":"agt_1","expected_revision":null}}"#,
+            r#"{"args":{"expected_revision":null,"agent_id":"agt_1","id":"tsk_1"},"op":"task.assign"}"#,
+        ];
+        for (n, spelling) in (1..).zip(spellings) {
+            let resent = RequestFrame3::parse(&format!(
+                r#"{{"id":{},"key":"{KEY}","req":{spelling}}}"#,
+                7 + n
+            ))
+            .unwrap();
+            let reopened = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+            let replay = execute_change(
+                &reopened,
+                me.clone(),
+                allow,
+                &resent,
+                T0 + n,
+                creating(&runs, "tsk_1"),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                replay,
+                Executed::Replayed(Some(text.clone())),
+                "the original result, replayed for {spelling}"
+            );
+            assert_eq!(
+                stored(&reopened, &me).await.as_ref(),
+                Some(&original),
+                "the persisted task is untouched by {spelling}"
+            );
+            reopened.close().await.unwrap();
+        }
+
+        assert_eq!(runs.load(Ordering::SeqCst), 1, "the change ran once");
+        let last = SqliteStorage::open(data, StorageOptions::default()).unwrap();
+        assert_eq!(task_ids(&last, &me).await, ["tsk_1"]);
+        assert_eq!(revision_of(&last, &me, "tsk_1").await, Some(1));
+        last.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn sqlite_key_store_failure_rolls_back_the_change() {
         let root = tempfile::tempdir().unwrap();
         let data = data(&root);
