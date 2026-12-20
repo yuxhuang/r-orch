@@ -656,7 +656,8 @@ fn canonical_json_sorts_every_object_and_keeps_array_order() {
 
 mod sqlite {
     use super::*;
-    use orch_daemon::ops::protocol3::execute_change;
+    use orch_core::store::{Caller, EntityKind, Record, Storage};
+    use orch_daemon::ops::protocol3::{execute_change, update_entity};
     use orch_infra::{
         data_dir::{DataDir, Holder, LockKind},
         sqlite::{FailureSource, FatalCause, SqliteStorage, StorageOptions},
@@ -676,6 +677,11 @@ mod sqlite {
             )
             .unwrap(),
         )
+    }
+
+    async fn stored(storage: &SqliteStorage, caller: &Caller) -> Option<Record> {
+        let snapshot = storage.read(caller.clone()).await.unwrap();
+        snapshot.get(EntityKind::Task, "tsk_1").await.unwrap()
     }
 
     #[tokio::test]
@@ -733,6 +739,348 @@ mod sqlite {
         }
         assert_eq!(runs.load(Ordering::SeqCst), callers.len());
         reopened.close().await.unwrap();
+    }
+
+    /// The task each of two contenders' callbacks would create.
+    const CONTENDERS: [&str; 2] = ["tsk_a", "tsk_b"];
+
+    /// The durable state at one look: every task id, and the whole stored record
+    /// (entity and revision) of each contender's task.
+    #[derive(Debug, Clone, PartialEq)]
+    struct Durable {
+        tasks: Vec<String>,
+        rows: [Option<Record>; 2],
+    }
+
+    async fn durable(storage: &SqliteStorage, me: &Caller) -> Durable {
+        let snapshot = storage.read(me.clone()).await.unwrap();
+        Durable {
+            tasks: task_ids(storage, me).await,
+            rows: [
+                snapshot.get(EntityKind::Task, CONTENDERS[0]).await.unwrap(),
+                snapshot.get(EntityKind::Task, CONTENDERS[1]).await.unwrap(),
+            ],
+        }
+    }
+
+    /// One observation of one race of two identical keyed requests (one key,
+    /// scope and body) sent into one SQLite executor from two tasks released
+    /// together, then each sent again to a freshly opened storage over the same data
+    /// directory. Every field comes from the same single race, so one test can tie
+    /// them together. Nothing here decides or assumes which contender wins, or that
+    /// their writes overlap inside the writer.
+    #[derive(Debug)]
+    struct Raced {
+        /// What each contender's send returned during the race.
+        sent: [Executed; 2],
+        /// How often each contender's own callback ran in all its sends.
+        ran: [usize; 2],
+        /// The durable state after the race, before the storage was closed.
+        raced: Durable,
+        /// The durable state right after the reopen, before anything was resent.
+        reopened: Durable,
+        /// What each contender's resend returned, and how often fresh callbacks
+        /// ran for them.
+        resent: [Executed; 2],
+        ran_again: [usize; 2],
+        /// The durable state after both resends.
+        replayed: Durable,
+    }
+
+    impl Raced {
+        /// The contender whose change was applied.
+        fn winner(&self) -> usize {
+            let applied: Vec<usize> = (0..2)
+                .filter(|&n| matches!(self.sent[n], Executed::Applied(_)))
+                .collect();
+            assert_eq!(applied.len(), 1, "exactly one contender applies: {self:?}");
+            applied[0]
+        }
+    }
+
+    /// How many sends of one request this fixture makes in all, the first included,
+    /// while the executor answers each with the explicit refusal that nothing ran.
+    const ATTEMPTS: usize = 8;
+
+    /// How sending one request ended, and after how many sends.
+    #[derive(Debug)]
+    struct Answered {
+        result: Result<Executed, ErrorBody>,
+        attempts: usize,
+    }
+
+    /// Fixture-local tolerance for one explicit refusal; not the client's policy
+    /// (the inactive protocol-3 client resends once after a lost reply and returns
+    /// a refusal from the daemon as it is). An earlier version of this fixture, which
+    /// sent once, was seen to fail with `Overloaded` and `NotExecuted` at the first
+    /// send of one contender on a loaded host; its source (the queue, or the writer's
+    /// admission deadline) was not established.
+    ///
+    /// `attempt` makes one send, given the same frame, injected time and callback
+    /// counter every time, so the counter adds up over all sends. Only
+    /// `Overloaded` with `NotExecuted` is sent again, at once and without waiting,
+    /// and only until `ATTEMPTS` sends have been made in all. Each send gets the
+    /// executor's own admission window and there is no overall deadline. Whatever
+    /// else comes back, including `Overloaded` with `Unknown` or `Completed`, and
+    /// the last refusal after the last send, is returned as it is.
+    async fn answered<F, Fut>(
+        request: &RequestFrame3,
+        now: i64,
+        runs: &Arc<AtomicUsize>,
+        mut attempt: F,
+    ) -> Answered
+    where
+        F: FnMut(RequestFrame3, i64, Arc<AtomicUsize>) -> Fut,
+        Fut: std::future::Future<Output = Result<Executed, ErrorBody>>,
+    {
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            let result = attempt(request.clone(), now, Arc::clone(runs)).await;
+            match &result {
+                Err(error)
+                    if attempts < ATTEMPTS
+                        && code(error) == (ErrorCode::Overloaded, Execution::NotExecuted) => {}
+                _ => return Answered { result, attempts },
+            }
+        }
+    }
+
+    /// One send through the executor; its callback creates `id` and counts in `runs`.
+    async fn executed(
+        storage: Arc<SqliteStorage>,
+        me: Caller,
+        id: &'static str,
+        request: RequestFrame3,
+        now: i64,
+        runs: Arc<AtomicUsize>,
+    ) -> Result<Executed, ErrorBody> {
+        execute_change(&storage, me, allow, &request, now, creating(&runs, id)).await
+    }
+
+    fn answer_of(contender: usize, answered: Answered) -> Executed {
+        match answered.result {
+            Ok(executed) => executed,
+            Err(error) => panic!(
+                "{}: {error:?} after {} sends",
+                CONTENDERS[contender], answered.attempts
+            ),
+        }
+    }
+
+    async fn two_identical_requests_raced_then_reopened() -> Raced {
+        let root = tempfile::tempdir().unwrap();
+        let data = data(&root);
+        let storage =
+            Arc::new(SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap());
+        let me = owner("me", "p");
+        let gate = Arc::new(tokio::sync::Barrier::new(2));
+        let ran = [Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0))];
+        let contenders: Vec<_> = (0..2)
+            .map(|n| {
+                let (storage, gate, counter, me) =
+                    (storage.clone(), gate.clone(), ran[n].clone(), me.clone());
+                tokio::spawn(async move {
+                    let request = keyed(KEY, &assign("tsk_1", "agt_1"));
+                    gate.wait().await;
+                    answered(&request, T0, &counter, |request, now, runs| {
+                        executed(
+                            storage.clone(),
+                            me.clone(),
+                            CONTENDERS[n],
+                            request,
+                            now,
+                            runs,
+                        )
+                    })
+                    .await
+                })
+            })
+            .collect();
+        let mut sent = Vec::new();
+        for (n, contender) in contenders.into_iter().enumerate() {
+            sent.push(answer_of(n, contender.await.unwrap()));
+        }
+        let raced = durable(&storage, &me).await;
+        storage.close().await.unwrap();
+        drop(storage);
+
+        let reopened = Arc::new(SqliteStorage::open(data, StorageOptions::default()).unwrap());
+        let reopened_state = durable(&reopened, &me).await;
+        let ran_again = [Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0))];
+        let request = keyed(KEY, &assign("tsk_1", "agt_1"));
+        let mut resent = Vec::new();
+        for n in 0..2 {
+            let again = answered(&request, T0 + 1, &ran_again[n], |request, now, runs| {
+                executed(
+                    reopened.clone(),
+                    me.clone(),
+                    CONTENDERS[n],
+                    request,
+                    now,
+                    runs,
+                )
+            })
+            .await;
+            resent.push(answer_of(n, again));
+        }
+        let replayed = durable(&reopened, &me).await;
+        reopened.close().await.unwrap();
+        Raced {
+            sent: sent.try_into().unwrap(),
+            ran: ran.map(|runs| runs.load(Ordering::SeqCst)),
+            raced,
+            reopened: reopened_state,
+            resent: resent.try_into().unwrap(),
+            ran_again: ran_again.map(|runs| runs.load(Ordering::SeqCst)),
+            replayed,
+        }
+    }
+
+    /// R45 to R47 under contention, across a reopen, judged as one: a single race
+    /// is observed once and every claim below is about that same race. Exactly one
+    /// contender applies and the other replays the winner's exact result; only the
+    /// winner's callback ran, once, over all its sends; only the winner's task exists,
+    /// at revision 1, as the stored record; the reopened storage shows that same
+    /// state before anything is resent; both resends replay the winner's exact result
+    /// with no fresh callback; and the state after them is still that same state.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_identical_requests_racing_on_sqlite_apply_once_and_replay_the_winners_result_across_reopen()
+     {
+        let race = two_identical_requests_raced_then_reopened().await;
+        let winner = race.winner();
+        let (won, lost) = (CONTENDERS[winner], CONTENDERS[1 - winner]);
+        let result = created(won);
+        let replay = Executed::Replayed(Some(result.clone()));
+
+        // The race: who applied, and what each was told.
+        let mut told = [replay.clone(), replay.clone()];
+        told[winner] = Executed::Applied(result);
+        assert_eq!(race.sent, told, "{race:?}");
+        let mut only_the_winner = [0, 0];
+        only_the_winner[winner] = 1;
+        assert_eq!(race.ran, only_the_winner, "{race:?}");
+
+        // What the race left: the winner's whole record and nothing of the other.
+        let record = race.raced.rows[winner].as_ref().expect("the winner's row");
+        assert_eq!(record.entity, Entity::Task(Box::new(task(won))), "{race:?}");
+        assert_eq!(record.revision.get(), 1, "{race:?}");
+        assert_eq!(race.raced.rows[1 - winner], None, "{lost}: {race:?}");
+        assert_eq!(race.raced.tasks, [won], "{race:?}");
+
+        // The reopen, before any resend, and the resends.
+        assert_eq!(race.reopened, race.raced, "on reopen: {race:?}");
+        assert_eq!(race.resent, [replay.clone(), replay], "{race:?}");
+        assert_eq!(race.ran_again, [0, 0], "{race:?}");
+        assert_eq!(race.replayed, race.raced, "after both replays: {race:?}");
+    }
+
+    /// What a scripted fixture send was given and answered.
+    struct Scripted {
+        request: RequestFrame3,
+        runs: Arc<AtomicUsize>,
+        given: Vec<(RequestFrame3, i64, Arc<AtomicUsize>)>,
+        answered: Answered,
+    }
+
+    /// `answered` against a script: the n-th send gets the n-th reply, and a send
+    /// beyond the script fails the test.
+    async fn scripted(replies: Vec<Result<Executed, ErrorBody>>) -> Scripted {
+        let request = keyed(KEY, &assign("tsk_1", "agt_1"));
+        let runs = Arc::new(AtomicUsize::new(0));
+        let mut replies = replies.into_iter();
+        let mut given = Vec::new();
+        let answered = answered(&request, T0, &runs, |frame, now, counter| {
+            given.push((frame, now, counter));
+            std::future::ready(replies.next().expect("a send beyond the script"))
+        })
+        .await;
+        Scripted {
+            request,
+            runs,
+            given,
+            answered,
+        }
+    }
+
+    fn refused(code: ErrorCode, execution: Execution) -> ErrorBody {
+        ErrorBody::new(code, "synthetic refusal", execution)
+    }
+
+    fn overloaded() -> ErrorBody {
+        refused(ErrorCode::Overloaded, Execution::NotExecuted)
+    }
+
+    #[tokio::test]
+    async fn the_fixture_returns_a_first_answer_after_one_send() {
+        let sends = scripted(vec![Ok(Executed::Applied("x".into()))]).await;
+
+        assert_eq!(
+            (sends.answered.result, sends.answered.attempts),
+            (Ok(Executed::Applied("x".into())), 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn the_fixture_sends_again_after_a_refusal_that_nothing_ran_and_returns_the_next_answer()
+    {
+        let sends = scripted(vec![Err(overloaded()), Ok(Executed::Applied("x".into()))]).await;
+
+        assert_eq!(
+            (sends.answered.result, sends.answered.attempts),
+            (Ok(Executed::Applied("x".into())), 2)
+        );
+    }
+
+    #[tokio::test]
+    async fn every_send_after_a_refusal_carries_the_same_frame_time_and_counter() {
+        let sends = scripted(vec![
+            Err(overloaded()),
+            Err(overloaded()),
+            Err(overloaded()),
+            Ok(Executed::Replayed(None)),
+        ])
+        .await;
+
+        assert_eq!(sends.given.len(), 4);
+        for (frame, now, counter) in &sends.given {
+            assert_eq!(frame, &sends.request, "the exact frame");
+            assert_eq!(*now, T0, "the injected time");
+            assert!(Arc::ptr_eq(counter, &sends.runs), "the one counter");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_fixture_makes_eight_sends_in_all_when_every_one_is_refused_and_returns_the_last_refusal()
+     {
+        let sends = scripted((0..ATTEMPTS + 4).map(|_| Err(overloaded())).collect()).await;
+
+        assert_eq!(ATTEMPTS, 8);
+        assert_eq!(
+            (sends.given.len(), sends.answered.attempts),
+            (8, 8),
+            "the eighth refusal is the last send"
+        );
+        assert_eq!(sends.answered.result, Err(overloaded()));
+    }
+
+    #[tokio::test]
+    async fn the_fixture_returns_every_other_error_at_the_first_send() {
+        for error in [
+            refused(ErrorCode::Overloaded, Execution::Unknown),
+            refused(ErrorCode::Overloaded, Execution::Completed),
+            refused(ErrorCode::Conflict, Execution::NotExecuted),
+            refused(ErrorCode::StorageUnavailable, Execution::NotExecuted),
+            refused(ErrorCode::ShuttingDown, Execution::NotExecuted),
+        ] {
+            let sends = scripted(vec![Err(error.clone()), Ok(Executed::Replayed(None))]).await;
+
+            assert_eq!(
+                (sends.given.len(), sends.answered.result),
+                (1, Err(error.clone())),
+                "{error:?}"
+            );
+        }
     }
 
     fn latch(storage: &SqliteStorage) {
@@ -850,6 +1198,229 @@ mod sqlite {
         assert_eq!(expired.tasks, ["tsk_1", "tsk_2", "tsk_3"]);
     }
 
+    /// The owner's `task.assign` of `tsk_1` to `agent`, sent under `KEY` at `now` to a freshly
+    /// opened storage over the same data directory and closed again, so that nothing but the
+    /// database carries the key from one send to the next. The callback creates `id` and counts
+    /// in `runs`. No cleanup job is started. Gives the outcome and the task rows afterwards.
+    /// Two agents make two valid bodies that differ in the agent alone, hence in the request hash.
+    async fn send_to_agent(
+        data: &Arc<DataDir>,
+        now: i64,
+        agent: &str,
+        id: &str,
+        runs: &Arc<AtomicUsize>,
+    ) -> (Result<Executed, ErrorBody>, Vec<String>) {
+        let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+        let me = owner("me", "p");
+        let outcome = execute_change(
+            &storage,
+            me.clone(),
+            allow,
+            &keyed(KEY, &assign("tsk_1", agent)),
+            now,
+            creating(runs, id),
+        )
+        .await;
+        let tasks = task_ids(&storage, &me).await;
+        storage.close().await.unwrap();
+        (outcome, tasks)
+    }
+
+    /// What the key store itself answers at `now` for the `task.assign` to `agent` under `KEY`,
+    /// asked through the port on a freshly opened storage, apart from the executor. The check
+    /// only reads, so asking changes nothing. This shows which result the stored record holds,
+    /// which request hash it answers to and when it stops answering.
+    async fn key_holds(
+        data: &Arc<DataDir>,
+        now: i64,
+        agent: &str,
+    ) -> orch_core::store::request_keys::KeyCheck {
+        use orch_core::store::request_keys::RequestScope;
+        use orch_core::store::{Lane, StorageExt};
+
+        let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+        let me = owner("me", "p");
+        let request = keyed(KEY, &assign("tsk_1", agent));
+        let op = request.req.name().to_owned();
+        let hash = request_hash(&request).unwrap();
+        let caller = me.clone();
+        let held = storage
+            .transaction(me, Lane::Entities, move |unit| {
+                let scope = RequestScope::of(&caller, KEY)?;
+                unit.check_request_key(&scope, &op, &hash, now)
+            })
+            .await
+            .unwrap();
+        storage.close().await.unwrap();
+        held
+    }
+
+    #[tokio::test]
+    async fn a_changed_body_one_millisecond_before_the_hour_conflicts_without_running_after_sqlite_reopen()
+     {
+        let root = tempfile::tempdir().unwrap();
+        let data = data(&root);
+        let runs = Arc::new(AtomicUsize::new(0));
+        let (first, _) = send_to_agent(&data, T0, "agt_1", "tsk_1", &runs).await;
+        assert_eq!(first.unwrap(), Executed::Applied(created("tsk_1")));
+
+        let (outcome, tasks) =
+            send_to_agent(&data, T0 + KEY_TTL_MS - 1, "agt_2", "tsk_2", &runs).await;
+
+        let refused = outcome.unwrap_err();
+        assert_eq!(
+            code(&refused),
+            (ErrorCode::Conflict, Execution::NotExecuted)
+        );
+        assert!(
+            !refused.message.contains(&created("tsk_1")),
+            "a refusal shows no stored result"
+        );
+        assert_eq!(runs.load(Ordering::SeqCst), 1, "the refused body never ran");
+        assert_eq!(tasks, ["tsk_1"]);
+    }
+
+    #[tokio::test]
+    async fn a_refused_changed_body_leaves_the_stored_key_as_it_was_after_sqlite_reopen() {
+        use orch_core::store::request_keys::KeyCheck;
+
+        let root = tempfile::tempdir().unwrap();
+        let data = data(&root);
+        let runs = Arc::new(AtomicUsize::new(0));
+        send_to_agent(&data, T0, "agt_1", "tsk_1", &runs)
+            .await
+            .0
+            .unwrap();
+        let last_ms = T0 + KEY_TTL_MS - 1;
+        send_to_agent(&data, last_ms, "agt_2", "tsk_2", &runs)
+            .await
+            .0
+            .unwrap_err();
+
+        assert_eq!(
+            key_holds(&data, last_ms, "agt_1").await,
+            KeyCheck::Replay(created("tsk_1")),
+            "the first body still owns the key and its result"
+        );
+        assert_eq!(
+            key_holds(&data, last_ms, "agt_2").await,
+            KeyCheck::Mismatch,
+            "the changed body was not stored in its place"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_changed_body_at_exactly_the_hour_runs_once_without_cleanup_after_sqlite_reopen() {
+        let root = tempfile::tempdir().unwrap();
+        let data = data(&root);
+        let runs = Arc::new(AtomicUsize::new(0));
+        send_to_agent(&data, T0, "agt_1", "tsk_1", &runs)
+            .await
+            .0
+            .unwrap();
+
+        let (at, tasks) = send_to_agent(&data, T0 + KEY_TTL_MS, "agt_2", "tsk_2", &runs).await;
+
+        assert_eq!(at.unwrap(), Executed::Applied(created("tsk_2")));
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+        assert_eq!(tasks, ["tsk_1", "tsk_2"]);
+        let (again, tasks) = send_to_agent(&data, T0 + KEY_TTL_MS, "agt_2", "tsk_3", &runs).await;
+        assert_eq!(
+            again.unwrap(),
+            Executed::Replayed(Some(created("tsk_2"))),
+            "the same body in the same millisecond is already a replay"
+        );
+        assert_eq!(runs.load(Ordering::SeqCst), 2, "applied exactly once");
+        assert_eq!(tasks, ["tsk_1", "tsk_2"]);
+    }
+
+    #[tokio::test]
+    async fn the_replacement_key_holds_the_changed_body_result_and_hash_for_its_own_hour_after_sqlite_reopen()
+     {
+        use orch_core::store::request_keys::KeyCheck;
+
+        let root = tempfile::tempdir().unwrap();
+        let data = data(&root);
+        let runs = Arc::new(AtomicUsize::new(0));
+        send_to_agent(&data, T0, "agt_1", "tsk_1", &runs)
+            .await
+            .0
+            .unwrap();
+        let start = T0 + KEY_TTL_MS;
+        send_to_agent(&data, start, "agt_2", "tsk_2", &runs)
+            .await
+            .0
+            .unwrap();
+
+        assert_eq!(
+            key_holds(&data, start, "agt_2").await,
+            KeyCheck::Replay(created("tsk_2")),
+            "the record holds the replacement's result"
+        );
+        assert_eq!(
+            key_holds(&data, start, "agt_1").await,
+            KeyCheck::Mismatch,
+            "the record no longer answers to the first body's hash"
+        );
+        assert_eq!(
+            key_holds(&data, start + KEY_TTL_MS - 1, "agt_2").await,
+            KeyCheck::Replay(created("tsk_2")),
+            "it lasts until the millisecond before its own hour is over"
+        );
+        assert_eq!(
+            key_holds(&data, start + KEY_TTL_MS, "agt_2").await,
+            KeyCheck::New,
+            "its own hour, counted from the replacement, has ended"
+        );
+        assert_eq!(
+            key_holds(&data, start + KEY_TTL_MS, "agt_1").await,
+            KeyCheck::New,
+            "an expired record is as good as absent for any body"
+        );
+    }
+
+    #[tokio::test]
+    async fn after_the_replacement_the_changed_body_replays_and_the_first_body_conflicts_across_sqlite_reopens()
+     {
+        let root = tempfile::tempdir().unwrap();
+        let data = data(&root);
+        let runs = Arc::new(AtomicUsize::new(0));
+        send_to_agent(&data, T0, "agt_1", "tsk_1", &runs)
+            .await
+            .0
+            .unwrap();
+        let start = T0 + KEY_TTL_MS;
+        send_to_agent(&data, start, "agt_2", "tsk_2", &runs)
+            .await
+            .0
+            .unwrap();
+        let last_live = start + KEY_TTL_MS - 1;
+
+        for now in [start + 1, last_live] {
+            let (replay, tasks) = send_to_agent(&data, now, "agt_2", "tsk_3", &runs).await;
+            assert_eq!(
+                replay.unwrap(),
+                Executed::Replayed(Some(created("tsk_2"))),
+                "the changed body replays its own result at {now}"
+            );
+            assert_eq!(tasks, ["tsk_1", "tsk_2"]);
+
+            let (outcome, tasks) = send_to_agent(&data, now, "agt_1", "tsk_4", &runs).await;
+            let refused = outcome.unwrap_err();
+            assert_eq!(
+                code(&refused),
+                (ErrorCode::Conflict, Execution::NotExecuted),
+                "the first body conflicts with the replacement at {now}"
+            );
+            assert!(
+                !refused.message.contains(&created("tsk_2")),
+                "a refusal shows no stored result"
+            );
+            assert_eq!(tasks, ["tsk_1", "tsk_2"]);
+        }
+        assert_eq!(runs.load(Ordering::SeqCst), 2, "no callback ran again");
+    }
+
     #[tokio::test]
     async fn a_latched_sqlite_writer_refuses_before_the_callback() {
         let root = tempfile::tempdir().unwrap();
@@ -889,6 +1460,204 @@ mod sqlite {
         assert!(matches!(result, Executed::Applied(_)));
         assert_eq!(runs.load(Ordering::SeqCst), 1);
         reopened.close().await.unwrap();
+    }
+
+    /// The bytes of `orch.db` and of its write-ahead log. Only a log that does not exist counts
+    /// as empty: any other failure to read it fails the test, because a log that cannot be
+    /// read would otherwise make two unequal states compare equal. Read only after `close`, so
+    /// that no writer is running; the shared-memory index beside them is a transient of the
+    /// open connection and is left out.
+    fn database_bytes(data: &DataDir) -> [Vec<u8>; 2] {
+        let db = data.database_path();
+        let mut wal = db.clone().into_os_string();
+        wal.push("-wal");
+        let wal = match std::fs::read(&wal) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => panic!("the write-ahead log {wal:?} cannot be read: {error}"),
+        };
+        [std::fs::read(&db).unwrap(), wal]
+    }
+
+    /// R134 and R46 across a store reopen, for one injected refusal. A keyed change is applied
+    /// and the store is closed and opened again. The reopened store then meets the same
+    /// principal, key and scope while the `authorize` closure handed to `execute_change`
+    /// refuses it, once with the identical body and once with another valid body. What is
+    /// observed: each answer is the injected refusal and not the stored result or a conflict,
+    /// no callback runs, and the records and the bytes of `orch.db` and its write-ahead log
+    /// are unchanged. After one more reopen, with the permission restored, the original
+    /// replays and the changed body conflicts.
+    ///
+    /// The claim is that observable precedence, within the injected closure, on a durable
+    /// store. It does not show where inside the executor the refusal is raised or that no
+    /// stored result was looked up. It says nothing about the dispatcher, the authorization
+    /// matrix, how an identity or a lease comes to be expired or revoked, a revocation while
+    /// a request runs, a daemon process restart or the clock.
+    async fn refused_across_reopen_then_restored(refusal: ErrorBody) {
+        use orch_core::store::{Caller, EntityKind, Record, Storage};
+
+        async fn held(storage: &SqliteStorage, caller: &Caller) -> Option<Record> {
+            let snapshot = storage.read(caller.clone()).await.unwrap();
+            snapshot.get(EntityKind::Task, "tsk_1").await.unwrap()
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let data = data(&root);
+        let me = owner("me", "p");
+        let runs = Arc::new(AtomicUsize::new(0));
+        let original_body = assign("tsk_1", "agt_1");
+
+        let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+        let original = applied(
+            execute_change(
+                &storage,
+                me.clone(),
+                allow,
+                &keyed(KEY, &original_body),
+                T0,
+                creating(&runs, "tsk_1"),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(original, r#"{"created":"tsk_1"}"#);
+        storage.close().await.unwrap();
+        drop(storage);
+
+        // The first reopen only closes again, so that the next bytes are the baseline for it.
+        let idle = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+        let record = held(&idle, &me)
+            .await
+            .expect("the task of the first change");
+        idle.close().await.unwrap();
+        drop(idle);
+        let bytes = database_bytes(&data);
+        assert!(
+            !bytes[0].is_empty(),
+            "the baseline holds the database itself"
+        );
+
+        // Same principal, key and scope; the refusal arrives while the key is stored.
+        let refused_store = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let bodies = [
+            ("identical body", 99, original_body.clone()),
+            ("different valid body", 100, assign("tsk_1", "agt_2")),
+        ];
+        for (n, (why, id, body)) in (1_i64..).zip(&bodies) {
+            let resent =
+                RequestFrame3::parse(&format!(r#"{{"id":{id},"key":"{KEY}","req":{body}}}"#))
+                    .unwrap();
+            let asked = Arc::clone(&asked);
+            let refused = execute_change(
+                &refused_store,
+                me.clone(),
+                |_: &Caller| {
+                    asked.fetch_add(1, Ordering::SeqCst);
+                    Err(refusal.clone())
+                },
+                &resent,
+                T0 + n,
+                creating(&runs, "tsk_2"),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                code(&refused),
+                (ErrorCode::NotPermitted, Execution::NotExecuted),
+                "{why}"
+            );
+            assert_eq!(refused, refusal, "{why}: the refusal is the one injected");
+            assert!(
+                !refused.message.contains("created") && !refused.message.contains(KEY),
+                "{why}: the refusal does not carry the stored result or the key"
+            );
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), bodies.len());
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            1,
+            "no callback of a refused request"
+        );
+        assert_eq!(held(&refused_store, &me).await.as_ref(), Some(&record));
+        assert_eq!(task_ids(&refused_store, &me).await, ["tsk_1"]);
+        refused_store.close().await.unwrap();
+        drop(refused_store);
+        assert!(
+            database_bytes(&data) == bytes,
+            "the refused requests left the database and its log as they were"
+        );
+
+        // The permission is back: the key was never disturbed.
+        let restored = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+        let replay = RequestFrame3::parse(&format!(
+            r#"{{"id":101,"key":"{KEY}","req":{original_body}}}"#
+        ))
+        .unwrap();
+        let replayed = execute_change(
+            &restored,
+            me.clone(),
+            allow,
+            &replay,
+            T0 + 3,
+            creating(&runs, "tsk_2"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(replayed, Executed::Replayed(Some(original.clone())));
+        let changed = RequestFrame3::parse(&format!(
+            r#"{{"id":102,"key":"{KEY}","req":{}}}"#,
+            assign("tsk_1", "agt_2")
+        ))
+        .unwrap();
+        let conflict = execute_change(
+            &restored,
+            me.clone(),
+            allow,
+            &changed,
+            T0 + 4,
+            creating(&runs, "tsk_2"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            code(&conflict),
+            (ErrorCode::Conflict, Execution::NotExecuted)
+        );
+        assert!(
+            !conflict.message.contains(&original),
+            "a conflict shows no stored result"
+        );
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            1,
+            "neither resend ran the change"
+        );
+        assert_eq!(held(&restored, &me).await.as_ref(), Some(&record));
+        assert_eq!(task_ids(&restored, &me).await, ["tsk_1"]);
+        restored.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_principal_not_allowed_the_operation_gets_neither_replay_nor_conflict_after_sqlite_reopen()
+     {
+        refused_across_reopen_then_restored(ErrorBody::new(
+            ErrorCode::NotPermitted,
+            "not permitted",
+            Execution::NotExecuted,
+        ))
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_expired_or_revoked_principal_gets_neither_replay_nor_conflict_after_sqlite_reopen()
+    {
+        refused_across_reopen_then_restored(ErrorBody::new(
+            ErrorCode::NotPermitted,
+            "the lease has expired",
+            Execution::NotExecuted,
+        ))
+        .await;
     }
 
     /// Spec R45 across a restart: the key and its result were committed with the change, so
@@ -989,14 +1758,97 @@ mod sqlite {
     }
 
     #[tokio::test]
+    async fn a_revision_only_resend_conflicts_and_the_original_replays_after_sqlite_reopen() {
+        let root = tempfile::tempdir().unwrap();
+        let data = data(&root);
+        let me = owner("me", "p");
+        let runs = Arc::new(AtomicUsize::new(0));
+        let request = |id, key, revision| {
+            let frame = serde_json::json!({
+                "id": id,
+                "key": key,
+                "req": {
+                    "op": "task.assign",
+                    "args": {"id": "tsk_1", "agent_id": "agt_1", "expected_revision": revision}
+                }
+            });
+            RequestFrame3::parse(&frame.to_string()).unwrap()
+        };
+        let assigning = |request: &RequestFrame3| {
+            let expected_revision = request.expected_revision;
+            let runs = Arc::clone(&runs);
+            move |unit: &mut dyn UnitOfWork| {
+                runs.fetch_add(1, Ordering::SeqCst);
+                let mut assigned = task("tsk_1");
+                assigned.assignee = Some("agt_1".into());
+                let record =
+                    update_entity(unit, Entity::Task(Box::new(assigned)), expected_revision)?;
+                Ok(format!(r#"{{"revision":{}}}"#, record.revision.get()))
+            }
+        };
+
+        let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+        create_task(&storage, &me, "tsk_1").await;
+        let first = request(7, KEY, 1);
+        let result = applied(
+            execute_change(&storage, me.clone(), allow, &first, T0, assigning(&first))
+                .await
+                .unwrap(),
+        );
+        let committed = stored(&storage, &me).await.unwrap();
+        assert_eq!(committed.revision.get(), 2);
+        let Entity::Task(committed_task) = &committed.entity else {
+            panic!("expected a persisted task");
+        };
+        assert_eq!(
+            committed_task.assignee.as_deref(),
+            Some("agt_1"),
+            "the initial assignment must persist"
+        );
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        storage.close().await.unwrap();
+
+        let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+        // Use the current revision so the resend would be a valid update with a fresh key.
+        let changed = request(8, KEY, 2);
+        let refused = execute_change(
+            &storage,
+            me.clone(),
+            allow,
+            &changed,
+            T0 + 1,
+            assigning(&changed),
+        )
+        .await
+        .expect_err("changing only the expected revision must conflict");
+        assert_eq!(
+            code(&refused),
+            (ErrorCode::Conflict, Execution::NotExecuted)
+        );
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        storage.close().await.unwrap();
+
+        let storage = SqliteStorage::open(data, StorageOptions::default()).unwrap();
+        assert_eq!(stored(&storage, &me).await.as_ref(), Some(&committed));
+        let resent = request(9, KEY, 1);
+        let replay = execute_change(
+            &storage,
+            me.clone(),
+            allow,
+            &resent,
+            T0 + 2,
+            assigning(&resent),
+        )
+        .await
+        .unwrap();
+        assert_eq!(replay, Executed::Replayed(Some(result)));
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert_eq!(stored(&storage, &me).await.as_ref(), Some(&committed));
+        storage.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn a_canonically_equal_frame_replays_the_original_result_after_each_sqlite_reopen() {
-        use orch_core::store::{Caller, EntityKind, Record, Storage};
-
-        async fn stored(storage: &SqliteStorage, caller: &Caller) -> Option<Record> {
-            let snapshot = storage.read(caller.clone()).await.unwrap();
-            snapshot.get(EntityKind::Task, "tsk_1").await.unwrap()
-        }
-
         let root = tempfile::tempdir().unwrap();
         let data = data(&root);
         let me = owner("me", "p");
@@ -1112,6 +1964,173 @@ mod sqlite {
         assert_eq!(replay, Executed::Replayed(Some(applied(first))));
         assert_eq!(runs.load(Ordering::SeqCst), 2);
         reopened.close().await.unwrap();
+    }
+
+    /// A change that creates `id` and then fails with a deterministic store
+    /// error, counting its runs: what a failed replacement leaves behind is
+    /// then up to the transaction alone.
+    fn creating_then_failing(
+        runs: &Arc<AtomicUsize>,
+        id: &str,
+    ) -> impl FnOnce(&mut dyn UnitOfWork) -> orch_core::store::Result<String> + Send + 'static {
+        let runs = Arc::clone(runs);
+        let id = id.to_owned();
+        move |unit| {
+            runs.fetch_add(1, Ordering::SeqCst);
+            unit.create(Entity::Task(Box::new(task(&id))))?;
+            Err(StoreError::CounterExhausted)
+        }
+    }
+
+    /// What one keyed send found: its answer, and the task rows afterwards.
+    #[derive(Debug)]
+    struct Sent {
+        answer: Result<Executed, ErrorBody>,
+        tasks: Vec<String>,
+        first_revision: Option<u64>,
+    }
+
+    /// One keyed `task.assign` of `agent` for `tsk_1`, sent at `now` to a freshly
+    /// opened storage over the same data directory and closed again, so that
+    /// nothing but the database carries a key from one send to the next. The
+    /// callback is `change`. No cleanup job is started.
+    async fn sent_after_reopen(
+        data: &Arc<DataDir>,
+        now: i64,
+        agent: &str,
+        change: impl FnOnce(&mut dyn UnitOfWork) -> orch_core::store::Result<String> + Send + 'static,
+    ) -> Sent {
+        let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+        let me = owner("me", "p");
+        let request = keyed(KEY, &assign("tsk_1", agent));
+        let answer = execute_change(&storage, me.clone(), allow, &request, now, change).await;
+        let sent = Sent {
+            answer,
+            tasks: task_ids(&storage, &me).await,
+            first_revision: revision_of(&storage, &me, "tsk_1").await,
+        };
+        storage.close().await.unwrap();
+        sent
+    }
+
+    /// The task rows of a storage opened afresh over `data`, read and closed.
+    async fn rows_after_reopen(data: &Arc<DataDir>) -> (Vec<String>, Option<u64>) {
+        let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+        let me = owner("me", "p");
+        let rows = (
+            task_ids(&storage, &me).await,
+            revision_of(&storage, &me, "tsk_1").await,
+        );
+        storage.close().await.unwrap();
+        rows
+    }
+
+    /// Body A (`agt_1`) is applied at `T0`. Then the changed valid body B
+    /// (`agt_2`, same scope and key) is sent at exactly A's expiry; its callback
+    /// creates `tsk_2` and then fails. Nothing has been cleaned up. Returns the
+    /// data directory (kept alive with its root), the callback count and that
+    /// failed send.
+    async fn failed_replacement_at_expiry()
+    -> (tempfile::TempDir, Arc<DataDir>, Arc<AtomicUsize>, Sent) {
+        let root = tempfile::tempdir().unwrap();
+        let data = data(&root);
+        let runs = Arc::new(AtomicUsize::new(0));
+        let first = sent_after_reopen(&data, T0, "agt_1", creating(&runs, "tsk_1")).await;
+        assert_eq!(first.answer.unwrap(), Executed::Applied(created("tsk_1")));
+        let failed = sent_after_reopen(
+            &data,
+            T0 + KEY_TTL_MS,
+            "agt_2",
+            creating_then_failing(&runs, "tsk_2"),
+        )
+        .await;
+        (root, data, runs, failed)
+    }
+
+    #[tokio::test]
+    async fn a_failed_changed_body_at_exactly_the_hour_is_refused_as_not_executed_after_sqlite_reopen()
+     {
+        let (_root, _data, runs, failed) = failed_replacement_at_expiry().await;
+
+        assert_eq!(
+            failed.answer.unwrap_err(),
+            ErrorBody::new(
+                ErrorCode::General,
+                "storage counter exhausted",
+                Execution::NotExecuted
+            )
+        );
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            2,
+            "the changed body's callback ran once"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_changed_body_at_exactly_the_hour_leaves_only_the_first_bodys_row_after_sqlite_reopen()
+     {
+        let (_root, data, _runs, failed) = failed_replacement_at_expiry().await;
+
+        // The failed send itself saw its own write rolled back, and so does a
+        // store opened afresh afterwards: only the first body's row remains.
+        assert_eq!(failed.tasks, ["tsk_1"]);
+        let (tasks, first_revision) = rows_after_reopen(&data).await;
+        assert_eq!(tasks, ["tsk_1"]);
+        assert_eq!(first_revision, Some(1));
+    }
+
+    #[tokio::test]
+    async fn a_failed_changed_body_at_exactly_the_hour_can_be_retried_then_applies_once_after_sqlite_reopen()
+     {
+        let (_root, data, runs, _failed) = failed_replacement_at_expiry().await;
+
+        let retry =
+            sent_after_reopen(&data, T0 + KEY_TTL_MS, "agt_2", creating(&runs, "tsk_2")).await;
+
+        assert_eq!(retry.answer.unwrap(), Executed::Applied(created("tsk_2")));
+        assert_eq!(runs.load(Ordering::SeqCst), 3);
+        assert_eq!(retry.tasks, ["tsk_1", "tsk_2"]);
+        assert_eq!(retry.first_revision, Some(1));
+    }
+
+    #[tokio::test]
+    async fn after_the_retry_the_changed_body_replays_and_the_first_body_conflicts_across_sqlite_reopens()
+     {
+        let (_root, data, runs, _failed) = failed_replacement_at_expiry().await;
+        sent_after_reopen(&data, T0 + KEY_TTL_MS, "agt_2", creating(&runs, "tsk_2")).await;
+
+        let replay = sent_after_reopen(
+            &data,
+            T0 + KEY_TTL_MS + 1,
+            "agt_2",
+            creating(&runs, "tsk_3"),
+        )
+        .await;
+        assert_eq!(
+            replay.answer.unwrap(),
+            Executed::Replayed(Some(created("tsk_2")))
+        );
+        assert_eq!(
+            (replay.tasks, runs.load(Ordering::SeqCst)),
+            (["tsk_1", "tsk_2"].map(String::from).to_vec(), 3)
+        );
+
+        let refused = sent_after_reopen(
+            &data,
+            T0 + KEY_TTL_MS + 1,
+            "agt_1",
+            creating(&runs, "tsk_3"),
+        )
+        .await;
+        assert_eq!(
+            code(&refused.answer.unwrap_err()),
+            (ErrorCode::Conflict, Execution::NotExecuted)
+        );
+        assert_eq!(
+            (refused.tasks, runs.load(Ordering::SeqCst)),
+            (["tsk_1", "tsk_2"].map(String::from).to_vec(), 3)
+        );
     }
 
     /// What one keyed change that answers `text` leaves behind after the store
@@ -1231,6 +2250,199 @@ mod sqlite {
         assert_eq!(dropped.runs, 1, "the resend did not run the change");
     }
 
+    /// What the durable state showed at one look: the task ids, and the winner's row.
+    #[derive(Debug, PartialEq)]
+    struct Observed {
+        tasks: Vec<String>,
+        winner_row: Option<orch_core::store::Record>,
+    }
+
+    /// An oversized winner (its result is not kept), then a changed body, then the
+    /// original body, each sent after a close and reopen over the same data directory.
+    #[derive(Debug)]
+    struct Contested {
+        /// The winner's whole result, one byte over the bound.
+        text: String,
+        winner: Executed,
+        committed: Observed,
+        /// The changed body, same owner scope and key, still inside the key's hour.
+        changed: Result<Executed, ErrorBody>,
+        changed_runs: usize,
+        after_changed: Observed,
+        /// The original body, sent after yet another reopen.
+        original: Executed,
+        original_wire: String,
+        original_runs: usize,
+        after_original: Observed,
+    }
+
+    /// A frame with its own id that carries `KEY`.
+    fn framed(id: u64, req: &str) -> RequestFrame3 {
+        RequestFrame3::parse(&format!(r#"{{"id":{id},"key":"{KEY}","req":{req}}}"#)).unwrap()
+    }
+
+    async fn observed(storage: &SqliteStorage, me: &orch_core::store::Caller) -> Observed {
+        use orch_core::store::{EntityKind, Storage};
+        let snapshot = storage.read(me.clone()).await.unwrap();
+        Observed {
+            tasks: task_ids(storage, me).await,
+            winner_row: snapshot.get(EntityKind::Task, "tsk_1").await.unwrap(),
+        }
+    }
+
+    async fn an_unkept_winner_then_a_changed_body_then_the_original_body() -> Contested {
+        let root = tempfile::tempdir().unwrap();
+        let data = data(&root);
+        let me = owner("me", "p");
+        // The marker is a word of no refusal, so a result shown in one can be found.
+        let text = json_string_of_len(MAX_RESULT_BYTES + 1, "omitted-result;");
+
+        let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+        let winner_runs = Arc::new(AtomicUsize::new(0));
+        let change = {
+            let runs = Arc::clone(&winner_runs);
+            let text = text.clone();
+            move |unit: &mut dyn UnitOfWork| {
+                runs.fetch_add(1, Ordering::SeqCst);
+                unit.create(Entity::Task(Box::new(task("tsk_1"))))?;
+                Ok(text)
+            }
+        };
+        let winner = execute_change(
+            &storage,
+            me.clone(),
+            allow,
+            &framed(7, &assign("tsk_1", "agt_1")),
+            T0,
+            change,
+        )
+        .await
+        .unwrap();
+        assert_eq!(winner_runs.load(Ordering::SeqCst), 1, "the winner ran once");
+        let committed = observed(&storage, &me).await;
+        storage.close().await.unwrap();
+
+        let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+        let changed_runs = Arc::new(AtomicUsize::new(0));
+        let changed = execute_change(
+            &storage,
+            me.clone(),
+            allow,
+            &framed(100, &assign("tsk_1", "agt_2")),
+            T0 + 1,
+            creating(&changed_runs, "tsk_2"),
+        )
+        .await;
+        let after_changed = observed(&storage, &me).await;
+        storage.close().await.unwrap();
+
+        let storage = SqliteStorage::open(data, StorageOptions::default()).unwrap();
+        let original_runs = Arc::new(AtomicUsize::new(0));
+        let resent = framed(101, &assign("tsk_1", "agt_1"));
+        let original = execute_change(
+            &storage,
+            me.clone(),
+            allow,
+            &resent,
+            T0 + 2,
+            creating(&original_runs, "tsk_3"),
+        )
+        .await
+        .unwrap();
+        let original_wire =
+            serde_json::to_string(&original.clone().into_ok(&resent, 3).unwrap()).unwrap();
+        let after_original = observed(&storage, &me).await;
+        storage.close().await.unwrap();
+
+        Contested {
+            text,
+            winner,
+            committed,
+            changed,
+            changed_runs: changed_runs.load(Ordering::SeqCst),
+            after_changed,
+            original,
+            original_wire,
+            original_runs: original_runs.load(Ordering::SeqCst),
+            after_original,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_oversized_winner_gets_its_whole_result_and_leaves_its_row() {
+        let c = an_unkept_winner_then_a_changed_body_then_the_original_body().await;
+
+        assert_eq!(c.winner, Executed::Applied(c.text.clone()));
+        assert_eq!(c.committed.tasks, ["tsk_1"]);
+        assert_eq!(
+            c.committed.winner_row.map(|row| row.revision.get()),
+            Some(1)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_changed_body_after_an_unkept_result_conflicts_as_not_executed_after_sqlite_reopen() {
+        let c = an_unkept_winner_then_a_changed_body_then_the_original_body().await;
+
+        let refused = c.changed.as_ref().expect_err("the changed body is refused");
+        assert_eq!(code(refused), (ErrorCode::Conflict, Execution::NotExecuted));
+    }
+
+    #[tokio::test]
+    async fn the_conflict_after_an_unkept_result_shows_no_part_of_that_result() {
+        let c = an_unkept_winner_then_a_changed_body_then_the_original_body().await;
+
+        let refused = c.changed.as_ref().expect_err("the changed body is refused");
+        assert!(!refused.message.contains("omitted-result"));
+    }
+
+    #[tokio::test]
+    async fn a_changed_body_after_an_unkept_result_runs_no_callback() {
+        let c = an_unkept_winner_then_a_changed_body_then_the_original_body().await;
+
+        assert_eq!(c.changed_runs, 0);
+    }
+
+    #[tokio::test]
+    async fn a_changed_body_after_an_unkept_result_adds_no_row_and_leaves_the_winner_row_intact() {
+        let c = an_unkept_winner_then_a_changed_body_then_the_original_body().await;
+
+        assert_eq!(c.after_changed, c.committed);
+    }
+
+    #[tokio::test]
+    async fn the_original_body_still_replays_as_not_kept_after_the_conflict_and_a_further_reopen() {
+        let c = an_unkept_winner_then_a_changed_body_then_the_original_body().await;
+
+        assert_eq!(c.original, Executed::Replayed(None));
+    }
+
+    #[tokio::test]
+    async fn the_original_body_replay_after_the_conflict_flags_the_result_as_not_kept_on_the_wire()
+    {
+        let c = an_unkept_winner_then_a_changed_body_then_the_original_body().await;
+
+        assert_eq!(
+            c.original_wire,
+            r#"{"id":101,"ok":null,"commit_seq":3,"replayed":true,"result_truncated":true}"#
+        );
+    }
+
+    #[tokio::test]
+    async fn the_original_body_replay_after_the_conflict_runs_no_callback() {
+        let c = an_unkept_winner_then_a_changed_body_then_the_original_body().await;
+
+        assert_eq!(c.original_runs, 0);
+    }
+
+    #[tokio::test]
+    async fn the_original_body_replay_after_the_conflict_adds_no_row_and_leaves_the_winner_row_intact()
+     {
+        let c = an_unkept_winner_then_a_changed_body_then_the_original_body().await;
+
+        assert_eq!(c.after_original, c.committed);
+    }
+
     #[tokio::test]
     async fn a_multibyte_result_over_the_bound_in_bytes_is_not_kept_after_sqlite_reopen() {
         // Under the bound in characters (about 32,800), over it in bytes.
@@ -1242,5 +2454,168 @@ mod sqlite {
         assert_eq!(dropped.first, Executed::Applied(text));
         assert_eq!(dropped.replay, Executed::Replayed(None));
         assert_eq!(dropped.runs, 1, "the resend did not run the change");
+    }
+
+    /// R46 under contention, across a reopen. Two requests that share one live key and scope
+    /// but carry different bodies, each valid alone, are submitted at the same moment on two
+    /// threads, started in `order`. Which of them the single writer admits first is not
+    /// assumed: exactly one applies, the other is refused as a conflict that ran nothing, and
+    /// only the winner's callback ran, once. A reopened store holds the winner's exact record
+    /// and no trace of the loser, replays the winner's result for the winner's body and still
+    /// refuses the loser's, without a further callback or change. The barrier releases the
+    /// last racer to arrive a little ahead of the other, so the two orders are what put each
+    /// body in front in practice.
+    async fn contest_for_one_key(order: [usize; 2]) {
+        use orch_core::store::{Caller, EntityKind, Record, Storage};
+
+        async fn stored(storage: &SqliteStorage, caller: &Caller, id: &str) -> Option<Record> {
+            let snapshot = storage.read(caller.clone()).await.unwrap();
+            snapshot.get(EntityKind::Task, id).await.unwrap()
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let data = data(&root);
+        let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+        let me = owner("me", "p");
+        // Racer n sends bodies[n] under keys[n] (one key for both) and its callback creates
+        // ids[n] and counts in runs[n]: each request is valid alone and its own result says so.
+        let ids = ["tsk_1", "tsk_2"];
+        let keys = [KEY, KEY];
+        let bodies = [assign(ids[0], "agt_1"), assign(ids[1], "agt_1")];
+        let runs = [Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0))];
+        let frame = |id: u64, key: &str, body: &str| {
+            RequestFrame3::parse(&format!(r#"{{"id":{id},"key":"{key}","req":{body}}}"#)).unwrap()
+        };
+        let sent = [
+            frame(11, keys[0], &bodies[0]),
+            frame(12, keys[1], &bodies[1]),
+        ];
+        assert_ne!(
+            request_hash(&sent[0]).unwrap(),
+            request_hash(&sent[1]).unwrap(),
+            "the two bodies are different requests"
+        );
+
+        // Both racers wait at the barrier, then call the executor from their own threads.
+        let start = Arc::new(tokio::sync::Barrier::new(2));
+        let racers: Vec<_> = order
+            .into_iter()
+            .map(|n| {
+                let (storage, me, start) = (storage.clone(), me.clone(), Arc::clone(&start));
+                let (request, runs) = (frame(11 + n as u64, keys[n], &bodies[n]), runs[n].clone());
+                tokio::spawn(async move {
+                    start.wait().await;
+                    execute_change(&storage, me, allow, &request, T0, creating(&runs, ids[n])).await
+                })
+            })
+            .collect();
+        let mut results = [None, None];
+        for (n, racer) in order.into_iter().zip(racers) {
+            results[n] = Some(racer.await.unwrap());
+        }
+
+        let applied_at: Vec<usize> = (0..2)
+            .filter(|&n| matches!(results[n], Some(Ok(Executed::Applied(_)))))
+            .collect();
+        let refused_at: Vec<usize> = (0..2)
+            .filter(|&n| {
+                matches!(&results[n], Some(Err(e)) if code(e) == (ErrorCode::Conflict, Execution::NotExecuted))
+            })
+            .collect();
+        assert!(
+            applied_at.len() == 1 && refused_at.len() == 1,
+            "exactly one applied and one conflicted unexecuted, got {results:?}"
+        );
+        let (won, lost) = (applied_at[0], refused_at[0]);
+        assert_ne!(won, lost);
+        let original = applied(results[won].take().unwrap().unwrap());
+        let refusal = results[lost].take().unwrap().unwrap_err();
+        assert_eq!(original, created(ids[won]), "the winner's own result");
+        assert!(
+            !refusal.message.contains(&original),
+            "a refusal shows no stored result"
+        );
+        assert_eq!(runs[won].load(Ordering::SeqCst), 1, "the winner ran once");
+        assert_eq!(runs[lost].load(Ordering::SeqCst), 0, "the loser never ran");
+
+        let record = stored(&storage, &me, ids[won])
+            .await
+            .expect("the winner's task");
+        assert_eq!(record.entity, Entity::Task(Box::new(task(ids[won]))));
+        assert_eq!(record.revision.get(), 1);
+        assert_eq!(stored(&storage, &me, ids[lost]).await, None);
+        assert_eq!(task_ids(&storage, &me).await, [ids[won]]);
+        storage.close().await.unwrap();
+        drop(storage);
+
+        let reopened = SqliteStorage::open(data, StorageOptions::default()).unwrap();
+        assert_eq!(
+            stored(&reopened, &me, ids[won]).await,
+            Some(record.clone()),
+            "the winner's exact record came back"
+        );
+        assert_eq!(stored(&reopened, &me, ids[lost]).await, None);
+        assert_eq!(task_ids(&reopened, &me).await, [ids[won]]);
+
+        // The winner's body again, as a new request: the original result, replayed.
+        let replay = execute_change(
+            &reopened,
+            me.clone(),
+            allow,
+            &frame(99, keys[won], &bodies[won]),
+            T0 + 1,
+            creating(&runs[won], ids[won]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(replay, Executed::Replayed(Some(original.clone())));
+        // The loser's body again: still a conflict, still unrun, still showing nothing.
+        let again = execute_change(
+            &reopened,
+            me.clone(),
+            allow,
+            &frame(100, keys[lost], &bodies[lost]),
+            T0 + 2,
+            creating(&runs[lost], ids[lost]),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(code(&again), (ErrorCode::Conflict, Execution::NotExecuted));
+        assert!(!again.message.contains(&original));
+
+        assert_eq!(runs[won].load(Ordering::SeqCst), 1, "no second winner run");
+        assert_eq!(runs[lost].load(Ordering::SeqCst), 0, "no loser run, ever");
+        assert_eq!(stored(&reopened, &me, ids[won]).await, Some(record.clone()));
+        assert_eq!(stored(&reopened, &me, ids[lost]).await, None);
+        assert_eq!(task_ids(&reopened, &me).await, [ids[won]]);
+
+        // The loser's body was valid all along: under a key of its own it applies.
+        let alone = execute_change(
+            &reopened,
+            me.clone(),
+            allow,
+            &keyed(OTHER_KEY, &bodies[lost]),
+            T0 + 3,
+            creating(&runs[lost], ids[lost]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(alone, Executed::Applied(created(ids[lost])));
+        assert_eq!(runs[lost].load(Ordering::SeqCst), 1);
+        assert_eq!(task_ids(&reopened, &me).await, ["tsk_1", "tsk_2"]);
+        assert_eq!(stored(&reopened, &me, ids[won]).await, Some(record));
+        reopened.close().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_different_bodies_under_one_key_apply_one_and_refuse_the_other_across_sqlite_reopen()
+     {
+        contest_for_one_key([0, 1]).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_different_bodies_started_in_the_other_order_apply_one_and_refuse_the_other_across_sqlite_reopen()
+     {
+        contest_for_one_key([1, 0]).await;
     }
 }
