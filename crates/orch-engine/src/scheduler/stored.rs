@@ -358,6 +358,13 @@ async fn lease_views<P: TickSource + ?Sized>(
 /// not all of them. The store gives no total, so completeness is the cursor
 /// running out: each page must hold a row, and the rows must rise strictly in
 /// their sort key and name no task twice.
+///
+/// The scheduler needs only the task and the deadline, but a store returns each
+/// retry with its whole diagnostic, however large, so a tick reads every
+/// diagnostic of the snapshot once, a page at a time, and keeps none: the
+/// waits it returns hold the two fields. A diagnostic that cannot be read
+/// refuses the whole tick (`Read`, list `retries`) until it is repaired; the
+/// tick is not decided without it and no sample is recorded.
 async fn retry_waits<P: TickSource + ?Sized>(
     source: &P,
     page_limit: usize,
