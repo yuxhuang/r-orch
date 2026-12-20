@@ -204,6 +204,258 @@ async fn a_missing_entity_is_stale_for_an_expected_revision_and_unnamed_for_none
     assert_eq!(body.message.as_str(), "storage operation failed");
 }
 
+// -- R48: a task persisted and then deleted, across a SQLite reopen ------------
+
+mod sqlite_deleted_task {
+    use super::*;
+    use std::sync::Arc;
+
+    use orch_core::store::{Caller, Revision as StoredRevision};
+    use orch_infra::{
+        data_dir::{DataDir, Holder, LockKind},
+        sqlite::{SqliteStorage, StorageOptions},
+    };
+
+    fn data(root: &tempfile::TempDir) -> Arc<DataDir> {
+        Arc::new(
+            DataDir::acquire(
+                &root.path().join("data"),
+                &Holder {
+                    kind: LockKind::Daemon,
+                    pid: std::process::id(),
+                    started_at: "synthetic".into(),
+                    binary_version: "test".into(),
+                    executable: "/synthetic/orch".into(),
+                },
+            )
+            .unwrap(),
+        )
+    }
+
+    /// Close the storage and open the same data directory again.
+    async fn reopened(storage: SqliteStorage, data: &Arc<DataDir>) -> SqliteStorage {
+        storage.close().await.unwrap();
+        SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap()
+    }
+
+    /// `tsk_1` is created, retitled once (revision 2), and deleted at that revision.
+    /// The task is absent before and after reopening. Returns the reopened storage.
+    async fn deleted_then_reopened(data: &Arc<DataDir>, me: &Caller) -> SqliteStorage {
+        let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+        create_task(&storage, me, "tsk_1").await;
+        storage
+            .transaction(me.clone(), Lane::Entities, |unit| {
+                update_entity(unit, retitled("tsk_1", "kept"), rev(1)).map(|_| ())
+            })
+            .await
+            .unwrap();
+        assert_eq!(revision_of(&storage, me, "tsk_1").await, Some(2));
+        storage
+            .transaction(me.clone(), Lane::Entities, |unit| {
+                unit.delete(EntityKind::Task, "tsk_1", StoredRevision::ONE.next()?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(revision_of(&storage, me, "tsk_1").await, None);
+        let storage = reopened(storage, data).await;
+        assert_eq!(revision_of(&storage, me, "tsk_1").await, None);
+        storage
+    }
+
+    #[tokio::test]
+    async fn an_expected_revision_is_stale_with_no_current_one() {
+        let root = tempfile::tempdir().unwrap();
+        let data = data(&root);
+        let me = owner("me", "p");
+        let storage = deleted_then_reopened(&data, &me).await;
+        let error = storage
+            .transaction(me.clone(), Lane::Entities, |unit| {
+                update_entity(unit, retitled("tsk_1", "x"), rev(2)).map(|_| ())
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                StoreError::StaleRevision {
+                    kind: EntityKind::Task,
+                    expected,
+                    actual: None,
+                    ..
+                } if expected.get() == 2
+            ),
+            "{error:?}"
+        );
+        let body = store_error(&error);
+        assert_eq!(
+            (body.code, body.execution, body.message.as_str()),
+            (
+                ErrorCode::StaleRevision,
+                Execution::NotExecuted,
+                "stale revision for task tsk_1: expected revision 2, stored revision none (it does not exist)"
+            )
+        );
+        storage.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn no_expected_revision_is_an_unnamed_storage_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let data = data(&root);
+        let me = owner("me", "p");
+        let storage = deleted_then_reopened(&data, &me).await;
+        let error = storage
+            .transaction(me.clone(), Lane::Entities, |unit| {
+                update_entity(unit, retitled("tsk_1", "x"), None).map(|_| ())
+            })
+            .await
+            .unwrap_err();
+        let body = store_error(&error);
+        assert_eq!(
+            (body.code, body.execution, body.message.as_str()),
+            (
+                ErrorCode::General,
+                Execution::Unknown,
+                "storage operation failed"
+            ),
+            "an error the port does not name"
+        );
+        storage.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn neither_refused_change_brings_the_row_back() {
+        let root = tempfile::tempdir().unwrap();
+        let data = data(&root);
+        let me = owner("me", "p");
+        let storage = deleted_then_reopened(&data, &me).await;
+        for expected in [rev(2), None] {
+            storage
+                .transaction(me.clone(), Lane::Entities, move |unit| {
+                    update_entity(unit, retitled("tsk_1", "x"), expected).map(|_| ())
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(revision_of(&storage, &me, "tsk_1").await, None);
+        }
+        // Check that neither refusal made the task visible after another reopen.
+        let storage = reopened(storage, &data).await;
+        assert_eq!(revision_of(&storage, &me, "tsk_1").await, None);
+        assert_eq!(task_ids(&storage, &me).await, Vec::<String>::new());
+        storage.close().await.unwrap();
+    }
+}
+
+// -- R48: a stale expected revision on SQLite, direct and unkeyed, across a reopen --
+
+mod sqlite_direct_stale_revision {
+    use super::*;
+    use std::sync::Arc;
+
+    use orch_core::store::Caller;
+    use orch_infra::{
+        data_dir::{DataDir, Holder, LockKind},
+        sqlite::{SqliteStorage, StorageOptions},
+    };
+
+    fn data(root: &tempfile::TempDir) -> Arc<DataDir> {
+        Arc::new(
+            DataDir::acquire(
+                &root.path().join("data"),
+                &Holder {
+                    kind: LockKind::Daemon,
+                    pid: std::process::id(),
+                    started_at: "synthetic".into(),
+                    binary_version: "test".into(),
+                    executable: "/synthetic/orch".into(),
+                },
+            )
+            .unwrap(),
+        )
+    }
+
+    /// Close the storage and open the same data directory again.
+    async fn reopened(storage: SqliteStorage, data: &Arc<DataDir>) -> SqliteStorage {
+        storage.close().await.unwrap();
+        SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap()
+    }
+
+    /// The stored revision and title, as a read returns them.
+    async fn stored(storage: &SqliteStorage, me: &Caller) -> (u64, Value) {
+        let got = get_versioned(storage, me.clone(), EntityKind::Task, "tsk_1")
+            .await
+            .unwrap()
+            .unwrap();
+        (got.revision.get(), got.entity["title"].clone())
+    }
+
+    /// The mirror of `stale_expected_revision_is_refused` on SQLite: the task is
+    /// moved to revision 2 by a change naming none, the storage is reopened, and
+    /// only then is a change naming revision 1 sent straight to the unit of work
+    /// (no request key, so no replay can answer it).
+    #[tokio::test]
+    async fn a_stale_expected_revision_is_refused_on_a_reopened_sqlite_storage() {
+        let root = tempfile::tempdir().unwrap();
+        let data = data(&root);
+        let me = owner("me", "p");
+
+        let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+        create_task(&storage, &me, "tsk_1").await;
+        storage
+            .transaction(me.clone(), Lane::Entities, |unit| {
+                update_entity(unit, retitled("tsk_1", "second"), None).map(|_| ())
+            })
+            .await
+            .unwrap();
+        assert_eq!(stored(&storage, &me).await, (2, Value::from("second")));
+        let storage = reopened(storage, &data).await;
+        assert_eq!(stored(&storage, &me).await, (2, Value::from("second")));
+
+        let error = storage
+            .transaction(me.clone(), Lane::Entities, |unit| {
+                update_entity(unit, retitled("tsk_1", "lost"), rev(1)).map(|_| ())
+            })
+            .await
+            .unwrap_err();
+        match &error {
+            StoreError::StaleRevision {
+                kind,
+                id,
+                expected,
+                actual,
+            } => {
+                assert_eq!((*kind, id.as_str()), (EntityKind::Task, "tsk_1"));
+                assert_eq!(expected.get(), 1);
+                assert_eq!(actual.map(|stored| stored.get()), Some(2));
+            }
+            other => panic!("expected a stale revision, got {other:?}"),
+        }
+        let body = store_error(&error);
+        assert_eq!(body.code, ErrorCode::StaleRevision);
+        assert_eq!(body.exit_code, 1);
+        assert_eq!(body.execution, Execution::NotExecuted);
+        assert_eq!(
+            body.message.as_str(),
+            "stale revision for task tsk_1: expected revision 1, stored revision 2"
+        );
+
+        // The title and revision are unchanged, including after another reopen.
+        assert_eq!(stored(&storage, &me).await, (2, Value::from("second")));
+        let storage = reopened(storage, &data).await;
+        assert_eq!(stored(&storage, &me).await, (2, Value::from("second")));
+
+        // After reopening, the new writer accepts the current revision.
+        storage
+            .transaction(me.clone(), Lane::Entities, |unit| {
+                update_entity(unit, retitled("tsk_1", "third"), rev(2)).map(|_| ())
+            })
+            .await
+            .unwrap();
+        assert_eq!(stored(&storage, &me).await, (3, Value::from("third")));
+        storage.close().await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn a_replay_never_fails_with_stale_revision() {
     let storage = Counting::new();
@@ -360,6 +612,106 @@ async fn attention_ack_without_a_revision_uses_the_current_one_inside_the_unit()
         .await
         .unwrap_err();
     assert_eq!(store_error(&error).code, ErrorCode::InvalidArguments);
+}
+
+#[tokio::test]
+async fn sqlite_stale_attention_ack_is_refused_once_and_preserves_the_reopened_row() {
+    use orch_core::store::attention::Acknowledgement;
+    use orch_infra::{
+        data_dir::{DataDir, Holder, LockKind},
+        sqlite::{SqliteStorage, StorageOptions},
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let data = Arc::new(
+        DataDir::acquire(
+            &root.path().join("data"),
+            &Holder {
+                kind: LockKind::Daemon,
+                pid: std::process::id(),
+                started_at: "synthetic".into(),
+                binary_version: "test".into(),
+                executable: "/synthetic/orch".into(),
+            },
+        )
+        .unwrap(),
+    );
+    let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+    let first_owner = owner("first", "p");
+    let other_owner = owner("other", "p");
+    let opened = storage
+        .transaction(first_owner.clone(), Lane::Maintenance, |unit| {
+            unit.open_attention(&facts(), 1_000)
+        })
+        .await
+        .unwrap();
+    let id = opened.id;
+    assert_eq!(opened.revision.get(), 1);
+    assert_eq!(opened.acknowledgement, None);
+
+    let acked = storage
+        .transaction(first_owner, Lane::Entities, move |unit| {
+            ack_attention(unit, id, rev(1), 2_000)
+        })
+        .await
+        .unwrap();
+    assert_eq!(acked.revision.get(), 2);
+    assert_eq!(
+        acked.acknowledgement,
+        Some(Acknowledgement {
+            identity: "first".into(),
+            at: 2_000,
+        })
+    );
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&attempts);
+    let error = storage
+        .transaction(other_owner.clone(), Lane::Entities, move |unit| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            ack_attention(unit, id, rev(1), 3_000)
+        })
+        .await
+        .expect_err("the old revision must be refused");
+    assert_eq!(attempts.load(Ordering::SeqCst), 1, "no retry");
+    assert!(matches!(
+        error,
+        StoreError::StaleAttentionRevision {
+            id: stale_id,
+            expected,
+            actual: Some(actual),
+        } if stale_id == id && expected == opened.revision && actual == acked.revision
+    ));
+    let body = store_error(&error);
+    assert_eq!(
+        (body.code, body.execution),
+        (ErrorCode::StaleRevision, Execution::NotExecuted)
+    );
+
+    storage.close().await.unwrap();
+    let reopened = SqliteStorage::open(data, StorageOptions::default()).unwrap();
+    let persisted = reopened
+        .read(other_owner.clone())
+        .await
+        .unwrap()
+        .read_attention(id)
+        .await
+        .unwrap();
+    assert_eq!(persisted.as_ref(), Some(&acked));
+
+    // A current-revision request against the same row is accepted as a no-op.
+    let repeated = reopened
+        .transaction(other_owner, Lane::Entities, move |unit| {
+            ack_attention(unit, id, rev(2), 3_000)
+        })
+        .await
+        .unwrap();
+    assert_eq!(repeated, acked);
+    reopened.close().await.unwrap();
 }
 
 // -- R51: how the port's errors are worded ----------------------------------
@@ -540,4 +892,226 @@ async fn a_versioned_record_is_the_row_and_its_revision() {
     let v = versioned(&record).unwrap();
     assert_eq!(v.revision.get(), record.revision.get());
     assert_eq!(v.entity["id"], "tsk_1");
+}
+
+// -- R45, R48: stale and replay ordering across a SQLite reopen --------------
+
+mod sqlite {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use orch_core::store::Caller;
+    use orch_daemon::ops::protocol3::execute_change;
+    use orch_infra::{
+        data_dir::{DataDir, Holder, LockKind},
+        sqlite::{SqliteStorage, StorageOptions},
+    };
+
+    /// The request a client names revision 1 in, whatever it has become since.
+    const ASSIGN_AT_1: &str =
+        r#"{"op":"task.assign","args":{"id":"tsk_1","agent_id":"agt_1","expected_revision":1}}"#;
+    const ASSIGN_AT_3: &str =
+        r#"{"op":"task.assign","args":{"id":"tsk_1","agent_id":"agt_1","expected_revision":3}}"#;
+
+    fn data(root: &tempfile::TempDir) -> Arc<DataDir> {
+        Arc::new(
+            DataDir::acquire(
+                &root.path().join("data"),
+                &Holder {
+                    kind: LockKind::Daemon,
+                    pid: std::process::id(),
+                    started_at: "synthetic".into(),
+                    binary_version: "test".into(),
+                    executable: "/synthetic/orch".into(),
+                },
+            )
+            .unwrap(),
+        )
+    }
+
+    /// Close the storage and open the same data directory again.
+    async fn reopened(storage: SqliteStorage, data: &Arc<DataDir>) -> SqliteStorage {
+        storage.close().await.unwrap();
+        SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap()
+    }
+
+    /// Synthetic retitle callback with an explicitly supplied expected revision.
+    fn retitling(
+        runs: &Arc<AtomicUsize>,
+        title: &'static str,
+        expected: u64,
+    ) -> impl FnOnce(&mut dyn UnitOfWork) -> orch_core::store::Result<String> + Send + 'static {
+        let runs = Arc::clone(runs);
+        move |unit| {
+            runs.fetch_add(1, Ordering::SeqCst);
+            update_entity(unit, retitled("tsk_1", title), rev(expected))?;
+            Ok(r#"{"ok":true}"#.to_owned())
+        }
+    }
+
+    /// The stored revision and title, as a read returns them.
+    async fn stored(storage: &SqliteStorage, me: &Caller) -> (u64, Value) {
+        let got = get_versioned(storage, me.clone(), EntityKind::Task, "tsk_1")
+            .await
+            .unwrap()
+            .unwrap();
+        (got.revision.get(), got.entity["title"].clone())
+    }
+
+    /// A task at revision 3 whose revision-1 change was committed under `KEY`:
+    /// the key's change took it to 2, another writer to 3. Returns the storage
+    /// reopened over the committed state, with the key's change run once.
+    async fn committed_then_moved_on(
+        data: &Arc<DataDir>,
+        me: &Caller,
+        runs: &Arc<AtomicUsize>,
+    ) -> SqliteStorage {
+        let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+        create_task(&storage, me, "tsk_1").await;
+        let first = execute_change(
+            &storage,
+            me.clone(),
+            allow,
+            &keyed(KEY, ASSIGN_AT_1),
+            T0,
+            retitling(runs, "first", 1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(first, Executed::Applied(r#"{"ok":true}"#.into()));
+        assert_eq!(stored(&storage, me).await, (2, Value::from("first")));
+        storage
+            .transaction(me.clone(), Lane::Entities, |unit| {
+                update_entity(unit, retitled("tsk_1", "other"), None).map(|_| ())
+            })
+            .await
+            .unwrap();
+        assert_eq!(stored(&storage, me).await, (3, Value::from("other")));
+        reopened(storage, data).await
+    }
+
+    #[tokio::test]
+    async fn a_replay_after_reopen_is_not_stale_and_a_fresh_stale_key_changes_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let data = data(&root);
+        let me = owner("me", "p");
+        let runs = Arc::new(AtomicUsize::new(0));
+        let storage = committed_then_moved_on(&data, &me, &runs).await;
+        // The reopened row is what was committed: revision 1 is long stale.
+        assert_eq!(stored(&storage, &me).await, (3, Value::from("other")));
+
+        // The retry of the first request is its first outcome, not stale_revision.
+        let again = execute_change(
+            &storage,
+            me.clone(),
+            allow,
+            &keyed(KEY, ASSIGN_AT_1),
+            T0 + 1,
+            retitling(&runs, "second", 1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(again, Executed::Replayed(Some(r#"{"ok":true}"#.into())));
+        assert_eq!(runs.load(Ordering::SeqCst), 1, "the replay ran no change");
+        assert_eq!(stored(&storage, &me).await, (3, Value::from("other")));
+
+        // A new key with the same stale revision is refused. The title and
+        // revision are unchanged.
+        let error = execute_change(
+            &storage,
+            me.clone(),
+            allow,
+            &keyed(OTHER_KEY, ASSIGN_AT_1),
+            T0 + 2,
+            retitling(&runs, "third", 1),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            (error.code, error.execution),
+            (ErrorCode::StaleRevision, Execution::NotExecuted)
+        );
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            2,
+            "the refused change was tried"
+        );
+        assert_eq!(stored(&storage, &me).await, (3, Value::from("other")));
+
+        // After a second reopen the stale retry enters the callback again and
+        // the original key still replays.
+        let storage = reopened(storage, &data).await;
+        let error = execute_change(
+            &storage,
+            me.clone(),
+            allow,
+            &keyed(OTHER_KEY, ASSIGN_AT_1),
+            T0 + 3,
+            retitling(&runs, "fourth", 1),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            (error.code, error.execution),
+            (ErrorCode::StaleRevision, Execution::NotExecuted)
+        );
+        let again = execute_change(
+            &storage,
+            me.clone(),
+            allow,
+            &keyed(KEY, ASSIGN_AT_1),
+            T0 + 4,
+            retitling(&runs, "fifth", 1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(again, Executed::Replayed(Some(r#"{"ok":true}"#.into())));
+        assert_eq!(runs.load(Ordering::SeqCst), 3, "only the fresh key ran");
+        assert_eq!(stored(&storage, &me).await, (3, Value::from("other")));
+        storage.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_reopened_key_with_another_revision_is_a_conflict_and_the_current_one_applies() {
+        let root = tempfile::tempdir().unwrap();
+        let data = data(&root);
+        let me = owner("me", "p");
+        let runs = Arc::new(AtomicUsize::new(0));
+        let storage = committed_then_moved_on(&data, &me, &runs).await;
+
+        // The same key naming the current revision is another request, so a
+        // conflict: neither a replay nor an application, though it is not stale.
+        let error = execute_change(
+            &storage,
+            me.clone(),
+            allow,
+            &keyed(KEY, ASSIGN_AT_3),
+            T0 + 1,
+            retitling(&runs, "fourth", 3),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            (error.code, error.execution),
+            (ErrorCode::Conflict, Execution::NotExecuted)
+        );
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert_eq!(stored(&storage, &me).await, (3, Value::from("other")));
+
+        // The same current-revision frame applies with a fresh key.
+        let applied = execute_change(
+            &storage,
+            me.clone(),
+            allow,
+            &keyed(OTHER_KEY, ASSIGN_AT_3),
+            T0 + 2,
+            retitling(&runs, "fourth", 3),
+        )
+        .await
+        .unwrap();
+        assert_eq!(applied, Executed::Applied(r#"{"ok":true}"#.into()));
+        assert_eq!(stored(&storage, &me).await, (4, Value::from("fourth")));
+        storage.close().await.unwrap();
+    }
 }
