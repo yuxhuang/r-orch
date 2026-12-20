@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 mod disposal;
 mod elapsed_stop;
+mod interrupted_usage;
 mod prespawn_usage;
 mod regressions;
 mod renewal_overload;
