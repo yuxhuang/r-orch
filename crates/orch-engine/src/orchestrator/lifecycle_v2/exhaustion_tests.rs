@@ -232,9 +232,11 @@ fn names(prefix: &str, range: impl Iterator<Item = usize>) -> Vec<String> {
 
 /// Rows in creation (list) order and the order the cascade must discover them.
 ///
-/// Even `d` rows depend on `root` and every earlier `d`; odd ones on every
-/// earlier `d` but not `root`. `u` rows are unrelated and dense among
-/// themselves. `shared` lists its parents in reverse; `g1` is created before
+/// Even `d` positions depend on `root` and every earlier `d`; odd ones on
+/// every earlier `d` but not `root`. `d02` and `d00` trade IDs so that
+/// sorting these tied siblings by ID would change discovery order.
+/// `u` rows are unrelated and dense among themselves.
+/// `shared` lists its parents in reverse; `g1` is created before
 /// the `d` rows it hangs from and `g2` reaches it by a duplicate edge.
 /// `done_mid` is a terminal barrier: `behind` is reachable only through it.
 fn dense_graph() -> (Vec<orch_domain::Task>, Vec<String>) {
@@ -248,12 +250,14 @@ fn dense_graph() -> (Vec<orch_domain::Task>, Vec<String>) {
         ));
     }
     rows.push(dense_task("g1", TaskStatus::Todo, vec!["d29".into()]));
-    for n in 0..30 {
-        let mut deps = names("d", 0..n);
+    let mut d_ids = names("d", 0..30);
+    d_ids.swap(0, 2);
+    for (n, id) in d_ids.iter().enumerate() {
+        let mut deps = d_ids[..n].to_vec();
         if n % 2 == 0 {
             deps.insert(0, "root".into());
         }
-        rows.push(dense_task(&format!("d{n:02}"), TaskStatus::Todo, deps));
+        rows.push(dense_task(id, TaskStatus::Todo, deps));
     }
     rows.push(dense_task(
         "shared",
@@ -277,8 +281,8 @@ fn dense_graph() -> (Vec<orch_domain::Task>, Vec<String>) {
         vec!["root".into()],
     ));
     rows.push(dense_task("sibling", TaskStatus::Todo, vec![]));
-    let mut order = vec!["root".to_string()];
-    order.extend(names("d", (0..30).step_by(2)));
+    let mut order = vec!["root".into(), "d02".into(), "d00".into()];
+    order.extend(names("d", (4..30).step_by(2)));
     order.extend(names("d", (1..30).step_by(2)));
     order.extend(["shared".into(), "g1".into(), "g2".into()]);
     (rows, order)
@@ -407,8 +411,13 @@ fn the_cascade_source_holds_no_row_copy_per_edge() {
     let to = source.find("let changed = cascade(&root, &rows);").unwrap();
     let listing = &source[from..to];
     for (what, text) in [("cascade", helper), ("row listing", listing)] {
+        // Match direct copy spellings in these slices, including whitespace
+        // variants. Comments and strings can match, and copies through aliases,
+        // macros or other helpers can escape this lexical check.
+        let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
         for copy in [
             ".clone()",
+            "::clone(",
             ".cloned()",
             ".to_owned()",
             ".to_vec()",
@@ -416,7 +425,10 @@ fn the_cascade_source_holds_no_row_copy_per_edge() {
             "Vec<Record>>",
             "BTreeMap<String",
         ] {
-            assert!(!text.contains(copy), "{what} copies a row or key: {copy}");
+            assert!(
+                !compact.contains(copy),
+                "{what} copies a row or key: {copy}"
+            );
         }
     }
     assert!(helper.contains("BTreeMap<&str, Vec<&Record>>"));
@@ -483,6 +495,33 @@ async fn a_dense_large_text_cascade_keeps_order_revisions_and_rollback_on_every_
         let f = Fixture::new(kind).await;
         let (root, _) = seed_dense(f.storage.as_ref()).await;
         let before_rows = task_rows(f.storage.as_ref()).await;
+        let inverted_siblings: Vec<_> = before_rows
+            .iter()
+            .filter(|row| matches!(row.entity.id(), "d02" | "d00"))
+            .collect();
+        let [first, second] = inverted_siblings.as_slice() else {
+            panic!("{kind}: expected both inverted siblings");
+        };
+        let (Entity::Task(first_task), Entity::Task(second_task)) = (&first.entity, &second.entity)
+        else {
+            panic!("{kind}: expected task rows");
+        };
+        assert_eq!(
+            (first_task.id.as_str(), second_task.id.as_str()),
+            ("d02", "d00")
+        );
+        assert!(
+            first.position < second.position,
+            "{kind}: sibling positions"
+        );
+        assert_eq!(
+            first_task.status, second_task.status,
+            "{kind}: sibling status"
+        );
+        assert_eq!(
+            first_task.updated_at, second_task.updated_at,
+            "{kind}: sibling time"
+        );
         let before = fingerprint(f.storage.as_ref()).await;
         assert!(
             super::permanent_failure::exhausted(
