@@ -15,11 +15,17 @@ use orch_core::{
         HeldChild, HeldSpawn, IdentifiedStop, NoopSpawnAdmission, ProcessIdentity, ProcessStart,
         SpawnReservation,
     },
-    store::{Lane, Principal, Record, StorageExt},
+    store::{Lane, Principal, Record, StorageExt, leases::restart::RestartBinding},
     test_support::{FakeSkillLoader, FixedClock, SeqIdGenerator},
 };
 use orch_domain::{AgentStatus, TaskStatus};
+use orch_infra::{
+    data_dir::DataDir,
+    sqlite::{ConnectionRole, SqliteStorage, Synchronous, open_connection},
+    storage::v2::{DiskBinding, DiskLease},
+};
 use std::{
+    path::Path,
     sync::{
         Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -871,5 +877,220 @@ async fn sqlite_startup_retries_dead_start_once_after_observation_error() {
         };
         assert_retry_converges_once(&authority, storage.as_ref(), &process, &original).await;
         storage.close().await.unwrap();
+    }
+}
+
+async fn open_recovery_store(
+    holder: &Arc<DataDir>,
+    sqlite: bool,
+) -> (Authority, Option<Arc<SqliteStorage>>) {
+    if sqlite {
+        let (store, _) = real::sqlite(holder);
+        let authority = Authority::begin(store.clone(), caller()).await.unwrap();
+        (authority, Some(store))
+    } else {
+        (real::file(holder, caller()).await, None)
+    }
+}
+
+async fn read_binding(storage: &dyn Storage) -> Option<RestartBinding> {
+    storage
+        .transaction(caller(), Lane::Entities, |unit| {
+            unit.get_restart_binding("t1")
+        })
+        .await
+        .unwrap()
+}
+
+async fn record_local_start(storage: &dyn Storage, start: &'static str) {
+    seed(storage, Vector::Alive).await;
+    storage
+        .transaction(caller(), Lane::Entities, move |unit| {
+            let row = unit.get(EntityKind::Run, "r1")?.unwrap();
+            let Entity::Run(mut run) = row.entity else {
+                unreachable!()
+            };
+            run.process_start = Some(start.into());
+            unit.update(Entity::Run(run), row.revision)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+// Both reserve paths verify a real kernel process. Seed the historical binding
+// while the synthetic store is closed so recovery gets a real durable row
+// without involving any process other than the scripted observer.
+fn seed_offline_binding(holder: &DataDir, sqlite: bool, binding: &RestartBinding) {
+    let lease = &binding.lease;
+    if sqlite {
+        let conn = open_connection(holder, ConnectionRole::Writer, Synchronous::Normal).unwrap();
+        let inserted = conn
+            .execute(
+                "INSERT INTO restart_bindings
+                    (project_id, task_id, agent_id, run_id, lineage, epoch, expires_at, session, evidence)
+                 SELECT project_id, task_id, agent_id, run_id, lineage, epoch, expires_at, ?1, ?2
+                 FROM leases WHERE project_id = ?3 AND task_id = ?4",
+                (
+                    binding.session,
+                    serde_json::to_string(&binding.evidence).unwrap(),
+                    caller().project,
+                    lease.task.as_str(),
+                ),
+            )
+            .unwrap();
+        assert_eq!(inserted, 1);
+    } else {
+        let path = holder
+            .database_path()
+            .with_file_name("file-native")
+            .join("p-70726f6a") // Encoded fixture project "proj".
+            .join("state.json");
+        let mut document: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let bindings = document["restart"]["bindings"].as_object_mut().unwrap();
+        let old = bindings.insert(
+            lease.task.clone(),
+            serde_json::to_value(DiskBinding {
+                lease: DiskLease {
+                    task: lease.task.clone(),
+                    agent: lease.agent.clone(),
+                    run: lease.run.clone(),
+                    lineage: lease.lineage.clone(),
+                    epoch: lease.epoch,
+                    expires_at: lease.expires_at,
+                },
+                session: binding.session,
+                evidence: binding.evidence.clone(),
+            })
+            .unwrap(),
+        );
+        assert!(old.is_none());
+        std::fs::write(path, serde_json::to_vec(&document).unwrap()).unwrap();
+    }
+}
+
+async fn assert_live_start_recovers_from_observation_error(
+    root: &Path,
+    sqlite: bool,
+    reopen: bool,
+) {
+    const START: &str = "linux:synthetic-boot:1";
+    let path = &root.join("recovery-data");
+    let holder = real::data(path);
+    let (previous, store) = open_recovery_store(&holder, sqlite).await;
+    let storage = previous.storage(&caller()).unwrap();
+    record_local_start(storage.as_ref(), START).await;
+    let original = readback(storage.as_ref()).await;
+    let prior_session = previous.session.clone();
+    let binding = RestartBinding {
+        lease: original.lease.clone().unwrap(),
+        session: prior_session.sequence,
+        evidence: ExecutionIdentity::Local {
+            boot_id: "synthetic-boot".into(),
+            pid: PID,
+            start_ticks: 1,
+        },
+    };
+    if let Some(store) = store {
+        store.close().await.unwrap();
+    }
+    drop((storage, previous));
+    let binding = tokio::task::spawn_blocking(move || {
+        seed_offline_binding(&holder, sqlite, &binding);
+        binding
+    })
+    .await
+    .unwrap();
+
+    // A local binding is eligible only in a newer session of its lineage.
+    let holder = real::data(path);
+    let (authority, store) = open_recovery_store(&holder, sqlite).await;
+    assert_eq!(authority.session.previous, Some(prior_session.sequence));
+    assert_eq!(authority.session.lineage, prior_session.lineage);
+    let storage = authority.storage(&caller()).unwrap();
+    assert_eq!(
+        read_binding(storage.as_ref()).await.as_ref(),
+        Some(&binding)
+    );
+    let process = Processes::new(Some(START));
+    process.fail_next_observation.store(true, Ordering::SeqCst);
+    assert_observation_error_changes_nothing(&authority, storage.as_ref(), &process, &original)
+        .await;
+    assert_eq!(
+        read_binding(storage.as_ref()).await.as_ref(),
+        Some(&binding)
+    );
+
+    let (authority, store, storage, _holder) = if reopen {
+        let failed_session = authority.session.clone();
+        if let Some(store) = store {
+            store.close().await.unwrap();
+        }
+        drop((storage, authority, holder));
+        let holder = real::data(path);
+        let (authority, store) = open_recovery_store(&holder, sqlite).await;
+        assert_eq!(authority.session.previous, Some(failed_session.sequence));
+        assert_eq!(authority.session.lineage, failed_session.lineage);
+        let storage = authority.storage(&caller()).unwrap();
+        (authority, store, storage, holder)
+    } else {
+        (authority, store, storage, holder)
+    };
+    assert!(binding.session < authority.session.sequence);
+    assert_eq!(readback(storage.as_ref()).await, original);
+    assert_eq!(
+        read_binding(storage.as_ref()).await.as_ref(),
+        Some(&binding)
+    );
+
+    let caller = caller();
+    let clock = FixedClock::at(200);
+    let recovery = startup(&authority, &process, &caller, &clock);
+    recovery.settle().await.unwrap();
+    assert_eq!(process.probes.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        readback(storage.as_ref()).await,
+        original,
+        "live retry must retain the original run, lease and pending intent"
+    );
+    assert_eq!(
+        read_binding(storage.as_ref()).await.as_ref(),
+        Some(&binding)
+    );
+
+    process.set_observation(None);
+    clock.set_ms(300);
+    recovery.settle().await.unwrap();
+    assert_eq!(process.probes.load(Ordering::SeqCst), 3);
+    let settled = readback(storage.as_ref()).await;
+    assert_settled(&settled, &original, false, 300);
+    let settled_binding = read_binding(storage.as_ref()).await;
+
+    clock.set_ms(400);
+    recovery.settle().await.unwrap();
+    assert_eq!(process.probes.load(Ordering::SeqCst), 3);
+    assert_eq!(readback(storage.as_ref()).await, settled);
+    assert_eq!(read_binding(storage.as_ref()).await, settled_binding);
+    if let Some(store) = store {
+        store.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn file_startup_retains_live_local_start_after_observation_error_until_death() {
+    for reopen in [false, true] {
+        eprintln!("reopen before retry: {reopen}");
+        let root = tempfile::tempdir().unwrap();
+        assert_live_start_recovers_from_observation_error(root.path(), false, reopen).await;
+    }
+}
+
+#[tokio::test]
+async fn sqlite_startup_retains_live_local_start_after_observation_error_until_death() {
+    for reopen in [false, true] {
+        eprintln!("reopen before retry: {reopen}");
+        let root = tempfile::tempdir().unwrap();
+        assert_live_start_recovers_from_observation_error(root.path(), true, reopen).await;
     }
 }
