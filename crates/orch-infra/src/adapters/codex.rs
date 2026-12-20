@@ -700,6 +700,186 @@ mod tests {
         }
     }
 
+    fn accounted_codex_start(kind: &str) -> (Value, RunUsage) {
+        let start = serde_json::json!({
+            "type": kind,
+            "model": "synthetic/start",
+            "usage": {
+                "input_tokens": 8, "output_tokens": 6, "reasoning_output_tokens": 4,
+                "cached_input_tokens": 2, "cache_write_input_tokens": 0
+            },
+        });
+        let expected_raw = RunUsage {
+            model: Some("synthetic/start".to_owned()),
+            tokens_input: Some(8),
+            tokens_output: Some(6),
+            tokens_reasoning: Some(4),
+            tokens_cache_read: Some(2),
+            tokens_cache_write: Some(0),
+            ..RunUsage::default()
+        };
+        (start, expected_raw)
+    }
+
+    async fn codex_events_before_truncated_exit(lines: &[String]) -> Vec<AgentEvent> {
+        let io = ChildIo {
+            pid: 4242,
+            stdout: Some(Box::new(std::io::Cursor::new(
+                lines.join("\n").into_bytes(),
+            ))),
+            stderr: None,
+            stdin: None,
+            exit: ExitSignal::resolved(ExitOutcome {
+                code: Some(1),
+                signal: None,
+            }),
+            stderr_tail: Default::default(),
+        };
+        let mut stream = streaming_events(
+            io,
+            event_parser(system_clock()),
+            "Codex",
+            CancellationToken::new(),
+        );
+        let mut events = Vec::new();
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(event) => events.push(event),
+                Err(error) => {
+                    assert_eq!(error.exit_code, Some(1));
+                    assert_eq!(error.kind, orch_domain::AdapterErrorKind::ProcessCrash);
+                    assert!(stream.next().await.is_none());
+                    return events;
+                }
+            }
+        }
+        panic!("expected a process exit error at EOF");
+    }
+
+    #[tokio::test]
+    async fn lifecycle_start_only_usage_is_silent_at_eof() {
+        for kind in ["thread.started", "turn.started"] {
+            let (start, expected_raw) = accounted_codex_start(kind);
+            for requested in [None, Some("synthetic/requested")] {
+                let seed = RunUsage::new(requested, None);
+                let mut raw = seed.clone();
+                raw.observe_output("codex", &start);
+                assert_eq!(raw, expected_raw, "raw accounting: {kind}, {requested:?}");
+
+                let events = codex_events_before_truncated_exit(&[start.to_string()]).await;
+                let mut emitted = seed.clone();
+                for event in &events {
+                    emitted.observe_event("codex", event);
+                }
+                assert_eq!(emitted, seed, "emitted accounting: {kind}, {requested:?}");
+                assert!(events.is_empty(), "legacy silence: {kind}, {requested:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn silent_lifecycle_start_preserves_failure_snapshot_and_later_correction() {
+        use orch_domain::AdapterErrorKind::RateLimit;
+        use serde_json::json;
+
+        let first = json!({
+            "type": "turn.failed",
+            "error": { "message": "synthetic rate limit" },
+            "model": "synthetic/first",
+            "usage": {
+                "input_tokens": 3, "output_tokens": 2, "reasoning_output_tokens": 1,
+                "cached_input_tokens": 0, "cache_write_input_tokens": 1
+            },
+        });
+        let correction = json!({
+            "type": "turn.failed",
+            "error": { "message": "synthetic rate limit" },
+            "model": "synthetic/corrected",
+            "usage": { "input_tokens": 5 },
+        });
+        let first_usage = RunUsage {
+            model: Some("synthetic/first".to_owned()),
+            tokens_input: Some(3),
+            tokens_output: Some(2),
+            tokens_reasoning: Some(1),
+            tokens_cache_read: Some(0),
+            tokens_cache_write: Some(1),
+            ..RunUsage::default()
+        };
+        let corrected_usage = RunUsage {
+            model: Some("synthetic/corrected".to_owned()),
+            tokens_input: Some(5),
+            ..first_usage.clone()
+        };
+        let legacy = TokenUsage {
+            input: 3,
+            output: 2,
+            total: 5,
+            ..TokenUsage::default()
+        };
+
+        for kind in ["thread.started", "turn.started"] {
+            let (start, start_usage) = accounted_codex_start(kind);
+            // Raw accounting sees 8 at the start. The event fold stays at 3,
+            // and the next identical failure still belongs to the same diagnostic.
+            let prefixes = [
+                (&first, &first_usage, &first_usage, 1),
+                (&start, &start_usage, &first_usage, 1),
+                (&first, &first_usage, &first_usage, 1),
+                (&correction, &corrected_usage, &corrected_usage, 2),
+                (&correction, &corrected_usage, &corrected_usage, 2),
+            ];
+            let mut lines = Vec::new();
+            let mut lines_without_start = Vec::new();
+            let mut raw = RunUsage::default();
+            for (record, expected_raw, expected_emitted, event_count) in prefixes {
+                lines.push(record.to_string());
+                raw.observe_output("codex", record);
+                let prefix = lines.len();
+                assert_eq!(&raw, expected_raw, "raw {kind} at prefix {prefix}");
+
+                let events = codex_events_before_truncated_exit(&lines).await;
+                assert_eq!(events.len(), event_count, "{kind} at prefix {prefix}");
+                if record != &start {
+                    lines_without_start.push(record.to_string());
+                }
+                // The collector persists these payloads, which feed the retry tail.
+                let baseline = codex_events_before_truncated_exit(&lines_without_start).await;
+                assert_eq!(
+                    events.len(),
+                    baseline.len(),
+                    "retry tail: {kind} at prefix {prefix}"
+                );
+
+                let mut emitted = RunUsage::default();
+                for (index, (event, baseline_event)) in events.iter().zip(&baseline).enumerate() {
+                    assert_eq!(
+                        event.data.to_string(),
+                        baseline_event.data.to_string(),
+                        "retry payload: {kind} at prefix {prefix}"
+                    );
+                    assert_eq!(
+                        event.kind,
+                        AgentEventKind::Error,
+                        "{kind} at prefix {prefix}"
+                    );
+                    assert_eq!(event.data["message"], "synthetic rate limit");
+                    assert_eq!(
+                        event.error_kind,
+                        Some(RateLimit),
+                        "{kind} at prefix {prefix}"
+                    );
+                    assert_eq!(event.tokens, (index == 0).then_some(legacy));
+                    emitted.observe_event("codex", event);
+                }
+                assert_eq!(
+                    &emitted, expected_emitted,
+                    "emitted {kind} at prefix {prefix}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn duplicate_failed_turn_preserves_first_legacy_token_report() {
         let mut parse = event_parser(system_clock());
