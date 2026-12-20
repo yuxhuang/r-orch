@@ -61,6 +61,42 @@ impl CommitEvidence for Evidence {
         }
     }
 }
+/// The failed root followed by every live dependent it reaches, in discovery
+/// order: breadth first over the dependency edges as `rows` lists them,
+/// terminal tasks are barriers and each task is taken once, however many edges
+/// reach it. Every returned reference points into `root` or `rows`; an edge
+/// holds a pointer, never a copy of the row it leads to.
+pub(super) fn cascade<'a>(root: &'a Record, rows: &'a [Record]) -> Vec<&'a Record> {
+    let mut reverse: BTreeMap<&str, Vec<&Record>> = BTreeMap::new();
+    for row in rows {
+        if let Entity::Task(task) = &row.entity {
+            for dependency in &task.depends_on {
+                reverse.entry(dependency).or_default().push(row);
+            }
+        }
+    }
+    let mut changed = vec![root];
+    let mut queue = vec![root.entity.id()];
+    let mut visited = BTreeSet::from([root.entity.id()]);
+    let mut head = 0;
+    while head < queue.len() {
+        let parent = queue[head];
+        head += 1;
+        if let Some(dependents) = reverse.get(parent) {
+            for &row in dependents {
+                let Entity::Task(task) = &row.entity else {
+                    unreachable!()
+                };
+                if orch_domain::is_terminal(task.status) || !visited.insert(task.id.as_str()) {
+                    continue;
+                }
+                queue.push(&task.id);
+                changed.push(row);
+            }
+        }
+    }
+    changed
+}
 pub(super) async fn exhausted(
     storage: &dyn Storage,
     caller: Caller,
@@ -130,39 +166,7 @@ pub(super) async fn exhausted(
                     };
                     page.cursor = Some(cursor);
                 }
-                let mut reverse: BTreeMap<String, Vec<Record>> = BTreeMap::new();
-                for row in rows {
-                    if let Entity::Task(task) = &row.entity {
-                        for dependency in &task.depends_on {
-                            reverse
-                                .entry(dependency.clone())
-                                .or_default()
-                                .push(row.clone());
-                        }
-                    }
-                }
-                let mut changed = vec![root];
-                let mut queue = vec![id.clone()];
-                let mut visited = BTreeSet::from([id.clone()]);
-                let mut head = 0;
-                while head < queue.len() {
-                    let parent = &queue[head];
-                    head += 1;
-                    if let Some(dependents) = reverse.get(parent) {
-                        for row in dependents {
-                            let Entity::Task(task) = &row.entity else {
-                                unreachable!()
-                            };
-                            if orch_domain::is_terminal(task.status)
-                                || !visited.insert(task.id.clone())
-                            {
-                                continue;
-                            }
-                            queue.push(task.id.clone());
-                            changed.push(row.clone());
-                        }
-                    }
-                }
+                let changed = cascade(&root, &rows);
                 // This prelaunch reservation carries no run/lease authority.
                 // Refuse the entire unit if an identified process needs T13
                 // settlement; never infer a release fence from its assignee.
