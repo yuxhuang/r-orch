@@ -2,26 +2,36 @@
 //!
 //! Inactive: these tests drive `MeasuredTick` directly. Nothing in the daemon's
 //! tick calls it.
+//!
+//! The first group hands the walk a context of its own making (`tick`). The
+//! second, from "Leases and retries" on, takes one snapshot and a tick time
+//! (`tick_snapshot`) and reads the leases, the runs they name and every retry
+//! from that same snapshot (#860). The last group, "Large and unreadable retry
+//! diagnostics", pins what reading every diagnostic costs and how an unreadable
+//! one fails the tick.
 
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use orch_core::scheduler::{Decision, Scheduler, SchedulerView};
+use orch_core::scheduler::{Decision, LeasePhase, LeaseView, RetryWait, Scheduler, SchedulerView};
+use orch_core::store::leases::{Lease, NewLease};
+use orch_core::store::retries::{MAX_RETRY_ERROR_BYTES, Retry, RetryCursor, RetryPage};
 use orch_core::store::{
     Caller, Entity, EntityKind, Filter, Lane, Page, PageRequest, Principal, ReadSnapshot, Record,
     Revision, Sort, Storage, StorageExt, StoreError,
 };
-use orch_core::test_support::{make_agent, make_task};
+use orch_core::test_support::{make_agent, make_run, make_task};
 use orch_domain::TaskStatus::{self, Cancelled, Done, Failed, InProgress, Retrying, Review, Todo};
-use orch_domain::{Agent, Task};
+use orch_domain::{Agent, RemoteRef, Run, RunStatus, Task};
 use orch_engine::scheduler::LegacyScheduler;
 use orch_engine::scheduler::metrics::{MonotonicClock, TickSample};
 use orch_engine::scheduler::stored::{
-    Defect, MeasuredTick, PageSource, StoredInputError, TickContext,
+    Defect, MeasuredTick, PageSource, StoredInputError, TickContext, TickSettings, TickSource,
 };
+use orch_infra::blob::BlobHash;
 use orch_infra::data_dir::{DataDir, Holder, LockKind};
 use orch_infra::sqlite::{SqliteStorage, StorageOptions};
 use orch_infra::storage::v2::FileStorage;
@@ -640,6 +650,1116 @@ async fn the_duration_is_the_decision_alone(storage: &dyn Storage) {
     assert_eq!(clock.reads(), 4);
 }
 
+// ── Leases and retries from one snapshot (#860) ─────────────────────────────
+
+async fn put_runs(storage: &dyn Storage, runs: Vec<Run>) {
+    storage
+        .transaction(caller(), Lane::Entities, move |unit| {
+            for run in runs {
+                unit.create(Entity::Run(Box::new(run)))?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+fn run(id: &str, task: &str, agent: &str, status: RunStatus) -> Run {
+    Run {
+        id: id.into(),
+        task_id: task.into(),
+        agent_id: agent.into(),
+        status,
+        ..make_run()
+    }
+}
+
+async fn claim(storage: &dyn Storage, task: &str, agent: &str, run: &str) -> Lease {
+    let new = NewLease {
+        task: task.into(),
+        agent: agent.into(),
+        run: run.into(),
+    };
+    match storage
+        .transaction(caller(), Lane::Claims, move |unit| {
+            unit.claim_lease(&new, 0)
+        })
+        .await
+        .unwrap()
+    {
+        orch_core::store::leases::ClaimOutcome::Granted(lease) => lease,
+        held => panic!("the claim was refused: {held:?}"),
+    }
+}
+
+fn retry(task: &str, due_at: i64) -> Retry {
+    Retry {
+        task: task.into(),
+        attempt: 1,
+        due_at,
+        error: "synthetic".into(),
+    }
+}
+
+async fn put_retries(storage: &dyn Storage, rows: Vec<Retry>) {
+    storage
+        .transaction(caller(), Lane::Entities, move |unit| {
+            for row in &rows {
+                unit.put_retry(row)?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+fn retrying(id: &str) -> Task {
+    Task {
+        attempts: 1,
+        ..task(id, Retrying)
+    }
+}
+
+fn remote_agent(id: &str) -> Agent {
+    Agent {
+        remote: Some(RemoteRef {
+            alias: "synthetic-peer".into(),
+            online: true,
+        }),
+        ..agent(id)
+    }
+}
+
+/// The 1.0 selection, keeping the last view it was asked to decide.
+#[derive(Clone, Default)]
+struct Capture(Arc<Mutex<Option<SchedulerView>>>);
+
+impl Capture {
+    fn view(&self) -> SchedulerView {
+        self.0.lock().unwrap().take().expect("a tick was decided")
+    }
+
+    /// Whether a view was decided since the last [`Capture::view`].
+    fn decided(&self) -> bool {
+        self.0.lock().unwrap().is_some()
+    }
+}
+
+impl Scheduler for Capture {
+    fn decide(&self, view: &SchedulerView) -> Decision {
+        *self.0.lock().unwrap() = Some(view.clone());
+        LegacyScheduler.decide(view)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Read {
+    Leases,
+    Run,
+    Retries,
+}
+
+type ReshapeLeases = fn(&mut Vec<Lease>);
+type ReshapeRetries = fn(call: usize, &mut RetryPage);
+
+/// A snapshot as a stored tick sees it, counting the reads of each kind and
+/// optionally failing the n-th of one kind or reshaping what a read returned.
+struct Tap<'a> {
+    inner: &'a dyn ReadSnapshot,
+    pages: AtomicUsize,
+    leases: AtomicUsize,
+    runs: AtomicUsize,
+    retries: AtomicUsize,
+    /// What the retry pages that were read held: rows, diagnostic bytes, and
+    /// the most bytes in one page.
+    retry_rows: AtomicUsize,
+    retry_bytes: AtomicUsize,
+    retry_page_peak: AtomicUsize,
+    fail: Option<(Read, usize)>,
+    reshape_leases: Option<ReshapeLeases>,
+    reshape_retries: Option<ReshapeRetries>,
+    run_of_another_kind: bool,
+}
+
+impl<'a> Tap<'a> {
+    fn of(inner: &'a dyn ReadSnapshot) -> Self {
+        Self {
+            inner,
+            pages: AtomicUsize::new(0),
+            leases: AtomicUsize::new(0),
+            runs: AtomicUsize::new(0),
+            retries: AtomicUsize::new(0),
+            retry_rows: AtomicUsize::new(0),
+            retry_bytes: AtomicUsize::new(0),
+            retry_page_peak: AtomicUsize::new(0),
+            fail: None,
+            reshape_leases: None,
+            reshape_retries: None,
+            run_of_another_kind: false,
+        }
+    }
+
+    fn count(&self, kind: Read) -> Result<usize, StoreError> {
+        let counter = match kind {
+            Read::Leases => &self.leases,
+            Read::Run => &self.runs,
+            Read::Retries => &self.retries,
+        };
+        let call = counter.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.fail == Some((kind, call)) {
+            return Err(StoreError::InvalidPage("injected read failure".into()));
+        }
+        Ok(call)
+    }
+
+    fn reads(&self) -> [usize; 4] {
+        [&self.pages, &self.leases, &self.runs, &self.retries].map(|n| n.load(Ordering::SeqCst))
+    }
+
+    /// The retry rows, the diagnostic bytes and the largest page of them that
+    /// the retry reads returned.
+    fn retry_cost(&self) -> (usize, usize, usize) {
+        (
+            self.retry_rows.load(Ordering::SeqCst),
+            self.retry_bytes.load(Ordering::SeqCst),
+            self.retry_page_peak.load(Ordering::SeqCst),
+        )
+    }
+}
+
+#[async_trait]
+impl PageSource for Tap<'_> {
+    async fn list(
+        &self,
+        filter: &Filter,
+        request: &PageRequest,
+    ) -> Result<Page<Record>, StoreError> {
+        self.pages.fetch_add(1, Ordering::SeqCst);
+        ReadSnapshot::list(self.inner, filter, request).await
+    }
+}
+
+#[async_trait]
+impl TickSource for Tap<'_> {
+    async fn leases(&self) -> Result<Vec<Lease>, StoreError> {
+        self.count(Read::Leases)?;
+        let mut rows = self.inner.read_leases().await?;
+        if let Some(reshape) = self.reshape_leases {
+            reshape(&mut rows);
+        }
+        Ok(rows)
+    }
+
+    async fn run(&self, id: &str) -> Result<Option<Record>, StoreError> {
+        self.count(Read::Run)?;
+        if self.run_of_another_kind {
+            return Ok(Some(page_one_row()));
+        }
+        ReadSnapshot::get(self.inner, EntityKind::Run, id).await
+    }
+
+    async fn retries(
+        &self,
+        after: Option<&RetryCursor>,
+        limit: usize,
+    ) -> Result<RetryPage, StoreError> {
+        let call = self.count(Read::Retries)?;
+        let mut page = self.inner.read_retries(after, limit).await?;
+        if let Some(reshape) = self.reshape_retries {
+            reshape(call, &mut page);
+        }
+        let bytes: usize = page.rows.iter().map(|row| row.error.len()).sum();
+        self.retry_rows.fetch_add(page.rows.len(), Ordering::SeqCst);
+        self.retry_bytes.fetch_add(bytes, Ordering::SeqCst);
+        self.retry_page_peak.fetch_max(bytes, Ordering::SeqCst);
+        Ok(page)
+    }
+}
+
+/// One tick of `storage` over a fresh snapshot, with `max_local_runs` slots.
+async fn snapshot_tick(
+    storage: &dyn Storage,
+    measured: &mut MeasuredTick<impl Scheduler, Shared>,
+    now_ms: i64,
+    max_local_runs: usize,
+) -> Result<Decision, StoredInputError> {
+    let snapshot = storage.read(caller()).await.unwrap();
+    measured
+        .tick_snapshot(snapshot.as_ref(), now_ms, TickSettings::new(max_local_runs))
+        .await
+}
+
+fn lease_view(task: &str, agent: &str, phase: LeasePhase, remote: bool) -> LeaseView {
+    LeaseView {
+        task_id: task.into(),
+        agent_id: Some(agent.into()),
+        phase,
+        remote,
+    }
+}
+
+fn wait(task: &str, due_at_ms: i64) -> RetryWait {
+    RetryWait {
+        task_id: task.into(),
+        due_at_ms,
+    }
+}
+
+/// An agent holds a running lease, another is free, three retries wait beyond
+/// the first page of two, and a control is runnable. The reserved agent comes
+/// first in the agent order, so only its lease keeps the control off it, and the
+/// retry of the page after the first is the one a short walk would lose.
+async fn seed_reserved_agent_and_waiting_retries(storage: &dyn Storage) {
+    seed(
+        storage,
+        vec![
+            task("tsk_leased", InProgress),
+            retrying("tsk_wait_a"),
+            retrying("tsk_wait_b"),
+            retrying("tsk_wait_c"),
+            task("tsk_control", Todo),
+        ],
+        vec![agent("agt_reserved"), agent("agt_other")],
+    )
+    .await;
+    put_runs(
+        storage,
+        vec![run(
+            "run_leased",
+            "tsk_leased",
+            "agt_reserved",
+            RunStatus::Running,
+        )],
+    )
+    .await;
+    claim(storage, "tsk_leased", "agt_reserved", "run_leased").await;
+    // Due order is c, b, a: the task that is first to dispatch is the last to wait.
+    put_retries(
+        storage,
+        vec![
+            retry("tsk_wait_a", 7_000),
+            retry("tsk_wait_b", 6_000),
+            retry("tsk_wait_c", 5_000),
+        ],
+    )
+    .await;
+}
+
+async fn a_reserved_agent_and_a_future_retry_decide_the_tick(storage: &dyn Storage) {
+    seed_reserved_agent_and_waiting_retries(storage).await;
+    let capture = Capture::default();
+    let clock = Shared::default();
+    let mut measured = MeasuredTick::new(capture.clone(), clock.clone()).with_page_limit(2);
+
+    // Before any retry is due, and with the only free agent being `agt_other`.
+    let snapshot = storage.read(caller()).await.unwrap();
+    let tap = Tap::of(snapshot.as_ref());
+    let decision = measured
+        .tick_snapshot(&tap, 1_000, TickSettings::new(3))
+        .await
+        .unwrap();
+    let view = capture.view();
+    assert_eq!(
+        view.leases,
+        [lease_view(
+            "tsk_leased",
+            "agt_reserved",
+            LeasePhase::Running,
+            false
+        )]
+    );
+    assert_eq!(
+        view.retries,
+        [
+            wait("tsk_wait_c", 5_000),
+            wait("tsk_wait_b", 6_000),
+            wait("tsk_wait_a", 7_000)
+        ],
+        "every retry, the last of them after the first page, in due order"
+    );
+    assert_eq!((view.now_ms, view.max_local_runs), (1_000, 3));
+    assert!(view.paused_goals.is_empty() && view.controller.is_none());
+    assert_eq!(
+        view.tasks
+            .iter()
+            .map(|t| t.task.id.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "tsk_leased",
+            "tsk_wait_a",
+            "tsk_wait_b",
+            "tsk_wait_c",
+            "tsk_control"
+        ]
+    );
+    assert_eq!(
+        view.agents
+            .iter()
+            .map(|a| a.agent.id.as_str())
+            .collect::<Vec<_>>(),
+        ["agt_reserved", "agt_other"]
+    );
+    // Five tasks and two agents over pages of two, then one lease, its run and
+    // two pages of retries, all of the one snapshot.
+    assert_eq!(tap.reads(), [3 + 1, 1, 1, 2]);
+    // The reservation keeps the control off the first agent, and the three
+    // retrying tasks, which sort ahead of it, are all still waiting.
+    assert_eq!(pairs(&decision), [("tsk_control", "agt_other")]);
+    assert!(decision.held.is_empty(), "{decision:?}");
+    assert_eq!(clock.reads(), 2);
+
+    // At the last deadline every retry is due, and the first in dispatch order
+    // takes the one agent that is free.
+    let decision = snapshot_tick(storage, &mut measured, 7_000, 3)
+        .await
+        .unwrap();
+    assert_eq!(pairs(&decision), [("tsk_wait_a", "agt_other")]);
+    assert_eq!(capture.view().retries.len(), 3, "a due retry is still read");
+}
+
+async fn lease_phase_and_locality_come_from_the_same_snapshot(storage: &dyn Storage) {
+    seed(
+        storage,
+        vec![
+            task("tsk_running", InProgress),
+            task("tsk_preparing", InProgress),
+            task("tsk_remote", InProgress),
+            task("tsk_claimed", InProgress),
+            task("tsk_draining", InProgress),
+            task("tsk_control_1", Todo),
+            task("tsk_control_2", Todo),
+            task("tsk_control_3", Todo),
+        ],
+        vec![
+            agent("agt_1_run"),
+            agent("agt_2_prep"),
+            remote_agent("agt_3_remote_run"),
+            agent("agt_4_claim"),
+            agent("agt_5_drain"),
+            remote_agent("agt_6_remote_free"),
+        ],
+    )
+    .await;
+    put_runs(
+        storage,
+        vec![
+            run("run_1", "tsk_running", "agt_1_run", RunStatus::Running),
+            run("run_2", "tsk_preparing", "agt_2_prep", RunStatus::Preparing),
+            run(
+                "run_3",
+                "tsk_remote",
+                "agt_3_remote_run",
+                RunStatus::Running,
+            ),
+            run("run_5", "tsk_draining", "agt_5_drain", RunStatus::Succeeded),
+        ],
+    )
+    .await;
+    claim(storage, "tsk_running", "agt_1_run", "run_1").await;
+    claim(storage, "tsk_preparing", "agt_2_prep", "run_2").await;
+    claim(storage, "tsk_remote", "agt_3_remote_run", "run_3").await;
+    // A claim with no run recorded.
+    claim(storage, "tsk_claimed", "agt_4_claim", "run_4").await;
+    claim(storage, "tsk_draining", "agt_5_drain", "run_5").await;
+
+    let capture = Capture::default();
+    let mut measured = MeasuredTick::new(capture.clone(), Shared::default()).with_page_limit(3);
+    // Two local slots are in use of three. The first control takes the third on
+    // the agent whose claim holds no agent; the second finds the local slots
+    // full and goes to the free peer's agent.
+    let decision = snapshot_tick(storage, &mut measured, 0, 3).await.unwrap();
+    assert_eq!(
+        capture.view().leases,
+        [
+            lease_view("tsk_claimed", "agt_4_claim", LeasePhase::Claimed, false),
+            lease_view("tsk_draining", "agt_5_drain", LeasePhase::Draining, false),
+            lease_view("tsk_preparing", "agt_2_prep", LeasePhase::Preparing, false),
+            lease_view("tsk_remote", "agt_3_remote_run", LeasePhase::Running, true),
+            lease_view("tsk_running", "agt_1_run", LeasePhase::Running, false),
+        ]
+    );
+    assert_eq!(
+        pairs(&decision),
+        [
+            ("tsk_control_1", "agt_4_claim"),
+            ("tsk_control_2", "agt_6_remote_free")
+        ]
+    );
+}
+
+async fn a_pinned_snapshot_keeps_its_leases_and_retries_across_a_later_write(
+    storage: &dyn Storage,
+) {
+    seed(
+        storage,
+        vec![
+            task("tsk_held", InProgress),
+            retrying("tsk_waits"),
+            task("tsk_next", InProgress),
+            retrying("tsk_waits_later"),
+            task("tsk_control", Todo),
+        ],
+        vec![agent("agt_first"), agent("agt_second")],
+    )
+    .await;
+    put_runs(
+        storage,
+        vec![
+            run("run_held", "tsk_held", "agt_first", RunStatus::Running),
+            run("run_next", "tsk_next", "agt_second", RunStatus::Running),
+        ],
+    )
+    .await;
+    let held = claim(storage, "tsk_held", "agt_first", "run_held").await;
+    put_retries(
+        storage,
+        vec![retry("tsk_waits", 9_000), retry("tsk_waits_later", 20_000)],
+    )
+    .await;
+
+    let capture = Capture::default();
+    let mut measured = MeasuredTick::new(capture.clone(), Shared::default());
+    let pinned = storage.read(caller()).await.unwrap();
+    let before = measured
+        .tick_snapshot(pinned.as_ref(), 0, TickSettings::new(3))
+        .await
+        .unwrap();
+    let before_view = capture.view();
+    assert_eq!(
+        before_view.leases,
+        [lease_view(
+            "tsk_held",
+            "agt_first",
+            LeasePhase::Running,
+            false
+        )]
+    );
+    assert_eq!(
+        before_view.retries,
+        [wait("tsk_waits", 9_000), wait("tsk_waits_later", 20_000)]
+    );
+    assert_eq!(pairs(&before), [("tsk_control", "agt_second")]);
+
+    // The lease and one retry go, a second lease arrives and the other retry
+    // comes due sooner.
+    storage
+        .transaction(caller(), Lane::Claims, move |unit| {
+            unit.release_lease(&held.task, &held.lineage, held.epoch)?;
+            unit.delete_retry("tsk_waits")?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    claim(storage, "tsk_next", "agt_second", "run_next").await;
+    put_retries(storage, vec![retry("tsk_waits_later", 8_000)]).await;
+
+    // The snapshot taken first still holds the state it had.
+    let after = measured
+        .tick_snapshot(pinned.as_ref(), 0, TickSettings::new(3))
+        .await
+        .unwrap();
+    assert_eq!(capture.view(), before_view);
+    assert_eq!(after, before);
+
+    // A fresh tick holds the state written since.
+    let fresh = snapshot_tick(storage, &mut measured, 0, 3).await.unwrap();
+    let fresh_view = capture.view();
+    assert_eq!(
+        fresh_view.leases,
+        [lease_view(
+            "tsk_next",
+            "agt_second",
+            LeasePhase::Running,
+            false
+        )]
+    );
+    assert_eq!(fresh_view.retries, [wait("tsk_waits_later", 8_000)]);
+    assert_eq!(pairs(&fresh), [("tsk_waits", "agt_first")]);
+}
+
+/// A good tick first, then one over `tap`; afterwards the sample is the good
+/// tick's and the clock was not read for the failed one.
+async fn refused_snapshot_tick(
+    storage: &dyn Storage,
+    configure: impl FnOnce(&mut Tap<'_>),
+) -> StoredInputError {
+    let clock = Shared::default();
+    let mut measured = MeasuredTick::new(LegacyScheduler, clock.clone()).with_page_limit(2);
+    snapshot_tick(storage, &mut measured, 1_000, 3)
+        .await
+        .unwrap();
+    let sample = measured.last().cloned().unwrap();
+    assert_eq!(clock.reads(), 2);
+
+    let snapshot = storage.read(caller()).await.unwrap();
+    let mut tap = Tap::of(snapshot.as_ref());
+    configure(&mut tap);
+    let error = measured
+        .tick_snapshot(&tap, 1_000, TickSettings::new(3))
+        .await
+        .expect_err("the tick must be refused");
+    assert_eq!(measured.last(), Some(&sample), "no partial sample");
+    assert_eq!(clock.reads(), 2, "an undecided tick reads no clock");
+    error
+}
+
+async fn a_failed_lease_run_or_retry_read_decides_and_records_nothing(storage: &dyn Storage) {
+    seed_reserved_agent_and_waiting_retries(storage).await;
+    // The retries are read in two pages of two rows each.
+    for (read, call, list) in [
+        (Read::Leases, 1, "leases"),
+        (Read::Run, 1, "runs"),
+        (Read::Retries, 1, "retries"),
+        (Read::Retries, 2, "retries"),
+    ] {
+        let error = refused_snapshot_tick(storage, |tap| tap.fail = Some((read, call))).await;
+        match error {
+            StoredInputError::Read {
+                list: failed,
+                source: StoreError::InvalidPage(_),
+            } => assert_eq!(failed, list, "{read:?} call {call}"),
+            other => panic!("{read:?} call {call}: {other:?}"),
+        }
+    }
+
+    // The first tick of all, refused: there is still no sample to hold.
+    let clock = Shared::default();
+    let mut measured = MeasuredTick::new(LegacyScheduler, clock.clone()).with_page_limit(2);
+    let snapshot = storage.read(caller()).await.unwrap();
+    let mut tap = Tap::of(snapshot.as_ref());
+    tap.fail = Some((Read::Retries, 2));
+    assert!(
+        measured
+            .tick_snapshot(&tap, 0, TickSettings::new(3))
+            .await
+            .is_err()
+    );
+    assert!(measured.last().is_none());
+    assert_eq!(clock.reads(), 0);
+}
+
+async fn an_incomplete_lease_or_retry_set_decides_and_records_nothing(storage: &dyn Storage) {
+    seed_reserved_agent_and_waiting_retries(storage).await;
+    let incomplete = |error: StoredInputError| match error {
+        StoredInputError::Incomplete { list, defect } => (list, defect),
+        other => panic!("{other:?}"),
+    };
+
+    // A lease read twice.
+    let error = refused_snapshot_tick(storage, |tap| {
+        tap.reshape_leases = Some(|rows| rows.push(rows[0].clone()));
+    })
+    .await;
+    assert_eq!(
+        incomplete(error),
+        ("leases", Defect::Repeated("tsk_leased".into()))
+    );
+
+    // A lease whose agent is not in the agent list: its locality is unknown.
+    let error = refused_snapshot_tick(storage, |tap| {
+        tap.reshape_leases = Some(|rows| rows[0].agent = "agt_unlisted".into());
+    })
+    .await;
+    assert_eq!(
+        incomplete(error),
+        ("leases", Defect::UnknownAgent("tsk_leased".into()))
+    );
+
+    // The run a lease names is a row of another kind.
+    let error = refused_snapshot_tick(storage, |tap| tap.run_of_another_kind = true).await;
+    assert_eq!(
+        incomplete(error),
+        ("runs", Defect::WrongKind("tsk_a".into()))
+    );
+
+    // A page of retries with no rows names a next page.
+    let error = refused_snapshot_tick(storage, |tap| {
+        tap.reshape_retries = Some(|call, page| {
+            if call == 1 {
+                page.rows.clear();
+            }
+        });
+    })
+    .await;
+    assert_eq!(incomplete(error), ("retries", Defect::EmptyPage));
+
+    // Retries out of due order.
+    let error = refused_snapshot_tick(storage, |tap| {
+        tap.reshape_retries = Some(|call, page| {
+            if call == 1 {
+                page.rows.swap(0, 1);
+            }
+        });
+    })
+    .await;
+    assert_eq!(
+        incomplete(error),
+        ("retries", Defect::OutOfOrder("tsk_wait_c".into()))
+    );
+
+    // The last page repeats a row of the first: the walk still ends.
+    let error = refused_snapshot_tick(storage, |tap| {
+        tap.reshape_retries = Some(|call, page| {
+            if call == 2 {
+                page.rows[0] = retry("tsk_wait_c", 5_000);
+            }
+        });
+    })
+    .await;
+    assert_eq!(
+        incomplete(error),
+        ("retries", Defect::Repeated("tsk_wait_c".into()))
+    );
+}
+
+// ── Large and unreadable retry diagnostics (F2) ─────────────────────────────
+//
+// A stored tick needs only the task and the deadline of a retry, but both
+// stores give the whole diagnostic with it, and a diagnostic is not limited in
+// size: above 64 KiB it lives in a blob object. These cases pin what that
+// costs and how it fails: every row is read once, in pages, the view keeps no
+// diagnostic, and one diagnostic that cannot be read refuses the whole tick
+// and leaves the last sample as it was.
+
+const INLINE_MAX: usize = MAX_RETRY_ERROR_BYTES;
+
+/// An ASCII diagnostic of exactly `bytes` bytes. `tag` opens it, so that no two
+/// share a stored object.
+fn diagnostic(tag: usize, bytes: usize) -> String {
+    let head = format!("{tag:06}:");
+    format!("{head}{}", "x".repeat(bytes - head.len()))
+}
+
+fn retry_row(task: &str, due_at: i64, error: String) -> Retry {
+    Retry {
+        task: task.into(),
+        attempt: 1,
+        due_at,
+        error,
+    }
+}
+
+/// The task of every assignment in the decision, in task id order.
+fn assigned(decision: &Decision) -> Vec<&str> {
+    let mut tasks: Vec<&str> = decision
+        .assignments
+        .iter()
+        .map(|pair| pair.task_id.as_str())
+        .collect();
+    tasks.sort();
+    tasks
+}
+
+/// One tick of `storage` over a fresh snapshot behind a [`Tap`], pages of
+/// `page_limit`: the decision, the view it was made of and the tap's counts.
+async fn tapped_tick(
+    storage: &dyn Storage,
+    page_limit: usize,
+    now_ms: i64,
+    max_local_runs: usize,
+) -> (Decision, SchedulerView, [usize; 4], (usize, usize, usize)) {
+    let capture = Capture::default();
+    let mut measured =
+        MeasuredTick::new(capture.clone(), Shared::default()).with_page_limit(page_limit);
+    let snapshot = storage.read(caller()).await.unwrap();
+    let tap = Tap::of(snapshot.as_ref());
+    let decision = measured
+        .tick_snapshot(&tap, now_ms, TickSettings::new(max_local_runs))
+        .await
+        .unwrap();
+    assert_eq!(
+        open_counts(measured.last().unwrap()),
+        stored_open_counts(storage).await,
+        "the sample counts the tasks of the store"
+    );
+    (decision, capture.view(), tap.reads(), tap.retry_cost())
+}
+
+/// Seven retries whose diagnostics are all large: one is exactly at the inline
+/// limit, one a byte past it, one is three limits long, one is a MiB, and one is
+/// multibyte, so that its length in characters is half its length in bytes. The
+/// deadlines include the epoch, ties, neighbouring milliseconds and a far
+/// future, and none follows the order of the tasks.
+fn large_retry_rows() -> Vec<Retry> {
+    vec![
+        retry_row("tsk_a", 6_000, diagnostic(1, INLINE_MAX + 1)),
+        retry_row("tsk_b", 5_000, diagnostic(2, INLINE_MAX + 1_000)),
+        retry_row("tsk_c", 5_001, diagnostic(3, 3 * INLINE_MAX)),
+        retry_row("tsk_d", 5_000, "é".repeat(40_000)),
+        retry_row("tsk_e", 0, diagnostic(5, INLINE_MAX)),
+        retry_row("tsk_f", 6_000, diagnostic(6, 1 << 20)),
+        retry_row("tsk_g", 4_000_000_000_000, diagnostic(7, INLINE_MAX + 1)),
+    ]
+}
+
+/// The seven tasks of [`large_retry_rows`], a control and eight free agents.
+async fn seed_large_retries(storage: &dyn Storage) {
+    let mut tasks: Vec<Task> = ["a", "b", "c", "d", "e", "f", "g"]
+        .iter()
+        .map(|t| retrying(&format!("tsk_{t}")))
+        .collect();
+    tasks.push(task("tsk_control", Todo));
+    let agents = (1..=8).map(|n| agent(&format!("agt_{n}"))).collect();
+    seed(storage, tasks, agents).await;
+    put_retries(storage, large_retry_rows()).await;
+}
+
+async fn large_paginated_diagnostics_keep_exact_deadlines_and_due_decisions(storage: &dyn Storage) {
+    seed_large_retries(storage).await;
+    let rows = large_retry_rows();
+    let total: usize = rows.iter().map(|r| r.error.len()).sum();
+    let multibyte = rows.iter().find(|r| r.task == "tsk_d").unwrap();
+    assert_eq!(multibyte.error.chars().count() * 2, multibyte.error.len());
+    // Earliest deadline first, ties by task; pages of three: e b d | c a f | g.
+    let sizes = |tasks: &[&str]| -> usize {
+        tasks
+            .iter()
+            .map(|t| rows.iter().find(|r| r.task == *t).unwrap().error.len())
+            .sum()
+    };
+    let peak = [
+        sizes(&["tsk_e", "tsk_b", "tsk_d"]),
+        sizes(&["tsk_c", "tsk_a", "tsk_f"]),
+        sizes(&["tsk_g"]),
+    ]
+    .into_iter()
+    .max()
+    .unwrap();
+    let waits = [
+        wait("tsk_e", 0),
+        wait("tsk_b", 5_000),
+        wait("tsk_d", 5_000),
+        wait("tsk_c", 5_001),
+        wait("tsk_a", 6_000),
+        wait("tsk_f", 6_000),
+        wait("tsk_g", 4_000_000_000_000),
+    ];
+    let far = 4_000_000_000_000;
+    let due_at: [(i64, &[&str]); 7] = [
+        // Only the epoch has passed.
+        (4_999, &["tsk_control", "tsk_e"]),
+        // A deadline equal to the tick time is due: 1.0's `now >= due_at`.
+        (5_000, &["tsk_b", "tsk_control", "tsk_d", "tsk_e"]),
+        (5_001, &["tsk_b", "tsk_c", "tsk_control", "tsk_d", "tsk_e"]),
+        (5_999, &["tsk_b", "tsk_c", "tsk_control", "tsk_d", "tsk_e"]),
+        (
+            6_000,
+            &[
+                "tsk_a",
+                "tsk_b",
+                "tsk_c",
+                "tsk_control",
+                "tsk_d",
+                "tsk_e",
+                "tsk_f",
+            ],
+        ),
+        (
+            far - 1,
+            &[
+                "tsk_a",
+                "tsk_b",
+                "tsk_c",
+                "tsk_control",
+                "tsk_d",
+                "tsk_e",
+                "tsk_f",
+            ],
+        ),
+        (
+            far,
+            &[
+                "tsk_a",
+                "tsk_b",
+                "tsk_c",
+                "tsk_control",
+                "tsk_d",
+                "tsk_e",
+                "tsk_f",
+                "tsk_g",
+            ],
+        ),
+    ];
+    for (now_ms, due) in due_at {
+        let (decision, view, reads, cost) = tapped_tick(storage, 3, now_ms, 8).await;
+        assert_eq!(view.retries, waits, "every deadline, at {now_ms}");
+        assert_eq!(view.now_ms, now_ms);
+        assert_eq!(assigned(&decision), due, "due at {now_ms}");
+        // Eight tasks and eight agents over pages of three, the lease read, no
+        // run, and the seven retries in three pages.
+        assert_eq!(reads, [3 + 3, 1, 0, 3], "reads at {now_ms}");
+        // Each diagnostic once, whole, and no page bigger than its three rows.
+        assert_eq!(cost, (7, total, peak), "retry cost at {now_ms}");
+    }
+    eprintln!("retries: 7 rows, {total} diagnostic bytes, 3 pages, peak page {peak} bytes");
+}
+
+async fn the_default_page_reads_a_hundred_large_diagnostics_at_a_time(storage: &dyn Storage) {
+    let ids: Vec<String> = (0..101).map(|n| format!("tsk_{n:03}")).collect();
+    seed(
+        storage,
+        ids.iter().map(|id| retrying(id)).collect(),
+        vec![agent("agt_only")],
+    )
+    .await;
+    // The task that is first in dispatch order is the last to wait.
+    let rows: Vec<Retry> = ids
+        .iter()
+        .enumerate()
+        .map(|(n, id)| retry_row(id, 2_000 - n as i64, diagnostic(n, INLINE_MAX + 1)))
+        .collect();
+    put_retries(storage, rows).await;
+
+    let each = INLINE_MAX + 1;
+    let mut elapsed = Duration::ZERO;
+    for (now_ms, first) in [
+        (1_899, None),
+        (1_900, Some("tsk_100")),
+        (1_949, Some("tsk_051")),
+        (1_950, Some("tsk_050")),
+        (2_000, Some("tsk_000")),
+    ] {
+        let capture = Capture::default();
+        let mut measured = MeasuredTick::new(capture.clone(), Shared::default());
+        let snapshot = storage.read(caller()).await.unwrap();
+        let tap = Tap::of(snapshot.as_ref());
+        let started = std::time::Instant::now();
+        let decision = measured
+            .tick_snapshot(&tap, now_ms, TickSettings::new(3))
+            .await
+            .unwrap();
+        elapsed = started.elapsed();
+        let view = capture.view();
+        assert_eq!(view.retries.len(), 101);
+        assert_eq!(
+            view.retries.first(),
+            Some(&wait("tsk_100", 1_900)),
+            "earliest deadline first"
+        );
+        assert_eq!(view.retries.last(), Some(&wait("tsk_000", 2_000)));
+        assert!(
+            view.retries
+                .windows(2)
+                .all(|w| w[0].due_at_ms + 1 == w[1].due_at_ms),
+            "every deadline, in order"
+        );
+        let expected: Vec<_> = first.map(|t| (t, "agt_only")).into_iter().collect();
+        assert_eq!(pairs(&decision), expected, "due at {now_ms}");
+        // 101 tasks in two pages, one agent page, one lease read and the 101
+        // retries in the store's default page of 100 and one more.
+        assert_eq!(tap.reads(), [2 + 1, 1, 0, 2], "reads at {now_ms}");
+        assert_eq!(
+            tap.retry_cost(),
+            (101, 101 * each, 100 * each),
+            "each diagnostic once, a hundred to the page, at {now_ms}"
+        );
+    }
+    eprintln!(
+        "retries: 101 rows, {} diagnostic bytes, 2 pages, peak page {} bytes, last tick {elapsed:?}",
+        101 * each,
+        100 * each
+    );
+}
+
+async fn the_largest_retry_page_pages_a_thousand_and_one_rows(storage: &dyn Storage) {
+    let ids: Vec<String> = (0..1_001).map(|n| format!("tsk_{n:04}")).collect();
+    seed(
+        storage,
+        ids.iter().map(|id| retrying(id)).collect(),
+        vec![agent("agt_only")],
+    )
+    .await;
+    let rows: Vec<Retry> = ids
+        .iter()
+        .enumerate()
+        .map(|(n, id)| retry_row(id, 11_000 - n as i64, format!("synthetic {n:04}")))
+        .collect();
+    let each = rows[0].error.len();
+    put_retries(storage, rows).await;
+    for (now_ms, first) in [
+        (9_999, None),
+        (10_000, Some("tsk_1000")),
+        (10_500, Some("tsk_0500")),
+    ] {
+        let (decision, view, reads, cost) = tapped_tick(storage, 1_000, now_ms, 3).await;
+        assert_eq!(view.retries.len(), 1_001);
+        assert_eq!(view.retries[0], wait("tsk_1000", 10_000));
+        assert_eq!(view.retries[1_000], wait("tsk_0000", 11_000));
+        let expected: Vec<_> = first.map(|t| (t, "agt_only")).into_iter().collect();
+        assert_eq!(pairs(&decision), expected, "due at {now_ms}");
+        // 1,001 tasks in two pages, one agent page, the lease read, and the
+        // retries in the most a page may hold and one more.
+        assert_eq!(reads, [2 + 1, 1, 0, 2], "reads at {now_ms}");
+        assert_eq!(cost, (1_001, 1_001 * each, 1_000 * each), "at {now_ms}");
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Damage {
+    Missing,
+    Corrupt,
+    Short,
+}
+
+/// The one object of `root` that holds exactly `bytes`, wherever the store keeps
+/// its blobs.
+fn object_of(root: &Path, bytes: &[u8]) -> PathBuf {
+    let name = BlobHash::of(bytes).to_string();
+    let mut found = Vec::new();
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                dirs.push(path);
+            } else if path.file_name().is_some_and(|n| n == name.as_str()) {
+                found.push(path);
+            }
+        }
+    }
+    assert_eq!(found.len(), 1, "one object named {name}: {found:?}");
+    found.remove(0)
+}
+
+fn damage(path: &Path, how: Damage, original: &[u8]) {
+    match how {
+        Damage::Missing => std::fs::remove_file(path).unwrap(),
+        Damage::Corrupt => std::fs::write(path, vec![b'y'; original.len()]).unwrap(),
+        Damage::Short => std::fs::write(path, &original[..original.len() - 1]).unwrap(),
+    }
+}
+
+/// One tick over a fresh snapshot behind a [`Tap`], expected to be refused: the
+/// result, and how many retry pages were asked for. Whatever the result, no
+/// decision was taken.
+async fn refused_tick(
+    storage: &dyn Storage,
+    measured: &mut MeasuredTick<Capture, Shared>,
+    capture: &Capture,
+) -> (Result<Decision, StoredInputError>, usize) {
+    let snapshot = storage.read(caller()).await.unwrap();
+    let tap = Tap::of(snapshot.as_ref());
+    let result = measured
+        .tick_snapshot(&tap, 6_000, TickSettings::new(3))
+        .await;
+    assert!(!capture.decided(), "a refused tick decides nothing");
+    (result, tap.reads()[3])
+}
+
+/// Five large diagnostics in pages of two (1 2 | 3 4 | 5), one of them damaged
+/// in the object store. The tick that reads it is refused whole, whichever page
+/// it is on, though a task is runnable and the damaged row belongs to a retry
+/// that is already due: nothing is decided, the clock is not read and the sample is
+/// the last good one. Repaired, the very next tick is whole again.
+async fn an_unreadable_diagnostic_refuses_the_tick_and_keeps_the_last_sample(
+    storage: &dyn Storage,
+    root: &Path,
+) {
+    seed(
+        storage,
+        (1..=5)
+            .map(|n| retrying(&format!("tsk_{n}")))
+            .chain([task("tsk_control", Todo)])
+            .collect(),
+        vec![agent("agt_1"), agent("agt_2")],
+    )
+    .await;
+    let rows: Vec<Retry> = (1..=5)
+        .map(|n| {
+            retry_row(
+                &format!("tsk_{n}"),
+                5_000 + n as i64,
+                diagnostic(n, INLINE_MAX + 1),
+            )
+        })
+        .collect();
+    put_retries(storage, rows.clone()).await;
+    let waits: Vec<RetryWait> = (1..=5)
+        .map(|n| wait(&format!("tsk_{n}"), 5_000 + n as i64))
+        .collect();
+
+    for how in [Damage::Missing, Damage::Corrupt, Damage::Short] {
+        // The page the damaged row is on: rows 1 2 | 3 4 | 5.
+        for (victim, page) in [(0, 1), (3, 2), (4, 3)] {
+            let label = format!("{how:?} row {} on page {page}", victim + 1);
+            let original = rows[victim].error.as_bytes();
+            let path = object_of(root, original);
+            let capture = Capture::default();
+            let clock = Shared::default();
+            let mut measured = MeasuredTick::new(capture.clone(), clock.clone()).with_page_limit(2);
+            // The very first tick, refused: there is no sample to keep.
+            damage(&path, how, original);
+            let (result, retry_reads) = refused_tick(storage, &mut measured, &capture).await;
+            match result {
+                Err(StoredInputError::Read {
+                    list: "retries", ..
+                }) => {}
+                other => panic!("{label}: {other:?}"),
+            }
+            assert_eq!(
+                retry_reads, page,
+                "{label}: the pages up to the damaged one"
+            );
+            assert!(measured.last().is_none(), "{label}");
+            assert_eq!(clock.reads(), 0, "{label}");
+
+            // Whole again, a tick is good.
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, original).unwrap();
+            let snapshot = storage.read(caller()).await.unwrap();
+            measured
+                .tick_snapshot(snapshot.as_ref(), 6_000, TickSettings::new(3))
+                .await
+                .unwrap();
+            assert_eq!(capture.view().retries, waits, "{label}");
+            let good = measured.last().cloned().expect("a sample");
+            assert_eq!(clock.reads(), 2, "{label}");
+
+            // Damaged again: the refusal repeats and the good sample stays.
+            damage(&path, how, original);
+            for _ in 0..2 {
+                let (result, retry_reads) = refused_tick(storage, &mut measured, &capture).await;
+                assert!(
+                    matches!(
+                        result,
+                        Err(StoredInputError::Read {
+                            list: "retries",
+                            ..
+                        })
+                    ),
+                    "{label}"
+                );
+                assert_eq!(retry_reads, page, "{label}");
+                assert_eq!(
+                    measured.last(),
+                    Some(&good),
+                    "{label}: the last good sample"
+                );
+                assert_eq!(
+                    clock.reads(),
+                    2,
+                    "{label}: an undecided tick reads no clock"
+                );
+            }
+
+            // Repaired, the next tick decides and records again.
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, original).unwrap();
+            let decision = snapshot_tick(storage, &mut measured, 6_000, 3)
+                .await
+                .unwrap();
+            assert_eq!(capture.view().retries, waits, "{label}");
+            assert_eq!(
+                assigned(&decision),
+                ["tsk_1", "tsk_2"],
+                "{label}: the two free agents take the due tasks in dispatch order"
+            );
+            assert_eq!(clock.reads(), 4, "{label}");
+        }
+    }
+}
+
 fn sqlite(root: &Path) -> SqliteStorage {
     let data_dir = DataDir::acquire(
         &root.join("data"),
@@ -686,4 +1806,37 @@ on_both_stores!(
     a_failed_read_decides_and_records_nothing,
     an_incomplete_walk_decides_and_records_nothing,
     the_duration_is_the_decision_alone,
+    a_reserved_agent_and_a_future_retry_decide_the_tick,
+    lease_phase_and_locality_come_from_the_same_snapshot,
+    a_pinned_snapshot_keeps_its_leases_and_retries_across_a_later_write,
+    a_failed_lease_run_or_retry_read_decides_and_records_nothing,
+    an_incomplete_lease_or_retry_set_decides_and_records_nothing,
+    large_paginated_diagnostics_keep_exact_deadlines_and_due_decisions,
+    the_default_page_reads_a_hundred_large_diagnostics_at_a_time,
+    the_largest_retry_page_pages_a_thousand_and_one_rows,
 );
+
+/// Scenarios that also damage the stored objects under `root`.
+macro_rules! on_both_stores_with_root {
+    ($($scenario:ident),+ $(,)?) => {$(
+        mod $scenario {
+            use super::*;
+
+            #[tokio::test]
+            async fn on_files() {
+                let root = tempfile::tempdir().unwrap();
+                super::$scenario(&FileStorage::new(root.path()), root.path()).await;
+            }
+
+            #[tokio::test]
+            async fn on_sqlite() {
+                let root = tempfile::tempdir().unwrap();
+                let storage = sqlite(root.path());
+                super::$scenario(&storage, root.path()).await;
+                storage.close().await.unwrap();
+            }
+        }
+    )+};
+}
+
+on_both_stores_with_root!(an_unreadable_diagnostic_refuses_the_tick_and_keeps_the_last_sample);
