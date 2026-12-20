@@ -150,6 +150,11 @@ const ENGINE_INFRA_SITES: &[(&str, &str)] = &[
          ElapsedSource and real SQLite storage",
     ),
     (
+        "orchestrator/lifecycle_v2/coordinator/recovery/tests.rs",
+        "cfg(test) recovery fixtures seed an older restart binding through concrete DataDir, SQLite \
+         connection and DiskBinding while the store is closed",
+    ),
+    (
         "orchestrator/lifecycle_v2/outbound/tests.rs",
         "cfg(test) claim fixtures open the concrete SQLite backend, with its commit-fault control, \
          under a data lock",
