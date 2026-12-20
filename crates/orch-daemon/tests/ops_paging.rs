@@ -1,6 +1,6 @@
 //! Cursor-paged lists at the dispatcher (spec R9, R10, R49), inactive: the list
-//! executor of `orch_daemon::ops::protocol3` against the port's reference storage and, in
-//! `sqlite_reopen`, a real SQLite database closed and opened again.
+//! executor of `orch_daemon::ops::protocol3` against reference storage and SQLite,
+//! including cursor behavior after reopening the SQLite database.
 
 mod protocol3_support;
 
@@ -9,10 +9,15 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use orch_core::storage::ContextEntry;
 use orch_core::store::{
-    Caller, CommitEvidence, Entity, Lane, ReadSnapshot, Result as StoreResult, Storage, StorageExt,
-    StoreError, WriteWork,
+    Caller, CommitEvidence, Entity, EntityKind, Lane, ReadSnapshot, Result as StoreResult, Storage,
+    StorageExt, StoreError, WriteWork,
 };
 use orch_daemon::ops::protocol3::list_page;
+use orch_domain::TaskStatus;
+use orch_infra::{
+    data_dir::{DataDir, Holder, LockKind},
+    sqlite::{SqliteStorage, StorageOptions},
+};
 use orch_proto::error::{ErrorCode, Execution};
 use orch_proto::v3::page::is_invalid_cursor;
 use orch_proto::v3::request::RequestFrame3;
@@ -493,6 +498,205 @@ async fn a_walk_returns_each_row_present_throughout_exactly_once() {
 }
 
 #[tokio::test]
+async fn sqlite_id_walk_resumes_after_writes_with_current_revisions_and_counts() {
+    let root = tempfile::tempdir().unwrap();
+    let data = DataDir::acquire(
+        &root.path().join("data"),
+        &Holder {
+            kind: LockKind::Daemon,
+            pid: std::process::id(),
+            started_at: "synthetic".into(),
+            binary_version: "test".into(),
+            executable: "/synthetic/orch".into(),
+        },
+    )
+    .unwrap();
+    let storage = SqliteStorage::open(Arc::new(data), StorageOptions::default()).unwrap();
+    let me = owner("me", "p");
+    tasks(
+        &storage,
+        &me,
+        &["tsk_e", "tsk_c", "tsk_a", "tsk_d", "tsk_b"],
+    )
+    .await;
+    storage
+        .transaction(me.clone(), Lane::Entities, |unit| {
+            let mut excluded = task("tsk_c_done");
+            excluded.status = TaskStatus::Done;
+            unit.create(Entity::Task(Box::new(excluded)))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let first = list_page(
+        &storage,
+        me.clone(),
+        &list(
+            "task.list",
+            r#"{"limit":2,"sort":"id","status":"todo","with_count":true}"#,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ids(&first), ["tsk_a", "tsk_b"]);
+    assert_eq!(first.total, Some(5));
+    let cursor = first.next_cursor.as_ref().expect("more todo tasks");
+
+    // An insertion behind the cursor would shift an offset. An edit ahead
+    // leaves the ID sort and filter membership intact but advances the revision.
+    storage
+        .transaction(me.clone(), Lane::Entities, |unit| {
+            unit.create(Entity::Task(Box::new(task("tsk_0"))))?;
+            let record = unit.get(EntityKind::Task, "tsk_d")?.unwrap();
+            let Entity::Task(mut edited) = record.entity else {
+                panic!("expected a task");
+            };
+            edited.title = "Updated task".into();
+            unit.update(Entity::Task(edited), record.revision)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let wrong_filter = list(
+        "task.list",
+        &format!(
+            r#"{{"limit":2,"sort":"id","cursor":"{}"}}"#,
+            cursor.as_str()
+        ),
+    );
+    let error = list_page(&storage, me.clone(), &wrong_filter)
+        .await
+        .unwrap_err();
+    assert!(is_invalid_cursor(&error), "{error:?}");
+    assert_eq!(
+        (error.code, error.execution),
+        (ErrorCode::InvalidArguments, Execution::NotExecuted)
+    );
+
+    let resume = |cursor: &str, count: bool| {
+        list(
+            "task.list",
+            &format!(
+                r#"{{"limit":2,"sort":"id","status":"todo","cursor":"{cursor}","with_count":{count}}}"#
+            ),
+        )
+    };
+    let second = list_page(&storage, me.clone(), &resume(cursor.as_str(), false))
+        .await
+        .unwrap();
+    assert_eq!(ids(&second), ["tsk_c", "tsk_d"]);
+    assert_eq!(second.total, None);
+    assert_eq!(second.items[1].entity["title"], "Updated task");
+
+    let cursor = second.next_cursor.as_ref().expect("one todo task remains");
+    let last = list_page(&storage, me, &resume(cursor.as_str(), true))
+        .await
+        .unwrap();
+    assert_eq!(ids(&last), ["tsk_e"]);
+    assert_eq!(last.total, Some(6), "count includes rows before the cursor");
+    assert!(last.next_cursor.is_none());
+    assert_eq!(
+        first
+            .items
+            .iter()
+            .chain(&second.items)
+            .chain(&last.items)
+            .map(|row| row.revision.get())
+            .collect::<Vec<_>>(),
+        [1, 1, 1, 2, 1]
+    );
+    storage.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn sqlite_filtered_walk_skips_an_unseen_task_that_leaves_the_filter() {
+    let root = tempfile::tempdir().unwrap();
+    let data = DataDir::acquire(
+        &root.path().join("data"),
+        &Holder {
+            kind: LockKind::Daemon,
+            pid: std::process::id(),
+            started_at: "synthetic".into(),
+            binary_version: "test".into(),
+            executable: "/synthetic/orch".into(),
+        },
+    )
+    .unwrap();
+    let storage = SqliteStorage::open(Arc::new(data), StorageOptions::default()).unwrap();
+    let me = owner("me", "p");
+    tasks(
+        &storage,
+        &me,
+        &["tsk_e", "tsk_c", "tsk_a", "tsk_d", "tsk_b"],
+    )
+    .await;
+
+    let first = list_page(
+        &storage,
+        me.clone(),
+        &list(
+            "task.list",
+            r#"{"limit":2,"sort":"id","status":"todo","with_count":true}"#,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ids(&first), ["tsk_a", "tsk_b"]);
+    assert_eq!(first.total, Some(5));
+    let cursor = first.next_cursor.as_ref().expect("more todo tasks");
+
+    storage
+        .transaction(me.clone(), Lane::Entities, |unit| {
+            let record = unit.get(EntityKind::Task, "tsk_c")?.unwrap();
+            let Entity::Task(mut edited) = record.entity else {
+                panic!("expected a task");
+            };
+            edited.status = TaskStatus::Done;
+            unit.update(Entity::Task(edited), record.revision)
+                .map(|_| ())
+        })
+        .await
+        .unwrap();
+
+    let last = list_page(
+        &storage,
+        me.clone(),
+        &list(
+            "task.list",
+            &format!(
+                r#"{{"limit":2,"sort":"id","status":"todo","with_count":true,"cursor":"{}"}}"#,
+                cursor.as_str(),
+            ),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ids(&last), ["tsk_d", "tsk_e"]);
+    assert_eq!(last.total, Some(4), "count includes both pages' todo tasks");
+    assert!(
+        last.next_cursor.is_none(),
+        "the full final page ends the walk"
+    );
+
+    let unfiltered = list_page(
+        &storage,
+        me,
+        &list("task.list", r#"{"sort":"id","with_count":true}"#),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        ids(&unfiltered),
+        ["tsk_a", "tsk_b", "tsk_c", "tsk_d", "tsk_e"]
+    );
+    assert_eq!(unfiltered.items[2].entity["status"], "done");
+    assert_eq!(unfiltered.total, Some(5));
+    storage.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn a_cursor_used_with_another_sort_or_filter_is_the_restart_refusal() {
     let storage = Counting::new();
     let me = owner("me", "p");
@@ -947,6 +1151,93 @@ async fn a_page_that_cannot_be_exact_is_refused_before_the_storage_is_read() {
     .unwrap_err();
     assert_eq!(error.code, ErrorCode::InvalidArguments);
     assert_eq!(storage.touches(), 0);
+}
+
+#[tokio::test]
+async fn sqlite_id_walk_resumes_after_deleting_the_page_boundary() {
+    use orch_core::store::EntityKind;
+    use orch_domain::TaskStatus;
+    use orch_infra::{
+        data_dir::{DataDir, Holder, LockKind},
+        sqlite::{SqliteStorage, StorageOptions},
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let data = DataDir::acquire(
+        &root.path().join("data"),
+        &Holder {
+            kind: LockKind::Daemon,
+            pid: std::process::id(),
+            started_at: "synthetic".into(),
+            binary_version: "test".into(),
+            executable: "/synthetic/orch".into(),
+        },
+    )
+    .unwrap();
+    let storage = SqliteStorage::open(Arc::new(data), StorageOptions::default()).unwrap();
+    let me = owner("me", "p");
+    tasks(&storage, &me, &["tsk_d", "tsk_b", "tsk_a", "tsk_c"]).await;
+    storage
+        .transaction(me.clone(), Lane::Entities, |unit| {
+            let mut excluded = task("tsk_c_done");
+            excluded.status = TaskStatus::Done;
+            unit.create(Entity::Task(Box::new(excluded)))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let first = list_page(
+        &storage,
+        me.clone(),
+        &list(
+            "task.list",
+            r#"{"limit":2,"sort":"id","status":"todo","with_count":true}"#,
+        ),
+    )
+    .await
+    .unwrap();
+    let first_ids = ids(&first);
+    assert_eq!(first_ids, ["tsk_a", "tsk_b"]);
+    assert_eq!(first.total, Some(4));
+    let cursor = first.next_cursor.as_ref().expect("more todo tasks");
+
+    let boundary = first_ids.into_iter().last().unwrap();
+    storage
+        .transaction(me.clone(), Lane::Entities, move |unit| {
+            let record = unit.get(EntityKind::Task, &boundary)?.unwrap();
+            unit.delete(EntityKind::Task, &boundary, record.revision)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // Both unread matches still fit on the final page. An offset would skip
+    // the first of them because the preceding page lost its boundary row.
+    let last = list_page(
+        &storage,
+        me,
+        &list(
+            "task.list",
+            &format!(
+                r#"{{"limit":2,"sort":"id","status":"todo","with_count":true,"cursor":"{}"}}"#,
+                cursor.as_str()
+            ),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ids(&last), ["tsk_c", "tsk_d"]);
+    assert_eq!(
+        last.total,
+        Some(3),
+        "count includes the surviving first-page row"
+    );
+    assert!(
+        last.next_cursor.is_none(),
+        "a full final page has no cursor"
+    );
+    storage.close().await.unwrap();
 }
 
 /// A storage whose reads fail the way the SQLite adapter's do.
