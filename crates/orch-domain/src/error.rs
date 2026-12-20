@@ -411,11 +411,12 @@ pub fn is_model_metadata_warning(message: &str) -> bool {
     const PREFIX: &str = "Model metadata for ";
     const SUFFIX: &str = " not found. Defaulting to fallback metadata";
 
-    let trimmed = message.trim();
-    if trimmed.len() < PREFIX.len() || !trimmed[..PREFIX.len()].eq_ignore_ascii_case(PREFIX) {
+    let Some((prefix, rest)) = message.trim().split_at_checked(PREFIX.len()) else {
+        return false;
+    };
+    if !prefix.eq_ignore_ascii_case(PREFIX) {
         return false;
     }
-    let rest = &trimmed[PREFIX.len()..];
 
     // `.+` is at least one character and may not span a line terminator.
     find_ascii_ci_all(rest, SUFFIX).any(|at| {
@@ -821,6 +822,11 @@ mod tests {
             "Model metadata for `gpt-5.6` not found. Defaulting to fallback metadata; this can degrade performance."
         ));
         assert!(!is_model_metadata_warning("Model request failed"));
+    }
+
+    #[test]
+    fn ordinary_unicode_diagnostic_is_not_a_metadata_warning() {
+        assert!(!is_model_metadata_warning("La requête du modèle a échoué"));
     }
 
     #[test]

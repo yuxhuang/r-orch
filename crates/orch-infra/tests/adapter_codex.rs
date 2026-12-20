@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use orch_core::adapter::{Adapter, AgentEventKind, ExecuteParams};
 use orch_core::process::{DEFAULT_KILL_GRACE, ProcessManager, StdioMode};
+use orch_core::usage::RunUsage;
 use orch_domain::{AdapterErrorKind, AgentConfig, TokenUsage};
 use orch_infra::adapters::CodexAdapter;
 use serde_json::json;
@@ -350,6 +351,83 @@ async fn nested_provider_json_is_unwrapped_and_the_duplicate_is_suppressed() {
 }
 
 #[tokio::test]
+async fn nested_provider_errors_keep_usage_corrections_and_restart_legacy_tokens_after_output() {
+    let message = "Synthetic provider failure";
+    let reported = json!({"input_tokens": 12, "output_tokens": 3, "cached_input_tokens": 4});
+    let corrected = json!({"input_tokens": 12, "output_tokens": 0, "cacheWriteTokens": 0});
+    let diagnostic = json!({
+        "type": "error",
+        "message": json!({"error": {"message": message}}).to_string(),
+        "usage": reported,
+    });
+    let failed_turn = json!({
+        "type": "turn.failed",
+        "error": {"detail": json!({"reason": message}).to_string()},
+        "usage": reported,
+    });
+    let correction = json!({
+        "type": "turn.failed",
+        "error": {"message": {"detail": message}},
+        "usage": corrected,
+    });
+    let output = json!({
+        "type": "item.completed",
+        "item": {"type": "agent_message", "text": "Retrying the request"},
+    });
+
+    // Replay the same correction on both sides of the public output event.
+    let collected = run(Script::lines(
+        [
+            &diagnostic,
+            &failed_turn,
+            &correction,
+            &correction,
+            &output,
+            &correction,
+        ]
+        .map(|record| record.to_string()),
+    ))
+    .await;
+    collected.expect_ok();
+    assert_eq!(
+        collected.kinds(),
+        [
+            AgentEventKind::Error,
+            AgentEventKind::Error,
+            AgentEventKind::Error,
+            AgentEventKind::Output,
+            AgentEventKind::Error,
+        ]
+    );
+
+    let first_tokens = TokenUsage {
+        input: 12,
+        output: 3,
+        total: 15,
+        ..TokenUsage::default()
+    };
+    let fresh_tokens = TokenUsage {
+        input: 12,
+        total: 12,
+        ..TokenUsage::default()
+    };
+    for (index, record, tokens) in [
+        (0, &diagnostic, None),
+        (1, &failed_turn, Some(first_tokens)),
+        (2, &correction, None),
+        (4, &correction, Some(fresh_tokens)),
+    ] {
+        let event = &collected.events[index];
+        assert_eq!(event.data["message"], json!(message), "event {index}");
+        assert_eq!(event.data["raw"]["type"], record["type"], "event {index}");
+        assert_eq!(event.data["raw"]["usage"], record["usage"], "event {index}");
+        assert_eq!(event.tokens, tokens, "event {index}");
+    }
+    assert_eq!(collected.events[3].data["text"], output["item"]["text"]);
+    assert_eq!(collected.events[3].tokens, None);
+}
+
+#[tokio::test]
 async fn the_error_dedup_resets_on_any_non_error_event() {
     let collected = run(Script::lines([
         json!({ "type": "error", "error": "same" }).to_string(),
@@ -393,6 +471,73 @@ async fn a_model_metadata_warning_stays_out_of_the_error_stream() {
         "{:?}",
         collected.first().data["text"]
     );
+}
+
+#[tokio::test]
+async fn a_model_metadata_warning_restarts_failure_dedup_and_preserves_usage() {
+    use AgentEventKind::{Error, Output};
+
+    let failure = json!({
+        "type": "turn.failed",
+        "error": {"message": "Synthetic provider failure"},
+        "model": "test-original",
+        "usage": {"input_tokens": 12, "output_tokens": 3},
+    });
+    // A top-level error record can carry usage even when it becomes Output.
+    let warning = json!({
+        "type": "error",
+        "message": "Model metadata for `test-fallback` not found. Defaulting to fallback metadata; this can degrade performance and cause issues.",
+        "model": "test-fallback",
+        "usage": {"input_tokens": 21, "output_tokens": 0},
+    });
+    let original = RunUsage {
+        model: Some("test-original".to_owned()),
+        tokens_input: Some(12),
+        tokens_output: Some(3),
+        tokens_reasoning: None,
+        tokens_cache_read: None,
+        tokens_cache_write: None,
+        adapter_version: None,
+    };
+    let fallback = RunUsage {
+        model: Some("test-fallback".to_owned()),
+        tokens_input: Some(21),
+        tokens_output: Some(0),
+        ..original.clone()
+    };
+    let records = [&failure, &failure, &warning, &failure];
+    let prefixes: [(&[AgentEventKind], &RunUsage); 4] = [
+        (&[Error], &original),
+        (&[Error], &original),
+        (&[Error, Output], &fallback),
+        (&[Error, Output, Error], &original),
+    ];
+
+    let mut raw_usage = RunUsage::default();
+    for (index, (record, (expected_kinds, expected_usage))) in
+        records.into_iter().zip(prefixes).enumerate()
+    {
+        let prefix = index + 1;
+        raw_usage.observe_output("codex", record);
+
+        let collected = run(Script::lines(
+            records[..prefix].iter().map(|record| record.to_string()),
+        ))
+        .await;
+        collected.expect_ok();
+
+        let mut emitted_usage = RunUsage::default();
+        for event in &collected.events {
+            emitted_usage.observe_event("codex", event);
+        }
+        assert_eq!(&raw_usage, expected_usage, "raw usage at prefix {prefix}");
+        assert_eq!(
+            (collected.kinds().as_slice(), &emitted_usage),
+            (expected_kinds, expected_usage),
+            "event kinds and emitted usage at prefix {prefix}"
+        );
+        assert_eq!(emitted_usage, raw_usage, "folds at prefix {prefix}");
+    }
 }
 
 #[tokio::test]

@@ -130,17 +130,27 @@ fn event_parser(clock: Arc<dyn Clock>) -> impl FnMut(&str) -> Option<AgentEvent>
     }
 }
 
-const ERROR_COUNTER_KEYS: [&str; 6] = [
+const ERROR_COUNTER_KEYS: [&str; 4] = [
     "input_tokens",
     "output_tokens",
     "reasoning_output_tokens",
     "cached_input_tokens",
-    "cache_creation_input_tokens",
-    "cache_write_input_tokens",
 ];
 
 struct ErrorObservation {
+    /// What the record sent, per [`ERROR_COUNTER_KEYS`]: all `into_raw` re-emits.
     counters: [Option<i64>; ERROR_COUNTER_KEYS.len()],
+    /// The count the record sent under each of [`RunUsage::CODEX_CACHE_WRITE_KEYS`],
+    /// each valid one under its own spelling: all `into_raw` re-emits. Only the
+    /// native count, the last, is compared; the others take part through
+    /// `cache_write`.
+    cache_write_keys: [Option<i64>; RunUsage::CODEX_CACHE_WRITE_KEYS.len()],
+    /// The cache write `RunUsage` takes from the record: the first valid alias,
+    /// else the native count. Compared in place of the alias keys, because an
+    /// alias that is malformed or absent hands the count to the native key, and
+    /// that move is a correction the alias keys alone cannot see. A record that
+    /// only changes which key carries the count is no correction.
+    cache_write: Option<i64>,
     model: Option<String>,
     has_legacy_tokens: bool,
 }
@@ -149,20 +159,16 @@ impl ErrorObservation {
     fn from_event(event: &AgentEvent) -> Self {
         let mut usage = RunUsage::default();
         usage.observe_event("codex", event);
-        // Native cache-write has no normalized column mapping yet. Keep it
-        // independently for the same validated, nullable comparison.
-        let cache_write = event.data["raw"]["usage"]["cache_write_input_tokens"]
-            .as_u64()
-            .and_then(|value| i64::try_from(value).ok());
         Self {
             counters: [
                 usage.tokens_input,
                 usage.tokens_output,
                 usage.tokens_reasoning,
                 usage.tokens_cache_read,
-                usage.tokens_cache_write,
-                cache_write,
             ],
+            // The wire keys behind `usage.tokens_cache_write`, read in place.
+            cache_write_keys: RunUsage::codex_cache_write_counts(&event.data["raw"]["usage"]),
+            cache_write: usage.tokens_cache_write,
             model: usage
                 .model
                 .filter(|model| !model.chars().any(char::is_control)),
@@ -172,7 +178,15 @@ impl ErrorObservation {
 
     fn update(&mut self, supplied: &Self) -> bool {
         let mut changed = false;
-        for (previous, current) in self.counters.iter_mut().zip(supplied.counters) {
+        // The native count has a slot of its own: a changed native count behind
+        // a winning alias is still a correction.
+        let [.., known_native] = &mut self.cache_write_keys;
+        let [.., supplied_native] = supplied.cache_write_keys;
+        let counters = self.counters.iter_mut().zip(supplied.counters).chain([
+            (&mut self.cache_write, supplied.cache_write),
+            (known_native, supplied_native),
+        ]);
+        for (previous, current) in counters {
             if current.is_some() && *previous != current {
                 *previous = current;
                 changed = true;
@@ -189,6 +203,11 @@ impl ErrorObservation {
         let counters = ERROR_COUNTER_KEYS
             .into_iter()
             .zip(self.counters)
+            .chain(
+                RunUsage::CODEX_CACHE_WRITE_KEYS
+                    .into_iter()
+                    .zip(self.cache_write_keys),
+            )
             .filter_map(|(key, count)| Some((key.to_owned(), Value::from(count?))))
             .collect::<Map<_, _>>();
         let mut raw = Map::from_iter([("type".to_owned(), kind)]);
@@ -535,6 +554,7 @@ mod tests {
         assert_eq!(usage.tokens_input, Some(100));
         assert_eq!(usage.tokens_output, Some(10));
         assert_eq!(usage.tokens_cache_read, Some(40));
+        assert_eq!(usage.tokens_cache_write, Some(60));
         assert_eq!(usage.tokens_reasoning, Some(0));
 
         let fragment = stream.next().await.unwrap().unwrap();
@@ -609,6 +629,75 @@ mod tests {
             event.data,
             serde_json::json!({"message":"synthetic","raw":{"type":"error","usage":{"input_tokens":0}}})
         );
+    }
+
+    #[test]
+    fn consecutive_codex_failures_preserve_model_and_usage_at_each_prefix() {
+        // Open with the legacy snapshot so later admissions depend on new
+        // observations. Both record kinds repeat the same diagnostic.
+        let prefixes = [
+            (
+                "malformed first model",
+                r#"{"type":"turn.failed","error":{"message":"synthetic"},"model":"bad\u0085first","usage":{"input_tokens":11,"output_tokens":7,"reasoning_output_tokens":2,"cached_input_tokens":3,"cache_write_input_tokens":0}}"#,
+                true,
+                None,
+                11,
+            ),
+            (
+                "valid reported model",
+                r#"{"type":"error","message":"synthetic","model":"synthetic/model-v1"}"#,
+                true,
+                Some("synthetic/model-v1"),
+                11,
+            ),
+            (
+                "malformed model with unchanged counters",
+                r#"{"type":"turn.failed","error":{"message":"synthetic"},"model":"bad\u0085repeat","usage":{"input_tokens":11,"output_tokens":7}}"#,
+                false,
+                Some("synthetic/model-v1"),
+                11,
+            ),
+            (
+                "malformed model with changed counter",
+                r#"{"type":"error","message":"synthetic","model":"bad\u0085correction","usage":{"input_tokens":12}}"#,
+                true,
+                Some("synthetic/model-v1"),
+                12,
+            ),
+            (
+                "valid model recovery",
+                r#"{"type":"turn.failed","error":{"message":"synthetic"},"model":"synthetic/model-v2"}"#,
+                true,
+                Some("synthetic/model-v2"),
+                12,
+            ),
+        ];
+
+        for requested in [None, Some("synthetic/requested")] {
+            let mut parse = event_parser(system_clock());
+            let mut raw = RunUsage::new(requested, None);
+            let mut emitted = raw.clone();
+            for (label, line, should_emit, reported_model, input) in prefixes {
+                raw.observe_output("codex", &serde_json::from_str(line).unwrap());
+                let event = parse(line);
+                let context = format!("{label}, requested model {requested:?}");
+                assert_eq!(event.is_some(), should_emit, "emission: {context}");
+                if let Some(event) = event {
+                    emitted.observe_event("codex", &event);
+                }
+                let expected = RunUsage {
+                    model: reported_model.or(requested).map(str::to_owned),
+                    tokens_input: Some(input),
+                    tokens_output: Some(7),
+                    tokens_reasoning: Some(2),
+                    tokens_cache_read: Some(3),
+                    tokens_cache_write: Some(0),
+                    adapter_version: None,
+                };
+                assert_eq!(raw, expected, "raw fold: {context}");
+                assert_eq!(emitted, expected, "emitted fold: {context}");
+            }
+        }
     }
 
     #[test]
@@ -759,6 +848,487 @@ mod tests {
         assert_eq!((next.input, next.output), (5, 2));
     }
 
+    /// Feed lines through the duplicate-error filter, folding every emitted
+    /// event into one `RunUsage` as the collector does. `None` marks a suppressed line.
+    fn replay(lines: &[&str]) -> (Vec<Option<AgentEvent>>, RunUsage) {
+        let mut parse = event_parser(system_clock());
+        let mut usage = RunUsage::default();
+        let events = lines
+            .iter()
+            .map(|line| {
+                let event = parse(line);
+                if let Some(event) = &event {
+                    usage.observe_event("codex", event);
+                }
+                event
+            })
+            .collect();
+        (events, usage)
+    }
+
+    fn failed(usage: &str) -> String {
+        format!(r#"{{"type":"turn.failed","error":{{"message":"synthetic"}},"usage":{usage}}}"#)
+    }
+
+    /// Replay `lines` and, after each one, require the usage folded from the
+    /// emitted events to equal the usage the raw records give. A correction
+    /// must also carry exactly the cache-write keys its own record supplied
+    /// with a valid count, each under its own spelling and none invented. Returns
+    /// the emitted events, `None` for a suppressed line.
+    fn replay_checked(lines: &[&str]) -> Vec<Option<AgentEvent>> {
+        const KEYS: [&str; 3] = [
+            "cache_creation_input_tokens",
+            "cacheWriteTokens",
+            "cache_write_input_tokens",
+        ];
+        let mut parse = event_parser(system_clock());
+        let (mut raw, mut emitted) = (RunUsage::default(), RunUsage::default());
+        let mut first = true;
+        lines
+            .iter()
+            .enumerate()
+            .map(|(index, line)| {
+                let record = serde_json::from_str::<Value>(line).unwrap();
+                raw.observe_output("codex", &record);
+                let event = parse(line);
+                if let Some(event) = &event {
+                    emitted.observe_event("codex", event);
+                    let sent = &event.data["raw"]["usage"];
+                    if first {
+                        assert_eq!(sent, &record["usage"], "original at line {index}");
+                    }
+                    for key in KEYS {
+                        let valid = record["usage"][key]
+                            .as_u64()
+                            .filter(|count| i64::try_from(*count).is_ok())
+                            .map(Value::from);
+                        let expected = if first {
+                            record["usage"].get(key).cloned()
+                        } else {
+                            valid
+                        };
+                        assert_eq!(sent.get(key).cloned(), expected, "{key} at line {index}");
+                    }
+                    first = false;
+                }
+                assert_eq!(emitted, raw, "after line {index}: {line}");
+                event
+            })
+            .collect()
+    }
+
+    fn replay_matching_the_raw_reports(lines: &[&str]) -> Vec<bool> {
+        replay_checked(lines).iter().map(Option::is_some).collect()
+    }
+
+    fn assert_mixed_error_replay(
+        lines: &[&str],
+        expected: &[Option<(&str, Value)>],
+        first_legacy_at: usize,
+        first_snapshot: TokenUsage,
+    ) {
+        let events = replay_checked(lines);
+        assert_eq!(events.len(), expected.len());
+        let mut retained = None;
+        for (index, (event, expected)) in events.iter().zip(expected).enumerate() {
+            let first_legacy = (index == first_legacy_at).then_some(first_snapshot);
+            assert_eq!(
+                event.is_some(),
+                expected.is_some(),
+                "emission at line {index}"
+            );
+            if let (Some(event), Some((raw_type, usage))) = (event, expected) {
+                assert_eq!(event.kind, AgentEventKind::Error, "kind at line {index}");
+                assert_eq!(
+                    event.data["message"], "synthetic",
+                    "message at line {index}"
+                );
+                assert_eq!(event.data["raw"]["type"], *raw_type, "type at line {index}");
+                assert_eq!(&event.data["raw"]["usage"], usage, "usage at line {index}");
+                // The collector replaces its failure snapshot only when an Error has tokens.
+                retained = event.tokens.or(retained);
+            }
+            assert_eq!(
+                event.as_ref().and_then(|event| event.tokens),
+                first_legacy,
+                "legacy report at line {index}",
+            );
+            assert_eq!(
+                retained,
+                (index >= first_legacy_at).then_some(first_snapshot),
+                "failure snapshot after line {index}",
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_error_and_failed_turn_correct_cache_write_in_both_directions() {
+        use serde_json::json;
+
+        let diagnostic = r#"{"type":"error","message":"synthetic","usage":{"input_tokens":8,"output_tokens":2,"cacheWriteTokens":5,"cache_write_input_tokens":4}}"#;
+        let native = failed(r#"{"input_tokens":8,"cache_write_input_tokens":4}"#);
+        let alias = failed(
+            r#"{"input_tokens":8,"output_tokens":2,"cache_creation_input_tokens":"invalid","cacheWriteTokens":5,"cache_write_input_tokens":4}"#,
+        );
+
+        // Effective cache write goes 5 -> 4 -> 5 while the native count stays 4.
+        assert_mixed_error_replay(
+            &[
+                diagnostic, diagnostic, &native, &native, &alias, &alias, diagnostic,
+            ],
+            &[
+                Some((
+                    "error",
+                    json!({
+                        "input_tokens": 8, "output_tokens": 2,
+                        "cacheWriteTokens": 5, "cache_write_input_tokens": 4
+                    }),
+                )),
+                None,
+                Some((
+                    "turn.failed",
+                    json!({"input_tokens": 8, "cache_write_input_tokens": 4}),
+                )),
+                None,
+                Some((
+                    "turn.failed",
+                    json!({
+                        "input_tokens": 8, "output_tokens": 2,
+                        "cacheWriteTokens": 5, "cache_write_input_tokens": 4
+                    }),
+                )),
+                None,
+                None,
+            ],
+            2,
+            TokenUsage {
+                input: 8,
+                total: 8,
+                ..TokenUsage::default()
+            },
+        );
+    }
+
+    #[test]
+    fn mixed_error_and_failed_turn_emit_the_first_legacy_tokens_without_a_count_change() {
+        use serde_json::json;
+
+        let usage = json!({
+            "input_tokens": 7, "output_tokens": 3,
+            "cache_creation_input_tokens": 6, "cacheWriteTokens": 5, "cache_write_input_tokens": 4
+        });
+        let diagnostic =
+            json!({"type": "error", "message": "synthetic", "usage": usage}).to_string();
+        let failed_turn = failed(&usage.to_string());
+
+        assert_mixed_error_replay(
+            &[&diagnostic, &failed_turn, &diagnostic, &failed_turn],
+            &[
+                Some(("error", usage.clone())),
+                Some(("turn.failed", usage)),
+                None,
+                None,
+            ],
+            1,
+            TokenUsage {
+                input: 7,
+                output: 3,
+                total: 10,
+                cache_write: 6,
+                ..TokenUsage::default()
+            },
+        );
+    }
+
+    /// A failed turn whose alias count (3) wins over its native count (4).
+    fn alias_and_native_write() -> String {
+        failed(r#"{"cache_creation_input_tokens":3,"cache_write_input_tokens":4}"#)
+    }
+
+    /// A failed turn carrying only the native count (4).
+    fn native_write() -> String {
+        failed(r#"{"cache_write_input_tokens":4}"#)
+    }
+
+    #[test]
+    fn duplicate_error_follows_the_raw_cache_write_from_alias_to_native_and_back() {
+        // The reported shape: a native-only record flips the effective count
+        // from the alias's 3 to 4 and back, behind an unchanged native count.
+        let (both, native) = (alias_and_native_write(), native_write());
+        let flags =
+            replay_matching_the_raw_reports(&[&both, &native, &both, &both, &native, &native]);
+        assert_eq!(flags, [true, true, true, false, true, false]);
+    }
+
+    #[test]
+    fn duplicate_error_follows_the_raw_cache_write_through_zero_and_the_camel_alias() {
+        let native = native_write();
+        // A zero is a count in either place, never an absence.
+        let alias_zero =
+            failed(r#"{"cache_creation_input_tokens":0,"cache_write_input_tokens":4}"#);
+        let both_zero = failed(r#"{"cache_creation_input_tokens":3,"cache_write_input_tokens":0}"#);
+        let native_zero = failed(r#"{"cache_write_input_tokens":0}"#);
+        let flags = replay_matching_the_raw_reports(&[
+            &both_zero,
+            &native_zero,
+            &both_zero,
+            &native_zero,
+            &native_zero,
+        ]);
+        assert_eq!(flags, [true, true, true, true, false], "native zero");
+        let flags =
+            replay_matching_the_raw_reports(&[&alias_zero, &native, &alias_zero, &alias_zero]);
+        assert_eq!(flags, [true, true, true, false], "alias zero");
+
+        // The camel-case alias wins over the native count the same way.
+        let camel = failed(r#"{"cacheWriteTokens":5,"cache_write_input_tokens":4}"#);
+        let flags = replay_matching_the_raw_reports(&[&camel, &native, &camel]);
+        assert_eq!(flags, [true, true, true], "camel alias");
+    }
+
+    #[test]
+    fn duplicate_error_follows_the_raw_cache_write_past_a_malformed_alias() {
+        // A malformed alias leaves the native count open; an alias and a
+        // native count that are both unusable leave the earlier count in place.
+        let both = alias_and_native_write();
+        let bad_alias =
+            failed(r#"{"cache_creation_input_tokens":"bad","cache_write_input_tokens":4}"#);
+        let null_alias =
+            failed(r#"{"cache_creation_input_tokens":null,"cache_write_input_tokens":4}"#);
+        let invalid =
+            failed(r#"{"cache_creation_input_tokens":-1,"cache_write_input_tokens":"bad"}"#);
+        let overflow = failed(
+            r#"{"cache_creation_input_tokens":1.5,"cache_write_input_tokens":9223372036854775808}"#,
+        );
+        let flags = replay_matching_the_raw_reports(&[
+            &both,
+            &bad_alias,
+            &both,
+            &invalid,
+            &overflow,
+            &null_alias,
+        ]);
+        assert_eq!(flags, [true, true, true, false, false, true]);
+    }
+
+    #[test]
+    fn duplicate_error_stays_quiet_for_missing_reports_and_genuine_repeats() {
+        let (both, native) = (alias_and_native_write(), native_write());
+        let alias_only = failed(r#"{"cache_creation_input_tokens":3}"#);
+        let (empty, null, other) = (
+            failed("{}"),
+            failed("null"),
+            failed(r#"{"output_tokens":9}"#),
+        );
+        let flags = replay_matching_the_raw_reports(&[&both, &empty, &null, &other, &both]);
+        assert_eq!(flags, [true, false, false, true, false], "missing");
+        let flags = replay_matching_the_raw_reports(&[&alias_only, &alias_only, &alias_only]);
+        assert_eq!(flags, [true, false, false], "repeated alias");
+        let flags = replay_matching_the_raw_reports(&[&native, &native, &native]);
+        assert_eq!(flags, [true, false, false], "repeated native");
+        // An alias that merely restates the count the native key filled in is
+        // no new observation: the raw usage reads 3, then 4, then 4 again.
+        let restated = failed(r#"{"cache_creation_input_tokens":4}"#);
+        let flags = replay_matching_the_raw_reports(&[&alias_only, &native, &restated]);
+        assert_eq!(flags, [true, true, false], "restated alias");
+    }
+
+    #[test]
+    fn duplicate_error_re_emits_each_transition_under_the_keys_the_record_sent() {
+        let both = failed(r#"{"cache_creation_input_tokens":3,"cache_write_input_tokens":4}"#);
+        let native = failed(r#"{"cache_write_input_tokens":4}"#);
+        let (events, usage) = replay(&[&both, &native, &both, &both, &native]);
+        let emitted: Vec<bool> = events.iter().map(Option::is_some).collect();
+        assert_eq!(emitted, [true, true, true, false, true]);
+        let sent = |index: usize| events[index].as_ref().unwrap().data["raw"]["usage"].clone();
+        // The native-only record is not re-emitted under a creation key it
+        // never carried, and the alias record keeps both of its keys.
+        assert_eq!(sent(1), serde_json::json!({"cache_write_input_tokens":4}));
+        assert_eq!(
+            sent(2),
+            serde_json::json!({"cache_creation_input_tokens":3,"cache_write_input_tokens":4})
+        );
+        assert_eq!(sent(4), serde_json::json!({"cache_write_input_tokens":4}));
+        assert_eq!(usage.tokens_cache_write, Some(4));
+    }
+
+    #[test]
+    fn duplicate_error_re_emits_the_third_correction_with_the_keys_it_supplied() {
+        // The reviewer's sequence: raw cache write 5, 4, 5. The last line is a
+        // correction and must carry the camel-case key it came with, beside the
+        // native key, and no creation key the provider never sent.
+        let camel = failed(r#"{"cacheWriteTokens":5,"cache_write_input_tokens":4}"#);
+        let native = native_write();
+        let events = replay_checked(&[&camel, &native, &camel]);
+        assert!(events.iter().all(Option::is_some));
+        let sent = |index: usize| events[index].as_ref().unwrap().data["raw"]["usage"].clone();
+        assert_eq!(sent(1), serde_json::json!({"cache_write_input_tokens":4}));
+        assert_eq!(
+            sent(2),
+            serde_json::json!({"cacheWriteTokens":5,"cache_write_input_tokens":4})
+        );
+    }
+
+    #[test]
+    fn duplicate_error_re_emits_each_valid_cache_write_key_with_its_own_value() {
+        // (the record sent first, the correction, the usage the correction must
+        // carry exactly). Absent keys must stay absent; invalid ones are
+        // rejected one by one and never replaced by a valid neighbour's count.
+        let cases = [
+            // A malformed creation count with a valid camel-case fallback.
+            (
+                r#"{"cache_write_input_tokens":4}"#,
+                r#"{"cache_creation_input_tokens":"bad","cacheWriteTokens":6}"#,
+                r#"{"cacheWriteTokens":6}"#,
+            ),
+            (
+                r#"{"cache_creation_input_tokens":3,"cache_write_input_tokens":4}"#,
+                r#"{"cache_creation_input_tokens":null,"cacheWriteTokens":6,"cache_write_input_tokens":4}"#,
+                r#"{"cacheWriteTokens":6,"cache_write_input_tokens":4}"#,
+            ),
+            // Both aliases and the native key together.
+            (
+                r#"{"cache_write_input_tokens":4}"#,
+                r#"{"cache_creation_input_tokens":3,"cacheWriteTokens":5,"cache_write_input_tokens":4}"#,
+                r#"{"cache_creation_input_tokens":3,"cacheWriteTokens":5,"cache_write_input_tokens":4}"#,
+            ),
+            // Both aliases alone: the camel key stays a camel key.
+            (
+                r#"{"cache_write_input_tokens":4}"#,
+                r#"{"cache_creation_input_tokens":3,"cacheWriteTokens":5}"#,
+                r#"{"cache_creation_input_tokens":3,"cacheWriteTokens":5}"#,
+            ),
+            // Zero is a count under either alias and beside the native key.
+            (
+                r#"{"cache_write_input_tokens":4}"#,
+                r#"{"cache_creation_input_tokens":0,"cacheWriteTokens":5}"#,
+                r#"{"cache_creation_input_tokens":0,"cacheWriteTokens":5}"#,
+            ),
+            (
+                r#"{"cache_creation_input_tokens":3}"#,
+                r#"{"cacheWriteTokens":0,"cache_write_input_tokens":4}"#,
+                r#"{"cacheWriteTokens":0,"cache_write_input_tokens":4}"#,
+            ),
+            // Overflow, negative and fractional values are each rejected alone.
+            (
+                r#"{"cache_write_input_tokens":4}"#,
+                r#"{"cache_creation_input_tokens":9223372036854775808,"cacheWriteTokens":6}"#,
+                r#"{"cacheWriteTokens":6}"#,
+            ),
+            (
+                r#"{"cache_write_input_tokens":4}"#,
+                r#"{"cache_creation_input_tokens":3,"cacheWriteTokens":-1,"cache_write_input_tokens":1.5}"#,
+                r#"{"cache_creation_input_tokens":3}"#,
+            ),
+            (
+                r#"{"cache_creation_input_tokens":3}"#,
+                r#"{"cache_creation_input_tokens":7,"cache_write_input_tokens":"bad"}"#,
+                r#"{"cache_creation_input_tokens":7}"#,
+            ),
+            // A correction that supplies no cache write carries none.
+            (
+                r#"{"cache_creation_input_tokens":3,"input_tokens":1}"#,
+                r#"{"input_tokens":2}"#,
+                r#"{"input_tokens":2}"#,
+            ),
+        ];
+        for (seed, correction, expected) in cases {
+            let (seed, correction) = (failed(seed), failed(correction));
+            let events = replay_checked(&[&seed, &correction]);
+            let emitted = events[1].as_ref().unwrap_or_else(|| panic!("{correction}"));
+            let expected: Value = serde_json::from_str(expected).unwrap();
+            assert_eq!(emitted.data["raw"]["usage"], expected, "{correction}");
+        }
+    }
+
+    #[test]
+    fn duplicate_error_ignores_a_cache_write_spelling_or_a_losing_alias_that_changes() {
+        let creation = failed(r#"{"cache_creation_input_tokens":3}"#);
+        let camel = failed(r#"{"cacheWriteTokens":3}"#);
+        // The same count under another key is a spelling, not a correction.
+        let flags = replay_matching_the_raw_reports(&[&creation, &camel, &creation, &camel]);
+        assert_eq!(flags, [true, false, false, false], "spelling only");
+        let flags = replay_matching_the_raw_reports(&[&camel, &creation]);
+        assert_eq!(flags, [true, false], "spelling only, camel first");
+        let (with_native, camel_native) = (
+            failed(r#"{"cache_creation_input_tokens":3,"cache_write_input_tokens":4}"#),
+            failed(r#"{"cacheWriteTokens":3,"cache_write_input_tokens":4}"#),
+        );
+        let flags = replay_matching_the_raw_reports(&[&with_native, &camel_native]);
+        assert_eq!(flags, [true, false], "spelling beside the native count");
+        // A camel count the creation count outranks changes nothing the run reads.
+        let (five, six) = (
+            failed(r#"{"cache_creation_input_tokens":3,"cacheWriteTokens":5}"#),
+            failed(r#"{"cache_creation_input_tokens":3,"cacheWriteTokens":6}"#),
+        );
+        let flags = replay_matching_the_raw_reports(&[&five, &six, &five]);
+        assert_eq!(flags, [true, false, false], "losing camel alias");
+    }
+
+    #[test]
+    fn duplicate_error_maps_a_changed_native_cache_write_and_keeps_zero_distinct() {
+        let first = failed(r#"{"input_tokens":5,"cache_write_input_tokens":60}"#);
+        let same = failed(r#"{"input_tokens":5,"cache_write_input_tokens":60}"#);
+        let absent = failed(r#"{"input_tokens":5}"#);
+        let invalid = failed(r#"{"cache_write_input_tokens":-1}"#);
+        let overflow = failed(r#"{"cache_write_input_tokens":9223372036854775808}"#);
+        let changed = failed(r#"{"cache_write_input_tokens":61}"#);
+        let zero = failed(r#"{"cache_write_input_tokens":0}"#);
+        let (events, usage) = replay(&[
+            &first, &same, &absent, &invalid, &overflow, &changed, &changed, &zero, &zero,
+        ]);
+        let emitted: Vec<bool> = events.iter().map(Option::is_some).collect();
+        assert_eq!(
+            emitted,
+            [true, false, false, false, false, true, false, true, false]
+        );
+        // The changed count is emitted under its native wire key alone: the
+        // provider never sent `cache_creation_input_tokens`.
+        let raw = &events[5].as_ref().unwrap().data["raw"];
+        assert_eq!(
+            raw["usage"],
+            serde_json::json!({"cache_write_input_tokens":61})
+        );
+        assert_eq!(usage.tokens_cache_write, Some(0));
+        assert_eq!(usage.tokens_input, Some(5));
+
+        let (events, usage) = replay(&[&first, &changed]);
+        assert!(events[1].is_some());
+        assert_eq!(usage.tokens_cache_write, Some(61));
+        assert_eq!(usage.tokens_cache_read, None);
+    }
+
+    #[test]
+    fn duplicate_error_compares_the_native_count_apart_from_an_alias_that_wins() {
+        // `cache_creation_input_tokens` keeps precedence in `RunUsage`, so a
+        // changed native count alone must still be seen as a correction.
+        let first = failed(r#"{"cache_creation_input_tokens":3,"cache_write_input_tokens":4}"#);
+        let native = failed(r#"{"cache_creation_input_tokens":3,"cache_write_input_tokens":5}"#);
+        let creation = failed(r#"{"cache_creation_input_tokens":7,"cache_write_input_tokens":5}"#);
+        let (events, usage) = replay(&[&first, &first, &native, &native, &creation, &creation]);
+        let emitted: Vec<bool> = events.iter().map(Option::is_some).collect();
+        assert_eq!(emitted, [true, false, true, false, true, false]);
+        let raw = |index: usize| events[index].as_ref().unwrap().data["raw"]["usage"].clone();
+        assert_eq!(
+            raw(2),
+            serde_json::json!({"cache_creation_input_tokens":3,"cache_write_input_tokens":5})
+        );
+        assert_eq!(
+            raw(4),
+            serde_json::json!({"cache_creation_input_tokens":7,"cache_write_input_tokens":5})
+        );
+        assert_eq!(usage.tokens_cache_write, Some(7));
+        let (_, usage) = replay(&[&first, &native]);
+        assert_eq!(usage.tokens_cache_write, Some(3));
+    }
+
+    #[test]
+    fn duplicate_error_maps_a_native_count_a_malformed_alias_leaves_open() {
+        let first = failed(r#"{"cache_creation_input_tokens":"bad","cache_write_input_tokens":4}"#);
+        let (_, usage) = replay(&[&first]);
+        assert_eq!(usage.tokens_cache_write, Some(4));
+    }
+
     #[test]
     fn completed_turn_keeps_native_cache_write_values_on_the_wire() {
         let clock = system_clock();
@@ -774,6 +1344,10 @@ mod tests {
             let event = parse_event(&raw.to_string(), clock.as_ref()).expect("turn completion");
             assert_eq!(event.kind, AgentEventKind::Done);
             assert_eq!(event.data["raw"], raw);
+            let mut usage = RunUsage::default();
+            usage.observe_event("codex", &event);
+            assert_eq!(usage.tokens_cache_write, write, "{write:?}");
+            assert_eq!(usage.tokens_cache_read, Some(40));
         }
     }
 }
