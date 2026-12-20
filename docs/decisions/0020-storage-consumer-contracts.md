@@ -31,7 +31,9 @@
   of the fence of an unknown commit, adds one parameter to the write entry (a `CommitEvidence`), a registration in the
   writer for every unknown outcome, and a closure unit for a permanently refused run. Nothing in it is built, and it
   releases no hold.
-- Scope of the decision: contracts, and the memory and file references that meet them. The change that carries this
+- Amended: decision 13 requires paged retry deadlines, point write metadata and an atomic attention fact
+  for deletion of a retry diagnostic whose readability was unproved. This amendment records the contract.
+- Scope of the original decision: contracts, and the memory and file references that meet them. The change that carries this
   ADR implements decisions 1 to 4 in `orch-core`, the memory fake and the file reference and registers the shared
   tests on both (decision 6 names them). Nothing here is wired into the running daemon. When it was written no SQLite
   adapter carried these contracts; the spec records that the shared retry scenarios have run on SQLite since #385
@@ -256,7 +258,8 @@ reference conformance reconciliation (#196) landed and #130 closed:
    `ReadSnapshot`; it changes no method signature. `read_retry`, `read_due_retries`, `read_retries`, `get_retry`,
    `due_retries` and `list_retries` keep their contract and their whole-value results, and a caller that accepts a whole
    `String` keeps using them. The memory fake (logical and disk-backed forms), the file reference and SQLite implement
-   it; no daemon path calls it.
+   it. The inactive native start uses the stream for its diagnostic walk. Decision 13 removes that call and
+   retains the separate diagnostic reader.
    - *The trait.* `RetryTextRead::read_retry_text(after, limit, sink, cancellation)` selects exactly the rows, the
      order and the next cursor that `RetryRead::read_retries(after, limit)` selects from the same snapshot, and
      delivers each row's text to a caller-supplied `RetryTextSink` in windows of at most 65,536 bytes
@@ -536,8 +539,8 @@ reference conformance reconciliation (#196) landed and #130 closed:
     - *LD3: owners.* T15 owns the fail-closed sweep. T22 owns the report of every damaged row and orphan reference. T23
       owns the fail-closed backup and export, and a specified and tested cross-version restore under R77, R100 and R78
       against the replaced state. T24 owns the rollback statement and, with #104 and T21, the growth of database copies
-      by repeated failed starts. T12 owns the stall that a damaged due row causes. The first-use hold of T12 and every
-      existing condition of T24 stay.
+      by repeated failed starts. Whole-value due reads still fail on selected damaged diagnostics. Decision 13
+      specifies T12's replacement dispatch path. The first-use hold of T12 and existing T24 conditions still apply.
     - *Rollback.* The migration is forward only. The only window that relies on a revert is before any database is
       activated (LD1). After it committed on a database in use there is no way back in place, the older binary refuses
       the newer version, and the pre-migration copy (R124) is a database-only recovery point: it loses every later
@@ -680,6 +683,28 @@ reference conformance reconciliation (#196) landed and #130 closed:
       writes, so the producer's base contains it.
     - *What it releases.* Nothing. The engine's finish and replay need a verified producer commit with its parity
       receipt, and T12's first-use holds and T24's activation conditions stay.
+
+13. **Dispatch uses paged retry deadlines and records affected deletion atomically.** A tick needs the task
+    and its deadline. A claim needs a point read in the write unit. Require both port operations without
+    hydration defaults, preserve candidate order and rotation, and remove the native start diagnostic walk.
+    Keep the whole-value and verified stream contracts for diagnostic uses. A project-wide scan can prevent
+    unrelated work from starting. Proving external readability at claim time would move diagnostic reads
+    into the serial writer. This decision permits neither that work nor an allocation exception. It permits
+    the bounded live inline decoder subject to its allocation and query-cost proof.
+
+    A successful unattended deletion can commit before any live notice. Preserve one sanitized durable
+    fact per affected row in the deletion unit and expose it by default on the existing authorized attention
+    read. The third kind has no evaluator predicate. Acknowledgment resolves it and starts configured
+    retention. Fact write failure, including an open equal-subject collision, rolls back the unit. A retained
+    resolved equal-subject fact permits a distinct event. An event identifies its recorded operation.
+    Association with a particular transition and settlement of a particular attempt require separate
+    evidence. Keep unresolved linkage when that evidence is absent.
+
+    The [spec](../specs/2026-11-20-sqlite-storage.md#paged-retry-dispatch-and-deletion-reporting) governs
+    deadline, classification, visibility and attribution. The
+    [plan](../plans/2026-11-20-sqlite-storage.md#paged-retry-dispatch-qualification) requires a future
+    old-reader refusal migration, both-store proofs, T12 before T14 and separate claim, exhaustion and
+    finish qualification before first use. This amendment authorizes the written contract only.
 
 ## Alternatives considered
 
@@ -911,7 +936,7 @@ reference conformance reconciliation (#196) landed and #130 closed:
   How the first consumer reacts is T12's.
 - The stream is a port contract with three implementations and a public three-adapter test matrix (four registrations:
   the memory fake in its logical and disk-backed forms, the file reference and SQLite). The plan's "Bounded retry text
-  read" lists the tests and the commands that select them. No daemon path calls it, so the evidence is synthetic and
+  read" lists the historical tests and commands. At that evidence pin no daemon path called the stream, so the evidence is synthetic and
   says nothing about a real diagnostic; the proofs of [#511](https://github.com/yuxhuang/r-orch/issues/511) (an
   unreadable object as an ordinary and as a privileged user) and [#512](https://github.com/yuxhuang/r-orch/issues/512)
   (snapshot admission after a large write) are deferred for this unused producer only and are owed before a runtime
