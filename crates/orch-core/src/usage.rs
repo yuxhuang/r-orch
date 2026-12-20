@@ -26,6 +26,22 @@ pub struct RunUsage {
 }
 
 impl RunUsage {
+    /// The keys Codex reports a cache write under, first valid wins. The native
+    /// count is last, so it only fills a count no alias supplies.
+    pub const CODEX_CACHE_WRITE_KEYS: [&'static str; 3] = [
+        "cache_creation_input_tokens",
+        "cacheWriteTokens",
+        "cache_write_input_tokens",
+    ];
+
+    /// The count a `usage` object gives under each of [`Self::CODEX_CACHE_WRITE_KEYS`],
+    /// validated as every other count is: absent, negative, fractional,
+    /// non-numeric and overflowing values are `None`, and zero is a count. The
+    /// first `Some` is what `observe_source` records. Reads the object in place.
+    pub fn codex_cache_write_counts(usage: &Value) -> [Option<i64>; 3] {
+        Self::CODEX_CACHE_WRITE_KEYS.map(|key| count(usage.get(key)?))
+    }
+
     /// Seed metadata from the prepared config and an already cached version
     /// probe. A failed probe may still supply a version; neither failure nor
     /// missing metadata changes the run's outcome. This performs no I/O.
@@ -92,8 +108,9 @@ impl RunUsage {
         self.observe_source(adapter, source);
         // Some wrappers report the model outside the part/message. The more
         // specific source wins when both are present.
-        if metadata_text(source.get("model").and_then(Value::as_str)).is_none()
-            && let Some(model) = metadata_text(output.get("model").and_then(Value::as_str))
+        if reported_model(adapter, source.get("model").and_then(Value::as_str)).is_none()
+            && let Some(model) =
+                reported_model(adapter, output.get("model").and_then(Value::as_str))
         {
             self.model = Some(model);
         }
@@ -129,7 +146,7 @@ impl RunUsage {
     }
 
     fn observe_source(&mut self, adapter: &str, source: &Value) {
-        if let Some(model) = metadata_text(source.get("model").and_then(Value::as_str)) {
+        if let Some(model) = reported_model(adapter, source.get("model").and_then(Value::as_str)) {
             self.model = Some(model);
         }
         let usage = match adapter {
@@ -154,6 +171,9 @@ impl RunUsage {
             // Codex includes cached input in input_tokens and reasoning output
             // in output_tokens. Keep these detail counters as reported; never
             // add them to, or subtract them from, the input/output totals.
+            // `cache_write_input_tokens` is the native cache-write count. It is
+            // the last alias, so it never displaces a count an earlier alias
+            // already supplies.
             "codex" => [
                 &["input_tokens", "inputTokens"],
                 &["output_tokens", "outputTokens"],
@@ -167,7 +187,7 @@ impl RunUsage {
                     "cache_read_input_tokens",
                     "cacheReadTokens",
                 ],
-                &["cache_creation_input_tokens", "cacheWriteTokens"],
+                &Self::CODEX_CACHE_WRITE_KEYS,
             ],
             _ => [
                 &["input_tokens", "inputTokens"],
@@ -213,6 +233,16 @@ pub trait RunUsageObserver: Send + Sync {
 
 fn count(value: &Value) -> Option<i64> {
     value.as_u64().and_then(|count| i64::try_from(count).ok())
+}
+
+/// The model identity a CLI reports in its output. It is metadata text, and
+/// Codex also treats any `char::is_control` character as malformed, as its
+/// adapter's duplicate-error observation does, so the raw and the event entry
+/// points agree on which reports carry a model. A malformed identity is unknown:
+/// it never replaces a known one and is never cleaned up into a different one.
+/// Every other adapter's text is kept byte for byte.
+fn reported_model(adapter: &str, text: Option<&str>) -> Option<String> {
+    metadata_text(text.filter(|text| adapter != "codex" || !text.chars().any(char::is_control)))
 }
 
 fn metadata_text(text: Option<&str>) -> Option<String> {
@@ -422,6 +452,190 @@ mod tests {
                 "{adapter}"
             );
         }
+    }
+
+    #[test]
+    fn codex_native_cache_write_maps_on_every_record_kind_and_keeps_zero_distinct() {
+        for kind in ["turn.completed", "turn.failed", "error"] {
+            for (usage, expected) in [
+                (json!({"cache_write_input_tokens":60}), Some(60)),
+                (json!({"cache_write_input_tokens":0}), Some(0)),
+                (json!({"cache_write_input_tokens":i64::MAX}), Some(i64::MAX)),
+                (json!({"input_tokens":5}), None),
+                (json!({}), None),
+            ] {
+                let seen = observed("codex", json!({"type":kind, "usage":usage}));
+                assert_eq!(seen.tokens_cache_write, expected, "{kind} {usage}");
+                // Unrelated counters are never filled from, or changed by, the native count.
+                assert_eq!(seen.tokens_cache_read, None, "{kind} {usage}");
+            }
+        }
+    }
+
+    #[test]
+    fn codex_native_cache_write_rejects_invalid_and_overflowing_values() {
+        for value in [
+            json!(null),
+            json!(-1),
+            json!(1.5),
+            json!(1.0),
+            json!("3"),
+            json!(true),
+            json!(u64::MAX),
+            json!(i64::MAX as u64 + 1),
+        ] {
+            let seen = observed(
+                "codex",
+                json!({"type":"turn.completed", "usage":{"cache_write_input_tokens":value}}),
+            );
+            assert_eq!(counters(&seen), [None; 5], "{value}");
+        }
+    }
+
+    #[test]
+    fn codex_native_cache_write_is_the_last_alias_and_replaces_as_a_snapshot() {
+        let usage = |fields: Value| json!({"type":"turn.completed", "usage":fields});
+        // Existing aliases keep precedence, whatever the native value is.
+        assert_eq!(
+            observed(
+                "codex",
+                usage(
+                    json!({"cache_creation_input_tokens":3, "cacheWriteTokens":5,
+                    "cache_write_input_tokens":4})
+                )
+            )
+            .tokens_cache_write,
+            Some(3)
+        );
+        assert_eq!(
+            observed(
+                "codex",
+                usage(json!({"cache_creation_input_tokens":0, "cache_write_input_tokens":4}))
+            )
+            .tokens_cache_write,
+            Some(0)
+        );
+        assert_eq!(
+            observed(
+                "codex",
+                usage(json!({"cacheWriteTokens":5, "cache_write_input_tokens":4}))
+            )
+            .tokens_cache_write,
+            Some(5)
+        );
+        // An invalid higher-precedence alias falls through, as for every other counter.
+        assert_eq!(
+            observed(
+                "codex",
+                usage(
+                    json!({"cache_creation_input_tokens":-1, "cacheWriteTokens":null,
+                    "cache_write_input_tokens":4})
+                )
+            )
+            .tokens_cache_write,
+            Some(4)
+        );
+        // Replay is idempotent, a later report replaces it (zero included), and a
+        // report without the counter leaves the observation alone.
+        let mut seen = observed("codex", usage(json!({"cache_write_input_tokens":60})));
+        seen.observe_output("codex", &usage(json!({"cache_write_input_tokens":60})));
+        assert_eq!(seen.tokens_cache_write, Some(60));
+        seen.observe_output("codex", &usage(json!({"output_tokens":1})));
+        assert_eq!(seen.tokens_cache_write, Some(60));
+        seen.observe_output("codex", &usage(json!({"cache_write_input_tokens":"bad"})));
+        assert_eq!(seen.tokens_cache_write, Some(60));
+        seen.observe_output("codex", &usage(json!({"cache_write_input_tokens":0})));
+        assert_eq!(seen.tokens_cache_write, Some(0));
+    }
+
+    #[test]
+    fn codex_cache_write_counts_validate_each_key_on_its_own() {
+        let big = i64::MAX as u64 + 1;
+        // (usage, count under creation, camel and native): a malformed key
+        // never takes a neighbour's count, and never becomes zero.
+        for (usage, expected) in [
+            (json!({}), [None, None, None]),
+            (json!(null), [None, None, None]),
+            (json!([3]), [None, None, None]),
+            (
+                json!({"cache_creation_input_tokens":3, "cache_write_input_tokens":4}),
+                [Some(3), None, Some(4)],
+            ),
+            (
+                json!({"cache_creation_input_tokens":3, "cacheWriteTokens":5,
+                    "cache_write_input_tokens":4}),
+                [Some(3), Some(5), Some(4)],
+            ),
+            (
+                json!({"cache_creation_input_tokens":0, "cacheWriteTokens":0,
+                    "cache_write_input_tokens":0}),
+                [Some(0), Some(0), Some(0)],
+            ),
+            (
+                json!({"cache_creation_input_tokens":"bad", "cacheWriteTokens":6}),
+                [None, Some(6), None],
+            ),
+            (
+                json!({"cache_creation_input_tokens":-1, "cacheWriteTokens":1.5,
+                    "cache_write_input_tokens":4}),
+                [None, None, Some(4)],
+            ),
+            (
+                json!({"cache_creation_input_tokens":null, "cacheWriteTokens":true,
+                    "cache_write_input_tokens":big}),
+                [None, None, None],
+            ),
+            (
+                json!({"cache_creation_input_tokens":big, "cacheWriteTokens":7,
+                    "cache_write_input_tokens":-4}),
+                [None, Some(7), None],
+            ),
+        ] {
+            let counts = RunUsage::codex_cache_write_counts(&usage);
+            assert_eq!(counts, expected, "{usage}");
+            // The first valid count is the one `observe_source` records.
+            let seen = observed("codex", json!({"type":"turn.failed", "usage":usage}));
+            assert_eq!(
+                seen.tokens_cache_write,
+                counts.into_iter().flatten().next(),
+                "{usage}"
+            );
+        }
+    }
+
+    #[test]
+    fn codex_native_cache_write_leaves_other_counters_and_adapters_alone() {
+        let seen = observed(
+            "codex",
+            json!({"type":"turn.completed", "usage":{
+                "input_tokens":100, "cached_input_tokens":40, "cache_write_input_tokens":60,
+                "output_tokens":10, "reasoning_output_tokens":5, "total_tokens":999
+            }}),
+        );
+        assert_eq!(
+            counters(&seen),
+            [Some(100), Some(10), Some(5), Some(40), Some(60)]
+        );
+        for adapter in ["claude", "cursor", "grok", "pi"] {
+            let kind = match adapter {
+                "grok" => "end",
+                "pi" => "response",
+                _ => "result",
+            };
+            assert_eq!(
+                counters(&observed(
+                    adapter,
+                    json!({"type":kind, "usage":{"cache_write_input_tokens":6}})
+                )),
+                [None; 5],
+                "{adapter}"
+            );
+        }
+        let opencode = observed(
+            "opencode",
+            json!({"type":"step_finish", "part":{"tokens":{"cache_write_input_tokens":6}}}),
+        );
+        assert_eq!(counters(&opencode), [None; 5]);
     }
 
     #[test]
@@ -981,5 +1195,265 @@ mod tests {
             }
             assert_eq!(counters(&usage), expected, "{adapter}");
         }
+    }
+
+    /// Model texts Codex's duplicate-error observation rejects: every
+    /// `char::is_control` character, at the edges of both control ranges, alone
+    /// and inside otherwise ordinary text. The C1 case sits inside text because
+    /// U+0085 is also whitespace, so alone it is already blank.
+    const CONTROL_MODELS: [&str; 8] = [
+        "bad\u{1b}model",
+        "\u{0}",
+        "\u{1f}x",
+        "\u{7f}",
+        "a\u{85}b",
+        "a\tb",
+        "a\nb",
+        "model\u{7}",
+    ];
+
+    fn codex_event(record: &Value) -> AgentEvent {
+        let kind = match record["type"].as_str() {
+            Some("turn.completed") => AgentEventKind::Done,
+            Some("error" | "turn.failed") => AgentEventKind::Error,
+            _ => AgentEventKind::Output,
+        };
+        AgentEvent::new(
+            kind,
+            "synthetic",
+            json!({"message":"synthetic", "raw":record}),
+        )
+    }
+
+    /// Observe `record` as the raw CLI line and as the emitted event; both
+    /// entry points must agree.
+    fn codex_both(mut usage: RunUsage, record: &Value) -> RunUsage {
+        let mut event_usage = usage.clone();
+        usage.observe_output("codex", record);
+        event_usage.observe_event("codex", &codex_event(record));
+        assert_eq!(usage, event_usage, "{record}");
+        usage
+    }
+
+    #[test]
+    fn codex_control_model_is_malformed_on_every_record_and_both_entry_points() {
+        for kind in [
+            "thread.started",
+            "turn.started",
+            "turn.completed",
+            "turn.failed",
+            "error",
+        ] {
+            for bad in CONTROL_MODELS {
+                let record = json!({"type":kind, "model":bad, "usage":{"input_tokens":3}});
+                let context = format!("{kind} {bad:?}");
+                // Nothing known yet: malformed stays unknown, the counters survive.
+                let first = codex_both(RunUsage::default(), &record);
+                assert_eq!(first.model, None, "{context}");
+                assert_eq!(first.tokens_input, Some(3), "{context}");
+                // The requested model and a valid reported one are never overwritten.
+                let requested = codex_both(RunUsage::new(Some("requested"), None), &record);
+                assert_eq!(requested.model.as_deref(), Some("requested"), "{context}");
+                let valid = json!({"type":kind, "model":"reported/model"});
+                let kept = codex_both(codex_both(RunUsage::default(), &valid), &record);
+                assert_eq!(kept.model.as_deref(), Some("reported/model"), "{context}");
+                assert_eq!(kept.tokens_input, Some(3), "{context}");
+            }
+        }
+    }
+
+    #[test]
+    fn codex_wrapper_model_fallback_cannot_bring_a_control_model_back() {
+        // A malformed model is unknown, so the wrapper-level fallback runs for it
+        // exactly as for a blank one. It must apply the same validation.
+        for bad in CONTROL_MODELS {
+            let record = json!({"type":"error", "model":bad});
+            assert_eq!(observed("codex", record).model, None, "{bad:?}");
+        }
+        // Only Codex rejects the text: the fallback elsewhere takes it byte for byte.
+        let usage = observed(
+            "pi",
+            json!({"type":"agent_end", "model":"outer\u{1b}", "messages":[
+                {"role":"assistant", "model":"  "}
+            ]}),
+        );
+        assert_eq!(usage.model.as_deref(), Some("outer\u{1b}"));
+    }
+
+    #[test]
+    fn codex_valid_opaque_models_stay_byte_exact_and_blank_and_oversized_stay_unknown() {
+        let exact = "x".repeat(64 * 1024);
+        for model in [
+            "  padded/model  ",
+            "ünï/model#α",
+            "non\u{a0}break",
+            "line\u{2028}separator",
+            "a b",
+            exact.as_str(),
+        ] {
+            let record = json!({"type":"turn.failed", "model":model});
+            let usage = codex_both(RunUsage::new(Some("requested"), None), &record);
+            assert_eq!(usage.model.as_deref(), Some(model), "{model:?}");
+        }
+        let oversized = "x".repeat(64 * 1024 + 1);
+        let oversized_control = format!("{}\u{1b}", "x".repeat(64 * 1024));
+        for model in ["", "  \n", oversized.as_str(), oversized_control.as_str()] {
+            let record = json!({"type":"error", "model":model});
+            let usage = codex_both(RunUsage::new(Some("requested"), None), &record);
+            assert_eq!(usage.model.as_deref(), Some("requested"));
+        }
+    }
+
+    #[test]
+    fn other_adapters_keep_a_control_model_byte_for_byte() {
+        let bad = "model\u{1b}\tx";
+        for (adapter, record) in [
+            ("claude", json!({"type":"result", "model":bad})),
+            ("cursor", json!({"type":"result", "model":bad})),
+            ("grok", json!({"type":"end", "model":bad})),
+            (
+                "opencode",
+                json!({"type":"step_finish", "part":{"model":bad}}),
+            ),
+            (
+                "pi",
+                json!({"type":"message_end", "message":{"role":"assistant", "model":bad}}),
+            ),
+        ] {
+            assert_eq!(
+                observed(adapter, record).model.as_deref(),
+                Some(bad),
+                "{adapter}"
+            );
+        }
+        let event = AgentEvent::new(AgentEventKind::Done, "synthetic", json!({"model":bad}));
+        let mut usage = RunUsage::default();
+        usage.observe_event("opencode", &event);
+        assert_eq!(usage.model.as_deref(), Some(bad));
+    }
+
+    /// One record of a failure that repeats one message, the `raw` object the
+    /// Codex adapter emits for it (`None`: it suppresses the repeat), and the
+    /// model both folds must hold after it. The adapter emits a message's first
+    /// record verbatim and a later one reduced to the observations it supplied,
+    /// without a model it rejects.
+    type FailureStep = (Value, Option<Value>, Option<&'static str>);
+
+    fn failure(kind: &str, usage: Value, model: Option<&str>) -> Value {
+        match kind {
+            "turn.failed" => json!({"type":kind, "error":{"message":"synthetic"},
+                "usage":usage, "model":model}),
+            _ => json!({"type":kind, "message":"synthetic", "usage":usage, "model":model}),
+        }
+    }
+
+    /// The raw lines folded as `observe_output` and the emitted events folded as
+    /// `observe_event` hold the same usage after every prefix.
+    fn assert_failure_prefix_parity(requested: Option<&str>, steps: Vec<FailureStep>) {
+        let mut raw = RunUsage::new(requested, None);
+        let mut event = RunUsage::new(requested, None);
+        for (index, (record, emitted, model)) in steps.into_iter().enumerate() {
+            raw.observe_output("codex", &record);
+            if let Some(emitted) = emitted {
+                event.observe_event("codex", &codex_event(&emitted));
+            }
+            assert_eq!(raw, event, "prefix {index}: {record}");
+            assert_eq!(raw.model.as_deref(), model, "prefix {index}: {record}");
+        }
+    }
+
+    // The adapter admits a message's first `turn.failed` with legacy tokens even
+    // when no counter changed, so each case opens with one and repeats with `error`.
+    #[test]
+    fn codex_failure_prefixes_agree_after_an_invalid_first_model() {
+        let bad = "bad\u{1b}model";
+        let first = failure("turn.failed", json!({"input_tokens":1}), Some(bad));
+        assert_failure_prefix_parity(
+            Some("requested"),
+            vec![
+                (first.clone(), Some(first), Some("requested")),
+                (
+                    failure("error", json!({"input_tokens":1}), Some("bad\u{7f}")),
+                    None,
+                    Some("requested"),
+                ),
+                (
+                    failure("error", json!({"input_tokens":2}), Some("a\tb")),
+                    Some(json!({"type":"error", "usage":{"input_tokens":2}})),
+                    Some("requested"),
+                ),
+                (
+                    failure(
+                        "turn.failed",
+                        json!({"input_tokens":2}),
+                        Some("recovered/model"),
+                    ),
+                    Some(json!({"type":"turn.failed", "usage":{"input_tokens":2},
+                        "model":"recovered/model"})),
+                    Some("recovered/model"),
+                ),
+                (
+                    failure("error", json!({"input_tokens":2}), Some("recovered/model")),
+                    None,
+                    Some("recovered/model"),
+                ),
+            ],
+        );
+        // Without a requested model the first invalid report leaves it unknown.
+        let first = failure("error", json!({}), Some("bad\u{85}"));
+        assert_failure_prefix_parity(
+            None,
+            vec![
+                (first.clone(), Some(first), None),
+                (
+                    failure("error", json!({}), Some("first/model")),
+                    Some(json!({"type":"error", "model":"first/model"})),
+                    Some("first/model"),
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn codex_failure_prefixes_agree_after_a_valid_then_an_invalid_model() {
+        let first = failure(
+            "turn.failed",
+            json!({"input_tokens":1, "output_tokens":2}),
+            Some("reported/model"),
+        );
+        assert_failure_prefix_parity(
+            None,
+            vec![
+                (first.clone(), Some(first), Some("reported/model")),
+                // Invalid model, nothing else changed: the adapter suppresses it, so
+                // the raw fold must not take the model either.
+                (
+                    failure(
+                        "error",
+                        json!({"input_tokens":1, "output_tokens":2}),
+                        Some("bad\u{1b}model"),
+                    ),
+                    None,
+                    Some("reported/model"),
+                ),
+                // Invalid model with a changed counter: the correction carries only
+                // what the record validly supplied, so both folds keep the known model.
+                (
+                    failure("turn.failed", json!({"input_tokens":3}), Some("bad\u{7f}")),
+                    Some(json!({"type":"turn.failed", "usage":{"input_tokens":3}})),
+                    Some("reported/model"),
+                ),
+                (
+                    failure("error", json!({"input_tokens":3}), Some("next/model")),
+                    Some(json!({"type":"error", "usage":{"input_tokens":3}, "model":"next/model"})),
+                    Some("next/model"),
+                ),
+                (
+                    failure("turn.failed", json!({"input_tokens":3}), Some("a\nb")),
+                    None,
+                    Some("next/model"),
+                ),
+            ],
+        );
     }
 }
