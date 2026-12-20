@@ -518,6 +518,95 @@ impl Adapter for ClaudeAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::adapters::util::system_clock;
+    use orch_core::RunUsage;
+    use serde_json::json;
+
+    #[test]
+    fn failed_result_usage_supersedes_partial_assistant_usage() {
+        let clock = system_clock();
+        let first = json!({
+            "type": "assistant",
+            "message": {
+                "id": "msg_synthetic",
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Partial output"}],
+                "model": "synthetic/assistant",
+                "usage": {
+                    "input_tokens": 13, "output_tokens": 3,
+                    "cache_read_input_tokens": 8, "cache_creation_input_tokens": 2
+                }
+            }
+        });
+        let mut later = first.clone();
+        later["message"]["usage"] = json!({
+            "input_tokens": 19, "output_tokens": 7,
+            "cache_read_input_tokens": 11, "cache_creation_input_tokens": 4
+        });
+
+        let mut interrupted = RunUsage::new(Some("synthetic/requested"), None);
+        for (record, [input, output, cache_read, cache_write]) in [
+            (&first, [13, 3, 8, 2]),
+            (&later, [19, 7, 11, 4]),
+            (&later, [19, 7, 11, 4]),
+        ] {
+            let (event, error) =
+                parse_claude_line(&record.to_string(), clock.as_ref()).expect("assistant event");
+            assert_eq!(event.kind, AgentEventKind::Output);
+            assert!(error.is_none());
+            interrupted.observe_event("claude", &event);
+            assert_eq!(
+                interrupted,
+                RunUsage {
+                    tokens_input: Some(input),
+                    tokens_output: Some(output),
+                    tokens_cache_read: Some(cache_read),
+                    tokens_cache_write: Some(cache_write),
+                    model: Some("synthetic/assistant".into()),
+                    ..RunUsage::default()
+                }
+            );
+        }
+
+        let result = json!({
+            "type": "result",
+            "is_error": true,
+            "subtype": "error_during_execution",
+            "errors": ["429 Too Many Requests"],
+            "model": "synthetic/terminal",
+            "usage": {
+                "input_tokens": 31, "output_tokens": 17,
+                "cache_read_input_tokens": 23, "cache_creation_input_tokens": 0
+            },
+            "stats": {"usage": {
+                "input_tokens": 97, "output_tokens": 59,
+                "cache_read_input_tokens": 53, "cache_creation_input_tokens": 47
+            }}
+        });
+        let (event, error) =
+            parse_claude_line(&result.to_string(), clock.as_ref()).expect("failed result event");
+        assert_eq!(event.kind, AgentEventKind::Done);
+        assert_eq!(event.error_kind, Some(AdapterErrorKind::RateLimit));
+        assert_eq!(
+            error.expect("failed result error").kind,
+            AdapterErrorKind::RateLimit
+        );
+
+        let mut failed = interrupted.clone();
+        failed.observe_event("claude", &event);
+        assert_eq!(
+            failed,
+            RunUsage {
+                tokens_input: Some(31),
+                tokens_output: Some(17),
+                tokens_cache_read: Some(23),
+                tokens_cache_write: Some(0),
+                model: Some("synthetic/terminal".into()),
+                ..RunUsage::default()
+            }
+        );
+        assert_eq!(event.data, result);
+    }
 
     #[test]
     fn default_prompt_directory_and_once_sweep_preserve_production_behavior() {
