@@ -248,11 +248,16 @@ async fn the_moved_row_is_read_once_at_its_new_position_between_its_new_ties() {
 async fn a_paged_continuation_has_no_omission_or_duplicate_at_any_page_size() {
     let (_root, storage, cursor) = moved_then_reopened().await;
     for limit in 1..=expected_rest().len() + 1 {
-        let rows: Vec<Retry> = walk(&storage, &cursor, limit)
-            .await
-            .into_iter()
-            .flat_map(|p| p.rows)
-            .collect();
+        let pages = walk(&storage, &cursor, limit).await;
+        for (index, page) in pages.iter().enumerate() {
+            assert!(
+                page.rows.len() <= limit,
+                "page {} returned {} rows for limit {limit}",
+                index + 1,
+                page.rows.len()
+            );
+        }
+        let rows: Vec<Retry> = pages.into_iter().flat_map(|p| p.rows).collect();
         assert_eq!(rows, expected_rest(), "limit {limit}");
     }
 }
