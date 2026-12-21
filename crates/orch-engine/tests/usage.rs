@@ -1010,3 +1010,355 @@ async fn a_start_just_before_the_tick_does_not_keep_a_silent_run_from_stalling()
 async fn a_model_only_start_just_before_the_tick_does_not_keep_a_silent_run_from_stalling() {
     assert_eq!(stalls_found_after(&[START_MODEL]).await, 1);
 }
+
+// Cancellation after a silent start. The real Codex adapter, the real
+// collector and the orchestrator's own `cancel_task` run over a scripted child.
+// The parser's clock is the parse barrier: the adapter reads it once for each
+// JSON line it parses, so the count says exactly which lines were parsed and
+// when, with no sleep and no guess.
+
+/// What one cancelled run left behind.
+struct Cancelled {
+    rig: Rig,
+    recorder: Arc<Recorder>,
+    /// JSON lines the adapter parsed over the whole run.
+    parsed: usize,
+    settled: Settled,
+}
+
+/// A Codex run that is cancelled after `before` was written and parsed, with
+/// `after` (a report that would replace the counts if anything parsed it)
+/// written only once the cancellation is complete.
+///
+/// `exit_first` is a code the child exits with before the cancellation. The
+/// shared scripted manager exits 0 when the canceller kills the child, and the
+/// first exit wins, so this is the way to reach a nonzero exit; the adapter
+/// weighs the exit against the token when the stream ends, whichever came first.
+async fn cancel_after(before: &[&str], exit_first: Option<i32>, after: &str) -> Cancelled {
+    let clock = Arc::new(ParserClock {
+        now_ms: AtomicI64::new(FIXED_NOW_MS),
+        reads: AtomicUsize::new(0),
+    });
+    let processes = ScriptedProcessManager::new(4731);
+    let adapter = CodexAdapter::new(Arc::clone(&processes) as Arc<dyn ProcessManager>)
+        .with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
+    let rig = Rig::new(
+        // Two attempts, so a failure that leaked out of the cancellation
+        // would show as a retry instead of ending the task.
+        vec![Task {
+            max_attempts: 2,
+            ..task()
+        }],
+        vec![agent("codex", None)],
+        Arc::new(adapter),
+        Arc::clone(&processes),
+    );
+    let recorder = Arc::new(Recorder::default());
+    rig.orchestrator.set_run_usage_observer(recorder.clone());
+    rig.orchestrator.daemon_tick(true).await.unwrap();
+    assert_eq!(clock.reads.load(Ordering::SeqCst), 0, "nothing parsed yet");
+
+    for line in before {
+        rig.processes.write_line(line).await;
+    }
+    rig.wait_for("every line before the cancellation is parsed", |_| {
+        clock.reads.load(Ordering::SeqCst) >= before.len()
+    })
+    .await;
+    assert_eq!(
+        clock.reads.load(Ordering::SeqCst),
+        before.len(),
+        "the parser reads its clock once per JSON line"
+    );
+
+    if let Some(code) = exit_first {
+        rig.processes.exit(code);
+    }
+    rig.orchestrator.cancel_task("tsk_usage").await.unwrap();
+    // The child is dead, so its stderr is closed. Its stdout still holds the
+    // line it wrote before dying: the token is cancelled and that is the next
+    // line the adapter reads, the one it must not parse.
+    rig.processes.close_stderr();
+    rig.processes.write_line(after).await;
+    rig.processes.close_stdout();
+    rig.wait_for("the collector publishes its usage", |_| {
+        !recorder
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_empty()
+    })
+    .await;
+
+    let (run_id, usage) = recorder.only();
+    let mut task_and_run = serde_json::json!({
+        "task": rig.tasks.peek("tsk_usage"),
+        "run": rig.runs.peek(&run_id),
+    });
+    without_clock_fields(&mut task_and_run);
+    task_and_run["run"]["id"] = serde_json::Value::Null;
+    let settled = Settled {
+        task_and_run,
+        stored: rig
+            .runs
+            .peek_events(&run_id)
+            .into_iter()
+            .map(|event| (event.event_type, event.data))
+            .collect(),
+        diagnostics_published: rig
+            .events()
+            .iter()
+            .filter(|event| matches!(event, OrchestratorEvent::AgentError { .. }))
+            .count(),
+        usage,
+        retry_text: retry_text_of(&rig).await,
+    };
+    Cancelled {
+        parsed: clock.reads.load(Ordering::SeqCst),
+        rig,
+        recorder,
+        settled,
+    }
+}
+
+#[tokio::test]
+async fn a_cancel_after_a_silent_start_publishes_the_counts_of_that_start() {
+    let run = cancel_after(&[START_8], None, FAILURE_3).await;
+    assert_eq!(
+        counters(&run.settled.usage),
+        [Some(8), Some(4), None, None, None],
+        "the start was consumed before the cancellation, the report after it was not"
+    );
+}
+
+#[tokio::test]
+async fn a_cancel_after_a_silent_start_publishes_the_counts_of_that_start_when_the_child_exits_nonzero()
+ {
+    let run = cancel_after(&[START_8], Some(1), FAILURE_3).await;
+    assert_eq!(
+        counters(&run.settled.usage),
+        [Some(8), Some(4), None, None, None]
+    );
+}
+
+#[tokio::test]
+async fn a_cancel_after_two_silent_starts_publishes_their_coalesced_prefix() {
+    let run = cancel_after(&[START_MODEL, START_8], Some(1), FAILURE_3).await;
+    assert_eq!(
+        (counters(&run.settled.usage), run.settled.usage.model),
+        (
+            [Some(8), Some(4), None, None, None],
+            Some("synthetic-start-model".to_owned())
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_report_written_after_the_cancellation_is_never_parsed() {
+    let run = cancel_after(&[START_8], Some(1), FAILURE_3).await;
+    assert_eq!(run.parsed, 1, "only the start was parsed");
+}
+
+#[tokio::test]
+async fn a_report_written_after_the_cancellation_stores_and_publishes_no_diagnostic() {
+    let run = cancel_after(&[START_8], Some(1), FAILURE_3).await;
+    assert_eq!(
+        (run.settled.stored.len(), run.settled.diagnostics_published),
+        (0, 0)
+    );
+}
+
+#[tokio::test]
+async fn a_cancelled_run_ends_cancelled_without_an_error_when_the_child_exits_nonzero() {
+    let run = cancel_after(&[START_8], Some(1), FAILURE_3).await;
+    let stored = run.rig.runs.snapshot();
+    assert_eq!(
+        (
+            run.rig.task("tsk_usage").status,
+            stored.len(),
+            stored[0].status,
+            stored[0].error.clone(),
+            run.rig.agent("agt_usage").last_error,
+        ),
+        (TaskStatus::Cancelled, 1, RunStatus::Cancelled, None, None)
+    );
+}
+
+#[tokio::test]
+async fn a_cancelled_run_starts_no_second_attempt() {
+    let run = cancel_after(&[START_8], Some(1), FAILURE_3).await;
+    run.rig.orchestrator.daemon_tick(true).await.unwrap();
+    assert_eq!(
+        (
+            run.rig.processes.spawns().len(),
+            run.rig.task("tsk_usage").status
+        ),
+        (1, TaskStatus::Cancelled)
+    );
+}
+
+#[tokio::test]
+async fn the_cancelled_outcome_is_the_same_with_and_without_the_start() {
+    for exit_first in [None, Some(1)] {
+        let with = cancel_after(&[START_8], exit_first, FAILURE_3).await;
+        let without = cancel_after(&[], exit_first, FAILURE_3).await;
+        assert_eq!(
+            (
+                &with.settled.task_and_run,
+                &with.settled.stored,
+                with.settled.diagnostics_published,
+                &with.settled.retry_text,
+            ),
+            (
+                &without.settled.task_and_run,
+                &without.settled.stored,
+                without.settled.diagnostics_published,
+                &without.settled.retry_text,
+            ),
+            "exit before the cancellation: {exit_first:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_cancelled_run_without_a_start_publishes_no_counts() {
+    let run = cancel_after(&[], Some(1), FAILURE_3).await;
+    assert_eq!(
+        counters(&run.settled.usage),
+        [None; 5],
+        "the report after the cancellation is not the run's usage"
+    );
+}
+
+#[tokio::test]
+async fn a_cancelled_run_publishes_its_usage_exactly_once() {
+    let run = cancel_after(&[START_8], Some(1), FAILURE_3).await;
+    // A further tick and the settled records must not publish again.
+    run.rig.orchestrator.daemon_tick(true).await.unwrap();
+    let published = run
+        .recorder
+        .0
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .len();
+    assert_eq!(published, 1);
+}
+
+// The same cancellation one level down, at the adapter's own stream. The
+// collector treats a cancelled task's late failure as a no-op, so the
+// collector-level records above cannot tell an adapter that suppresses the
+// nonzero exit of a cancelled run from one that does not. The stream can.
+
+/// Every item the real Codex adapter yields for a run whose child wrote
+/// `before`, exited with `code`, and, when `cancelled`, was cancelled before it
+/// wrote `after`. Also returns how many lines the adapter parsed.
+async fn codex_stream_items(
+    before: &[&str],
+    code: i32,
+    cancelled: bool,
+    after: Option<&str>,
+) -> (
+    Vec<Result<orch_core::adapter::AgentEvent, orch_core::adapter::AdapterError>>,
+    usize,
+) {
+    use futures::{FutureExt, StreamExt};
+
+    let clock = Arc::new(ParserClock {
+        now_ms: AtomicI64::new(FIXED_NOW_MS),
+        reads: AtomicUsize::new(0),
+    });
+    let processes = ScriptedProcessManager::new(4761);
+    let adapter = CodexAdapter::new(Arc::clone(&processes) as Arc<dyn ProcessManager>)
+        .with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let handle = adapter
+        .execute_observing(
+            orch_core::adapter::ExecuteParams {
+                prompt: "synthetic prompt".to_owned(),
+                system_prompt: None,
+                workspace: std::env::temp_dir(),
+                env: std::collections::BTreeMap::new(),
+                inherit_env: Default::default(),
+                config: agent("codex", None).config,
+                cancel: cancel.clone(),
+            },
+            orch_core::usage::UsageFeed::new("codex"),
+        )
+        .expect("the scripted child spawns");
+    let mut events = handle.events;
+
+    for line in before {
+        processes.write_line(line).await;
+    }
+    // The adapter parses a line only as the stream is polled. Poll it, and
+    // nothing else, until the clock says every line before the exit is parsed:
+    // a silent start yields no item, so each poll stays pending.
+    let mut items = Vec::new();
+    for _ in 0..1000 {
+        if clock.reads.load(Ordering::SeqCst) >= before.len() {
+            break;
+        }
+        assert!(
+            events.next().now_or_never().is_none(),
+            "a silent start yields no item"
+        );
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        clock.reads.load(Ordering::SeqCst),
+        before.len(),
+        "the parser reads its clock once per JSON line"
+    );
+    processes.exit(code);
+    if cancelled {
+        cancel.cancel();
+    }
+    processes.close_stderr();
+    if let Some(after) = after {
+        processes.write_line(after).await;
+    }
+    processes.close_stdout();
+    while let Some(item) = events.next().await {
+        items.push(item);
+    }
+    (items, clock.reads.load(Ordering::SeqCst))
+}
+
+#[tokio::test]
+async fn a_cancelled_codex_stream_ends_without_an_item_when_the_child_exited_nonzero() {
+    let (items, _) = codex_stream_items(&[START_8], 1, true, Some(FAILURE_3)).await;
+    assert!(
+        items.is_empty(),
+        "no event and no exit error for a cancelled run: {items:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_cancelled_codex_stream_parses_nothing_after_the_cancellation() {
+    let (_, parsed) = codex_stream_items(&[START_8], 1, true, Some(FAILURE_3)).await;
+    assert_eq!(parsed, 1, "the start only");
+}
+
+#[tokio::test]
+async fn an_uncancelled_codex_stream_reports_the_nonzero_exit_after_a_silent_start() {
+    // The control for the two tests above: without the cancellation the same
+    // child ends the stream with its exit error, so their empty stream is the
+    // cancellation's doing.
+    let (items, parsed) = codex_stream_items(&[START_8], 1, false, None).await;
+    let errors: Vec<String> = items
+        .iter()
+        .filter_map(|item| item.as_ref().err().map(ToString::to_string))
+        .collect();
+    assert_eq!(
+        (items.len(), parsed, errors.first().map(String::as_str)),
+        (1, 1, Some("Codex process exited with code 1"))
+    );
+}
+
+#[tokio::test]
+async fn an_uncancelled_codex_stream_parses_the_report_written_after_the_start() {
+    // The control for the parse count: the line the cancelled run left
+    // unparsed is read when nothing cancelled the run.
+    let (_, parsed) = codex_stream_items(&[START_8], 1, false, Some(FAILURE_3)).await;
+    assert_eq!(parsed, 2);
+}

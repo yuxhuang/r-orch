@@ -804,6 +804,110 @@ async fn assert_retry_evidence_boundary(mode: PromptMode) {
     );
 }
 
+#[tokio::test]
+async fn a_silent_start_preserves_normal_retry_bytes() {
+    assert_paired_retry_bytes(PromptMode::Normal).await;
+}
+
+#[tokio::test]
+async fn a_silent_start_preserves_eco_retry_bytes() {
+    assert_paired_retry_bytes(PromptMode::Eco).await;
+}
+
+async fn assert_paired_retry_bytes(mode: PromptMode) {
+    use orch_core::test_support::FixedClock;
+    use orch_infra::template::RenderedPrompt;
+
+    const OLDEST: &str = "paired-retry-oldest-sentinel";
+    const MODEL: &str = "paired-retry-silent-model";
+
+    async fn run(mode: PromptMode, with_start: bool) -> (Vec<RunEvent>, RenderedPrompt) {
+        let mut stdout = vec![
+            json!({"type": "error", "message": "paired-retry-outside-window"}).to_string(),
+            json!({"type": "error", "message": OLDEST}).to_string(),
+        ];
+        // With the terminal diagnostic, these put the sentinel exactly at
+        // the oldest edge of the 50-event retry window. The payloads exercise
+        // Eco clipping and are distinct so reordering changes the evidence.
+        for index in 0..48 {
+            let text = format!("paired-retry-output-{index:02} {}", ".".repeat(200));
+            stdout.push(
+                json!({"type": "item.completed", "item": {"type": "agent_message", "text": text}})
+                    .to_string(),
+            );
+        }
+        if with_start {
+            stdout.push(json!({"type": "turn.started", "model": MODEL}).to_string());
+        }
+        stdout.push(
+            json!({"type": "turn.failed", "error": {"message": "paired-retry-terminal"}})
+                .to_string(),
+        );
+
+        let processes = Arc::new(
+            FakeProcessManager::new()
+                .with_stdout_lines(stdout)
+                .with_exit(ExitOutcome {
+                    code: Some(1),
+                    signal: None,
+                }),
+        );
+        let mut config = test_config();
+        config.defaults.agent.prompt_mode = mode;
+        let retry_delay = config.scheduling.retry_max_delay_ms;
+        let adapter = CodexAdapter::new(processes.clone()).with_clock(Arc::new(FixedClock::new()));
+        let h = Harness::builder()
+            .tasks([make_task()])
+            .agents([Agent {
+                adapter: "codex".into(),
+                ..make_agent()
+            }])
+            .config(config)
+            .adapter_impl(Arc::new(adapter))
+            .build();
+
+        dispatch_once(&h).await;
+        let first = h.runs.snapshot().pop().expect("first run");
+        assert_eq!(first.status, RunStatus::Failed);
+        let rows = h.runs.peek_events(&first.id);
+        assert_eq!(rows.len(), 51);
+        let latest = &rows[1..];
+        assert_eq!(latest[0].event_type, RunEventType::Error);
+        assert!(latest[0].data.as_str().unwrap().contains(OLDEST));
+
+        h.templates.calls.clear();
+        processes.set_stdout(b"{\"type\":\"turn.completed\"}\n".to_vec());
+        h.clock.advance_ms(retry_delay as i64 + 1);
+        h.tick().await.unwrap();
+        h.settle().await;
+        let context = h.templates.contexts().pop().expect("retry prompt context");
+        let retry = context.retry.as_ref().expect("selected retry evidence");
+        assert_eq!(retry.source_run_id.as_deref(), Some(first.id.as_str()));
+        assert_eq!(context.eco.is_some(), mode == PromptMode::Eco);
+        let expected_output = latest
+            .iter()
+            .map(|row| row.data.as_str().expect("stored text"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(retry.previous_output, expected_output);
+        assert!(!retry.previous_output.contains(MODEL));
+
+        let rendered = render_prompt(&LiquidTemplateEngine::new(), None, &context, None)
+            .await
+            .expect("render retry with production templates");
+        assert!(rendered.prompt.contains(OLDEST));
+        assert!(!rendered.prompt.contains(MODEL));
+        let system = rendered.system_prompt.as_deref().expect("system prompt");
+        assert!(!system.contains(MODEL));
+        (rows, rendered)
+    }
+
+    let (plain_rows, plain_prompt) = run(mode, false).await;
+    let (observed_rows, observed_prompt) = run(mode, true).await;
+    assert_eq!(observed_rows, plain_rows, "ordered stored events");
+    assert_eq!(observed_prompt, plain_prompt, "full rendered retry bytes");
+}
+
 // ── Engine invariance under equal outputs (D8.1) ─────────────────────────
 
 /// Fails each task's first attempt, then succeeds: identical outcomes in
