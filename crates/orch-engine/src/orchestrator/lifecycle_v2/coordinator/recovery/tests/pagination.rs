@@ -108,6 +108,21 @@ async fn assert_pending_unchanged(view: &dyn ReadSnapshot, pending: &[Intent]) {
     assert_eq!(tail, pending[MAX_ROWS..]);
 }
 
+fn assert_cancelled(actual: &RunRows, now: i64) {
+    let (Entity::Run(run), Entity::Task(task), Entity::Agent(agent)) = (
+        &actual.run.entity,
+        &actual.task.entity,
+        &actual.agent.entity,
+    ) else {
+        unreachable!()
+    };
+    assert_eq!(run.status, RunStatus::Cancelled);
+    assert_eq!(run.finished_at, Some(iso_from_epoch_ms(now)));
+    assert_eq!(task.status, TaskStatus::Cancelled);
+    assert_eq!(agent.status, AgentStatus::Idle);
+    assert_eq!(actual.lease, None);
+}
+
 async fn verify_repeated_startup(backend: Backend) {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("store");
@@ -179,18 +194,7 @@ async fn verify_repeated_startup(backend: Backend) {
         assert_pending_unchanged(view.as_ref(), &pending).await;
         assert_eq!(rows(view.as_ref(), "r1", "t1", "a1").await, live_before);
         let actual = rows(view.as_ref(), "r2", "t2", "a2").await;
-        let (Entity::Run(run), Entity::Task(task), Entity::Agent(agent)) = (
-            &actual.run.entity,
-            &actual.task.entity,
-            &actual.agent.entity,
-        ) else {
-            unreachable!()
-        };
-        assert_eq!(run.status, RunStatus::Cancelled);
-        assert_eq!(run.finished_at, Some(iso_from_epoch_ms(FIRST_STARTUP_MS)));
-        assert_eq!(task.status, TaskStatus::Cancelled);
-        assert_eq!(agent.status, AgentStatus::Idle);
-        assert_eq!(actual.lease, None);
+        assert_cancelled(&actual, FIRST_STARTUP_MS);
         if let Some(expected) = &dead_after_first_startup {
             assert_eq!(&actual, expected);
         } else {
@@ -211,4 +215,210 @@ async fn file_startup_retains_live_start_and_settles_later_page_once() {
 #[tokio::test]
 async fn sqlite_startup_retains_live_start_and_settles_later_page_once() {
     verify_repeated_startup(Backend::Sqlite).await;
+}
+
+const LIVE_START: &str = "linux:synthetic-boot:1";
+const REPEATED_STARTUP_MS: i64 = 300;
+
+#[derive(Default)]
+struct LaterPageObservation {
+    probes: Mutex<Vec<u32>>,
+}
+
+#[async_trait::async_trait]
+impl HeldProcessManager for LaterPageObservation {
+    async fn spawn_held(
+        &self,
+        _: Box<dyn SpawnReservation>,
+        _: HeldSpawn<'_>,
+    ) -> orch_core::Result<HeldChild> {
+        panic!("recovery attempted to launch a process");
+    }
+
+    fn observe(&self, pid: u32) -> orch_core::Result<Option<ProcessStart>> {
+        let mut probes = self.probes.lock().unwrap();
+        let first_later_page_probe = pid == DEAD_PID && !probes.contains(&DEAD_PID);
+        probes.push(pid);
+        match pid {
+            PID => Ok(Some(ProcessStart::from_recorded(LIVE_START).unwrap())),
+            DEAD_PID if first_later_page_probe => Err(orch_core::Error::other(OBSERVATION_FAULT)),
+            DEAD_PID => Ok(None),
+            _ => panic!("unexpected recovery observation of pid {pid}"),
+        }
+    }
+
+    async fn stop_identified(
+        &self,
+        _: &ProcessIdentity,
+        _: Duration,
+    ) -> orch_core::Result<IdentifiedStop> {
+        panic!("recovery attempted to signal a process");
+    }
+}
+
+async fn verify_retry_after_later_page_error(backend: Backend) {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("store");
+    let (initial, close) = backend.open(&path).await;
+    let caller = caller();
+    let storage = initial.storage(&caller).unwrap();
+    let (live, mut early, dead, pending) = seed_pages(storage.as_ref()).await;
+    storage
+        .transaction(caller.clone(), Lane::Entities, |unit| {
+            let row = unit.get(EntityKind::Run, "r1")?.unwrap();
+            let Entity::Run(mut run) = row.entity else {
+                unreachable!()
+            };
+            run.process_start = Some(LIVE_START.into());
+            unit.update(Entity::Run(run), row.revision)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let view = storage.read(caller.clone()).await.unwrap();
+    let first_page = view.read_pending_intents(0, MAX_ROWS).await.unwrap();
+    assert_eq!(first_page.len(), MAX_ROWS);
+    assert!(first_page.contains(&early));
+    assert!(first_page.contains(&live));
+    let tail = view
+        .read_pending_intents(first_page.last().unwrap().id, MAX_ROWS)
+        .await
+        .unwrap();
+    assert_eq!(tail.first(), Some(&dead));
+    let live_before = rows(view.as_ref(), "r1", "t1", "a1").await;
+    let dead_before = rows(view.as_ref(), "r2", "t2", "a2").await;
+    assert!(dead_before.lease.is_some());
+    drop(view);
+
+    let mut previous = initial.session.sequence;
+    let lineage = initial.session.lineage.clone();
+    let binding = RestartBinding {
+        lease: live_before.lease.clone().unwrap(),
+        session: previous,
+        evidence: ExecutionIdentity::Local {
+            boot_id: "synthetic-boot".into(),
+            pid: PID,
+            start_ticks: 1,
+        },
+    };
+    close.await;
+    drop((storage, initial));
+    let holder = real::data(&path);
+    let binding = tokio::task::spawn_blocking(move || {
+        seed_offline_binding(&holder, matches!(backend, Backend::Sqlite), &binding);
+        binding
+    })
+    .await
+    .unwrap();
+
+    let process = LaterPageObservation::default();
+    let spool = crate::container::finish_spool::open(real::data(&root.path().join("spool")))
+        .await
+        .unwrap();
+    let mut pending_after_failure = pending.clone();
+    let dead_position = pending.partition_point(|intent| intent.id < dead.id);
+    pending_after_failure.insert(dead_position, dead.clone());
+    early.done_at = Some(FIRST_STARTUP_MS);
+    let mut dead_done = dead.clone();
+    dead_done.done_at = Some(SECOND_STARTUP_MS);
+    let mut prefix_settled = None;
+    let mut later_settled = None;
+
+    for (now, expected_probes) in [
+        (FIRST_STARTUP_MS, &[PID, DEAD_PID][..]),
+        (SECOND_STARTUP_MS, &[PID, DEAD_PID, PID, DEAD_PID][..]),
+        (
+            REPEATED_STARTUP_MS,
+            &[PID, DEAD_PID, PID, DEAD_PID, PID][..],
+        ),
+    ] {
+        let (authority, close) = backend.open(&path).await;
+        assert_eq!(authority.session.previous, Some(previous));
+        assert_eq!(authority.session.lineage, lineage);
+        assert!(binding.session < authority.session.sequence);
+        previous = authority.session.sequence;
+        let storage = authority.storage(&caller).unwrap();
+        assert_eq!(
+            read_binding(storage.as_ref()).await.as_ref(),
+            Some(&binding)
+        );
+        let finish = Owner::new_runtime(
+            storage.clone(),
+            spool.clone(),
+            caller.clone(),
+            authority.session.lineage.clone(),
+        );
+        let result = PendingStarts::new(&authority, &caller, &process, &FixedClock::at(now))
+            .unwrap()
+            .recover(&finish)
+            .await;
+        let view = storage.read(caller.clone()).await.unwrap();
+        assert_eq!(rows(view.as_ref(), "r1", "t1", "a1").await, live_before);
+        assert_eq!(
+            view.read_intent(early.id).await.unwrap().as_ref(),
+            Some(&early)
+        );
+        let prefix = rows(view.as_ref(), "r3", "t3", "a3").await;
+        assert_cancelled(&prefix, FIRST_STARTUP_MS);
+        if let Some(expected) = &prefix_settled {
+            assert_eq!(&prefix, expected, "retry rewrote the settled prefix");
+        } else {
+            prefix_settled = Some(prefix);
+        }
+
+        let later = rows(view.as_ref(), "r2", "t2", "a2").await;
+        if now == FIRST_STARTUP_MS {
+            assert_eq!(
+                later, dead_before,
+                "observation failure settled the later run"
+            );
+            assert!(
+                matches!(
+                    result,
+                    Err(Error::Process(ref source)) if source.to_string() == OBSERVATION_FAULT
+                ),
+                "expected the later-page observation error, got {result:?}"
+            );
+            assert_eq!(
+                view.read_intent(dead.id).await.unwrap().as_ref(),
+                Some(&dead)
+            );
+            assert_pending_unchanged(view.as_ref(), &pending_after_failure).await;
+        } else {
+            let report = result.unwrap();
+            assert!(report.claims_allowed());
+            assert_eq!(report.pending, 0);
+            assert_eq!(
+                view.read_intent(dead.id).await.unwrap().as_ref(),
+                Some(&dead_done)
+            );
+            assert_pending_unchanged(view.as_ref(), &pending).await;
+            assert_cancelled(&later, SECOND_STARTUP_MS);
+            if let Some(expected) = &later_settled {
+                assert_eq!(&later, expected, "repeated startup rewrote the later run");
+            } else {
+                later_settled = Some(later);
+            }
+        }
+
+        assert_eq!(process.probes.lock().unwrap().as_slice(), expected_probes);
+        drop(view);
+        assert_eq!(
+            read_binding(storage.as_ref()).await.as_ref(),
+            Some(&binding)
+        );
+        finish.shutdown().await.unwrap();
+        close.await;
+    }
+}
+
+#[tokio::test]
+async fn file_startup_retries_later_page_after_observation_error() {
+    verify_retry_after_later_page_error(Backend::File).await;
+}
+
+#[tokio::test]
+async fn sqlite_startup_retries_later_page_after_observation_error() {
+    verify_retry_after_later_page_error(Backend::Sqlite).await;
 }
