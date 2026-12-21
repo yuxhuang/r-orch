@@ -9,12 +9,14 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Seek, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -138,6 +140,311 @@ impl Drop for Process {
     }
 }
 
+/// Time kept inside every foreground phase for killing and reaping its probe.
+const PROBE_REAP_RESERVE: Duration = Duration::from_millis(200);
+/// Bounded wait when a deferred probe is retired or its owner is dropped.
+const DEFERRED_REAP_GRACE: Duration = Duration::from_secs(5);
+
+type TryReap<'a> = dyn FnMut(&mut Child) -> std::io::Result<Option<ExitStatus>> + 'a;
+type SharedTryReap = dyn Fn(&mut Child) -> std::io::Result<Option<ExitStatus>> + Send + Sync;
+type Launch = dyn Fn(Box<dyn FnOnce() + Send>) -> std::io::Result<()> + Send + Sync;
+
+enum Reap {
+    Done,
+    Pending,
+    Lost,
+}
+
+/// The process-wide owner of probes that were still unreaped when their drop
+/// grace expired. A probe stays held here, sweep and reap included, until its
+/// leader is collected or its wait status is lost, for as long as the test
+/// binary lives.
+///
+/// One reaper thread serves every held probe, so a leader has a single
+/// waiter. The thread is started by `ensure_reaper` before any probe child is
+/// launched, and a request fails closed if it cannot be started. Once started
+/// it stays alive and idle on a condition variable until something is adopted,
+/// so adoption only queues the probe and can never fail to start a waiter.
+/// A panic in the wait hook is contained at the one observation (`observe`): the
+/// probe stays with this waiter, unreaped, and is polled again on the usual
+/// cadence, so a transient wait failure cannot strand a probe. A panic anywhere
+/// else ends the thread (see `ReaperExit`); collection then waits for a later
+/// request. The reaper scans its own probes without the shared lock, which is
+/// held only to queue or take over handed-over probes.
+struct Custody {
+    state: Mutex<CustodyState>,
+    wake: Condvar,
+    try_reap: Arc<SharedTryReap>,
+    launch: Arc<Launch>,
+}
+
+#[derive(Default)]
+struct CustodyState {
+    /// Probes handed over by their owners and not yet taken by the reaper.
+    incoming: Vec<Probe>,
+    reaper_running: bool,
+}
+
+static CUSTODY: LazyLock<Custody> = LazyLock::new(|| Custody {
+    state: Mutex::new(CustodyState::default()),
+    wake: Condvar::new(),
+    try_reap: Arc::new(|child| child.try_wait()),
+    launch: Arc::new(|task| {
+        thread::Builder::new()
+            .name("probe-custody".into())
+            .spawn(task)
+            .map(drop)
+    }),
+});
+
+/// Clears the running flag if the reaper thread unwinds for a reason other
+/// than the wait hook, so that the next `ensure_reaper` starts a new one. It
+/// is declared before the reaper's probes so that it runs after they have been
+/// handed back to `incoming`. Nothing restarts the thread by itself: until a
+/// later request calls `ensure_reaper`, those probes stay queued.
+struct ReaperExit(&'static Custody);
+
+impl Drop for ReaperExit {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.0.state().reaper_running = false;
+        }
+    }
+}
+
+impl Custody {
+    fn state(&self) -> MutexGuard<'_, CustodyState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Make sure the single reaper thread exists. Called before a probe child
+    /// is launched, so a refused thread start leaves nothing to collect.
+    fn ensure_reaper(&'static self) -> Result<(), &'static str> {
+        let mut state = self.state();
+        if state.reaper_running {
+            return Ok(());
+        }
+        (self.launch)(Box::new(move || self.reap_loop()))
+            .map_err(|_| "probe custody unavailable")?;
+        state.reaper_running = true;
+        Ok(())
+    }
+
+    /// One wait observation of a held leader, made by the reaper only. A panic
+    /// in the wait hook is contained here, before it changes any state: the
+    /// probe counts as not yet collected, stays with this waiter and is
+    /// observed again after the next pause. No other failure is caught.
+    fn observe(&self, child: &mut Child) -> std::io::Result<Option<ExitStatus>> {
+        panic::catch_unwind(AssertUnwindSafe(|| (self.try_reap)(child))).unwrap_or(Ok(None))
+    }
+
+    /// Queue a probe for the running reaper. This starts nothing.
+    fn adopt(&self, probe: Probe) {
+        self.state().incoming.push(probe);
+        self.wake.notify_one();
+    }
+
+    fn reap_loop(&'static self) {
+        let _exit = ReaperExit(self);
+        let mut held: Vec<Probe> = Vec::new();
+        loop {
+            {
+                let mut state = self.state();
+                while held.is_empty() && state.incoming.is_empty() {
+                    state = self
+                        .wake
+                        .wait(state)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+                held.append(&mut state.incoming);
+            }
+            held.retain_mut(|probe| {
+                let attempt = probe.reap(Instant::now(), &mut |child| self.observe(child));
+                matches!(attempt, Reap::Pending)
+            });
+            if !held.is_empty() {
+                thread::sleep(POLL);
+            }
+        }
+    }
+}
+
+/// A foreground probe and the ownership of its process group.
+///
+/// The group number is signalled only while the leader is still unreaped
+/// (running or a zombie), which keeps the number reserved. Once the leader is
+/// reaped or its status is lost, including a lost status found before the
+/// first sweep, the group is never signalled again, so a recycled group number
+/// cannot be hit. Reaping is bounded by the caller's deadline. A probe that is
+/// still unreaped then stays owned by the fixture (`Peer::deferred_probes`)
+/// and is retired later. When its owner drops it, a bounded grace reaps it, and
+/// a leader that is still unreaped then passes to `Custody`.
+struct Probe {
+    child: Option<Child>,
+    settled: bool,
+    trace: Vec<&'static str>,
+    grace: Duration,
+    custody: &'static Custody,
+}
+
+impl Probe {
+    fn with(child: Child, custody: &'static Custody, grace: Duration) -> Self {
+        Self {
+            child: Some(child),
+            settled: false,
+            trace: Vec::new(),
+            grace,
+            custody,
+        }
+    }
+
+    fn child(&mut self) -> &mut Child {
+        self.child
+            .as_mut()
+            .expect("a probe holds its child until it passes to custody")
+    }
+
+    fn pid(&self) -> u32 {
+        self.child.as_ref().map_or(0, Child::id)
+    }
+
+    /// The wait status of the leader without reaping it.
+    #[cfg(target_os = "linux")]
+    fn peek(&self) -> nix::Result<nix::sys::wait::WaitStatus> {
+        use nix::sys::wait::{Id, WaitPidFlag, waitid};
+        let pid = i32::try_from(self.pid()).map_err(|_| nix::errno::Errno::EINVAL)?;
+        let flags = WaitPidFlag::WEXITED | WaitPidFlag::WNOWAIT | WaitPidFlag::WNOHANG;
+        loop {
+            match waitid(Id::Pid(Pid::from_raw(pid)), flags) {
+                Err(nix::errno::Errno::EINTR) => {}
+                other => return other,
+            }
+        }
+    }
+
+    /// `ECHILD` means nobody can reap this leader any more (its status was
+    /// collected elsewhere), so its group number may belong to another group.
+    fn status_lost(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            matches!(self.peek(), Err(nix::errno::Errno::ECHILD))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
+    /// Give up ownership of the group: it is never signalled again.
+    fn lose(&mut self) {
+        self.settled = true;
+        self.note("lost");
+    }
+
+    /// Record a transition. A repeated event adds nothing, so the trace holds
+    /// at most `sweep` and one terminal event however long a probe is held.
+    fn note(&mut self, event: &'static str) {
+        if self.trace.last() != Some(&event) {
+            self.trace.push(event);
+        }
+    }
+
+    /// Observe the leader's exit without reaping it, so its group number stays
+    /// reserved until `reap`. `Some(true)` is a zero exit status.
+    fn exit(&mut self) -> Result<Option<bool>, &'static str> {
+        #[cfg(target_os = "linux")]
+        {
+            use nix::sys::wait::WaitStatus;
+            match self.peek() {
+                Ok(WaitStatus::StillAlive) => Ok(None),
+                Ok(WaitStatus::Exited(_, 0)) => Ok(Some(true)),
+                Ok(_) => Ok(Some(false)),
+                Err(nix::errno::Errno::ECHILD) => {
+                    self.lose();
+                    Err("probe status unavailable")
+                }
+                Err(_) => Err("probe status unavailable"),
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        match self.child().try_wait() {
+            Ok(None) => Ok(None),
+            Ok(Some(status)) => {
+                // Already reaped: its group is not swept, and never signalled.
+                self.settled = true;
+                Ok(Some(status.success()))
+            }
+            Err(_) => Err("probe status unavailable"),
+        }
+    }
+
+    /// SIGKILL the probe's group, but only while this fixture still owns its
+    /// leader. `false` means ownership was lost and nothing was signalled.
+    fn sweep(&mut self) -> bool {
+        if self.settled {
+            return true;
+        }
+        if self.status_lost() {
+            self.lose();
+            return false;
+        }
+        self.note("sweep");
+        signal_group(self.pid(), Signal::SIGKILL);
+        true
+    }
+
+    /// Sweep the group, then reap the leader until `until`.
+    fn reap(&mut self, until: Instant, try_reap: &mut TryReap<'_>) -> Reap {
+        if self.settled {
+            return Reap::Done;
+        }
+        if !self.sweep() {
+            return Reap::Lost;
+        }
+        loop {
+            match try_reap(self.child()) {
+                Ok(Some(_)) => {
+                    self.settled = true;
+                    self.note("reap");
+                    return Reap::Done;
+                }
+                Err(_) => {
+                    self.lose();
+                    return Reap::Lost;
+                }
+                Ok(None) if Instant::now() >= until => return Reap::Pending,
+                Ok(None) => pause_until(until),
+            }
+        }
+    }
+}
+
+impl Drop for Probe {
+    fn drop(&mut self) {
+        if self.settled || self.child.is_none() {
+            return;
+        }
+        let custody = self.custody;
+        let try_reap = Arc::clone(&custody.try_reap);
+        let until = Instant::now() + self.grace;
+        if matches!(
+            self.reap(until, &mut |child| try_reap(child)),
+            Reap::Pending
+        ) && let Some(child) = self.child.take()
+        {
+            // Still unreaped after the grace: custody keeps sweeping and
+            // reaping it, so no leader is left without an owner.
+            custody.adopt(Probe {
+                child: Some(child),
+                settled: false,
+                trace: std::mem::take(&mut self.trace),
+                grace: self.grace,
+                custody,
+            });
+        }
+    }
+}
+
 struct Peer {
     dir: tempfile::TempDir,
     name: String,
@@ -154,6 +461,9 @@ struct Peer {
     /// CLI seeding that used to precede `start()` needs one. `start()` stops
     /// it before the real owner (which may listen, or dispatch) takes over.
     seed: RefCell<Option<Process>>,
+    /// Foreground probes whose leader was not reaped within its phase. They
+    /// stay owned here until retired and are bounded-reaped on drop.
+    deferred_probes: RefCell<Vec<Probe>>,
     /// Short, private socket directory (`sun_path` is 104 bytes on macOS).
     sockets: tempfile::TempDir,
 }
@@ -177,6 +487,7 @@ impl Peer {
             owner: RefCell::new(None),
             owner_rust_log: RefCell::new(None),
             seed: RefCell::new(None),
+            deferred_probes: RefCell::new(Vec::new()),
             sockets: tempfile::Builder::new()
                 .prefix("otd-")
                 // 0700: the daemon refuses a group- or world-accessible socket dir.
@@ -362,7 +673,8 @@ impl Peer {
     fn start_with_path(&self, listen: Option<SocketAddr>, path: Option<&std::ffi::OsStr>) {
         assert!(self.owner.borrow().is_none(), "already running");
         self.release_seed();
-        let deadline = Instant::now() + WAIT;
+        let began = Instant::now();
+        let deadline = began + WAIT;
         loop {
             let copied = self.home.join("orch-copy");
             let executable = if copied.exists() {
@@ -390,7 +702,7 @@ impl Peer {
             // reservations have been reconciled. Startup stamps state.pid only
             // after recovery has completed; require this owner's stamp.
             wait_for(
-                "engine owner recovery or exit",
+                &format!("engine owner recovery or exit (listen {listen:?})"),
                 deadline.saturating_duration_since(Instant::now()),
                 &[self],
                 || {
@@ -421,7 +733,8 @@ impl Peer {
             });
             assert!(
                 listen.is_some() && collision && Instant::now() < deadline,
-                "owner exited before recovery\n{}",
+                "owner exited before recovery (listen {listen:?}, elapsed {:?})\n{}",
+                began.elapsed(),
                 self.diagnostics()
             );
             self.owner.borrow_mut().take();
@@ -551,15 +864,37 @@ impl Peer {
 
     fn online(&self, alias: &str, peers: &[&Peer]) {
         wait(&format!("{alias} online"), peers, || {
-            // The cached snapshot can precede the health lease. Wait for the
-            // same authoritative availability that CLI consumers observe.
-            self.json(&["remote", "status"])["remotes"]
-                .as_array()
-                .is_some_and(|remotes| {
-                    remotes
-                        .iter()
-                        .any(|remote| remote["alias"] == alias && remote["online"] == true)
-                })
+            remote_is_online(&self.json(&["remote", "status"]), alias)
+        });
+    }
+
+    fn foreground_pid(&self) -> Option<u32> {
+        let mut owner = self.owner.borrow_mut();
+        let child = &mut owner.as_mut()?.child;
+        matches!(child.try_wait(), Ok(None)).then(|| child.id())
+    }
+
+    fn foreground_owner_state(&self) -> String {
+        let mut owner = self.owner.borrow_mut();
+        let Some(process) = owner.as_mut() else {
+            return "not started".into();
+        };
+        let pid = process.child.id();
+        match process.child.try_wait() {
+            Ok(None) => format!("pid {pid} running"),
+            Ok(Some(status)) => format!("pid {pid} exited: {status}"),
+            Err(_) => format!("pid {pid} status unavailable"),
+        }
+    }
+
+    /// One non-blocking attempt to reap each probe deferred by an earlier phase.
+    /// It touches only this peer's own probes, never the custody's.
+    fn retire_deferred_probes(&self) {
+        self.deferred_probes.borrow_mut().retain_mut(|probe| {
+            matches!(
+                probe.reap(Instant::now(), &mut |child| child.try_wait()),
+                Reap::Pending
+            )
         });
     }
 
@@ -607,6 +942,7 @@ impl Peer {
     }
 
     fn diagnostics(&self) -> String {
+        let owner_state = self.foreground_owner_state();
         let owner = self.owner.borrow();
         let logs = owner
             .as_ref()
@@ -621,7 +957,7 @@ impl Peer {
             .rev()
             .collect();
         format!(
-            "{} at {}\nstate: {}\ntasks: {:?}\nlogs: {}",
+            "{} at {}\nowner: {owner_state}\nstate: {}\ntasks: {:?}\nlogs: {}",
             self.name,
             self.dir.path().display(),
             text(self.path(".orchestry/state.json")),
@@ -664,19 +1000,31 @@ impl Drop for Peer {
     }
 }
 
+// The cached snapshot can precede the health lease. Wait for the same
+// authoritative availability that CLI consumers observe.
+fn remote_is_online(report: &Value, alias: &str) -> bool {
+    report["remotes"].as_array().is_some_and(|remotes| {
+        remotes
+            .iter()
+            .any(|remote| remote["alias"] == alias && remote["online"] == true)
+    })
+}
+
 fn wait(label: &str, peers: &[&Peer], predicate: impl FnMut() -> bool) {
     wait_for(label, WAIT, peers, predicate);
 }
 
 fn wait_for(label: &str, within: Duration, peers: &[&Peer], mut predicate: impl FnMut() -> bool) {
-    let deadline = Instant::now() + within;
+    let began = Instant::now();
+    let deadline = began + within;
     loop {
         if predicate() {
             return;
         }
         assert!(
             Instant::now() < deadline,
-            "timed out waiting for {label}\n{}",
+            "timed out waiting for {label} after {:?}\n{}",
+            began.elapsed(),
             peers
                 .iter()
                 .map(|peer| peer.diagnostics())
@@ -708,6 +1056,307 @@ fn connect(controller: &Peer, worker: &Peer, alias: &str, addr: SocketAddr) {
     worker.start(Some(addr));
     controller.start(None);
     controller.online(alias, &[controller, worker]);
+}
+
+/// Registration and readiness use the real CLI and private socket, with
+/// neither the dispatch-off seed nor the shared CLI timeout on this path.
+struct ForegroundLink<'a> {
+    controller: &'a Peer,
+    worker: &'a Peer,
+    alias: &'a str,
+}
+
+impl ForegroundLink<'_> {
+    fn check_owners(&self) -> Result<(), &'static str> {
+        let controller = self.controller.foreground_pid();
+        let worker = self.worker.foreground_pid();
+        if controller.is_none() || worker.is_none() {
+            return Err("owner unavailable");
+        }
+        Ok(())
+    }
+
+    fn check(&self, deadline: Instant) -> Result<(), &'static str> {
+        self.check_owners()?;
+        if Instant::now() >= deadline {
+            return Err("phase deadline elapsed");
+        }
+        Ok(())
+    }
+
+    fn request(
+        &self,
+        args: &[&str],
+        deadline: Instant,
+        collect_json: bool,
+    ) -> Result<Value, &'static str> {
+        self.request_after_setup(args, deadline, collect_json, &mut || {})
+    }
+
+    fn request_after_setup(
+        &self,
+        args: &[&str],
+        deadline: Instant,
+        collect_json: bool,
+        after_setup: &mut dyn FnMut(),
+    ) -> Result<Value, &'static str> {
+        self.request_with(&CUSTODY, args, deadline, collect_json, after_setup)
+    }
+
+    /// `after_setup` runs once the probe is prepared and before its final
+    /// owner and deadline check, so setup time can be made to pass there.
+    /// A probe that outlives its owner passes to `custody`.
+    fn request_with(
+        &self,
+        custody: &'static Custody,
+        args: &[&str],
+        deadline: Instant,
+        collect_json: bool,
+        after_setup: &mut dyn FnMut(),
+    ) -> Result<Value, &'static str> {
+        self.controller.retire_deferred_probes();
+        self.check(deadline)?;
+        // Keep time inside the phase for killing and reaping the probe.
+        let probe_deadline = deadline
+            .checked_sub(PROBE_REAP_RESERVE)
+            .ok_or("phase deadline elapsed")?;
+        if Instant::now() >= probe_deadline {
+            return Err("phase deadline elapsed");
+        }
+        let mut capture = tempfile::tempfile().map_err(|_| "probe capture failed")?;
+        let stdout = if collect_json {
+            capture
+                .try_clone()
+                .map_err(|_| "probe capture failed")?
+                .into()
+        } else {
+            Stdio::null()
+        };
+        let mut command = self.controller.command(self.controller.executable());
+        after_setup();
+        // A waiter must exist before a child does: a refused start fails the
+        // request here, with nothing launched and nothing to collect.
+        custody.ensure_reaper()?;
+        // A probe may only start inside its own part of the phase: this check
+        // uses the deadline that keeps the cleanup reserve.
+        self.check(probe_deadline)?;
+        let mut probe = Probe::with(
+            command
+                .args(args)
+                .process_group(0)
+                .stdin(Stdio::null())
+                .stdout(stdout)
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|_| "probe spawn failed")?,
+            custody,
+            DEFERRED_REAP_GRACE,
+        );
+
+        let result = loop {
+            if let Err(reason) = self.check_owners() {
+                break Err(reason);
+            }
+            if Instant::now() >= probe_deadline {
+                break Err("probe deadline elapsed");
+            }
+            match probe.exit() {
+                Ok(Some(true)) => break Ok(()),
+                Ok(Some(false)) => break Err("probe exited unsuccessfully"),
+                Ok(None) => pause_until(probe_deadline),
+                Err(reason) => break Err(reason),
+            }
+        };
+        self.settle(probe, result, deadline, &mut |child| child.try_wait())?;
+        if collect_json {
+            self.collect_response(&mut capture, deadline)
+        } else {
+            self.check(deadline)?;
+            Ok(Value::Null)
+        }
+    }
+
+    /// Sweep the probe's group while its leader is unreaped, then reap it
+    /// within the phase. Whatever the probe produced, a leader that cannot be
+    /// reaped by `deadline` stays owned by the controller peer and fails the
+    /// phase at the deadline, so cleanup never holds the phase open.
+    fn settle(
+        &self,
+        mut probe: Probe,
+        result: Result<(), &'static str>,
+        deadline: Instant,
+        try_reap: &mut TryReap<'_>,
+    ) -> Result<(), &'static str> {
+        let reaped = probe.reap(deadline, try_reap);
+        if matches!(reaped, Reap::Pending) {
+            self.controller.deferred_probes.borrow_mut().push(probe);
+        }
+        self.check_owners()?;
+        result?;
+        match reaped {
+            Reap::Done => Ok(()),
+            Reap::Pending => Err("probe cleanup deferred"),
+            Reap::Lost => Err("probe reap failed"),
+        }
+    }
+
+    fn collect_response(
+        &self,
+        capture: &mut File,
+        deadline: Instant,
+    ) -> Result<Value, &'static str> {
+        self.check(deadline)?;
+        capture.rewind().map_err(|_| "probe capture failed")?;
+        let report = phase_json(capture);
+        self.check(deadline)?;
+        report.ok_or("malformed probe response")
+    }
+
+    fn register(&self, addr: SocketAddr, deadline: Instant) -> Result<(), &'static str> {
+        self.request(
+            &["remote", "add", self.alias, &addr.to_string()],
+            deadline,
+            false,
+        )?;
+        Ok(())
+    }
+
+    fn wait_online(&self, deadline: Instant) -> Result<(), &'static str> {
+        loop {
+            let report = self.request(&["remote", "status", "--json"], deadline, true)?;
+            let remotes = report["remotes"]
+                .as_array()
+                .ok_or("malformed probe response")?;
+            let mut online = false;
+            for remote in remotes {
+                let alias = remote["alias"].as_str().ok_or("malformed probe response")?;
+                let is_online = remote["online"]
+                    .as_bool()
+                    .ok_or("malformed probe response")?;
+                online |= alias == self.alias && is_online;
+            }
+            self.check(deadline)?;
+            if online {
+                return Ok(());
+            }
+            pause_until(deadline);
+        }
+    }
+
+    fn online_during(&self, phase: &str) {
+        let began = Instant::now();
+        if let Err(reason) = self.wait_online(began + WAIT) {
+            self.fail(phase, began, reason);
+        }
+    }
+
+    fn fail(&self, phase: &str, began: Instant, reason: &str) -> ! {
+        let link = read_phase_json(
+            self.controller
+                .path(&format!(".orchestry/remotes/{}.json", self.alias)),
+        );
+        let listener = self.listener_record();
+        let link_state = match link["link_state"].as_str() {
+            Some("connecting") => "connecting",
+            Some("online") => "online",
+            Some("backoff") => "backoff",
+            Some("busy") => "busy",
+            _ => "unknown",
+        };
+        let retry_ms = link["next_retry_at"]
+            .as_str()
+            .and_then(orch_core::clock::epoch_ms_from_iso);
+        panic!(
+            "{phase}: {reason} after {:?}\ncontroller owner: {}\nworker owner: {}\n\
+             worker listener: pid={:?} addr={:?} session_error={}\n\
+             controller link: state={link_state} online={:?} attempts={:?} link_error={} retry_epoch_ms={retry_ms:?}\n\
+             deferred probe cleanup: {}",
+            began.elapsed(),
+            self.controller.foreground_owner_state(),
+            self.worker.foreground_owner_state(),
+            listener["pid"].as_u64(),
+            loopback_listener_addr(&listener),
+            listener["last_session_error"].is_string(),
+            link["online"].as_bool(),
+            link["attempts"].as_u64(),
+            link["last_error"].is_string(),
+            self.controller.deferred_probes.borrow().len(),
+        );
+    }
+
+    fn listener_record(&self) -> Value {
+        read_phase_json(self.worker.path(".orchestry/remotes/_listener.json"))
+    }
+
+    fn bound_address(&self, began: Instant) -> SocketAddr {
+        let deadline = began + WAIT;
+        let phase = "initial worker listener publication";
+        loop {
+            let Some(pid) = self.worker.foreground_pid() else {
+                self.fail(phase, began, "owner unavailable");
+            };
+            let listener = self.listener_record();
+            if Instant::now() >= deadline {
+                self.fail(phase, began, "phase deadline elapsed");
+            }
+            if listener["pid"] == pid
+                && let Some(addr) = loopback_listener_addr(&listener)
+                && self.worker.foreground_pid() == Some(pid)
+                && Instant::now() < deadline
+            {
+                return addr;
+            }
+            pause_until(deadline);
+        }
+    }
+}
+
+fn pause_until(deadline: Instant) {
+    thread::sleep(POLL.min(deadline.saturating_duration_since(Instant::now())));
+}
+
+fn loopback_listener_addr(listener: &Value) -> Option<SocketAddr> {
+    listener["listen_addr"]
+        .as_str()?
+        .parse::<SocketAddr>()
+        .ok()
+        .filter(|addr| addr.ip().is_loopback() && addr.port() != 0)
+}
+
+fn phase_json(file: &mut File) -> Option<Value> {
+    const MAX_BYTES: u64 = 1024 * 1024;
+    let mut bytes = Vec::new();
+    let len = file.take(MAX_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    if len as u64 > MAX_BYTES {
+        return None;
+    }
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn read_phase_json(path: PathBuf) -> Value {
+    File::open(path)
+        .ok()
+        .and_then(|mut file| phase_json(&mut file))
+        .unwrap_or(Value::Null)
+}
+
+/// Let the worker bind its own port and register the address it publishes.
+fn connect_ephemeral(controller: &Peer, worker: &Peer, alias: &str) -> SocketAddr {
+    let link = ForegroundLink {
+        controller,
+        worker,
+        alias,
+    };
+    let began = Instant::now();
+    worker.start(Some("127.0.0.1:0".parse().unwrap()));
+    let addr = link.bound_address(began);
+    controller.start(None);
+    let began = Instant::now();
+    if let Err(reason) = link.register(addr, began + WAIT) {
+        link.fail("registration", began, reason);
+    }
+    link.online_during("initial connection");
+    addr
 }
 
 fn gated_body(peer: &Peer) -> String {
@@ -763,7 +1412,7 @@ fn s01_agents_snapshot_exposes_online_agents_and_host_capabilities() {
     let worker = Peer::new("worker-one");
     let controller = Peer::new("controller");
     let agent = worker.add_agent("executor", "echo done", "shared");
-    connect(&controller, &worker, "w1", port());
+    connect_ephemeral(&controller, &worker, "w1");
     let agents = controller.json(&["agent", "list"]);
     let agent = agents
         .as_array()
@@ -803,7 +1452,7 @@ fn s02_remote_task_executes_on_worker_and_persists_proof_and_forwarded_events() 
         quote(&worker.path("captured-prompt"))
     );
     let agent = worker.add_agent("executor", &body, "shared");
-    connect(&controller, &worker, "w1", port());
+    connect_ephemeral(&controller, &worker, "w1");
     let task = controller.task(
         "remote execution",
         Some(&remote_id(&agent, "w1")),
@@ -1015,8 +1664,7 @@ fn s05_worker_outage_marks_offline_and_queued_task_dispatches_after_restart() {
     let worker = Peer::new("worker-one");
     let controller = Peer::new("controller");
     let agent = worker.add_agent("executor", "echo restarted", "shared");
-    let addr = port();
-    connect(&controller, &worker, "w1", addr);
+    let addr = connect_ephemeral(&controller, &worker, "w1");
     worker.stop(Signal::SIGKILL);
     wait_for(
         "worker offline within 20 seconds",
@@ -1044,7 +1692,12 @@ fn s05_worker_outage_marks_offline_and_queued_task_dispatches_after_restart() {
         .unwrap();
     assert_eq!(cached["remote"]["online"], false);
     worker.start(Some(addr));
-    controller.online("w1", &[&controller, &worker]);
+    ForegroundLink {
+        controller: &controller,
+        worker: &worker,
+        alias: "w1",
+    }
+    .online_during("worker restart reconnect");
     controller.wait_task(&task, "done", &[&controller, &worker]);
     assert_eq!(controller.runs(&task).len(), 1);
 }
