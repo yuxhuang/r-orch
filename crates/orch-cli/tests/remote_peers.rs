@@ -362,7 +362,8 @@ impl Peer {
     fn start_with_path(&self, listen: Option<SocketAddr>, path: Option<&std::ffi::OsStr>) {
         assert!(self.owner.borrow().is_none(), "already running");
         self.release_seed();
-        let deadline = Instant::now() + WAIT;
+        let began = Instant::now();
+        let deadline = began + WAIT;
         loop {
             let copied = self.home.join("orch-copy");
             let executable = if copied.exists() {
@@ -390,7 +391,7 @@ impl Peer {
             // reservations have been reconciled. Startup stamps state.pid only
             // after recovery has completed; require this owner's stamp.
             wait_for(
-                "engine owner recovery or exit",
+                &format!("engine owner recovery or exit (listen {listen:?})"),
                 deadline.saturating_duration_since(Instant::now()),
                 &[self],
                 || {
@@ -421,7 +422,8 @@ impl Peer {
             });
             assert!(
                 listen.is_some() && collision && Instant::now() < deadline,
-                "owner exited before recovery\n{}",
+                "owner exited before recovery (listen {listen:?}, elapsed {:?})\n{}",
+                began.elapsed(),
                 self.diagnostics()
             );
             self.owner.borrow_mut().take();
@@ -551,16 +553,45 @@ impl Peer {
 
     fn online(&self, alias: &str, peers: &[&Peer]) {
         wait(&format!("{alias} online"), peers, || {
-            // The cached snapshot can precede the health lease. Wait for the
-            // same authoritative availability that CLI consumers observe.
-            self.json(&["remote", "status"])["remotes"]
-                .as_array()
-                .is_some_and(|remotes| {
-                    remotes
-                        .iter()
-                        .any(|remote| remote["alias"] == alias && remote["online"] == true)
-                })
+            remote_is_online(&self.json(&["remote", "status"]), alias)
         });
+    }
+
+    fn require_foreground_owner(&self, phase: &str) -> u32 {
+        let pid = self
+            .owner
+            .borrow_mut()
+            .as_mut()
+            .and_then(|process| process.running().then(|| process.child.id()));
+        pid.unwrap_or_else(|| {
+            panic!(
+                "foreground owner unavailable during {phase}\n{}",
+                self.diagnostics()
+            )
+        })
+    }
+
+    fn online_during(&self, alias: &str, worker: &Peer, phase: &str) {
+        wait(
+            &format!("{alias} online during {phase}"),
+            &[self, worker],
+            || {
+                self.require_foreground_owner(phase);
+                worker.require_foreground_owner(phase);
+                // This phase requires the explicit owner. Bypass the fixture's
+                // dispatch-off seed so a dead controller cannot be replaced here.
+                let output = self.raw_cli(&["remote", "status", "--json"]);
+                assert!(
+                    output.status.success(),
+                    "remote status during {phase}: {}\n{}\n{}",
+                    String::from_utf8_lossy(&output.stderr),
+                    self.diagnostics(),
+                    worker.diagnostics()
+                );
+                let report = serde_json::from_slice(&output.stdout).expect("remote status JSON");
+                remote_is_online(&report, alias)
+            },
+        );
     }
 
     fn message(&self, id: &str) -> Value {
@@ -607,7 +638,15 @@ impl Peer {
     }
 
     fn diagnostics(&self) -> String {
-        let owner = self.owner.borrow();
+        let mut owner = self.owner.borrow_mut();
+        let owner_status = owner.as_mut().map(|process| {
+            let pid = process.child.id();
+            match process.child.try_wait() {
+                Ok(None) => format!("pid {pid} running"),
+                Ok(Some(status)) => format!("pid {pid} exited: {status}"),
+                Err(error) => format!("pid {pid} status unavailable: {error}"),
+            }
+        });
         let logs = owner
             .as_ref()
             .map(|owner| format!("{}\n{}", text(&owner.stdout), text(&owner.stderr)))
@@ -620,10 +659,31 @@ impl Peer {
             .chars()
             .rev()
             .collect();
+        let remotes = self.path(".orchestry/remotes");
+        let mut links = Vec::new();
+        if let Ok(entries) = fs::read_dir(&remotes) {
+            for entry in entries.flatten() {
+                let link = read_json(entry.path());
+                if let Some(alias) = link["alias"].as_str() {
+                    links.push(format!(
+                        "{alias}: state={} online={} attempts={} last_error={} next_retry_at={}",
+                        link["link_state"],
+                        link["online"],
+                        link["attempts"],
+                        link["last_error"],
+                        link["next_retry_at"]
+                    ));
+                }
+            }
+        }
+        links.sort();
         format!(
-            "{} at {}\nstate: {}\ntasks: {:?}\nlogs: {}",
+            "{} at {}\nowner: {}\nlistener: {}\nlinks: {:?}\nstate: {}\ntasks: {:?}\nlogs: {}",
             self.name,
             self.dir.path().display(),
+            owner_status.as_deref().unwrap_or("not started"),
+            read_json(remotes.join("_listener.json")),
+            links,
             text(self.path(".orchestry/state.json")),
             self.tasks(),
             tail
@@ -664,19 +724,31 @@ impl Drop for Peer {
     }
 }
 
+// The cached snapshot can precede the health lease. Wait for the same
+// authoritative availability that CLI consumers observe.
+fn remote_is_online(report: &Value, alias: &str) -> bool {
+    report["remotes"].as_array().is_some_and(|remotes| {
+        remotes
+            .iter()
+            .any(|remote| remote["alias"] == alias && remote["online"] == true)
+    })
+}
+
 fn wait(label: &str, peers: &[&Peer], predicate: impl FnMut() -> bool) {
     wait_for(label, WAIT, peers, predicate);
 }
 
 fn wait_for(label: &str, within: Duration, peers: &[&Peer], mut predicate: impl FnMut() -> bool) {
-    let deadline = Instant::now() + within;
+    let began = Instant::now();
+    let deadline = began + within;
     loop {
         if predicate() {
             return;
         }
         assert!(
             Instant::now() < deadline,
-            "timed out waiting for {label}\n{}",
+            "timed out waiting for {label} after {:?}\n{}",
+            began.elapsed(),
             peers
                 .iter()
                 .map(|peer| peer.diagnostics())
@@ -708,6 +780,38 @@ fn connect(controller: &Peer, worker: &Peer, alias: &str, addr: SocketAddr) {
     worker.start(Some(addr));
     controller.start(None);
     controller.online(alias, &[controller, worker]);
+}
+
+/// Let the worker bind its own port and register the address it publishes.
+fn connect_ephemeral(controller: &Peer, worker: &Peer, alias: &str) -> SocketAddr {
+    for peer in [controller, worker] {
+        *peer.owner_rust_log.borrow_mut() = Some("orch_peer=debug".into());
+    }
+    let began = Instant::now();
+    worker.start(Some("127.0.0.1:0".parse().unwrap()));
+    let mut addr = None;
+    let phase = "initial worker listener publication";
+    wait_for(
+        phase,
+        WAIT.saturating_sub(began.elapsed()),
+        &[worker],
+        || {
+            let pid = worker.require_foreground_owner(phase);
+            let listener = read_json(worker.path(".orchestry/remotes/_listener.json"));
+            if listener["pid"] == pid {
+                addr = listener["listen_addr"]
+                    .as_str()
+                    .and_then(|addr| addr.parse::<SocketAddr>().ok())
+                    .filter(|addr| addr.ip().is_loopback() && addr.port() != 0);
+            }
+            addr.is_some()
+        },
+    );
+    let addr = addr.expect("current worker published a bound loopback address");
+    controller.start(None);
+    controller.ok(&["remote", "add", alias, &addr.to_string()]);
+    controller.online_during(alias, worker, "initial connection");
+    addr
 }
 
 fn gated_body(peer: &Peer) -> String {
@@ -763,7 +867,7 @@ fn s01_agents_snapshot_exposes_online_agents_and_host_capabilities() {
     let worker = Peer::new("worker-one");
     let controller = Peer::new("controller");
     let agent = worker.add_agent("executor", "echo done", "shared");
-    connect(&controller, &worker, "w1", port());
+    connect_ephemeral(&controller, &worker, "w1");
     let agents = controller.json(&["agent", "list"]);
     let agent = agents
         .as_array()
@@ -803,7 +907,7 @@ fn s02_remote_task_executes_on_worker_and_persists_proof_and_forwarded_events() 
         quote(&worker.path("captured-prompt"))
     );
     let agent = worker.add_agent("executor", &body, "shared");
-    connect(&controller, &worker, "w1", port());
+    connect_ephemeral(&controller, &worker, "w1");
     let task = controller.task(
         "remote execution",
         Some(&remote_id(&agent, "w1")),
@@ -1015,8 +1119,7 @@ fn s05_worker_outage_marks_offline_and_queued_task_dispatches_after_restart() {
     let worker = Peer::new("worker-one");
     let controller = Peer::new("controller");
     let agent = worker.add_agent("executor", "echo restarted", "shared");
-    let addr = port();
-    connect(&controller, &worker, "w1", addr);
+    let addr = connect_ephemeral(&controller, &worker, "w1");
     worker.stop(Signal::SIGKILL);
     wait_for(
         "worker offline within 20 seconds",
@@ -1044,7 +1147,7 @@ fn s05_worker_outage_marks_offline_and_queued_task_dispatches_after_restart() {
         .unwrap();
     assert_eq!(cached["remote"]["online"], false);
     worker.start(Some(addr));
-    controller.online("w1", &[&controller, &worker]);
+    controller.online_during("w1", &worker, "worker restart reconnect");
     controller.wait_task(&task, "done", &[&controller, &worker]);
     assert_eq!(controller.runs(&task).len(), 1);
 }
