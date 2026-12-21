@@ -612,6 +612,15 @@ async fn an_aborted_run_reaps_the_session() {
 
     let collected = collect(handle).await;
     collected.expect_ok();
+    // The adapter reaps from a detached task (its stream may end before that
+    // task is first polled on this current-thread runtime), so give it its
+    // turn before reading what it recorded, as the pi.rs unit tests do.
+    for _ in 0..50 {
+        if !pm.killed_with_grace().is_empty() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
     assert_eq!(pm.killed_with_grace(), [(pid, TERMINAL_GRACE)]);
 }
 

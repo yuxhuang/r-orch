@@ -2501,17 +2501,29 @@ mod sqlite {
         let racers: Vec<_> = order
             .into_iter()
             .map(|n| {
-                let (storage, me, start) = (storage.clone(), me.clone(), Arc::clone(&start));
+                let (storage, me, start) =
+                    (Arc::new(storage.clone()), me.clone(), Arc::clone(&start));
                 let (request, runs) = (frame(11 + n as u64, keys[n], &bodies[n]), runs[n].clone());
                 tokio::spawn(async move {
                     start.wait().await;
-                    execute_change(&storage, me, allow, &request, T0, creating(&runs, ids[n])).await
+                    // Either or both initial sends can lapse (#892). Retry only
+                    // Overloaded/NotExecuted, up to eight sends with the same frame,
+                    // time and cumulative callback counter. Either resend can win.
+                    // The response alone tells us neither why it happened nor how
+                    // often the callback ran, so check the counters below.
+                    answered(&request, T0, &runs, |request, now, runs| {
+                        executed(storage.clone(), me.clone(), ids[n], request, now, runs)
+                    })
+                    .await
                 })
             })
             .collect();
         let mut results = [None, None];
+        let mut sends = [0, 0];
         for (n, racer) in order.into_iter().zip(racers) {
-            results[n] = Some(racer.await.unwrap());
+            let racer = racer.await.unwrap();
+            sends[n] = racer.attempts;
+            results[n] = Some(racer.result);
         }
 
         let applied_at: Vec<usize> = (0..2)
@@ -2524,7 +2536,7 @@ mod sqlite {
             .collect();
         assert!(
             applied_at.len() == 1 && refused_at.len() == 1,
-            "exactly one applied and one conflicted unexecuted, got {results:?}"
+            "exactly one applied and one conflicted unexecuted, got {results:?} after {sends:?} sends"
         );
         let (won, lost) = (applied_at[0], refused_at[0]);
         assert_ne!(won, lost);
