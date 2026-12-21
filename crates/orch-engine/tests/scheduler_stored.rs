@@ -1203,6 +1203,67 @@ async fn refused_snapshot_tick(
     error
 }
 
+/// A page of retries that names a next page holds a row at least: the walk is
+/// told where to continue and how far, so an empty page that still names one is
+/// refused wherever it falls. The seeded retries are `c` at 5,000, `b` at 6,000
+/// and `a` at 7,000, read one to a page, so the second page holds `b` and names
+/// the page of `a`. The check on the first page alone would pass that page,
+/// continue after it and decide the tick without `b`.
+async fn an_empty_continuing_retry_page_after_a_valid_prefix_is_refused(storage: &dyn Storage) {
+    seed_reserved_agent_and_waiting_retries(storage).await;
+    let capture = Capture::default();
+    let clock = Shared::default();
+    let mut measured = MeasuredTick::new(capture.clone(), clock.clone()).with_page_limit(1);
+
+    // The control: the same walk with the second page as stored. It reads the
+    // three pages of retries, decides and records the tick.
+    let snapshot = storage.read(caller()).await.unwrap();
+    let whole = Tap::of(snapshot.as_ref());
+    let decision = measured
+        .tick_snapshot(&whole, 1_000, TickSettings::new(3))
+        .await
+        .unwrap();
+    assert_eq!(whole.reads()[3], 3, "one retry to a page, three pages");
+    assert_eq!(
+        capture.view().retries,
+        [
+            wait("tsk_wait_c", 5_000),
+            wait("tsk_wait_b", 6_000),
+            wait("tsk_wait_a", 7_000)
+        ]
+    );
+    assert_eq!(pairs(&decision), [("tsk_control", "agt_other")]);
+    assert_eq!(clock.reads(), 2);
+    let sample = measured.last().cloned().expect("the control's sample");
+
+    // The second page loses its row and keeps the cursor to the third.
+    let mut emptied = Tap::of(snapshot.as_ref());
+    emptied.reshape_retries = Some(|call, page| {
+        if call == 2 {
+            assert!(page.next.is_some(), "the second page names the third");
+            page.rows.clear();
+        }
+    });
+    let error = measured
+        .tick_snapshot(&emptied, 1_000, TickSettings::new(3))
+        .await
+        .expect_err("an empty page that names a next page must be refused");
+    assert!(
+        matches!(
+            error,
+            StoredInputError::Incomplete {
+                list: "retries",
+                defect: Defect::EmptyPage,
+            }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(emptied.reads()[3], 2, "the walk stops at the empty page");
+    assert!(!capture.decided(), "the refused tick decides nothing");
+    assert_eq!(clock.reads(), 2, "the refused tick reads no clock");
+    assert_eq!(measured.last(), Some(&sample), "the last good sample stays");
+}
+
 async fn a_failed_lease_run_or_retry_read_decides_and_records_nothing(storage: &dyn Storage) {
     seed_reserved_agent_and_waiting_retries(storage).await;
     // The retries are read in two pages of two rows each.
@@ -1236,6 +1297,65 @@ async fn a_failed_lease_run_or_retry_read_decides_and_records_nothing(storage: &
     );
     assert!(measured.last().is_none());
     assert_eq!(clock.reads(), 0);
+}
+
+/// A retry names a task once. The same task at a strictly later deadline keeps a
+/// single page in strictly rising `(deadline, task)` order, so only the check on
+/// the task alone can refuse it: a check on the `(task, deadline)` pair would
+/// pass it. The seeded retries are `c` at 5,000, `b` at 6,000 and `a` at 7,000,
+/// read in pages of two.
+async fn a_task_repeated_at_a_later_deadline_in_one_page_is_refused(storage: &dyn Storage) {
+    seed_reserved_agent_and_waiting_retries(storage).await;
+    let capture = Capture::default();
+    let clock = Shared::default();
+    let mut measured = MeasuredTick::new(capture.clone(), clock.clone()).with_page_limit(2);
+
+    // The control reads the stored pages unchanged. Each task appears once,
+    // and the tick is decided and recorded.
+    let snapshot = storage.read(caller()).await.unwrap();
+    let distinct = Tap::of(snapshot.as_ref());
+    let decision = measured
+        .tick_snapshot(&distinct, 1_000, TickSettings::new(3))
+        .await
+        .unwrap();
+    assert_eq!(distinct.reads()[3], 2, "both pages of retries are read");
+    assert_eq!(
+        capture.view().retries,
+        [
+            wait("tsk_wait_c", 5_000),
+            wait("tsk_wait_b", 6_000),
+            wait("tsk_wait_a", 7_000)
+        ]
+    );
+    assert_eq!(pairs(&decision), [("tsk_control", "agt_other")]);
+    assert_eq!(clock.reads(), 2);
+    let sample = measured.last().cloned().expect("the control's sample");
+
+    // Repeat the second row's task at the first deadline, keeping both
+    // deadlines and the tail row that supplies the cursor intact.
+    let mut repeated = Tap::of(snapshot.as_ref());
+    repeated.reshape_retries = Some(|call, page| {
+        if call == 1 {
+            page.rows[0].task = "tsk_wait_b".into();
+        }
+    });
+    let error = measured
+        .tick_snapshot(&repeated, 1_000, TickSettings::new(3))
+        .await
+        .expect_err("a task named twice in one page must be refused");
+    assert!(
+        matches!(
+            error,
+            StoredInputError::Incomplete {
+                list: "retries",
+                defect: Defect::Repeated(ref id),
+            } if id == "tsk_wait_b"
+        ),
+        "{error:?}"
+    );
+    assert!(!capture.decided(), "the refused tick decides nothing");
+    assert_eq!(clock.reads(), 2, "the refused tick reads no clock");
+    assert_eq!(measured.last(), Some(&sample), "the last good sample stays");
 }
 
 async fn an_incomplete_lease_or_retry_set_decides_and_records_nothing(storage: &dyn Storage) {
@@ -1310,6 +1430,75 @@ async fn an_incomplete_lease_or_retry_set_decides_and_records_nothing(storage: &
         incomplete(error),
         ("retries", Defect::Repeated("tsk_wait_c".into()))
     );
+}
+
+async fn equal_deadline_retries_must_be_in_task_id_order_across_pages(storage: &dyn Storage) {
+    const DEADLINE: i64 = 5_000;
+    seed(
+        storage,
+        vec![
+            retrying("tsk_wait_a"),
+            retrying("tsk_wait_b"),
+            task("tsk_control", Todo),
+        ],
+        vec![agent("agt_free")],
+    )
+    .await;
+    put_retries(
+        storage,
+        vec![retry("tsk_wait_b", DEADLINE), retry("tsk_wait_a", DEADLINE)],
+    )
+    .await;
+
+    let capture = Capture::default();
+    let clock = Shared::default();
+    let mut measured = MeasuredTick::new(capture.clone(), clock.clone()).with_page_limit(1);
+    let snapshot = storage.read(caller()).await.unwrap();
+    let ordered = Tap::of(snapshot.as_ref());
+    let decision = measured
+        .tick_snapshot(&ordered, DEADLINE - 1, TickSettings::new(1))
+        .await
+        .unwrap();
+    assert_eq!(ordered.reads()[3], 2, "one retry per page");
+    assert_eq!(
+        capture.view().retries,
+        [wait("tsk_wait_a", DEADLINE), wait("tsk_wait_b", DEADLINE)]
+    );
+    assert_eq!(pairs(&decision), [("tsk_control", "agt_free")]);
+    let sample = measured.last().cloned().expect("the ordered tick's sample");
+    assert_eq!(clock.reads(), 2);
+
+    let mut inverted = Tap::of(snapshot.as_ref());
+    // Transpose the two rows as seen by the scheduler. Keep the real cursors
+    // so the adapter still supplies both pages from the same snapshot.
+    inverted.reshape_retries = Some(|call, page| {
+        assert_eq!(page.rows.len(), 1);
+        let (original, replacement) = if call == 1 {
+            ("tsk_wait_a", "tsk_wait_b")
+        } else {
+            ("tsk_wait_b", "tsk_wait_a")
+        };
+        assert_eq!(page.rows[0], retry(original, DEADLINE));
+        page.rows[0].task = replacement.into();
+    });
+    let error = measured
+        .tick_snapshot(&inverted, DEADLINE - 1, TickSettings::new(1))
+        .await
+        .expect_err("the inverted retry tie must be refused");
+    assert!(
+        matches!(
+            error,
+            StoredInputError::Incomplete {
+                list: "retries",
+                defect: Defect::OutOfOrder(ref id),
+            } if id == "tsk_wait_a"
+        ),
+        "{error:?}"
+    );
+    assert_eq!(inverted.reads()[3], 2);
+    assert!(!capture.decided(), "the refused tick decides nothing");
+    assert_eq!(clock.reads(), 2, "the refused tick reads no clock");
+    assert_eq!(measured.last(), Some(&sample), "the last good sample stays");
 }
 
 // ── Large and unreadable retry diagnostics (F2) ─────────────────────────────
@@ -1807,13 +1996,16 @@ on_both_stores!(
     an_incomplete_walk_decides_and_records_nothing,
     the_duration_is_the_decision_alone,
     a_reserved_agent_and_a_future_retry_decide_the_tick,
+    an_empty_continuing_retry_page_after_a_valid_prefix_is_refused,
     lease_phase_and_locality_come_from_the_same_snapshot,
     a_pinned_snapshot_keeps_its_leases_and_retries_across_a_later_write,
     a_failed_lease_run_or_retry_read_decides_and_records_nothing,
     an_incomplete_lease_or_retry_set_decides_and_records_nothing,
+    equal_deadline_retries_must_be_in_task_id_order_across_pages,
     large_paginated_diagnostics_keep_exact_deadlines_and_due_decisions,
     the_default_page_reads_a_hundred_large_diagnostics_at_a_time,
     the_largest_retry_page_pages_a_thousand_and_one_rows,
+    a_task_repeated_at_a_later_deadline_in_one_page_is_refused,
 );
 
 /// Scenarios that also damage the stored objects under `root`.
