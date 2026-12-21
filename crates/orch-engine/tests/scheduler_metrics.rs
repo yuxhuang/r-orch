@@ -5,7 +5,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use orch_core::scheduler::{Request, SchedAgent, SchedTask, Scheduler, SchedulerView};
+use orch_core::scheduler::{Request, RetryWait, SchedAgent, SchedTask, Scheduler, SchedulerView};
+use orch_core::store::retries::{Retry, RetryRead};
 use orch_core::store::{
     Caller, Entity, EntityKind, Filter, Lane, PageRequest, Principal, ReadSnapshot, Record, Sort,
     Storage, StorageExt,
@@ -14,6 +15,7 @@ use orch_core::test_support::{make_agent, make_task};
 use orch_domain::TaskStatus::{self, Cancelled, Done, Failed, InProgress, Retrying, Review, Todo};
 use orch_engine::scheduler::LegacyScheduler;
 use orch_engine::scheduler::metrics::{MonotonicClock, TickRecorder};
+use orch_engine::scheduler::stored::{TickSettings, assemble_snapshot_view};
 use orch_infra::data_dir::{DataDir, Holder, LockKind};
 use orch_infra::sqlite::{SqliteStorage, StorageOptions};
 use orch_infra::storage::v2::FileStorage;
@@ -43,6 +45,12 @@ impl MonotonicClock for ScriptedClock {
                 .pop_front()
                 .expect("extra clock read"),
         )
+    }
+}
+
+impl MonotonicClock for &ScriptedClock {
+    fn now(&self) -> Duration {
+        (*self).now()
     }
 }
 
@@ -314,6 +322,172 @@ async fn membership_detects_missing_and_repeated_rows(storage: &dyn Storage) {
     assert_ne!(task_ids(&repeated), expected_ids);
 }
 
+// Retry eligibility reads the view's wall clock; the recorded duration reads
+// the monotonic one. The stored retries, and the deadlines in the view, come
+// from the adapters in pages of two.
+const RETRY_PAGE: usize = 2;
+const DEADLINE: i64 = 5_000;
+
+fn retry_rows() -> [Retry; 4] {
+    [
+        ("tsk_old_a", 1_000),
+        ("tsk_old_b", 2_000),
+        ("tsk_target", DEADLINE),
+        ("tsk_far", 9_000),
+    ]
+    .map(|(task, due_at)| Retry {
+        task: task.into(),
+        attempt: 1,
+        due_at,
+        error: "synthetic".into(),
+    })
+}
+
+async fn seed_retries(storage: &dyn Storage) {
+    storage
+        .transaction(caller(), Lane::Entities, |unit| {
+            for (id, status) in [
+                ("tsk_control", Todo),
+                ("tsk_old_a", Retrying),
+                ("tsk_old_b", Retrying),
+                ("tsk_target", Retrying),
+                ("tsk_far", Retrying),
+            ] {
+                let mut task = make_task();
+                task.id = id.into();
+                task.status = status;
+                task.attempts = u32::from(status == Retrying);
+                unit.create(Entity::Task(Box::new(task)))?;
+            }
+            for id in ["agt_1", "agt_2", "agt_3", "agt_4", "agt_5"] {
+                let mut agent = make_agent();
+                agent.id = id.into();
+                agent.name = id.into();
+                unit.create(Entity::Agent(Box::new(agent)))?;
+            }
+            for row in retry_rows() {
+                unit.put_retry(&row)?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+async fn stored_retries(storage: &dyn Storage) -> Vec<Retry> {
+    let snapshot = storage.read(caller()).await.unwrap();
+    let mut rows = Vec::new();
+    let mut after = None;
+    // Allow one read per fixture row and one final read that ends the walk.
+    let max_reads = retry_rows().len() + 1;
+    for _ in 0..max_reads {
+        let page = RetryRead::read_retries(snapshot.as_ref(), after.as_ref(), RETRY_PAGE)
+            .await
+            .unwrap();
+        let has_rows = !page.rows.is_empty();
+        rows.extend(page.rows);
+        match page.next {
+            Some(next) => {
+                assert!(has_rows, "empty retry fixture page has a continuation");
+                assert!(
+                    after.as_ref().is_none_or(|previous| {
+                        (previous.due_at, &previous.task) < (next.due_at, &next.task)
+                    }),
+                    "retry fixture continuation did not advance: {after:?} -> {next:?}"
+                );
+                after = Some(next);
+            }
+            None => return rows,
+        }
+    }
+    panic!("retry fixture pagination exceeded {max_reads} reads");
+}
+
+async fn retry_tick_view(storage: &dyn Storage, now_ms: i64) -> SchedulerView {
+    let snapshot = storage.read(caller()).await.unwrap();
+    assemble_snapshot_view(snapshot.as_ref(), RETRY_PAGE, now_ms, TickSettings::new(5))
+        .await
+        .unwrap()
+}
+
+// A retry is held back only while the tick time is earlier than its deadline.
+// One unconsumed retry is ticked at its deadline, one millisecond before it
+// after the wall clock stepped back, and at its deadline again. The expected
+// assignments are written out: dispatch follows stored task position and the
+// agents are taken in their stored order.
+async fn a_retry_deadline_decides_dispatch_across_a_wall_clock_rollback(storage: &dyn Storage) {
+    seed_retries(storage).await;
+    let before = stored_retries(storage).await;
+    assert_eq!(before, retry_rows(), "stored retries, in due order");
+    let waits: Vec<_> = retry_rows()
+        .iter()
+        .map(|row| RetryWait {
+            task_id: row.task.clone(),
+            due_at_ms: row.due_at,
+        })
+        .collect();
+
+    let at_deadline: &[(&str, &str)] = &[
+        ("tsk_control", "agt_1"),
+        ("tsk_old_a", "agt_2"),
+        ("tsk_old_b", "agt_3"),
+        ("tsk_target", "agt_4"),
+    ];
+    let one_before: &[(&str, &str)] = &[
+        ("tsk_control", "agt_1"),
+        ("tsk_old_a", "agt_2"),
+        ("tsk_old_b", "agt_3"),
+    ];
+    // The monotonic clock only moves forward: ticks of 3, 9 and 26 ms.
+    let clock = ScriptedClock(Mutex::new([100, 103, 200, 209, 300, 326].into()));
+    let mut recorder = TickRecorder::new(&clock);
+    let mut samples = Vec::new();
+    for (now_ms, expected, elapsed_ms) in [
+        (DEADLINE, at_deadline, 3),
+        (DEADLINE - 1, one_before, 9),
+        (DEADLINE, at_deadline, 26),
+    ] {
+        let view = retry_tick_view(storage, now_ms).await;
+        assert_eq!(view.now_ms, now_ms);
+        assert_eq!(view.retries, waits, "deadlines at {now_ms}");
+        let decision = recorder.decide(&LegacyScheduler, &view);
+        assert_eq!(
+            decision,
+            LegacyScheduler.decide(&view),
+            "recorded decision at {now_ms}"
+        );
+        let pairs: Vec<_> = decision
+            .assignments
+            .iter()
+            .map(|pair| (pair.task_id.as_str(), pair.agent_id.as_str()))
+            .collect();
+        assert_eq!(pairs, expected, "assignments at {now_ms}");
+        let sample = recorder.last().cloned().expect("tick was recorded");
+        assert_eq!(sample.duration, Duration::from_millis(elapsed_ms));
+        assert_eq!(
+            sample.open_tasks.iter().collect::<Vec<_>>(),
+            [(Todo, 1), (InProgress, 0), (Retrying, 4), (Review, 0)],
+            "open status rows at {now_ms}"
+        );
+        samples.push(sample);
+    }
+    assert!(
+        samples
+            .windows(2)
+            .all(|pair| pair[0].duration < pair[1].duration),
+        "one distinct, increasing elapsed time a tick: {samples:?}"
+    );
+    assert!(
+        clock.0.lock().unwrap().is_empty(),
+        "two clock reads a tick, none left"
+    );
+    assert_eq!(
+        stored_retries(storage).await,
+        before,
+        "a decision consumes no retry"
+    );
+}
+
 fn sqlite(root: &Path) -> SqliteStorage {
     let data_dir = DataDir::acquire(
         &root.join("data"),
@@ -354,4 +528,5 @@ macro_rules! on_both_stores {
 on_both_stores!(
     paged_ticks_replace_counts_and_preserve_dispatch,
     membership_detects_missing_and_repeated_rows,
+    a_retry_deadline_decides_dispatch_across_a_wall_clock_rollback,
 );
