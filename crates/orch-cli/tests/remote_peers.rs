@@ -15,7 +15,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -157,24 +157,32 @@ enum Reap {
 /// The process-wide owner of probes that were still unreaped when their drop
 /// grace expired. A probe stays held here, sweep and reap included, until its
 /// leader is collected or its wait status is lost, for as long as the test
-/// binary lives. One reaper thread serves every held probe, so a leader has a
-/// single waiter. If that thread cannot be started the probes stay held and
-/// the next adoption or request starts it again.
+/// binary lives.
+///
+/// One reaper thread serves every held probe, so a leader has a single
+/// waiter. The thread is started by `ensure_reaper` before any probe child is
+/// launched, and a request fails closed if it cannot be started. Once started
+/// it never exits while the binary lives: it sleeps until something is
+/// adopted, so adoption only queues the probe and can never fail to start a
+/// waiter. The reaper scans its own probes without the shared lock, which is
+/// held only to queue or take over handed-over probes.
 struct Custody {
     state: Mutex<CustodyState>,
+    wake: Condvar,
     try_reap: Arc<SharedTryReap>,
     launch: Arc<Launch>,
 }
 
 #[derive(Default)]
 struct CustodyState {
-    held: Vec<Probe>,
+    /// Probes handed over by their owners and not yet taken by the reaper.
+    incoming: Vec<Probe>,
     reaper_running: bool,
-    handoff_failures: usize,
 }
 
 static CUSTODY: LazyLock<Custody> = LazyLock::new(|| Custody {
     state: Mutex::new(CustodyState::default()),
+    wake: Condvar::new(),
     try_reap: Arc::new(|child| child.try_wait()),
     launch: Arc::new(|task| {
         thread::Builder::new()
@@ -185,7 +193,8 @@ static CUSTODY: LazyLock<Custody> = LazyLock::new(|| Custody {
 });
 
 /// Clears the running flag if the reaper thread unwinds, so that the next
-/// adoption starts a new one instead of leaving the probes held unattended.
+/// `ensure_reaper` starts a new one. It is declared before the reaper's probes
+/// so that it runs after they have been handed back to `incoming`.
 struct ReaperExit(&'static Custody);
 
 impl Drop for ReaperExit {
@@ -201,46 +210,46 @@ impl Custody {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn adopt(&'static self, probe: Probe) {
-        self.state().held.push(probe);
-        self.resume();
+    /// Make sure the single reaper thread exists. Called before a probe child
+    /// is launched, so a refused thread start leaves nothing to collect.
+    fn ensure_reaper(&'static self) -> Result<(), &'static str> {
+        let mut state = self.state();
+        if state.reaper_running {
+            return Ok(());
+        }
+        (self.launch)(Box::new(move || self.reap_loop()))
+            .map_err(|_| "probe custody unavailable")?;
+        state.reaper_running = true;
+        Ok(())
     }
 
-    /// Make sure one reaper runs while anything is held.
-    fn resume(&'static self) {
-        {
-            let mut state = self.state();
-            if state.held.is_empty() || state.reaper_running {
-                return;
-            }
-            state.reaper_running = true;
-        }
-        if (self.launch)(Box::new(move || self.reap_loop())).is_err() {
-            let mut state = self.state();
-            state.reaper_running = false;
-            state.handoff_failures += 1;
-            eprintln!(
-                "probe custody: reaper not started, {} probe(s) still held",
-                state.held.len()
-            );
-        }
+    /// Queue a probe for the running reaper. This starts nothing.
+    fn adopt(&self, probe: Probe) {
+        self.state().incoming.push(probe);
+        self.wake.notify_one();
     }
 
     fn reap_loop(&'static self) {
         let _exit = ReaperExit(self);
+        let mut held: Vec<Probe> = Vec::new();
         loop {
             {
                 let mut state = self.state();
-                state.held.retain_mut(|probe| {
-                    let attempt = probe.reap(Instant::now(), &mut |child| (self.try_reap)(child));
-                    matches!(attempt, Reap::Pending)
-                });
-                if state.held.is_empty() {
-                    state.reaper_running = false;
-                    return;
+                while held.is_empty() && state.incoming.is_empty() {
+                    state = self
+                        .wake
+                        .wait(state)
+                        .unwrap_or_else(PoisonError::into_inner);
                 }
+                held.append(&mut state.incoming);
             }
-            thread::sleep(POLL);
+            held.retain_mut(|probe| {
+                let attempt = probe.reap(Instant::now(), &mut |child| (self.try_reap)(child));
+                matches!(attempt, Reap::Pending)
+            });
+            if !held.is_empty() {
+                thread::sleep(POLL);
+            }
         }
     }
 }
@@ -264,10 +273,6 @@ struct Probe {
 }
 
 impl Probe {
-    fn new(child: Child) -> Self {
-        Self::with(child, &CUSTODY, DEFERRED_REAP_GRACE)
-    }
-
     fn with(child: Child, custody: &'static Custody, grace: Duration) -> Self {
         Self {
             child: Some(child),
@@ -318,7 +323,15 @@ impl Probe {
     /// Give up ownership of the group: it is never signalled again.
     fn lose(&mut self) {
         self.settled = true;
-        self.trace.push("lost");
+        self.note("lost");
+    }
+
+    /// Record a transition. A repeated event adds nothing, so the trace holds
+    /// at most `sweep` and one terminal event however long a probe is held.
+    fn note(&mut self, event: &'static str) {
+        if self.trace.last() != Some(&event) {
+            self.trace.push(event);
+        }
     }
 
     /// Observe the leader's exit without reaping it, so its group number stays
@@ -360,7 +373,7 @@ impl Probe {
             self.lose();
             return false;
         }
-        self.trace.push("sweep");
+        self.note("sweep");
         signal_group(self.pid(), Signal::SIGKILL);
         true
     }
@@ -377,7 +390,7 @@ impl Probe {
             match try_reap(self.child()) {
                 Ok(Some(_)) => {
                     self.settled = true;
-                    self.trace.push("reap");
+                    self.note("reap");
                     return Reap::Done;
                 }
                 Err(_) => {
@@ -860,19 +873,14 @@ impl Peer {
     }
 
     /// One non-blocking attempt to reap each probe deferred by an earlier phase.
+    /// It touches only this peer's own probes, never the custody's.
     fn retire_deferred_probes(&self) {
-        self.retire_deferred_probes_into(&CUSTODY);
-    }
-
-    fn retire_deferred_probes_into(&self, custody: &'static Custody) {
         self.deferred_probes.borrow_mut().retain_mut(|probe| {
             matches!(
                 probe.reap(Instant::now(), &mut |child| child.try_wait()),
                 Reap::Pending
             )
         });
-        // Also restarts a custody reaper that could not be started earlier.
-        custody.resume();
     }
 
     fn message(&self, id: &str) -> Value {
@@ -1070,10 +1078,22 @@ impl ForegroundLink<'_> {
         self.request_after_setup(args, deadline, collect_json, &mut || {})
     }
 
-    /// `after_setup` runs once the probe is prepared and before its final
-    /// owner and deadline check, so setup time can be made to pass there.
     fn request_after_setup(
         &self,
+        args: &[&str],
+        deadline: Instant,
+        collect_json: bool,
+        after_setup: &mut dyn FnMut(),
+    ) -> Result<Value, &'static str> {
+        self.request_with(&CUSTODY, args, deadline, collect_json, after_setup)
+    }
+
+    /// `after_setup` runs once the probe is prepared and before its final
+    /// owner and deadline check, so setup time can be made to pass there.
+    /// A probe that outlives its owner passes to `custody`.
+    fn request_with(
+        &self,
+        custody: &'static Custody,
         args: &[&str],
         deadline: Instant,
         collect_json: bool,
@@ -1099,10 +1119,13 @@ impl ForegroundLink<'_> {
         };
         let mut command = self.controller.command(self.controller.executable());
         after_setup();
+        // A waiter must exist before a child does: a refused start fails the
+        // request here, with nothing launched and nothing to collect.
+        custody.ensure_reaper()?;
         // A probe may only start inside its own part of the phase: this check
         // uses the deadline that keeps the cleanup reserve.
         self.check(probe_deadline)?;
-        let mut probe = Probe::new(
+        let mut probe = Probe::with(
             command
                 .args(args)
                 .process_group(0)
@@ -1111,6 +1134,8 @@ impl ForegroundLink<'_> {
                 .stderr(Stdio::null())
                 .spawn()
                 .map_err(|_| "probe spawn failed")?,
+            custody,
+            DEFERRED_REAP_GRACE,
         );
 
         let result = loop {
