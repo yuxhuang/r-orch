@@ -15,6 +15,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -144,6 +145,8 @@ const PROBE_REAP_RESERVE: Duration = Duration::from_millis(200);
 const DEFERRED_REAP_GRACE: Duration = Duration::from_secs(5);
 
 type TryReap<'a> = dyn FnMut(&mut Child) -> std::io::Result<Option<ExitStatus>> + 'a;
+type SharedTryReap = dyn Fn(&mut Child) -> std::io::Result<Option<ExitStatus>> + Send + Sync;
+type Launch = dyn Fn(Box<dyn FnOnce() + Send>) -> std::io::Result<()> + Send + Sync;
 
 enum Reap {
     Done,
@@ -151,27 +154,171 @@ enum Reap {
     Lost,
 }
 
+/// The process-wide owner of probes that were still unreaped when their drop
+/// grace expired. A probe stays held here, sweep and reap included, until its
+/// leader is collected or its wait status is lost, for as long as the test
+/// binary lives. One reaper thread serves every held probe, so a leader has a
+/// single waiter. If that thread cannot be started the probes stay held and
+/// the next adoption or request starts it again.
+struct Custody {
+    state: Mutex<CustodyState>,
+    try_reap: Arc<SharedTryReap>,
+    launch: Arc<Launch>,
+}
+
+#[derive(Default)]
+struct CustodyState {
+    held: Vec<Probe>,
+    reaper_running: bool,
+    handoff_failures: usize,
+}
+
+static CUSTODY: LazyLock<Custody> = LazyLock::new(|| Custody {
+    state: Mutex::new(CustodyState::default()),
+    try_reap: Arc::new(|child| child.try_wait()),
+    launch: Arc::new(|task| {
+        thread::Builder::new()
+            .name("probe-custody".into())
+            .spawn(task)
+            .map(drop)
+    }),
+});
+
+/// Clears the running flag if the reaper thread unwinds, so that the next
+/// adoption starts a new one instead of leaving the probes held unattended.
+struct ReaperExit(&'static Custody);
+
+impl Drop for ReaperExit {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.0.state().reaper_running = false;
+        }
+    }
+}
+
+impl Custody {
+    fn state(&self) -> MutexGuard<'_, CustodyState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn adopt(&'static self, probe: Probe) {
+        self.state().held.push(probe);
+        self.resume();
+    }
+
+    /// Make sure one reaper runs while anything is held.
+    fn resume(&'static self) {
+        {
+            let mut state = self.state();
+            if state.held.is_empty() || state.reaper_running {
+                return;
+            }
+            state.reaper_running = true;
+        }
+        if (self.launch)(Box::new(move || self.reap_loop())).is_err() {
+            let mut state = self.state();
+            state.reaper_running = false;
+            state.handoff_failures += 1;
+            eprintln!(
+                "probe custody: reaper not started, {} probe(s) still held",
+                state.held.len()
+            );
+        }
+    }
+
+    fn reap_loop(&'static self) {
+        let _exit = ReaperExit(self);
+        loop {
+            {
+                let mut state = self.state();
+                state.held.retain_mut(|probe| {
+                    let attempt = probe.reap(Instant::now(), &mut |child| (self.try_reap)(child));
+                    matches!(attempt, Reap::Pending)
+                });
+                if state.held.is_empty() {
+                    state.reaper_running = false;
+                    return;
+                }
+            }
+            thread::sleep(POLL);
+        }
+    }
+}
+
 /// A foreground probe and the ownership of its process group.
 ///
 /// The group number is signalled only while the leader is still unreaped
 /// (running or a zombie), which keeps the number reserved. Once the leader is
-/// reaped or its status is lost the group is never signalled again, so a
-/// recycled group number cannot be hit. Reaping is bounded by the caller's
-/// deadline. A probe that is still unreaped then stays owned by the fixture
-/// (`Peer::deferred_probes`) and is retired later or when its owner drops.
+/// reaped or its status is lost, including a lost status found before the
+/// first sweep, the group is never signalled again, so a recycled group number
+/// cannot be hit. Reaping is bounded by the caller's deadline. A probe that is
+/// still unreaped then stays owned by the fixture (`Peer::deferred_probes`)
+/// and is retired later. When its owner drops it, a bounded grace reaps it, and
+/// a leader that is still unreaped then passes to `Custody`.
 struct Probe {
-    child: Child,
+    child: Option<Child>,
     settled: bool,
     trace: Vec<&'static str>,
+    grace: Duration,
+    custody: &'static Custody,
 }
 
 impl Probe {
     fn new(child: Child) -> Self {
+        Self::with(child, &CUSTODY, DEFERRED_REAP_GRACE)
+    }
+
+    fn with(child: Child, custody: &'static Custody, grace: Duration) -> Self {
         Self {
-            child,
+            child: Some(child),
             settled: false,
             trace: Vec::new(),
+            grace,
+            custody,
         }
+    }
+
+    fn child(&mut self) -> &mut Child {
+        self.child
+            .as_mut()
+            .expect("a probe holds its child until it passes to custody")
+    }
+
+    fn pid(&self) -> u32 {
+        self.child.as_ref().map_or(0, Child::id)
+    }
+
+    /// The wait status of the leader without reaping it.
+    #[cfg(target_os = "linux")]
+    fn peek(&self) -> nix::Result<nix::sys::wait::WaitStatus> {
+        use nix::sys::wait::{Id, WaitPidFlag, waitid};
+        let pid = i32::try_from(self.pid()).map_err(|_| nix::errno::Errno::EINVAL)?;
+        let flags = WaitPidFlag::WEXITED | WaitPidFlag::WNOWAIT | WaitPidFlag::WNOHANG;
+        loop {
+            match waitid(Id::Pid(Pid::from_raw(pid)), flags) {
+                Err(nix::errno::Errno::EINTR) => {}
+                other => return other,
+            }
+        }
+    }
+
+    /// `ECHILD` means nobody can reap this leader any more (its status was
+    /// collected elsewhere), so its group number may belong to another group.
+    fn status_lost(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            matches!(self.peek(), Err(nix::errno::Errno::ECHILD))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
+    /// Give up ownership of the group: it is never signalled again.
+    fn lose(&mut self) {
+        self.settled = true;
+        self.trace.push("lost");
     }
 
     /// Observe the leader's exit without reaping it, so its group number stays
@@ -179,21 +326,20 @@ impl Probe {
     fn exit(&mut self) -> Result<Option<bool>, &'static str> {
         #[cfg(target_os = "linux")]
         {
-            use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid};
-            let pid = i32::try_from(self.child.id()).map_err(|_| "probe status unavailable")?;
-            let flags = WaitPidFlag::WEXITED | WaitPidFlag::WNOWAIT | WaitPidFlag::WNOHANG;
-            loop {
-                return match waitid(Id::Pid(Pid::from_raw(pid)), flags) {
-                    Err(nix::errno::Errno::EINTR) => continue,
-                    Ok(WaitStatus::StillAlive) => Ok(None),
-                    Ok(WaitStatus::Exited(_, 0)) => Ok(Some(true)),
-                    Ok(_) => Ok(Some(false)),
-                    Err(_) => Err("probe status unavailable"),
-                };
+            use nix::sys::wait::WaitStatus;
+            match self.peek() {
+                Ok(WaitStatus::StillAlive) => Ok(None),
+                Ok(WaitStatus::Exited(_, 0)) => Ok(Some(true)),
+                Ok(_) => Ok(Some(false)),
+                Err(nix::errno::Errno::ECHILD) => {
+                    self.lose();
+                    Err("probe status unavailable")
+                }
+                Err(_) => Err("probe status unavailable"),
             }
         }
         #[cfg(not(target_os = "linux"))]
-        match self.child.try_wait() {
+        match self.child().try_wait() {
             Ok(None) => Ok(None),
             Ok(Some(status)) => {
                 // Already reaped: its group is not swept, and never signalled.
@@ -204,30 +350,38 @@ impl Probe {
         }
     }
 
-    /// SIGKILL the probe's group, but only while its leader is unreaped.
-    fn sweep(&mut self) {
-        if !self.settled {
-            self.trace.push("sweep");
-            signal_group(self.child.id(), Signal::SIGKILL);
+    /// SIGKILL the probe's group, but only while this fixture still owns its
+    /// leader. `false` means ownership was lost and nothing was signalled.
+    fn sweep(&mut self) -> bool {
+        if self.settled {
+            return true;
         }
+        if self.status_lost() {
+            self.lose();
+            return false;
+        }
+        self.trace.push("sweep");
+        signal_group(self.pid(), Signal::SIGKILL);
+        true
     }
 
     /// Sweep the group, then reap the leader until `until`.
     fn reap(&mut self, until: Instant, try_reap: &mut TryReap<'_>) -> Reap {
-        self.sweep();
+        if self.settled {
+            return Reap::Done;
+        }
+        if !self.sweep() {
+            return Reap::Lost;
+        }
         loop {
-            if self.settled {
-                return Reap::Done;
-            }
-            match try_reap(&mut self.child) {
+            match try_reap(self.child()) {
                 Ok(Some(_)) => {
                     self.settled = true;
                     self.trace.push("reap");
                     return Reap::Done;
                 }
                 Err(_) => {
-                    self.settled = true;
-                    self.trace.push("lost");
+                    self.lose();
                     return Reap::Lost;
                 }
                 Ok(None) if Instant::now() >= until => return Reap::Pending,
@@ -239,9 +393,26 @@ impl Probe {
 
 impl Drop for Probe {
     fn drop(&mut self) {
-        if !self.settled {
-            let until = Instant::now() + DEFERRED_REAP_GRACE;
-            self.reap(until, &mut |child| child.try_wait());
+        if self.settled || self.child.is_none() {
+            return;
+        }
+        let custody = self.custody;
+        let try_reap = Arc::clone(&custody.try_reap);
+        let until = Instant::now() + self.grace;
+        if matches!(
+            self.reap(until, &mut |child| try_reap(child)),
+            Reap::Pending
+        ) && let Some(child) = self.child.take()
+        {
+            // Still unreaped after the grace: custody keeps sweeping and
+            // reaping it, so no leader is left without an owner.
+            custody.adopt(Probe {
+                child: Some(child),
+                settled: false,
+                trace: std::mem::take(&mut self.trace),
+                grace: self.grace,
+                custody,
+            });
         }
     }
 }
@@ -690,12 +861,18 @@ impl Peer {
 
     /// One non-blocking attempt to reap each probe deferred by an earlier phase.
     fn retire_deferred_probes(&self) {
+        self.retire_deferred_probes_into(&CUSTODY);
+    }
+
+    fn retire_deferred_probes_into(&self, custody: &'static Custody) {
         self.deferred_probes.borrow_mut().retain_mut(|probe| {
             matches!(
                 probe.reap(Instant::now(), &mut |child| child.try_wait()),
                 Reap::Pending
             )
         });
+        // Also restarts a custody reaper that could not be started earlier.
+        custody.resume();
     }
 
     fn message(&self, id: &str) -> Value {
@@ -890,6 +1067,18 @@ impl ForegroundLink<'_> {
         deadline: Instant,
         collect_json: bool,
     ) -> Result<Value, &'static str> {
+        self.request_after_setup(args, deadline, collect_json, &mut || {})
+    }
+
+    /// `after_setup` runs once the probe is prepared and before its final
+    /// owner and deadline check, so setup time can be made to pass there.
+    fn request_after_setup(
+        &self,
+        args: &[&str],
+        deadline: Instant,
+        collect_json: bool,
+        after_setup: &mut dyn FnMut(),
+    ) -> Result<Value, &'static str> {
         self.controller.retire_deferred_probes();
         self.check(deadline)?;
         // Keep time inside the phase for killing and reaping the probe.
@@ -909,7 +1098,10 @@ impl ForegroundLink<'_> {
             Stdio::null()
         };
         let mut command = self.controller.command(self.controller.executable());
-        self.check(deadline)?;
+        after_setup();
+        // A probe may only start inside its own part of the phase: this check
+        // uses the deadline that keeps the cleanup reserve.
+        self.check(probe_deadline)?;
         let mut probe = Probe::new(
             command
                 .args(args)
