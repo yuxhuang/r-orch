@@ -2865,3 +2865,1653 @@ async fn join_retry_due_boundary_and_budget_are_typed_on_both_ports() {
         }
     }
 }
+
+#[cfg(target_os = "linux")]
+mod reconciliation {
+    use super::*;
+    use crate::{
+        container::{
+            RetryDiagnosticScratch, finish_spool, held_launch::Factory,
+            restart_authority::Authority,
+        },
+        events::EventBus,
+        orchestrator::lifecycle_v2::{
+            assembly::{self, Lifecycle, TrustedNormalSource, typed::Settled},
+            coordinator,
+            outbound::{Dispatched, Outbound, RemoteReads, Request, tests as peer_fixture},
+        },
+        peer_facade::runtime::{Error as PeerError, PeerRuns, Phase},
+    };
+    use orch_core::{
+        store::{
+            CommitEvidence, Filter,
+            leases::restart::{PeerDiscovery, PeerReservationRecord, PeerReservationState},
+            request_keys::KEY_TTL_MS,
+        },
+        test_support::{
+            FakeProcessManager, FakeSkillLoader, FixedClock, SeqIdGenerator, make_agent, make_task,
+            stores::FakeConfigStore, workspace::FakeTaskWorkspaceManager,
+        },
+    };
+    use orch_domain::Agent;
+    use orch_infra::{
+        adapters::registry::AdapterRegistryFactory,
+        data_dir::{DataDir, Holder, LockKind},
+        process::{
+            gate::{SpawnDomain, SpawnWork},
+            held::LinuxHeldProcessManager,
+        },
+        sqlite::{
+            SqliteStorage, StorageOptions,
+            test_support::{self, CommitControl, CommitFault},
+        },
+        template::LiquidTemplateEngine,
+    };
+    use std::{
+        future::Future,
+        io::{self, Read, Write},
+        os::unix::{fs::PermissionsExt, process::ExitStatusExt},
+        panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
+        path::{Path, PathBuf},
+        process::{Child, Command, ExitStatus, Stdio},
+        sync::{Mutex as StdMutex, mpsc},
+        task::Poll,
+        time::Instant,
+    };
+    use tokio::runtime::Builder;
+
+    const NOW: i64 = 1_000;
+    const TASK: &str = "task";
+    const LOCAL: &str = "agent";
+    const OTHER: &str = "w-agent@other";
+    const FIRST_RUN: &str = "run_0000001";
+    const DEADLINE: Duration = Duration::from_secs(15);
+
+    async fn within<T>(step: &str, work: impl Future<Output = T>) -> T {
+        tokio::time::timeout(DEADLINE, work)
+            .await
+            .unwrap_or_else(|_| panic!("{step} timed out"))
+    }
+
+    const FIXTURE_CHILD: &str = "ORCH_T17_FIXTURE_CHILD";
+    const FIXTURE_LIMIT: Duration = Duration::from_secs(90);
+
+    const REAP_LIMIT: Duration = Duration::from_secs(5);
+    const CHILD_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+    struct FixtureChild {
+        child: Child,
+        root: tempfile::TempDir,
+        deadline: Instant,
+        status: Option<ExitStatus>,
+    }
+
+    impl FixtureChild {
+        fn spawn(name: &str, limit: Duration) -> Self {
+            let root = tempfile::Builder::new()
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir()
+                .unwrap();
+            let log = std::fs::File::create(root.path().join("output")).unwrap();
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args(["--exact", name, "--nocapture", "--test-threads=1"])
+                .env_clear()
+                .env(FIXTURE_CHILD, name)
+                .env("TMPDIR", root.path())
+                .env("HOME", root.path())
+                .env("XDG_CONFIG_HOME", root.path())
+                .env("XDG_DATA_HOME", root.path())
+                .env("XDG_CACHE_HOME", root.path())
+                .env("XDG_STATE_HOME", root.path())
+                .env("XDG_RUNTIME_DIR", root.path())
+                .env(
+                    "ORCHESTRY_GLOBAL_CONFIG_PATH",
+                    root.path().join("global.yml"),
+                )
+                .env("LANG", "C.UTF-8")
+                .env("LC_ALL", "C.UTF-8")
+                .stdin(Stdio::null())
+                .stdout(log.try_clone().unwrap())
+                .stderr(log);
+            let deadline = Instant::now() + limit;
+            // No reactor registration or other fallible operation separates a
+            // successful spawn from custody of both the child and its root.
+            Self {
+                child: command.spawn().expect("spawn exact fixture test"),
+                root,
+                deadline,
+                status: None,
+            }
+        }
+
+        fn wait(&mut self) -> std::result::Result<ExitStatus, ExitStatus> {
+            match self.wait_for_exit().expect("monitor fixture child") {
+                Some(status) => Ok(status),
+                None => Err(self
+                    .kill_and_reap()
+                    .expect("kill and reap timed-out fixture child")),
+            }
+        }
+
+        fn collect(&mut self) -> io::Result<Option<ExitStatus>> {
+            // try_wait also reaps an exited direct child. Once collected the
+            // PID must never be signalled, even if Linux has already reused it.
+            if self.status.is_none() {
+                self.status = self.child.try_wait()?;
+            }
+            Ok(self.status)
+        }
+
+        fn wait_for_exit(&mut self) -> io::Result<Option<ExitStatus>> {
+            loop {
+                match self.collect() {
+                    Ok(None) => {}
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    result => return result,
+                }
+                if !poll_before(self.deadline) {
+                    return Ok(None);
+                }
+            }
+        }
+
+        fn kill_and_reap(&mut self) -> io::Result<ExitStatus> {
+            // Keep trying collection even when a signal races natural exit.
+            // If wait fails, recheck ownership before signalling again. The
+            // deadlines assume spawn and nonblocking OS calls return, and
+            // SIGKILL can take effect. Linux can delay exit in kernel I/O.
+            let deadline = Instant::now() + REAP_LIMIT;
+            let mut signalled = false;
+            let mut last_error = None;
+            loop {
+                match self.collect() {
+                    Ok(Some(status)) => return Ok(status),
+                    Ok(None) if !signalled => match self.child.kill() {
+                        Ok(()) => signalled = true,
+                        Err(error) => last_error = Some(error),
+                    },
+                    Ok(None) => {}
+                    Err(error) => last_error = Some(error),
+                }
+                if !poll_before(deadline) {
+                    return Err(last_error.unwrap_or_else(|| {
+                        io::Error::new(io::ErrorKind::TimedOut, "fixture child did not exit")
+                    }));
+                }
+            }
+        }
+
+        fn saw(&self, stage: &str) -> bool {
+            self.root.path().join(stage).is_file()
+        }
+
+        fn output(&self) -> String {
+            String::from_utf8_lossy(&std::fs::read(self.root.path().join("output")).unwrap())
+                .into_owned()
+        }
+    }
+
+    impl Drop for FixtureChild {
+        fn drop(&mut self) {
+            if self.status.is_none()
+                && let Err(error) = self.kill_and_reap()
+            {
+                // There is no safe in-process recovery from permanent OS
+                // failure. Keep the root and report the unresolved child even
+                // during unwind, when panicking here would abort sibling tests.
+                self.root.disable_cleanup(true);
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "unresolved fixture child custody: PID {}, root {:?}: {error}",
+                    self.child.id(),
+                    self.root.path(),
+                );
+            }
+        }
+    }
+
+    fn poll_before(deadline: Instant) -> bool {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        // Pace OS polling without using time as a fixture synchronization
+        // signal. A spurious wake only causes another nonblocking collection.
+        std::thread::park_timeout(remaining.min(CHILD_POLL_INTERVAL));
+        true
+    }
+
+    fn in_fixture_runtime(root: &Path, workers: Option<usize>, body: impl Future<Output = ()>) {
+        let mut builder = match workers {
+            Some(workers) => {
+                let mut builder = Builder::new_multi_thread();
+                builder.worker_threads(workers);
+                builder
+            }
+            None => Builder::new_current_thread(),
+        };
+        let runtime = builder.enable_all().build().unwrap();
+        let result = catch_unwind(AssertUnwindSafe(|| runtime.block_on(body)));
+        mark(
+            root,
+            if result.is_ok() {
+                "dropping-runtime"
+            } else {
+                "unwinding-runtime"
+            },
+        );
+        drop(runtime);
+        if let Err(panic) = result {
+            resume_unwind(panic);
+        }
+        mark(root, "completed");
+    }
+
+    fn mark(root: &Path, stage: &str) {
+        std::fs::write(root.join(stage), []).expect("record fixture progress");
+    }
+
+    fn fixture_selector(test: &str) -> String {
+        // libtest prints module paths without the crate name.
+        let (_, module) = module_path!().split_once("::").unwrap();
+        format!("{module}::{test}")
+    }
+
+    fn fixture_child_root(name: &str) -> Option<PathBuf> {
+        std::env::var_os(FIXTURE_CHILD).map(|selected| {
+            assert_eq!(selected, name, "fixture child selected the wrong test");
+            std::env::temp_dir()
+        })
+    }
+
+    fn run_fixture(name: &str, workers: Option<usize>, body: impl Future<Output = ()>) {
+        if let Some(root) = fixture_child_root(name) {
+            mark(&root, "entered");
+            in_fixture_runtime(&root, workers, body);
+            return;
+        }
+
+        let mut fixture = FixtureChild::spawn(name, FIXTURE_LIMIT);
+        match fixture.wait() {
+            Ok(status) => assert!(
+                status.success() && fixture.saw("entered") && fixture.saw("completed"),
+                "{name} failed or did not execute through runtime drop ({status})\n{}",
+                fixture.output()
+            ),
+            Err(status) => panic!(
+                "{name} exceeded fixture lifetime deadline ({status})\n{}",
+                fixture.output()
+            ),
+        }
+    }
+
+    macro_rules! fixture_tests {
+        ($($name:ident => $body:ident, $workers:expr;)+) => {
+            $(
+                #[test]
+                fn $name() {
+                    run_fixture(&fixture_selector(stringify!($name)), $workers, $body());
+                }
+            )+
+        };
+    }
+
+    fixture_tests! {
+        local_claim_unknown_sqlite_twins_outlive_the_receipt_scope => local_unknown_twins, None;
+        preflight_drop_releases_blocking_work_after_join_timeout => preflight_drop, Some(2);
+        outbound_completed_unknown_twins_have_the_same_error_and_distinct_reservations => outbound_unknown_twins, Some(2);
+        outbound_missing_completion_releases_the_gate_before_the_retained_phase_ends => missing_completion, Some(2);
+        queued_and_late_receipts_bypass_claims_at_different_checks_on_both_routes => queued_and_late_receipts, None;
+        held_original_excludes_same_task_across_routes_and_fresh_fixture_submits => held_original, None;
+        queued_outbound_duplicate_checks_again_after_the_original_finishes_preflight => queued_outbound_duplicate, Some(2);
+        outbound_typed_preflight_refusal_has_no_claim_effect_and_preserves_fresh_admission => typed_preflight_refusal, None;
+        dropping_queued_local_job_preserves_same_task_exclusion_until_the_worker_joins => dropping_queued_local_job, None;
+    }
+
+    const CONTROL_LIMIT: Duration = Duration::from_secs(5);
+
+    // This descriptor refers to the original process even if Linux reuses its PID.
+    fn child_stat(fixture: &FixtureChild) -> std::fs::File {
+        assert!(fixture.status.is_none(), "control child already reaped");
+        let pid = fixture.child.id();
+        std::fs::File::open(format!("/proc/{pid}/stat")).expect("open control child stat")
+    }
+
+    fn proc_stat_reaped(mut stat: std::fs::File) -> io::Result<bool> {
+        const ESRCH: i32 = 3;
+        match stat.read_to_end(&mut Vec::new()) {
+            Ok(_) => Ok(false),
+            // Linux procfs reports ESRCH on this open stat descriptor after
+            // the original task has been collected. A zombie remains readable.
+            Err(error) if error.raw_os_error() == Some(ESRCH) => Ok(true),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn assert_reaped(stat: std::fs::File) {
+        assert!(
+            proc_stat_reaped(stat).expect("read control child stat"),
+            "control child still exists, possibly as a zombie"
+        );
+    }
+
+    #[test]
+    fn fixture_normal_exit_reaps_child_and_reports_unrelated_proc_read_error() {
+        let name = &fixture_selector(stringify!(
+            fixture_normal_exit_reaps_child_and_reports_unrelated_proc_read_error
+        ));
+        if let Some(root) = fixture_child_root(name) {
+            mark(&root, "entered");
+            in_fixture_runtime(&root, None, async {});
+            return;
+        }
+
+        let mut fixture = FixtureChild::spawn(name, CONTROL_LIMIT);
+        let stat = child_stat(&fixture);
+        assert!(!proc_stat_reaped(child_stat(&fixture)).unwrap());
+        let directory = std::fs::File::open(fixture.root.path()).unwrap();
+        assert_eq!(
+            proc_stat_reaped(directory).unwrap_err().kind(),
+            io::ErrorKind::IsADirectory,
+        );
+        let status = fixture.wait().expect("normal control met deadline");
+        assert!(status.success() && fixture.saw("entered") && fixture.saw("completed"));
+        assert_reaped(stat);
+    }
+
+    #[test]
+    fn fixture_setup_error_reaps_owned_child_before_removing_root() {
+        let name = &fixture_selector(stringify!(
+            fixture_setup_error_reaps_owned_child_before_removing_root
+        ));
+        if let Some(root) = fixture_child_root(name) {
+            stalled_write(&root, true);
+            return;
+        }
+
+        let mut observation = None;
+        let result = (|| -> io::Result<()> {
+            let fixture = FixtureChild::spawn(name, CONTROL_LIMIT);
+            observation = Some((child_stat(&fixture), fixture.root.path().to_owned()));
+            // Fail after successful spawn and propagate the original error
+            // through the same Drop path as other post-spawn setup failures.
+            std::fs::File::open(fixture.root.path().join("missing-monitor-input"))?;
+            Ok(())
+        })();
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::NotFound);
+        let (stat, root) = observation.expect("observed the owned child");
+        assert_reaped(stat);
+        assert!(!root.exists(), "root should be removed after collection");
+    }
+
+    #[test]
+    fn fixture_deadline_reaps_stalled_sqlite_close() {
+        let name = &fixture_selector("fixture_deadline_reaps_stalled_sqlite_close");
+        if let Some(root) = fixture_child_root(name) {
+            stalled_write(&root, true);
+            return;
+        }
+
+        let mut fixture = FixtureChild::spawn(name, CONTROL_LIMIT);
+        let stat = child_stat(&fixture);
+        let status = fixture
+            .wait()
+            .expect_err("SQLite close should exceed the fixture deadline");
+        assert!(
+            fixture.saw("writer-entered") && fixture.saw("close-pending"),
+            "{}",
+            fixture.output()
+        );
+        assert!(!fixture.saw("completed"));
+        assert_eq!(status.signal(), Some(9), "expected SIGKILL");
+        assert_reaped(stat);
+    }
+
+    #[test]
+    fn fixture_unwind_reaps_preclose_blocking_receipt() {
+        let name = &fixture_selector("fixture_unwind_reaps_preclose_blocking_receipt");
+        if let Some(root) = fixture_child_root(name) {
+            stalled_write(&root, false);
+            return;
+        }
+
+        struct ParentUnwind;
+        let fixture = FixtureChild::spawn(name, CONTROL_LIMIT);
+        let stat = child_stat(&fixture);
+        let result = catch_unwind(AssertUnwindSafe(move || {
+            let mut fixture = fixture;
+            assert!(
+                fixture.wait_for_exit().unwrap().is_none(),
+                "{}",
+                fixture.output()
+            );
+            assert!(
+                fixture.saw("writer-entered") && fixture.saw("unwinding-runtime"),
+                "{}",
+                fixture.output()
+            );
+            assert!(!fixture.saw("close-pending") && !fixture.saw("completed"));
+            assert!(
+                fixture
+                    .output()
+                    .contains("pre-close writer barrier timed out")
+            );
+            resume_unwind(Box::new(ParentUnwind));
+        }));
+        assert_reaped(stat);
+        assert!(result.unwrap_err().is::<ParentUnwind>());
+    }
+
+    fn stalled_write(root: &Path, close: bool) {
+        // Keep the sender outside the runtime so dropping the receipt future
+        // or unwinding its body cannot release the admitted SQLite write.
+        let (release, blocked) = mpsc::channel::<()>();
+        mark(root, "entered");
+        in_fixture_runtime(root, None, async move {
+            let (_temp, data) = data_dir();
+            let (sql, _) = test_support::open(data, StorageOptions::default()).unwrap();
+            let callback = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let evidence = Arc::new(PreparingBoundary {
+                entered: callback.clone(),
+                caller: caller(),
+            });
+            let (started, entered) = tokio::sync::oneshot::channel();
+            let write = sql.write_daemon_owned(
+                caller(),
+                Lane::Entities,
+                Box::new(move |_| {
+                    callback.store(true, Ordering::Release);
+                    started.send(()).unwrap();
+                    blocked.recv().expect("release the held SQLite writer");
+                    Ok(())
+                }),
+                evidence,
+            );
+            tokio::pin!(write);
+            within("stalled control writer entry", async {
+                tokio::select! {
+                    result = &mut write => panic!("write returned before release: {result:?}"),
+                    result = entered => result.expect("writer entered its transaction"),
+                }
+            })
+            .await;
+            mark(root, "writer-entered");
+            if close {
+                let closing = close_sql(&sql);
+                tokio::pin!(closing);
+                assert!(futures::poll!(&mut closing).is_pending());
+                mark(root, "close-pending");
+                closing.await;
+            } else {
+                tokio::time::timeout(Duration::ZERO, barrier(&sql))
+                    .await
+                    .expect("pre-close writer barrier timed out");
+            }
+            panic!("held writer unexpectedly finished");
+        });
+        drop(release);
+    }
+
+    async fn close_sql(sql: &SqliteStorage) {
+        within("SQLite worker join", sql.close()).await.unwrap();
+    }
+
+    fn hash(agent: &str, explicit: bool) -> String {
+        let body = serde_json::to_vec(&("run.start", TASK, agent, explicit)).unwrap();
+        crate::container::held_launch::request_hash(&body)
+    }
+
+    async fn lookup(
+        storage: &dyn Storage,
+        owner: Caller,
+        key: &str,
+        hash: &str,
+        now: i64,
+    ) -> Result<Option<Option<String>>> {
+        replay_start(storage, owner, key.into(), hash.into(), now).await
+    }
+
+    async fn barrier(storage: &dyn Storage) {
+        let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let callback = entered.clone();
+        storage
+            .write_daemon_owned(
+                caller(),
+                Lane::Entities,
+                Box::new(move |_| {
+                    callback.store(true, Ordering::Release);
+                    Ok(())
+                }),
+                Arc::new(PreparingBoundary {
+                    entered,
+                    caller: caller(),
+                }),
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn local_unknown_twins() {
+        for fault in [
+            CommitFault::CommittedUnknown,
+            CommitFault::RolledBackUnknown,
+        ] {
+            let (_temp, data) = data_dir();
+            let (sql, control) = test_support::open(data, StorageOptions::default()).unwrap();
+            seed(&sql, TaskStatus::Todo, 0, true).await;
+            let before = state(&sql).await;
+            let mut req = request();
+            req.request_sha256 = hash(LOCAL, req.explicit);
+            let (key, digest) = (req.key.clone(), req.request_sha256.clone());
+            control.arm(fault).unwrap();
+            let received = prepare_start_mode(
+                &sql,
+                caller(),
+                req,
+                NoopSpawnAdmission.reserve().await,
+                CancellationToken::new(),
+                true,
+            )
+            .await;
+            // The native local boundary already ran. Read the original id on a
+            // fresh snapshot after the operation returned, before touching its key.
+            let after = state(&sql).await;
+            let committed = fault == CommitFault::CommittedUnknown;
+            if committed {
+                let Ok(PrepareOutcome::Prepared(prepared)) = received else {
+                    panic!("the local boundary failed to confirm the SQLite commit");
+                };
+                assert_eq!(after.0, [prepared.task, prepared.agent, prepared.run]);
+                assert_eq!(after.1, [prepared.lease]);
+                assert_eq!(after.2, [prepared.intent]);
+                assert!(after.3.is_none());
+                assert!(after.4.is_empty());
+            } else {
+                assert!(matches!(
+                    received,
+                    Err(StartError::PrepareUnknown {
+                        settlement: None,
+                        ..
+                    })
+                ));
+                assert_eq!(after, before, "rollback retained a partial claim");
+            }
+            let receipt = committed.then(|| Some("run".to_owned()));
+            assert_eq!(
+                lookup(&sql, caller(), &key, &digest, NOW).await.unwrap(),
+                receipt
+            );
+            assert_eq!(
+                lookup(&sql, caller(), &key, &hash("other-agent", false), NOW)
+                    .await
+                    .err()
+                    .map(|e| matches!(e, StartError::RequestKeyConflict)),
+                committed.then_some(true)
+            );
+            let wrong_owner = Caller {
+                principal: Principal::Owner {
+                    identity: "other-owner".into(),
+                },
+                ..caller()
+            };
+            assert_eq!(
+                lookup(&sql, wrong_owner, &key, &digest, NOW).await.unwrap(),
+                None
+            );
+            let end = NOW + KEY_TTL_MS;
+            assert_eq!(
+                lookup(&sql, caller(), &key, &digest, end).await.unwrap(),
+                None
+            );
+            assert_eq!(
+                sql.transaction(caller(), Lane::Entities, move |u| u
+                    .delete_expired_request_keys(end, 10))
+                    .await
+                    .unwrap(),
+                usize::from(committed),
+            );
+            assert_eq!(
+                lookup(&sql, caller(), &key, &digest, end).await.unwrap(),
+                None
+            );
+            assert_eq!(state(&sql).await, after);
+            close_sql(&sql).await;
+        }
+    }
+
+    fn data_dir() -> (tempfile::TempDir, Arc<DataDir>) {
+        let temp = tempfile::tempdir().unwrap();
+        let data = Arc::new(
+            DataDir::acquire(
+                &temp.path().join("data"),
+                &Holder {
+                    kind: LockKind::Daemon,
+                    pid: std::process::id(),
+                    started_at: "synthetic".into(),
+                    binary_version: "test".into(),
+                    executable: "/synthetic/orch".into(),
+                },
+            )
+            .unwrap(),
+        );
+        (temp, data)
+    }
+
+    // Observe the outbound entry probes. The local lifecycle and PeerRuns
+    // take their storage directly from the restart authority.
+    struct EntryWrites {
+        sql: Arc<SqliteStorage>,
+        submitted: StdMutex<Vec<Lane>>,
+        returned: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl Storage for EntryWrites {
+        async fn read(&self, caller: Caller) -> orch_core::store::Result<Box<dyn ReadSnapshot>> {
+            self.sql.read(caller).await
+        }
+
+        async fn write(
+            &self,
+            caller: Caller,
+            lane: Lane,
+            work: WriteWork,
+        ) -> orch_core::store::Result<()> {
+            self.submitted.lock().unwrap().push(lane);
+            let result = self.sql.write(caller, lane, work).await;
+            self.returned.fetch_add(1, Ordering::SeqCst);
+            result
+        }
+
+        async fn write_daemon_owned(
+            &self,
+            caller: Caller,
+            lane: Lane,
+            work: WriteWork,
+            evidence: Arc<dyn CommitEvidence>,
+        ) -> orch_core::store::Result<()> {
+            self.submitted.lock().unwrap().push(lane);
+            let result = self
+                .sql
+                .write_daemon_owned(caller, lane, work, evidence)
+                .await;
+            self.returned.fetch_add(1, Ordering::SeqCst);
+            result
+        }
+    }
+
+    struct Directory;
+
+    #[async_trait]
+    impl RemoteReads for Directory {
+        async fn observe(&self) -> orch_core::Result<Vec<(Agent, Option<String>)>> {
+            let primary = peer_fixture::projection();
+            let mut other = primary.clone();
+            other.id = OTHER.into();
+            other.name = "Other worker".into();
+            other.remote.as_mut().unwrap().alias = "other".into();
+            Ok(vec![
+                (primary, Some(peer_fixture::INSTANCE.into())),
+                (other, Some(peer_fixture::INSTANCE.into())),
+            ])
+        }
+
+        async fn roster(&self, limit: usize) -> orch_core::Result<Option<Vec<Agent>>> {
+            let agents = self.observe().await?;
+            assert!(agents.len() <= limit);
+            Ok(Some(agents.into_iter().map(|(agent, _)| agent).collect()))
+        }
+
+        async fn controller_id(&self) -> orch_core::Result<String> {
+            Ok(peer_fixture::CONTROLLER.into())
+        }
+    }
+
+    struct Native {
+        sql: Arc<SqliteStorage>,
+        writes: Arc<EntryWrites>,
+        faults: CommitControl,
+        lifecycle: Arc<Lifecycle>,
+        outbound: Outbound,
+        peer: Arc<PeerRuns>,
+        link: Arc<peer_fixture::Link>,
+        ids: Arc<SeqIdGenerator>,
+        _temp: tempfile::TempDir,
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct Durable {
+        tasks: Vec<Record>,
+        agents: Vec<Record>,
+        runs: Vec<Record>,
+        leases: Vec<Lease>,
+        discovery: Vec<PeerDiscovery>,
+        intents: Vec<Intent>,
+        reservation: Option<PeerReservationRecord>,
+        retry: Option<Retry>,
+    }
+
+    impl Native {
+        async fn new() -> Self {
+            let (temp, data) = data_dir();
+            let clock = Arc::new(FixedClock::at(NOW));
+            let (sql, faults) = test_support::open(
+                data.clone(),
+                StorageOptions {
+                    clock: clock.clone(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let sql = Arc::new(sql);
+            sql.transaction(caller(), Lane::Entities, |u| {
+                u.create(Entity::Task(Box::new(orch_domain::Task {
+                    id: TASK.into(),
+                    workspace_mode: Some(orch_domain::WorkspaceMode::Shared),
+                    ..make_task()
+                })))?;
+                u.create(Entity::Agent(Box::new(Agent {
+                    id: LOCAL.into(),
+                    ..make_agent()
+                })))?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+            let authority = Arc::new(Authority::begin(sql.clone(), caller()).await.unwrap());
+            let writes = Arc::new(EntryWrites {
+                sql: sql.clone(),
+                submitted: StdMutex::default(),
+                returned: AtomicUsize::new(0),
+            });
+            let events = Arc::new(EventBus::new());
+            let config = orch_domain::default_config();
+            let ids = Arc::new(SeqIdGenerator::new());
+            let process = Arc::new(FakeProcessManager::new());
+            let image = temp.path().join("unused-held-image");
+            std::fs::write(&image, b"#!/bin/sh\nexit 1\n").unwrap();
+            std::fs::set_permissions(&image, std::fs::Permissions::from_mode(0o500)).unwrap();
+            let held = Arc::new(
+                LinuxHeldProcessManager::new(&image, None, Arc::new(SpawnWork::default()), 1)
+                    .unwrap(),
+            );
+            let factory = Factory::new(
+                process,
+                AdapterRegistryFactory::new(clock.clone(), SpawnDomain::default(), None),
+                held.clone(),
+                1,
+            )
+            .unwrap();
+            let workspace = Arc::new(FakeTaskWorkspaceManager::new());
+            // Any unexpected local workspace preparation stops before child creation.
+            workspace
+                .faults
+                .fail_always("unexpected start in reconciliation fixture");
+            let lifecycle = Arc::new(
+                Lifecycle::assemble(
+                    sql.clone(),
+                    caller(),
+                    RetryDiagnosticScratch::new(data.clone()).await.unwrap(),
+                    held,
+                    Arc::new(factory),
+                    Arc::new(NoopSpawnAdmission),
+                    workspace,
+                    config.clone(),
+                    Arc::new(TrustedNormalSource {
+                        config: Arc::new(FakeConfigStore::new()),
+                    }),
+                    clock.clone(),
+                    ids.clone(),
+                    events.clone(),
+                    finish_spool::open(data.clone()).await.unwrap(),
+                    authority.clone(),
+                    None,
+                )
+                .await
+                .unwrap(),
+            );
+            assert_eq!(
+                within("initial lifecycle drain", lifecycle.drain())
+                    .await
+                    .restart_remaining(),
+                0
+            );
+            let peer = Arc::new(
+                PeerRuns::new(
+                    caller(),
+                    authority,
+                    sql.install_peer_authority(&data).unwrap(),
+                )
+                .await
+                .unwrap(),
+            );
+            let link = peer_fixture::Link::new(sql.clone(), peer.take_issuer().unwrap());
+            assert!(peer.prepare().await.unwrap().is_empty());
+            peer.install(link.clone(), link.clone(), vec![]).unwrap();
+            let outbound = Outbound::new(
+                writes.clone(),
+                caller(),
+                lifecycle.clone(),
+                peer.clone(),
+                Arc::new(Directory),
+                Arc::new(LiquidTemplateEngine::new()),
+                Arc::new(FakeSkillLoader::new()),
+                config,
+                clock,
+                ids.clone(),
+                events,
+            );
+            Self {
+                sql,
+                writes,
+                faults,
+                lifecycle,
+                outbound,
+                peer,
+                link,
+                ids,
+                _temp: temp,
+            }
+        }
+
+        async fn durable(&self) -> Durable {
+            let view = self.sql.read(caller()).await.unwrap();
+            Durable {
+                tasks: coordinator::rows(
+                    view.as_ref(),
+                    Filter::Tasks {
+                        status: None,
+                        goal: None,
+                    },
+                )
+                .await
+                .unwrap(),
+                agents: coordinator::rows(view.as_ref(), Filter::Agents)
+                    .await
+                    .unwrap(),
+                runs: coordinator::rows(
+                    view.as_ref(),
+                    Filter::Runs {
+                        task: None,
+                        agent: None,
+                    },
+                )
+                .await
+                .unwrap(),
+                leases: view.read_leases().await.unwrap(),
+                discovery: view.read_peer_discovery().await.unwrap(),
+                intents: view.read_pending_intents(0, 1000).await.unwrap(),
+                reservation: view
+                    .read_peer_reservation(peer_fixture::ALIAS, FIRST_RUN)
+                    .await
+                    .unwrap(),
+                retry: view.read_retry(TASK).await.unwrap(),
+            }
+        }
+
+        async fn key(&self, key: &str, agent: &str, explicit: bool) -> Option<Option<String>> {
+            lookup(
+                self.sql.as_ref(),
+                caller(),
+                key,
+                &hash(agent, explicit),
+                NOW,
+            )
+            .await
+            .unwrap()
+        }
+
+        async fn join_peer(&self) -> Vec<crate::peer_facade::runtime::JoinedPhase> {
+            within("peer phase join", self.peer.shutdown()).await
+        }
+
+        async fn stop(self) {
+            self.join_peer().await;
+            let report = within("lifecycle shutdown", self.lifecycle.shutdown()).await;
+            close_sql(&self.sql).await;
+            assert_eq!(report.failed(), 0);
+        }
+    }
+
+    impl Drop for Native {
+        fn drop(&mut self) {
+            // The normal path joins before abandoning. On unwind, abort
+            // retained async phases and release their transport.
+            self.peer.abandon();
+        }
+    }
+
+    fn local(key: &str, explicit: bool) -> assembly::Request {
+        assembly::Request {
+            task: TASK.into(),
+            agent: LOCAL.into(),
+            key: key.into(),
+            explicit,
+        }
+    }
+
+    fn remote(key: &str, agent: &str, explicit: bool) -> Request {
+        Request {
+            task: TASK.into(),
+            agent: agent.into(),
+            key: key.into(),
+            explicit,
+        }
+    }
+
+    // Stopping at preflight means the peer phase is alive but has constructed no
+    // Claims future. Dropping the caller here loses completion, not a COMMIT reply.
+    struct Preflight {
+        entered: tokio::sync::oneshot::Receiver<()>,
+        release: std::sync::mpsc::Sender<()>,
+        relay: tokio::task::JoinHandle<()>,
+    }
+
+    impl Preflight {
+        fn hold(f: &Native) -> Self {
+            let (at_preflight, wait_for_entry) = std::sync::mpsc::channel();
+            let (unblock, wait) = std::sync::mpsc::channel();
+            let (witness, entered) = tokio::sync::oneshot::channel();
+            let (release, released) = std::sync::mpsc::channel();
+            assert!(
+                f.link
+                    .preflight_gate
+                    .lock()
+                    .unwrap()
+                    .replace((at_preflight, wait))
+                    .is_none()
+            );
+            let relay = tokio::task::spawn_blocking(move || {
+                if wait_for_entry.recv_timeout(DEADLINE).is_ok() {
+                    let _ = witness.send(());
+                    // The shared link blocks on recv(). Always send the
+                    // release, including after timeout or caller unwind.
+                    let result = released.recv_timeout(DEADLINE);
+                    let _ = unblock.send(());
+                    assert_ne!(
+                        result,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+                        "preflight release timed out"
+                    );
+                } else {
+                    let _ = unblock.send(());
+                }
+            });
+            Self {
+                entered,
+                release,
+                relay,
+            }
+        }
+
+        async fn entered(&mut self) {
+            (&mut self.entered).await.expect("peer entered preflight");
+        }
+
+        async fn release(self) {
+            self.release.send(()).expect("release held preflight");
+            within("preflight relay join", self.relay).await.unwrap();
+        }
+    }
+
+    async fn preflight_drop() {
+        let f = Native::new().await;
+        let key = peer_fixture::full("teardown");
+        let mut preflight = Preflight::hold(&f);
+        let mut dispatch = Box::pin(
+            f.outbound
+                .dispatch(remote(&key, peer_fixture::REMOTE, false)),
+        );
+        within("teardown control preflight entry", async {
+            tokio::select! {
+                result = &mut dispatch => panic!("phase completed before release: {result:?}"),
+                () = preflight.entered() => {},
+            }
+        })
+        .await;
+        let timed_out = tokio::time::timeout(Duration::ZERO, f.peer.shutdown()).await;
+
+        // Exercise the same sender drop as unwinding, then join the relay
+        // and phase explicitly before asserting how the first join ended.
+        let Preflight { release, relay, .. } = preflight;
+        drop(release);
+        within("teardown control relay join", relay).await.unwrap();
+        let phases = f.join_peer().await;
+        drop(dispatch);
+        f.stop().await;
+        assert!(timed_out.is_err(), "held peer join should time out");
+        assert!(matches!(phases.as_slice(), [Ok(phase)] if phase.is_ok()));
+    }
+
+    async fn outbound_unknown_twins() {
+        let mut errors = Vec::new();
+        for fault in [
+            CommitFault::CommittedUnknown,
+            CommitFault::RolledBackUnknown,
+        ] {
+            let f = Native::new().await;
+            let key = peer_fixture::full("unknown");
+            let before = f.durable().await;
+            let mut preflight = Preflight::hold(&f);
+            let respond = async {
+                preflight.entered().await;
+                f.faults.arm(fault).unwrap();
+                preflight.release().await;
+            };
+            let (answer, ()) = within("unknown outbound dispatch and preflight", async {
+                tokio::join!(
+                    f.outbound
+                        .dispatch(remote(&key, peer_fixture::REMOTE, false)),
+                    respond
+                )
+            })
+            .await;
+            let error = answer.unwrap_err();
+            errors.push(error.to_string());
+
+            let phases = f.join_peer().await;
+            assert!(
+                matches!(phases.as_slice(), [Ok(phase)] if matches!(phase.as_ref(), Err(PeerError::Store(StoreError::Backend(_)))))
+            );
+            within("ordered writer barrier", barrier(f.sql.as_ref())).await;
+            let after = f.durable().await;
+            let committed = fault == CommitFault::CommittedUnknown;
+            if committed {
+                let [PeerDiscovery::Uncertain(original)] = after.discovery.as_slice() else {
+                    panic!("expected an uncertain original");
+                };
+                let [lease] = after.leases.as_slice() else {
+                    panic!("expected the original lease");
+                };
+                assert_eq!(&original.lease, lease);
+                assert_eq!(
+                    (original.alias.as_str(), original.execution_key.as_str()),
+                    (peer_fixture::ALIAS, FIRST_RUN)
+                );
+                assert_eq!(after.reservation.as_ref().unwrap().reservation, *original);
+                assert_eq!(after.runs.len(), 1);
+                assert_eq!(after.runs[0].entity.id(), FIRST_RUN);
+            } else {
+                assert_eq!(after, before);
+            }
+            assert_eq!(
+                f.key(&key, peer_fixture::REMOTE, false).await,
+                committed.then(|| Some(FIRST_RUN.into()))
+            );
+            assert_eq!(
+                lookup(
+                    f.sql.as_ref(),
+                    caller(),
+                    &key,
+                    &hash(peer_fixture::REMOTE, false),
+                    NOW + KEY_TTL_MS
+                )
+                .await
+                .unwrap(),
+                None,
+            );
+            let end = NOW + KEY_TTL_MS;
+            assert_eq!(
+                f.sql
+                    .transaction(caller(), Lane::Entities, move |u| {
+                        u.delete_expired_request_keys(end, 10)
+                    })
+                    .await
+                    .unwrap(),
+                usize::from(committed)
+            );
+            let view = f.sql.read(caller()).await.unwrap();
+            assert_eq!(
+                view.read_peer_reservation("other", FIRST_RUN)
+                    .await
+                    .unwrap(),
+                None
+            );
+            assert_eq!(
+                view.read_peer_reservation(peer_fixture::ALIAS, FIRST_RUN)
+                    .await
+                    .unwrap(),
+                after.reservation
+            );
+            drop(view);
+            assert_eq!(f.link.calls(), [format!("pin:{FIRST_RUN}")]);
+            assert!(f.link.sent.lock().unwrap().is_empty());
+            f.stop().await;
+        }
+        assert_eq!(errors[0], errors[1]);
+    }
+
+    async fn missing_completion() {
+        let f = Native::new().await;
+        let key = peer_fixture::full("dropped");
+        let before = f.durable().await;
+        let mut preflight = Preflight::hold(&f);
+        let mut dispatch = Box::pin(
+            f.outbound
+                .dispatch(remote(&key, peer_fixture::REMOTE, false)),
+        );
+        within("caller-loss preflight entry", async {
+            tokio::select! {
+                result = &mut dispatch => panic!("phase completed before release: {result:?}"),
+                () = preflight.entered() => {},
+            }
+        })
+        .await;
+
+        let mut contender = Box::pin(f.lifecycle.admit_claim());
+        assert!(
+            futures::poll!(contender.as_mut()).is_pending(),
+            "live caller still owns the gate"
+        );
+        drop(dispatch);
+
+        // Characterize the current custody gap. A committed barrier and an empty
+        // fresh read while preflight is open cannot establish a final noncommit.
+        let gate = within("admission after outbound caller dropped", contender)
+            .await
+            .unwrap()
+            .unwrap();
+        within("ordered writer barrier", barrier(f.sql.as_ref())).await;
+        assert_eq!(f.durable().await, before);
+        assert_eq!(f.key(&key, peer_fixture::REMOTE, false).await, None);
+        assert!(f.link.calls().is_empty());
+        drop(gate);
+
+        // A real contender reaches peer preflight after both key checks while
+        // the original producer is still open. Refuse the contender there so
+        // the original can still demonstrate the late commit on this task.
+        let other_key = peer_fixture::full("dropped-contender");
+        f.link.refuse_preflight.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            tokio::time::timeout(
+                DEADLINE,
+                f.outbound.dispatch(remote(&other_key, OTHER, true))
+            )
+            .await
+            .unwrap()
+            .unwrap(),
+            Dispatched::Unsendable(_)
+        ));
+        assert_eq!(f.link.preflights.load(Ordering::SeqCst), 2);
+        assert!(f.link.calls().is_empty());
+        assert_eq!(f.durable().await, before);
+        f.link.refuse_preflight.store(false, Ordering::SeqCst);
+
+        preflight.release().await;
+        let phases = f.join_peer().await;
+        use crate::peer_facade::runtime::Claimed;
+        assert_eq!(phases.len(), 2);
+        assert_eq!(
+            phases
+                .iter()
+                .filter(|phase| matches!(
+                    phase.as_ref().unwrap().as_ref(),
+                    Ok(Phase::Claimed(Claimed::Created(_)))
+                ))
+                .count(),
+            1
+        );
+        assert_eq!(
+            phases
+                .iter()
+                .filter(|phase| matches!(
+                    phase.as_ref().unwrap().as_ref(),
+                    Ok(Phase::Claimed(Claimed::Unsendable(_)))
+                ))
+                .count(),
+            1
+        );
+        assert_eq!(f.key(&other_key, OTHER, true).await, None);
+        within("ordered writer barrier", barrier(f.sql.as_ref())).await;
+        let after = f.durable().await;
+        let reservation = after
+            .reservation
+            .expect("the original phase committed after the early read");
+        assert_eq!(reservation.reservation.lease.run, FIRST_RUN);
+        assert_eq!(
+            f.key(&key, peer_fixture::REMOTE, false).await,
+            Some(Some(FIRST_RUN.into()))
+        );
+        assert_eq!(
+            f.link
+                .sent
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|s| s.exec_key.as_str())
+                .collect::<Vec<_>>(),
+            [FIRST_RUN]
+        );
+        f.stop().await;
+    }
+
+    async fn queued_and_late_receipts() {
+        for outbound in [false, true] {
+            let f = Native::new().await;
+            let key = peer_fixture::full("queued");
+            let agent = if outbound {
+                peer_fixture::REMOTE
+            } else {
+                LOCAL
+            };
+            let before = f.durable().await;
+            let gate = f.lifecycle.admit_claim().await.unwrap().unwrap();
+            let start = f.writes.returned.load(Ordering::SeqCst);
+            let mut waiting_remote = Box::pin(f.outbound.dispatch(remote(&key, agent, false)));
+            let waiting_local = if outbound {
+                tokio::time::timeout(
+                    DEADLINE,
+                    std::future::poll_fn(|cx| {
+                        assert!(waiting_remote.as_mut().poll(cx).is_pending());
+                        if f.writes.returned.load(Ordering::SeqCst) == start + 1 {
+                            Poll::Ready(())
+                        } else {
+                            Poll::Pending
+                        }
+                    }),
+                )
+                .await
+                .unwrap();
+                None
+            } else {
+                let (pending, observed) = tokio::sync::oneshot::channel();
+                let job = within(
+                    "queued local registration",
+                    coordinator::WORKER_GATE_PENDING.scope(
+                        std::cell::Cell::new(Some(pending)),
+                        f.lifecycle.dispatch(local(&key, false)),
+                    ),
+                )
+                .await
+                .unwrap();
+                // Registration establishes the entry miss. The worker itself
+                // must poll the same held gate before the receipt is inserted.
+                let poll = tokio::time::timeout(DEADLINE, observed).await;
+                if !matches!(poll, Ok(Ok(()))) {
+                    let cancelled =
+                        within("cancel unwitnessed worker", f.lifecycle.cancel(TASK)).await;
+                    drop(gate);
+                    let completion = within("join unwitnessed worker", job.wait()).await;
+                    drop(waiting_remote);
+                    f.stop().await;
+                    panic!(
+                        "queued local worker never polled the held gate: {poll:?}, cancel accepted: {cancelled}, completion returned: {}",
+                        completion.is_ok()
+                    );
+                }
+                Some(job)
+            };
+            if outbound {
+                assert_eq!(f.writes.returned.load(Ordering::SeqCst), start + 1);
+            }
+            assert_eq!(f.ids.issued("run"), 0);
+            assert_eq!(f.durable().await, before);
+
+            // A control supplies the exact receipt between checks. This exercises
+            // the local recheck without claiming to queue behind a same-task local A.
+            let scope = RequestScope::of(&caller(), &key).unwrap();
+            let digest = hash(agent, false);
+            f.sql
+                .transaction(caller(), Lane::Entities, move |u| {
+                    u.store_request_key(&scope, "run.start", &digest, FIRST_RUN, NOW)
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                f.key(&key, agent, false).await,
+                Some(Some(FIRST_RUN.into()))
+            );
+
+            // A later invocation completes while the gate is still held.
+            let late_local = within("late duplicate completion", async {
+                if outbound {
+                    assert_eq!(
+                        f.outbound
+                            .dispatch(remote(&key, agent, false))
+                            .await
+                            .unwrap(),
+                        Dispatched::Replay(Some(FIRST_RUN.into()))
+                    );
+                    None
+                } else {
+                    Some(
+                        f.lifecycle
+                            .dispatch(local(&key, false))
+                            .await
+                            .unwrap()
+                            .wait()
+                            .await
+                            .unwrap(),
+                    )
+                }
+            })
+            .await;
+            if outbound {
+                assert_eq!(f.writes.returned.load(Ordering::SeqCst), start + 2);
+            }
+            drop(gate);
+
+            let queued_local = within("queued duplicate completion", async {
+                if let Some(job) = waiting_local {
+                    Some(job.wait().await.unwrap())
+                } else {
+                    assert_eq!(
+                        waiting_remote.await.unwrap(),
+                        Dispatched::Replay(Some(FIRST_RUN.into()))
+                    );
+                    None
+                }
+            })
+            .await;
+            within("duplicate lifecycle drain", f.lifecycle.drain()).await;
+            if outbound {
+                assert_eq!(f.writes.returned.load(Ordering::SeqCst), start + 3);
+                assert_eq!(
+                    &f.writes.submitted.lock().unwrap()[start..],
+                    &[Lane::Entities; 3]
+                );
+            }
+            assert_eq!(f.ids.issued("run"), 0);
+            assert_eq!(f.link.preflights.load(Ordering::SeqCst), 0);
+            assert!(f.join_peer().await.is_empty());
+            assert_eq!(f.durable().await, before);
+            f.stop().await;
+            if !outbound {
+                let late = late_local.expect("late local completion");
+                let queued = queued_local.expect("queued local completion");
+                assert_eq!(
+                    late.replay_receipt(),
+                    Some(Some(FIRST_RUN)),
+                    "late local replay receipt"
+                );
+                assert_eq!(
+                    queued.replay_receipt(),
+                    Some(Some(FIRST_RUN)),
+                    "queued local replay receipt"
+                );
+            }
+        }
+    }
+
+    async fn held_original() {
+        for held in [true, false] {
+            let f = Native::new().await;
+            let key = peer_fixture::full("original");
+            f.link.fail_submit.store(held, Ordering::SeqCst);
+            let initial = f.durable().await;
+            let result = f
+                .outbound
+                .dispatch(remote(&key, peer_fixture::REMOTE, false))
+                .await
+                .unwrap();
+            if held {
+                assert!(
+                    matches!(result, Dispatched::Held { run, alias, epoch: 1, .. }
+                if run == FIRST_RUN && alias == peer_fixture::ALIAS)
+                );
+            } else {
+                assert_eq!(
+                    result,
+                    Dispatched::Submitted {
+                        task: TASK.into(),
+                        run: FIRST_RUN.into(),
+                        agent: peer_fixture::REMOTE.into(),
+                        alias: peer_fixture::ALIAS.into(),
+                        epoch: 1,
+                    }
+                );
+            }
+            let claimed = f.durable().await;
+            assert_ne!(claimed, initial);
+            assert_eq!(claimed.leases.len(), 1);
+            assert_eq!(claimed.runs.len(), 1);
+            assert_eq!(claimed.intents, initial.intents);
+            assert_eq!(claimed.agents, initial.agents);
+            assert_eq!(f.link.sent.lock().unwrap().len(), usize::from(!held));
+
+            for explicit in [false, true] {
+                let local_key = peer_fixture::full(if explicit {
+                    "local-explicit"
+                } else {
+                    "local-auto"
+                });
+                let remote_key = peer_fixture::full(if explicit {
+                    "remote-explicit"
+                } else {
+                    "remote-auto"
+                });
+                let local = within("same-task local contender completion", async {
+                    f.lifecycle
+                        .dispatch(local(&local_key, explicit))
+                        .await
+                        .unwrap()
+                        .wait()
+                        .await
+                        .unwrap()
+                })
+                .await;
+                assert_eq!(local.typed(), Settled::Blocked("unavailable"));
+                assert_eq!(
+                    f.outbound
+                        .dispatch(remote(&remote_key, OTHER, explicit))
+                        .await
+                        .unwrap(),
+                    Dispatched::Blocked("unavailable")
+                );
+                assert_eq!(f.key(&local_key, LOCAL, explicit).await, None);
+                assert_eq!(f.key(&remote_key, OTHER, explicit).await, None);
+                assert_eq!(f.durable().await, claimed);
+            }
+            assert_eq!(
+                f.link.calls(),
+                [format!("pin:{FIRST_RUN}"), format!("submit:{FIRST_RUN}")]
+            );
+            assert_eq!(f.join_peer().await.len(), 1);
+            f.stop().await;
+        }
+    }
+
+    async fn queued_outbound_duplicate() {
+        let f = Native::new().await;
+        let key = peer_fixture::full("same-body");
+        let mut preflight = Preflight::hold(&f);
+        let mut original = Box::pin(
+            f.outbound
+                .dispatch(remote(&key, peer_fixture::REMOTE, false)),
+        );
+        within("original preflight entry", async {
+            tokio::select! {
+                result = &mut original => panic!("original completed before release: {result:?}"),
+                () = preflight.entered() => {},
+            }
+        })
+        .await;
+        let count = f.writes.returned.load(Ordering::SeqCst);
+        let mut queued = Box::pin(
+            f.outbound
+                .dispatch(remote(&key, peer_fixture::REMOTE, false)),
+        );
+        tokio::time::timeout(
+            DEADLINE,
+            std::future::poll_fn(|cx| {
+                assert!(queued.as_mut().poll(cx).is_pending());
+                if f.writes.returned.load(Ordering::SeqCst) == count + 1 {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(f.ids.issued("run"), 1);
+        assert!(f.link.calls().is_empty());
+        assert_eq!(f.key(&key, peer_fixture::REMOTE, false).await, None);
+        preflight.release().await;
+        let (submitted, replayed) = within("outbound original and queued completion", async {
+            tokio::join!(original, queued)
+        })
+        .await;
+        assert!(
+            matches!(submitted.unwrap(), Dispatched::Submitted { run, .. } if run == FIRST_RUN)
+        );
+        assert_eq!(
+            replayed.unwrap(),
+            Dispatched::Replay(Some(FIRST_RUN.into()))
+        );
+        assert_eq!(f.writes.returned.load(Ordering::SeqCst), count + 2);
+        assert_eq!(f.ids.issued("run"), 1);
+        assert_eq!(
+            f.link.calls(),
+            [format!("pin:{FIRST_RUN}"), format!("submit:{FIRST_RUN}")]
+        );
+        assert_eq!(f.join_peer().await.len(), 1);
+        assert_eq!(f.durable().await.runs.len(), 1);
+        f.stop().await;
+    }
+
+    async fn typed_preflight_refusal() {
+        let f = Native::new().await;
+        let before = f.durable().await;
+        let refused_key = peer_fixture::full("refused");
+        f.link.refuse_preflight.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            within(
+                "outbound preflight refusal",
+                f.outbound
+                    .dispatch(remote(&refused_key, peer_fixture::REMOTE, false)),
+            )
+            .await
+            .unwrap(),
+            Dispatched::Unsendable(_)
+        ));
+        within("ordered writer barrier", barrier(f.sql.as_ref())).await;
+        assert_eq!(f.durable().await, before);
+        assert_eq!(f.key(&refused_key, peer_fixture::REMOTE, false).await, None);
+        assert!(f.link.calls().is_empty());
+        assert!(f.link.sent.lock().unwrap().is_empty());
+
+        f.link.refuse_preflight.store(false, Ordering::SeqCst);
+        let fresh_key = peer_fixture::full("fresh");
+        let fresh = "run_0000002";
+        let dispatched = within(
+            "fresh outbound dispatch",
+            f.outbound
+                .dispatch(remote(&fresh_key, peer_fixture::REMOTE, false)),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            dispatched, Dispatched::Submitted { run, epoch: 1, .. } if run == fresh
+        ));
+        let phases = f.join_peer().await;
+        let mut refusals = 0;
+        let mut created = None;
+        for phase in &phases {
+            match phase.as_ref().unwrap().as_ref() {
+                Ok(Phase::Claimed(crate::peer_facade::runtime::Claimed::Unsendable(_))) => {
+                    refusals += 1
+                }
+                Ok(Phase::Claimed(crate::peer_facade::runtime::Claimed::Created(claim))) => {
+                    assert!(
+                        created.replace(claim.as_ref()).is_none(),
+                        "duplicate creation"
+                    );
+                }
+                other => panic!("unexpected phase: {other:?}"),
+            }
+        }
+        assert_eq!(refusals, 1);
+        let created = created.expect("one fresh claim");
+        let final_state = f.durable().await;
+        assert_eq!(
+            final_state.leases.as_slice(),
+            std::slice::from_ref(&created.lease)
+        );
+        assert_eq!(
+            final_state.runs.as_slice(),
+            std::slice::from_ref(&created.run)
+        );
+        assert_eq!(created.run.entity.id(), fresh);
+        assert_eq!(
+            (
+                created.lease.task.as_str(),
+                created.lease.agent.as_str(),
+                created.lease.run.as_str(),
+                created.lease.epoch
+            ),
+            (TASK, peer_fixture::REMOTE, fresh, 1)
+        );
+        assert!(final_state.reservation.is_none());
+        let view = f.sql.read(caller()).await.unwrap();
+        let record = view
+            .read_peer_reservation(peer_fixture::ALIAS, fresh)
+            .await
+            .unwrap()
+            .expect("fresh durable reservation");
+        drop(view);
+        assert_eq!(record.state, PeerReservationState::Uncertain);
+        assert_eq!(record.reservation, created.reservation);
+        assert_eq!(record.reservation.lease, created.lease);
+        assert_eq!(record.reservation.alias, peer_fixture::ALIAS);
+        assert_eq!(record.reservation.controller_id, peer_fixture::CONTROLLER);
+        assert_eq!(record.reservation.execution_key, fresh);
+        assert_eq!(
+            f.key(&fresh_key, peer_fixture::REMOTE, false).await,
+            Some(Some(fresh.into()))
+        );
+        assert_eq!(
+            f.link
+                .sent
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|submission| submission.exec_key.as_str())
+                .collect::<Vec<_>>(),
+            [fresh],
+            "exactly one fresh submission was accepted"
+        );
+        assert_eq!(
+            f.link.calls(),
+            [format!("pin:{fresh}"), format!("submit:{fresh}")]
+        );
+        assert_eq!(f.key(&refused_key, peer_fixture::REMOTE, false).await, None);
+        f.stop().await;
+    }
+
+    async fn dropping_queued_local_job() {
+        use assembly::typed::Failure;
+
+        let f = Native::new().await;
+        let key = peer_fixture::full("local-dropped");
+        let other_key = peer_fixture::full("local-other");
+        let before = f.durable().await;
+        let gate = f.lifecycle.admit_claim().await.unwrap().unwrap();
+        let job = f.lifecycle.dispatch(local(&key, false)).await.unwrap();
+        drop(job);
+
+        // The entry gave us a Job, but the worker cannot yet reach the second
+        // check. Its task registration survives even a fresh ordered read.
+        within("ordered writer barrier", barrier(f.sql.as_ref())).await;
+        assert_eq!(f.durable().await, before);
+        assert_eq!(f.key(&key, LOCAL, false).await, None);
+        let contender = f.lifecycle.dispatch(local(&other_key, true)).await;
+        assert!(matches!(contender, Err(error) if error.typed() == Failure::Stopped));
+
+        // Cleanly retire the original invocation by cancelling its actual
+        // worker. That operation requires the registration to still be live.
+        assert!(f.lifecycle.cancel(TASK).await);
+        drop(gate);
+        let report = within("cancelled local worker drain", f.lifecycle.drain()).await;
+        assert_eq!(report.completed(), 1);
+        assert_eq!(report.failed(), 0);
+        assert_eq!(f.ids.issued("run"), 0);
+        assert_eq!(f.durable().await, before);
+        assert_eq!(f.key(&key, LOCAL, false).await, None);
+        assert_eq!(f.key(&other_key, LOCAL, true).await, None);
+        let admission = f.lifecycle.admit_claim().await.unwrap().unwrap();
+        drop(admission);
+        f.stop().await;
+    }
+}

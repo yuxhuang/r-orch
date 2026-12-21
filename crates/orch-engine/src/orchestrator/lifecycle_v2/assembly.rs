@@ -101,6 +101,15 @@ impl Completion {
     pub(crate) fn typed(&self) -> typed::Settled {
         typed::Settled::of(self.0.as_ref())
     }
+
+    /// The returned replay receipt, including a replay with no retained result.
+    #[cfg(test)]
+    pub(super) fn replay_receipt(&self) -> Option<Option<&str>> {
+        match self.0.as_ref() {
+            Ok(coordinator::Outcome::Replay(receipt)) => Some(receipt.as_deref()),
+            _ => None,
+        }
+    }
 }
 /// A test-only, owned, comparable mirror of the typed outcome and error values
 /// this module retains. Every variant of the coordinator's error and the start

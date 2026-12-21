@@ -112,6 +112,13 @@ const LEDGER: &[(&str, Verdict)] = &[
         ),
     ),
     (
+        "crates/orch-engine/src/orchestrator/lifecycle_v2/start/tests.rs",
+        Verdict::Scoped(
+            "the Linux reconciliation controls open /proc/<pid>/stat only for their own direct \
+             fixture child, using its owned Child handle before collection",
+        ),
+    ),
+    (
         "crates/orch-infra/src/data_dir/confined.rs",
         Verdict::Scoped(
             "publication addresses only its own staging descriptor through /proc/self/fd; \
