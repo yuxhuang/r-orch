@@ -515,6 +515,7 @@ fn dispatch_is_the_only_production_caller_of_adapter_execute_and_awaits_preparat
     );
 
     let mut callers = Vec::new();
+    let mut observing_callers = Vec::new();
     for file in &files {
         // A whole file that is test support (e.g. core/test_support, tests/ modules).
         let rel = file
@@ -542,20 +543,33 @@ fn dispatch_is_the_only_production_caller_of_adapter_execute_and_awaits_preparat
             {
                 callers.push((rel.clone(), n + 1, line.trim().to_owned()));
             }
+            if line.contains(".execute_observing(") {
+                observing_callers.push((rel.clone(), n + 1, line.trim().to_owned()));
+            }
         }
     }
 
+    // Amendment 6: the launch calls the provided `execute_observing`, whose
+    // default is the only remaining `execute` call.
     assert_eq!(
         callers.len(),
         1,
         "exactly one production Adapter::execute call is allowed; found {callers:#?}"
     );
     let (rel, _line, text) = &callers[0];
+    assert!(rel.ends_with("orch-core/src/adapter.rs"), "{rel}");
+    assert!(text.contains("self.execute("), "{text}");
+    assert_eq!(
+        observing_callers.len(),
+        1,
+        "exactly one production Adapter::execute_observing call is allowed; found {observing_callers:#?}"
+    );
+    let (rel, _line, text) = &observing_callers[0];
     assert!(
         rel.ends_with("orch-engine/src/orchestrator/dispatch.rs"),
         "{rel}"
     );
-    assert!(text.contains("adapter.execute("), "{text}");
+    assert!(text.contains("adapter.execute_observing("), "{text}");
 
     // The only execute call stays shared. Both launch paths must await the
     // hook and install its checked config before handing off to that helper.

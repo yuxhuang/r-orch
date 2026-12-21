@@ -574,3 +574,307 @@ async fn the_version_probe_classifies_a_missing_binary() {
     );
     assert_eq!(result.error_kind, Some(AdapterErrorKind::SpawnFailed));
 }
+
+// ── T28: `execute_observing` (Amendment 6, ADR 0033) ──────────────────────
+
+const FAILURE_3: &str = r#"{"type":"turn.failed","error":{"message":"synthetic provider failure"},"usage":{"input_tokens":3,"output_tokens":1}}"#;
+const START_8: &str = r#"{"type":"turn.started","thread_id":"synthetic-thread","usage":{"input_tokens":8,"output_tokens":4}}"#;
+const NESTED_9: &str = r#"{"type":"item.completed","item":{"type":"error","message":"synthetic nested failure","usage":{"input_tokens":9}}}"#;
+
+/// What the collector would hold once the stream ended: the seed with the
+/// feed's one final drain applied.
+fn drained(feed: &orch_core::UsageFeed) -> RunUsage {
+    let mut usage = RunUsage::default();
+    feed.drain_into(&mut usage);
+    usage
+}
+
+/// Run `lines` through `execute` and through `execute_observing`, on separate
+/// children and a fixed clock, and return what each stream produced and what
+/// the feed held at the end.
+async fn both_ways(
+    lines: &[&str],
+    exit: i32,
+) -> (support::Collected, support::Collected, RunUsage) {
+    let script = || Script::lines(lines).exit(exit);
+    let plain = {
+        let pm = ScriptedProcessManager::new(script());
+        collect(adapter(&pm).execute(run_params()).expect("execute")).await
+    };
+    let feed = orch_core::UsageFeed::new("codex");
+    let observed = {
+        let pm = ScriptedProcessManager::new(script());
+        let handle = adapter(&pm)
+            .execute_observing(run_params(), feed.clone())
+            .expect("execute_observing");
+        collect(handle).await
+    };
+    (plain, observed, drained(&feed))
+}
+
+fn assert_same_stream(plain: &support::Collected, observed: &support::Collected, what: &str) {
+    assert_eq!(plain.events, observed.events, "{what}: emitted events");
+    assert_eq!(plain.error, observed.error, "{what}: terminal error");
+}
+
+#[tokio::test]
+async fn the_observing_launch_emits_what_the_plain_launch_emits() {
+    // TV-8: every emission, error, token and kind, in order.
+    let fixtures = |name: &str| -> Vec<String> {
+        std::fs::read_to_string(support::fixture_dir("codex").join(name))
+            .unwrap_or_else(|err| panic!("read {name}: {err}"))
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    };
+    let mut corpus = vec![
+        fixtures("session.jsonl"),
+        fixtures("duplicate-error.jsonl"),
+        vec![FAILURE_3.into(), START_8.into(), FAILURE_3.into()],
+        vec![START_8.into()],
+        vec![
+            FAILURE_3.into(),
+            START_8.into(),
+            FAILURE_3.replace("\"input_tokens\":3", "\"input_tokens\":5"),
+        ],
+        vec![
+            NESTED_9.into(),
+            START_8.into(),
+            NESTED_9.into(),
+            "not json at all".into(),
+            String::new(),
+            r#"{"type":"thread.started","usage":{"input_tokens":"x"}}"#.into(),
+            r#"{"type":"item.completed","item":{"type":"agent_message","text":"hello"}}"#.into(),
+        ],
+    ];
+    corpus.push(corpus.iter().flatten().cloned().collect());
+    for (index, lines) in corpus.iter().enumerate() {
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        for exit in [0, 1] {
+            let (plain, observed, _) = both_ways(&lines, exit).await;
+            assert_same_stream(&plain, &observed, &format!("corpus {index}, exit {exit}"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_feed_holds_what_the_parser_dropped_and_nothing_it_emitted() {
+    // TV-1: failure 3, silent start 8, the same failure suppressed.
+    let (plain, observed, usage) = both_ways(&[FAILURE_3, START_8, FAILURE_3], 0).await;
+    assert_same_stream(&plain, &observed, "TV-1");
+    assert_eq!(observed.kinds(), [AgentEventKind::Error]);
+    // The dropped start and then the suppressed repeat, in stream order.
+    assert_eq!(
+        (usage.tokens_input, usage.tokens_output),
+        (Some(3), Some(1)),
+        "the suppressed failure restores 3 after the start"
+    );
+
+    // A start-only stream is silent, and its usage is the feed's alone.
+    let (plain, observed, usage) = both_ways(&[START_8], 1).await;
+    assert_same_stream(&plain, &observed, "start only");
+    assert!(observed.events.is_empty());
+    assert_eq!(
+        (usage.tokens_input, usage.tokens_output),
+        (Some(8), Some(4))
+    );
+}
+
+#[tokio::test]
+async fn an_emitted_record_never_reaches_the_feed() {
+    // Failure, a start and an emitted message: the feed holds only the start.
+    let message = r#"{"type":"item.completed","item":{"type":"agent_message","text":"hello"}}"#;
+    let done = r#"{"type":"turn.completed","usage":{"input_tokens":50}}"#;
+    let (_, observed, usage) = both_ways(&[FAILURE_3, START_8, message, done], 0).await;
+    assert_eq!(
+        observed.kinds(),
+        [
+            AgentEventKind::Error,
+            AgentEventKind::Output,
+            AgentEventKind::Done
+        ]
+    );
+    assert_eq!(usage.tokens_input, Some(8), "not the emitted 3 or 50");
+}
+
+#[tokio::test]
+async fn a_nested_error_item_is_never_fed_whatever_the_suppressed_twin_reports() {
+    // M-c: emitted nested error 9, silent start 8, the identical nested repeat
+    // (suppressed), EOF. One emission, and the feed holds 8: the nested item
+    // looks like a top-level error to the usage fold, so feeding it gives 9.
+    let (plain, observed, usage) = both_ways(&[NESTED_9, START_8, NESTED_9], 0).await;
+    assert_same_stream(&plain, &observed, "M-c");
+    assert_eq!(observed.kinds(), [AgentEventKind::Error]);
+    assert_eq!(usage.tokens_input, Some(8));
+}
+
+#[tokio::test]
+async fn invalid_and_unsupported_starts_leave_the_feed_empty() {
+    // TV-6.
+    let long_model = "m".repeat(64 * 1024 + 1);
+    for line in [
+        r#"{"type":"turn.started"}"#.to_owned(),
+        r#"{"type":"turn.started","usage":{"input_tokens":"x"}}"#.to_owned(),
+        r#"{"type":"turn.started","item":{"usage":{"input_tokens":8}}}"#.to_owned(),
+        r#"{"type":"item.started","usage":{"input_tokens":8},"model":"synthetic-model"}"#
+            .to_owned(),
+        r#"{"type":"turn.started","model":"   "}"#.to_owned(),
+        r#"{"type":"turn.started","model":"bad\u0007model"}"#.to_owned(),
+        json!({"type": "turn.started", "model": long_model}).to_string(),
+    ] {
+        let (plain, observed, usage) = both_ways(&[&line], 0).await;
+        assert_same_stream(&plain, &observed, &line);
+        assert_eq!(usage, RunUsage::default(), "{line}");
+    }
+}
+
+#[tokio::test]
+async fn the_feed_records_a_model_and_partial_counts_from_a_start() {
+    let (_, _, usage) = both_ways(
+        &[r#"{"type":"thread.started","model":"synthetic-model-x"}"#],
+        0,
+    )
+    .await;
+    assert_eq!(
+        usage,
+        RunUsage {
+            model: Some("synthetic-model-x".into()),
+            ..RunUsage::default()
+        }
+    );
+    let (_, _, usage) = both_ways(
+        &[r#"{"type":"turn.started","usage":{"output_tokens":0,"cached_input_tokens":2}}"#],
+        0,
+    )
+    .await;
+    assert_eq!(
+        (
+            usage.tokens_input,
+            usage.tokens_output,
+            usage.tokens_cache_read,
+            usage.model
+        ),
+        (None, Some(0), Some(2), None)
+    );
+}
+
+#[tokio::test]
+async fn a_truncated_line_after_a_start_keeps_the_start_and_the_baseline_fallback() {
+    // TV-4 with legacy framing: failure 3, silent start 8, then a line the
+    // reader truncates inside a string, then EOF. The fallback `Output` is the
+    // baseline's, byte for byte, and the prior usage of 8 stays intact.
+    let oversized = format!(
+        r#"{{"type":"turn.completed","usage":{{"input_tokens":999}},"result":"{}"}}"#,
+        "x".repeat(40_000)
+    );
+    let (plain, observed, usage) = both_ways(&[FAILURE_3, START_8, &oversized], 0).await;
+    assert_same_stream(&plain, &observed, "truncation");
+    assert_eq!(
+        observed.kinds(),
+        [AgentEventKind::Error, AgentEventKind::Output]
+    );
+    assert!(observed.events[1].data.is_string(), "the fallback fragment");
+    assert_eq!(usage.tokens_input, Some(8));
+}
+
+// ── The default method, for every adapter that does not override it ───────
+
+#[derive(Default)]
+struct DelegationSpy {
+    executed: std::sync::atomic::AtomicUsize,
+    fail: bool,
+}
+
+#[async_trait::async_trait]
+impl Adapter for DelegationSpy {
+    fn kind(&self) -> &'static str {
+        "spy"
+    }
+
+    async fn test(&self) -> orch_core::adapter::AdapterTestResult {
+        orch_core::adapter::AdapterTestResult::ok("1")
+    }
+
+    fn execute(
+        &self,
+        _params: ExecuteParams,
+    ) -> Result<orch_core::adapter::ExecuteHandle, orch_core::adapter::AdapterError> {
+        self.executed
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.fail {
+            return Err(orch_core::adapter::AdapterError::new("spy failure", None));
+        }
+        Ok(orch_core::adapter::ExecuteHandle {
+            pid: 4242,
+            events: Box::pin(futures::stream::empty()),
+        })
+    }
+
+    async fn stop(&self, _pid: u32) -> orch_core::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn the_default_observing_launch_calls_execute_once_and_leaves_the_feed_empty() {
+    // M-g: bypassing the default's delegation reaches no `execute` at all.
+    for fail in [false, true] {
+        let spy = DelegationSpy {
+            fail,
+            ..DelegationSpy::default()
+        };
+        let feed = orch_core::UsageFeed::new("spy");
+        let result = spy.execute_observing(run_params(), feed.clone());
+        assert_eq!(spy.executed.load(std::sync::atomic::Ordering::SeqCst), 1);
+        match result {
+            Ok(handle) => assert!(!fail && handle.pid == 4242),
+            Err(error) => assert!(fail && error.message == "spy failure"),
+        }
+        assert_eq!(drained(&feed), RunUsage::default());
+    }
+}
+
+#[tokio::test]
+async fn every_registered_adapter_launches_the_same_either_way_and_only_codex_feeds() {
+    // TV-9: eight kinds, the same stream and terminal error through both entry
+    // points; none but Codex may have anything in its feed.
+    let lines = [
+        START_8,
+        FAILURE_3,
+        "plain text",
+        r#"{"type":"result","usage":{"input_tokens":7}}"#,
+    ];
+    for kind in orch_infra::adapters::registry::REGISTRATION_ORDER {
+        let feed = orch_core::UsageFeed::new(kind);
+        let launch = |observing: bool| {
+            let feed = feed.clone();
+            let pm = ScriptedProcessManager::new(Script::lines(lines));
+            let registry = orch_infra::adapters::registry::build_registry_with_clock(
+                Arc::clone(&pm) as Arc<dyn ProcessManager>,
+                fixed_clock(),
+            );
+            async move {
+                let adapter = registry.require(kind).expect("registered");
+                let launched = if observing {
+                    adapter.execute_observing(run_params(), feed)
+                } else {
+                    adapter.execute(run_params())
+                };
+                match launched {
+                    Ok(handle) => {
+                        let pid_is_set = handle.pid != 0;
+                        let collected = collect(handle).await;
+                        (pid_is_set, Some(collected.events), collected.error)
+                    }
+                    Err(error) => (false, None, Some(error)),
+                }
+            }
+        };
+        let plain = launch(false).await;
+        let observed = launch(true).await;
+        assert_eq!(plain, observed, "{kind}");
+        if kind != "codex" {
+            assert_eq!(drained(&feed), RunUsage::default(), "{kind}");
+        }
+    }
+}

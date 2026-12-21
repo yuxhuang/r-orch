@@ -20,15 +20,18 @@ use async_trait::async_trait;
 use orch_core::adapter::{
     Adapter, AdapterError, AdapterTestResult, AgentEvent, ExecuteHandle, ExecuteParams,
 };
+use orch_core::process::ExitOutcome;
 use orch_core::test_support::{
-    FakeAdapter, FakeConfigStore, FakeExecuteCall, done_event, make_agent, make_run, make_task,
-    output_event,
+    FakeAdapter, FakeConfigStore, FakeExecuteCall, FakeProcessManager, done_event, make_agent,
+    make_run, make_task, output_event,
 };
 use orch_core::{EffortPreparation, storage::ConfigStore};
 use orch_domain::{
     Agent, AgentStatus, OrchestratorConfig, PromptConfig, PromptMode, ReasoningEffort, Run,
     RunEvent, RunEventType, RunStatus, Task, TaskStatus,
 };
+use orch_infra::adapters::CodexAdapter;
+use orch_infra::template::{LiquidTemplateEngine, render_prompt};
 use serde_json::json;
 
 use super::harness::{Harness, NOW_ISO, config_with_concurrency, test_config};
@@ -695,6 +698,110 @@ async fn a_still_draining_collector_defers_the_retry_until_its_window_is_final()
         .expect("retry context");
     assert_eq!(retry.previous_output, "evidence");
     assert_eq!(retry.source_run_id.as_deref(), Some("run_new"));
+}
+
+// ── Model-only lifecycle records at the retry tail boundary ──────────────
+
+#[tokio::test]
+async fn normal_retry_preserves_the_boundary_diagnostic_without_model_metadata() {
+    assert_retry_evidence_boundary(PromptMode::Normal).await;
+}
+
+#[tokio::test]
+async fn eco_retry_preserves_the_boundary_diagnostic_without_model_metadata() {
+    assert_retry_evidence_boundary(PromptMode::Eco).await;
+}
+
+async fn assert_retry_evidence_boundary(mode: PromptMode) {
+    const OUTSIDE: &str = "synthetic-older-diagnostic";
+    const BOUNDARY: &str = "synthetic-boundary-diagnostic";
+    const MIDDLE: &str = "synthetic-middle-output-024";
+    const MODEL: &str = "synthetic-lifecycle-model";
+
+    // Two diagnostics, then 48 outputs and a terminal diagnostic: the first
+    // is just outside the last 50, and the second is exactly at the boundary.
+    // An ordinary Output for the model-only start would evict the second.
+    let mut stdout = vec![
+        json!({"type": "error", "message": OUTSIDE}).to_string(),
+        json!({"type": "error", "message": BOUNDARY}).to_string(),
+    ];
+    for index in 0..48 {
+        let text = format!("synthetic-middle-output-{index:03} {}", ".".repeat(200));
+        stdout.push(
+            json!({"type": "item.completed", "item": {"type": "agent_message", "text": text}})
+                .to_string(),
+        );
+    }
+    stdout.push(json!({"type": "turn.started", "model": MODEL}).to_string());
+    stdout.push(
+        json!({"type": "turn.failed", "error": {"message": "synthetic-terminal-failure"}})
+            .to_string(),
+    );
+
+    let processes = Arc::new(
+        FakeProcessManager::new()
+            .with_stdout_lines(stdout)
+            .with_exit(ExitOutcome {
+                code: Some(1),
+                signal: None,
+            }),
+    );
+    let mut config = test_config();
+    config.defaults.agent.prompt_mode = mode;
+    let retry_delay = config.scheduling.retry_max_delay_ms;
+    let h = Harness::builder()
+        .tasks([make_task()])
+        .agents([Agent {
+            adapter: "codex".into(),
+            ..make_agent()
+        }])
+        .config(config)
+        .adapter_impl(Arc::new(CodexAdapter::new(processes.clone())))
+        .build();
+
+    dispatch_once(&h).await;
+    let first = h.runs.snapshot().pop().expect("first run");
+    assert_eq!(first.status, RunStatus::Failed);
+    let rows = h.runs.peek_events(&first.id);
+    for (row, diagnostic) in rows.iter().take(2).zip([OUTSIDE, BOUNDARY]) {
+        assert_eq!(row.event_type, RunEventType::Error);
+        assert!(row.data.as_str().unwrap().contains(diagnostic));
+    }
+
+    h.templates.calls.clear();
+    processes.set_stdout(b"{\"type\":\"turn.completed\"}\n".to_vec());
+    h.clock.advance_ms(retry_delay as i64 + 1);
+    h.tick().await.unwrap();
+    h.settle().await;
+    let context = h.templates.contexts().pop().expect("rendered retry");
+    let retry = context.retry.as_ref().expect("retry evidence");
+    assert_eq!(retry.source_run_id.as_deref(), Some(first.id.as_str()));
+
+    // The harness captures dispatch's context at the template seam. Render
+    // that exact context with production Liquid and the bundled templates.
+    let rendered = render_prompt(&LiquidTemplateEngine::new(), None, &context, None)
+        .await
+        .expect("render the dispatched retry context");
+    let prompt = &rendered.prompt;
+    let selected = &retry.previous_output;
+    let eco = mode == PromptMode::Eco;
+    assert_eq!(context.eco.is_some(), eco);
+    assert_eq!(
+        prompt.contains(&format!("preview of failed run `{}`", first.id)),
+        eco
+    );
+
+    // The midpoint is present in the selected window in both modes. Eco
+    // clips it at render time, while the boundary stays in the preview head.
+    let presence =
+        |text: &str| [OUTSIDE, BOUNDARY, MIDDLE, MODEL].map(|marker| text.contains(marker));
+    assert_eq!(
+        (presence(selected), presence(prompt)),
+        ([false, true, true, false], [false, true, !eco, false]),
+        "[older, boundary, midpoint, model] in (selected evidence, rendered prompt), \
+         with {} stored rows",
+        rows.len()
+    );
 }
 
 // ── Engine invariance under equal outputs (D8.1) ─────────────────────────
