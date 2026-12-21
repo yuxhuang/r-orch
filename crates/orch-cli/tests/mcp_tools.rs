@@ -22,15 +22,17 @@
 mod mcp_common;
 
 use std::collections::BTreeMap;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use mcp_common::{
-    DESTRUCTIVE, EXPECTED, McpServer, ProjectDir, READ_ONLY, Rendezvous, error_code,
-    initialized_project, initialized_project_unowned, orch_command, output_of, spawn_bounded,
-    tool_text,
+    DESTRUCTIVE, EVIDENCE_BUDGET, EXPECTED, McpServer, ProjectDir, READ_ONLY, Rendezvous, TIMEOUT,
+    error_code, initialized_project, initialized_project_unowned, orch_command, output_of,
+    read_tail, spawn_bounded, tool_text, wait_until,
 };
+use orch_proto::error::{ErrorCode, Execution};
 use serde_json::{Value, json};
 
 // ── fixtures ──────────────────────────────────────────────────────────────
@@ -77,17 +79,7 @@ impl Fx {
     /// A successful call's JSON value.
     fn ok(&mut self, tool: &str, arguments: Value) -> Value {
         let response = self.call(tool, arguments.clone());
-        assert!(
-            response.get("error").is_none(),
-            "{tool} {arguments} returned a protocol error: {response}"
-        );
-        assert_eq!(
-            response["result"]["isError"],
-            json!(false),
-            "{tool} {arguments} returned a tool error: {response}"
-        );
-        serde_json::from_str(tool_text(&response))
-            .unwrap_or_else(|err| panic!("{tool} text is not JSON ({err}): {response}"))
+        successful_tool_value(tool, &arguments, &response)
     }
 
     /// The text of a tool-level failure (`isError: true`); fails the test on a
@@ -209,6 +201,20 @@ impl Fx {
         std::fs::write(self.root().join(name), text).expect("write document");
         name.to_owned()
     }
+}
+
+fn successful_tool_value(tool: &str, arguments: &Value, response: &Value) -> Value {
+    assert!(
+        response.get("error").is_none(),
+        "{tool} {arguments} returned a protocol error: {response}"
+    );
+    assert_eq!(
+        response["result"]["isError"],
+        json!(false),
+        "{tool} {arguments} returned a tool error: {response}"
+    );
+    serde_json::from_str(tool_text(response))
+        .unwrap_or_else(|err| panic!("{tool} text is not JSON ({err}): {response}"))
 }
 
 /// `orch --json <args>` in `cwd`; the parsed stdout, or a failure with stderr.
@@ -2131,15 +2137,522 @@ fn assert_only_g1s_autonomous_tasks_were_cancelled(fx: &Fx, s: &SharedAssignee) 
     }
 }
 
+/// The most bytes of the daemon's log a failure diagnostic reads.
+const DAEMON_LOG_TAIL_BYTES: usize = 64 * 1024;
+
+/// The daemon's recorded outcome of the one `goal.status` operation, from
+/// the retained log tail collected after a read failure. Only the outcome,
+/// operation, connection request ID, duration and known error enums are rendered.
+fn daemon_goal_status_evidence(log: &Path, tail_bytes: usize) -> String {
+    let tail = match read_tail(log, tail_bytes) {
+        Ok(tail) => tail,
+        // The kind only: an error's text names the path.
+        Err(err) => return format!("daemon log snapshot unavailable ({:?})", err.kind()),
+    };
+    let window = format!("the last {} of {} bytes", tail.bytes.len(), tail.file_len);
+    match goal_status_outcome(&String::from_utf8_lossy(&tail.bytes)) {
+        Some(outcome) => format!("daemon log snapshot, {window}: {outcome}"),
+        None => format!(
+            "daemon log snapshot, {window}: no matching goal.status outcome in the snapshot"
+        ),
+    }
+}
+
+/// The newest matching session event. Read the fields in the order emitted
+/// by the session logger, so trailing text cannot supply or replace a field.
+fn goal_status_outcome(log: &str) -> Option<String> {
+    log.lines().rev().find_map(|line| {
+        let record = line.strip_prefix("DEBUG orch_daemon::session: ")?;
+        let mut fields = record.split_ascii_whitespace();
+        let outcome = match fields.next()? {
+            outcome @ ("ok" | "err") => outcome,
+            _ => return None,
+        };
+        if fields.next()? != "op=\"goal.status\"" {
+            return None;
+        }
+
+        let mut rendered = format!("{outcome} op=goal.status");
+        if let Some(id) = fields
+            .next()
+            .and_then(|field| decimal_log_field(field, "id="))
+        {
+            rendered.push_str(&format!(" id={id}"));
+        }
+        if outcome == "err" {
+            if let Some(code) = fields.next().and_then(|field| field.strip_prefix("code=")) {
+                let mut known = ErrorCode::PROTOCOL_2
+                    .into_iter()
+                    .chain(ErrorCode::NEW_IN_PROTOCOL_3);
+                if let Some(code) = known.find(|value| format!("{value:?}") == code) {
+                    rendered.push_str(&format!(" code={code:?}"));
+                }
+            }
+            if let Some(execution) = fields
+                .next()
+                .and_then(|field| field.strip_prefix("execution="))
+            {
+                let known = [
+                    Execution::NotExecuted,
+                    Execution::Completed,
+                    Execution::Unknown,
+                ];
+                if let Some(execution) = known
+                    .into_iter()
+                    .find(|value| format!("{value:?}") == execution)
+                {
+                    rendered.push_str(&format!(" execution={execution:?}"));
+                }
+            }
+        }
+        if let Some(elapsed) = fields
+            .next()
+            .and_then(|field| decimal_log_field(field, "elapsed_ms="))
+        {
+            rendered.push_str(&format!(" elapsed_ms={elapsed}"));
+        }
+        Some(rendered)
+    })
+}
+
+fn decimal_log_field(field: &str, prefix: &str) -> Option<u64> {
+    let value = field.strip_prefix(prefix)?;
+    if !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok()
+}
+
 #[test]
 fn default_mode_pausing_g1_cancels_only_g1s_own_autonomous_tasks() {
-    let mut fx = Fx::new();
+    let mut dir = initialized_project_unowned("p");
+    // The daemon logs the operation's outcome before queuing its socket reply.
+    // Keep that evidence available if the MCP client never receives its frame.
+    dir.start_daemon_with_env(&[("RUST_LOG", Path::new("orch_daemon::session=debug"))]);
+    let mut fx = Fx::on(dir, &[], &[]);
     let s = shared_assignee(&mut fx);
-    let paused = fx.ok("goal_status", json!({"id": s.g1, "status": "paused"}));
+    let daemon_log = fx.dir.daemon().socket_dir().join("daemon.err");
+    let arguments = json!({"id": s.g1, "status": "paused"});
+    let request = fx.server.send_request(
+        "tools/call",
+        json!({"name": "goal_status", "arguments": arguments}),
+    );
+    let response = fx.server.read_response_with_diagnostic(request, move || {
+        daemon_goal_status_evidence(&daemon_log, DAEMON_LOG_TAIL_BYTES)
+    });
+    let paused = successful_tool_value("goal_status", &arguments, &response);
     assert_eq!(paused["status"], "paused");
     assert_only_g1s_autonomous_tasks_were_cancelled(&fx, &s);
     let agent = fx.cli(&["agent", "status", &s.agent]);
     assert_eq!(agent["id"], json!(s.agent));
+}
+
+// ── the failure diagnostics of a response read ────────────────────────────
+//
+// A child that never answers stands in for a lost response, so these need no
+// daemon and no project. Every outcome below is certain rather than timed: no
+// frame can ever arrive, and a collector either cannot finish or finishes
+// immediately.
+
+fn stand_in_root() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .expect("stand-in fixture directory")
+}
+
+fn stand_in_command(program: &str, root: &Path) -> Command {
+    let mut command = Command::new(program);
+    command
+        .env_clear()
+        .current_dir(root)
+        .env("HOME", root)
+        .env("PATH", "/usr/bin:/bin");
+    command
+}
+
+#[test]
+fn stand_ins_run_in_the_fixture_root_with_only_private_home_and_system_path() {
+    let dir = stand_in_root();
+    let root = dir.path();
+    let environment = output_of(&mut stand_in_command("env", root));
+    assert!(environment.status.success(), "env failed");
+    let text = String::from_utf8(environment.stdout).expect("environment text");
+    let mut entries: Vec<_> = text.lines().collect();
+    entries.sort();
+    assert_eq!(entries.len(), 2, "only HOME and PATH should be set");
+    assert_eq!(
+        entries,
+        [
+            format!("HOME={}", root.display()),
+            "PATH=/usr/bin:/bin".to_owned()
+        ]
+    );
+
+    let cwd = output_of(&mut stand_in_command("pwd", root));
+    assert!(cwd.status.success(), "pwd failed");
+    assert_eq!(
+        Path::new(String::from_utf8(cwd.stdout).expect("cwd text").trim_end()),
+        root.canonicalize().expect("physical fixture directory")
+    );
+}
+
+/// A server that reads its stdin and never writes a frame. It holds its stdout
+/// open (as fd 3) while `cat` sends its own output to /dev/null.
+fn silent_server(root: &Path) -> McpServer {
+    let mut command = stand_in_command("sh", root);
+    command.args(["-c", "exec cat 3>&1 >/dev/null"]);
+    McpServer::spawn_command(command)
+}
+
+/// The message a failing `read` panics with.
+fn failure_message(read: impl FnOnce()) -> String {
+    let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(read))
+        .expect_err("the read was expected to fail");
+    payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| {
+            payload
+                .downcast_ref::<&str>()
+                .map(|text| (*text).to_owned())
+        })
+        .expect("a text panic payload")
+}
+
+#[test]
+fn a_timed_out_read_reports_the_original_timeout_the_writer_sample_and_the_collected_evidence() {
+    let dir = stand_in_root();
+    let mut server = silent_server(dir.path());
+    let id = server.send_request("ping", json!({}));
+    let limit = Duration::from_millis(50);
+    let message = failure_message(|| {
+        server.read_response_bounded(
+            id,
+            limit,
+            EVIDENCE_BUDGET,
+            Some(Box::new(|| "the daemon said so".to_owned())),
+        );
+    });
+    assert!(
+        message.starts_with("timed out after 50ms waiting for the response to request 1."),
+        "{message}"
+    );
+    assert!(
+        message.contains("at the failure: stdin flushed ") && message.contains("/1 queued frames"),
+        "{message}"
+    );
+    assert!(
+        message.ends_with("collected after the failure, within 1s: the daemon said so"),
+        "{message}"
+    );
+}
+
+#[test]
+fn a_closed_stdout_reports_the_eof_the_writer_sample_and_the_collected_evidence() {
+    let dir = stand_in_root();
+    let mut server = McpServer::spawn_command(stand_in_command("true", dir.path()));
+    let message = failure_message(|| {
+        server.read_response_bounded(
+            7,
+            TIMEOUT,
+            EVIDENCE_BUDGET,
+            Some(Box::new(|| "evidence after eof".to_owned())),
+        );
+    });
+    assert!(
+        message.starts_with("the server closed stdout before the response to request 7."),
+        "{message}"
+    );
+    assert!(
+        message.contains("stdin flushed 0/0 queued frames"),
+        "{message}"
+    );
+    assert!(message.ends_with("evidence after eof"), "{message}");
+}
+
+#[test]
+fn a_read_without_a_collector_fails_with_the_original_timeout_alone() {
+    let dir = stand_in_root();
+    let mut server = silent_server(dir.path());
+    let message = failure_message(|| {
+        server.read_response_bounded(3, Duration::from_millis(50), EVIDENCE_BUDGET, None);
+    });
+    assert!(message.starts_with("timed out after 50ms waiting for the response to request 3."));
+    assert!(
+        !message.contains("collected after the failure"),
+        "{message}"
+    );
+}
+
+#[test]
+fn a_stalled_evidence_collector_is_abandoned_and_the_original_timeout_is_still_raised() {
+    let dir = stand_in_root();
+    let mut server = silent_server(dir.path());
+    // The collector waits on a channel nobody sends on until the test is over:
+    // a read of a filesystem that does not answer.
+    let (release, stalled) = std::sync::mpsc::channel::<()>();
+    let message = failure_message(|| {
+        server.read_response_bounded(
+            1,
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+            Some(Box::new(move || {
+                let _ = stalled.recv_timeout(Duration::from_secs(20));
+                "the stalled collector's text".to_owned()
+            })),
+        );
+    });
+    drop(release);
+    assert!(
+        message.starts_with("timed out after 50ms waiting for the response to request 1."),
+        "{message}"
+    );
+    assert!(
+        message.ends_with("unavailable: not collected within 50ms"),
+        "{message}"
+    );
+    assert!(!message.contains("stalled collector's text"), "{message}");
+}
+
+#[test]
+fn a_panicking_evidence_collector_still_leaves_the_original_failure() {
+    let dir = stand_in_root();
+    let mut server = silent_server(dir.path());
+    let message = failure_message(|| {
+        server.read_response_bounded(
+            1,
+            Duration::from_millis(50),
+            EVIDENCE_BUDGET,
+            Some(Box::new(|| panic!("the collector broke"))),
+        );
+    });
+    assert!(message.starts_with("timed out after 50ms waiting for the response to request 1."));
+    assert!(
+        message.ends_with("unavailable: the evidence collector panicked"),
+        "{message}"
+    );
+}
+
+#[test]
+fn evidence_is_cut_to_its_byte_bound_and_stripped_of_control_characters() {
+    let dir = stand_in_root();
+    let mut server = silent_server(dir.path());
+    let message = failure_message(|| {
+        server.read_response_bounded(
+            1,
+            Duration::from_millis(50),
+            EVIDENCE_BUDGET,
+            Some(Box::new(|| {
+                format!("a\u{1b}[31mb\n{}", "z".repeat(100_000))
+            })),
+        );
+    });
+    let evidence = message
+        .split_once("collected after the failure, within 1s: ")
+        .expect("evidence present")
+        .1;
+    assert!(evidence.starts_with("a?[31mb?zzz"), "{evidence}");
+    assert!(evidence.ends_with("..."), "{evidence}");
+    assert!(
+        evidence.len() == mcp_common::EVIDENCE_MAX_BYTES,
+        "{}",
+        evidence.len()
+    );
+}
+
+#[test]
+fn evidence_keeps_an_exact_fit_and_trims_on_a_utf8_boundary_to_make_room_for_the_marker() {
+    let prefix = "a".repeat(mcp_common::EVIDENCE_MAX_BYTES - 4);
+    let exact = format!("{prefix}éé");
+    assert_eq!(
+        mcp_common::collect_evidence(EVIDENCE_BUDGET, {
+            let exact = exact.clone();
+            move || exact
+        }),
+        exact
+    );
+    let over = format!("{exact}z");
+    assert_eq!(
+        mcp_common::collect_evidence(EVIDENCE_BUDGET, move || over),
+        format!("{prefix}...")
+    );
+}
+
+/// A server that does not read its stdin until a line arrives on `release`.
+fn server_that_reads_after_release(dir: &Path) -> (McpServer, PathBuf) {
+    const FIFO: &str = "release.fifo";
+    let release = dir.join(FIFO);
+    let made = output_of(stand_in_command("mkfifo", dir).args(["-m", "600", FIFO]));
+    assert!(made.status.success(), "mkfifo failed");
+    let mut command = stand_in_command("sh", dir);
+    command.args([
+        "-c",
+        "read -r _ <\"$1\"; exec cat 3>&1 >/dev/null",
+        "sh",
+        FIFO,
+    ]);
+    (McpServer::spawn_command(command), release)
+}
+
+#[test]
+fn a_writer_that_flushes_after_the_failure_is_reported_as_it_was_at_the_failure() {
+    let dir = stand_in_root();
+    let (mut server, release) = server_that_reads_after_release(dir.path());
+    let metadata = release.metadata().expect("release FIFO");
+    assert!(metadata.file_type().is_fifo());
+    assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+    let progress = server.writer_progress();
+    // Far past a pipe's capacity: the writer thread blocks in `write_all`
+    // until the child reads, so exactly nothing has been flushed.
+    server.send_raw_line(&"x".repeat(4 * 1024 * 1024));
+    let collector_progress = progress.clone();
+    let message = failure_message(|| {
+        server.read_response_bounded(
+            1,
+            Duration::from_millis(50),
+            Duration::from_secs(30),
+            Some(Box::new(move || {
+                // The evidence work lets the child read, and so lets the
+                // writer finish, before it returns.
+                std::fs::write(release, "go\n").expect("release the child");
+                assert!(
+                    wait_until(Duration::from_secs(20), || collector_progress.flushed()
+                        == 1),
+                    "the released writer never finished"
+                );
+                "the writer finished during evidence collection".to_owned()
+            })),
+        );
+    });
+    assert!(
+        message.contains("at the failure: stdin flushed 0/1 queued frames"),
+        "{message}"
+    );
+    assert!(
+        message.ends_with("the writer finished during evidence collection"),
+        "{message}"
+    );
+    assert_eq!(progress.flushed(), 1, "the later flush did happen");
+}
+
+// ── the daemon-log evidence ───────────────────────────────────────────────
+
+const OK_LINE: &str = "DEBUG orch_daemon::session: ok op=\"goal.status\" id=1 elapsed_ms=27";
+
+#[test]
+fn a_missing_daemon_log_is_reported_by_its_error_kind_without_its_path() {
+    let dir = tempfile::tempdir().expect("scratch directory");
+    let missing = dir.path().join("no-such-daemon-log");
+    let evidence = daemon_goal_status_evidence(&missing, DAEMON_LOG_TAIL_BYTES);
+    assert_eq!(evidence, "daemon log snapshot unavailable (NotFound)");
+}
+
+#[test]
+fn the_daemon_log_read_stays_within_its_byte_cap_however_large_the_log() {
+    let dir = tempfile::tempdir().expect("scratch directory");
+    let log = dir.path().join("daemon.err");
+    let mut text = format!("{OK_LINE}\n");
+    text.push_str(
+        &"DEBUG orch_daemon::session: ok op=\"status\" id=2 elapsed_ms=1\n".repeat(20_000),
+    );
+    std::fs::write(&log, &text).expect("write the log");
+    let tail = read_tail(&log, 512).expect("read the tail");
+    assert!(tail.bytes.len() <= 512, "{}", tail.bytes.len());
+    assert_eq!(tail.file_len, text.len() as u64);
+    // The older goal.status line is far outside the window.
+    let evidence = daemon_goal_status_evidence(&log, 512);
+    assert!(
+        evidence.ends_with("no matching goal.status outcome in the snapshot")
+            && evidence.contains("the last "),
+        "{evidence}"
+    );
+}
+
+#[test]
+fn a_tail_window_that_cuts_a_line_drops_the_partial_line_and_keeps_a_whole_first_line() {
+    let dir = tempfile::tempdir().expect("scratch directory");
+    let log = dir.path().join("log");
+    std::fs::write(&log, "AAAA\nBBBB\nCCCC\n").expect("write the log");
+    // A 7-byte window starts inside `BBBB`.
+    assert_eq!(read_tail(&log, 7).expect("tail").bytes, b"CCCC\n");
+    // A 10-byte window starts exactly on the line boundary before `BBBB`.
+    assert_eq!(read_tail(&log, 10).expect("tail").bytes, b"BBBB\nCCCC\n");
+    // A window larger than the file is the whole file.
+    assert_eq!(
+        read_tail(&log, 4096).expect("tail").bytes,
+        b"AAAA\nBBBB\nCCCC\n"
+    );
+    // A window inside one line holds no whole line.
+    assert_eq!(read_tail(&log, 3).expect("tail").bytes, b"");
+}
+
+#[test]
+fn an_outcome_line_renders_only_its_allowlisted_fields() {
+    let line = format!("{OK_LINE} path=\"/home/someone/.private\" token=abc123");
+    let rendered = goal_status_outcome(&line).expect("an outcome");
+    assert_eq!(rendered, "ok op=goal.status id=1 elapsed_ms=27");
+}
+
+#[test]
+fn an_error_outcome_renders_its_code_and_execution_state() {
+    let line = "DEBUG orch_daemon::session: err op=\"goal.status\" id=4 code=InvalidArguments execution=NotExecuted elapsed_ms=3";
+    assert_eq!(
+        goal_status_outcome(line).expect("an outcome"),
+        "err op=goal.status id=4 code=InvalidArguments execution=NotExecuted elapsed_ms=3"
+    );
+}
+
+#[test]
+fn an_outcome_field_that_is_not_a_plain_value_is_left_out_not_echoed() {
+    let line = "DEBUG orch_daemon::session: ok op=\"goal.status\" id=1;ls elapsed_ms=2x code=a/b";
+    assert_eq!(
+        goal_status_outcome(line).expect("an outcome"),
+        "ok op=goal.status"
+    );
+}
+
+#[test]
+fn a_newer_operation_only_line_cannot_hide_a_session_outcome() {
+    let line = "DEBUG orch_daemon::session: op=\"goal.status\" id=9";
+    assert_eq!(goal_status_outcome(line), None);
+    let log = format!("{OK_LINE}\n{line}\n");
+    assert_eq!(
+        goal_status_outcome(&log).as_deref(),
+        Some("ok op=goal.status id=1 elapsed_ms=27")
+    );
+}
+
+#[test]
+fn outcome_shaped_text_from_another_event_is_ignored() {
+    for line in [
+        "DEBUG orch_daemon::other: ok op=\"goal.status\" id=4 elapsed_ms=3",
+        "DEBUG orch_daemon::session: handled ok op=\"goal.status\" id=4 elapsed_ms=3",
+        "DEBUG orch_daemon::session: ok op=\"goal.status.extra\" id=4 elapsed_ms=3",
+    ] {
+        assert_eq!(goal_status_outcome(line), None, "{line}");
+    }
+}
+
+#[test]
+fn an_error_outcome_omits_unknown_enum_values_and_ignores_trailing_text() {
+    let line = "DEBUG orch_daemon::session: err op=\"goal.status\" id=4 code=PrivateCode execution=PrivateState elapsed_ms=3 details=ok id=88 code=Conflict execution=Completed elapsed_ms=30 ok";
+    assert_eq!(
+        goal_status_outcome(line).as_deref(),
+        Some("err op=goal.status id=4 elapsed_ms=3")
+    );
+}
+
+#[test]
+fn the_newest_goal_status_outcome_wins_and_other_operations_are_ignored() {
+    let log = format!(
+        "{OK_LINE}\nDEBUG orch_daemon::session: err op=\"goal.status\" id=2 code=InvalidArguments execution=NotExecuted elapsed_ms=1\nDEBUG orch_daemon::session: ok op=\"status\" id=3 elapsed_ms=5\n"
+    );
+    assert_eq!(
+        goal_status_outcome(&log).expect("an outcome"),
+        "err op=goal.status id=2 code=InvalidArguments execution=NotExecuted elapsed_ms=1"
+    );
+    assert_eq!(goal_status_outcome("nothing here\n"), None);
 }
 
 #[test]

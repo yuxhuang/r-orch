@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -28,6 +29,15 @@ use daemon::TestDaemon;
 
 /// Deadline for every single read from, and wait on, the server.
 pub const TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A separate, explicit budget for gathering fixture evidence once a response
+/// read has already failed. It never extends [`TIMEOUT`]: the read has failed
+/// by then, and when this budget runs out the original failure is reported
+/// without the evidence.
+pub const EVIDENCE_BUDGET: Duration = Duration::from_secs(1);
+
+/// The most bytes of collected evidence text a failure message carries.
+pub const EVIDENCE_MAX_BYTES: usize = 2048;
 
 /// How long a whole `orch mcp` process may take to exit after EOF or a signal.
 /// Distinct from [`TIMEOUT`]: shutdown drains the SDK (design D16, D21 bound).
@@ -486,6 +496,120 @@ pub struct Exit {
     pub stderr: String,
 }
 
+/// What a failed read asks a fixture to collect as evidence. It runs on a
+/// thread of its own and must not borrow from the test.
+pub type Evidence = Box<dyn FnOnce() -> String + Send + 'static>;
+
+/// How far the stdin writer had got when it was sampled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WriterObservation {
+    /// Frames handed to the writer thread.
+    pub queued: usize,
+    /// Frames it had written and flushed, as far as it had counted them.
+    pub flushed: usize,
+}
+
+/// The stdin writer's flush count, for a thread that cannot borrow the server.
+#[derive(Clone)]
+pub struct WriterProgress(Arc<AtomicUsize>);
+
+impl WriterProgress {
+    pub fn flushed(&self) -> usize {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// Run `collect` on a thread of its own and wait for it at most `budget`.
+///
+/// What comes back is the collector's text (control characters replaced and
+/// cut to [`EVIDENCE_MAX_BYTES`]), or a fixed statement that nothing could be
+/// collected: the collector overran the budget, panicked, or could not start.
+/// A collector that overruns is abandoned, never joined, because joining is
+/// what would block on a stalled read.
+pub fn collect_evidence(
+    budget: Duration,
+    collect: impl FnOnce() -> String + Send + 'static,
+) -> String {
+    let (done, collected) = mpsc::channel();
+    let started = thread::Builder::new()
+        .name("mcp-failure-evidence".to_owned())
+        .spawn(move || {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(collect));
+            let _ = done.send(outcome);
+        });
+    if started.is_err() {
+        return "unavailable: the evidence collector could not start".to_owned();
+    }
+    match collected.recv_timeout(budget) {
+        Ok(Ok(text)) => bounded_text(&text, EVIDENCE_MAX_BYTES),
+        Ok(Err(_)) => "unavailable: the evidence collector panicked".to_owned(),
+        Err(RecvTimeoutError::Timeout) => {
+            format!("unavailable: not collected within {budget:?}")
+        }
+        Err(RecvTimeoutError::Disconnected) => {
+            "unavailable: the evidence collector ended without a result".to_owned()
+        }
+    }
+}
+
+/// `text` with control characters replaced by `?`. The byte limit includes
+/// the truncation marker, and the retained prefix ends at a UTF-8 boundary.
+fn bounded_text(text: &str, max: usize) -> String {
+    const MARKER: &str = "...";
+    let mut out = String::new();
+    for ch in text.chars() {
+        let ch = if ch.is_control() { '?' } else { ch };
+        if out.len() + ch.len_utf8() > max {
+            if max >= MARKER.len() {
+                while out.len() > max - MARKER.len() {
+                    out.pop();
+                }
+                out.push_str(MARKER);
+            }
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// The end of a log file, read without reading the rest of it.
+#[derive(Debug)]
+pub struct LogTail {
+    /// Whole lines only: a line the window cut through is dropped.
+    pub bytes: Vec<u8>,
+    /// The file's length when it was opened.
+    pub file_len: u64,
+}
+
+/// Read at most `max_bytes` from the end of the file at `path`, plus one byte
+/// of context to tell whether the window starts on a line boundary. The read
+/// does not grow with the file.
+pub fn read_tail(path: &Path, max_bytes: usize) -> std::io::Result<LogTail> {
+    use std::io::{Seek, SeekFrom};
+    let mut file = std::fs::File::open(path)?;
+    let file_len = file.metadata()?.len();
+    let window_start = file_len.saturating_sub(max_bytes as u64);
+    // One byte earlier, so a window that starts exactly after a newline keeps
+    // its first line.
+    let read_from = window_start.saturating_sub(1);
+    file.seek(SeekFrom::Start(read_from))?;
+    let mut bytes = Vec::new();
+    // Never more than the length seen when the file was opened, so a log that
+    // keeps growing cannot grow the read.
+    file.take(file_len - read_from).read_to_end(&mut bytes)?;
+    if read_from < window_start {
+        // `bytes[0]` precedes the window.
+        match bytes.iter().position(|byte| *byte == b'\n') {
+            Some(newline) => {
+                bytes.drain(..=newline);
+            }
+            None => bytes.clear(),
+        }
+    }
+    Ok(LogTail { bytes, file_len })
+}
+
 /// A running `orch mcp` and the channels reading its output.
 pub struct McpServer {
     child: Child,
@@ -494,6 +618,10 @@ pub struct McpServer {
     stdin: Option<Sender<Vec<u8>>>,
     /// Why the writer thread gave up, if it did (a broken pipe: the server is gone).
     write_failure: Arc<Mutex<Option<String>>>,
+    /// Frames handed to the writer thread (counted on the test thread).
+    queued_writes: usize,
+    /// Frames the writer thread has finished writing and flushing.
+    flushed_writes: Arc<AtomicUsize>,
     frames: Receiver<String>,
     stderr: Arc<Mutex<String>>,
     /// The two output readers and the stdin writer.
@@ -525,8 +653,14 @@ impl McpServer {
                 None => command.env_remove(key),
             };
         }
-        // Its own process group, so a failed test can kill the server and
-        // everything it started (a probe, an adapter) in one go.
+        Self::spawn_command(command)
+    }
+
+    /// Spawn `command` as the server: piped stdio, and its own process group,
+    /// so a failed test can kill it and everything it started (a probe, an
+    /// adapter) in one go. A test of the harness itself passes a stand-in
+    /// child (`cat`, `sh -c ...`) here instead of `orch mcp`.
+    pub fn spawn_command(mut command: Command) -> Self {
         #[cfg(unix)]
         own_process_group(&mut command);
         let mut child = command
@@ -569,12 +703,15 @@ impl McpServer {
         let (lines, queued) = mpsc::channel::<Vec<u8>>();
         let write_failure = Arc::new(Mutex::new(None));
         let failure = Arc::clone(&write_failure);
+        let flushed_writes = Arc::new(AtomicUsize::new(0));
+        let flushed = Arc::clone(&flushed_writes);
         let writer = Worker::spawn(move || {
             while let Ok(bytes) = queued.recv() {
                 if let Err(err) = stdin.write_all(&bytes).and_then(|()| stdin.flush()) {
                     *failure.lock().expect("write failure lock") = Some(err.to_string());
                     break;
                 }
+                flushed.fetch_add(1, Ordering::Relaxed);
             }
             // Dropping `stdin` here is the EOF the server sees.
         });
@@ -583,6 +720,8 @@ impl McpServer {
             child,
             stdin: Some(lines),
             write_failure,
+            queued_writes: 0,
+            flushed_writes,
             frames,
             stderr,
             threads: vec![stdout_reader, stderr_reader, writer],
@@ -619,6 +758,7 @@ impl McpServer {
                 self.stderr()
             );
         }
+        self.queued_writes += 1;
     }
 
     /// Send a request and return its whole response object (`result` or
@@ -699,13 +839,51 @@ impl McpServer {
     /// Read lines until the response with `id` arrives, within [`TIMEOUT`].
     /// Responses to other ids are kept for their own `read_response`.
     pub fn read_response(&mut self, id: u64) -> Value {
+        self.read_response_bounded(id, TIMEOUT, EVIDENCE_BUDGET, None)
+    }
+
+    /// [`Self::read_response`], and if the read fails (timeout or EOF) the
+    /// failure message also carries what `evidence` collects, within
+    /// [`EVIDENCE_BUDGET`]. See [`Self::read_response_bounded`].
+    pub fn read_response_with_diagnostic(
+        &mut self,
+        id: u64,
+        evidence: impl FnOnce() -> String + Send + 'static,
+    ) -> Value {
+        self.read_response_bounded(id, TIMEOUT, EVIDENCE_BUDGET, Some(Box::new(evidence)))
+    }
+
+    /// Wait up to `limit` for the response with `id`.
+    ///
+    /// When that fails, the stdin writer is sampled first, before any evidence
+    /// work. `evidence` then runs on its own thread and is waited for at most
+    /// `budget`: a collector that stalls (a hung filesystem read) or panics
+    /// costs the failure message its evidence and nothing else, and the
+    /// original timeout or EOF is still the failure raised. The two
+    /// observations are labelled with when they were taken.
+    pub fn read_response_bounded(
+        &mut self,
+        id: u64,
+        limit: Duration,
+        budget: Duration,
+        evidence: Option<Evidence>,
+    ) -> Value {
         if let Some(message) = self.pending.remove(&id) {
             return message;
         }
-        let deadline = Instant::now() + TIMEOUT;
+        let deadline = Instant::now() + limit;
+        let mut evidence = evidence;
         loop {
-            let (got, message) =
-                self.next_response_before(deadline, &format!("the response to request {id}"));
+            let (got, message) = match self.next_response_before(deadline) {
+                Ok(response) => response,
+                Err(err) => self.response_failure(
+                    err,
+                    &format!("the response to request {id}"),
+                    limit,
+                    budget,
+                    evidence.take(),
+                ),
+            };
             if got == id {
                 return message;
             }
@@ -719,12 +897,20 @@ impl McpServer {
             let message = self.pending.remove(&id).expect("pending id present");
             return (id, message);
         }
-        self.next_response_before(Instant::now() + TIMEOUT, waiting_for)
+        self.next_response_before(Instant::now() + TIMEOUT)
+            .unwrap_or_else(|err| {
+                self.response_failure(err, waiting_for, TIMEOUT, EVIDENCE_BUDGET, None)
+            })
     }
 
-    fn next_response_before(&mut self, deadline: Instant, waiting_for: &str) -> (u64, Value) {
+    fn next_response_before(
+        &mut self,
+        deadline: Instant,
+    ) -> Result<(u64, Value), RecvTimeoutError> {
         loop {
-            let line = self.read_line_before(deadline, waiting_for);
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let line = self.frames.recv_timeout(remaining)?;
+            self.seen.push(line.clone());
             // A non-JSON line is kept in `seen` for the stdout-discipline
             // assertion; it can never be a response, so keep looking.
             let Ok(message) = serde_json::from_str::<Value>(&line) else {
@@ -734,30 +920,73 @@ impl McpServer {
                 continue;
             }
             if let Some(id) = message.get("id").and_then(Value::as_u64) {
-                return (id, message);
+                return Ok((id, message));
             }
         }
     }
 
-    fn read_line_before(&mut self, deadline: Instant, waiting_for: &str) -> String {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        match self.frames.recv_timeout(remaining) {
-            Ok(line) => {
-                self.seen.push(line.clone());
-                line
-            }
-            Err(RecvTimeoutError::Timeout) => panic!(
-                "timed out after {TIMEOUT:?} waiting for {waiting_for}. stdout so far: {:?}; stderr: {}; write failure: {:?}",
-                self.seen,
-                self.stderr(),
-                self.write_failure.lock().expect("write failure lock")
-            ),
-            Err(RecvTimeoutError::Disconnected) => panic!(
-                "the server closed stdout before {waiting_for}. stdout so far: {:?}; stderr: {}",
-                self.seen,
-                self.stderr()
-            ),
+    /// The stdin writer as it is right now. Observational: the writer thread
+    /// may complete a flush before it counts it, or after this returns.
+    pub fn writer_observation(&self) -> WriterObservation {
+        WriterObservation {
+            queued: self.queued_writes,
+            flushed: self.flushed_writes.load(Ordering::Relaxed),
         }
+    }
+
+    /// A handle on the writer's flush count that a collector thread can hold.
+    pub fn writer_progress(&self) -> WriterProgress {
+        WriterProgress(Arc::clone(&self.flushed_writes))
+    }
+
+    fn response_failure(
+        &self,
+        err: RecvTimeoutError,
+        waiting_for: &str,
+        limit: Duration,
+        budget: Duration,
+        evidence: Option<Evidence>,
+    ) -> ! {
+        // First, before any evidence work: what the writer had done *at the
+        // failure*. Anything the writer does afterwards is not this sample.
+        let writer = self.writer_observation();
+        let evidence = evidence.map(|collect| collect_evidence(budget, collect));
+        panic!(
+            "{}",
+            self.failure_report(err, waiting_for, limit, writer, budget, evidence)
+        );
+    }
+
+    /// The failure message: the original reason, the writer sample taken at
+    /// the failure, the output seen so far, and, labelled as taken after the
+    /// failure, whatever evidence was collected.
+    fn failure_report(
+        &self,
+        err: RecvTimeoutError,
+        waiting_for: &str,
+        limit: Duration,
+        writer: WriterObservation,
+        budget: Duration,
+        evidence: Option<String>,
+    ) -> String {
+        let reason = match err {
+            RecvTimeoutError::Timeout => format!("timed out after {limit:?} waiting for"),
+            RecvTimeoutError::Disconnected => "the server closed stdout before".to_owned(),
+        };
+        let mut report = format!(
+            "{reason} {waiting_for}. at the failure: stdin flushed {}/{} queued frames (a sample: a write can finish after it); stdout so far: {:?}; stderr: {}; write failure: {:?}",
+            writer.flushed,
+            writer.queued,
+            self.seen,
+            self.stderr(),
+            self.write_failure.lock().expect("write failure lock"),
+        );
+        if let Some(evidence) = evidence {
+            report.push_str(&format!(
+                "; collected after the failure, within {budget:?}: {evidence}"
+            ));
+        }
+        report
     }
 
     /// Close stdin (EOF) without waiting.
