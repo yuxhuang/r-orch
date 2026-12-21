@@ -2,6 +2,13 @@
 //! No Agent row exists for the worker's agent at any point; every case checks
 //! that, and the durable state and effect counts, not only the return value.
 use super::*;
+#[cfg(target_os = "linux")]
+use orch_infra::{
+    data_dir::DataDirError, process::EnvSnapshot, skills::FileSkillLoader, sqlite::SqliteStorage,
+    storage::Paths, template::LiquidTemplateEngine,
+};
+#[cfg(target_os = "linux")]
+mod passage;
 mod stop;
 mod terminal;
 use crate::{
