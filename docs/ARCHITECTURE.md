@@ -1253,10 +1253,9 @@ loop {
   sequentially deadlocks on a full pipe. Two tasks, or two `select!` arms — never sequential.
 - The stderr tail is a bounded **4096-byte** ring, attached before the stream is polled, used only to enrich
   an error message.
-- The line reader's semantics are **not** what
-  `tokio::io::AsyncBufReadExt::lines()` does: it splits on `0x0A` only (keeping `\r`), **skips empty lines**,
-  yields a trailing fragment, and caps each line at 16384 characters. Write our own `line_reader`; do not
-  reach for the convenience method.
+- The shared `read_lines` reader splits on `0x0A`, keeps `\r`, skips empty lines and yields a trailing
+  fragment. Its legacy truncation counts UTF-16 code units. Codex calls `streaming_events` without an
+  explicit byte frame limit, so the truncation does not establish a 16 KiB byte bound.
 
 `orch_core::usage::RunUsage` holds the nullable usage fields of storage v2 (SQLite spec R86/R87): five token
 counts, the model and the CLI version. It lives in `orch-core` because the orchestrator's collector, which may
@@ -1277,6 +1276,27 @@ that dies before `agent_end` reports nothing, and Codex lifecycle records) stays
 observation is in memory and storage-independent; the 1.0 token record, run events and run finish are
 unchanged, and the durable finish (R36) will read the same value. Nothing probes a CLI version on the dispatch
 path, so a version is known only after `record_adapter_probe`; remote runs are not observed.
+
+#### Planned for T28: local Codex lifecycle usage
+
+[ADR 0033](decisions/0033-codex-lifecycle-usage.md) and
+[frozen Adapter Amendment 6](TRAITS-FROZEN.md#amendment-6--usage-from-silent-codex-records-t28)
+propose one in-memory `UsageFeed` per observed local run. Legacy dispatch and daemon launch
+pass it to the adapter. The feed keeps only validated usage and model from the original
+top-level record Codex suppresses. The consumer folds the pending fields before observing each
+yielded event and performs exactly one final accounting drain on every exit once observation
+begins. The legacy collector then publishes usage once to its installed observer. A failure reporting
+3 input tokens, a silent start reporting 8 and a suppressed repeat of the failure yield observer values
+of 3, 8 and 3 when the stream ends at each respective record. The event stream still carries only the first
+diagnostic. The feed is outside the event tap, retry context, activity and persistence paths.
+
+The separate OB-1 check follows the v2 launch through supervision to every exit from observation.
+It checks the consumed usage prefix after the final drain even when the coordinator refuses finish.
+Authorized completion transfers usage once into the existing finish record. Refusal submits zero
+finishes and adds no publication. A winning stop preserves the running row and lease for restart.
+OB-1 includes a paused-time check of the original stall deadline and is required for T28 acceptance.
+Legacy observer proof covers the file runtime. Durable finish qualification and remote accounting
+remain separate. See the [T28 plan](plans/2026-11-20-sqlite-storage.md#t28-codex-lifecycle-usage-accounting-887).
 
 ### 6.4 Cancellation
 

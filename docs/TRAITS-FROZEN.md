@@ -815,6 +815,8 @@ pub fn verify_retry_object_stream<B: BlobStore + ?Sized>(
 
 ## 3. `orch_core::adapter`
 
+[Amendment 6](#amendment-6--usage-from-silent-codex-records-t28) proposes a provided method for T28.
+
 ```rust
 pub enum AgentEventKind { Output, FileChange, Command, ToolCall, Error, Done }
 impl AgentEventKind { fn as_str(); fn to_run_event_type(self) -> RunEventType }  // exact mapping
@@ -1447,6 +1449,76 @@ held start that the path and process security review reads (spec "Held process s
 
 **What changes for you.** Nothing at a call site of `ProcessManager`: the file daemon and the adapters spawn as they did.
 A T12 launch that calls `ProcessManager::spawn` for an agent, or commits a pid before the child is held, is a defect.
+
+### Amendment 6 — usage from silent Codex records (T28)
+
+[ADR 0033](decisions/0033-codex-lifecycle-usage.md) proposes this additive
+contract for [Adapter §3](#3-orch_coreadapter), before implementation.
+
+```rust
+// orch_core::usage, also re-exported at the crate root
+#[derive(Clone)]
+pub struct UsageFeed { /* private fields */ }
+impl UsageFeed {
+    pub fn new(kind: &'static str) -> Self;
+    pub fn observe_dropped(&self, record: &serde_json::Value);
+    pub fn drain_into(&self, usage: &mut RunUsage);
+}
+
+// Provided on Adapter. Result is std::result::Result.
+fn execute_observing(
+    &self,
+    params: ExecuteParams,
+    usage: UsageFeed,
+) -> std::result::Result<ExecuteHandle, AdapterError> {
+    let _ = usage;
+    self.execute(params)
+}
+```
+
+- The engine creates one feed for each observed local run and binds it to
+  `Adapter::kind()`. Clones share one pending delta behind a synchronous
+  mutex. Use no await while holding it and recover poisoned locks with
+  `into_inner`. The default implementation leaves the feed empty and
+  returns exactly what `execute` returns. The existing `execute`,
+  `ExecuteParams`, `ExecuteHandle`, `AgentEvent`, `AgentEventKind` and
+  stream item type keep their signatures and meanings.
+- Codex uses the same launch and parser for both entry points.
+  `execute_observing` offers the original decoded top-level record to the
+  feed only on the parser's existing suppression path. Apply
+  `RunUsage::observe_output` for Codex, including both starts and reports
+  suppressed by the baseline diagnostic deduplicator. Do not mutate its
+  emission state from silent observations. Emitted records take the
+  existing event-observation path only. A nested item or `event.data.raw`
+  never becomes a feed input.
+- Retain only the latest valid value per counter and model in one pending
+  delta. Counts use the existing Codex field validation and alias precedence.
+  Explicit zero replaces the value. Absent or invalid values preserve it.
+  Accept nonblank models of at most 65,536 UTF-8 bytes with no control
+  characters, preserving their bytes. Keep no raw record, text or identifiers.
+  No queue grows with the stream and the bound depends on validated metadata.
+  The feed does not observe or replace `adapter_version`.
+- Drain applies only present fields and clears the delta. The consumer
+  drains immediately before `RunUsage::observe_event` and performs exactly
+  one final accounting drain on every exit once observation begins. It
+  finishes processing each yielded item before polling again. No stage may
+  parse ahead of the current yield or buffer yielded items for later
+  observation. The consumed prefix includes suppressed records already
+  parsed, including those before an item discarded at shutdown. It includes
+  a yielded item's fields only if the consumer observed that item.
+- At exit the legacy collector publishes the drained usage once to its
+  installed observer. The v2 coordinator transfers it once into the existing
+  usage-bearing finish record when completion is authorized. OB-1 requires
+  consumed-prefix evidence even on refusal, where the coordinator submits
+  zero finishes and produces no substitute publication. Keep the baseline
+  return, event order, custody and finish behavior, including the running
+  row and lease left for restart when a stop wins. The drain grants no
+  completion authority.
+- The feed creates no event, tap record, prompt input, timestamp, progress,
+  timer reset or write. Legacy tokens, stored and rendered diagnostics, retry
+  inputs, event sequence, output bookkeeping and terminal outcome follow
+  the existing stream. The [T28 plan](plans/2026-11-20-sqlite-storage.md#t28-codex-lifecycle-usage-accounting-887)
+  binds the separate legacy and v2 proof obligations.
 
 ---
 

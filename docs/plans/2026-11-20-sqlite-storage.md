@@ -958,7 +958,7 @@ separate slices. The v1 runtime stays active.
 | T17 | Protocol 3: revisions, paging, request keys, the four error codes; client resend; CLI list flags | R45 to R51, R134 | `crates/orch-proto/`, `crates/orch-daemon/src/ops/`, `crates/orch-client/`, `crates/orch-cli/` | T12 | `cargo test -p orch-proto`; `cargo test -p orch-daemon --test ops_request_keys --test ops_revisions --test ops_paging --test daemon_wire`; `cargo test -p orch-cli --test list_paging` | 16 |
 | T18 | Authorization matrix in the dispatcher, with test principals | R52 to R54, R93, R133 (the operations) | `crates/orch-daemon/src/ops/`, `crates/orch-proto/src/ops/` | T8, T17 | `cargo test -p orch-daemon --test ops_authorization`; `./xtask/gate.sh full` (security-relevant) | 17 |
 | T19 | Attention queue with two evaluator kinds and retry deletion reports; the disk floor | R81 to R85, R131 | `crates/orch-engine/src/attention*`, `crates/orch-engine/src/disk_floor*`, `crates/orch-cli/` | T15, T17 | `cargo test -p orch-engine --test attention --test disk_floor`; `cargo test -p orch-cli --test attention` | 18 |
-| T20 | Usage for every run, with the model and the agent CLI version | R86, R87 | `crates/orch-engine/src/orchestrator/`, `crates/orch-infra/src/adapters/` | T12 | `cargo test -p orch-engine --test usage` | 19 |
+| T20 | Usage for every run, with the model and the agent CLI version. [#123](https://github.com/yuxhuang/r-orch/issues/123) excludes counts and model supplied solely by silent Codex starts. It proceeds independently of T28. | R86, R87 | `crates/orch-engine/src/orchestrator/`, `crates/orch-infra/src/adapters/`. The additive `crates/orch-core/src/{adapter,usage,lib}.rs` scope belongs to T28. | T12 | `cargo test -p orch-engine --test usage` | 19 |
 | T21a | The seeded fixture generator split out of T21 as a preparatory slice: `cargo xtask fixture-gen` scripts the real 1.0 file backend in a private temporary directory from a fixed seed, with a deterministic clock and ids; `--check` compares exact file sets and bytes with the checked-in `fixtures/storage/generated/` and changes nothing. One small scenario is checked in; large corpora for R66 and the importer's results stay in T21 | R90 | `xtask/src/fixture_gen*`, `xtask/src/main.rs`, `xtask/Cargo.toml`, `xtask/src/crate_graph.rs`, `xtask/tests/fixture_gen.rs`, `fixtures/storage/generated/` | T2 | `cargo xtask fixture-gen --check`; `cargo test -p xtask --test fixture_gen` | 20 (first slice) |
 | T21 | `orch import` from a 1.0 directory: dry run, bounds, resume; escalation 26 selected-memory argument, checked parsing, shared-budget enforcement and lower-limit/default Linux tests; escalation 29 destination observations, accepted residuals and E29-1–5 verification without releasing native/full-A holds; the source read by listing through the confined-directory module, the id rule, and nothing done outside the database except the native Run planning scratch permitted by "Escalation 15: native Run planning and R116 (2026-11-30)" and the destination-read housekeeping of "Escalation 18: locked destination reads (2026-12-01)"; the seeded fixture generator's further scenarios (T21a owns `xtask/src/fixture_gen.rs` and its first scenario; T21 extends it) and the hand-written hostile-source corpus (links, special files, traversal-shaped ids and names, a live canary process, a canary child left in the process group of a leader that has gone, two task ids that differ only in case, and a workspace with a canary under another spelling of a task's id). The check, before the first destination write, that no two task ids of the source have one fold key and that no name listed in `workspaces/` folds onto a task's id without being it; `workspaces/` is listed for its names alone. The catalogue rewrite and qualification of "Escalation 19: importer work and metadata admission (2026-12-01)", including its preflight metadata charge and unchanged million-entry limit, with memory governed by escalation 26. The source-budget pass of the spec's "Import bounds": every document measured for bytes, depth, nodes, aliases, expansion and tags before anything is built from it, on 1.0's own guarded reader (`orch_core::definition_yaml`) where that already holds the limit; event lines read as a bounded stream; the check of the whole source before the first destination write, subject to the escalation 15 scratch terms and proof obligations; and the hostile-document corpus (the review's depth and alias documents, merge-key bombs, tags, each limit and one over), run in a child process under a time and a memory ceiling. The six cases of `config.yml` and the classes of an `_index.json` that the spec's "Import rules" tabulate, with the statements of what 1.0 did with a refused file and the vectors C-V1 to C-V14 and X-V1 to X-V14 as tests; neither path gets a caller before the owner has merged the contract text that carries them ("T21 config and index contract") | R64 to R70, R90, R99, R103 to R105, R109 to R112, R116 (a 1.0 source), R117 (a 1.0 source), R119, R121 (the record), R122, R123, R125, R97 (imported text over 64 KiB) | `crates/orch-infra/src/import/`, `crates/orch-cli/src/commands/import*`, `xtask/src/fixture_gen.rs`, `fixtures/storage/`, `crates/orch-infra/tests/source_budget.rs`, `crates/orch-cli/tests/import_hostile.rs` | T10, T11, T2 | `cargo test -p orch-cli --test import --test import_hostile`; `cargo test -p orch-infra --test source_budget`; `cargo xtask fixture-gen --check` | 20 |
 | T22 | `orch db` with the daemon running: status, verify (including that every `task_epochs.next_epoch` is at least 1), query, prune | R72 to R74, R79, R121 (status), R130 | `crates/orch-daemon/src/ops/`, `crates/orch-cli/src/commands/db*` | T10, T16, T17 | `cargo test -p orch-cli --test db_commands` | 21 |
@@ -1815,10 +1815,92 @@ end at every restart, so reverting a later step needs no migration.
 | T24 | The switch: the daemon opens the data directory and SQLite; `orch init` and the pointer file, read without following a link and accepted only as one project id; discovery; the two `orch-peer` changes; the README upgrade notes and the RUNBOOK entries for the switch. The file adapter stays selectable by tests only | R34, R89, R92, R107 (the pointer), R121 (the check at a start), R133 (`orch init`), R135 | `crates/orch-daemon/src/lifecycle.rs`, `crates/orch-daemon/src/discovery.rs`, `crates/orch-client/src/discovery.rs`, `crates/orch-cli/src/commands/init*`, `crates/orch-peer/src/`, `README.md`, `docs/RUNBOOK.md` | T12 to T23 | `cargo test --workspace`; `./xtask/gate.sh full`; `cargo test -p orch-cli --test project_pointer` | 23 |
 | T25 | Removal: the file backend and the 1.0 traits move to `orch-file-reference`; TRAITS-FROZEN §2 rewritten; the `crate-graph` rule | R16, R17 | `crates/orch-core/src/storage.rs`, `crates/orch-infra/src/storage/`, `crates/orch-file-reference/`, `docs/TRAITS-FROZEN.md`, `xtask/` | T24 | `cargo xtask crate-graph`; suite on both backends; the `git grep` of R16 | 24 |
 | T26 | Documentation: manual, RUNBOOK, ARCHITECTURE, README upgrade notes, CHANGELOG, `docs/storage.md` | R88, R136 | `docs/`, `README.md`, `CHANGELOG.md` | T24 | Fact check against the code at the candidate commit; `cargo test -p xtask`; the command that installs 1.0 beside 1.1 run as written (recorded check on a Linux host, spec R136); the README upgrade notes and the CHANGELOG state that the release was qualified on Linux only and that macOS is untested until after 2.0 (spec R88, R136) | 25 |
+| T28 | [#887](https://github.com/yuxhuang/r-orch/issues/887): account for silent Codex lifecycle usage. May land before or after 1.1 | R86, R87 (local observation), OB-1 | [Scoped slices below](#t28-codex-lifecycle-usage-accounting-887) | Reviewed and landed frozen contract before code | Linux focused vectors and controls, independent code and security review, Linux check and test, and separate OB-1 proof | Pending |
 | T27 | Proof: the importer on a copy of the live project; the peer check on a second Linux host; the cold gate; the spec's Verification table; spec and plan `done` | R71, R89, R91, G1 to G6, G8 and G9 (G7 was retired on 2026-11-21) | `docs/specs/`, `docs/plans/`; records outside the repository | T25, T26 | `cargo xtask import-verify --source <copy> --record <dir>`; `./xtask/gate.sh full` on native Linux (the macOS run is withdrawn: the spec's record K); the Linux sleep/wake check of spec R42 is issue 110's and is not recorded | 26 |
 
 Docs travel with their change: each product PR adds its CHANGELOG line and the RUNBOOK entry for any new
 message; T26 writes what spans the stack.
+
+### T28: Codex lifecycle usage accounting (#887)
+
+1. A single documentation writer records [ADR 0033](../decisions/0033-codex-lifecycle-usage.md)
+   first and then the [Adapter amendment](../TRAITS-FROZEN.md#amendment-6--usage-from-silent-codex-records-t28),
+   [architecture](../ARCHITECTURE.md#planned-for-t28-local-codex-lifecycle-usage) and this plan.
+   Obtain review and land the contract before code.
+2. After written admission, one producer integrates the legacy change and both independently prepared test
+   patches (collector and retry). Own `crates/orch-core/src/{adapter,usage,lib}.rs`,
+   `crates/orch-infra/src/adapters/codex.rs`, `crates/orch-infra/tests/adapter_codex.rs`,
+   `crates/orch-engine/src/orchestrator/{collect,dispatch,daemon}.rs`,
+   `crates/orch-engine/src/orchestrator/tests/{collector_publication,token_eco}.rs`,
+   `crates/orch-engine/src/orchestrator/collect/tap_bound_tests.rs` and
+   `crates/orch-engine/tests/usage.rs`. Keep the collector clock barrier.
+3. Freeze the implementation for independent code and security reviews in parallel. The lead checks both
+   verdicts and resolves findings before acceptance. Qualify the admitted tree on Linux. The legacy vectors
+   and mutation controls below are focused work. Normal Linux merge and changed-test qualification applies
+   before publication and landing.
+4. Record OB-1 separately. T28 acceptance requires the landed implementation and accepted Linux evidence,
+   including OB-1.
+   [#123](https://github.com/yuxhuang/r-orch/issues/123) retains its existing scope, expectations and evidence.
+
+Wire the feed through prepared dispatch and daemon launch into the legacy collector's usage seed. The collector
+takes the coalesced fields before observing a yielded event and makes exactly one final accounting drain
+on every exit once observation begins, then publishes once to its installed observer. This keeps the
+same event-to-event behavior, including across read and persistence errors. The collection path without a usage
+seed stays unchanged. The release target concerns the local accounting path. E1 (framing losses) and E2
+(nested carrier divergence) remain separate. E3 (shutdown discards a yielded event) limits accounting to
+the prefix before that event, including preceding suppressed records. No whole-stream, durable, or parent-gate
+credit follows from this work in isolation.
+
+| Linux proof | Required result |
+|---|---|
+| TV-1, TV-1b, TV-4 | For failure 3, silent start 8 and the same suppressed failure 3, end on each prefix and observe 3 → 8 → 3. Include start-only EOF and nonzero exit, EOF after 8 following a previous report, and a long sequence of suppressed repeats with both start kinds. For legacy truncation followed by EOF, follow failure 3 and silent start 8 with an oversized JSON line that truncates inside a string and ends at EOF. At a fixed clock, require the baseline fallback `Output` with identical fragment bytes and position, and verify it leaves the prior usage of 8 intact. Persist and render one diagnostic for the repeated failure and retain its legacy tokens and terminal behavior. |
+| TV-5, TV-5b, TV-5c, TV-6, TV-7 | Test a real baseline correction separately. Model-only, partial and explicit zero updates preserve unrelated fields. A repeat with a valid model can restore it after a start. Reject empty, invalid, nested-only and unsupported input, including blank and control-character models. An emitted nested carrier keeps its existing behavior. Its suppressed twin contributes no nested usage. |
+| TV-8, TV-9 | Under a fixed clock, compare Codex `execute` and `execute_observing` with the admitted baseline across the fixture corpus. Require equal emitted item bytes, order, errors, tokens, kinds and terminal behavior. Check default delegation for other registered adapters and an empty feed. |
+| TV-2, TV-10 | Match the stored event and event tap sequences, including order and sequence numbers. Compare the same latest 50 retry events with the oldest sentinel still selected, then compare rendered Normal and Eco retry prompts byte for byte. Neither prompt includes the synthetic model. Peer replay and UI rendering are not directly exercised by these checks. |
+| TV-3, TV-11, TV-13, TV-14 | Prove that processing a yielded event finishes before the parser advances and that pending data drains before event observation. At EOF, failed exit, shutdown, cancellation, read error and persistence error, check one usage publication with the correct consumed prefix and the baseline terminal outcome. Under controlled time, starts leave the stall deadline, progress, event writes and state saves unchanged. |
+| TV-12 and metadata limit | Coalesce many starts into one pending delta, preserve absent counters and CLI version, and clear after drain. Exercise 65,536 bytes and one byte over at the feed validation boundary, including byte length for multibyte text. Exercise these bounds directly in the feed, independently of the legacy truncation fixture. |
+
+Run all seven mutation controls against the admitted tree. Record the named check and failure that
+distinguishes each mutant. If a selected mutation is equivalent, explain why it cannot change behavior.
+Retain the legacy baseline and rejected event-emitting candidate results separately from harness errors.
+The baseline must expose the missing observation at the start-only cutoff. The rejected candidate must
+expose event and consumer changes. Preserve named tests and results separately for legacy and v2.
+
+| Control | Mutation | Required discriminator |
+|---|---|---|
+| M-a | Drain only at exit. | TV-14, silent start 8 then emitted failure 3 then EOF. Correct terminal input is 3. The late drain yields 8. |
+| M-b | Drain after observing the emitted event. | TV-14. The reversed order yields 8 instead of 3. |
+| M-c | Feed the nested `event.data.raw` of a suppressed repeat. | Keep ordinary TV-7 and add this order. Emit an `item.completed` carrying a nested item of type `error` with input 9, observe a silent start with input 8, then suppress the identical nested repeat and end at EOF. Require one emission and terminal input 8. The nested raw item looks like a top-level error to the usage fold, so feeding it would yield 9. |
+| M-d | Emit a start as `Output`. | TV-1 and TV-8. An extra emitted item breaks baseline emission equality. |
+| M-e | Refresh `last_event_at` when draining. | TV-3. A silent start leaves the activity timestamp at the last emitted event and the original stall deadline intact. |
+| M-f | Clear fields the drained delta did not supply. | TV-12. A model-only delta must retain prior counters and CLI version. |
+| M-g | Bypass default delegation to `execute`. | TV-9. Verify one call to `execute` and preservation of its handle or error with an empty feed. |
+
+#### OB-1: v2 launch and terminal proof
+
+Verify the separately admitted v2 path from the container launch
+(`crates/orch-engine/src/container.rs`) through pending and supervised handles into the lifecycle v2
+coordinator (`crates/orch-engine/src/orchestrator/lifecycle_v2/coordinator.rs`). Show that the feed follows
+the real launch path and drains before each event observation without read-ahead. Once observation begins,
+require exactly one final accounting drain on every exit and capture the consumed usage prefix after that
+drain in the test evidence. Include normal completion, read and persistence errors, cancellation, shutdown
+and stall. Compare each case with the pinned baseline's return, event order, custody and finish behavior.
+
+| Exit case | Required proof |
+|---|---|
+| Authorized completion | Transfer the drained usage once into the existing finish record submitted by the coordinator. Preserve the baseline finish submission behavior. |
+| Direct collector push error | Force `collector.push(event.clone())` to fail after observation. The final drain must occur once, and the recorded prefix must include metadata from the already-observed event and preceding suppressed records. Preserve the direct `CounterExhausted` return, event order and custody, with zero finish submissions and no substitute publication. |
+| Stop wins at reap | Consume failure 3 and silent start 8 before a stop wins at the post-reap authority check. Record one final drain and input 8 for that consumed prefix. Preserve the stop return, event order and custody, including the running row and exact lease for restart. Require zero finish submissions and no substitute publication. |
+| Stop wins at confirmation | Use the same failure and silent start before a stop wins during completion confirmation. Require input 8 and one final drain, the baseline confirmation error, event order and custody, including the running row and exact lease for restart. Require zero finish submissions and no substitute publication. |
+
+Every other finish refusal after observation also requires zero finish submissions and no substitute
+publication. Draining usage grants no authority to finish, release a lease or change an existing return.
+With paused time, silent records must leave the existing stall deadline unchanged. Legacy collector tests
+and standalone feed tests qualify their own paths. OB-1 requires v2 coordinator evidence for T28.
+Keep framing and durable finish qualification in their own scopes.
+
+Discard the private delta to roll back the draft. Reverting a landed implementation restores the previous
+observation path with no schema or wire migration.
 
 ### Security review and red-team findings (T6)
 
