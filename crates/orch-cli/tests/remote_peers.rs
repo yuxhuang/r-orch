@@ -14,7 +14,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -138,6 +138,114 @@ impl Drop for Process {
     }
 }
 
+/// Time kept inside every foreground phase for killing and reaping its probe.
+const PROBE_REAP_RESERVE: Duration = Duration::from_millis(200);
+/// Bounded wait when a deferred probe is retired or its owner is dropped.
+const DEFERRED_REAP_GRACE: Duration = Duration::from_secs(5);
+
+type TryReap<'a> = dyn FnMut(&mut Child) -> std::io::Result<Option<ExitStatus>> + 'a;
+
+enum Reap {
+    Done,
+    Pending,
+    Lost,
+}
+
+/// A foreground probe and the ownership of its process group.
+///
+/// The group number is signalled only while the leader is still unreaped
+/// (running or a zombie), which keeps the number reserved. Once the leader is
+/// reaped or its status is lost the group is never signalled again, so a
+/// recycled group number cannot be hit. Reaping is bounded by the caller's
+/// deadline. A probe that is still unreaped then stays owned by the fixture
+/// (`Peer::deferred_probes`) and is retired later or when its owner drops.
+struct Probe {
+    child: Child,
+    settled: bool,
+    trace: Vec<&'static str>,
+}
+
+impl Probe {
+    fn new(child: Child) -> Self {
+        Self {
+            child,
+            settled: false,
+            trace: Vec::new(),
+        }
+    }
+
+    /// Observe the leader's exit without reaping it, so its group number stays
+    /// reserved until `reap`. `Some(true)` is a zero exit status.
+    fn exit(&mut self) -> Result<Option<bool>, &'static str> {
+        #[cfg(target_os = "linux")]
+        {
+            use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid};
+            let pid = i32::try_from(self.child.id()).map_err(|_| "probe status unavailable")?;
+            let flags = WaitPidFlag::WEXITED | WaitPidFlag::WNOWAIT | WaitPidFlag::WNOHANG;
+            loop {
+                return match waitid(Id::Pid(Pid::from_raw(pid)), flags) {
+                    Err(nix::errno::Errno::EINTR) => continue,
+                    Ok(WaitStatus::StillAlive) => Ok(None),
+                    Ok(WaitStatus::Exited(_, 0)) => Ok(Some(true)),
+                    Ok(_) => Ok(Some(false)),
+                    Err(_) => Err("probe status unavailable"),
+                };
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        match self.child.try_wait() {
+            Ok(None) => Ok(None),
+            Ok(Some(status)) => {
+                // Already reaped: its group is not swept, and never signalled.
+                self.settled = true;
+                Ok(Some(status.success()))
+            }
+            Err(_) => Err("probe status unavailable"),
+        }
+    }
+
+    /// SIGKILL the probe's group, but only while its leader is unreaped.
+    fn sweep(&mut self) {
+        if !self.settled {
+            self.trace.push("sweep");
+            signal_group(self.child.id(), Signal::SIGKILL);
+        }
+    }
+
+    /// Sweep the group, then reap the leader until `until`.
+    fn reap(&mut self, until: Instant, try_reap: &mut TryReap<'_>) -> Reap {
+        self.sweep();
+        loop {
+            if self.settled {
+                return Reap::Done;
+            }
+            match try_reap(&mut self.child) {
+                Ok(Some(_)) => {
+                    self.settled = true;
+                    self.trace.push("reap");
+                    return Reap::Done;
+                }
+                Err(_) => {
+                    self.settled = true;
+                    self.trace.push("lost");
+                    return Reap::Lost;
+                }
+                Ok(None) if Instant::now() >= until => return Reap::Pending,
+                Ok(None) => pause_until(until),
+            }
+        }
+    }
+}
+
+impl Drop for Probe {
+    fn drop(&mut self) {
+        if !self.settled {
+            let until = Instant::now() + DEFERRED_REAP_GRACE;
+            self.reap(until, &mut |child| child.try_wait());
+        }
+    }
+}
+
 struct Peer {
     dir: tempfile::TempDir,
     name: String,
@@ -154,6 +262,9 @@ struct Peer {
     /// CLI seeding that used to precede `start()` needs one. `start()` stops
     /// it before the real owner (which may listen, or dispatch) takes over.
     seed: RefCell<Option<Process>>,
+    /// Foreground probes whose leader was not reaped within its phase. They
+    /// stay owned here until retired and are bounded-reaped on drop.
+    deferred_probes: RefCell<Vec<Probe>>,
     /// Short, private socket directory (`sun_path` is 104 bytes on macOS).
     sockets: tempfile::TempDir,
 }
@@ -177,6 +288,7 @@ impl Peer {
             owner: RefCell::new(None),
             owner_rust_log: RefCell::new(None),
             seed: RefCell::new(None),
+            deferred_probes: RefCell::new(Vec::new()),
             sockets: tempfile::Builder::new()
                 .prefix("otd-")
                 // 0700: the daemon refuses a group- or world-accessible socket dir.
@@ -576,6 +688,16 @@ impl Peer {
         }
     }
 
+    /// One non-blocking attempt to reap each probe deferred by an earlier phase.
+    fn retire_deferred_probes(&self) {
+        self.deferred_probes.borrow_mut().retain_mut(|probe| {
+            matches!(
+                probe.reap(Instant::now(), &mut |child| child.try_wait()),
+                Reap::Pending
+            )
+        });
+    }
+
     fn message(&self, id: &str) -> Value {
         read_json(self.path(&format!(".orchestry/messages/{id}.json")))
     }
@@ -768,7 +890,15 @@ impl ForegroundLink<'_> {
         deadline: Instant,
         collect_json: bool,
     ) -> Result<Value, &'static str> {
+        self.controller.retire_deferred_probes();
         self.check(deadline)?;
+        // Keep time inside the phase for killing and reaping the probe.
+        let probe_deadline = deadline
+            .checked_sub(PROBE_REAP_RESERVE)
+            .ok_or("phase deadline elapsed")?;
+        if Instant::now() >= probe_deadline {
+            return Err("phase deadline elapsed");
+        }
         let mut capture = tempfile::tempfile().map_err(|_| "probe capture failed")?;
         let stdout = if collect_json {
             capture
@@ -780,40 +910,61 @@ impl ForegroundLink<'_> {
         };
         let mut command = self.controller.command(self.controller.executable());
         self.check(deadline)?;
-        let mut child = command
-            .args(args)
-            .process_group(0)
-            .stdin(Stdio::null())
-            .stdout(stdout)
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|_| "probe spawn failed")?;
+        let mut probe = Probe::new(
+            command
+                .args(args)
+                .process_group(0)
+                .stdin(Stdio::null())
+                .stdout(stdout)
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|_| "probe spawn failed")?,
+        );
 
         let result = loop {
             if let Err(reason) = self.check_owners() {
                 break Err(reason);
             }
-            if Instant::now() >= deadline {
+            if Instant::now() >= probe_deadline {
                 break Err("probe deadline elapsed");
             }
-            match child.try_wait() {
-                Ok(Some(status)) if status.success() => break Ok(()),
-                Ok(Some(_)) => break Err("probe exited unsuccessfully"),
-                Ok(None) => pause_until(deadline),
-                Err(_) => break Err("probe status unavailable"),
+            match probe.exit() {
+                Ok(Some(true)) => break Ok(()),
+                Ok(Some(false)) => break Err("probe exited unsuccessfully"),
+                Ok(None) => pause_until(probe_deadline),
+                Err(reason) => break Err(reason),
             }
         };
-        // Sweep and reap even when an owner disappears, the deadline passes,
-        // or the probe exits with a descendant still holding the capture.
-        signal_group(child.id(), Signal::SIGKILL);
-        child.wait().map_err(|_| "probe reap failed")?;
-        self.check_owners()?;
-        result?;
+        self.settle(probe, result, deadline, &mut |child| child.try_wait())?;
         if collect_json {
             self.collect_response(&mut capture, deadline)
         } else {
             self.check(deadline)?;
             Ok(Value::Null)
+        }
+    }
+
+    /// Sweep the probe's group while its leader is unreaped, then reap it
+    /// within the phase. Whatever the probe produced, a leader that cannot be
+    /// reaped by `deadline` stays owned by the controller peer and fails the
+    /// phase at the deadline, so cleanup never holds the phase open.
+    fn settle(
+        &self,
+        mut probe: Probe,
+        result: Result<(), &'static str>,
+        deadline: Instant,
+        try_reap: &mut TryReap<'_>,
+    ) -> Result<(), &'static str> {
+        let reaped = probe.reap(deadline, try_reap);
+        if matches!(reaped, Reap::Pending) {
+            self.controller.deferred_probes.borrow_mut().push(probe);
+        }
+        self.check_owners()?;
+        result?;
+        match reaped {
+            Reap::Done => Ok(()),
+            Reap::Pending => Err("probe cleanup deferred"),
+            Reap::Lost => Err("probe reap failed"),
         }
     }
 
@@ -886,7 +1037,8 @@ impl ForegroundLink<'_> {
         panic!(
             "{phase}: {reason} after {:?}\ncontroller owner: {}\nworker owner: {}\n\
              worker listener: pid={:?} addr={:?} session_error={}\n\
-             controller link: state={link_state} online={:?} attempts={:?} link_error={} retry_epoch_ms={retry_ms:?}",
+             controller link: state={link_state} online={:?} attempts={:?} link_error={} retry_epoch_ms={retry_ms:?}\n\
+             deferred probe cleanup: {}",
             began.elapsed(),
             self.controller.foreground_owner_state(),
             self.worker.foreground_owner_state(),
@@ -896,6 +1048,7 @@ impl ForegroundLink<'_> {
             link["online"].as_bool(),
             link["attempts"].as_u64(),
             link["last_error"].is_string(),
+            self.controller.deferred_probes.borrow().len(),
         );
     }
 
