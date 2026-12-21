@@ -13,6 +13,7 @@ use std::io::{BufRead, BufReader, Read, Seek, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
@@ -162,9 +163,13 @@ enum Reap {
 /// One reaper thread serves every held probe, so a leader has a single
 /// waiter. The thread is started by `ensure_reaper` before any probe child is
 /// launched, and a request fails closed if it cannot be started. Once started
-/// it never exits while the binary lives: it sleeps until something is
-/// adopted, so adoption only queues the probe and can never fail to start a
-/// waiter. The reaper scans its own probes without the shared lock, which is
+/// it stays alive and idle on a condition variable until something is adopted,
+/// so adoption only queues the probe and can never fail to start a waiter.
+/// A panic in the wait hook is contained at the one observation (`observe`): the
+/// probe stays with this waiter, unreaped, and is polled again on the usual
+/// cadence, so a transient wait failure cannot strand a probe. A panic anywhere
+/// else ends the thread (see `ReaperExit`); collection then waits for a later
+/// request. The reaper scans its own probes without the shared lock, which is
 /// held only to queue or take over handed-over probes.
 struct Custody {
     state: Mutex<CustodyState>,
@@ -192,9 +197,11 @@ static CUSTODY: LazyLock<Custody> = LazyLock::new(|| Custody {
     }),
 });
 
-/// Clears the running flag if the reaper thread unwinds, so that the next
-/// `ensure_reaper` starts a new one. It is declared before the reaper's probes
-/// so that it runs after they have been handed back to `incoming`.
+/// Clears the running flag if the reaper thread unwinds for a reason other
+/// than the wait hook, so that the next `ensure_reaper` starts a new one. It
+/// is declared before the reaper's probes so that it runs after they have been
+/// handed back to `incoming`. Nothing restarts the thread by itself: until a
+/// later request calls `ensure_reaper`, those probes stay queued.
 struct ReaperExit(&'static Custody);
 
 impl Drop for ReaperExit {
@@ -223,6 +230,14 @@ impl Custody {
         Ok(())
     }
 
+    /// One wait observation of a held leader, made by the reaper only. A panic
+    /// in the wait hook is contained here, before it changes any state: the
+    /// probe counts as not yet collected, stays with this waiter and is
+    /// observed again after the next pause. No other failure is caught.
+    fn observe(&self, child: &mut Child) -> std::io::Result<Option<ExitStatus>> {
+        panic::catch_unwind(AssertUnwindSafe(|| (self.try_reap)(child))).unwrap_or(Ok(None))
+    }
+
     /// Queue a probe for the running reaper. This starts nothing.
     fn adopt(&self, probe: Probe) {
         self.state().incoming.push(probe);
@@ -244,7 +259,7 @@ impl Custody {
                 held.append(&mut state.incoming);
             }
             held.retain_mut(|probe| {
-                let attempt = probe.reap(Instant::now(), &mut |child| (self.try_reap)(child));
+                let attempt = probe.reap(Instant::now(), &mut |child| self.observe(child));
                 matches!(attempt, Reap::Pending)
             });
             if !held.is_empty() {
