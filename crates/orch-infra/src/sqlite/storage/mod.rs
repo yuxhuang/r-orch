@@ -1,5 +1,7 @@
 //! Owned SQLite storage composition. The daemon continues using files until T24.
 #[cfg(test)]
+mod close_slot_tests;
+#[cfg(test)]
 mod containment_tests;
 mod daemon;
 mod finish;
@@ -16,6 +18,8 @@ mod page_tests;
 mod ports;
 #[cfg(test)]
 mod prior_latch_tests;
+#[cfg(test)]
+mod queue_expiry_tests;
 mod reservation;
 mod restart;
 #[cfg(test)]
@@ -259,6 +263,8 @@ pub struct StorageOptions {
     pub(crate) daemon_operation_probe: Option<Arc<dyn Fn(tokio::task::AbortHandle) + Send + Sync>>,
     #[cfg(test)]
     pub(crate) daemon_ask_probe: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    pub(crate) close_control: Option<Arc<CloseControl>>,
 }
 #[cfg(test)]
 type WriterClockWait = (
@@ -356,6 +362,8 @@ impl Default for StorageOptions {
             daemon_operation_probe: None,
             #[cfg(test)]
             daemon_ask_probe: None,
+            #[cfg(test)]
+            close_control: None,
         }
     }
 }
@@ -478,6 +486,8 @@ struct Owner {
     reads: mpsc::SyncSender<OpenRead>,
     stop: mpsc::SyncSender<()>,
     thread: Mutex<Option<JoinHandle<()>>>,
+    #[cfg(test)]
+    close_control: Option<Arc<CloseControl>>,
 }
 impl Owner {
     fn stop(&self) {
@@ -626,6 +636,8 @@ impl SqliteStorage {
         let (stop, stopped) = mpsc::sync_channel(1);
         #[cfg(test)]
         let construction_probe = options.construction_probe.clone();
+        #[cfg(test)]
+        let close_control = options.close_control.clone();
         let thread = storage_thread_builder(
             "sqlite-owner",
             #[cfg(test)]
@@ -800,6 +812,8 @@ impl SqliteStorage {
                     reads,
                     stop,
                     thread: Mutex::new(Some(thread)),
+                    #[cfg(test)]
+                    close_control,
                 });
                 Ok(Self {
                     owner: owner.clone(),
@@ -844,24 +858,152 @@ impl SqliteStorage {
     pub async fn close(&self) -> store::Result<()> {
         self.owner.stop();
         let owner = self.owner.clone();
+        // Test observation only: one attempt identity per call, assigned here.
+        #[cfg(test)]
+        let attempt = owner.close_control.as_ref().map(|c| c.begin());
         tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            let probe = owner.close_control.clone().zip(attempt);
+            #[cfg(test)]
+            if let Some((control, attempt)) = &probe {
+                control.before_slot(*attempt);
+            }
             // Serialize concurrent close callers until the join completes.
             let mut slot = owner
                 .thread
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(thread) = slot.take() {
-                thread
-                    .join()
-                    .map_err(|_| backend("SQLite worker panicked"))?;
+            let thread = slot.take();
+            #[cfg(test)]
+            if let Some((control, attempt)) = &probe {
+                control.slot(*attempt, thread.is_some(), &slot);
             }
-            Ok::<(), StoreError>(())
+            let joined = (|| {
+                if let Some(thread) = thread {
+                    thread
+                        .join()
+                        .map_err(|_| backend("SQLite worker panicked"))?;
+                }
+                Ok::<(), StoreError>(())
+            })();
+            #[cfg(test)]
+            if let Some((control, attempt)) = &probe {
+                control.result(*attempt, &joined);
+            }
+            joined
         })
         .await
         .map_err(|_| backend("SQLite close worker failed"))??;
         Ok(())
     }
 }
+/// Test observation of `close`: which attempt took the sole worker handle, and
+/// what each attempt's blocking job returned. Records and gates only; it adds no
+/// join, no receipt and no error translation to `close`.
+#[cfg(test)]
+pub(crate) struct CloseControl {
+    next: std::sync::atomic::AtomicUsize,
+    gates: Mutex<std::collections::HashMap<usize, mpsc::Receiver<()>>>,
+    events: tokio::sync::mpsc::UnboundedSender<CloseEvent>,
+}
+/// One observation of a close attempt's blocking job, tagged by attempt.
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CloseEvent {
+    /// The job runs and has not yet locked the slot (any gate follows this).
+    BeforeSlot(usize),
+    /// The job holds the slot mutex and has extracted the worker handle.
+    Took(usize),
+    /// The job holds the slot mutex and found it empty.
+    Empty(usize),
+    /// The job's returned outcome, sent under the slot mutex before it returns.
+    Result(usize, std::result::Result<(), String>),
+}
+#[cfg(test)]
+impl CloseControl {
+    pub(crate) fn new() -> (Arc<Self>, tokio::sync::mpsc::UnboundedReceiver<CloseEvent>) {
+        let (events, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let control = Arc::new(Self {
+            next: Default::default(),
+            gates: Mutex::default(),
+            events,
+        });
+        (control, receiver)
+    }
+    /// Hold close attempt `attempt` after its `BeforeSlot` event and before it
+    /// locks the slot, until the returned sender is used or dropped.
+    pub(crate) fn gate(&self, attempt: usize) -> mpsc::Sender<()> {
+        let (release, gate) = mpsc::channel();
+        let previous = self.gates.lock().unwrap().insert(attempt, gate);
+        assert!(previous.is_none(), "attempt {attempt} is already gated");
+        release
+    }
+    /// Close calls begun so far, whether or not their job has run.
+    pub(crate) fn attempts(&self) -> usize {
+        self.next.load(Ordering::SeqCst)
+    }
+    fn begin(&self) -> usize {
+        self.next.fetch_add(1, Ordering::SeqCst)
+    }
+    fn before_slot(&self, attempt: usize) {
+        let _ = self.events.send(CloseEvent::BeforeSlot(attempt));
+        let gate = self.gates.lock().unwrap().remove(&attempt);
+        if let Some(gate) = gate {
+            // A dropped release also ends the wait: failure teardown only.
+            let _ = gate.recv_timeout(Duration::from_secs(60));
+        }
+    }
+    fn slot(&self, attempt: usize, extracted: bool, slot: &Option<JoinHandle<()>>) {
+        assert!(
+            slot.is_none(),
+            "close attempt {attempt} acknowledged before slot.take()"
+        );
+        let _ = self.events.send(if extracted {
+            CloseEvent::Took(attempt)
+        } else {
+            CloseEvent::Empty(attempt)
+        });
+    }
+    fn result(&self, attempt: usize, result: &store::Result<()>) {
+        let _ = self.events.send(CloseEvent::Result(
+            attempt,
+            result.as_ref().map(|_| ()).map_err(ToString::to_string),
+        ));
+    }
+}
+
+/// Stops the fixture on assertion failures even if a spawned waiter still owns
+/// a storage clone. Declare it before the fixture's temporary directory.
+#[cfg(test)]
+struct StopTestWorkers(Arc<Owner>);
+
+#[cfg(test)]
+impl Drop for StopTestWorkers {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
+}
+
+/// Both fixture families use a deadline only to fail a stalled test. On failure,
+/// signal the workers before unwinding drops the fixture's gate and latch senders.
+#[cfg(test)]
+const TEST_WAIT: Duration = Duration::from_secs(20);
+
+#[cfg(test)]
+async fn await_test_result<T>(
+    storage: &SqliteStorage,
+    operation: &str,
+    result: impl std::future::Future<Output = T>,
+) -> T {
+    match tokio::time::timeout(TEST_WAIT, result).await {
+        Ok(value) => value,
+        Err(_) => {
+            storage.owner.stop();
+            panic!("timed out waiting for {operation} after {TEST_WAIT:?}");
+        }
+    }
+}
+
 fn backend(message: &str) -> StoreError {
     StoreError::Backend(orch_core::Error::other(message))
 }
