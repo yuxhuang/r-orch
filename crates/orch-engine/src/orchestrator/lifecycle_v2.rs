@@ -25,6 +25,12 @@ pub(crate) use finish::evaluate as evaluate_finish;
     reason = "inactive T12 outbound entry awaits full acceptance"
 )]
 pub(crate) mod outbound;
+#[cfg(target_os = "linux")]
+#[allow(
+    dead_code,
+    reason = "inactive R38 entry awaits wire and first-use admission"
+)]
+pub(crate) mod pause;
 mod permanent_failure;
 mod session;
 #[allow(
