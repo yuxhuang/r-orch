@@ -12,7 +12,7 @@ use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
@@ -110,11 +110,10 @@ impl Process {
         let _ = self.child.wait();
     }
 
-    fn output(mut self, limit: Duration) -> Output {
-        let deadline = Instant::now() + limit;
-        let status = loop {
+    fn wait_for_exit(&mut self, deadline: Instant) -> ExitStatus {
+        loop {
             if let Some(status) = self.child.try_wait().expect("poll command") {
-                break status;
+                return status;
             }
             assert!(
                 Instant::now() < deadline,
@@ -122,8 +121,12 @@ impl Process {
                 text(&self.stdout),
                 text(&self.stderr)
             );
-            thread::sleep(POLL);
-        };
+            pause_until(deadline);
+        }
+    }
+
+    fn output(mut self, limit: Duration) -> Output {
+        let status = self.wait_for_exit(Instant::now() + limit);
         Output {
             status,
             stdout: fs::read(&self.stdout).unwrap_or_default(),
@@ -470,6 +473,10 @@ struct Peer {
 
 impl Peer {
     fn new(name: &str) -> Self {
+        Self::new_with_socket_parent(name, Path::new("/tmp"))
+    }
+
+    fn new_with_socket_parent(name: &str, socket_parent: &Path) -> Self {
         let dir = tempfile::Builder::new()
             .prefix("orch-peer-e2e-")
             .tempdir()
@@ -494,7 +501,7 @@ impl Peer {
                 .permissions(
                     <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
                 )
-                .tempdir_in("/tmp")
+                .tempdir_in(socket_parent)
                 .expect("short socket dir"),
         };
         peer.ok(&["init", "--name", name, "--adapter", "shell"]);
@@ -3535,30 +3542,148 @@ fn registry_binary(peer: &Peer) -> PathBuf {
     binary
 }
 
-fn registry_command(peer: &Peer, binary: &Path, args: &[&str]) -> Process {
-    let mut command = peer.command(binary);
-    command.args(args);
-    peer.spawn(command, "registry")
+/// Total time for the registry commands of one test, repeated runs included.
+const REGISTRY_DEADLINE: Duration = Duration::from_secs(60);
+/// Longest wait for one registry command process.
+const REGISTRY_COMMAND_WAIT: Duration = Duration::from_secs(15);
+/// The whole stderr of a command the owner refused at admission. Only the
+/// daemon coordinator's `overloaded` builds this message, always as
+/// `NotExecuted`, so running the same command again cannot apply it twice. Any
+/// other text, including a reworded one, fails the test.
+const REGISTRY_REFUSAL: &str = "  ✕ daemon operation queue is full or admission timed out\n";
+
+struct RegistryCommand {
+    args: Vec<String>,
+    process: Process,
 }
 
-fn registry_success(process: Process) -> String {
-    let output = process.output(Duration::from_secs(15));
+fn registry_command(
+    peer: &Peer,
+    binary: &Path,
+    args: &[&str],
+    deadline: Instant,
+) -> RegistryCommand {
     assert!(
-        output.status.success(),
-        "registry command failed: {:?}\n{}\n{}",
+        Instant::now() < deadline,
+        "orch {args:?}: registry deadline exhausted"
+    );
+    let mut command = peer.command(binary);
+    command.args(args);
+    RegistryCommand {
+        args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+        process: peer.spawn(command, "registry"),
+    }
+}
+
+/// `Ok(Some(stdout))` for success, `Ok(None)` when the identical command may run
+/// again, and `Err` for every other outcome.
+fn registry_outcome(
+    output: Output,
+    now: Instant,
+    deadline: Instant,
+) -> Result<Option<String>, String> {
+    if output.status.success() && now < deadline {
+        return Ok(Some(String::from_utf8(output.stdout).unwrap()));
+    }
+    let refused = output.status.code() == Some(7)
+        && output.stdout.is_empty()
+        && output.stderr == REGISTRY_REFUSAL.as_bytes();
+    if refused && deadline.saturating_duration_since(now) > POLL {
+        return Ok(None);
+    }
+    Err(format!(
+        "registry command failed{}: {:?}\n{}\n{}",
+        if refused {
+            " (retry deadline exhausted)"
+        } else {
+            ""
+        },
         output.status,
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout).unwrap()
+    ))
 }
 
-fn registry_aliases(peer: &Peer, binary: &Path) -> HashSet<String> {
-    let output = registry_success(registry_command(
-        peer,
-        binary,
-        &["remote", "list", "--json"],
-    ));
+fn registry_success(
+    peer: &Peer,
+    binary: &Path,
+    mut command: RegistryCommand,
+    deadline: Instant,
+) -> String {
+    loop {
+        let RegistryCommand { args, mut process } = command;
+        let status = process.wait_for_exit(deadline.min(Instant::now() + REGISTRY_COMMAND_WAIT));
+        let capture = |path| {
+            fs::read(path)
+                .unwrap_or_else(|err| panic!("orch {args:?}: cannot read command capture: {err}"))
+        };
+        let output = Output {
+            status,
+            stdout: capture(&process.stdout),
+            stderr: capture(&process.stderr),
+        };
+        drop(process);
+        match registry_outcome(output, Instant::now(), deadline) {
+            Ok(Some(stdout)) => return stdout,
+            Ok(None) => eprintln!("registry admission refused, running again: orch {args:?}"),
+            Err(failure) => panic!("orch {args:?}: {failure}"),
+        }
+        pause_until(deadline);
+        let args: Vec<_> = args.iter().map(String::as_str).collect();
+        command = registry_command(peer, binary, &args, deadline);
+    }
+}
+
+/// Controls for the only path that forgives a failed command: every neighbour of
+/// the repeated outcome must still fail the test.
+fn registry_retry_controls() {
+    let now = Instant::now();
+    let later = now + REGISTRY_DEADLINE;
+    let output = |raw_status: i32, stdout: &str, stderr: &str| Output {
+        status: ExitStatus::from_raw(raw_status),
+        stdout: stdout.into(),
+        stderr: stderr.into(),
+    };
+    let exited = |code: i32| code << 8;
+    let refusal = || output(exited(7), "", REGISTRY_REFUSAL);
+    assert_eq!(registry_outcome(refusal(), now, later), Ok(None));
+
+    let fatal = [
+        (
+            "no daemon",
+            output(exited(7), "", "  ✕ No orch daemon is running\n"),
+        ),
+        (
+            "another refusal",
+            output(exited(7), "", "  ✕ daemon probe capacity is full\n"),
+        ),
+        (
+            "extra text",
+            output(exited(7), "", &format!("{REGISTRY_REFUSAL}    hint\n")),
+        ),
+        ("stdout", output(exited(7), "partial\n", REGISTRY_REFUSAL)),
+        ("exit 1", output(exited(1), "", REGISTRY_REFUSAL)),
+        ("exit 8", output(exited(8), "", REGISTRY_REFUSAL)),
+        (
+            "killed",
+            output(Signal::SIGKILL as i32, "", REGISTRY_REFUSAL),
+        ),
+    ];
+    for (name, output) in fatal {
+        assert!(registry_outcome(output, now, later).is_err(), "{name}");
+    }
+
+    assert!(registry_outcome(output(exited(0), "", ""), later, later).is_err());
+    let exhausted = registry_outcome(refusal(), later, later).unwrap_err();
+    assert!(
+        exhausted.contains("retry deadline exhausted"),
+        "{exhausted}"
+    );
+}
+
+fn registry_aliases(peer: &Peer, binary: &Path, deadline: Instant) -> HashSet<String> {
+    let list = registry_command(peer, binary, &["remote", "list", "--json"], deadline);
+    let output = registry_success(peer, binary, list, deadline);
     serde_json::from_str::<Vec<Value>>(&output)
         .unwrap()
         .iter()
@@ -3568,19 +3693,30 @@ fn registry_aliases(peer: &Peer, binary: &Path) -> HashSet<String> {
 
 #[test]
 fn registry_concurrent_mutations_preserve_successful_adds_and_unrelated_records_with_live_owner() {
-    let peer = Peer::new("registry-concurrency");
+    registry_retry_controls();
+    let socket_parent = std::env::var_os("ORCH_TEST_SOCKET_ROOT")
+        .map_or_else(|| PathBuf::from("/tmp"), PathBuf::from);
+    let peer = Peer::new_with_socket_parent("registry-concurrency", &socket_parent);
     let binary = registry_binary(&peer);
     peer.start(None);
     let aliases: Vec<_> = (0..32).map(|n| format!("worker-{n}")).collect();
+    let deadline = Instant::now() + REGISTRY_DEADLINE;
     let adds: Vec<_> = aliases
         .iter()
-        .map(|alias| registry_command(&peer, &binary, &["remote", "add", alias, "127.0.0.1:9"]))
+        .map(|alias| {
+            registry_command(
+                &peer,
+                &binary,
+                &["remote", "add", alias, "127.0.0.1:9"],
+                deadline,
+            )
+        })
         .collect();
     for add in adds {
-        registry_success(add);
+        registry_success(&peer, &binary, add, deadline);
     }
     assert_eq!(
-        registry_aliases(&peer, &binary),
+        registry_aliases(&peer, &binary, deadline),
         aliases.iter().cloned().collect()
     );
 
@@ -3590,22 +3726,24 @@ fn registry_concurrent_mutations_preserve_successful_adds_and_unrelated_records_
             &peer,
             &binary,
             &["remote", "remove", alias],
+            deadline,
         ));
         changes.push(registry_command(
             &peer,
             &binary,
             &["remote", "add", &format!("new-{alias}"), "127.0.0.1:9"],
+            deadline,
         ));
     }
     for change in changes {
-        registry_success(change);
+        registry_success(&peer, &binary, change, deadline);
     }
     let expected = aliases[16..]
         .iter()
         .cloned()
         .chain(aliases[..16].iter().map(|alias| format!("new-{alias}")))
         .collect();
-    assert_eq!(registry_aliases(&peer, &binary), expected);
+    assert_eq!(registry_aliases(&peer, &binary, deadline), expected);
 }
 
 // Registry corruption, lock-open errors and killed-writer recovery are tested
