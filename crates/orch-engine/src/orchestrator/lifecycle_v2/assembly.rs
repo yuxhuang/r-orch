@@ -19,8 +19,8 @@ use orch_infra::template::{
     BuildPromptOptions, build_eco_prompt_context, build_prompt_context, render_prompt,
 };
 
-use super::cancel;
 use super::coordinator::{self, Dependencies};
+use super::{cancel, pause};
 use crate::container::{
     RetryDiagnosticScratch, finish_spool::port::FinishSpool, held_launch::Factory,
     restart_authority::Authority,
@@ -41,6 +41,7 @@ pub struct Request {
 pub(crate) struct Lifecycle {
     inner: coordinator::Runtime,
     cancellation: cancel::Transaction,
+    pause: pause::Transaction,
 }
 
 /// The live original child of one task, as this lifecycle holds it. It exists
@@ -481,6 +482,7 @@ impl Lifecycle {
     ) -> orch_core::Result<Self> {
         let cancellation =
             cancel::Transaction::new(authority.clone(), caller.clone(), clock.clone());
+        let pause = pause::Transaction::new(authority.clone(), caller.clone(), clock.clone());
         let deps = Dependencies {
             storage,
             caller,
@@ -506,6 +508,7 @@ impl Lifecycle {
         Ok(Self {
             inner,
             cancellation,
+            pause,
         })
     }
     pub(crate) async fn dispatch(&self, request: Request) -> Result<Job, Error> {
@@ -534,6 +537,19 @@ impl Lifecycle {
             Err(error) => return Err(cancel::Error::Admission(error.into())),
         };
         Ok(self.cancellation.apply(request).await?)
+    }
+    /// Inactive R38 entry, admitted as `cancel_unleased` is: parked finishes
+    /// settle first and no dispatch is admitted until the writer replies.
+    pub(crate) async fn pause_goal(
+        &self,
+        request: pause::Request,
+    ) -> Result<pause::Outcome, cancel::Error> {
+        let _gate = match self.inner.admit_claim().await {
+            Ok(Ok(gate)) => gate,
+            Ok(Err(_)) => return Ok(pause::Outcome::RecoveryPending),
+            Err(error) => return Err(cancel::Error::Admission(error.into())),
+        };
+        Ok(self.pause.apply(request).await?)
     }
     /// The serial claim gate for the outbound path; see the coordinator's `admit_claim`.
     pub(super) async fn admit_claim(
@@ -925,6 +941,55 @@ pub(super) mod recovery_fixture {
         })
         .await
         .unwrap();
+    }
+
+    /// The data lock of a shut-down lifetime, once its workers have let go.
+    pub(in crate::orchestrator::lifecycle_v2) async fn reacquired(path: &Path) -> Arc<DataDir> {
+        let holder = Holder {
+            kind: LockKind::Daemon,
+            pid: std::process::id(),
+            started_at: "synthetic".into(),
+            binary_version: "test".into(),
+            executable: "/synthetic".into(),
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Ok(data) = DataDir::acquire(path, &holder) {
+                    break Arc::new(data);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("previous storage workers must release their data lock")
+    }
+
+    /// One assembled lifetime over `root`, for a test that launches no child,
+    /// so the launch environment stays empty.
+    pub(in crate::orchestrator::lifecycle_v2) async fn assembled(
+        root: &Path,
+        data: Arc<DataDir>,
+        caller: Caller,
+    ) -> crate::container::assembly::Inactive {
+        let image = root.join("held-image");
+        crate::container::held_image::place(&image);
+        crate::container::assembly::build(
+            root.into(),
+            data,
+            caller,
+            image,
+            orch_infra::process::EnvSnapshot {
+                base: vec![],
+                forced: vec![],
+            },
+            crate::container::EngineSeams {
+                global_config_path: Some(root.join("global.yml")),
+                claude_prompt_directory: Some(root.join("claude-prompts")),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
     }
 
     pub(in crate::orchestrator::lifecycle_v2) async fn file(
