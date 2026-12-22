@@ -1569,6 +1569,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn r37_native_assembly_cancels_an_unleased_task() {
+        use crate::orchestrator::lifecycle_v2::cancel::{Outcome, Request};
+        use orch_core::store::{Record, Revision};
+
+        let root = fixture_root();
+        std::fs::create_dir(root.path().join(".orchestry")).unwrap();
+        let data = Arc::new(DataDir::acquire(&root.path().join("data"), &holder()).unwrap());
+        let engine = build(
+            root.path().into(),
+            data,
+            caller(),
+            image(root.path()),
+            environment(root.path()),
+            seams(root.path()),
+        )
+        .await
+        .unwrap();
+        seed(&engine, "printf unexpected > forbidden-marker").await;
+        let cancel = Request {
+            task: "tsk_asm0001".into(),
+            revision: Revision::ONE,
+            key: "synthetic-cancel-assembly".into(),
+        };
+        assert_eq!(
+            engine
+                .lifecycle
+                .cancel_unleased(cancel.clone())
+                .await
+                .unwrap(),
+            Outcome::Cancelled
+        );
+        assert_eq!(
+            engine.lifecycle.cancel_unleased(cancel).await.unwrap(),
+            Outcome::Replay
+        );
+        let view = engine.storage.read(caller()).await.unwrap();
+        assert!(matches!(
+            view.get(EntityKind::Task, "tsk_asm0001").await.unwrap(),
+            Some(Record { entity: Entity::Task(task), .. })
+                if task.status == TaskStatus::Cancelled
+        ));
+        assert!(view.read_pending_intents(0, 10).await.unwrap().is_empty());
+        drop(view);
+        assert_eq!(engine.shutdown().await.failed(), 0);
+        assert!(!root.path().join("forbidden-marker").exists());
+    }
+
+    #[tokio::test]
     async fn normal_assembly_owns_native_finish_replay_and_shutdown() {
         let root = fixture_root();
         std::fs::create_dir(root.path().join(".orchestry")).unwrap();

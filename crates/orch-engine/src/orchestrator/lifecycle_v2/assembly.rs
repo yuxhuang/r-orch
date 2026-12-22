@@ -19,6 +19,7 @@ use orch_infra::template::{
     BuildPromptOptions, build_eco_prompt_context, build_prompt_context, render_prompt,
 };
 
+use super::cancel;
 use super::coordinator::{self, Dependencies};
 use crate::container::{
     RetryDiagnosticScratch, finish_spool::port::FinishSpool, held_launch::Factory,
@@ -39,6 +40,7 @@ pub struct Request {
 
 pub(crate) struct Lifecycle {
     inner: coordinator::Runtime,
+    cancellation: cancel::Transaction,
 }
 
 /// The live original child of one task, as this lifecycle holds it. It exists
@@ -477,6 +479,8 @@ impl Lifecycle {
         authority: Arc<Authority>,
         inbound: Option<std::sync::Weak<crate::peer_facade::inbound::Inbound>>,
     ) -> orch_core::Result<Self> {
+        let cancellation =
+            cancel::Transaction::new(authority.clone(), caller.clone(), clock.clone());
         let deps = Dependencies {
             storage,
             caller,
@@ -499,7 +503,10 @@ impl Lifecycle {
         let inner = coordinator::Runtime::new_bound(deps, spool, authority)
             .await
             .map_err(|e| orch_core::Error::other(e.to_string()))?;
-        Ok(Self { inner })
+        Ok(Self {
+            inner,
+            cancellation,
+        })
     }
     pub(crate) async fn dispatch(&self, request: Request) -> Result<Job, Error> {
         Ok(Job(self
@@ -514,6 +521,19 @@ impl Lifecycle {
     }
     pub(crate) async fn cancel(&self, task: &str) -> bool {
         self.inner.cancel(task).await
+    }
+    /// Inactive R37 entry. Settle parked finishes before admitting cancellation
+    /// and share the claim gate with dispatch through the writer's reply.
+    pub(crate) async fn cancel_unleased(
+        &self,
+        request: cancel::Request,
+    ) -> Result<cancel::Outcome, cancel::Error> {
+        let _gate = match self.inner.admit_claim().await {
+            Ok(Ok(gate)) => gate,
+            Ok(Err(_)) => return Ok(cancel::Outcome::RecoveryPending),
+            Err(error) => return Err(cancel::Error::Admission(error.into())),
+        };
+        Ok(self.cancellation.apply(request).await?)
     }
     /// The serial claim gate for the outbound path; see the coordinator's `admit_claim`.
     pub(super) async fn admit_claim(
@@ -859,11 +879,12 @@ pub(super) async fn acknowledge(
 #[cfg(test)]
 pub(super) mod recovery_fixture {
     use super::*;
+    pub(in crate::orchestrator::lifecycle_v2) use orch_infra::sqlite::test_support::CommitControl;
     use orch_infra::{
         data_dir::{DataDir, Holder, LockKind},
         sqlite::{
             SqliteStorage, StorageOptions,
-            test_support::{CommitControl, OfflineDatabase, open},
+            test_support::{CommitFault, OfflineDatabase, open},
         },
         storage::v2::FileStorage,
     };
@@ -890,6 +911,10 @@ pub(super) mod recovery_fixture {
     ) -> (Arc<SqliteStorage>, CommitControl) {
         let (store, controls) = open(data.clone(), StorageOptions::default()).unwrap();
         (Arc::new(store), controls)
+    }
+
+    pub(in crate::orchestrator::lifecycle_v2) fn roll_back_next_commit(control: &CommitControl) {
+        control.arm(CommitFault::RolledBackUnknown).unwrap();
     }
 
     pub(in crate::orchestrator::lifecycle_v2) async fn restore(store: &SqliteStorage) {
