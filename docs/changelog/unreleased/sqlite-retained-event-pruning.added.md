@@ -1,0 +1,1 @@
+Added an internal SQLite event-retention helper that deletes eligible raw output in bounded transactions, preserves run results, and records pruning progress atomically. Automatic pruning and the prune command remain inactive for this helper.
