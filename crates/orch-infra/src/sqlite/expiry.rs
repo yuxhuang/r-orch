@@ -128,7 +128,7 @@ fn decode(row: &Row<'_>) -> rusqlite::Result<ExpiryJob> {
     let lineage: String = row.get(0)?;
     check_lineage(&lineage)?;
     let due_at: Option<i64> = row.get(1)?;
-    let submission: u64 = row.get(2)?;
+    let submission = unsigned(2, row.get(2)?)?;
     if submission == 0 {
         return Err(damaged(2, Type::Integer, "invalid expiry submission"));
     }
@@ -138,9 +138,15 @@ fn decode(row: &Row<'_>) -> rusqlite::Result<ExpiryJob> {
     let task = row.get(5)?;
     let run = row.get(6)?;
     let agent = row.get(7)?;
-    let epoch: Option<u64> = row.get(8)?;
+    let epoch = row
+        .get::<_, Option<i64>>(8)?
+        .map(|value| unsigned(8, value))
+        .transpose()?;
     let effect: Option<String> = row.get(9)?;
-    let finding = row.get(10)?;
+    let finding = row
+        .get::<_, Option<i64>>(10)?
+        .map(|value| unsigned(10, value))
+        .transpose()?;
     let at = row.get(11)?;
 
     let step = match (kind.as_str(), task, run, agent, epoch, effect.as_deref()) {
@@ -173,6 +179,10 @@ fn decode(row: &Row<'_>) -> rusqlite::Result<ExpiryJob> {
         step,
         at,
     })
+}
+
+fn unsigned(column: usize, value: i64) -> rusqlite::Result<u64> {
+    u64::try_from(value).map_err(|_| damaged(column, Type::Integer, "negative expiry counter"))
 }
 
 fn check_lineage(lineage: &str) -> rusqlite::Result<()> {

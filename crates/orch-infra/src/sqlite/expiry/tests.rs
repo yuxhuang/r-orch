@@ -168,7 +168,12 @@ fn foreign_lineage_neither_supplies_due_nor_earns_predecessor_credit() {
     record_step(&tx, PROJECT, 1, None, &complete, Some(10_100), 100).unwrap();
     let new = job(&tx);
     assert_eq!(
-        (new.lineage.as_str(), new.submission, new.pass_due, new.due_at),
+        (
+            new.lineage.as_str(),
+            new.submission,
+            new.pass_due,
+            new.due_at
+        ),
         (NEW, 1, None, Some(10_100))
     );
     assert_eq!(read_job(&tx, "other-project").unwrap(), None);
@@ -312,4 +317,19 @@ fn caller_rollback_discards_row_evidence_with_its_staged_effect() {
     assert_eq!(read_job(&tx, PROJECT).unwrap(), None);
     record_step(&tx, PROJECT, 1, None, &row_step(), None, 100).unwrap();
     tx.commit().unwrap();
+}
+
+#[test]
+fn a_negative_finding_is_damaged_rather_than_wrapped() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    install_fixture(&conn);
+    let tx = conn.transaction().unwrap();
+    record_step(&tx, PROJECT, 1, None, &row_step(), None, 100).unwrap();
+    // The only counter column the fixture's CHECKs leave unsigned-unbounded.
+    tx.execute("UPDATE maintenance_jobs SET finding = -1", [])
+        .unwrap();
+    assert!(matches!(
+        read_job(&tx, PROJECT),
+        Err(SqliteError::Sql(Error::FromSqlConversionFailure(10, ..)))
+    ));
 }

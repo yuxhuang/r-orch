@@ -253,7 +253,9 @@ async fn an_overflowing_due_leaves_completion_unrecorded() {
     fixture.clock.set_ms(i64::MAX);
     assert!(matches!(
         owner.complete().await,
-        Err(ExpirySubmitError::NotCommitted(StoreError::CounterExhausted))
+        Err(ExpirySubmitError::NotCommitted(
+            StoreError::CounterExhausted
+        ))
     ));
     assert_eq!(owner.due_at(), Some(NOW + 10_000));
     assert_eq!(job(&storage).await, before);
