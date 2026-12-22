@@ -19,6 +19,7 @@ use crate::container::{
     held_launch::{Factory, LaunchRefused, LaunchSettlement, ReapUnresolved, classify_shell_exit},
     restart_authority::RenewError,
 };
+use crate::run_events::RunEventSequence;
 mod disposal;
 mod recovery;
 use disposal::{Disposals, PendingDisposal};
@@ -1499,6 +1500,8 @@ async fn execute(
     let prepared_capability = capability.clone();
     let mail = Arc::new(std::sync::Mutex::new(Vec::new()));
     let prepared_mail = mail.clone();
+    let collector = Arc::new(std::sync::Mutex::new(Collector::default()));
+    let prepared_collector = collector.clone();
     // Every write of the start (claim, Running publication, the readback that
     // precedes the release) is ordered with the stop. The ordinary Failed
     // finish of a start is not: it goes through the finish owner (C-1).
@@ -1551,6 +1554,18 @@ async fn execute(
                 else {
                     return Err(StoreError::Unrepresentable.into());
                 };
+                // R61: the run's one counter starts above what the store already
+                // holds for it, read before there is a child to read from, so a
+                // failed read releases none. The publication below carries no
+                // event. No stop record exists yet (R139), so its high is zero.
+                let numbers = RunEventSequence::restart(
+                    deps.storage.read(deps.caller.clone()).await?.as_ref(),
+                    &prepared.lease.run,
+                    0,
+                )
+                .await?;
+                *prepared_collector.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Collector::new(numbers);
                 let workspace = deps
                     .workspace
                     .prepare_for_task(task, agent, &deps.config)
@@ -1760,7 +1775,7 @@ async fn execute(
             }
         });
     }
-    let mut collector = Collector::default();
+    let mut collector = std::mem::take(&mut *collector.lock().unwrap_or_else(|e| e.into_inner()));
     #[cfg(test)]
     if let Some(sequence) = control
         .seams
