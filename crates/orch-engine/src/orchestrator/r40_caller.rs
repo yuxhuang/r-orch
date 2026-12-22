@@ -167,9 +167,8 @@ fn environment(root: &Path) -> orch_infra::process::EnvSnapshot {
 }
 
 /// The project configuration: a backoff with the supplied base and cap, and a
-/// prompt that is the task's description alone, which the synthetic agent
-/// reads to choose its own exit code.
-fn config(base_delay_ms: i64, max_delay_ms: i64) -> String {
+/// prompt that supplies the synthetic agent's exit code.
+fn config(base_delay_ms: i64, max_delay_ms: i64, prompt: &str) -> String {
     format!(
         "scheduling:
   poll_interval_ms: 1000
@@ -177,7 +176,7 @@ fn config(base_delay_ms: i64, max_delay_ms: i64) -> String {
   retry_base_delay_ms: {base_delay_ms}
   retry_max_delay_ms: {max_delay_ms}
 prompt:
-  template: '{{{{ task.description }}}}'
+  template: '{prompt}'
 "
     )
 }
@@ -189,12 +188,12 @@ struct Site {
 }
 
 impl Site {
-    fn new(base_delay_ms: i64, max_delay_ms: i64) -> Self {
+    fn new(base_delay_ms: i64, max_delay_ms: i64, prompt: &str) -> Self {
         let root = fixture_root();
         std::fs::create_dir(root.path().join(".orchestry")).unwrap();
         std::fs::write(
             root.path().join(".orchestry/config.yml"),
-            config(base_delay_ms, max_delay_ms),
+            config(base_delay_ms, max_delay_ms, prompt),
         )
         .unwrap();
         Self {
@@ -404,8 +403,8 @@ impl Owner {
                 agent.adapter = "shell".into();
                 agent.status = AgentStatus::Idle;
                 agent.current_task = None;
-                // Every child takes its exit code from the prompt, which is the
-                // task's description, using only the shell's own builtins.
+                // Every child takes its exit code from the prompt using only
+                // the shell's own builtins.
                 agent.config.command =
                     Some("p=$ORCHESTRY_TASK_PROMPT; exit \"${p%%[!0-9]*}\"".into());
                 u.create(Entity::Agent(Box::new(agent)))?;
@@ -668,7 +667,7 @@ async fn assert_every_failure_is_whole(owner: &Owner, count: usize) {
 /// and the first deadline's row is then consumed by exactly one automatic
 /// start at its exact due instant, and by nothing earlier or again.
 async fn prove(backend: Backend) {
-    let site = Site::new(DELAY_MS, DELAY_MS);
+    let site = Site::new(DELAY_MS, DELAY_MS, "{{ task.description }}");
     let mut owner = site.open(backend).await;
     owner.seed(FAILURES, 2).await;
 
@@ -834,11 +833,16 @@ async fn the_101st_failure_keeps_every_retry_and_the_first_due_one_starts_once_o
 async fn prove_retry_renewal(backend: Backend) {
     const BASE_MS: i64 = 17_000;
     const CAP_MS: i64 = 51_000;
-    let site = Site::new(BASE_MS, CAP_MS);
+    let second_code = code(1);
+    let prompt = format!(
+        "{{% if attempt == 2 %}}{second_code}{{% else %}}{{{{ task.description }}}}{{% endif %}}"
+    );
+    let site = Site::new(BASE_MS, CAP_MS, &prompt);
     let mut owner = site.open(backend).await;
     owner.seed(1, 3).await;
     let id = task_id(0);
-    let error = format!("Shell command exited with code {}", code(0));
+    let first_error = expected(0).error;
+    let second_error = format!("Shell command exited with code {second_code}");
 
     let first_finish = finished_at(0);
     site.clock.set_ms(first_finish);
@@ -852,7 +856,7 @@ async fn prove_retry_renewal(backend: Backend) {
             task: id.clone(),
             attempt: 2,
             due_at: first_due,
-            error: error.clone(),
+            error: first_error.clone(),
         }]
     );
 
@@ -875,9 +879,23 @@ async fn prove_retry_renewal(backend: Backend) {
             task: id.clone(),
             attempt: 3,
             due_at: renewed_due,
-            error: error.clone(),
+            error: second_error.clone(),
         }],
         "the second finish must write exactly one renewed retry"
+    );
+    let second = renewed
+        .runs
+        .iter()
+        .find_map(|record| match &record.entity {
+            Entity::Run(run) if run.task_id == id && run.attempt == 2 => Some(run),
+            _ => None,
+        })
+        .expect("the second attempt has a persisted run");
+    assert_eq!(second.status, RunStatus::Failed);
+    assert_eq!(
+        second.error.as_deref(),
+        Some(second_error.as_str()),
+        "the second run must retain its own diagnostic"
     );
     let task = owner.task(&id).await;
     assert_eq!(
@@ -966,10 +984,11 @@ async fn prove_retry_renewal(backend: Backend) {
     let mut runs = owner.runs_of(&id).await;
     runs.sort_by_key(|run| run.attempt);
     assert_eq!(runs.len(), 3);
-    for (run, (attempt, finish)) in
-        runs.iter()
-            .zip([(1, first_finish), (2, second_finish), (3, renewed_due)])
-    {
+    for (run, (attempt, finish, error)) in runs.iter().zip([
+        (1, first_finish, &first_error),
+        (2, second_finish, &second_error),
+        (3, renewed_due, &first_error),
+    ]) {
         assert_eq!(
             (
                 run.task_id.as_str(),
