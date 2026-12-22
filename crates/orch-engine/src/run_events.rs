@@ -67,6 +67,11 @@ impl RunEventSequence {
         Ok(Self::resume(event_high, gap_end, recorded_stop_high))
     }
 
+    /// The greatest number resumed above or handed over.
+    pub(crate) fn last(&self) -> u64 {
+        self.last
+    }
+
     /// Assign once, before persistence. On exhaustion return the original
     /// event so the caller can account for the refused handover.
     pub fn handover(&mut self, event: RunEvent) -> Result<SequencedEvent, RunEvent> {
