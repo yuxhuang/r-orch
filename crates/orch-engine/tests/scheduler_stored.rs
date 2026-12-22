@@ -2032,3 +2032,291 @@ macro_rules! on_both_stores_with_root {
 }
 
 on_both_stores_with_root!(an_unreadable_diagnostic_refuses_the_tick_and_keeps_the_last_sample);
+
+// ── Tied rotation across a refused claim and reopens (R56) ──────────────────
+
+/// One stored sequence: the measured snapshot tick picks, the engine's claim
+/// reserves, the atomic finish saves the agent, and the store is shut and opened
+/// again. `tied_agents_rotate_across_page_boundaries` above moves the agent by
+/// hand on one open store; here only the finish moves it, one claim is refused
+/// first, and every decision after a finish comes from a reopened store.
+mod tied_rotation_survives_a_refused_claim_and_reopens {
+    use orch_core::RunUsage;
+    use orch_core::store::finish::{
+        AgentFinish, FinishOutcome, RunFinish, RunOutcome, TaskFinish, TotalsDelta,
+    };
+    use orch_domain::AgentStatus;
+    use orch_engine::orchestrator::claim_v2::{self, ClaimRequest, ClaimResult, Refusal};
+
+    use super::*;
+
+    /// Every agent as stored: id, position and revision, in stored order.
+    async fn agents(storage: &dyn Storage) -> Vec<(String, u64, Revision)> {
+        let snapshot = storage.read(caller()).await.unwrap();
+        let page = ReadSnapshot::list(snapshot.as_ref(), &Filter::Agents, &PageRequest::default())
+            .await
+            .unwrap();
+        assert!(page.next_cursor.is_none(), "one page holds every agent");
+        page.items
+            .into_iter()
+            .map(|row| (row.entity.id().to_owned(), row.position, row.revision))
+            .collect()
+    }
+
+    fn ids(agents: &[(String, u64, Revision)]) -> Vec<&str> {
+        agents.iter().map(|(id, _, _)| id.as_str()).collect()
+    }
+
+    /// Every run as stored, by id: id, task, agent, status and attempt.
+    async fn runs(storage: &dyn Storage) -> Vec<(String, String, String, RunStatus, u32)> {
+        let snapshot = storage.read(caller()).await.unwrap();
+        let every_run = Filter::Runs {
+            task: None,
+            agent: None,
+        };
+        let page = ReadSnapshot::list(snapshot.as_ref(), &every_run, &PageRequest::default())
+            .await
+            .unwrap();
+        assert!(page.next_cursor.is_none(), "one page holds every run");
+        let mut runs: Vec<_> = page
+            .items
+            .into_iter()
+            .map(|row| {
+                let Entity::Run(run) = row.entity else {
+                    panic!("the run list holds runs")
+                };
+                (run.id, run.task_id, run.agent_id, run.status, run.attempt)
+            })
+            .collect();
+        runs.sort_by(|a, b| a.0.cmp(&b.0));
+        runs
+    }
+
+    async fn record(storage: &dyn Storage, kind: EntityKind, id: &str) -> Record {
+        let snapshot = storage.read(caller()).await.unwrap();
+        ReadSnapshot::get(snapshot.as_ref(), kind, id)
+            .await
+            .unwrap()
+            .expect("the record is stored")
+    }
+
+    async fn leases(storage: &dyn Storage) -> Vec<Lease> {
+        let snapshot = storage.read(caller()).await.unwrap();
+        TickSource::leases(snapshot.as_ref()).await.unwrap()
+    }
+
+    /// A new `MeasuredTick` over one snapshot, two rows a page, and the claim
+    /// request for its only pair with the revisions that snapshot holds.
+    async fn pick(storage: &dyn Storage, run: &str) -> ClaimRequest {
+        let snapshot = storage.read(caller()).await.unwrap();
+        let tap = Tap::of(snapshot.as_ref());
+        let mut measured = MeasuredTick::new(LegacyScheduler, Shared::default()).with_page_limit(2);
+        let decision = measured
+            .tick_snapshot(&tap, 0, TickSettings::new(5))
+            .await
+            .unwrap();
+        assert_eq!(tap.reads()[0], 2 + 3, "pages of tasks and of agents");
+        let [pair] = decision.assignments.as_slice() else {
+            panic!("expected one assignment, got {decision:?}");
+        };
+        let revision = async |kind, id: &str| {
+            ReadSnapshot::get(snapshot.as_ref(), kind, id)
+                .await
+                .unwrap()
+                .expect("a chosen record is stored")
+                .revision
+        };
+        ClaimRequest {
+            task_id: pair.task_id.clone(),
+            task_revision: revision(EntityKind::Task, &pair.task_id).await,
+            agent_id: pair.agent_id.clone(),
+            agent_revision: revision(EntityKind::Agent, &pair.agent_id).await,
+            run_id: run.into(),
+            now_ms: 0,
+        }
+    }
+
+    /// The run ends cancelled and the task returns to `todo`. The agent stays
+    /// idle with one more run and no success or failure, so the scores stay
+    /// tied. The finish saves the agent, and that save moves it to the end.
+    async fn finish(storage: &dyn Storage, lease: Lease) {
+        let outcome = storage
+            .transaction(caller(), Lane::Entities, move |unit| {
+                let task = unit.get(EntityKind::Task, &lease.task)?.expect("task");
+                let agent = unit.get(EntityKind::Agent, &lease.agent)?.expect("agent");
+                let (Entity::Task(mut next_task), Entity::Agent(mut next_agent)) =
+                    (task.entity, agent.entity)
+                else {
+                    panic!("kinds")
+                };
+                next_task.status = Todo;
+                next_task.assignee = None;
+                next_agent.status = AgentStatus::Idle;
+                next_agent.current_task = None;
+                next_agent.stats.total_runs += 1;
+                unit.finish_run(
+                    &RunFinish {
+                        run: lease.run,
+                        lineage: lease.lineage,
+                        epoch: lease.epoch,
+                        outcome: RunOutcome {
+                            status: RunStatus::Cancelled,
+                            finished_at: "2025-01-01T00:00:01.000Z".into(),
+                            error: None,
+                            error_kind: None,
+                            tokens: None,
+                        },
+                        usage: RunUsage::default(),
+                        result: None,
+                        task: Some(TaskFinish {
+                            next: *next_task,
+                            expected: task.revision,
+                        }),
+                        agent: Some(AgentFinish {
+                            next: *next_agent,
+                            expected: agent.revision,
+                        }),
+                        retry: None,
+                        totals: TotalsDelta {
+                            runs: 1,
+                            ..Default::default()
+                        },
+                        remove_workspace: false,
+                    },
+                    0,
+                )
+            })
+            .await
+            .unwrap();
+        assert!(matches!(outcome, FinishOutcome::Finished(_)), "{outcome:?}");
+    }
+
+    async fn scenario<S: Storage>(open: impl Fn() -> S, shut: impl AsyncFn(S)) {
+        let storage = open();
+        // Pages of two: the dispatchable task is on the second page, and every
+        // tied agent is beyond the first. No id order gives b, a, c.
+        let disabled = |id: &str| Agent {
+            status: AgentStatus::Disabled,
+            ..agent(id)
+        };
+        seed(
+            &storage,
+            vec![
+                task("tsk_done_1", Done),
+                task("tsk_done_2", Done),
+                task("tsk_work", Todo),
+            ],
+            vec![
+                disabled("agt_off_1"),
+                disabled("agt_off_2"),
+                agent("agt_b"),
+                agent("agt_a"),
+                agent("agt_c"),
+            ],
+        )
+        .await;
+        let seeded = agents(&storage).await;
+        assert_eq!(
+            ids(&seeded),
+            ["agt_off_1", "agt_off_2", "agt_b", "agt_a", "agt_c"]
+        );
+
+        // Another holder takes the chosen agent between the tick and the claim.
+        let request = pick(&storage, "run_refused").await;
+        assert_eq!(request.agent_id, "agt_b");
+        let rival = claim(&storage, "tsk_done_1", "agt_b", "run_rival").await;
+        let task_before = record(&storage, EntityKind::Task, "tsk_work").await;
+        let refused = claim_v2::claim(&storage, caller(), request).await.unwrap();
+        assert_eq!(refused, ClaimResult::Refused(Refusal::Held(rival.clone())));
+        assert_eq!(agents(&storage).await, seeded, "a refusal rotates nothing");
+        assert_eq!(
+            record(&storage, EntityKind::Task, "tsk_work").await,
+            task_before,
+            "a refusal spends no attempt"
+        );
+        assert_eq!(runs(&storage).await, [], "a refusal starts no run");
+        assert_eq!(leases(&storage).await, std::slice::from_ref(&rival));
+        storage
+            .transaction(caller(), Lane::Claims, move |unit| {
+                unit.release_lease(&rival.task, &rival.lineage, rival.epoch)
+            })
+            .await
+            .unwrap();
+        shut(storage).await;
+        let mut storage = open();
+        assert_eq!(agents(&storage).await, seeded, "reopened after the refusal");
+
+        // The agent chosen, then the order of the tied agents after its finish.
+        let turns = [
+            ("agt_b", ["agt_a", "agt_c", "agt_b"]),
+            ("agt_a", ["agt_c", "agt_b", "agt_a"]),
+            ("agt_c", ["agt_b", "agt_a", "agt_c"]),
+            ("agt_b", ["agt_a", "agt_c", "agt_b"]),
+        ];
+        let mut finished = Vec::new();
+        for (attempt, (chosen, tied_after)) in (1..).zip(turns) {
+            let run = format!("run_{attempt}");
+            let before = agents(&storage).await;
+            let request = pick(&storage, &run).await;
+            assert_eq!(request.agent_id, chosen, "turn {attempt}");
+
+            let ClaimResult::Reserved { lease, .. } =
+                claim_v2::claim(&storage, caller(), request).await.unwrap()
+            else {
+                panic!("turn {attempt}: the claim is granted")
+            };
+            assert_eq!(
+                (lease.task.as_str(), lease.agent.as_str(), &lease.run),
+                ("tsk_work", chosen, &run)
+            );
+            assert_eq!(leases(&storage).await, std::slice::from_ref(&lease));
+            assert_eq!(agents(&storage).await, before, "a claim rotates nothing");
+            let row = |status| {
+                let ids = (run.clone(), "tsk_work".to_owned(), chosen.to_owned());
+                (ids.0, ids.1, ids.2, status, attempt)
+            };
+            let mut expected_runs = finished.clone();
+            expected_runs.push(row(RunStatus::Preparing));
+            assert_eq!(runs(&storage).await, expected_runs);
+
+            finish(&storage, lease).await;
+            finished.push(row(RunStatus::Cancelled));
+            let after = agents(&storage).await;
+            assert_eq!(
+                ids(&after),
+                [&["agt_off_1", "agt_off_2"][..], &tied_after[..]].concat(),
+                "turn {attempt}: the 1.0 order"
+            );
+            let others = |rows: &[(String, u64, Revision)]| {
+                rows.iter()
+                    .filter(|(id, _, _)| id != chosen)
+                    .cloned()
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(others(&after), others(&before), "only {chosen} is written");
+
+            shut(storage).await;
+            storage = open();
+            assert_eq!(agents(&storage).await, after, "turn {attempt}: reopened");
+            assert_eq!(runs(&storage).await, finished, "turn {attempt}: reopened");
+            assert_eq!(leases(&storage).await, [], "turn {attempt}: reopened");
+        }
+        assert_eq!(pick(&storage, "run_next").await.agent_id, "agt_a");
+        shut(storage).await;
+    }
+
+    #[tokio::test]
+    async fn on_files() {
+        let root = tempfile::tempdir().unwrap();
+        let shut = async |storage| drop(storage);
+        scenario(|| FileStorage::new(root.path()), shut).await;
+    }
+
+    #[tokio::test]
+    async fn on_sqlite() {
+        let root = tempfile::tempdir().unwrap();
+        // Closing releases the data directory, so the next open is a real one.
+        let shut = async |storage: SqliteStorage| storage.close().await.unwrap();
+        scenario(|| sqlite(root.path()), shut).await;
+    }
+}

@@ -1,0 +1,1 @@
+Add test coverage, on the file reference and SQLite stores, that the inactive scheduler and claim operations keep the rotation of tied agents across a refused claim and a store reopen; no runtime behaviour changes and the daemon continues to use file storage.
