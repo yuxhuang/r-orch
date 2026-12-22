@@ -1,8 +1,8 @@
-//! The storage execution of `orch db prune` (R62, R79): a dry run on read
-//! snapshots and bounded Maintenance transactions on the writer. It is inactive:
-//! no protocol operation, CLI command or timer calls it. Who may call it, and
-//! with which configured retention, is the dispatcher's decision, as for the
-//! port's `prune_events`.
+//! The storage execution of `events.prune` and `orch db prune` (R62, R79): a
+//! dry run on read snapshots and bounded Maintenance transactions on the writer.
+//! It is inactive: no protocol operation, CLI command or timer calls it. Who may
+//! call it, and with which configured retention, is the caller's decision, as
+//! for the port's `prune_events`.
 use super::daemon::Evidence;
 use super::*;
 use crate::sqlite::WriteAccounting;
@@ -75,6 +75,25 @@ impl Evidence for BatchEvidence {
 }
 
 impl SqliteStorage {
+    /// The daily job's pass (R62): `prune_run_events` under the configured ages
+    /// in whole days, where `None` is `never`. Returns the runs that held the
+    /// deleted events, then the events.
+    pub async fn prune_retained_run_events(
+        &self,
+        caller: Caller,
+        success_days: Option<u32>,
+        failed_days: Option<u32>,
+    ) -> store::Result<(u64, u64)> {
+        let configured = EventRetention {
+            success_days,
+            failed_days,
+        };
+        let report = self
+            .prune_run_events(caller, configured, None, false)
+            .await?;
+        Ok((report.pruned.runs, report.pruned.events))
+    }
+
     /// Deletes the events that the `configured` retention no longer keeps in the
     /// caller's project; `dry_run` only counts them. `older_than` can only
     /// lengthen an age for this invocation. Ages are judged at one time, read

@@ -426,6 +426,25 @@ async fn never_keeps_its_class_and_results_and_gaps_survive() {
 }
 
 #[tokio::test]
+async fn the_daily_pass_deletes_under_the_configured_ages_in_the_callers_project() {
+    let seed = Seed::new();
+    seed.run("p", "succeeded", "succeeded", FINISHED, 40);
+    seed.run("p", "failed", "failed", FINISHED, 3);
+    seed.run("q", "succeeded", "succeeded", FINISHED, 6);
+    let storage = seed.open(AFTER_BOTH);
+    let pass = |success, failed| storage.prune_retained_run_events(owner("p"), success, failed);
+
+    assert_eq!(pass(None, None).await.unwrap(), (0, 0));
+    assert_eq!(pass(Some(400), Some(400)).await.unwrap(), (0, 0));
+    assert_eq!(pass(None, Some(365)).await.unwrap(), (1, 3));
+    assert_eq!(seed.left("p", "succeeded"), 40);
+    assert_eq!(pass(Some(90), None).await.unwrap(), (1, 40));
+    assert_eq!(seed.marks("p", "succeeded"), (Some(40), Some(AFTER_BOTH)));
+    assert_eq!(seed.left("q", "succeeded"), 6);
+    storage.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn more_runs_than_one_read_page_are_all_visited() {
     let seed = Seed::new();
     for n in 0..70 {
