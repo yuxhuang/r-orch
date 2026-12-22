@@ -15,6 +15,10 @@
 pub(crate) mod assembly;
 pub mod commit;
 pub(crate) mod finish_spool;
+/// The one held-launch image every engine unit-test fixture launches from.
+#[cfg(test)]
+#[path = "../tests/common/held_image.rs"]
+pub(crate) mod held_image;
 pub mod operation;
 mod tracked;
 #[cfg(target_os = "linux")]
@@ -4162,7 +4166,7 @@ pub(crate) mod held_launch {
         fn factory(ordinary: Arc<dyn ProcessManager>, capacity: usize) -> Factory {
             let manager = Arc::new(
                 LinuxHeldProcessManager::new(
-                    &image(),
+                    &crate::container::held_image::shared(),
                     None,
                     Arc::new(orch_infra::process::gate::SpawnWork::default()),
                     capacity,
@@ -8797,24 +8801,6 @@ pub(crate) mod held_launch {
             assert!(receiver.await.is_err());
             assert!(fake.calls.lock().unwrap().is_empty());
         }
-        fn image() -> tempfile::TempPath {
-            use std::os::unix::fs::PermissionsExt;
-            let binary = std::env::current_exe()
-                .unwrap()
-                .parent()
-                .unwrap()
-                .parent()
-                .unwrap()
-                .join("orch");
-            assert!(
-                binary.is_file(),
-                "build actual bootstrap with cargo build -p orch-cli --bin orch"
-            );
-            let copy = tempfile::NamedTempFile::new().unwrap();
-            std::fs::copy(binary, copy.path()).unwrap();
-            std::fs::set_permissions(copy.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-            copy.into_temp_path()
-        }
         /// Runs on success and on a failed assertion alike, while the caller
         /// still holds its scratch root. It releases every injected barrier,
         /// stops the detached descendants it owns, seals the work and waits,
@@ -9783,8 +9769,13 @@ pub(crate) mod held_launch {
                 ],
                 forced: Vec::new(),
             };
-            let manager =
-                LinuxHeldProcessManager::new(&image(), Some(environment), work.clone(), 2).unwrap();
+            let manager = LinuxHeldProcessManager::new(
+                &crate::container::held_image::shared(),
+                Some(environment),
+                work.clone(),
+                2,
+            )
+            .unwrap();
             let manager = match reap_return {
                 Some(bound) => manager.with_reap_return(bound),
                 None => manager,
@@ -10280,5 +10271,111 @@ pub(crate) mod held_launch {
             let handle = pending.worker.take().unwrap().await.unwrap().unwrap();
             let _: Vec<_> = handle.events.collect().await;
         }
+    }
+}
+
+#[cfg(test)]
+mod held_image_tests {
+    use super::held_image::{place, publish, shared};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::path::{Path, PathBuf};
+
+    fn inode(path: &Path) -> (u64, u64) {
+        let meta = std::fs::metadata(path).unwrap();
+        (meta.dev(), meta.ino())
+    }
+
+    /// A stand-in for the built binary, group-writable as under a 002 umask.
+    fn built(target: &Path, bytes: &[u8]) -> PathBuf {
+        let path = target.join("orch");
+        std::fs::write(&path, bytes).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o775)).unwrap();
+        path
+    }
+
+    #[test]
+    fn two_fixtures_resolve_to_the_one_shared_image() {
+        let root = tempfile::tempdir().unwrap();
+        let (first, second) = (root.path().join("first"), root.path().join("second"));
+        place(&first);
+        place(&second);
+        assert_eq!([inode(&first), inode(&second)], [inode(&shared()); 2]);
+    }
+
+    #[test]
+    fn placing_over_an_earlier_name_keeps_it_on_the_shared_image() {
+        let root = tempfile::tempdir().unwrap();
+        let name = root.path().join("held-image");
+        place(&name);
+        place(&name);
+        assert_eq!(inode(&name), inode(&shared()));
+    }
+
+    #[test]
+    fn a_group_writable_build_is_published_as_a_read_only_copy() {
+        let target = tempfile::tempdir().unwrap();
+        let source = built(target.path(), b"one");
+        let image = publish(&source);
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().mode() & 0o7777;
+        assert_eq!(
+            (mode(&image), mode(&source), inode(&image) == inode(&source)),
+            (0o500, 0o775, false)
+        );
+    }
+
+    #[test]
+    fn an_unchanged_build_is_not_copied_again() {
+        let target = tempfile::tempdir().unwrap();
+        let source = built(target.path(), b"one");
+        let first = inode(&publish(&source));
+        assert_eq!(inode(&publish(&source)), first);
+    }
+
+    #[test]
+    fn a_rebuilt_binary_of_the_same_length_replaces_the_published_image() {
+        let target = tempfile::tempdir().unwrap();
+        let source = built(target.path(), b"one");
+        publish(&source);
+        let later = std::fs::metadata(&source).unwrap().modified().unwrap()
+            + std::time::Duration::from_secs(1);
+        built(target.path(), b"two");
+        std::fs::File::open(&source)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        assert_eq!(std::fs::read(publish(&source)).unwrap(), b"two");
+    }
+
+    #[test]
+    fn concurrent_first_publications_share_one_copy() {
+        const PUBLISHERS: usize = 8;
+        let target = tempfile::tempdir().unwrap();
+        let source = built(target.path(), &vec![7; 4 << 20]);
+        let start = std::sync::Barrier::new(PUBLISHERS);
+        let seen: std::collections::BTreeSet<_> = std::thread::scope(|scope| {
+            let publishers: Vec<_> = (0..PUBLISHERS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        inode(&publish(&source))
+                    })
+                })
+                .collect();
+            publishers
+                .into_iter()
+                .map(|publisher| publisher.join().unwrap())
+                .collect()
+        });
+        assert_eq!(seen.len(), 1, "{seen:?}");
+    }
+
+    #[test]
+    #[should_panic(expected = "the held image directory must be private")]
+    fn a_publication_directory_open_to_others_is_refused() {
+        let target = tempfile::tempdir().unwrap();
+        let source = built(target.path(), b"one");
+        let directory = publish(&source).parent().unwrap().to_owned();
+        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o755)).unwrap();
+        publish(&source);
     }
 }
