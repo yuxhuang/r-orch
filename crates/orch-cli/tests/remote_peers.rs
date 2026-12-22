@@ -732,7 +732,7 @@ impl Peer {
                 return;
             }
             // Reconnect scenarios deliberately retain the same address. Another
-            // process can bind it after port() (or a previous owner) releases it.
+            // process can bind it once the probe listener or previous owner releases it.
             // Retry only a confirmed bind collision, never an unrelated crash.
             let collision = self.owner.borrow().as_ref().is_some_and(|process| {
                 text(&process.stderr).contains("Address already in use")
@@ -1051,11 +1051,30 @@ fn remains(label: &str, duration: Duration, mut predicate: impl FnMut() -> bool)
     }
 }
 
-fn port() -> SocketAddr {
-    TcpListener::bind("127.0.0.1:0")
-        .expect("ephemeral port")
-        .local_addr()
-        .unwrap()
+fn probe_reusable_peer_port() -> SocketAddr {
+    thread_local! {
+        static SELECTED: RefCell<HashSet<u16>> = RefCell::default();
+    }
+    let start = loop {
+        let offset = nanoid::nanoid!(4, &['0', '1', '2', '3', '4', '5', '6', '7', '8', '9'])
+            .parse::<u16>()
+            .expect("four decimal digits");
+        if offset < 9980 {
+            break 20000 + offset;
+        }
+    };
+    let end = start + 20;
+    SELECTED.with_borrow_mut(|selected| {
+        for candidate in start..=end {
+            let addr = SocketAddr::from(([127, 0, 0, 1], candidate));
+            // Binding probes availability only. Keep the address for restart.
+            if !selected.contains(&candidate) && TcpListener::bind(addr).is_ok() {
+                selected.insert(candidate);
+                return addr;
+            }
+        }
+        panic!("no available loopback port in 127.0.0.1:{start}..={end}");
+    })
 }
 
 fn connect(controller: &Peer, worker: &Peer, alias: &str, addr: SocketAddr) {
@@ -1557,7 +1576,7 @@ fn s03_second_controller_is_busy_and_same_instance_can_take_over_and_restart() {
     let controller = Peer::new("controller");
     let other = Peer::new("other-controller");
     worker.add_agent("executor", "echo done", "shared");
-    let addr = port();
+    let addr = probe_reusable_peer_port();
     connect(&controller, &worker, "w1", addr);
     other.ok(&["remote", "add", "w1", &addr.to_string()]);
     other.start(None);
@@ -1615,7 +1634,7 @@ fn s04_cross_peer_messages_and_replies_preserve_addresses_and_ack_delivery() {
     let controller = Peer::new("controller");
     let executor = worker.add_agent("executor", "echo done", "shared");
     let lead = controller.add_agent("lead", "echo done", "shared");
-    connect(&controller, &worker, "w1", port());
+    connect(&controller, &worker, "w1", probe_reusable_peer_port());
     let sent = controller.json(&[
         "msg",
         "send",
@@ -1668,7 +1687,7 @@ fn invalid_recipient_in_either_direction_is_terminal_and_link_stays_online() {
     let controller = Peer::new("controller");
     let executor = worker.add_agent("executor", "echo done", "shared");
     let lead = controller.add_agent("lead", "echo done", "shared");
-    connect(&controller, &worker, "w1", port());
+    connect(&controller, &worker, "w1", probe_reusable_peer_port());
     for (sender, receiver, alias, recipient) in [
         (&controller, &worker, "w1", executor.as_str()),
         (&worker, &controller, "controller", lead.as_str()),
@@ -1917,7 +1936,7 @@ fn s21_removing_link_releases_health_lease_while_controller_owner_stays_live() {
     let worker = Peer::new("worker-lease-lifetime");
     let controller = Peer::new("controller-lease-lifetime");
     worker.add_agent("executor", "echo healthy", "shared");
-    connect(&controller, &worker, "w1", port());
+    connect(&controller, &worker, "w1", probe_reusable_peer_port());
     let snapshot = controller.path(".orchestry/remotes/w1.json");
     let cached = fs::read(&snapshot).unwrap();
     let health = controller.path(".orchestry/remotes/w1.health");
@@ -1973,7 +1992,7 @@ fn s19_failed_status_save_and_socket_loss_block_new_dispatch_until_recovery() {
     *controller.owner_rust_log.borrow_mut() = Some("orch_peer=debug".into());
     let agent = worker.add_agent("executor", "echo recovered", "shared");
     let local = controller.add_agent("local", "echo local-unaffected", "shared");
-    let addr = port();
+    let addr = probe_reusable_peer_port();
     connect(&controller, &worker, "w1", addr);
 
     struct RestorePermissions(PathBuf, fs::Permissions);
@@ -2068,7 +2087,7 @@ fn s06_inflight_link_outage_beyond_stall_timeout_never_retries_or_duplicates_eff
     let controller = Peer::new("controller");
     controller.config("shared", 500);
     let agent = worker.add_agent("executor", &gated_body(&worker), "shared");
-    connect(&controller, &worker, "w1", port());
+    connect(&controller, &worker, "w1", probe_reusable_peer_port());
     let task = controller.task(
         "exactly one worker effect",
         Some(&remote_id(&agent, "w1")),
@@ -2129,7 +2148,7 @@ fn s07_controller_restart_rehydrates_a_remote_run_without_cancelling_its_mirror(
     let worker = Peer::new("worker-one");
     let controller = Peer::new("controller");
     let agent = worker.add_agent("executor", &gated_body(&worker), "shared");
-    connect(&controller, &worker, "w1", port());
+    connect(&controller, &worker, "w1", probe_reusable_peer_port());
     let task = controller.task(
         "survive a controller restart",
         Some(&remote_id(&agent, "w1")),
@@ -2200,8 +2219,8 @@ fn s22c_sigterm_tui_leaves_the_daemon_and_its_remote_run_untouched() {
     let worker = Peer::new("shutdown-worker");
     let controller = Peer::new("shutdown-controller");
     let agent = worker.add_agent("executor", &shutdown_gated_body(&worker), "shared");
-    let worker_addr = port();
-    let controller_addr = port();
+    let worker_addr = probe_reusable_peer_port();
+    let controller_addr = probe_reusable_peer_port();
     controller.ok(&["remote", "add", "w1", &worker_addr.to_string()]);
     worker.start(Some(worker_addr));
     // The dashboard asks the daemon for every adapter's model list on its
@@ -2355,7 +2374,7 @@ fn connected_shutdown_detaches_the_remote_run(watch: bool) {
     let worker = Peer::new("shutdown-worker");
     let controller = Peer::new("shutdown-controller");
     let agent = worker.add_agent("executor", &shutdown_gated_body(&worker), "shared");
-    let worker_addr = port();
+    let worker_addr = probe_reusable_peer_port();
     let controller_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
     controller.ok(&["remote", "add", "w1", &worker_addr.to_string()]);
     worker.start(Some(worker_addr));
@@ -2461,7 +2480,7 @@ fn offline_shutdown_keeps_the_remote_run(mode: ShutdownMode) {
     let worker = Peer::new("shutdown-worker");
     let controller = Peer::new("shutdown-controller");
     let agent = worker.add_agent("executor", &shutdown_gated_body(&worker), "shared");
-    let worker_addr = port();
+    let worker_addr = probe_reusable_peer_port();
     controller.ok(&["remote", "add", "w1", &worker_addr.to_string()]);
     worker.start(Some(worker_addr));
     match mode {
@@ -2573,7 +2592,7 @@ fn worker_restart_does_not_repeat(exit_before_restart: bool, persistence: &str) 
         quote(&worker.path("effect")),
     );
     let agent = worker.add_agent("executor", &body, "shared");
-    let addr = port();
+    let addr = probe_reusable_peer_port();
     connect(&controller, &worker, "w1", addr);
     let task = controller.task("uncertain worker exit", Some(&remote_id(&agent, "w1")), &[]);
     let peers = [&controller, &worker];
@@ -2771,7 +2790,7 @@ fn s18_known_worker_application_failure_still_retries_on_controller() {
     let worker = Peer::new("worker");
     let controller = Peer::new("controller");
     let agent = worker.add_agent("executor", "echo known-failure >&2\nexit 7", "shared");
-    connect(&controller, &worker, "w1", port());
+    connect(&controller, &worker, "w1", probe_reusable_peer_port());
     let task = controller.task("known failure", Some(&remote_id(&agent, "w1")), &[]);
     let value = controller.wait_task(&task, "failed", &[&controller, &worker]);
     assert_eq!(value["attempts"], 3);
@@ -2799,7 +2818,7 @@ fn s08a_worker_review_failure_cannot_autoapprove_or_release_a_dependent() {
     .unwrap();
     fs::set_permissions(&npm, fs::Permissions::from_mode(0o700)).unwrap();
     let agent = worker.add_agent("executor", "echo successful execution", "shared");
-    connect(&controller, &worker, "w1", port());
+    connect(&controller, &worker, "w1", probe_reusable_peer_port());
     let task = controller.task(
         "failing worker review",
         Some(&remote_id(&agent, "w1")),
@@ -2856,7 +2875,7 @@ fn s08b_real_worker_git_merge_conflict_requires_controller_review_and_blocks_dep
         quote(&worker.path("release"))
     );
     let agent = worker.add_agent("executor", &body, "worktree");
-    connect(&controller, &worker, "w1", port());
+    connect(&controller, &worker, "w1", probe_reusable_peer_port());
     let task = controller.task(
         "actual worker merge conflict",
         Some(&remote_id(&agent, "w1")),
@@ -2920,8 +2939,8 @@ fn s09_capability_labels_route_to_matching_worker_and_unsatisfied_tasks_wait() {
     controller.os = "controller-test".into();
     worker_one.add_agent("mac-executor", "echo mac", "shared");
     let linux = worker_two.add_agent("linux-executor", "echo linux", "shared");
-    let addr_one = port();
-    let addr_two = port();
+    let addr_one = probe_reusable_peer_port();
+    let addr_two = probe_reusable_peer_port();
     controller.ok(&["remote", "add", "w1", &addr_one.to_string()]);
     controller.ok(&["remote", "add", "w2", &addr_two.to_string()]);
     worker_one.start(Some(addr_one));
@@ -2952,7 +2971,7 @@ fn s10_one_remote_agent_is_reserved_until_its_first_mirror_finishes() {
     let worker = Peer::new("worker-one");
     let controller = Peer::new("controller");
     let agent = worker.add_agent("executor", &gated_body(&worker), "shared");
-    connect(&controller, &worker, "w1", port());
+    connect(&controller, &worker, "w1", probe_reusable_peer_port());
     // Dispatch OFF after discovery, so both valid explicit assignments exist
     // before the same next dispatch tick. (The CLI is a client of the daemon:
     // freezing the daemon process would freeze `task add` too.)
@@ -2983,7 +3002,7 @@ fn s11_registry_survives_restart_and_removal_closes_link_and_fails_inflight_with
     let worker = Peer::new("worker-one");
     let controller = Peer::new("controller");
     let agent = worker.add_agent("executor", &gated_body(&worker), "shared");
-    connect(&controller, &worker, "w1", port());
+    connect(&controller, &worker, "w1", probe_reusable_peer_port());
     controller.stop(Signal::SIGTERM);
     controller.start(None);
     controller.online("w1", &[&controller, &worker]);
@@ -3065,7 +3084,7 @@ fn s13_registry_metadata_change_preserves_inflight_execution_and_exactly_one_eff
     let worker = Peer::new("worker-one");
     let controller = Peer::new("controller");
     let agent = worker.add_agent("executor", &gated_body(&worker), "shared");
-    connect(&controller, &worker, "w1", port());
+    connect(&controller, &worker, "w1", probe_reusable_peer_port());
     let task = controller.task(
         "preserve stream across registry update",
         Some(&remote_id(&agent, "w1")),
@@ -3114,8 +3133,8 @@ fn s14_two_remotes_route_each_os_and_offline_capability_does_not_block_other_wor
     controller.os = "controller-test".into();
     let mac_agent = mac.add_agent("mac", "echo mac", "shared");
     let linux_agent = linux.add_agent("linux", "echo linux", "shared");
-    let mac_addr = port();
-    let linux_addr = port();
+    let mac_addr = probe_reusable_peer_port();
+    let linux_addr = probe_reusable_peer_port();
     controller.ok(&["remote", "add", "mac", &mac_addr.to_string()]);
     controller.ok(&["remote", "add", "linux", &linux_addr.to_string()]);
     mac.start(Some(mac_addr));
@@ -3174,7 +3193,7 @@ fn s15_offline_message_survives_controller_restart_and_delivers_after_worker_rec
     let worker = Peer::new("worker");
     let controller = Peer::new("controller");
     let agent = worker.add_agent("recipient", "echo unused", "shared");
-    let addr = port();
+    let addr = probe_reusable_peer_port();
     connect(&controller, &worker, "w1", addr);
     worker.stop(Signal::SIGKILL);
     wait(
@@ -3227,8 +3246,8 @@ fn s16_removing_remote_with_pending_message_preserves_outbox_without_delivering_
     let controller = Peer::new("controller");
     let recipient = removed.add_agent("recipient", "echo unused", "shared");
     let other = survivor.add_agent("other", "echo unused", "shared");
-    let removed_addr = port();
-    let survivor_addr = port();
+    let removed_addr = probe_reusable_peer_port();
+    let survivor_addr = probe_reusable_peer_port();
     controller.ok(&["remote", "add", "removed", &removed_addr.to_string()]);
     controller.ok(&["remote", "add", "survivor", &survivor_addr.to_string()]);
     removed.start(Some(removed_addr));

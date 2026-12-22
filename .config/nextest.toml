@@ -151,6 +151,61 @@ filter = 'package(xtask) & binary(xtask) & test(=gate::target::qualification::pr
 threads-required = "num-test-threads"
 priority = 100
 
+# (e) The ten bound_original custody tests share one SQLite writer within
+# each fixture. Under runner contention a write can miss its 200 ms admission
+# window, and one refused renewal ends the test before it observes custody
+# (#824). Reserve all nextest slots for each case to reduce competing test work.
+# Each override names the full test so neighbouring coordinator cases stay parallel.
+[[profile.default.overrides]]
+filter = 'package(orch-engine) & binary(orch_engine) & test(=orchestrator::lifecycle_v2::coordinator::tests::bound_original_early_loss_bounded_cancel_keeps_exact_custody)'
+threads-required = "num-test-threads"
+priority = 100
+
+[[profile.default.overrides]]
+filter = 'package(orch-engine) & binary(orch_engine) & test(=orchestrator::lifecycle_v2::coordinator::tests::bound_original_early_loss_bounded_deadline_keeps_exact_custody)'
+threads-required = "num-test-threads"
+priority = 100
+
+[[profile.default.overrides]]
+filter = 'package(orch-engine) & binary(orch_engine) & test(=orchestrator::lifecycle_v2::coordinator::tests::bound_original_early_loss_bounded_stall_keeps_exact_custody)'
+threads-required = "num-test-threads"
+priority = 100
+
+[[profile.default.overrides]]
+filter = 'package(orch-engine) & binary(orch_engine) & test(=orchestrator::lifecycle_v2::coordinator::tests::bound_original_early_loss_keeps_a_live_same_manager_competitor)'
+threads-required = "num-test-threads"
+priority = 100
+
+[[profile.default.overrides]]
+filter = 'package(orch-engine) & binary(orch_engine) & test(=orchestrator::lifecycle_v2::coordinator::tests::bound_original_empty_advisory_keeps_a_live_same_manager_competitor)'
+threads-required = "num-test-threads"
+priority = 100
+
+[[profile.default.overrides]]
+filter = 'package(orch-engine) & binary(orch_engine) & test(=orchestrator::lifecycle_v2::coordinator::tests::bound_original_empty_bounded_cancel_keeps_exact_custody)'
+threads-required = "num-test-threads"
+priority = 100
+
+[[profile.default.overrides]]
+filter = 'package(orch-engine) & binary(orch_engine) & test(=orchestrator::lifecycle_v2::coordinator::tests::bound_original_empty_bounded_deadline_keeps_exact_custody)'
+threads-required = "num-test-threads"
+priority = 100
+
+[[profile.default.overrides]]
+filter = 'package(orch-engine) & binary(orch_engine) & test(=orchestrator::lifecycle_v2::coordinator::tests::bound_original_empty_bounded_stall_keeps_exact_custody)'
+threads-required = "num-test-threads"
+priority = 100
+
+[[profile.default.overrides]]
+filter = 'package(orch-engine) & binary(orch_engine) & test(=orchestrator::lifecycle_v2::coordinator::tests::bound_original_native_drop_follows_proof_with_competitor_live)'
+threads-required = "num-test-threads"
+priority = 100
+
+[[profile.default.overrides]]
+filter = 'package(orch-engine) & binary(orch_engine) & test(=orchestrator::lifecycle_v2::coordinator::tests::bound_original_normal_advisory_settles_with_competitor_live)'
+threads-required = "num-test-threads"
+priority = 100
+
 # Pass 2: remote_peers alone, with its own tests in parallel — the condition it
 # was green under when cargo ran one test binary at a time. Its tests then
 # compete only with each other for ephemeral ports.
