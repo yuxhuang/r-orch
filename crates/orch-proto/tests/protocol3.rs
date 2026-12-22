@@ -10,13 +10,16 @@ use orch_proto::handshake::{
     Caller, CallerKind, Hello, HelloFrame, Intent, ProjectId, SessionMode,
 };
 use orch_proto::ops::args::TaskAssignArgs;
-use orch_proto::ops::{Op, Request};
+use orch_proto::ops::{Op, OpClass, Request};
 use orch_proto::path::WirePath;
 use orch_proto::v3::page::{Cursor, PageArgs, Sort};
 use orch_proto::v3::request::{RequestError, RequestFrame3};
 use orch_proto::v3::response::OkFrame3;
 use orch_proto::v3::revision::Revision;
-use orch_proto::v3::{self, key::RequestKey};
+use orch_proto::v3::{
+    self,
+    key::{KeyRule, RequestKey, key_rule, may_resend},
+};
 use orch_proto::{BINARY_VERSION, LOCAL_PROTOCOL};
 
 const KEY: &str = "0123456789abcdefABCDEF_-";
@@ -271,6 +274,47 @@ fn a_key_on_a_read_a_control_or_an_excluded_operation_is_carried_and_ignored() {
         let parsed = parse(&keyed(KEY, req)).unwrap();
         assert!(parsed.key.is_some());
         assert_eq!(parsed.effective_key(), None, "{req}");
+    }
+}
+
+fn dispatch_control_requests() -> [serde_json::Value; 4] {
+    [
+        serde_json::json!({"op": "dispatch.run_task", "args": {"task_id": "t"}}),
+        serde_json::json!({"op": "dispatch.run_all", "args": {}}),
+        serde_json::json!({"op": "dispatch.tick", "args": {}}),
+        serde_json::json!({"op": "dispatch.until_terminal", "args": {}}),
+    ]
+}
+
+#[test]
+fn dispatch_controls_carry_but_ignore_keys_and_disallow_resend() {
+    for req in dispatch_control_requests() {
+        let op = req["op"].as_str().unwrap();
+        let parsed =
+            parse(&keyed(KEY, &req.to_string())).unwrap_or_else(|err| panic!("{op}: {err}"));
+        assert_eq!(parsed.req.name(), op);
+        let class = parsed.req.class();
+        assert_eq!(class, OpClass::Control, "{op}");
+        assert_eq!(
+            parsed.key.as_ref().map(RequestKey::as_str),
+            Some(KEY),
+            "{op}"
+        );
+        assert_eq!(key_rule(op, class), KeyRule::Ignored, "{op}");
+        assert_eq!(parsed.effective_key(), None, "{op}");
+        assert!(!may_resend(op, class), "{op}");
+    }
+}
+
+#[test]
+fn dispatch_controls_refuse_expected_revision() {
+    for mut req in dispatch_control_requests() {
+        req["args"]["expected_revision"] = serde_json::json!(1);
+        assert_eq!(
+            parse(&frame(&req.to_string())),
+            Err(RequestError::ExpectedRevisionNotAccepted),
+            "{req}"
+        );
     }
 }
 
