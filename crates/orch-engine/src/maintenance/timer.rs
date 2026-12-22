@@ -98,6 +98,38 @@ mod tests {
     }
 
     #[test]
+    fn equal_deadlines_select_every_job_in_declared_order() {
+        let order = [
+            Job::LeaseExpiry,
+            Job::PerformIntents,
+            Job::EvaluateAttention,
+            Job::ExpireRequestKeys,
+            Job::ExpireContext,
+            Job::ExpireMessages,
+            Job::CheckpointWal,
+            Job::PruneEvents,
+            Job::SweepBlobs,
+            Job::ExpireAttention,
+            Job::OptimizeDb,
+        ];
+        let mut reversed = order;
+        reversed.reverse();
+        let mut rotated = order;
+        rotated.rotate_left(5);
+        for input in [order, reversed, rotated] {
+            let mut deadlines = BTreeMap::from(input.map(|job| (job, 10)));
+            for job in order {
+                assert_eq!(
+                    decide(&deadlines, 10),
+                    TimerDecision::Due { job, due_at: 10 }
+                );
+                deadlines.remove(&job);
+            }
+            assert_eq!(decide(&deadlines, 10), TimerDecision::Idle);
+        }
+    }
+
+    #[test]
     fn restart_reuses_unmodified_deadlines_until_completion() {
         let stored = BTreeMap::from([(Job::PerformIntents, 30), (Job::EvaluateAttention, 45)]);
         assert_eq!(decide(&stored, 29), TimerDecision::WaitUntil(30));
