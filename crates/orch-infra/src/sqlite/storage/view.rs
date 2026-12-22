@@ -1,8 +1,10 @@
 use super::super::{
     cctg,
     entity_router::{EntityRead, EntityWrite, Family, Payload},
+    expiry, leases,
 };
 use super::*;
+use orch_core::store::expiry::{ExpiryJob, ExpiryStepKind};
 use rusqlite::Transaction;
 
 fn family(kind: EntityKind) -> Option<Family> {
@@ -264,8 +266,70 @@ impl store::UnitOfWork for Unit<'_, '_> {
     }
 }
 
-impl store::expiry::ExpiryRead for Snapshot {}
-impl store::expiry::ExpiryWrite for Unit<'_, '_> {}
+#[async_trait]
+impl store::expiry::ExpiryRead for Snapshot {
+    async fn read_expiry_job(&self) -> store::Result<Option<ExpiryJob>> {
+        self.call(|view| expiry::read_job(view.tx, &view.caller.project))
+            .await
+    }
+}
+impl store::expiry::ExpiryWrite for Unit<'_, '_> {
+    fn get_expiry_job(&self) -> store::Result<Option<ExpiryJob>> {
+        port(self.ensure_committable())?;
+        let result = expiry::read_job(self.tx, &self.caller.project);
+        self.observed(result)
+    }
+    /// Only the daemon's own work, under the owner principal, records a step.
+    fn record_expiry_step(
+        &mut self,
+        submission: u64,
+        pass_due: Option<i64>,
+        step: &ExpiryStepKind,
+        next_due: Option<i64>,
+        at: i64,
+    ) -> store::Result<()> {
+        port(self.ensure_committable())?;
+        if !matches!(self.caller.principal, store::Principal::Owner { .. }) {
+            return Err(StoreError::StaleEpoch);
+        }
+        let result = expiry::record_step(
+            self.tx,
+            &self.caller.project,
+            submission,
+            pass_due,
+            step,
+            next_due,
+            at,
+        );
+        self.observed(result)
+    }
+}
+
+/// What the expiry owner needs beside the storage port.
+impl SqliteStorage {
+    /// The current lineage and the physical expiry row, from one committed snapshot.
+    pub(in crate::sqlite) async fn expiry_head(
+        &self,
+        caller: Caller,
+    ) -> store::Result<(String, Option<ExpiryJob>)> {
+        self.snapshot(caller)
+            .await?
+            .call(|view| {
+                Ok((
+                    leases::lineage(view.tx)?,
+                    expiry::read_job(view.tx, &view.caller.project)?,
+                ))
+            })
+            .await
+    }
+    /// False once the writer has failed or closed. It then commits nothing until restart.
+    pub(in crate::sqlite) fn admits_writes(&self) -> bool {
+        self.owner.shared.available().is_ok()
+    }
+    pub(in crate::sqlite) fn clock(&self) -> Arc<dyn Clock> {
+        self.owner.shared.clock.clone()
+    }
+}
 
 #[async_trait]
 impl ReadSnapshot for Snapshot {

@@ -7,7 +7,7 @@ use rusqlite::{OptionalExtension, Row, Transaction, params, types::Type};
 
 use super::{Result, leases};
 
-const PERIOD_MS: i64 = 10_000;
+pub(super) const PERIOD_MS: i64 = 10_000;
 
 const READ: &str = "
 SELECT lineage, due_at, submission, step, pass_due, task_id, run_id,
