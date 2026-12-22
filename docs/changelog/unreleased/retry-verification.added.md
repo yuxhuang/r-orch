@@ -1,0 +1,1 @@
+Add an inactive check of the SQLite retry table that reports every damaged retry row and every stray chunk row of a project from one snapshot, without opening or printing a diagnostic; no command calls it yet and the daemon continues to use file storage.
