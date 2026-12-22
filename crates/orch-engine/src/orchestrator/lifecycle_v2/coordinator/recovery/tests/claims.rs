@@ -2,6 +2,8 @@
 use super::*;
 use crate::orchestrator::claim_v2::{self, ClaimRequest, ClaimResult, Refusal};
 use crate::orchestrator::lifecycle_v2::coordinator::{Blocked, Dispatch, Error, Outcome};
+use crate::orchestrator::lifecycle_v2::outbound::tests as outbound;
+use crate::peer_facade::runtime::Claimed;
 use orch_core::store::retries::Retry;
 
 /// Above Linux's `pid_max`, so no child that a test launches can be one of these.
@@ -346,6 +348,19 @@ impl Started {
         .unwrap()
     }
 
+    async fn outbound(&self, task: &str) -> orch_core::store::Result<Claimed> {
+        let _guard = self.runtime.admit_claim().await.unwrap().expect("admitted");
+        let task = self.row(EntityKind::Task, task).await;
+        let run = format!("outbound-{}", task.entity.id());
+        let session = self._authority.session.clone();
+        let sqlite = self.store.is_some();
+        self.storage
+            .transaction(caller(), Lane::Claims, move |unit| {
+                outbound::reserve_with_readback(unit, &session, &task, &run, sqlite)
+            })
+            .await
+    }
+
     async fn row(&self, kind: EntityKind, id: &str) -> Record {
         let view = self.storage.read(caller()).await.unwrap();
         view.get(kind, id).await.unwrap().unwrap()
@@ -685,4 +700,135 @@ async fn file_a_parked_finish_stops_every_claim_beside_a_survivor() {
 #[tokio::test]
 async fn sqlite_a_parked_finish_stops_every_claim_beside_a_survivor() {
     parked_finish_stops_every_claim(true).await;
+}
+
+async fn repeat_pending_judgment_discards_old_match(sqlite: bool) {
+    let earlier = Earlier::new(sqlite).await;
+    earlier.bind(1).await;
+    earlier.pending_start().await;
+    let started = earlier.restart(true, 6).await;
+    assert!(started.runtime.admit_claim().await.unwrap().is_ok());
+    let original = started.survivor().await;
+    let binding = read_binding(started.storage.as_ref()).await.unwrap();
+
+    // The current observation still matches the recorded process, but the
+    // unchanged binding disagrees. The exact lease and pending intent survive.
+    started
+        .storage
+        .transaction(caller(), Lane::Entities, |unit| {
+            let row = unit.get(EntityKind::Run, "r1")?.unwrap();
+            let Entity::Run(mut run) = row.entity else {
+                unreachable!()
+            };
+            run.pid = Some(SURVIVOR);
+            run.process_start = Some(IDENTITY.into());
+            unit.update(Entity::Run(run), row.revision)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let contradicted = started.survivor().await;
+    assert_eq!(contradicted.1, original.1);
+    started.runtime.recover_startup_r41().await.unwrap();
+    started.assert_stopped().await;
+    assert_eq!(started.remaining().await, 1);
+    assert_eq!(started.survivor().await, contradicted);
+    assert_eq!(read_binding(started.storage.as_ref()).await, Some(binding));
+    started.close().await;
+}
+
+#[tokio::test]
+async fn file_repeated_pending_judgment_discards_an_obsolete_match() {
+    repeat_pending_judgment_discards_old_match(false).await;
+}
+
+#[tokio::test]
+async fn sqlite_repeated_pending_judgment_discards_an_obsolete_match() {
+    repeat_pending_judgment_discards_old_match(true).await;
+}
+
+async fn outbound_refuses_held_exhaustion(sqlite: bool) {
+    let started = Earlier::new(sqlite).await.restart(true, 6).await;
+    loosen_survivor_rows(&started, TaskStatus::Retrying, 3).await;
+    started
+        .storage
+        .transaction(caller(), Lane::Entities, |unit| {
+            unit.put_retry(&Retry {
+                task: "t1".into(),
+                attempt: 4,
+                due_at: 0,
+                error: String::new(),
+            })
+        })
+        .await
+        .unwrap();
+    let survivor = started.survivor().await;
+    let outcome = started.outbound("t1").await.unwrap();
+    assert!(
+        matches!(
+            &outcome,
+            Claimed::Refused(Refusal::Held(lease)) if Some(lease) == survivor.1.as_ref()
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(started.survivor().await, survivor);
+    assert_eq!(started.remaining().await, 1);
+    started.close().await;
+}
+
+#[tokio::test]
+async fn file_outbound_refuses_a_held_task_before_exhaustion() {
+    outbound_refuses_held_exhaustion(false).await;
+}
+
+#[tokio::test]
+async fn sqlite_outbound_refuses_a_held_task_before_exhaustion() {
+    outbound_refuses_held_exhaustion(true).await;
+}
+
+async fn outbound_capacity_follows_survivor_release(sqlite: bool) {
+    for task in ["u1", "u2"] {
+        let started = Earlier::new(sqlite).await.restart(true, 6).await;
+        started.set_run_cap(1).await;
+        let full = started.outbound(task).await.unwrap();
+        assert!(matches!(full, Claimed::AtCapacity), "{full:?}");
+
+        let before = started.row(EntityKind::Task, task).await;
+        started.release("t1").await;
+        let free = started.outbound(task).await;
+        if sqlite {
+            let Claimed::Created(created) = free.unwrap() else {
+                panic!("the released slot permits an outbound reservation");
+            };
+            assert_eq!(created.lease.task, task);
+            let replay = started.outbound(task).await.unwrap();
+            assert!(matches!(replay, Claimed::Replay(Some(run)) if run == created.lease.run));
+            let capped = started.outbound("u3").await.unwrap();
+            assert!(matches!(capped, Claimed::AtCapacity), "{capped:?}");
+        } else {
+            // The file reference has no peer reservation port. Reaching its
+            // refusal proves cap admission, and the unit rolls back the grant.
+            assert!(matches!(free, Err(StoreError::StaleEpoch)), "{free:?}");
+            assert_eq!(started.row(EntityKind::Task, task).await, before);
+            let view = started.storage.read(caller()).await.unwrap();
+            assert!(view.read_leases().await.unwrap().is_empty());
+            assert!(
+                view.get(EntityKind::Run, &format!("outbound-{task}"))
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        started.close().await;
+    }
+}
+
+#[tokio::test]
+async fn file_outbound_capacity_follows_survivor_release() {
+    outbound_capacity_follows_survivor_release(false).await;
+}
+
+#[tokio::test]
+async fn sqlite_outbound_capacity_follows_survivor_release() {
+    outbound_capacity_follows_survivor_release(true).await;
 }

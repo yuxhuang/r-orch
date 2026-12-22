@@ -47,6 +47,11 @@ impl<'a> PendingStarts<'a> {
         })
     }
 
+    pub(super) fn with_matches(mut self, matched: BTreeSet<String>) -> Self {
+        self.matched = Mutex::new(matched);
+        self
+    }
+
     pub(super) fn matched(self) -> BTreeSet<String> {
         self.matched.into_inner().unwrap_or_else(|e| e.into_inner())
     }
@@ -204,6 +209,12 @@ impl<'a> PendingStarts<'a> {
             // A prior settlement can leave an arbitrarily old pending scan.
             return Ok(());
         };
+        // This intent is still pending, so the earlier judgment for its run
+        // is obsolete. Commit restores the match only if it still holds.
+        self.matched
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&candidate.run.id);
         let retained = self.retained(&candidate)?;
         self.commit(intent, candidate, retained).await
     }

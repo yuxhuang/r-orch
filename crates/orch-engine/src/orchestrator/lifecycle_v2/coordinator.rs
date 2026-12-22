@@ -977,18 +977,28 @@ impl Runtime {
         if let Some(authority) = &self.authority {
             sampled(authority)?;
         }
-        let (finish, mut matched) = if settle_pending_starts {
+        // The first pass also judges runs without intents. Later pending
+        // passes replace only the matches they reassess.
+        let matched = self
+            .continuations
+            .earlier
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .matched
+            .clone();
+        let (finish, matched) = if settle_pending_starts {
             let authority = self.authority.as_deref().ok_or(Error::Stopped)?;
             let pending = recovery::PendingStarts::new(
                 authority,
                 &self.deps.caller,
                 self.deps.process.as_ref(),
                 self.deps.clock.as_ref(),
-            )?;
+            )?
+            .with_matches(matched);
             let finish = pending.recover(&self.finish).await?;
             (finish, pending.matched())
         } else {
-            (replay(&self.finish).await?, BTreeSet::new())
+            (replay(&self.finish).await?, matched)
         };
         let view = self.deps.storage.read(self.deps.caller.clone()).await?;
         let leases = view.read_leases().await?;
@@ -999,9 +1009,6 @@ impl Runtime {
                 .earlier
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            // A later pass does not judge a run without a pending start again,
-            // so an earlier match stands.
-            matched.append(&mut earlier.matched);
             (earlier.matched, earlier.uncleared) = leases
                 .into_iter()
                 .map(|lease| lease.run)
