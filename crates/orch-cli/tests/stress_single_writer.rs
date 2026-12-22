@@ -48,10 +48,11 @@
 //!
 //! The daemon may refuse an operation at admission (`Overloaded`, execution
 //! `NotExecuted`: nothing ran). That is its documented answer to a busy host,
-//! so every client here except the TUI sends the same operation again, with
+//! so the in-process `orch-client` clients send the same request again, with
 //! backoff, until the run's deadline (`Shared::retry_until`). A refusal that
-//! outlasts it, and every other error, fails the run as before. The TUI is a
-//! real dashboard that ends its own session on a refusal; nothing retries it.
+//! outlasts it, and every other error, fails the run as before. `orch`, `orch
+//! mcp` and the TUI show their callers no execution, so nothing retries them:
+//! a refusal there fails the run.
 
 mod daemon_support;
 
@@ -61,7 +62,6 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Output;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -291,11 +291,6 @@ fn patch_for(client: &str, n: u64) -> Value {
 
 // ── admission refusals ─────────────────────────────────────────────────────
 
-/// The message of the daemon's admission refusal. The daemon only ever sends
-/// it as `Overloaded` with execution `NotExecuted`. `orch` and `orch mcp` show
-/// their callers no execution, so for them the exit code 7 together with
-/// exactly this text is the evidence.
-const ADMISSION_REFUSAL: &str = "daemon operation queue is full or admission timed out";
 const FIRST_PAUSE: Duration = Duration::from_millis(5);
 const LONGEST_PAUSE: Duration = Duration::from_millis(100);
 
@@ -306,17 +301,6 @@ fn client_refused<T>(outcome: &Result<T, orch_client::ClientError>) -> bool {
             if body.code == orch_proto::error::ErrorCode::Overloaded
                 && body.execution == orch_proto::error::Execution::NotExecuted
     )
-}
-
-fn cli_refused(out: &Output) -> bool {
-    out.status.code() == Some(7) && text(&out.stderr).trim() == format!("✕ {ADMISSION_REFUSAL}")
-}
-
-fn mcp_refused(response: &Value) -> bool {
-    response.get("error").is_none()
-        && response["result"]["isError"] == json!(true)
-        && response["result"]["structuredContent"] == json!({"exit_code": 7})
-        && response["result"]["content"][0]["text"] == json!(ADMISSION_REFUSAL)
 }
 
 /// The pauses between the attempts of one operation.
@@ -343,22 +327,6 @@ impl Backoff {
 
 /// `attempt` until its outcome is not a refusal, or `until` is reached; the
 /// last outcome either way.
-fn retry_refused<T>(
-    until: Instant,
-    refused: impl Fn(&T) -> bool,
-    mut attempt: impl FnMut() -> T,
-) -> T {
-    let mut backoff = Backoff::new(until);
-    loop {
-        let outcome = attempt();
-        match refused(&outcome).then(|| backoff.next()).flatten() {
-            Some(pause) => std::thread::sleep(pause),
-            None => return outcome,
-        }
-    }
-}
-
-/// [`retry_refused`] for an in-process `orch-client` request.
 async fn retry_request<T>(
     until: Instant,
     mut attempt: impl AsyncFnMut() -> Result<T, orch_client::ClientError>,
@@ -376,19 +344,7 @@ async fn retry_request<T>(
 // ── CLI clients ────────────────────────────────────────────────────────────
 
 fn cli(sandbox: &Sandbox, args: &[&str]) -> Result<String, String> {
-    cli_result(args, sandbox.run(args))
-}
-
-/// [`cli`] for a client of the running fleet. Each command it is given makes
-/// at most one change, so a refused one has changed nothing.
-fn cli_retrying(sandbox: &Sandbox, until: Instant, args: &[&str]) -> Result<String, String> {
-    cli_result(
-        args,
-        retry_refused(until, cli_refused, || sandbox.run(args)),
-    )
-}
-
-fn cli_result(args: &[&str], out: Output) -> Result<String, String> {
+    let out = sandbox.run(args);
     if out.status.success() {
         Ok(text(&out.stdout).trim().to_owned())
     } else {
@@ -411,9 +367,8 @@ fn spawn_field_writer(
             n += 1;
             fs::write(&file, patch_for(field, n).to_string()).unwrap();
             counter(&shared).attempted.store(n, Ordering::SeqCst);
-            match cli_retrying(
+            match cli(
                 &sandbox,
-                shared.retry_until,
                 &[
                     "task",
                     "patch",
@@ -461,25 +416,29 @@ fn spawn_cli_creator(sandbox: Arc<Sandbox>, shared: Arc<Shared>, worker: String)
                     "--quiet",
                 ];
             }
-            let send = |args: &[&str]| cli_retrying(&sandbox, shared.retry_until, args);
-            let Some(task) = step("task add", send(&task_args)) else {
+            let Some(task) = step("task add", cli(&sandbox, &task_args)) else {
                 return;
             };
             let goal_title = format!("g-{n}");
-            let Some(goal) = step("goal add", send(&["goal", "add", &goal_title, "--quiet"]))
-            else {
+            let Some(goal) = step(
+                "goal add",
+                cli(&sandbox, &["goal", "add", &goal_title, "--quiet"]),
+            ) else {
                 return;
             };
             let body = format!("message {n}");
             let Some(message) = step(
                 "msg send",
-                send(&["msg", "send", &worker, &body, "--from", "cli", "--quiet"]),
+                cli(
+                    &sandbox,
+                    &["msg", "send", &worker, &body, "--from", "cli", "--quiet"],
+                ),
             ) else {
                 return;
             };
             let key = format!("short-{n}");
             let ttl = SHORT_TTL_MS.to_string();
-            let set = send(&["context", "set", &key, "v", "--ttl", &ttl]);
+            let set = cli(&sandbox, &["context", "set", &key, "v", "--ttl", &ttl]);
             if step("context set", set).is_none() {
                 return;
             }
@@ -502,13 +461,6 @@ fn mcp_ok(response: &Value) -> Result<Value, String> {
         .as_str()
         .unwrap_or("null");
     Ok(serde_json::from_str(text).unwrap_or(Value::Null))
-}
-
-/// One tool call, sent again while the daemon refuses it.
-fn mcp_call(mcp: &mut Mcp, until: Instant, name: &str, arguments: &Value) -> Result<Value, String> {
-    mcp_ok(&retry_refused(until, mcp_refused, || {
-        mcp.call_tool(name, arguments.clone())
-    }))
 }
 
 fn mcp_client(sandbox: &Sandbox) -> Mcp {
@@ -544,12 +496,11 @@ fn spawn_mcp_priority_writer(
             n += 1;
             fs::write(&file, patch_for("priority", n).to_string()).unwrap();
             shared.priority.attempted.store(n, Ordering::SeqCst);
-            match mcp_call(
-                &mut mcp,
-                shared.retry_until,
+            let response = mcp.call_tool(
                 "task_patch",
-                &json!({"id": hot, "file": file.to_str().unwrap()}),
-            ) {
+                json!({"id": hot, "file": file.to_str().unwrap()}),
+            );
+            match mcp_ok(&response) {
                 Ok(_) => shared.priority.acked.store(n, Ordering::SeqCst),
                 Err(err) => {
                     shared.fail(format!("mcp priority #{n}: {err}"));
@@ -577,32 +528,22 @@ fn spawn_mcp_creator(sandbox: Arc<Sandbox>, shared: Arc<Shared>) -> JoinHandle<(
                 let renew = |mcp: &mut Mcp| -> Result<(), String> {
                     let renewal = shared.live.attempted.load(Ordering::SeqCst) + 1;
                     shared.live.attempted.store(renewal, Ordering::SeqCst);
-                    let arguments = json!({"key": "live", "value": format!("live-{renewal}"), "ttl": LIVE_TTL_MS});
-                    // `sent` is the attempt the daemon admitted.
-                    let (sent, response) = retry_refused(
-                        shared.retry_until,
-                        |(_, response)| mcp_refused(response),
-                        || {
-                            (
-                                Instant::now(),
-                                mcp.call_tool("context_set", arguments.clone()),
-                            )
-                        },
-                    );
-                    mcp_ok(&response)?;
+                    let sent = Instant::now();
+                    mcp_ok(&mcp.call_tool(
+                        "context_set",
+                        json!({"key": "live", "value": format!("live-{renewal}"), "ttl": LIVE_TTL_MS}),
+                    ))?;
                     shared.live_acked(renewal, sent);
                     Ok(())
                 };
                 renew(&mut mcp)?;
-                let title = json!({"title": format!("m2-{n}")});
-                let task = mcp_call(&mut mcp, shared.retry_until, "task_add", &title)?;
+                let task = mcp_ok(&mcp.call_tool("task_add", json!({"title": format!("m2-{n}")})))?;
                 let id = task["id"]
                     .as_str()
                     .ok_or("task_add returned no id")?
                     .to_owned();
                 let key = format!("keep-m2-{n}");
-                let kept = json!({"key": key, "value": "kept"});
-                mcp_call(&mut mcp, shared.retry_until, "context_set", &kept)?;
+                mcp_ok(&mcp.call_tool("context_set", json!({"key": key, "value": "kept"})))?;
                 // The renewal under test: a TTL'd key re-set before each sweep
                 // could collect it.
                 renew(&mut mcp)?;
@@ -2088,9 +2029,7 @@ fn remote_error(
     execution: orch_proto::error::Execution,
 ) -> orch_client::ClientError {
     orch_client::ClientError::Remote(orch_proto::error::ErrorBody::new(
-        code,
-        ADMISSION_REFUSAL,
-        execution,
+        code, "refused", execution,
     ))
 }
 
@@ -2101,75 +2040,29 @@ fn refusal() -> orch_client::ClientError {
     )
 }
 
-fn cli_output(code: i32, stderr: &str) -> Output {
-    use std::os::unix::process::ExitStatusExt;
-    Output {
-        status: std::process::ExitStatus::from_raw(code << 8),
-        stdout: Vec::new(),
-        stderr: stderr.as_bytes().to_vec(),
-    }
-}
-
-/// What `orch` prints for [`refusal`].
-fn cli_refusal() -> Output {
-    cli_output(7, &format!("{}\n", refusal().render(false)))
-}
-
-fn mcp_response(text: &str, exit_code: Option<i32>) -> Value {
-    let mut result = json!({"isError": true, "content": [{"type": "text", "text": text}]});
-    if let Some(code) = exit_code {
-        result["structuredContent"] = json!({"exit_code": code});
-    }
-    json!({"jsonrpc": "2.0", "id": 1, "result": result})
-}
-
-/// The attempts `retry_refused` made when every attempt returned `outcome`.
-fn attempts_on<T: Clone>(refused: impl Fn(&T) -> bool, outcome: &T, window: Duration) -> u32 {
-    let mut attempts = 0;
-    retry_refused(Instant::now() + window, refused, || {
-        attempts += 1;
-        outcome.clone()
-    });
-    attempts
-}
-
-#[test]
-fn a_refused_operation_is_sent_again_until_it_is_admitted() {
-    fn admitted_third<T: Clone + PartialEq + std::fmt::Debug>(
-        refused: impl Fn(&T) -> bool,
-        refusal: T,
-        success: T,
-    ) {
-        let mut attempts = 0;
-        let outcome = retry_refused(Instant::now() + Duration::from_secs(10), refused, || {
-            attempts += 1;
-            if attempts < 3 {
-                refusal.clone()
-            } else {
-                success.clone()
-            }
-        });
-        assert_eq!((attempts, outcome), (3, success));
-    }
-    admitted_third(cli_refused, cli_refusal(), cli_output(0, ""));
-    admitted_third(
-        mcp_refused,
-        mcp_response(ADMISSION_REFUSAL, Some(7)),
-        json!({"result": {"isError": false, "content": []}}),
-    );
-
+/// What `retry_request` returns, and how often it asked, when attempt `n`
+/// returns `outcome(n)`.
+fn retried(
+    window: Duration,
+    mut outcome: impl FnMut(u32) -> Result<(), orch_client::ClientError>,
+) -> (u32, Result<(), orch_client::ClientError>) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
     let mut attempts = 0;
-    let outcome = runtime.block_on(retry_request(
-        Instant::now() + Duration::from_secs(10),
-        async || {
-            attempts += 1;
-            if attempts < 3 { Err(refusal()) } else { Ok(()) }
-        },
-    ));
+    let last = runtime.block_on(retry_request(Instant::now() + window, async || {
+        attempts += 1;
+        outcome(attempts)
+    }));
+    (attempts, last)
+}
+
+#[test]
+fn a_refused_operation_is_sent_again_until_it_is_admitted() {
+    let (attempts, outcome) = retried(Duration::from_secs(10), |n| {
+        if n < 3 { Err(refusal()) } else { Ok(()) }
+    });
     assert!(outcome.is_ok(), "{outcome:?}");
     assert_eq!(attempts, 3);
 }
@@ -2178,69 +2071,39 @@ fn a_refused_operation_is_sent_again_until_it_is_admitted() {
 fn a_refusal_that_outlasts_the_deadline_is_returned() {
     let window = Duration::from_millis(400);
     let started = Instant::now();
-    let attempts = attempts_on(cli_refused, &cli_refusal(), window);
+    let (attempts, outcome) = retried(window, |_| Err(refusal()));
+    assert!(client_refused(&outcome), "{outcome:?}");
     // It waited for the deadline, give or take the last pause, and backed
     // off instead of spinning.
     assert!(started.elapsed() >= window - LONGEST_PAUSE);
     assert!((3..=16).contains(&attempts), "{attempts} attempts");
 
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let outcome = runtime.block_on(retry_request(Instant::now() + window, async || {
-        Err::<(), _>(refusal())
-    }));
-    assert!(client_refused(&outcome), "{outcome:?}");
-
-    assert_eq!(
-        attempts_on(cli_refused, &cli_refusal(), Duration::ZERO),
-        1,
-        "no attempt follows the deadline"
-    );
+    let (attempts, _) = retried(Duration::ZERO, |_| Err(refusal()));
+    assert_eq!(attempts, 1, "no attempt follows the deadline");
 }
 
 #[test]
 fn only_an_unexecuted_overload_is_sent_again() {
     use orch_proto::error::{ErrorCode, Execution};
-    let window = Duration::from_secs(10);
-
-    let other_errors = [
+    let others: [fn() -> orch_client::ClientError; 5] = [
         // The outcome of these is not known to be "nothing ran".
-        remote_error(ErrorCode::Overloaded, Execution::Unknown),
-        remote_error(ErrorCode::Overloaded, Execution::Completed),
+        || remote_error(ErrorCode::Overloaded, Execution::Unknown),
+        || remote_error(ErrorCode::Overloaded, Execution::Completed),
         // Nothing ran, but it is not an overload.
-        remote_error(ErrorCode::ShuttingDown, Execution::NotExecuted),
-        remote_error(ErrorCode::Conflict, Execution::NotExecuted),
+        || remote_error(ErrorCode::ShuttingDown, Execution::NotExecuted),
+        || remote_error(ErrorCode::Conflict, Execution::NotExecuted),
         // A lost reply.
-        orch_client::ClientError::Connection(orch_client::NoDaemon::no_daemon(
-            "/p",
-            orch_proto::error::NoDaemonDetail::RequestOutcomeUnknown,
-        )),
+        || {
+            orch_client::ClientError::Connection(orch_client::NoDaemon::no_daemon(
+                "/p",
+                orch_proto::error::NoDaemonDetail::RequestOutcomeUnknown,
+            ))
+        },
     ];
-    for error in other_errors {
-        let printed = error.render(false);
-        assert!(!client_refused::<()>(&Err(error)), "{printed}");
-    }
-
-    let refused_line = format!("  ✕ {ADMISSION_REFUSAL}\n");
-    for out in [
-        cli_output(1, &refused_line),
-        cli_output(7, "  ✕ daemon is stopping\n"),
-        cli_output(7, "  ✕ no orch daemon is running for /p\n"),
-        cli_output(7, &format!("warning: something else\n{refused_line}")),
-    ] {
-        assert_eq!(attempts_on(cli_refused, &out, window), 1, "{out:?}");
-    }
-
-    let protocol_error = json!({"error": {"code": -32000, "message": ADMISSION_REFUSAL}});
-    for response in [
-        mcp_response(ADMISSION_REFUSAL, None),
-        mcp_response(ADMISSION_REFUSAL, Some(1)),
-        mcp_response("daemon is stopping", Some(7)),
-        protocol_error,
-    ] {
-        assert_eq!(attempts_on(mcp_refused, &response, window), 1, "{response}");
+    for error in others {
+        let (attempts, outcome) = retried(Duration::from_secs(10), |_| Err(error()));
+        assert!(outcome.is_err());
+        assert_eq!(attempts, 1, "{}", error().render(false));
     }
 }
 
