@@ -2444,6 +2444,33 @@ pub(crate) mod restart_authority {
             T: Send + 'static,
             F: FnOnce(&mut dyn UnitOfWork) -> orch_core::store::Result<T> + Send + 'static,
         {
+            self.fenced_on(storage, caller, Lane::Entities, work).await
+        }
+        /// Standalone lease renewals use the Claims lane with the same stop
+        /// guard as fenced entity writes.
+        pub(crate) async fn fenced_renewal<T, F>(
+            &self,
+            storage: &dyn Storage,
+            caller: Caller,
+            work: F,
+        ) -> Result<T, RenewError>
+        where
+            T: Send + 'static,
+            F: FnOnce(&mut dyn UnitOfWork) -> orch_core::store::Result<T> + Send + 'static,
+        {
+            self.fenced_on(storage, caller, Lane::Claims, work).await
+        }
+        async fn fenced_on<T, F>(
+            &self,
+            storage: &dyn Storage,
+            caller: Caller,
+            lane: Lane,
+            work: F,
+        ) -> Result<T, RenewError>
+        where
+            T: Send + 'static,
+            F: FnOnce(&mut dyn UnitOfWork) -> orch_core::store::Result<T> + Send + 'static,
+        {
             if self.stopped() {
                 return Err(RenewError::Stopped);
             }
@@ -2451,7 +2478,7 @@ pub(crate) mod restart_authority {
             let settled = storage
                 .transaction(
                     caller,
-                    Lane::Entities,
+                    lane,
                     ordered(self.guard.clone(), refused.clone(), work),
                 )
                 .await;
@@ -2497,16 +2524,16 @@ pub(crate) mod restart_authority {
                 refused: Arc::new(AtomicBool::new(false)),
             })
         }
-        pub(crate) async fn renew_checked(
+        pub(crate) async fn renew_with_time(
             &self,
             lease: Lease,
             evidence: ExecutionIdentity,
-            now_ms: i64,
+            now_ms: impl FnOnce() -> i64 + Send + 'static,
         ) -> Result<Lease, RenewError> {
             let session = self.session.clone();
             #[cfg(test)]
             let attempt = renewal_witness::Attempt::begin();
-            self.fenced(self.storage.as_ref(), self.caller.clone(), move |unit| {
+            self.fenced_renewal(self.storage.as_ref(), self.caller.clone(), move |unit| {
                 #[cfg(test)]
                 if let Some(attempt) = &attempt {
                     attempt.callback_entered();
@@ -2522,9 +2549,19 @@ pub(crate) mod restart_authority {
                 {
                     return Err(StoreError::StaleEpoch);
                 }
-                unit.renew_restart_binding(&session, &current, &evidence, now_ms)
+                // Sample after admission, at the serialized renewal decision.
+                unit.renew_restart_binding(&session, &current, &evidence, now_ms())
             })
             .await
+        }
+        #[cfg(test)]
+        pub(crate) async fn renew_checked(
+            &self,
+            lease: Lease,
+            evidence: ExecutionIdentity,
+            now_ms: i64,
+        ) -> Result<Lease, RenewError> {
+            self.renew_with_time(lease, evidence, move || now_ms).await
         }
         /// `renew_checked` with the stop folded into `StaleEpoch`.
         #[cfg(test)]

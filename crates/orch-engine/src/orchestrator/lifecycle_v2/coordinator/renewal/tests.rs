@@ -338,3 +338,184 @@ async fn a_second_clock_jump_invalidates_the_completed_renewals() {
     assert_eq!(rig.lease(&before.task).await.expires_at, WAKE + LEASE_MS);
     rig.close(keep_awake).await;
 }
+
+type Visit = Box<dyn FnMut(&str)>;
+
+tokio::task_local! {
+    static FINAL_VISIT: std::cell::RefCell<Visit>;
+}
+
+pub(super) fn visited(task: &str) {
+    let _ = FINAL_VISIT.try_with(|visit| (visit.borrow_mut())(task));
+}
+
+#[tokio::test]
+async fn a_publication_after_its_roster_entry_was_read_blocks_handoff() {
+    let rig = Rig::new().await;
+    let original = rig.start("tsk_original").await;
+    let keep_awake = rig.jump();
+    let mut seen = rig
+        .runtime
+        .supervision(&original.task)
+        .expect("original custody");
+    let task = "tsk_pending";
+    seen.lease.task = task.into();
+    let pending = Arc::new(Control::new());
+    rig.runtime
+        .cancels
+        .lock()
+        .expect("roster")
+        .insert(task.into(), pending.clone());
+    let publications = rig.runtime.continuations.clone();
+    let mut seen = Some(seen);
+    let mut published = Vec::new();
+    let result = FINAL_VISIT
+        .scope(
+            std::cell::RefCell::new(Box::new(move |visited| {
+                if visited == task {
+                    assert!(pending.supervision().is_none());
+                    // The final scan already read this control as unpublished.
+                    published.push(
+                        publications
+                            .publish_supervision(&pending, seen.take().expect("one final visit")),
+                    );
+                    assert!(pending.supervision().is_some());
+                }
+            })),
+            rig.runtime.after_supervised_renewal(async || ()),
+        )
+        .await;
+    assert!(
+        matches!(result, Err(RenewalBlocked::CustodyChanged)),
+        "{result:?}"
+    );
+    rig.runtime.cancels.lock().expect("roster").remove(task);
+    rig.close(keep_awake).await;
+}
+
+/// Hold the real writer while the test polls the competing submissions.
+async fn hold_writer(rig: &Rig) -> (std::sync::mpsc::Sender<()>, tokio::task::JoinHandle<()>) {
+    let (entered, waiting) = tokio::sync::oneshot::channel();
+    let (open, release) = std::sync::mpsc::channel();
+    let storage = rig.fixture.storage.clone();
+    let caller = rig.caller.clone();
+    let holder = tokio::spawn(async move {
+        storage
+            .transaction(caller, Lane::Entities, move |_| {
+                entered.send(()).expect("test waits for writer");
+                let _ = release.recv_timeout(Duration::from_secs(10));
+                Ok(())
+            })
+            .await
+            .expect("writer barrier transaction");
+    });
+    waiting.await.expect("writer entered the barrier");
+    (open, holder)
+}
+
+#[tokio::test]
+async fn supervised_renewal_precedes_an_already_queued_entity_write() {
+    let rig = Rig::new().await;
+    let before = rig.start("tsk_original").await;
+    let keep_awake = rig.jump();
+    {
+        let (open, holder) = hold_writer(&rig).await;
+        let task = before.task.clone();
+        let mut entity = std::pin::pin!(rig.fixture.storage.transaction(
+            rig.caller.clone(),
+            Lane::Entities,
+            move |unit| {
+                let expiry = unit.get_lease(&task)?.expect("lease exists").expires_at;
+                let mut row = make_task();
+                row.id = "tsk_queued_entity".into();
+                unit.create(Entity::Task(Box::new(row)))?;
+                Ok(expiry)
+            },
+        ));
+        let mut gate = std::pin::pin!(rig.runtime.after_supervised_renewal(async || ()));
+        // Both submissions reach SQLite's receipt await on the first poll.
+        assert!(futures::poll!(&mut entity).is_pending());
+        assert!(futures::poll!(&mut gate).is_pending());
+        open.send(()).expect("release held writer");
+        let observed = entity.await.expect("entity write commits");
+        gate.await.expect("handoff");
+        holder.await.expect("writer barrier joined");
+        assert_eq!(
+            observed,
+            WAKE + LEASE_MS,
+            "renewal precedes the queued entity write"
+        );
+    }
+    rig.close(keep_awake).await;
+}
+
+#[tokio::test]
+async fn queued_periodic_renewal_uses_writer_time_after_the_gate_renewal() {
+    let rig = Rig::new().await;
+    let before = rig.start("tsk_original").await;
+    let keep_awake = rig.jump();
+    rig.clock.now.store(START, Ordering::SeqCst);
+    let task = before.task.clone();
+    let evidence = rig
+        .fixture
+        .storage
+        .transaction(rig.caller.clone(), Lane::Entities, move |unit| {
+            Ok(unit
+                .get_restart_binding(&task)?
+                .expect("restart binding")
+                .evidence)
+        })
+        .await
+        .expect("read the periodic renewal identity");
+    {
+        let (open, holder) = hold_writer(&rig).await;
+        let authority = rig.runtime.renewal_authority().expect("live authority");
+        let clock = rig.clock.clone();
+        let mut gate = std::pin::pin!(rig.runtime.after_supervised_renewal(async || ()));
+        let mut periodic =
+            std::pin::pin!(
+                authority.renew_with_time(before.clone(), evidence, move || clock.now_ms(),)
+            );
+        assert!(futures::poll!(&mut gate).is_pending());
+        assert!(futures::poll!(&mut periodic).is_pending());
+        rig.clock.now.store(WAKE, Ordering::SeqCst);
+        let clock = rig.clock.clone();
+        *rig.clock.on_sample.lock().expect("install clock hook") = Some(Box::new(move || {
+            // The first writer sample belongs to the gate. The periodic
+            // renewal must observe the next value, after the gate's sample.
+            clock.now.store(WAKE + 1, Ordering::SeqCst);
+        }));
+        open.send(()).expect("release held writer");
+        let periodic_result = periodic.await.expect("periodic renewal commits");
+        gate.await.expect("handoff");
+        holder.await.expect("writer barrier joined");
+        assert_eq!(
+            periodic_result.expires_at,
+            WAKE + 1 + LEASE_MS,
+            "queued periodic renewal used stale UTC or ran before the gate"
+        );
+        assert_eq!(rig.lease(&before.task).await, periodic_result);
+    }
+    rig.close(keep_awake).await;
+}
+
+#[tokio::test]
+async fn equality_preserves_the_lease_and_defers_the_handoff() {
+    let rig = Rig::new().await;
+    let before = rig.start("tsk_original").await;
+    let keep_awake = rig.jump();
+    let clock = rig.clock.clone();
+    *rig.clock.on_sample.lock().expect("install clock hook") = Some(Box::new(move || {
+        clock.now.store(WAKE + LEASE_MS, Ordering::SeqCst);
+    }));
+    let result = rig.runtime.after_supervised_renewal(async || ()).await;
+    let deadline = rig.lease(&before.task).await.expires_at;
+    let now = rig.clock.now_ms();
+    assert_eq!(deadline, now);
+    assert!(deadline >= now, "strict expiry preserves equality");
+    assert!(
+        matches!(result, Err(RenewalBlocked::DeadlineElapsed)),
+        "{result:?}"
+    );
+    rig.close(keep_awake).await;
+}

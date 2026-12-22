@@ -25,7 +25,7 @@ impl Runtime {
         expiry: impl AsyncFnOnce() -> T,
     ) -> Result<T, RenewalBlocked> {
         let authority = self.renewal_authority()?;
-        let roster = self.renewal_roster();
+        let roster = self.renewal_roster(|_| {});
         let mut earliest_expiry = i64::MAX;
         for (task, (control, supervision)) in &roster {
             let deadline = self
@@ -42,7 +42,15 @@ impl Runtime {
                 })?;
             earliest_expiry = earliest_expiry.min(deadline);
         }
-        let current = self.renewal_roster();
+        let publication = &self.continuations.supervision_publication;
+        let before_scan = publication
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let current = self.renewal_roster(|_task| {
+            #[cfg(all(test, target_os = "linux"))]
+            tests::visited(_task);
+        });
         if current.len() != roster.len()
             || current.iter().any(|(task, (control, supervision))| {
                 !roster.get(task).is_some_and(|(original, seen)| {
@@ -53,8 +61,20 @@ impl Runtime {
             return Err(RenewalBlocked::CustodyChanged);
         }
         self.renewal_authority()?;
+        // At equality OD-5 preserves the member. The handoff requires a
+        // positive margin, so it conservatively defers the entire attempt.
         if earliest_expiry <= self.deps.clock.now_ms() {
             return Err(RenewalBlocked::DeadlineElapsed);
+        }
+        // Linearize the handoff against publication after scanning. A child
+        // published before this cutoff must have been included in the pass,
+        // or we refuse. Later publications belong to the consumer's fresh
+        // writer-side custody check. No lock crosses the continuation.
+        if !Arc::ptr_eq(
+            &before_scan,
+            &publication.lock().unwrap_or_else(|e| e.into_inner()),
+        ) {
+            return Err(RenewalBlocked::CustodyChanged);
         }
         Ok(expiry().await)
     }
@@ -70,13 +90,15 @@ impl Runtime {
             .ok_or(RenewalBlocked::Unavailable)
     }
 
-    fn renewal_roster(&self) -> Roster {
+    fn renewal_roster(&self, mut visited: impl FnMut(&str)) -> Roster {
         self.cancels
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .iter()
             .filter_map(|(task, control)| {
-                Some((task.clone(), (control.clone(), control.supervision()?)))
+                let supervision = control.supervision();
+                visited(task);
+                supervision.map(|seen| (task.clone(), (control.clone(), seen)))
             })
             .collect()
     }
@@ -91,7 +113,7 @@ impl Runtime {
         let session = authority.session.clone();
         let clock = self.deps.clock.clone();
         authority
-            .fenced(
+            .fenced_renewal(
                 self.deps.storage.as_ref(),
                 self.deps.caller.clone(),
                 move |unit| {
