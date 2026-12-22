@@ -590,6 +590,11 @@ fn reserve_remote_start(
         return Ok(Claimed::Refused(Refusal::TaskUnavailable));
     }
     if task.status == TaskStatus::Retrying && task.attempts >= task.max_attempts {
+        // Exhaustion bypasses the grant fence, but must leave a held task
+        // with its current lease owner.
+        if let Some(lease) = unit.get_lease(&task.id)? {
+            return Ok(Claimed::Refused(Refusal::Held(lease)));
+        }
         return Ok(Claimed::Exhausted(row));
     }
     if let Some(cap) = start::project_run_cap(unit)?
