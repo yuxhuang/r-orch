@@ -1,0 +1,1 @@
+Added the inactive daily event-pruning job, which deletes run events past the configured ages (90 days for successful runs, 365 for other finished runs, or never) and keeps runs and results; the daemon does not run it yet.
