@@ -8,7 +8,7 @@ use orch_core::{
     process::{NoopSpawnAdmission, SpawnAdmission},
     store::{
         CommitEvidence, Principal, ReadSnapshot, Record, WriteWork,
-        intents::Intent,
+        intents::{Intent, IntentPayload},
         leases::{ClaimOutcome, LEASE_MS, Lease, NewLease},
         retries::Retry,
     },
@@ -31,6 +31,16 @@ const GOAL: &str = "gol_pausing";
 const AGENT: &str = "agt_assigned";
 /// More rows in each selected status than the default page holds.
 const ACROSS_PAGES: usize = 101;
+/// Completed races R38's named test counts on each store.
+const RACES: usize = 1000;
+/// Contests that share one project before the next one gets a fresh store. A
+/// transaction takes longer as its project grows, and a claim queued behind a
+/// slow pause is refused.
+const PER_PROJECT: usize = 50;
+/// Contests one store may refuse admission to before the named test fails.
+const MAX_REFUSED: usize = 100;
+/// Times a setup or postcheck request is submitted before the test fails.
+const SUBMISSIONS: usize = 20;
 
 fn caller() -> Caller {
     Caller {
@@ -97,6 +107,26 @@ fn request(revision: Revision) -> Request {
     }
 }
 
+/// Whether SQLite refused the request at admission. It answers `overloaded` to
+/// a write only when nothing was committed (never queued, expired before its
+/// callback ran, or rolled back), and a read writes nothing.
+fn refused(error: &StoreError) -> bool {
+    matches!(error, StoreError::Backend(cause) if cause.to_string() == "overloaded")
+}
+
+/// For setup and postchecks, never a raced request: a refusal did nothing, so
+/// the same request goes again a bounded number of times.
+async fn admitted<T>(what: &str, mut submit: impl AsyncFnMut() -> Result<T, StoreError>) -> T {
+    for submission in 1..=SUBMISSIONS {
+        match submit().await {
+            Ok(value) => return value,
+            Err(error) if refused(&error) => eprintln!("{what}: submission {submission} refused"),
+            Err(error) => panic!("{what}: {error}"),
+        }
+    }
+    panic!("{what}: refused {SUBMISSIONS} times");
+}
+
 struct Fixture {
     pause: Transaction,
     storage: Arc<dyn Storage>,
@@ -146,6 +176,18 @@ impl State {
                 _ => None,
             })
             .unwrap()
+    }
+}
+
+async fn pending_intents(view: &dyn ReadSnapshot) -> Vec<Intent> {
+    let mut intents: Vec<Intent> = Vec::new();
+    loop {
+        let after = intents.last().map_or(0, |intent| intent.id);
+        let next = view.read_pending_intents(after, 1000).await.unwrap();
+        if next.is_empty() {
+            return intents;
+        }
+        intents.extend(next);
     }
 }
 
@@ -207,8 +249,15 @@ impl Fixture {
         .await;
     }
 
+    async fn view(&self) -> Box<dyn ReadSnapshot> {
+        admitted("open a snapshot", async || {
+            self.storage.read(caller()).await
+        })
+        .await
+    }
+
     async fn state(&self) -> State {
-        let view = self.storage.read(caller()).await.unwrap();
+        let view = self.view().await;
         let view = view.as_ref();
         let tasks = all(
             view,
@@ -237,14 +286,14 @@ impl Fixture {
             )
             .await,
             leases: view.read_leases().await.unwrap(),
-            intents: view.read_pending_intents(0, 1000).await.unwrap(),
+            intents: pending_intents(view).await,
             tasks,
             retries,
         }
     }
 
     async fn record(&self, kind: EntityKind, id: &str) -> Record {
-        let view = self.storage.read(caller()).await.unwrap();
+        let view = self.view().await;
         view.get(kind, id).await.unwrap().unwrap()
     }
 
@@ -416,6 +465,48 @@ async fn a_goal_without_a_stored_assignee_changes_no_task_or_agent() {
             assert_eq!(after.tasks, before.tasks, "{assignee:?}");
             assert_eq!(after.agents, before.agents, "{assignee:?}");
         }
+    }
+}
+
+#[tokio::test]
+async fn another_active_goal_beyond_the_first_page_keeps_autonomy() {
+    for sqlite in [true, false] {
+        let f = Fixture::new(sqlite).await;
+        f.seed().await;
+        f.write(|unit| {
+            for index in 0..ACROSS_PAGES {
+                let id = format!("gol_filler_{index}");
+                unit.create(goal(&id, "active", Some("agt_other")))?;
+            }
+            unit.create(goal("gol_beyond", "active", Some(AGENT)))?;
+            Ok(())
+        })
+        .await;
+        let before = f.state().await;
+        let filter = Filter::Goals {
+            status: Some(GoalStatus::Active),
+        };
+        let first = f
+            .view()
+            .await
+            .list(&filter, &PageRequest::default())
+            .await
+            .unwrap();
+        assert!(first.next_cursor.is_some());
+        assert!(
+            first
+                .items
+                .iter()
+                .all(|row| !matches!(&row.entity, Entity::Goal(goal) if goal.id == "gol_beyond"))
+        );
+
+        assert_eq!(f.pause().await.unwrap(), Outcome::Paused);
+
+        let after = f.state().await;
+        assert_paused(&after);
+        assert_cancelled(&after, "tsk_todo");
+        assert_cancelled(&after, "tsk_retrying");
+        assert_eq!(after.agents, before.agents);
     }
 }
 
@@ -700,32 +791,114 @@ struct Contest {
     agent: String,
     task: String,
     run: String,
+    seeded: Rows,
+}
+
+/// Every row one contest can write, and whether each side spent its key.
+#[derive(Debug, Clone, PartialEq)]
+struct Rows {
+    goal: Record,
+    agent: Record,
+    task: Record,
+    run: Option<Record>,
+    lease: Option<Lease>,
+    intents: Vec<Intent>,
+    retry: Option<Retry>,
+    pause_spent: bool,
+    claim_spent: bool,
+}
+
+/// `record` as one update of `change` leaves it.
+fn updated(mut record: Record, change: impl FnOnce(&mut Entity)) -> Record {
+    change(&mut record.entity);
+    record.revision = record.revision.next().unwrap();
+    record
+}
+
+/// `rows` after the pause committed all of its writes.
+fn after_pause(mut rows: Rows) -> Rows {
+    let at = iso_from_epoch_ms(NOW);
+    rows.goal = updated(rows.goal, |entity| {
+        let Entity::Goal(goal) = entity else {
+            panic!("expected goal")
+        };
+        goal.status = GoalStatus::Paused;
+        goal.updated_at = Some(at.clone());
+    });
+    rows.task = updated(rows.task, |entity| {
+        let Entity::Task(task) = entity else {
+            panic!("expected task")
+        };
+        task.status = TaskStatus::Cancelled;
+        task.updated_at = at.clone();
+    });
+    rows.agent = updated(rows.agent, |entity| {
+        let Entity::Agent(agent) = entity else {
+            panic!("expected agent")
+        };
+        agent.autonomous = Some(false);
+    });
+    rows.pause_spent = true;
+    rows
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    ClaimFirst,
+    PauseFirst,
+    ClaimRefused,
+    PauseRefused,
+    BothRefused,
 }
 
 impl Contest {
     async fn new(f: &Fixture, tag: usize) -> Self {
-        let this = Self {
-            goal: format!("gol_{tag}"),
-            agent: format!("agt_{tag}"),
-            task: format!("tsk_{tag}"),
-            run: format!("run_{tag}"),
-        };
-        let (goal_id, agent_id, task_id) =
-            (this.goal.clone(), this.agent.clone(), this.task.clone());
-        f.write(move |unit| {
-            unit.create(agent(&agent_id))?;
-            unit.create(goal(&goal_id, "active", Some(&agent_id)))?;
-            unit.create(task(
-                &task_id,
-                "todo",
-                Some(&goal_id),
-                &agent_id,
-                &[AUTONOMOUS_LABEL],
-            ))?;
-            Ok(())
+        let goal_id = format!("gol_{tag}");
+        let agent_id = format!("agt_{tag}");
+        let task_id = format!("tsk_{tag}");
+        let [seeded_goal, seeded_agent, seeded_task] = admitted("seed a contest", async || {
+            let (goal_id, agent_id, task_id) = (goal_id.clone(), agent_id.clone(), task_id.clone());
+            f.storage
+                .transaction(caller(), Lane::Entities, move |unit| {
+                    let seeded_agent = unit.create(agent(&agent_id))?;
+                    let seeded_goal = unit.create(goal(&goal_id, "active", Some(&agent_id)))?;
+                    let seeded_task = unit.create(task(
+                        &task_id,
+                        "todo",
+                        Some(&goal_id),
+                        &agent_id,
+                        &[AUTONOMOUS_LABEL],
+                    ))?;
+                    Ok([seeded_goal, seeded_agent, seeded_task])
+                })
+                .await
         })
         .await;
-        this
+        Self {
+            goal: goal_id,
+            agent: agent_id,
+            task: task_id,
+            run: format!("run_{tag}"),
+            seeded: Rows {
+                goal: seeded_goal,
+                agent: seeded_agent,
+                task: seeded_task,
+                run: None,
+                lease: None,
+                intents: Vec::new(),
+                retry: None,
+                pause_spent: false,
+                claim_spent: false,
+            },
+        }
+    }
+
+    fn pause_key(&self) -> String {
+        format!("synthetic-pause-{}", self.goal)
+    }
+
+    fn claim_key(&self) -> String {
+        format!("synthetic-claim-{}", self.task)
     }
 
     async fn pause(&self, f: &Fixture) -> Result<Outcome, StoreError> {
@@ -733,7 +906,7 @@ impl Contest {
             .apply(Request {
                 goal: self.goal.clone(),
                 revision: Revision::ONE,
-                key: format!("synthetic-pause-{}", self.goal),
+                key: self.pause_key(),
             })
             .await
     }
@@ -758,7 +931,7 @@ impl Contest {
                 },
                 explicit: false,
                 run_cap: None,
-                key: format!("synthetic-claim-{}", self.task),
+                key: self.claim_key(),
                 request_sha256: "a".repeat(64),
             },
             NoopSpawnAdmission.reserve().await,
@@ -767,11 +940,132 @@ impl Contest {
         .await
     }
 
+    /// The pause and the first claim in flight together.
+    async fn race(
+        &self,
+        f: &Fixture,
+        pause_polled_first: bool,
+    ) -> (
+        Result<Outcome, StoreError>,
+        Result<PrepareOutcome, StartError>,
+    ) {
+        let claim = self.claim(f, Revision::ONE, Revision::ONE);
+        if pause_polled_first {
+            tokio::join!(self.pause(f), claim)
+        } else {
+            let (claimed, paused) = tokio::join!(claim, self.pause(f));
+            (paused, claimed)
+        }
+    }
+
+    /// Checks every write of both sides. Any other pair of answers fails.
+    async fn judge(
+        &self,
+        f: &Fixture,
+        paused: Result<Outcome, StoreError>,
+        claimed: Result<PrepareOutcome, StartError>,
+    ) -> Verdict {
+        match (paused, claimed) {
+            (Ok(Outcome::Paused), Ok(PrepareOutcome::Prepared(claim))) => {
+                self.assert_claim_won(f, &claim).await;
+                Verdict::ClaimFirst
+            }
+            (
+                Ok(Outcome::Paused),
+                Err(StartError::Store(StoreError::StaleRevision {
+                    kind: EntityKind::Task,
+                    ..
+                })),
+            ) => {
+                self.assert_pause_won(f).await;
+                Verdict::PauseFirst
+            }
+            (Ok(Outcome::Paused), Err(StartError::Store(error))) if refused(&error) => {
+                assert!(f.fault.is_some(), "only SQLite refuses admission");
+                assert_eq!(self.rows(f).await, after_pause(self.seeded.clone()));
+                self.assert_pause_won(f).await;
+                Verdict::ClaimRefused
+            }
+            (Err(error), Ok(PrepareOutcome::Prepared(claim))) if refused(&error) => {
+                assert!(f.fault.is_some(), "only SQLite refuses admission");
+                assert!(matches!(
+                    &claim.agent.entity,
+                    Entity::Agent(agent) if agent.autonomous == Some(true)
+                ));
+                let only_the_claim = Rows {
+                    task: claim.task.clone(),
+                    agent: claim.agent.clone(),
+                    run: Some(claim.run.clone()),
+                    lease: Some(claim.lease.clone()),
+                    intents: vec![claim.intent.clone()],
+                    claim_spent: true,
+                    ..self.seeded.clone()
+                };
+                assert_eq!(self.rows(f).await, only_the_claim);
+                Verdict::PauseRefused
+            }
+            (Err(pause), Err(StartError::Store(claim))) if refused(&pause) && refused(&claim) => {
+                assert!(f.fault.is_some(), "only SQLite refuses admission");
+                assert_eq!(self.rows(f).await, self.seeded);
+                Verdict::BothRefused
+            }
+            (paused, claimed) => {
+                let claimed = match claimed {
+                    Ok(PrepareOutcome::Prepared(_)) => "prepared".into(),
+                    Ok(PrepareOutcome::Refused(reason)) => format!("refused: {reason:?}"),
+                    Ok(_) => "another outcome".into(),
+                    Err(error) => error.to_string(),
+                };
+                panic!("{}: pause {paused:?}, claim {claimed}", self.task);
+            }
+        }
+    }
+
+    async fn spent(&self, f: &Fixture, key: String, op: &'static str) -> bool {
+        let scope = RequestScope::of(&caller(), &key).unwrap();
+        // Any live row answers something other than `New`, whatever its hash.
+        admitted("check a request key", async || {
+            let scope = scope.clone();
+            f.storage
+                .transaction(caller(), Lane::Entities, move |unit| {
+                    let check = unit.check_request_key(&scope, op, &"0".repeat(64), NOW)?;
+                    Ok(!matches!(check, KeyCheck::New))
+                })
+                .await
+        })
+        .await
+    }
+
+    async fn rows(&self, f: &Fixture) -> Rows {
+        let pause_spent = self.spent(f, self.pause_key(), OP).await;
+        let claim_spent = self.spent(f, self.claim_key(), "run.start").await;
+        let view = f.view().await;
+        let mut intents = pending_intents(view.as_ref()).await;
+        intents.retain(|intent| match &intent.payload {
+            IntentPayload::ProcessStart { run } | IntentPayload::ProcessStop { run } => {
+                *run == self.run
+            }
+            IntentPayload::WorkspaceRemove { task } => *task == self.task,
+            IntentPayload::BlobDelete { .. } => true,
+        });
+        Rows {
+            goal: f.record(EntityKind::Goal, &self.goal).await,
+            agent: f.record(EntityKind::Agent, &self.agent).await,
+            task: f.record(EntityKind::Task, &self.task).await,
+            run: view.get(EntityKind::Run, &self.run).await.unwrap(),
+            lease: view.read_lease(&self.task).await.unwrap(),
+            intents,
+            retry: view.read_retry(&self.task).await.unwrap(),
+            pause_spent,
+            claim_spent,
+        }
+    }
+
     async fn assert_claim_won(&self, f: &Fixture, claim: &super::super::start::PreparedStart) {
         let task = f.record(EntityKind::Task, &self.task).await;
         assert_eq!(task, claim.task);
         assert_eq!(f.record(EntityKind::Run, &self.run).await, claim.run);
-        let view = f.storage.read(caller()).await.unwrap();
+        let view = f.view().await;
         assert_eq!(
             view.read_lease(&self.task).await.unwrap().as_ref(),
             Some(&claim.lease)
@@ -786,7 +1080,7 @@ impl Contest {
             Entity::Task(task) if task.status == TaskStatus::Cancelled
         ));
         {
-            let view = f.storage.read(caller()).await.unwrap();
+            let view = f.view().await;
             assert!(view.read_lease(&self.task).await.unwrap().is_none());
             assert!(
                 view.get(EntityKind::Run, &self.run)
@@ -796,11 +1090,149 @@ impl Contest {
             );
         }
         // A claimer that rereads both revisions is still refused.
+        let reread = admitted("claim again", async || {
+            match self.claim(f, task.revision, agent.revision).await {
+                Err(StartError::Store(error)) => Err(error),
+                answer => Ok(answer),
+            }
+        })
+        .await;
         assert!(matches!(
-            self.claim(f, task.revision, agent.revision).await,
+            reread,
             Ok(PrepareOutcome::Refused(Refusal::TaskUnavailable))
         ));
     }
+}
+
+/// What one store's contests came to.
+#[derive(Debug, Default)]
+struct Tally {
+    claim_first: usize,
+    pause_first: usize,
+    claim_refused: usize,
+    pause_refused: usize,
+    both_refused: usize,
+}
+
+impl Tally {
+    fn add(&mut self, verdict: Verdict) {
+        *match verdict {
+            Verdict::ClaimFirst => &mut self.claim_first,
+            Verdict::PauseFirst => &mut self.pause_first,
+            Verdict::ClaimRefused => &mut self.claim_refused,
+            Verdict::PauseRefused => &mut self.pause_refused,
+            Verdict::BothRefused => &mut self.both_refused,
+        } += 1;
+    }
+
+    /// Races both sides of which answered. A refused contest is not one.
+    fn completed(&self) -> usize {
+        self.claim_first + self.pause_first
+    }
+
+    fn refused(&self) -> usize {
+        self.claim_refused + self.pause_refused + self.both_refused
+    }
+
+    fn contests(&self) -> usize {
+        self.completed() + self.refused()
+    }
+
+    /// The whole store holds these contests' writes and no other.
+    async fn assert_store(&self, f: &Fixture) {
+        let state = f.state().await;
+        let paused = self.claim_first + self.pause_first + self.claim_refused;
+        let claimed = self.claim_first + self.pause_refused;
+        let goals = state.goals.iter().filter(
+            |row| matches!(&row.entity, Entity::Goal(goal) if goal.status == GoalStatus::Paused),
+        );
+        let agents = state.agents.iter().filter(
+            |row| matches!(&row.entity, Entity::Agent(agent) if agent.autonomous == Some(false)),
+        );
+        let tasks = |status: TaskStatus| {
+            state
+                .tasks
+                .iter()
+                .filter(|row| matches!(&row.entity, Entity::Task(task) if task.status == status))
+                .count()
+        };
+        assert_eq!(state.goals.len(), self.contests());
+        assert_eq!(state.agents.len(), self.contests());
+        assert_eq!(state.tasks.len(), self.contests());
+        assert_eq!(goals.count(), paused);
+        assert_eq!(agents.count(), paused);
+        assert_eq!(
+            tasks(TaskStatus::Cancelled),
+            self.pause_first + self.claim_refused
+        );
+        assert_eq!(tasks(TaskStatus::InProgress), claimed);
+        assert_eq!(tasks(TaskStatus::Todo), self.both_refused);
+        assert_eq!(state.runs.len(), claimed);
+        assert_eq!(state.leases.len(), claimed);
+        assert_eq!(state.intents.len(), claimed);
+        assert!(state.retries.is_empty());
+    }
+}
+
+/// Runs `request` while another transaction holds the writer for longer than a
+/// claim or an entity change may wait, so what it writes is refused unrun.
+async fn behind_a_held_writer<T>(f: &Fixture, request: impl Future<Output = T>) -> T {
+    let (entered, holding) = tokio::sync::oneshot::channel();
+    let (release, released) = mpsc::channel();
+    let storage = f.storage.clone();
+    let holder = tokio::spawn(async move {
+        storage
+            .transaction(caller(), Lane::Maintenance, move |_| {
+                entered.send(()).unwrap();
+                released
+                    .recv_timeout(Duration::from_secs(60))
+                    .expect("the writer was not released");
+                Ok(())
+            })
+            .await
+    });
+    holding.await.expect("the writer was never held");
+    let (answer, ()) = tokio::join!(request, async {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        release.send(()).unwrap();
+    });
+    holder.await.unwrap().unwrap();
+    answer
+}
+
+#[tokio::test]
+async fn a_refused_contest_wrote_nothing_on_its_refused_side() {
+    let f = Fixture::new(true).await;
+    let mut tally = Tally::default();
+
+    let both = Contest::new(&f, 0).await;
+    let (paused, claimed) = behind_a_held_writer(&f, both.race(&f, true)).await;
+    let verdict = both.judge(&f, paused, claimed).await;
+    assert_eq!(verdict, Verdict::BothRefused);
+    tally.add(verdict);
+
+    let claim = Contest::new(&f, 1).await;
+    let claimed = behind_a_held_writer(&f, claim.claim(&f, Revision::ONE, Revision::ONE)).await;
+    let paused = admitted("pause", async || claim.pause(&f).await).await;
+    let verdict = claim.judge(&f, Ok(paused), claimed).await;
+    assert_eq!(verdict, Verdict::ClaimRefused);
+    tally.add(verdict);
+
+    let pause = Contest::new(&f, 2).await;
+    let paused = behind_a_held_writer(&f, pause.pause(&f)).await;
+    let claimed = admitted("claim", async || {
+        match pause.claim(&f, Revision::ONE, Revision::ONE).await {
+            Err(StartError::Store(error)) => Err(error),
+            answer => Ok(answer),
+        }
+    })
+    .await;
+    let verdict = pause.judge(&f, paused, claimed).await;
+    assert_eq!(verdict, Verdict::PauseRefused);
+    tally.add(verdict);
+
+    assert_eq!((tally.completed(), tally.refused()), (0, 3));
+    tally.assert_store(&f).await;
 }
 
 #[tokio::test]
@@ -836,38 +1268,38 @@ async fn claim_first_keeps_its_run_and_pause_first_refuses_the_claim() {
     }
 }
 
-/// R38's named test.
+/// R38's named test. A contest SQLite refuses admission to is checked, not
+/// counted and not retried: a fresh one takes its place.
 #[tokio::test]
 async fn pause_goal_is_atomic_with_dispatch() {
     for sqlite in [true, false] {
-        let f = Fixture::new(sqlite).await;
-        let mut claims_first = 0;
-        for index in 0..1000 {
-            let contest = Contest::new(&f, index).await;
-            let claim = || contest.claim(&f, Revision::ONE, Revision::ONE);
-            let (paused, claimed) = if index.is_multiple_of(2) {
-                tokio::join!(contest.pause(&f), claim())
-            } else {
-                let (claimed, paused) = tokio::join!(claim(), contest.pause(&f));
-                (paused, claimed)
-            };
-            assert_eq!(paused.unwrap(), Outcome::Paused, "race {index}");
-            match claimed {
-                Ok(PrepareOutcome::Prepared(claim)) => {
-                    contest.assert_claim_won(&f, &claim).await;
-                    claims_first += 1;
+        let mut total = Tally::default();
+        while total.completed() < RACES {
+            let f = Fixture::new(sqlite).await;
+            let mut project = Tally::default();
+            while project.contests() < PER_PROJECT && total.completed() < RACES {
+                let index = total.contests();
+                let contest = Contest::new(&f, index).await;
+                let (paused, claimed) = contest.race(&f, index.is_multiple_of(2)).await;
+                let verdict = contest.judge(&f, paused, claimed).await;
+                project.add(verdict);
+                total.add(verdict);
+                if !matches!(verdict, Verdict::ClaimFirst | Verdict::PauseFirst) {
+                    eprintln!("sqlite={sqlite}: contest {index}: {verdict:?}");
+                    assert!(
+                        total.refused() <= MAX_REFUSED,
+                        "sqlite={sqlite}: too many refused contests: {total:?}"
+                    );
                 }
-                Err(StartError::Store(StoreError::StaleRevision {
-                    kind: EntityKind::Task,
-                    ..
-                })) => contest.assert_pause_won(&f).await,
-                Err(error) => panic!("race {index}: {error}"),
-                Ok(_) => panic!("race {index}: unexpected claim outcome"),
             }
+            project.assert_store(&f).await;
         }
         eprintln!(
-            "sqlite={sqlite}: 1000 races, {claims_first} claim first, {} pause first",
-            1000 - claims_first
+            "sqlite={sqlite}: {} races, {} claim first, {} pause first; {} refused: {total:?}",
+            total.completed(),
+            total.claim_first,
+            total.pause_first,
+            total.refused()
         );
     }
 }

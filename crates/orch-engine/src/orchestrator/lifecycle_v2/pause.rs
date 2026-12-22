@@ -1,6 +1,8 @@
 //! Inactive R38 goal pause. One writer transaction pauses the goal and cancels
-//! the tasks 1.0's pause cancels. No cancelled task has a run, so the pause
-//! writes no intent and performs nothing outside its transaction.
+//! the tasks 1.0's pause cancels. It refuses while one of them holds a lease, so
+//! none it cancels has a current run to stop: it writes no intent and performs
+//! nothing outside its transaction. A retrying task may still have a historical
+//! run, which the pause leaves as it is.
 use std::sync::Arc;
 
 use orch_core::{
