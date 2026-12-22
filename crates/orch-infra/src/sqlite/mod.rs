@@ -1,6 +1,11 @@
 //! SQLite connection setup and forward-only schema migrations (T9).
 //! The file backend remains the product backend until the T24 switch.
 mod connection;
+#[allow(
+    dead_code,
+    reason = "inactive expiry evidence awaits daemon-owned writer integration"
+)]
+mod expiry;
 mod finish;
 pub mod import_integrity;
 mod memory;
