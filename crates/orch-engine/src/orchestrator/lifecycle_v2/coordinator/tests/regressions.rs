@@ -11045,16 +11045,7 @@ impl BoundFixture {
         std::fs::write(&bash, b"#!/bin/sh\nexec /bin/sh -c \"$2\"\n").unwrap();
         std::fs::set_permissions(&bash, std::fs::Permissions::from_mode(0o700)).unwrap();
 
-        let bootstrap = std::env::current_exe()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .join("orch");
-        let image = root.path().join("held-image");
-        std::fs::copy(bootstrap, &image).expect("build orch-cli --bin orch before testing");
-        std::fs::set_permissions(image, std::fs::Permissions::from_mode(0o700)).unwrap();
+        crate::container::held_image::place(&root.path().join("held-image"));
         let holder = Holder {
             kind: LockKind::Daemon,
             pid: std::process::id(),

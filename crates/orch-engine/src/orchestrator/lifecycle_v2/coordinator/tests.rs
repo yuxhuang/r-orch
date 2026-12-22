@@ -7859,19 +7859,7 @@ mod file_native {
             std::fs::write(path.join("bash"), b"#!/bin/sh\nexec /bin/sh -c \"$2\"\n").unwrap();
             std::fs::set_permissions(path.join("bash"), std::fs::Permissions::from_mode(0o700))
                 .unwrap();
-            let prebuilt = std::env::current_exe()
-                .unwrap()
-                .parent()
-                .unwrap()
-                .parent()
-                .unwrap()
-                .join("orch");
-            std::fs::copy(prebuilt, path.join("held-image")).unwrap();
-            std::fs::set_permissions(
-                path.join("held-image"),
-                std::fs::Permissions::from_mode(0o700),
-            )
-            .unwrap();
+            crate::container::held_image::place(&path.join("held-image"));
             for args in [
                 &["init", "-b", "main"][..],
                 // The preapproved cases merge in this repository with the

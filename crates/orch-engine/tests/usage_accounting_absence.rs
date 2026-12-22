@@ -1,6 +1,9 @@
 //! T20 evidence for ordinary Codex finishes through the inactive native owner.
 #![cfg(target_os = "linux")]
 
+#[path = "common/held_image.rs"]
+mod held_image;
+
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -124,16 +127,8 @@ fn check_write_observer(data: &DataDir, run: &str) {
 }
 
 fn fixture(root: &Path) -> PathBuf {
-    let binary = std::env::current_exe()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("orch");
     let image = root.join("held-image");
-    std::fs::copy(binary, &image).expect("build the workspace orch binary for the held launch");
-    std::fs::set_permissions(&image, std::fs::Permissions::from_mode(0o700)).unwrap();
+    held_image::place(&image);
     std::fs::create_dir(root.join(".orchestry")).unwrap();
 
     // A private PATH prevents any launch from reaching an installed agent CLI.

@@ -134,17 +134,8 @@ fn fixture_root() -> tempfile::TempDir {
 
 /// The held-launch helper image: the `orch` binary this test run was built with.
 fn install_image(root: &Path) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-    let source = std::env::current_exe()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("orch");
     let image = root.join("held-image");
-    std::fs::copy(source, &image).unwrap();
-    std::fs::set_permissions(&image, std::fs::Permissions::from_mode(0o700)).unwrap();
+    crate::container::held_image::place(&image);
     image
 }
 
