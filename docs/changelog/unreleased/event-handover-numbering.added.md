@@ -1,0 +1,1 @@
+Add inactive support for numbering each run's events as the collector hands them over, with stable numbers for retries and restart numbering above committed events, committed gaps and recorded stop ranges.
