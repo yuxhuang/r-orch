@@ -1,3 +1,4 @@
+mod custody;
 mod pagination;
 
 use super::*;
@@ -1241,4 +1242,87 @@ async fn startup_preserves_a_closed_unleased_run_with_a_leftover_start_intent() 
             store.close().await.unwrap();
         }
     }
+}
+
+async fn earlier_run_without_pending_start(sqlite: bool) {
+    let fixture = diagnostic_fixture::Fixture::new("memory").await;
+    let path = fixture.root.path().join("recovery-data");
+    let holder = real::data(&path);
+    let (previous, store) = open_recovery_store(&holder, sqlite).await;
+    let storage = previous.storage(&caller()).unwrap();
+
+    let (mut parked, _) = seed(storage.as_ref(), Vector::Alive).await;
+    parked.lineage = "earlier-synthetic-lineage".into();
+    let protected_before = readback(storage.as_ref()).await;
+
+    disposal_record_for(storage.as_ref(), "proj", "r2", "t2", "a2").await;
+    storage
+        .transaction(caller(), Lane::Entities, |unit| {
+            let row = unit.get(EntityKind::Run, "r2")?.unwrap();
+            let Entity::Run(mut run) = row.entity else {
+                unreachable!()
+            };
+            run.status = RunStatus::Preparing;
+            run.pid = None;
+            run.process_start = None;
+            unit.update(Entity::Run(run), row.revision)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(readback(storage.as_ref()).await.pending, [1]);
+    let prior_session = previous.session.sequence;
+    if let Some(store) = store {
+        store.close().await.unwrap();
+    }
+    drop((storage, previous, holder));
+
+    let holder = real::data(&path);
+    let (current, store) = open_recovery_store(&holder, sqlite).await;
+    assert_eq!(current.session.previous, Some(prior_session));
+    let storage = current.storage(&caller()).unwrap();
+    let ports = diagnostic_fixture::native_runtime_ports(fixture.root.path()).await;
+    ports.spool.persist(parked).await.unwrap();
+    let owner = Owner::new_runtime(
+        storage.clone(),
+        ports.spool,
+        caller(),
+        current.session.lineage.clone(),
+    );
+    let process = Processes::new(None);
+    let report = startup(&current, &process, &caller(), &FixedClock::at(100))
+        .recover(&owner)
+        .await
+        .unwrap();
+
+    let view = storage.read(caller()).await.unwrap();
+    let ordinary = view.get(EntityKind::Run, "r2").await.unwrap().unwrap();
+    let ordinary_lease = view.read_lease("t2").await.unwrap();
+    drop(view);
+    let protected_after = readback(storage.as_ref()).await;
+    owner.shutdown().await.unwrap();
+    if let Some(store) = store {
+        store.close().await.unwrap();
+    }
+
+    assert_eq!(protected_after, protected_before);
+    assert!(report.recovery_required);
+    assert!(!report.claims_allowed());
+    assert_eq!(process.probes.load(Ordering::SeqCst), 0);
+    let Entity::Run(run) = ordinary.entity else {
+        unreachable!()
+    };
+    assert_eq!(run.status, RunStatus::Cancelled, "ordinary no-intent run");
+    assert_eq!(run.finished_at, Some(iso_from_epoch_ms(100)));
+    assert!(ordinary_lease.is_none());
+}
+
+#[tokio::test]
+async fn file_earlier_run_without_pending_start_progresses_past_parked_finish() {
+    earlier_run_without_pending_start(false).await;
+}
+
+#[tokio::test]
+async fn sqlite_earlier_run_without_pending_start_progresses_past_parked_finish() {
+    earlier_run_without_pending_start(true).await;
 }

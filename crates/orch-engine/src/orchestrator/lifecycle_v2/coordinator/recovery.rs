@@ -1,12 +1,12 @@
-//! Pending starts belong to startup judgment. Reading one grants no launch or
-//! release authority, even if the row remains pending across a restart.
+//! Pending starts and unfinished runs belong to startup judgment. Reading either
+//! grants no launch or release authority, even if it remains across a restart.
 use super::{Error, FinishReport, Owner, Result, replay};
 use crate::container::restart_authority::{Authority, RenewError};
 use orch_core::{
     clock::{Clock, iso_from_epoch_ms},
     process::HeldProcessManager,
     store::{
-        Caller, Entity, EntityKind, Revision, Storage, StoreError, UnitOfWork,
+        Caller, Entity, EntityKind, Filter, PageRequest, Revision, Storage, StoreError, UnitOfWork,
         intents::{Intent, IntentPayload, MAX_ROWS},
         leases::{
             Lease,
@@ -15,7 +15,7 @@ use orch_core::{
     },
 };
 use orch_domain::{Run, RunStatus};
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 pub(super) struct PendingStarts<'a> {
     authority: &'a Authority,
@@ -41,13 +41,108 @@ impl<'a> PendingStarts<'a> {
         })
     }
 
-    /// Any parked finish remains ahead of startup judgment.
+    /// Any parked finish remains ahead of judging pending starts. Runs that no
+    /// pending start names are judged one by one, and only by the first use of
+    /// `owner`: this process has then claimed, launched and registered nothing,
+    /// so every lease it reads is an earlier generation's (R41, E445).
     pub(super) async fn recover(&self, owner: &Arc<Owner>) -> Result<FinishReport> {
-        let finish = replay(owner).await?;
+        let startup = owner.first_use().await;
+        let mut finish = replay(owner).await?;
         if finish.claims_allowed() && finish.pending == 0 {
             self.settle().await?;
         }
+        // A replay that stopped short cannot vouch for any run's custody.
+        if startup && owner.examined().await {
+            finish.kept_runs = self.sweep(owner).await?;
+            owner.report_kept(finish.kept_runs).await;
+        }
         Ok(finish)
+    }
+
+    /// Returns how many runs stayed because they could not be cleared.
+    async fn sweep(&self, owner: &Owner) -> Result<usize> {
+        let mut kept = 0;
+        for run in self.unnominated().await? {
+            // Held through the fenced write, so no finish lands in between.
+            let Some(_serial) = owner.custody_free(&run).await else {
+                kept += 1;
+                continue;
+            };
+            if !self.judge(run).await? {
+                kept += 1;
+            }
+        }
+        if kept != 0 {
+            tracing::warn!(kept_runs = kept, "startup recovery kept unfinished runs");
+        }
+        Ok(kept)
+    }
+
+    /// Unfinished runs that no pending start names; `settle` owns those.
+    async fn unnominated(&self) -> Result<Vec<String>> {
+        let view = self.storage.read(self.caller.clone()).await?;
+        let mut nominated = BTreeSet::new();
+        let mut after = 0;
+        loop {
+            let page = view.read_pending_intents(after, MAX_ROWS).await?;
+            let Some(last) = page.last() else {
+                break;
+            };
+            after = last.id;
+            nominated.extend(page.into_iter().filter_map(|intent| match intent.payload {
+                IntentPayload::ProcessStart { run } => Some(run),
+                _ => None,
+            }));
+        }
+        let filter = Filter::Runs {
+            task: None,
+            agent: None,
+        };
+        let mut request = PageRequest::default();
+        let mut runs = Vec::new();
+        loop {
+            let page = view.list(&filter, &request).await?;
+            runs.extend(page.items.into_iter().filter_map(|row| match row.entity {
+                Entity::Run(run) if unfinished(run.status) && !nominated.contains(&run.id) => {
+                    Some(run.id)
+                }
+                _ => None,
+            }));
+            let Some(next) = page.next_cursor else {
+                return Ok(runs);
+            };
+            request.cursor = Some(next);
+        }
+    }
+
+    /// False keeps a run whose stored facts or process could not be read.
+    async fn judge(&self, id: String) -> Result<bool> {
+        let session = self.authority.session.clone();
+        let run = id.clone();
+        let Some(candidate) = self
+            .step(move |unit| {
+                same_session(unit, &session)?;
+                Ok(inspect(unit, &session, &run).ok())
+            })
+            .await?
+        else {
+            return Ok(false);
+        };
+        match self.retained(&candidate) {
+            Ok(true) => return Ok(true),
+            Ok(false) => {}
+            Err(_) => return Ok(false),
+        }
+        let now_ms = self.clock.now_ms();
+        let session = self.authority.session.clone();
+        self.step(move |unit| {
+            same_session(unit, &session)?;
+            let current = inspect(unit, &session, &id)?;
+            current.recheck(&candidate)?;
+            current.close(unit, now_ms)
+        })
+        .await?;
+        Ok(true)
     }
 
     async fn settle(&self) -> Result<()> {
@@ -81,15 +176,20 @@ impl<'a> PendingStarts<'a> {
             // A prior settlement can leave an arbitrarily old pending scan.
             return Ok(());
         };
-        let retained = match candidate.process() {
+        let retained = self.retained(&candidate)?;
+        self.commit(intent, candidate, retained).await
+    }
+
+    /// The recorded process is alive with its recorded start identity.
+    fn retained(&self, candidate: &Candidate) -> orch_core::Result<bool> {
+        Ok(match candidate.process() {
             Some((pid, start)) => self
                 .process
                 .observe(pid)?
                 .as_ref()
                 .is_some_and(|seen| seen.as_str() == start),
             None => false,
-        };
-        self.commit(intent, candidate, retained).await
+        })
     }
 
     async fn commit(&self, intent: Intent, candidate: Candidate, retained: bool) -> Result<()> {
@@ -99,24 +199,13 @@ impl<'a> PendingStarts<'a> {
             let Some(current) = select(unit, &session, &intent)? else {
                 return Ok(());
             };
-            if current.revision != candidate.revision || current.task_lease != candidate.task_lease
-            {
-                return Err(StoreError::StaleEpoch);
-            }
+            current.recheck(&candidate)?;
             if retained {
                 // The original intent locates this run on the next pass, even
                 // after another restart. It carries no launch authority.
                 return Ok(());
             }
-            if current.unfinished() {
-                let end = iso_from_epoch_ms(now_ms);
-                super::super::finish::close_recovered(
-                    unit,
-                    &current.run,
-                    current.exact_lease(),
-                    &end,
-                )?;
-            }
+            current.close(unit, now_ms)?;
             // Publish the closure and the completed intent together.
             unit.finish_intent(intent.id, now_ms)?;
             Ok(())
@@ -151,7 +240,23 @@ impl Candidate {
     }
 
     fn unfinished(&self) -> bool {
-        matches!(self.run.status, RunStatus::Preparing | RunStatus::Running)
+        unfinished(self.run.status)
+    }
+
+    /// Before a write: the same run revision and the same task lease.
+    fn recheck(&self, seen: &Self) -> orch_core::store::Result<()> {
+        if self.revision != seen.revision || self.task_lease != seen.task_lease {
+            return Err(StoreError::StaleEpoch);
+        }
+        Ok(())
+    }
+
+    fn close(&self, unit: &mut dyn UnitOfWork, now_ms: i64) -> orch_core::store::Result<()> {
+        if self.unfinished() {
+            let end = iso_from_epoch_ms(now_ms);
+            super::super::finish::close_recovered(unit, &self.run, self.exact_lease(), &end)?;
+        }
+        Ok(())
     }
 
     fn process(&self) -> Option<(u32, &str)> {
@@ -165,14 +270,26 @@ impl Candidate {
     }
 }
 
+fn unfinished(status: RunStatus) -> bool {
+    matches!(status, RunStatus::Preparing | RunStatus::Running)
+}
+
+fn same_session(
+    unit: &mut dyn UnitOfWork,
+    session: &RestartSession,
+) -> orch_core::store::Result<()> {
+    if unit.get_restart_session()?.as_ref() != Some(session) {
+        return Err(StoreError::StaleEpoch);
+    }
+    Ok(())
+}
+
 fn select(
     unit: &mut dyn UnitOfWork,
     session: &RestartSession,
     scanned: &Intent,
 ) -> orch_core::store::Result<Option<Candidate>> {
-    if unit.get_restart_session()?.as_ref() != Some(session) {
-        return Err(StoreError::StaleEpoch);
-    }
+    same_session(unit, session)?;
     let Some(intent) = unit.get_intent(scanned.id)? else {
         return Ok(None);
     };
@@ -185,6 +302,16 @@ fn select(
     let IntentPayload::ProcessStart { run: id } = &intent.payload else {
         return Err(StoreError::Unrepresentable);
     };
+    inspect(unit, session, id).map(Some)
+}
+
+/// The stored facts R41 judges. A lease or restart binding that contradicts
+/// this generation or this run is refused; an absent binding is not.
+fn inspect(
+    unit: &mut dyn UnitOfWork,
+    session: &RestartSession,
+    id: &str,
+) -> orch_core::store::Result<Candidate> {
     let row = unit
         .get(EntityKind::Run, id)?
         .ok_or(StoreError::Unrepresentable)?;
@@ -210,10 +337,10 @@ fn select(
         {
             return Err(StoreError::StaleEpoch);
         }
-    } else if unit.list_leases()?.iter().any(|lease| lease.run == *id) {
+    } else if unit.list_leases()?.iter().any(|lease| lease.run == id) {
         return Err(StoreError::StaleEpoch);
     }
-    Ok(Some(candidate))
+    Ok(candidate)
 }
 
 #[cfg(test)]
