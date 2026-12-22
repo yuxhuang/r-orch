@@ -56,15 +56,17 @@ pub(super) mod contain;
 pub(super) mod expiry;
 pub(super) mod failure;
 pub(super) mod policy;
+pub(super) mod wal;
 use super::{ConnectionHandle, ConnectionRole, Result, SqliteError, Synchronous};
 use crate::data_dir::DataDir;
 #[cfg(test)]
 use contain::contain;
 use failure::{FailureSource, FailureState, FatalCause};
 use policy::{Episode, RetryCode, WriteOutcome};
-use rusqlite::{DropBehavior, Transaction};
+use rusqlite::{DropBehavior, Transaction, hooks::Wal};
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::ffi::c_int;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
@@ -158,7 +160,10 @@ struct Gate {
     synthetic_commit: Arc<Mutex<Option<super::test_support::CommitFault>>>,
     /// Armed only around the executor's COMMIT. The commit hook turns every
     /// other commit into a rollback and the statement into an error.
-    committing: AtomicBool,
+    committing: Arc<AtomicBool>,
+    /// Odd while the writer may be inside a transaction, whose frames can reach the log,
+    /// and start it again, before its commit.
+    transactions: Arc<AtomicU64>,
     /// A transaction ended by rollback since the request began. A rollback
     /// hook does not run for `ROLLBACK TO`, so a savepoint's rollback is not one.
     rolled_back: AtomicBool,
@@ -332,7 +337,8 @@ impl Gate {
         let gate = Arc::new(Self {
             #[cfg(any(test, feature = "test-support"))]
             synthetic_commit: Arc::new(Mutex::new(None)),
-            committing: AtomicBool::new(false),
+            committing: Arc::default(),
+            transactions: Arc::default(),
             rolled_back: AtomicBool::new(false),
             #[cfg(test)]
             commit_probe: Mutex::new(None),
@@ -348,6 +354,22 @@ impl Gate {
             rollback.rolled_back.store(true, Ordering::SeqCst);
         }))?;
         Ok(gate)
+    }
+}
+
+/// Counts the writer's transaction in and out, whichever way its request ends.
+struct OpenTransaction<'a>(&'a AtomicU64);
+
+impl<'a> OpenTransaction<'a> {
+    fn enter(transactions: &'a AtomicU64) -> Self {
+        transactions.fetch_add(1, Ordering::SeqCst);
+        Self(transactions)
+    }
+}
+
+impl Drop for OpenTransaction<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -460,6 +482,8 @@ fn execute_episode<T>(
             }
         }
     };
+    // Entered after BEGIN, which writes no frame, so that waiting to begin does not count.
+    let _open = OpenTransaction::enter(&gate.transactions);
     state.begin_transaction();
     episode.outcome(WriteOutcome::Unknown, None);
     transaction.set_drop_behavior(DropBehavior::Ignore);
@@ -864,6 +888,27 @@ impl<'a> Writer<'a> {
         ))
     }
 
+    /// Keep the log's counts from this writer's commits (R126). The callback takes the
+    /// place of SQLite's automatic checkpoint, which `configure` turned off when the
+    /// connection was opened, and runs no checkpoint itself. Setting
+    /// `wal_autocheckpoint` again on this connection would remove it.
+    pub(in crate::sqlite) fn track_wal(&mut self, wal: &Arc<wal::WalLog>) -> Result<()> {
+        let connection = self.connection.for_migration();
+        let page_size: i64 = connection.pragma_query_value(None, "page_size", |r| r.get(0))?;
+        wal.attach(
+            page_size.max(0) as u64,
+            Arc::clone(&self.gate.committing),
+            Arc::clone(&self.gate.transactions),
+        );
+        let wal = Arc::clone(wal);
+        // It always succeeds: an error here would be reported for a durable commit.
+        connection.wal_hook(Some(move |_: &mut Wal, frames: c_int| {
+            wal.committed(frames.max(0) as u64);
+            Ok(())
+        }))?;
+        Ok(())
+    }
+
     /// Drain accepted work, then return once admission is closed, either by
     /// `WriterHandle::close` or by dropping the final client handle. A panic of a callback
     /// submitted with `submit`, or the unwind of a leaf's failed savepoint cleanup under
@@ -994,6 +1039,7 @@ impl Drop for Writer<'_> {
         let connection = self.connection.for_migration();
         let _ = connection.rollback_hook(None::<fn()>);
         let _ = connection.commit_hook(None::<fn() -> bool>);
+        let _ = connection.wal_hook(None::<fn(&mut Wal, c_int) -> rusqlite::Result<()>>);
         let abandoned = {
             // Drop runs during the unwind of a panicking callback; see Admission::close.
             let mut state = self

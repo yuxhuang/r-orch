@@ -31,6 +31,9 @@ mod retained;
 #[cfg(test)]
 mod tests;
 pub(in crate::sqlite) mod view;
+mod wal;
+#[cfg(test)]
+mod wal_tests;
 pub(in crate::sqlite) use retained::UnitWork;
 pub use retained::{RetainedWrite, WriteAttempt};
 
@@ -39,6 +42,7 @@ use super::open_connection;
 use super::{
     ConnectionRole, FailureSource, FailureState, ReadPool, Result, SqliteError, SqliteMemory,
     Synchronous, Writer, WriterHandle, migrations, open_connection_with_memory,
+    writer::wal::{Counted, WalLog},
 };
 use super::{non_task_cursor::NonTaskCursors, task_adapter::TaskCursors};
 use crate::{blob::DiskBlobStore, data_dir::DataDir};
@@ -387,6 +391,8 @@ struct Shared {
     interrupts: Mutex<Vec<Option<rusqlite::InterruptHandle>>>,
     idle: Duration,
     active_reads: Arc<super::read_pool::ActiveReads>,
+    /// The log's counts, from the writer's commits and the checkpoint calls.
+    wal: Arc<WalLog>,
     #[cfg(test)]
     idle_controls: Mutex<IdleControls>,
     #[cfg(test)]
@@ -681,6 +687,7 @@ impl SqliteStorage {
                     interrupts: Mutex::new((0..options.read_connections).map(|_| None).collect()),
                     idle: options.snapshot_idle,
                     active_reads: Arc::new(super::read_pool::ActiveReads::default()),
+                    wal: Arc::default(),
                     #[cfg(test)]
                     idle_controls: Mutex::default(),
                     #[cfg(test)]
@@ -725,6 +732,8 @@ impl SqliteStorage {
                     state,
                     &memory,
                 )?;
+                let mut writer = writer;
+                writer.track_wal(&shared.wal)?;
                 #[cfg(any(test, feature = "test-support"))]
                 if let Some(sender) = synthetic_control {
                     let _ = sender.send(writer.synthetic_control());
@@ -830,8 +839,12 @@ impl SqliteStorage {
         }
     }
     /// One passive checkpoint on its own connection, followed by R127 reader
-    /// interruption from the actual backlog. T15 owns when this is scheduled.
+    /// interruption from the actual backlog, except where the log's counts are uncertain
+    /// (R137). T15 owns when this is scheduled.
     pub async fn checkpoint(&self) -> Result<super::CheckpointObservation> {
+        Ok(self.checkpoint_counted().await?.0)
+    }
+    async fn checkpoint_counted(&self) -> Result<(super::CheckpointObservation, Option<Counted>)> {
         self.owner.shared.available()?;
         let owner = self.owner.clone();
         tokio::task::spawn_blocking(move || {
@@ -847,6 +860,7 @@ impl SqliteStorage {
                 owner.sync,
                 &owner.shared.state,
                 &owner.shared.memory,
+                Some((&owner.shared.wal, &|| owner.shared.available())),
             )
         })
         .await

@@ -1823,7 +1823,7 @@ async fn fixture_read_waits_for_the_real_pin_after_the_normal_caller_timer_would
 
 // Grow the pinned backlog through the production writer, including its BEGIN
 // and COMMIT admission. Ordinary writes must reach R127's >256 MiB threshold.
-fn r127_pressure_backlog(storage: &SqliteStorage) {
+pub(super) fn r127_pressure_backlog(storage: &SqliteStorage) {
     storage
         .owner
         .writer

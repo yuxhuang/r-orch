@@ -1,5 +1,7 @@
 //! Active-reader retirement from an actual passive-checkpoint observation (R127).
 use super::*;
+use crate::sqlite::writer::wal::{Counted, Slot, WalLog};
+use orch_core::store::wal::CheckpointExtent;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -27,7 +29,11 @@ struct Active {
 }
 
 #[derive(Default)]
-pub(in crate::sqlite) struct ActiveReads(Mutex<Vec<Arc<Active>>>);
+pub(in crate::sqlite) struct ActiveReads {
+    reads: Mutex<Vec<Arc<Active>>>,
+    #[cfg(test)]
+    after_checkpoint_setup: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
 
 impl ActiveReads {
     pub(super) fn register(
@@ -40,7 +46,7 @@ impl ActiveReads {
             expired,
             interrupt: tx.get_interrupt_handle(),
         });
-        self.0
+        self.reads
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(active.clone());
@@ -50,14 +56,42 @@ impl ActiveReads {
         }
     }
 
+    pub(in crate::sqlite) fn oldest(&self) -> Option<Duration> {
+        let now = Instant::now();
+        self.reads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|read| {
+                now.saturating_duration_since(
+                    *read
+                        .started
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                )
+            })
+            .max()
+    }
+
+    /// With `counted`, holds the log's checkpoint slot and uses the supplied admission
+    /// check after waiting and after setup. Returns call-scoped facts (R137).
     pub(in crate::sqlite) fn checkpoint_with_memory(
         &self,
         data: &DataDir,
         sync: Synchronous,
         state: &FailureState,
         memory: &crate::sqlite::SqliteMemory,
-    ) -> Result<CheckpointObservation> {
+        counted: Option<(&WalLog, &dyn Fn() -> Result<()>)>,
+    ) -> Result<(CheckpointObservation, Option<Counted>)> {
         state.ensure_available()?;
+        // Held until any failure is observed, so that the next caller sees it. Storage
+        // may have failed or closed while this call waited, so it is admitted again.
+        let slot = counted
+            .map(|(wal, admit)| {
+                let slot = wal.slot();
+                admit().map(|()| slot)
+            })
+            .transpose()?;
         let result = (|| {
             // A checkpoint never runs on the writer or a connection held by a read.
             let conn = crate::sqlite::open_connection_with_memory(
@@ -67,15 +101,43 @@ impl ActiveReads {
                 memory,
             )?;
             let page_size: i64 = conn.pragma_query_value(None, "page_size", |r| r.get(0))?;
+            #[cfg(test)]
+            {
+                let hook = self.after_checkpoint_setup.lock().unwrap().take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
+            // Setup can overlap shutdown or a fatal observation. This is the last
+            // admission check before starting PASSIVE. Once admitted, the call
+            // may finish with its directory guard even if storage stops.
+            match counted {
+                Some((_, admit)) => admit()?,
+                None => state.ensure_available()?,
+            }
+            let call = slot.as_ref().map(Slot::begin);
+            #[cfg(test)]
+            if let Some((wal, _)) = counted
+                && let Some(error) = wal.seams.injected_failure()
+            {
+                return Err(error.into());
+            }
             let (log, copied) =
                 conn.wal_checkpoint_v2(Some("main"), rusqlite::wal::CheckpointMode::PASSIVE)?;
+            let told = match (call, u64::try_from(log), u64::try_from(copied)) {
+                (Some(call), Ok(log), Ok(copied)) => Some(call.finish(log, copied)),
+                _ => None,
+            };
             // SQLite returns -1 for a non-WAL database. No backlog is inferred from it.
             let backlog = if log >= 0 && copied >= 0 {
                 (log.saturating_sub(copied) as u64).saturating_mul(page_size.max(0) as u64)
             } else {
                 0
             };
-            Ok(self.apply(log, copied, backlog, Instant::now()))
+            // No read is interrupted on counts that may belong to an earlier log.
+            let retire = told.is_none_or(|told| told.extent != CheckpointExtent::Uncertain);
+            let observation = self.apply(log, copied, backlog, Instant::now(), retire);
+            Ok((observation, told))
         })();
         if let Err(error) = &result {
             memory.observe(error);
@@ -90,9 +152,10 @@ impl ActiveReads {
         checkpointed_frames: i32,
         backlog_bytes: u64,
         now: Instant,
+        retire: bool,
     ) -> CheckpointObservation {
         let reads = self
-            .0
+            .reads
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut observation = CheckpointObservation {
@@ -110,7 +173,8 @@ impl ActiveReads {
                     .unwrap_or_else(std::sync::PoisonError::into_inner),
             );
             observation.oldest_read = Some(observation.oldest_read.map_or(age, |old| old.max(age)));
-            if backlog_bytes > MAX_BACKLOG
+            if retire
+                && backlog_bytes > MAX_BACKLOG
                 && age > MAX_AGE
                 && !read.expired.swap(true, Ordering::SeqCst)
             {
@@ -122,8 +186,16 @@ impl ActiveReads {
     }
 
     #[cfg(test)]
+    pub(in crate::sqlite) fn after_next_checkpoint_setup(
+        &self,
+        hook: impl FnOnce() + Send + 'static,
+    ) {
+        *self.after_checkpoint_setup.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
     pub(in crate::sqlite) fn age_for_test(&self, age: Duration) {
-        for read in self.0.lock().unwrap().iter() {
+        for read in self.reads.lock().unwrap().iter() {
             *read.started.lock().unwrap() = Instant::now() - age;
         }
     }
@@ -137,7 +209,7 @@ impl Registration<'_> {
     pub(super) fn finish(self) -> bool {
         let mut reads = self
             .reads
-            .0
+            .reads
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         reads.retain(|read| !Arc::ptr_eq(&read.expired, &self.active.expired));
@@ -149,7 +221,7 @@ impl Drop for Registration<'_> {
         // Removal and interruption share a lock, so an expired registration can
         // never interrupt a later transaction on a reused connection.
         self.reads
-            .0
+            .reads
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|read| !Arc::ptr_eq(&read.expired, &self.active.expired));
@@ -169,7 +241,7 @@ mod tests {
         let started = *registration.active.started.lock().unwrap();
         assert_eq!(
             reads
-                .apply(1, 0, MAX_BACKLOG + 1, started + MAX_AGE)
+                .apply(1, 0, MAX_BACKLOG + 1, started + MAX_AGE, true)
                 .interrupted,
             0
         );
@@ -179,7 +251,8 @@ mod tests {
                     1,
                     0,
                     MAX_BACKLOG,
-                    started + MAX_AGE + Duration::from_nanos(1)
+                    started + MAX_AGE + Duration::from_nanos(1),
+                    true
                 )
                 .interrupted,
             0
@@ -190,7 +263,8 @@ mod tests {
                     1,
                     0,
                     MAX_BACKLOG + 1,
-                    started + MAX_AGE + Duration::from_nanos(1)
+                    started + MAX_AGE + Duration::from_nanos(1),
+                    true
                 )
                 .interrupted,
             1
@@ -202,12 +276,13 @@ mod tests {
                     1,
                     0,
                     MAX_BACKLOG + 1,
-                    started + MAX_AGE + Duration::from_secs(1)
+                    started + MAX_AGE + Duration::from_secs(1),
+                    true
                 )
                 .interrupted,
             0
         );
         assert!(registration.finish());
-        assert!(reads.0.lock().unwrap().is_empty());
+        assert!(reads.reads.lock().unwrap().is_empty());
     }
 }
