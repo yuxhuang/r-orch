@@ -1101,6 +1101,8 @@ impl orch_core::store::retries::RetryRead for PagedView {
     }
 }
 
+impl orch_core::store::expiry::ExpiryRead for PagedView {}
+
 #[async_trait::async_trait]
 impl ReadSnapshot for PagedView {
     fn caller(&self) -> &Caller {

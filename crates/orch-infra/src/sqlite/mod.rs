@@ -1,6 +1,7 @@
 //! SQLite connection setup and forward-only schema migrations (T9).
 //! The file backend remains the product backend until the T24 switch.
 mod connection;
+mod expiry;
 mod finish;
 pub mod import_integrity;
 mod memory;
@@ -158,6 +159,7 @@ pub use events::{
 };
 pub use read_pool::{CheckpointObservation, ReadPool};
 pub use writer::contain::CallbackPanic;
+pub use writer::expiry::{ExpirySubmitError, ExpiryWriter};
 pub use writer::failure::{
     Class, Failure, FailureSource, FailureState, FatalCause, Observation, Role, classify,
 };

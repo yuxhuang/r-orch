@@ -229,6 +229,7 @@ fn store_error_with_execution(error: &StoreError, execution: Execution) -> Error
         StoreError::InvalidRequestKey(_) => (InvalidArguments, "invalid request key"),
         StoreError::InvalidAttention(_) => (InvalidArguments, "invalid attention"),
         StoreError::Unrepresentable => (InvalidArguments, "input cannot be represented by storage"),
+        StoreError::StaleExpiryStep => (General, "storage operation failed"),
         StoreError::CounterExhausted => (General, "storage counter exhausted"),
         StoreError::Backend(backend) => backend_category(error).unwrap_or_else(|| match backend {
             orch_core::Error::Domain(domain) => domain_category(domain),

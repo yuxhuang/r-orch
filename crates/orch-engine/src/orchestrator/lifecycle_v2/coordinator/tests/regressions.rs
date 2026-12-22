@@ -5940,6 +5940,9 @@ mod rq {
             self.inner.read_retries(after, limit).await
         }
     }
+
+    impl orch_core::store::expiry::ExpiryRead for View {}
+
     #[async_trait::async_trait]
     impl ReadSnapshot for View {
         async fn outbound_identity(

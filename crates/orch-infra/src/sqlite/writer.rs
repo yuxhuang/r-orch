@@ -53,6 +53,7 @@
 //! External side effects and producer chunk/coalescing bounds remain the
 //! producer's responsibility. Blocking receipts are waited off async workers.
 pub(super) mod contain;
+pub(super) mod expiry;
 pub(super) mod failure;
 pub(super) mod policy;
 use super::{ConnectionHandle, ConnectionRole, Result, SqliteError, Synchronous};

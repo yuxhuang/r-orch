@@ -587,6 +587,9 @@ impl Session {
     }
 }
 
+impl orch_core::store::expiry::ExpiryRead for Session {}
+impl orch_core::store::expiry::ExpiryWrite for Session {}
+
 #[async_trait]
 impl ReadSnapshot for Session {
     fn caller(&self) -> &Caller {

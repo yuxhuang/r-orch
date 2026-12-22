@@ -4,6 +4,7 @@
 use std::path::Path;
 
 use orch_core::store::events::{EventGap, SequencedEvent};
+use orch_core::store::expiry::{ExpiryEffect, ExpiryStepKind};
 use orch_core::store::intents::{DONE_RETENTION_MS, FinishOutcome, IntentPayload};
 use orch_core::store::leases::{ClaimOutcome, Lease, NewLease};
 use orch_core::store::request_keys::{KEY_TTL_MS, KeyCheck, RequestScope};
@@ -53,6 +54,78 @@ async fn get(s: &FileStorage, project: &str, id: &str) -> Option<Record> {
         .get(EntityKind::Task, id)
         .await
         .unwrap()
+}
+
+#[tokio::test]
+async fn file_expiry_snapshot_and_unit_refuse_unsupported_evidence() {
+    let root = root();
+    let storage = FileStorage::new(root.path());
+    let caller = owner("project");
+
+    let snapshot = storage.read(caller.clone()).await.unwrap();
+    assert!(matches!(
+        snapshot.read_expiry_job().await,
+        Err(StoreError::Unrepresentable)
+    ));
+    drop(snapshot);
+
+    storage
+        .write(
+            caller.clone(),
+            Lane::Claims,
+            Box::new(|unit| {
+                assert!(matches!(
+                    unit.get_expiry_job(),
+                    Err(StoreError::Unrepresentable)
+                ));
+                Ok(())
+            }),
+        )
+        .await
+        .unwrap();
+
+    let row = ExpiryStepKind::Row {
+        task: "task".into(),
+        run: "run".into(),
+        agent: "agent".into(),
+        epoch: 1,
+        effect: ExpiryEffect::ReleaseTerminal,
+        finding: Some(1),
+    };
+    for (step, next_due) in [(row, None), (ExpiryStepKind::Complete, Some(10_100))] {
+        let result = storage
+            .write(
+                caller.clone(),
+                Lane::Claims,
+                Box::new(move |unit| {
+                    unit.create(task("staged"))?;
+                    unit.record_expiry_step(1, None, &step, next_due, 100)
+                }),
+            )
+            .await;
+        assert!(matches!(result, Err(StoreError::Unrepresentable)));
+        assert!(get(&storage, "project", "staged").await.is_none());
+    }
+}
+
+#[tokio::test]
+async fn file_unit_preserves_a_typed_stale_expiry_step_as_a_noncommit() {
+    let root = root();
+    let storage = FileStorage::new(root.path());
+    let result = storage
+        .write(
+            owner("project"),
+            Lane::Claims,
+            Box::new(|unit| {
+                unit.create(task("staged"))?;
+                // Inject the typed refusal at the callback boundary.
+                Err(StoreError::StaleExpiryStep)
+            }),
+        )
+        .await;
+
+    assert!(matches!(result, Err(StoreError::StaleExpiryStep)));
+    assert!(get(&storage, "project", "staged").await.is_none());
 }
 
 fn documents(root: &Path) -> Vec<std::path::PathBuf> {
