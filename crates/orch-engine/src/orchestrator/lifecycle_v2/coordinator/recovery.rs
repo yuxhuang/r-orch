@@ -10,7 +10,7 @@ use orch_core::{
         intents::{Intent, IntentPayload, MAX_ROWS},
         leases::{
             Lease,
-            restart::{ExecutionIdentity, RestartSession},
+            restart::{ExecutionIdentity, RestartBinding, RestartSession},
         },
     },
 };
@@ -115,7 +115,8 @@ impl<'a> PendingStarts<'a> {
         }
     }
 
-    /// False keeps a run whose stored facts or process could not be read.
+    /// False keeps a run whose stored facts or process could not be read, or
+    /// whose binding contradicts its recorded identity.
     async fn judge(&self, id: String) -> Result<bool> {
         let session = self.authority.session.clone();
         let run = id.clone();
@@ -128,6 +129,9 @@ impl<'a> PendingStarts<'a> {
         else {
             return Ok(false);
         };
+        if candidate.contradicted() {
+            return Ok(false);
+        }
         match self.retained(&candidate) {
             Ok(true) => return Ok(true),
             Ok(false) => {}
@@ -139,10 +143,14 @@ impl<'a> PendingStarts<'a> {
             same_session(unit, &session)?;
             let current = inspect(unit, &session, &id)?;
             current.recheck(&candidate)?;
-            current.close(unit, now_ms)
+            // The binding can change without moving the run or its lease.
+            if current.contradicted() {
+                return Ok(false);
+            }
+            current.close(unit, now_ms)?;
+            Ok(true)
         })
-        .await?;
-        Ok(true)
+        .await
     }
 
     async fn settle(&self) -> Result<()> {
@@ -231,6 +239,7 @@ struct Candidate {
     run: Box<Run>,
     revision: Revision,
     task_lease: Option<Lease>,
+    binding: Option<RestartBinding>,
 }
 impl Candidate {
     fn exact_lease(&self) -> Option<&Lease> {
@@ -241,6 +250,29 @@ impl Candidate {
 
     fn unfinished(&self) -> bool {
         unfinished(self.run.status)
+    }
+
+    /// The local binding of a running run names another pid or start identity
+    /// than the run records. A field the run never recorded contradicts nothing.
+    fn contradicted(&self) -> bool {
+        let Some(ExecutionIdentity::Local {
+            boot_id,
+            pid,
+            start_ticks,
+        }) = self.binding.as_ref().map(|binding| &binding.evidence)
+        else {
+            return false;
+        };
+        let other_pid = self
+            .run
+            .pid
+            .is_some_and(|stored| stored != 0 && stored != *pid);
+        let other_start = self
+            .run
+            .process_start
+            .as_deref()
+            .is_some_and(|stored| stored != format!("linux:{boot_id}:{start_ticks}"));
+        self.run.status == RunStatus::Running && (other_pid || other_start)
     }
 
     /// Before a write: the same run revision and the same task lease.
@@ -318,9 +350,10 @@ fn inspect(
     let Entity::Run(run) = row.entity else {
         return Err(StoreError::Unrepresentable);
     };
-    let candidate = Candidate {
+    let mut candidate = Candidate {
         task_lease: unit.get_lease(&run.task_id)?,
         revision: row.revision,
+        binding: None,
         run,
     };
     if let Some(lease) = candidate.exact_lease() {
@@ -330,13 +363,15 @@ fn inspect(
         {
             return Err(StoreError::StaleEpoch);
         }
-        if let Some(binding) = unit.get_restart_binding(&lease.task)?
+        let binding = unit.get_restart_binding(&lease.task)?;
+        if let Some(binding) = &binding
             && (binding.lease != *lease
                 || binding.session >= session.sequence
                 || !matches!(binding.evidence, ExecutionIdentity::Local { .. }))
         {
             return Err(StoreError::StaleEpoch);
         }
+        candidate.binding = binding;
     } else if unit.list_leases()?.iter().any(|lease| lease.run == id) {
         return Err(StoreError::StaleEpoch);
     }

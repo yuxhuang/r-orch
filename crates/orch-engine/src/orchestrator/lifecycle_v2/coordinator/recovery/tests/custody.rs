@@ -374,6 +374,135 @@ async fn a_damaged_or_contradictory_binding_keeps_its_run() {
     }
 }
 
+/// Start identity of the local evidence with one start tick.
+const BOUND_START: &str = "linux:synthetic-boot:1";
+
+fn local(pid: u32, start_ticks: u64) -> ExecutionIdentity {
+    ExecutionIdentity::Local {
+        boot_id: "synthetic-boot".into(),
+        pid,
+        start_ticks,
+    }
+}
+
+async fn bind(project: &Project, n: usize, session: i64, evidence: ExecutionIdentity) {
+    let binding = RestartBinding {
+        lease: project.footprint(n).await.1.unwrap(),
+        session,
+        evidence,
+    };
+    let holder = project.holder.clone();
+    let sqlite = project.sqlite;
+    tokio::task::spawn_blocking(move || seed_offline_binding(&holder, sqlite, &binding))
+        .await
+        .unwrap();
+}
+
+/// Replaces the evidence of `t1` between its classification and its write.
+struct RebindBeforeWrite {
+    holder: Arc<DataDir>,
+    sqlite: bool,
+    evidence: ExecutionIdentity,
+}
+
+impl Clock for RebindBeforeWrite {
+    fn now_ms(&self) -> i64 {
+        if self.sqlite {
+            let conn =
+                open_connection(&self.holder, ConnectionRole::Writer, Synchronous::Normal).unwrap();
+            let evidence = serde_json::to_string(&self.evidence).unwrap();
+            let changed = conn
+                .execute(
+                    "UPDATE restart_bindings SET evidence = ?1 WHERE task_id = 't1'",
+                    [evidence],
+                )
+                .unwrap();
+            assert_eq!(changed, 1);
+        } else {
+            let path = file_restart_document(&self.holder);
+            let mut document: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            let stored = &mut document["restart"]["bindings"]["t1"]["evidence"];
+            assert!(stored.is_object());
+            *stored = serde_json::to_value(&self.evidence).unwrap();
+            std::fs::write(path, serde_json::to_vec(&document).unwrap()).unwrap();
+        }
+        100
+    }
+    fn now_iso(&self) -> String {
+        unreachable!("startup uses one timestamp for every row")
+    }
+}
+
+#[tokio::test]
+async fn a_binding_that_contradicts_the_recorded_identity_keeps_its_run() {
+    for sqlite in [false, true] {
+        let running = RunStatus::Running;
+        let project = Project::new(sqlite).await;
+        for n in 1..=3 {
+            project
+                .leased(n, running, Some(PID), Some(BOUND_START))
+                .await;
+        }
+        project
+            .leased(4, RunStatus::Preparing, Some(PID), Some(BOUND_START))
+            .await;
+        project.leased(5, running, Some(PID), None).await;
+        let prior = project.authority.session.sequence;
+        let project = project.restart().await;
+        bind(&project, 1, prior, local(PID + 1, 1)).await;
+        bind(&project, 2, prior, local(PID, 2)).await;
+        bind(&project, 3, prior, local(PID, 1)).await;
+        bind(&project, 4, prior, local(PID + 1, 2)).await;
+        bind(&project, 5, prior, local(PID, 2)).await;
+        let kept = [project.footprint(1).await, project.footprint(2).await];
+        let process = Processes::new(None);
+        let owner = project.owner(project.spool.clone());
+        let report = project.recover(&owner, &process).await;
+
+        assert_eq!(project.footprint(1).await, kept[0], "pid, sqlite={sqlite}");
+        assert_eq!(
+            project.footprint(2).await,
+            kept[1],
+            "start, sqlite={sqlite}"
+        );
+        assert_eq!(report.kept_runs, 2, "sqlite={sqlite}");
+        // Agreement, a preparing run and a field never recorded keep nothing.
+        for n in 3..=5 {
+            project.assert_ended(n).await;
+        }
+        assert_eq!(process.probes.load(Ordering::SeqCst), 1);
+        owner.shutdown().await.unwrap();
+        project.close().await;
+
+        for (field, changed) in [("pid", local(PID + 1, 1)), ("start", local(PID, 2))] {
+            eprintln!("sqlite={sqlite} {field} changed before the write");
+            let project = Project::new(sqlite).await;
+            project
+                .leased(1, running, Some(PID), Some(BOUND_START))
+                .await;
+            let prior = project.authority.session.sequence;
+            let project = project.restart().await;
+            bind(&project, 1, prior, local(PID, 1)).await;
+            let before = project.footprint(1).await;
+            let clock = RebindBeforeWrite {
+                holder: project.holder.clone(),
+                sqlite,
+                evidence: changed,
+            };
+            let owner = project.owner(project.spool.clone());
+            let report = startup(&project.authority, &Processes::new(None), &caller(), &clock)
+                .recover(&owner)
+                .await
+                .unwrap();
+            assert_eq!(project.footprint(1).await, before, "{field}");
+            assert_eq!(report.kept_runs, 1, "{field}");
+            owner.shutdown().await.unwrap();
+            project.close().await;
+        }
+    }
+}
+
 #[tokio::test]
 async fn an_incomplete_replay_traversal_judges_no_run() {
     for sqlite in [false, true] {
