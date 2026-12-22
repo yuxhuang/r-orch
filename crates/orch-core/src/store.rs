@@ -98,6 +98,8 @@ pub enum StoreError {
     InvalidPage(String),
     #[error("invalid cursor")]
     InvalidCursor,
+    #[error("lease claim {kind} ID exceeds the {limit}-byte limit")]
+    LeaseIdTooLong { kind: &'static str, limit: usize },
     #[error("stale lease lineage or epoch")]
     StaleEpoch,
     /// The expiry step failed its comparison. Its unit did not commit.

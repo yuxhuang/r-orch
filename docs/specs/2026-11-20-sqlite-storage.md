@@ -865,7 +865,7 @@ holds them.
 | R78 | A restore shall list every identity and token that the backup holds enabled, mark those the replaced state had disabled or revoked, and proceed only on a typed confirmation or `--yes`; without a terminal and without `--yes` it shall exit 2. The restore discloses held finishes and their backup effects under [D-1](#restore-disposition-and-finish-disclosure). | O, G9 | must | `restore_fencing::restore_lists_reenabled_identities_and_tokens`, `::restore_without_confirmation_changes_nothing`; both ; disclosure qualification pending |
 | R79 | `orch db prune` shall run R62 on demand, with `--dry-run` and the per-class `--older-than` filter in [On-demand event pruning](#on-demand-event-pruning), and `orch db vacuum` shall rebuild the database with the daemon stopped. | O | must | `db_commands::prune_dry_run_deletes_nothing`, `crates/orch-cli/tests/db_offline.rs::vacuum_runs_offline_and_keeps_every_row`; both |
 | R80 | `orch db export` shall write one file holding one project's rows and blob bytes, in the export format of "Import bounds"; `orch import --from <file>` into a data directory that holds no database shall reproduce every portable exported row and every blob hash, excluding authority markers under E41 above. All portable artifacts exclude private runtime and producer files; database backup retains SQL marker history, which confers no authority after old-lineage restore. The product's own export shall pass every check and limit that R113 and R114 put on an export. | O, B8, G4; security review S1 | must | `crates/orch-cli/tests/db_export_import.rs::export_then_import_reproduces_every_row_and_hash`, `::a_truncated_export_is_refused`, `crates/orch-cli/tests/export_hostile.rs::the_products_own_export_passes_every_limit` (with blobs of 0 bytes, of 1,048,576 bytes and of one byte more); both |
-| R81 | Only the daemon shall write the attention queue; at most one open item shall exist per project, kind and subject; the owner shall be able to list, show and acknowledge items, and `ack` shall be the only action on one. Acknowledgment resolves only a `retry_diagnostic_deleted` item, in the same write. `stranded_lease` acknowledgement consumes the finding and leaves it open under the [T15 expiry contract](#lease-expiry-contract). R131 and [Paged retry dispatch and deletion reporting](#paged-retry-dispatch-and-deletion-reporting) govern item content and provenance. | P; security review S5 | must | `crates/orch-engine/tests/attention.rs::one_open_item_per_subject`, `crates/orch-cli/tests/attention.rs::owner_lists_and_acknowledges`; both; third-kind proof is pending in [the plan](../plans/2026-11-20-sqlite-storage.md#paged-retry-dispatch-qualification) ; separate expiry finding proof pending |
+| R81 | Only the daemon shall write the attention queue; at most one open item shall exist per project, kind and subject; the owner shall be able to list, show and acknowledge items, and `ack` shall be the only action on one. Acknowledgment resolves only a `retry_diagnostic_deleted` item, in the same write. `stranded_lease` acknowledgement consumes the finding and leaves it open under the [T15 expiry contract](#lease-expiry-contract). R131 and [Paged retry dispatch and deletion reporting](#paged-retry-dispatch-and-deletion-reporting) govern item content and provenance. | P; security review S5 | must | `crates/orch-engine/tests/attention.rs::one_open_item_per_subject`, `crates/orch-cli/tests/attention.rs::owner_lists_and_acknowledges`; both; retry deletion proof is pending in [the plan](../plans/2026-11-20-sqlite-storage.md#paged-retry-dispatch-qualification); stranded-lease storage evidence and pending integrated proof are listed in [expiry qualification](../plans/2026-11-20-sqlite-storage.md#lease-expiry-qualification) |
 | R82 | While free space is under the floor, a blocking `disk_floor` item shall be open; it shall resolve by itself when free space is back above the floor plus 1 GiB. | P, B11 | must | `attention::disk_floor_opens_and_resolves` (disk probe seam); both |
 | R83 | While dispatch is off and a task that could be dispatched has waited 10 minutes, a warning `dispatch_off_with_work` item shall be open; it shall resolve when dispatch turns on or no such task remains. | P | must | `attention::dispatch_off_with_work_opens_and_resolves` (fake clock); both |
 | R84 | Resolved attention items shall be deleted after `attention.resolved_retention_days` (90); `orch doctor` shall list open items, with the count and at most 20 retry deletion reports, and exit 1 while a blocking item is open. (O6) | P, O6 | must | `maintenance::resolved_attention_expires`, `crates/orch-cli/tests/attention.rs::doctor_fails_on_a_blocking_item`; both |
@@ -955,7 +955,7 @@ The contract of deliverable F. Rust signatures are fixed by the port PR and reco
 | `Page<T>` | `{ items, next_cursor, total }`. `next_cursor` is absent on the last page. `total` is present only when `with_count` was set. |
 | `Cursor` | Opaque text of at most 512 bytes: the sort, the last row's sort values and id, and a hash of the filter. It holds no snapshot. A Task cursor is the hex of at most 256 bytes: its digest also binds the project and the daemon generation, and it expires after 24 hours. When the last row's ID is longer than the token can carry whole (a long ID: one longer than 230 − 8 × k bytes, where k is the number of integer sort keys, so longer than 230 for `Id`, 222 for `Position`, 214 for `Priority`, `CreatedAt` and `UpdatedAt`, 206 for `Default`), the cursor carries a reference instead of the ID: its byte length, the first 16 bytes of the ID's SHA-256, a fallback position for a row deleted before resume, and the longest prefix of the ID that fits (the prefix R10 refers to). A cursor of any of the eight other families is also hex of at most 256 bytes, and one of three kinds, by the size of the anchor's ordering tuple: *inline*, which carries the whole tuple and an expiry; *retained*, which names a held copy of the whole original tuple; or *by lookup*, which names a held digest of it. It binds the project, the daemon generation, the family, the filter and the sort, and it expires after 24 hours (the kind decides on which clock). "Cursors of the eight families other than Task" under "Storage port v2" is the rule; the Task text of this row does not apply to them. |
 | `position` | Explicit order (R11). `move_to_end(kind, id, expected)`, which also raises the revision, is its only other writer. |
-| `claim_lease(new, now_ms)` | Inserts a lease only if the task has none and the agent has no active one, and gives it the task's next epoch. Returns `Granted(lease)` or `Held(lease)`. `now_ms` is UTC milliseconds from `Clock::now_ms()`; `expires_at` is checked `now_ms + LEASE_MS` (`LEASE_MS: i64 = 120_000`). |
+| `claim_lease(new, now_ms)` | Inserts a lease only if the task has none and the agent has no active one, and gives it the task's next epoch. Returns `Granted(lease)` or `Held(lease)`. The E436 [claim limit](#roster-and-progress-od-1) requires each task, run and agent ID to fit in 128 UTF-8 bytes before any write. A longer ID returns `LeaseIdTooLong` with the offending kind and the limit. `now_ms` is UTC milliseconds from `Clock::now_ms()`; `expires_at` is checked `now_ms + LEASE_MS` (`LEASE_MS: i64 = 120_000`). |
 | `renew_lease`, `release_lease` | Renew takes `(task, lineage, epoch, now_ms)` and sets the same checked millisecond deadline as claim; release takes `(task, lineage, epoch)` without a clock input. Both refuse with `StaleEpoch` unless lineage and epoch are the lease's (R132). |
 | `claim_lease` on a damaged counter (SQLite adapter) | A stored `task_epochs.next_epoch` below 1 is damage, not exhaustion: the claim is refused before any write with a corruption error, and `CounterExhausted` is returned only when `next_epoch + 1` would overflow `i64` (or when `now_ms + LEASE_MS` would). "Lease adapter contracts" below states it with its tests. |
 | `allocate_claimed_run(run, now_ms)` | Claims the lease for `(run.task_id, run.agent_id, run.id)` as `claim_lease` does, issues the Run's claim tuple from the task's `run_no` and `attempt_no` counters and the granted epoch, creates the Run (revision 1, next position), binds its task and agent, and returns `Granted { lease, record }` or `Held(lease)`. One operation: any failure, caught or not, restores all of it (R144). "Claimed Run allocation (issue 441)" below states it. Not called by the daemon |
@@ -1143,7 +1143,7 @@ inactive operational port, registered by `memory_attention_v2` and
   are unwired. These reference tests do not complete R81–R84's runtime acceptance
   or durable backup/restore (T23), and do not release T8c integration.
 
-The required third kind and its acknowledgment rule are specified under
+The retry deletion kind and its acknowledgment rule are specified under
 [Paged retry dispatch and deletion reporting](#paged-retry-dispatch-and-deletion-reporting).
 
 T8c request-keys amendment (2026-11-22): the port `orch_core::store::request_keys`
@@ -2139,6 +2139,10 @@ path calls it. The engine's `claim_v2` reservation still calls `claim_lease` and
   bind step in the Run module, with one forwarding method in the entity router and one in the port), an `allocations`
   section to the file reference and two maps to the memory fake. It changes no schema, no migration and no
   `CHECK`. The facts that the contract left to the producer follow.
+
+  E436 subsequently capped all three claim IDs at 128 UTF-8 bytes. A new grant therefore uses the literal task ID
+  form for its counters. The key encoding below and its historical coverage of both forms still describe the
+  representation.
 
   | State | Where and how it is kept |
   |---|---|
@@ -4661,22 +4665,25 @@ is about to store a result, that is, row 7 applies to an unfinished run and `res
 claim's task id or the stored task's goal id (the three ids that the `results` row stores: its `run_id`, `task_id` and
 `goal_id`) is over 65,536 UTF-8 bytes, the answer is `Err(Unrepresentable)`, before any write: `results` holds ids as
 plain text and has no indirect form, so a run or a task with such an id cannot be given a result row in 1.1, and nothing
-is digested or cut into it. The bound is the same inclusive 65,536 bytes as the text bounds above: an id of 65,536 bytes
-is accepted and one of 65,537 is refused. No other id is checked by this rule, neither the agent's, the retry's nor the
-lineage. A finish that stores no result is not checked, whatever it carries: a finish with no `result`, a stale-epoch
+is digested or cut into it. The result ID check uses the same inclusive 65,536-byte bound as the text checks above.
+An ID of 65,536 bytes passes this check and one of 65,537 bytes fails it. The check applies only to the three IDs
+stored in the result row. A finish that stores no result is not checked, whatever it carries: a finish with no `result`, a stale-epoch
 finish (row 8, `RunOnly`) and a release-only finish (row 7 on a finished run, `ReleasedOnly`) answer as the table says,
 so the passages on them below stay true as written. The check protects `results` whatever made the id.
 
 *The goal id leg cannot fire, and the leg stays.* A task's `goal_id` is bounded at 65,536 bytes by every create and
 update on all three adapters ("Task input" of "Storage port v2", and the scenario `oversized_goal_is_refused_without_mutation`
 of the public matrix `permanent_input.rs`), so no stored task holds a longer one, and V12 has no case for it. The rule names it so that it lists every id
-the row stores; the run id and the claim's task id are the two that a caller of the port can make too long, because
-`allocate_claimed_run` takes them as given.
+the row stores. Before E436, a caller could supply a run or task id over that bound to
+`allocate_claimed_run`. The original V12 evidence used that path on all three stores.
 
-*Whether the check is reachable.* At the port it is. `allocate_claimed_run` takes the run, and so its id and its
-task's id, as given, and the `leases` table has no length check on either, so a caller of the port can allocate and
-finish a run whose id or task id is over the bound; case V12 does so on every adapter. The engine's own generator cannot
-make one: its ids are a prefix, `_` and seven characters (`IdGenerator`).
+The E436 [claim limit](#roster-and-progress-od-1) caps the task, run and agent IDs at 128 UTF-8 bytes
+for both `claim_lease` and `allocate_claimed_run`. No released SQLite data predates this limit, and
+the 1.0 import creates no leases (R105). A finish reached through a supported claim therefore
+cannot hit the run or task ID leg of the result check. The check remains in place for defensive
+validation. The SQLite test `sqlite_finish_long_run_and_task_keys_allow_no_result_finish_and_replay`
+constructs pre-limit stored state directly. The older 129-byte task ID case for `remove_workspace` is likewise unreachable through a claim. The
+intent-name check still matters for IDs within 128 bytes that violate its naming rules.
 
 **The whole finish (row 7).** It is applied to a run that is not finished, and it finishes that run in the same
 step, so it is applied at most once to a run however many leases the run is given. A run that is already finished
@@ -5142,9 +5149,17 @@ result and total of the project. The write entry has a suite of its own, below t
 | `finish_keeps_unknown_usage_distinct_from_zero` | V9: each of the seven fields as unknown, as zero or empty where that is a value, and as a value; equal after a read and after a reopen. The five token counts with a mix of NULL, 0 and nonzero values also survive an ordinary update of the run, one that changes `Run.tokens` included, and a `move_to_end` (gap G-1). A blank `model` is stored as given and is not filled by a later finish |
 | `finish_retry_is_first_wins_and_needs_a_retrying_task` | V10 |
 | `finish_totals_add_once_and_keep_unreported_tokens_absent` | V11: two finishes, a replay between them, a counter at its ceiling |
-| `finish_refuses_a_malformed_request_before_any_write` | V12: each malformed shape, the workspace intent for a task id of 129 bytes and for one with a byte outside the intent alphabet (row 5a), a result for a run id and, separately, for a claim's task id of 65,537 bytes, which the allocation admits on every adapter (row 7, `Unrepresentable` before any write; the same ids of 65,536 bytes store the result, and with no result 65,537 is accepted), the same two ids with a result on a stale-epoch finish (`RunOnly`, no result stored, as row 8 says) and on a release-only finish (`ReleasedOnly`, the lease released), the combined case of a run id of 65,537 bytes with a result in the same request as a stale task revision (`Unrepresentable`, because the id check answers first, and every table as it was; the same request with an id of 65,536 bytes is `StaleRevision`), and each over-long text. No case holds a goal id over the bound, which no stored task can have (row 7). A summary of 65,536 bytes is accepted and one of 65,537 is refused; so is a summary of 65,535 bytes followed by a three-byte character, which is never cut (gap G-2). Every refusal leaves every table as it was |
+| `finish_refuses_a_malformed_request_before_any_write` | V12 covers malformed shapes, the intent alphabet (row 5a) and over-long text. A summary of 65,536 bytes passes, and one of 65,537 bytes or 65,535 bytes followed by a three-byte character is refused without truncation (G-2). Every refusal leaves every table as it was. Historical pre-E436 evidence also covered the 129-byte workspace intent ID and the result ID cases below. |
 | `finish_done_and_review_and_failed_tasks_are_stored_as_given` | V13: each next status; a task or an agent that no longer exists |
 | `finish_run_deletion_reads_have_adapter_parity` | V14, on the three adapters side by side (see the note below the table): after a finish with a result and usage, a delete with a stale revision is `StaleRevision` and changes nothing; the delete with the run's revision leaves, in the same unit of work and then in a committed snapshot, usage `None`, the result `Some` of the original summary and every total as the finish left it; the same result read in another project is `None`; an ordinary `Run` created under the same id then reads usage `Some` with seven unknown fields and the original result, in both ways; a reopen of the file reference and of SQLite reads the same. On SQLite the `results` row remains. The lease, retry row and intents are as they were. In a second sequence of the same test (finish, delete), it allocates that id again as a claimed run and finishes it with another summary: the finish answers `Finished`, the totals add once, the usage fields are the ones that this second finish filled, and both readers still return the first summary (first writer wins, unconditionally) |
+
+Before E436, V12 used claims with run and task IDs of 65,536 and 65,537 bytes on all three adapters.
+For row 7 with a result, 65,536 bytes passed and 65,537 bytes returned `Unrepresentable` before any
+write. With no result, the larger IDs were accepted. A stale-epoch finish returned `RunOnly` and a
+release-only finish returned `ReleasedOnly` without storing a result. With a stale task revision
+and an oversized run ID, `Unrepresentable` took precedence. At 65,536 bytes the answer was
+`StaleRevision`. The evidence did not include an oversized stored goal ID (see row 7). These are
+historical claim fixtures. The defensive checks and the order of finish decisions still apply.
 
 V14 is not a case of `finish_suite`. It is one test of `crates/orch-infra/tests/sqlite_storage_bridge.rs`, which builds the
 memory fake, the file reference and SQLite in one body and drives each through the public port. So `finish_suite` keeps its
@@ -6006,7 +6021,10 @@ a development input like the first: it is not the T10 freeze and is not accepted
   flight, so the event lane holds the one transaction that R26 allows. Everything that waits goes into the next
   transaction in arrival order, of any number of runs and up to R27's bound, with each run's events in their order; a
   transaction has one caller, so a batch of another caller or project waits, and a later batch of a run never overtakes an
-  earlier one that still waits. A batch whose lease is stale (`StaleEpoch`) or whose events are invalid is answered alone
+  earlier one that still waits. Under E436, a batch backed by a new claim can have a run ID of at most 128 UTF-8 bytes.
+  The earlier `metadata_alone_counts_against_the_byte_limit` fixture used leased run IDs over 4,096 bytes and
+  records pre-limit evidence. The producer still charges submitted metadata by allocation capacity and checks
+  the lease independently. A batch whose lease is stale (`StaleEpoch`) or whose events are invalid is answered alone
   and wrote nothing; the other batches of the transaction commit. An empty batch takes a turn so that its lease is checked.
 - *The cut (R27).* Rows are planned from each event's stored form, one row or two when its payload goes behind a blob
   reference, so that a transaction holds at most 1,000 rows; exactly 1,000 are one transaction and the 1,001st is the tail.
@@ -10263,9 +10281,9 @@ project and retention policy from that authorized context.
 ## Attention queue, disk floor, usage
 
 - **Attention.** The two evaluator kinds are `disk_floor` (blocking, daemon-wide) and
-  `dispatch_off_with_work` (warning, per project). The required third kind is the project-scoped,
-  predicate-free warning `retry_diagnostic_deleted`. The [T15 expiry contract](#lease-expiry-contract)
-  adds `stranded_lease`. `orch attention list|show|ack` uses the existing owner authorization.
+  `dispatch_off_with_work` (warning, per project). Two project warnings supplement the evaluators. The
+  retry dispatch contract requires `retry_diagnostic_deleted`, and the
+  [T15 expiry contract](#lease-expiry-contract) adds `stranded_lease` in inactive storage. `orch attention list|show|ack` uses the existing owner authorization.
   Acknowledgment records who and when. Only retry deletion resolves on acknowledgement. `orch status`
   reports an open-item count. Titles, detail and remedies are fixed prose with checked daemon-derived
   values (R131). Writer failure is reported from memory by status and doctor (R128).
@@ -10409,13 +10427,23 @@ task ID order strictly after the cursor, with limits from 1 through 256 and a fa
 `read_leases` callers. T15 uses pages of 256, includes future leases and keeps at most 4,096
 nominations. The 1.1 active lease limit by agent bounds the ordinary roster; future
 `offered` leases require revisiting that relative bound. At exactly 4,096 it takes a 17th read to distinguish EOF from overflow.
-Prove the total resource and R25 snapshot bounds. The proposal estimates under 2.5 MiB
-for the capped roster from bounded ID lengths; actual resource and timing bounds need evidence. Discard a partial roster if a snapshot
+Under E436, SQLite, the file reference and the test-support fake refuse a new lease claim
+before any write if its task, run or agent ID exceeds 128 UTF-8 bytes. This also applies to
+claimed Run allocation. The error names the offending ID kind and the 128-byte limit. The
+check uses byte length and preserves otherwise valid characters. Import retains entity IDs and
+creates no leases. An imported task whose ID exceeds 128 bytes cannot start. The limit predates
+release of the SQLite backend, so there are no released oversized lease rows to migrate.
+
+[ADR 0034](../decisions/0034-bounded-lease-roster.md) estimates under about 2.5 MiB of retained
+data for 4,096 ordinary leases under the new limit. Pre-limit development rows, out-of-contract
+stored state and transient memory are outside the estimate. The roster has no aggregate byte budget.
+Prove total resource use and the R25 snapshot bounds. Discard a partial roster if a snapshot
 expires or a read fails. Overflow logs `expiry roster over cap`, submits no expiry writes,
 records nothing and leaves the original due time D unchanged. Later ticks retry. Persistent
 overflow stalls expiry.
 
-Drop the snapshot before any expiry write. The roster nominates identities. Each fresh
+Drop the snapshot handle before any expiry write. The SQLite reader worker may still be
+closing its WAL read transaction. The roster nominates identities. Each fresh
 serialized decision consumes one member when its write is confirmed, preservation has
 been established and the member is deferred (including per-member custody or damage),
 its deadline is ineligible, or the identity is shown absent or superseded. Keep the live
@@ -10544,10 +10572,12 @@ does not order publication.
 “A released lease left stranded work”. Facts contain checked Run and Task IDs, a checked
 32-character lowercase hex lineage, positive epoch and the Task-in-progress and Agent-busy
 flags (at least one true). The preserved Run names the Agent. Keep the facts within 512
-bytes and use the existing open-subject dedupe. The project, exact lease and stranded
-class identify the finding, and the step links it via the finding ID. Prove that dedupe preserves the exact attribution
-when a subject already has an open finding. An attention refusal
-rolls back the release and evidence. A fresh reader can use the ID or open-attention
+bytes. [ADR 0035](../decisions/0035-stranded-lease-attention.md) records the typed storage
+mapping and the 416-byte maximum. Open-subject dedupe returns the original finding
+with unchanged facts, including after acknowledgement. Before linking its ID, the
+expiry writer must compare the project, kind, Run, Task, lineage, epoch and both
+flags against the nominated finding. Mismatch or attention refusal rolls back the
+release and effects and leaves evidence and D unchanged. A fresh reader can use the ID or open-attention
 page without the lease. Owner acknowledgement consumes the finding and leaves it open
 indefinitely pending separately admitted resolution. The expiry of resolved attention
 does not remove it. This contract grants no other reconciliation, cleanup, signal, retry,
@@ -10557,9 +10587,10 @@ accounting, acknowledgement or launch authority.
 
 SQLite alone runs the job. The file reference provides ordered pages and typed attention
 with open, acknowledgement and dedupe, and refuses unsupported expiry evidence. Fakes
-provide in-memory CAS for engine controls; they supply no restart or ambiguous-commit
-proof. The protocol, peer and one-way 1.0 import remain as specified. The previous binary
-must refuse the migrated database as `NewerSchema` before decoding the new kind.
+are to provide equivalent lease paging and in-memory CAS for engine controls. Focused fake paging
+parity and default refusal tests passed. Restart and ambiguous-commit proof require SQLite. One-way 1.0 import
+retains original IDs. The claim-time compatibility limit is described under OD-1. The previous
+binary must refuse the migrated database as `NewerSchema` before decoding the new kind.
 
 Before activation, reverting the unused changes removes the new contract surfaces. After
 landing and before release, the rollback is to stop scheduling `leases.expire` and leave

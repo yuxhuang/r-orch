@@ -560,6 +560,13 @@ impl leases::LeaseRead for View {
     async fn read_leases(&self) -> Result<Vec<leases::Lease>> {
         Ok(self.project.leases.all())
     }
+    async fn read_lease_page(
+        &self,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<leases::Lease>> {
+        self.project.leases.page(after, limit)
+    }
 }
 
 impl leases::LeaseWrite for View {

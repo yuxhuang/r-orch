@@ -34,6 +34,8 @@ v2_operations::operational_suite!(file_operations_v2, crate::v2_file::operations
 mod leases_v2;
 leases_v2::lease_suite!(memory_leases_v2, crate::v2_operations::memory_backend);
 leases_v2::lease_suite!(file_leases_v2, crate::v2_file::operations_backend);
+leases_v2::lease_page_suite!(memory_lease_pages_v2, crate::v2_operations::memory_backend);
+leases_v2::lease_page_suite!(file_lease_pages_v2, crate::v2_file::operations_backend);
 
 #[path = "storage_contract/intents_v2.rs"]
 mod intents_v2;
@@ -65,6 +67,7 @@ v2::entity_suite!(sqlite_v2, crate::v2_sqlite::backend);
 events_v2::event_suite!(sqlite_events_v2, crate::v2_sqlite::events_backend);
 v2_operations::operational_suite!(sqlite_operations_v2, crate::v2_sqlite::operations_backend);
 leases_v2::lease_suite!(sqlite_leases_v2, crate::v2_sqlite::operations_backend);
+leases_v2::lease_page_suite!(sqlite_lease_pages_v2, crate::v2_sqlite::operations_backend);
 intents_v2::intent_suite!(sqlite_intents_v2, crate::v2_sqlite::operations_backend);
 request_keys_v2::request_key_suite!(sqlite_request_keys_v2, crate::v2_sqlite::operations_backend);
 retries_v2::retry_suite!(sqlite_retries_v2, crate::v2_sqlite::operations_backend);

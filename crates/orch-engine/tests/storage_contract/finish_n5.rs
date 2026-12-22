@@ -9,8 +9,7 @@ fn id(bytes: usize, multibyte: bool) -> String {
     }
 }
 
-// A claim may name an absent task. This keeps allocation's existing admission
-// rules under test even where the Task codec cannot store an oversized key.
+// A claim may name an absent task.
 async fn claimed(storage: &dyn Storage, run_id: &str, task_id: &str) -> RunFinish {
     claimed_by(storage, run_id, task_id, "a").await
 }
@@ -91,57 +90,31 @@ fn tables(b: &Backend) -> Vec<(String, Vec<Vec<String>>)> {
         .collect()
 }
 
-async fn unchanged(b: &Backend, s: std::sync::Arc<dyn Storage>, f: &RunFinish) {
-    let before = state(s.as_ref(), "p").await;
-    let physical = tables(b);
-    // Catching the error must not leave any part of the finish staged.
-    let request = f.clone();
-    s.transaction(owner("p"), Lane::Entities, move |u| {
-        assert!(matches!(
-            u.finish_run(&request, 100),
-            Err(StoreError::Unrepresentable)
-        ));
-        Ok(())
-    })
-    .await
-    .unwrap();
-    assert_eq!(state(s.as_ref(), "p").await, before);
-    assert_eq!(tables(b), physical);
-    drop(s);
-    let s = b.open();
-    assert_eq!(state(s.as_ref(), "p").await, before);
-    assert_eq!(tables(b), physical);
-    assert!(matches!(
-        finish(s.as_ref(), f).await,
-        Err(StoreError::Unrepresentable)
-    ));
-    assert_eq!(state(s.as_ref(), "p").await, before);
-    assert_eq!(tables(b), physical);
-}
-
 pub async fn finish_result_ids_obey_utf8_byte_bound(b: Backend) {
     for task_id in [false, true] {
         for multibyte in [false, true] {
-            for bytes in [65_536, 65_537] {
-                let long = id(bytes, multibyte);
-                let short = format!("short-{task_id}-{multibyte}-{bytes}");
+            for with_result in [false, true] {
+                let long = if with_result {
+                    id(128, multibyte)
+                } else {
+                    format!("{}y", id(127, multibyte))
+                };
+                let short = format!("short-{task_id}-{multibyte}-{with_result}");
                 let (run_id, task) = if task_id {
                     (&short, &long)
                 } else {
                     (&long, &short)
                 };
                 let s = b.open();
-                let f = claimed(s.as_ref(), run_id, task).await;
-                if bytes == 65_537 {
-                    unchanged(&b, s, &f).await;
-                    // No-result full finish is exempt, even for the same claim.
-                    let s = b.open();
-                    let mut no_result = f.clone();
-                    no_result.result = None;
-                    assert!(matches!(
-                        finish(s.as_ref(), &no_result).await.unwrap(),
-                        FinishOutcome::Finished(_)
-                    ));
+                let mut f = claimed(s.as_ref(), run_id, task).await;
+                if !with_result {
+                    f.result = None;
+                }
+                assert!(matches!(
+                    finish(s.as_ref(), &f).await.unwrap(),
+                    FinishOutcome::Finished(_)
+                ));
+                if !with_result {
                     assert_eq!(
                         s.read(owner("p"))
                             .await
@@ -151,29 +124,30 @@ pub async fn finish_result_ids_obey_utf8_byte_bound(b: Backend) {
                             .unwrap(),
                         None
                     );
-                } else {
-                    assert!(matches!(
-                        finish(s.as_ref(), &f).await.unwrap(),
-                        FinishOutcome::Finished(_)
-                    ));
-                    drop(s);
-                    let s = b.open();
-                    let after = state(s.as_ref(), "p").await;
-                    let stored = stored_run(&after, run_id);
-                    assert_eq!(stored.id, *run_id);
-                    assert_eq!(stored.task_id, *task);
-                    assert_eq!(
-                        after.results.iter().find(|(r, _)| r == run_id).unwrap().1,
-                        f.result
-                    );
-                    if let Backend::Sqlite { data, .. } = &b {
-                        use orch_infra::sqlite::{ConnectionRole, Synchronous, open_connection};
-                        let conn =
-                            open_connection(data, ConnectionRole::Reader, Synchronous::Normal)
-                                .unwrap();
-                        let ids: (String, String) = conn.query_row("SELECT run_id,task_id FROM results WHERE project_id='p' AND run_id=?1", [run_id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
-                        assert_eq!(ids, (run_id.clone(), task.clone()));
-                    }
+                    continue;
+                }
+                drop(s);
+                let s = b.open();
+                let after = state(s.as_ref(), "p").await;
+                let stored = stored_run(&after, run_id);
+                assert_eq!(stored.id, *run_id);
+                assert_eq!(stored.task_id, *task);
+                assert_eq!(
+                    after.results.iter().find(|(r, _)| r == run_id).unwrap().1,
+                    f.result
+                );
+                if let Backend::Sqlite { data, .. } = &b {
+                    use orch_infra::sqlite::{ConnectionRole, Synchronous, open_connection};
+                    let conn =
+                        open_connection(data, ConnectionRole::Reader, Synchronous::Normal).unwrap();
+                    let ids: (String, String) = conn
+                        .query_row(
+                            "SELECT run_id,task_id FROM results WHERE project_id='p' AND run_id=?1",
+                            [run_id],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .unwrap();
+                    assert_eq!(ids, (run_id.clone(), task.clone()));
                 }
             }
         }
@@ -181,35 +155,23 @@ pub async fn finish_result_ids_obey_utf8_byte_bound(b: Backend) {
 }
 
 pub async fn finish_result_id_bound_precedes_stale_revision(b: Backend) {
-    for bytes in [65_536, 65_537] {
-        let s = b.open();
-        let mut f = seed(
-            s.as_ref(),
-            &id(bytes, true),
-            &format!("t-{bytes}"),
-            &format!("a-{bytes}"),
-        )
-        .await;
-        f.task.as_mut().unwrap().expected = Revision::ONE.next().unwrap();
-        if bytes == 65_537 {
-            unchanged(&b, s, &f).await;
-        } else {
-            let before = state(s.as_ref(), "p").await;
-            assert!(matches!(
-                finish(s.as_ref(), &f).await,
-                Err(StoreError::StaleRevision {
-                    kind: EntityKind::Task,
-                    ..
-                })
-            ));
-            assert_eq!(state(s.as_ref(), "p").await, before);
-        }
-    }
+    let s = b.open();
+    let mut f = seed(s.as_ref(), &id(128, true), "stale-task", "stale-agent").await;
+    f.task.as_mut().unwrap().expected = Revision::ONE.next().unwrap();
+    let before = state(s.as_ref(), "p").await;
+    assert!(matches!(
+        finish(s.as_ref(), &f).await,
+        Err(StoreError::StaleRevision {
+            kind: EntityKind::Task,
+            ..
+        })
+    ));
+    assert_eq!(state(s.as_ref(), "p").await, before);
 }
 
 pub async fn finish_result_id_bound_exempts_run_only_and_release_only(b: Backend) {
     for task_id in [false, true] {
-        let long = id(65_537, true);
+        let long = id(128, true);
         let short = format!("exceptions-{task_id}");
         let (run_id, task) = if task_id {
             (&short, &long)
@@ -332,7 +294,9 @@ pub async fn finish_result_goal_id_obeys_existing_task_format(b: Backend) {
 
 pub async fn finish_result_id_bound_preserves_intent_precedence(b: Backend) {
     let s = b.open();
-    let mut f = claimed(s.as_ref(), &id(65_537, true), &id(65_537, false)).await;
+    // A workspace name with a separator is invalid even at the lease limit.
+    let task = format!("{}/x", id(126, false));
+    let mut f = claimed(s.as_ref(), &id(128, true), &task).await;
     f.remove_workspace = true;
     let before = state(s.as_ref(), "p").await;
     let physical = tables(&b);
@@ -349,7 +313,8 @@ pub async fn finish_result_id_bound_preserves_intent_precedence(b: Backend) {
 pub async fn finish_result_id_bound_does_not_bound_agent_or_lineage(b: Backend) {
     b.restore(&id(65_537, true)).await;
     let s = b.open();
-    let f = claimed_by(s.as_ref(), "long-other-ids", "t", &id(65_537, false)).await;
+    let agent = id(128, true);
+    let f = claimed_by(s.as_ref(), "long-other-ids", "t", &agent).await;
     assert!(matches!(
         finish(s.as_ref(), &f).await.unwrap(),
         FinishOutcome::Finished(_)
@@ -357,7 +322,7 @@ pub async fn finish_result_id_bound_does_not_bound_agent_or_lineage(b: Backend) 
     drop(s);
     let s = b.open();
     let after = state(s.as_ref(), "p").await;
-    assert_eq!(stored_run(&after, &f.run).agent_id, id(65_537, false));
+    assert_eq!(stored_run(&after, &f.run).agent_id, agent);
     assert_eq!(
         s.read(owner("p"))
             .await

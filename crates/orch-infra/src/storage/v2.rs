@@ -695,6 +695,9 @@ impl LeaseRead for Session {
     async fn read_leases(&self) -> Result<Vec<Lease>> {
         Ok(self.project.leases.all())
     }
+    async fn read_lease_page(&self, after: Option<&str>, limit: usize) -> Result<Vec<Lease>> {
+        self.project.leases.page(after, limit)
+    }
 }
 
 impl LeaseWrite for Session {

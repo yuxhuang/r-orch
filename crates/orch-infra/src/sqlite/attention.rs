@@ -29,6 +29,7 @@ fn subject_kind(facts: &AttentionFacts) -> &'static str {
             ..
         } => "project_workspaces",
         AttentionFacts::DispatchOffWithWork { .. } => "dispatch",
+        AttentionFacts::StrandedLease { .. } => "run",
     }
 }
 fn severity(facts: &AttentionFacts) -> &'static str {

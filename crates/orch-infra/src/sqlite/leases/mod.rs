@@ -151,6 +151,7 @@ pub(crate) fn claim_lease(
     new: &NewLease,
     now_ms: i64,
 ) -> Result<ClaimOutcome> {
+    new.validate_ids()?;
     if let Some(held) = get_lease(tx, caller, &new.task)? {
         return Ok(ClaimOutcome::Held(held));
     }
@@ -259,6 +260,7 @@ pub(crate) fn release_lease(
 mod tests;
 
 mod adapter;
+pub(crate) use adapter::list_lease_page;
 #[cfg(test)]
 mod contract_tests;
 #[cfg(test)]

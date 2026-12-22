@@ -1,10 +1,43 @@
-//! Internal typed forwarding only; not a Storage facade or daemon entry point.
+//! Internal typed forwarding and the bounded page read; not a Storage facade or
+//! daemon entry point.
 use super::*;
 use crate::sqlite::{Lane, ReadPool, WriteReceipt, WriterHandle};
 use orch_core::Clock;
 use orch_core::store::Lane as PortLane;
 use orch_core::store::Result as StoreResult;
+use orch_core::store::leases::MAX_LEASE_PAGE;
 use std::time::Instant;
+
+/// [`orch_core::store::leases::LeaseRead::read_lease_page`] on the caller's
+/// read transaction. A page ranges over the primary key from the cursor, so it
+/// does not walk the pages before it.
+pub(crate) fn list_lease_page(
+    tx: &Transaction<'_>,
+    caller: &Caller,
+    after: Option<&str>,
+    limit: usize,
+) -> Result<Vec<Lease>> {
+    if !(1..=MAX_LEASE_PAGE).contains(&limit) {
+        return Err(StoreError::Unrepresentable.into());
+    }
+    let limit = limit as i64; // at most MAX_LEASE_PAGE
+    // Two statements rather than `?3 IS NULL OR ...`, which would hide the
+    // range from the planner.
+    let range = if after.is_some() {
+        " AND task_id>?3"
+    } else {
+        ""
+    };
+    let mut query = tx.prepare(&format!(
+        "SELECT {COLUMNS} FROM leases WHERE project_id=?1{range} ORDER BY task_id LIMIT ?2"
+    ))?;
+    let rows = match after {
+        Some(after) => query.query(params![caller.project, limit, after])?,
+        None => query.query(params![caller.project, limit])?,
+    };
+    let page = rows.mapped(row).collect::<rusqlite::Result<_>>()?;
+    Ok(page)
+}
 
 /// The one place that names how a port lane (`orch_core::store::Lane`, what a
 /// storage caller asks for) becomes a writer lane (`sqlite::Lane`, what the

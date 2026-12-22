@@ -522,6 +522,106 @@ pub async fn numeric_pages_and_bounded_expiry_cross_nine_ten_eleven(f: Fixture) 
     .unwrap();
 }
 
+const LINEAGE: &str = "0123456789abcdef0123456789abcdef";
+
+fn stranded(run: &str, epoch: u64) -> AttentionFacts {
+    AttentionFacts::StrandedLease {
+        run: run.into(),
+        task: "tsk_1".into(),
+        lineage: LINEAGE.into(),
+        epoch,
+        task_in_progress: true,
+        agent_busy: false,
+    }
+}
+
+async fn open_items(s: &dyn Storage, project: &str) -> Vec<Attention> {
+    s.read(caller(project))
+        .await
+        .unwrap()
+        .read_attention_page(AttentionFilter::Open, None, 1000)
+        .await
+        .unwrap()
+        .items
+}
+
+pub async fn stranded_lease_ack_consumes_and_nothing_resolves_or_expires_it(f: Fixture) {
+    let s = f.storage.clone();
+    let row = open(s.as_ref(), "p1", stranded("run_1", 7), 20).await;
+    let unread = open(s.as_ref(), "p1", stranded("run_2", 7), 20).await;
+    assert_eq!(row.acknowledgement, None);
+    assert_eq!(get(s.as_ref(), "p1", row.id).await, Some(row.clone()));
+    let copy = row.clone();
+    let ack = s
+        .transaction(caller("p1"), Lane::Maintenance, move |u| {
+            let ack = u.ack_attention(copy.id, copy.revision, 30)?;
+            for reason in [
+                ResolutionReason::DiskSpaceRecovered,
+                ResolutionReason::DispatchEnabled,
+                ResolutionReason::NoDispatchableWork,
+            ] {
+                assert!(
+                    u.resolve_attention(ack.id, ack.revision, reason, 40)
+                        .is_err()
+                );
+            }
+            assert_eq!(u.expire_attention(i64::MAX, 1000)?, 0);
+            Ok(ack)
+        })
+        .await
+        .unwrap();
+    assert_eq!(ack.revision.get(), 2);
+    assert_eq!(ack.acknowledgement.as_ref().unwrap().identity, "owner_1");
+    assert_eq!(ack.resolution, None);
+    assert_eq!(ack.facts, row.facts);
+    f.restore.restore_to_lineage("restored").await;
+    assert_eq!(open_items(s.as_ref(), "p1").await, vec![ack, unread]);
+}
+
+pub async fn stranded_lease_dedupe_keeps_the_first_attribution(f: Fixture) {
+    let s = f.storage;
+    let first = open(s.as_ref(), "p1", stranded("run_1", 7), 20).await;
+    for epoch in [7, 8] {
+        assert_eq!(
+            open(s.as_ref(), "p1", stranded("run_1", epoch), 30).await,
+            first
+        );
+    }
+    let copy = first.clone();
+    let ack = s
+        .transaction(caller("p1"), Lane::Maintenance, move |u| {
+            u.ack_attention(copy.id, copy.revision, 40)
+        })
+        .await
+        .unwrap();
+    assert_eq!(open(s.as_ref(), "p1", stranded("run_1", 8), 50).await, ack);
+    let other = open(s.as_ref(), "p1", stranded("run_2", 7), 60).await;
+    assert_ne!(other.id, ack.id);
+    assert_eq!(open_items(s.as_ref(), "p1").await, vec![ack.clone(), other]);
+    assert_eq!(get(s.as_ref(), "p2", ack.id).await, None);
+    s.transaction(caller(""), Lane::Maintenance, |u| {
+        assert!(u.open_attention(&stranded("run_1", 7), 60).is_err());
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+pub async fn stranded_lease_facts_at_maximum_lengths_round_trip(f: Fixture) {
+    let s = f.storage;
+    let facts = AttentionFacts::StrandedLease {
+        run: "r".repeat(128),
+        task: "t".repeat(128),
+        lineage: "f".repeat(32),
+        epoch: i64::MAX as u64,
+        task_in_progress: false,
+        agent_busy: true,
+    };
+    let row = open(s.as_ref(), "p1", facts.clone(), 20).await;
+    assert_eq!(row.facts, facts);
+    assert_eq!(get(s.as_ref(), "p1", row.id).await, Some(row));
+}
+
 macro_rules! attention_suite {
     ($module:ident, $factory:path) => {
         mod $module {
@@ -547,6 +647,9 @@ macro_rules! attention_suite {
             case!(concurrent_opens_leave_one_item);
             case!(resolution_and_expiry_roll_back_with_other_writes);
             case!(disk_subjects_are_distinct_and_invalid_ack_ids_change_nothing);
+            case!(stranded_lease_ack_consumes_and_nothing_resolves_or_expires_it);
+            case!(stranded_lease_dedupe_keeps_the_first_attribution);
+            case!(stranded_lease_facts_at_maximum_lengths_round_trip);
         }
     };
 }

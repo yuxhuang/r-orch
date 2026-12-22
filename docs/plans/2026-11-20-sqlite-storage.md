@@ -124,6 +124,14 @@ entry with exact caller, snapshot bounds, admission order, callback counts, writ
 commit/readback and persisted due and attention state. Run the paired protected and ordinary
 controls with independent work. Observing progress does not establish claim or launch authority.
 
+**Inactive slice 6 storage evidence (Linux, `edd4f70f2762a7e4733035eb1e793f7119cff1df`).**
+Each of four environment and umask combinations (ambient and scrubbed, each at 022
+and 077) passed 33 attention unit tests and 51 storage conformance tests, including
+8 new unit and 9 new conformance cases per combination. The checks cover the
+416-byte maximum facts witness against the 512-byte cap, unchanged deduped facts,
+and the acknowledged warning remaining open. File and SQLite reopen checks preserve
+the row. Integrated rollback and the after-commit process cut remain TV-13 and TV-14.
+
 | Expiry proof | Pending requirement |
 |---|---|
 | PO-1 | One snapshot, page union equals `read_leases`, including empty and 4,095/4,096/4,097 boundary cases. Observe the 17th read at exactly 4,096. No expiry writes and unchanged D on overflow, expired snapshot or failure; discard partial capture. Check R25 and total resources. |
@@ -133,7 +141,7 @@ controls with independent work. Observing progress does not establish claim or l
 | PO-5 | Observe finish registration before serial, no deadlock, admission only after the cold checked recovery view, and exclusion through publication, genuine typed rollback, synced-but-unattempted and repeated recovery. First due tick precedes the first claim attempt. Check actual D3 recovery branching and preserve E386 ordinary and due claim fencing while independent Q progresses past a known P. Zero protected loss or recreation, acknowledgement, cleanup, release, clearance or launch. |
 | PO-6 | Test cutoff minus one, equality and plus one, backward UTC during writer wait and forward jump, current fence replacement, in-place renewal and failed or undecided renewal. Record trusted process/start identity, supervision and actual writer binding. Isolated authorized Linux suspend/resume is a separate R42 witness of continuous supervision and renewal before expiry; injected clocks prove order only. |
 | PO-7 | Row 9 historical token refuses and exact current residue releases. Prove owned and affirmatively unowned outcomes and successor protection. Compare live, future, renewable, absent, uncertain, damaged and both no-lease controls field for field. Record Task revisions, unchanged attempts, results, usage, totals, intents and counters. Ordinary positive controls must write only their authorized effects. |
-| PO-8 | At release/finding commit cuts observe both or neither. Restart and read the finding without a lease, before and after acknowledgement. Keep it open through expiry; verify dedupe and 512-byte facts at max ID bounds. |
+| PO-8 | At release/finding commit cuts observe both or neither. Restart and read the finding without a lease, before and after acknowledgement. Keep it open through expiry. Before linking, compare the returned finding's project, kind, Run, Task, lineage, epoch and flags. Cover identical and mismatched dedupe, including a previously acknowledged row. The storage witness is 416 bytes at the maximum field sizes, within the 512-byte cap. |
 | PO-9 | Previous binary refuses migrated DB, empty migration, backup keeps job evidence, R114 export excludes it with portable round-trip, import and foreign-lineage restore are due at once. Conformance compares page order and attention on SQLite and file; expiry evidence stays SQLite-only and file fails closed. Fakes supply no ambiguity or restart credit. Prove each rollback boundary below. |
 | PO-10 | R26 queued claim or lease work first, R27 bounded slices and writer work. Record affected row counts and elapsed time per unit, yields and independent job progress. |
 
@@ -151,8 +159,8 @@ controls with independent work. Observing progress does not establish claim or l
 | TV-10 | In-place renewal after nomination and before decision preserves the lease using the current deadline. |
 | TV-11 | Replacement at the same task with a new epoch makes the nominated identity a no-op. |
 | TV-12 | Volatile custody defers the member. Witness serialized ordering. |
-| TV-13 | Attention opening refuses after staged release. Lease, any effects and evidence all roll back. |
-| TV-14 | Exit after release and finding commit before acknowledgement. Fresh reader sees the finding by ID without the lease. |
+| TV-13 | Attention opening refuses or returns mismatched facts after staged release. The lease and effects are preserved and evidence and D stay unchanged. |
+| TV-14 | Exit after release, effects, finding and evidence commit. On fresh SQLite reopen, the lease is absent and the finding is readable by ID and remains open after acknowledgement. |
 | TV-15 | Previous binary opening migrated data refuses as `NewerSchema`. |
 | TV-16 | Restore with foreign step row and stale due. History remains and the job is due at once after recovery. |
 | First pass | Empty roster completes with checked writer UTC + 10,000. Restart mid-first-pass keeps D absent and rebuilds. An absent/foreign predecessor is matched only to the exact first submission's ordered noncommit. Include overflow and damaged row refusal. |
@@ -163,6 +171,17 @@ its table and attention inert and show the disposable development re-import path
 record previous-binary refusal, no down-migration, and the supported rollback via pre-upgrade
 backup or untouched 1.0 state with its binary, including loss of later changes. Keep restore
 into a new lineage with historic job evidence and attention distinct from binary rollback.
+
+**E436 claim and paging qualification.** On SQLite, the file reference and the test-support
+fake, vary each of the task, run and agent IDs independently. Show a grant at 128 bytes and a
+refusal at 129 before any write. Use multibyte IDs to distinguish byte length from character
+count. Check that the error names the ID kind and limit, and that rows, counters and other
+claim state are identical after refusal. Cover claimed Run allocation and record any
+long-ID fixture changes. Keep the finish rules for legacy rows separate from new claims.
+Compare the fake's committed pages with the other stores and exercise the refusing
+`LeaseRead` default separately. Verify that capture drops the snapshot handle before
+handing off to expiry writes. Retain PO-1's resource and R25 checks, with retained bytes
+reported separately from transient costs and legacy rows.
 
 ### Integrated #900 gate
 
