@@ -13,7 +13,7 @@ use futures::stream::BoxStream;
 use orch_core::adapter::{AdapterError, AdapterTestResult, AgentEvent, AgentEventKind};
 use orch_core::error::Result;
 use orch_core::storage::TaskStore;
-use orch_core::usage::{RunUsage, RunUsageObserver};
+use orch_core::usage::{RunUsage, RunUsageObserver, UsageFeed};
 use orch_domain::{
     AdapterErrorKind, AgentLastError, AgentStatus, OrchestratorEvent, OrchestratorState, RunStatus,
     RunningEntry, Task, TaskProof, TaskStatus, TokenUsage, TokenUsageOpts, classify_adapter_error,
@@ -100,11 +100,15 @@ pub(super) struct Collected {
 pub(super) struct UsageSeed {
     pub(super) adapter: &'static str,
     pub(super) requested_model: Option<String>,
+    /// The feed the adapter was launched with. What it read from records it
+    /// does not emit is applied here, in stream order (ADR 0033).
+    pub(super) feed: UsageFeed,
 }
 
 struct ObservedUsage {
     adapter: &'static str,
     usage: RunUsage,
+    feed: UsageFeed,
 }
 
 impl Collected {
@@ -177,9 +181,18 @@ impl Orchestrator {
     /// the last event and before any success or failure handling, so a run
     /// that ended in error, cancellation or shutdown reports what it had.
     fn publish_usage(&self, run_id: &str, observed: Option<ObservedUsage>) {
-        let Some(ObservedUsage { adapter, mut usage }) = observed else {
+        let Some(ObservedUsage {
+            adapter,
+            mut usage,
+            feed,
+        }) = observed
+        else {
             return;
         };
+        // The one final drain on every exit: records the adapter parsed and
+        // dropped since the last event, including those before an event that
+        // shutdown discarded. Nothing is parsed ahead of the item in hand.
+        feed.drain_into(&mut usage);
         let probe = self
             .inner
             .adapter_probes
@@ -240,6 +253,7 @@ impl Orchestrator {
             usage: seed.map(|seed| ObservedUsage {
                 adapter: seed.adapter,
                 usage: RunUsage::new(seed.requested_model.as_deref(), None),
+                feed: seed.feed,
             }),
             ..Collected::default()
         };
@@ -395,8 +409,12 @@ impl Orchestrator {
                         );
                     }
                     // Before anything below reduces the event, and independent of
-                    // `event.tokens`, which cannot tell unknown from zero.
+                    // `event.tokens`, which cannot tell unknown from zero. What the
+                    // adapter dropped before this event comes first, in stream
+                    // order: the adapter has not parsed past this event, because
+                    // its stream is polled again only after this returns.
                     if let Some(observed) = collected.usage.as_mut() {
+                        observed.feed.drain_into(&mut observed.usage);
                         observed.usage.observe_event(observed.adapter, &event);
                     }
                     match event.kind {

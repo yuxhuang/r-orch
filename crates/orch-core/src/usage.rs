@@ -11,6 +11,7 @@
 
 use crate::adapter::{AdapterTestResult, AgentEvent, AgentEventKind};
 use serde_json::Value;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Values for the seven nullable usage columns of a run, independent of outcome.
 /// Counts fit SQLite's signed INTEGER without rounding or saturation.
@@ -221,6 +222,82 @@ impl RunUsage {
                 self.tokens_cache_write = Some(write);
             }
         }
+    }
+}
+
+/// Usage an adapter read from records it does not turn into events
+/// (TRAITS-FROZEN Amendment 6, ADR 0033). The engine makes one per observed
+/// local run and binds it to the adapter's kind, so an adapter cannot label its
+/// records as another's. Clones share one pending delta, which holds only the
+/// latest valid value of each counter and of the model: memory is constant for
+/// the run, and nothing raw or textual is kept.
+///
+/// This is not an event. It is never persisted, published, forwarded,
+/// timestamped or counted as activity, and draining it grants no authority.
+#[derive(Clone)]
+pub struct UsageFeed {
+    kind: &'static str,
+    pending: Arc<Mutex<RunUsage>>,
+}
+
+impl std::fmt::Debug for UsageFeed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UsageFeed")
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
+}
+
+impl UsageFeed {
+    pub fn new(kind: &'static str) -> Self {
+        Self {
+            kind,
+            pending: Arc::default(),
+        }
+    }
+
+    /// Adapter side: fold a decoded record the adapter did not turn into an
+    /// event, with the same validation as [`RunUsage::observe_output`]. Pass the
+    /// original top-level record, never a nested item or an emitted event's
+    /// `raw`. Later valid values replace earlier ones; a zero is a value.
+    pub fn observe_dropped(&self, record: &Value) {
+        self.lock().observe_output(self.kind, record);
+    }
+
+    /// Collector side: apply each field the delta supplies to `usage`, then
+    /// clear the delta. Fields it does not supply, and the CLI version, are left
+    /// as they are.
+    pub fn drain_into(&self, usage: &mut RunUsage) {
+        let delta = std::mem::take(&mut *self.lock());
+        let RunUsage {
+            tokens_input,
+            tokens_output,
+            tokens_reasoning,
+            tokens_cache_read,
+            tokens_cache_write,
+            model,
+            adapter_version: _,
+        } = delta;
+        for (destination, supplied) in [
+            (&mut usage.tokens_input, tokens_input),
+            (&mut usage.tokens_output, tokens_output),
+            (&mut usage.tokens_reasoning, tokens_reasoning),
+            (&mut usage.tokens_cache_read, tokens_cache_read),
+            (&mut usage.tokens_cache_write, tokens_cache_write),
+        ] {
+            if supplied.is_some() {
+                *destination = supplied;
+            }
+        }
+        if model.is_some() {
+            usage.model = model;
+        }
+    }
+
+    /// A panic while holding the lock cannot leave a half-applied fold: each
+    /// field is a whole replacement, so a poisoned delta is still usable.
+    fn lock(&self) -> MutexGuard<'_, RunUsage> {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -1455,5 +1532,259 @@ mod tests {
                 ),
             ],
         );
+    }
+    // ── UsageFeed (Amendment 6, ADR 0033) ─────────────────────────────────
+
+    fn start(usage: Value) -> Value {
+        json!({"type": "turn.started", "usage": usage})
+    }
+
+    fn drained(feed: &UsageFeed, into: RunUsage) -> RunUsage {
+        let mut usage = into;
+        feed.drain_into(&mut usage);
+        usage
+    }
+
+    #[test]
+    fn a_feed_folds_dropped_records_like_the_raw_entry_point_and_clears_when_drained() {
+        let feed = UsageFeed::new("codex");
+        feed.observe_dropped(&start(json!({"input_tokens": 8, "output_tokens": 4})));
+        feed.observe_dropped(&json!({"type": "thread.started", "model": "synthetic-model"}));
+        let usage = drained(&feed, RunUsage::default());
+        assert_eq!(counters(&usage), [Some(8), Some(4), None, None, None]);
+        assert_eq!(usage.model.as_deref(), Some("synthetic-model"));
+        // Drained: a second drain changes nothing.
+        let mut again = RunUsage::default();
+        feed.drain_into(&mut again);
+        assert_eq!(again, RunUsage::default());
+    }
+
+    #[test]
+    fn many_dropped_records_coalesce_into_one_pending_delta_where_the_last_valid_value_wins() {
+        // TV-12.
+        let feed = UsageFeed::new("codex");
+        for index in 0..10_000 {
+            feed.observe_dropped(&json!({
+                "type": "turn.started",
+                "model": format!("synthetic-model-{index}"),
+            }));
+        }
+        let usage = drained(
+            &feed,
+            RunUsage {
+                tokens_input: Some(3),
+                tokens_output: Some(1),
+                adapter_version: Some("cli 1".into()),
+                ..RunUsage::default()
+            },
+        );
+        assert_eq!(usage.model.as_deref(), Some("synthetic-model-9999"));
+        assert_eq!(counters(&usage), [Some(3), Some(1), None, None, None]);
+        assert_eq!(usage.adapter_version.as_deref(), Some("cli 1"));
+    }
+
+    #[test]
+    fn a_drain_keeps_every_field_the_delta_did_not_supply() {
+        // M-f: a model-only delta must not clear counters or the version, and a
+        // counter-only delta must not clear the model.
+        let known = RunUsage {
+            tokens_input: Some(1),
+            tokens_output: Some(2),
+            tokens_reasoning: Some(3),
+            tokens_cache_read: Some(4),
+            tokens_cache_write: Some(5),
+            model: Some("requested/model".into()),
+            adapter_version: Some("cli 9".into()),
+        };
+        let feed = UsageFeed::new("codex");
+        feed.observe_dropped(&json!({"type": "turn.started", "model": "start/model"}));
+        let usage = drained(&feed, known.clone());
+        assert_eq!(usage.model.as_deref(), Some("start/model"));
+        assert_eq!(
+            RunUsage {
+                model: known.model.clone(),
+                ..usage
+            },
+            known
+        );
+
+        feed.observe_dropped(&start(json!({"output_tokens": 0})));
+        let usage = drained(&feed, known.clone());
+        assert_eq!(usage.tokens_output, Some(0), "an explicit zero replaces");
+        assert_eq!(
+            RunUsage {
+                tokens_output: known.tokens_output,
+                ..usage
+            },
+            known
+        );
+    }
+
+    #[test]
+    fn a_drain_never_supplies_the_cli_version() {
+        let feed = UsageFeed::new("codex");
+        feed.observe_dropped(
+            &json!({"type": "turn.started", "adapter_version": "x", "version": "x"}),
+        );
+        feed.observe_dropped(&start(json!({"input_tokens": 1})));
+        assert_eq!(drained(&feed, RunUsage::default()).adapter_version, None);
+    }
+
+    #[test]
+    fn invalid_unsupported_and_nested_dropped_records_change_nothing() {
+        let long = "m".repeat(64 * 1024 + 1);
+        let feed = UsageFeed::new("codex");
+        for record in [
+            json!({"type": "turn.started"}),
+            json!({"type": "turn.started", "usage": {"input_tokens": "x"}}),
+            json!({"type": "turn.started", "usage": {"input_tokens": -1}}),
+            json!({"type": "turn.started", "usage": [8]}),
+            json!({"type": "turn.started", "item": {"usage": {"input_tokens": 8}}}),
+            json!({"type": "item.started", "usage": {"input_tokens": 8}, "model": "m"}),
+            json!({"type": "item.completed", "item": {"type": "error", "usage": {"input_tokens": 9}}}),
+            json!({"type": "turn.started", "model": ""}),
+            json!({"type": "turn.started", "model": "   "}),
+            json!({"type": "turn.started", "model": "a\u{7}b"}),
+            json!({"type": "turn.started", "model": "a\nb"}),
+            json!({"type": "turn.started", "model": long}),
+            json!({"type": "turn.started", "model": 7}),
+            json!("a bare string"),
+            Value::Null,
+            json!([1, 2]),
+        ] {
+            feed.observe_dropped(&record);
+        }
+        assert_eq!(drained(&feed, RunUsage::default()), RunUsage::default());
+    }
+
+    #[test]
+    fn an_invalid_record_never_replaces_a_known_value() {
+        let feed = UsageFeed::new("codex");
+        feed.observe_dropped(&json!({"type": "turn.started", "model": "good/model",
+            "usage": {"input_tokens": 8}}));
+        feed.observe_dropped(&json!({"type": "turn.started", "model": "bad\u{1}model",
+            "usage": {"input_tokens": 1.5}}));
+        let usage = drained(&feed, RunUsage::default());
+        assert_eq!(usage.model.as_deref(), Some("good/model"));
+        assert_eq!(usage.tokens_input, Some(8));
+    }
+
+    #[test]
+    fn the_metadata_limit_is_65536_utf8_bytes_and_keeps_the_bytes_it_accepts() {
+        let at_limit = "m".repeat(64 * 1024);
+        let over = "m".repeat(64 * 1024 + 1);
+        // Two-byte characters: 32,768 of them are exactly the limit, and 65,536
+        // characters (131,072 bytes) are far over it.
+        let multibyte_at_limit = "é".repeat(32 * 1024);
+        let multibyte_over = format!("{multibyte_at_limit}x");
+        let few_characters_many_bytes = "é".repeat(64 * 1024);
+        for (model, kept) in [
+            (&at_limit, true),
+            (&over, false),
+            (&multibyte_at_limit, true),
+            (&multibyte_over, false),
+            (&few_characters_many_bytes, false),
+        ] {
+            let feed = UsageFeed::new("codex");
+            feed.observe_dropped(&json!({"type": "thread.started", "model": model}));
+            let usage = drained(&feed, RunUsage::default());
+            assert_eq!(
+                usage.model.as_deref(),
+                kept.then_some(model.as_str()),
+                "{} bytes",
+                model.len()
+            );
+        }
+        // An accepted model keeps its bytes: no trimming of its edges.
+        let feed = UsageFeed::new("codex");
+        feed.observe_dropped(&json!({"type": "thread.started", "model": " spaced/model "}));
+        assert_eq!(
+            drained(&feed, RunUsage::default()).model.as_deref(),
+            Some(" spaced/model ")
+        );
+    }
+
+    #[test]
+    fn a_rejected_oversize_model_leaves_the_pending_model_as_it_was() {
+        let feed = UsageFeed::new("codex");
+        feed.observe_dropped(&json!({"type": "thread.started", "model": "first/model"}));
+        feed.observe_dropped(&json!({"type": "turn.started", "model": "m".repeat(64 * 1024 + 1)}));
+        assert_eq!(
+            drained(&feed, RunUsage::default()).model.as_deref(),
+            Some("first/model")
+        );
+    }
+
+    #[test]
+    fn the_feed_reads_records_as_the_kind_it_was_bound_to() {
+        // Another adapter's carrier shape is not a Codex start, and a Codex
+        // start is nothing to another kind.
+        let codex_start = start(json!({"input_tokens": 8}));
+        let claude_result = json!({"type": "result", "usage": {"input_tokens": 7}});
+        let codex = UsageFeed::new("codex");
+        codex.observe_dropped(&claude_result);
+        assert_eq!(drained(&codex, RunUsage::default()), RunUsage::default());
+        let claude = UsageFeed::new("claude");
+        claude.observe_dropped(&codex_start);
+        assert_eq!(drained(&claude, RunUsage::default()), RunUsage::default());
+        claude.observe_dropped(&claude_result);
+        assert_eq!(drained(&claude, RunUsage::default()).tokens_input, Some(7));
+    }
+
+    #[test]
+    fn clones_share_one_pending_delta_and_a_drain_clears_it_for_all() {
+        let feed = UsageFeed::new("codex");
+        let adapter_side = feed.clone();
+        adapter_side.observe_dropped(&start(json!({"input_tokens": 8})));
+        assert_eq!(drained(&feed, RunUsage::default()).tokens_input, Some(8));
+        assert_eq!(
+            drained(&adapter_side, RunUsage::default()),
+            RunUsage::default()
+        );
+    }
+
+    #[test]
+    fn a_feed_survives_a_panic_while_its_lock_was_held() {
+        let feed = UsageFeed::new("codex");
+        feed.observe_dropped(&start(json!({"input_tokens": 8})));
+        let poisoner = feed.clone();
+        let _ = std::thread::spawn(move || {
+            let _held = poisoner.pending.lock().unwrap();
+            panic!("synthetic panic while holding the feed lock");
+        })
+        .join();
+        assert!(feed.pending.is_poisoned());
+        feed.observe_dropped(&json!({"type": "turn.started", "model": "after/poison"}));
+        let usage = drained(&feed, RunUsage::default());
+        assert_eq!(usage.tokens_input, Some(8));
+        assert_eq!(usage.model.as_deref(), Some("after/poison"));
+    }
+
+    #[test]
+    fn the_feed_equals_the_raw_fold_of_the_same_records_at_every_prefix() {
+        // The per-field "last valid value wins" rule makes a fold of parts equal
+        // the fold of the whole, so draining at any point is exact.
+        let records = [
+            start(json!({"input_tokens": 3, "output_tokens": 1})),
+            json!({"type": "thread.started", "model": "a/model"}),
+            start(json!({"input_tokens": 8, "cached_input_tokens": 2})),
+            json!({"type": "turn.failed", "usage": {"output_tokens": 0}, "model": "b/model"}),
+            json!({"type": "error", "usage": {"input_tokens": "bad"}, "model": "bad\u{1}"}),
+        ];
+        for cut in 0..=records.len() {
+            let mut raw = RunUsage::default();
+            let feed = UsageFeed::new("codex");
+            let mut drained_in_parts = RunUsage::default();
+            for (index, record) in records[..cut].iter().enumerate() {
+                raw.observe_output("codex", record);
+                feed.observe_dropped(record);
+                // Drain after every second record, as events interleave.
+                if index % 2 == 1 {
+                    feed.drain_into(&mut drained_in_parts);
+                }
+            }
+            feed.drain_into(&mut drained_in_parts);
+            assert_eq!(drained_in_parts, raw, "prefix of {cut} records");
+        }
     }
 }

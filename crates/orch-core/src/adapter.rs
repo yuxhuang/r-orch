@@ -13,6 +13,8 @@ use orch_domain::{AdapterErrorKind, AgentConfig, DomainError, RunEventType, Toke
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
+use crate::usage::UsageFeed;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdapterTestResult {
     pub ok: bool,
@@ -294,6 +296,18 @@ pub trait Adapter: Send + Sync {
     /// stream is polled, so a fast-failing child is never missed. Spawning is itself non-blocking, so sync costs
     /// nothing.
     fn execute(&self, params: ExecuteParams) -> std::result::Result<ExecuteHandle, AdapterError>;
+
+    /// [`Self::execute`], also offering the usage an adapter reads from
+    /// records it does not turn into events (TRAITS-FROZEN Amendment 6). The
+    /// default leaves the feed empty and returns exactly what `execute` does.
+    fn execute_observing(
+        &self,
+        params: ExecuteParams,
+        usage: UsageFeed,
+    ) -> std::result::Result<ExecuteHandle, AdapterError> {
+        let _ = usage;
+        self.execute(params)
+    }
 
     async fn stop(&self, pid: u32) -> crate::error::Result<()>;
 }
