@@ -25,18 +25,20 @@
 //! is rolled back after the retry row's deletion is driven on SQLite only. The
 //! file arm proves the writer's refusal of an early tick instead.
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use orch_core::store::{
-    Caller, Entity, EntityKind, Filter, Lane, PageRequest, Principal, Record, Storage, StorageExt,
-    retries::Retry,
+    Caller, Entity, EntityKind, Filter, Lane, PageRequest, Principal, ReadSnapshot, Record,
+    Storage, StorageExt, StoreError, retries::Retry,
 };
 use orch_core::test_support::FixedClock;
 use orch_domain::{AgentStatus, RunStatus, TaskStatus, WorkspaceMode};
 use orch_infra::data_dir::{DataDir, Holder, LockKind};
 use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::time::Instant;
 
 use crate::container::{
     EngineSeams,
@@ -61,6 +63,52 @@ const DELAY_MS: i64 = 60_000;
 /// are distinct and the first failure holds the earliest one.
 const STEP_MS: i64 = 1_000;
 const WAIT: Duration = Duration::from_secs(60);
+// Leave the fixture's 60 s wait budget intact. Each SQLite request already
+// has a 200 ms admission bound. This deadline also covers the retry pauses.
+const SNAPSHOT_BUDGET: Duration = Duration::from_secs(1);
+const SNAPSHOT_PAUSE: Duration = Duration::from_millis(20);
+
+async fn open_snapshot<T, F: Future<Output = Result<T, StoreError>>>(
+    deadline: Instant,
+    mut read: impl FnMut() -> F,
+) -> Result<T, String> {
+    let mut attempts = 0;
+    while Instant::now() < deadline {
+        attempts += 1;
+        let opened = tokio::select! {
+            biased;
+            () = tokio::time::sleep_until(deadline) => break,
+            result = read() => result,
+        };
+        if Instant::now() >= deadline {
+            break;
+        }
+        match opened {
+            Ok(view) => {
+                if attempts > 1 {
+                    eprintln!("R40 snapshot opened after {attempts} attempts");
+                }
+                return Ok(view);
+            }
+            // The SQLite port maps both a full and a disconnected queue to
+            // this exact error. A persistently disconnected reader expires.
+            Err(StoreError::Backend(orch_core::Error::Domain(
+                orch_domain::DomainError::Other(reason),
+            ))) if reason == "overloaded" => {
+                tokio::time::sleep_until((Instant::now() + SNAPSHOT_PAUSE).min(deadline)).await;
+            }
+            Err(error) => {
+                return Err(format!(
+                    "R40 snapshot open failed after {attempts} attempt(s): {error:?}"
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "R40 snapshot open deadline expired after {attempts} attempt(s)"
+    ))
+}
+
 const AGENT: &str = "r40-agent";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -414,8 +462,16 @@ impl Owner {
             .unwrap();
     }
 
+    async fn snapshot(&self) -> Box<dyn ReadSnapshot> {
+        open_snapshot(Instant::now() + SNAPSHOT_BUDGET, || {
+            self.storage.read(caller())
+        })
+        .await
+        .unwrap_or_else(|error| panic!("{error}"))
+    }
+
     async fn retries(&self) -> Vec<Retry> {
-        let view = self.storage.read(caller()).await.unwrap();
+        let view = self.snapshot().await;
         let mut rows = Vec::new();
         let mut after = None;
         loop {
@@ -429,7 +485,7 @@ impl Owner {
     }
 
     async fn world(&self) -> World {
-        let view = self.storage.read(caller()).await.unwrap();
+        let view = self.snapshot().await;
         let all = PageRequest {
             limit: 1000,
             ..Default::default()
@@ -469,7 +525,7 @@ impl Owner {
     }
 
     async fn task(&self, id: &str) -> orch_domain::Task {
-        let view = self.storage.read(caller()).await.unwrap();
+        let view = self.snapshot().await;
         match view
             .get(EntityKind::Task, id)
             .await
@@ -483,7 +539,7 @@ impl Owner {
     }
 
     async fn runs_of(&self, id: &str) -> Vec<orch_domain::Run> {
-        let view = self.storage.read(caller()).await.unwrap();
+        let view = self.snapshot().await;
         let page = view
             .list(
                 &Filter::Runs {
@@ -1025,4 +1081,93 @@ async fn the_second_failure_renews_the_retry_for_one_exact_due_third_attempt_on_
 async fn the_second_failure_renews_the_retry_for_one_exact_due_third_attempt_on_the_file_reference()
 {
     prove_retry_renewal(Backend::File).await;
+}
+
+mod snapshot_controls {
+    use super::*;
+    use std::future::ready;
+    use std::sync::mpsc;
+
+    fn refused(reason: &str) -> StoreError {
+        StoreError::Backend(orch_core::Error::Domain(orch_domain::DomainError::Other(
+            reason.into(),
+        )))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_transient_snapshot_refusal_opens_on_the_second_attempt() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        tx.try_send(()).unwrap();
+        let mut attempts = 0;
+        let opened = open_snapshot(Instant::now() + SNAPSHOT_BUDGET, || {
+            attempts += 1;
+            let sent = tx.try_send(());
+            rx.try_recv().unwrap();
+            ready(sent.map_err(|_| refused("overloaded")))
+        })
+        .await;
+        assert_eq!((opened, attempts), (Ok(()), 2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn full_and_disconnected_snapshot_queues_both_expire_at_the_deadline() {
+        for disconnected in [false, true] {
+            let (tx, rx) = mpsc::sync_channel(1);
+            tx.try_send(()).unwrap();
+            let _receiver = if disconnected {
+                drop(rx);
+                None
+            } else {
+                Some(rx)
+            };
+            let deadline = Instant::now() + SNAPSHOT_PAUSE * 3;
+            let error = open_snapshot(deadline, || {
+                let refusal = tx.try_send(()).unwrap_err();
+                assert_eq!(
+                    matches!(refusal, mpsc::TrySendError::Disconnected(())),
+                    disconnected
+                );
+                ready(Err::<(), _>(refused("overloaded")))
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(
+                (Instant::now(), error.as_str()),
+                (
+                    deadline,
+                    "R40 snapshot open deadline expired after 3 attempt(s)"
+                )
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_different_snapshot_error_returns_on_its_first_attempt() {
+        let error = open_snapshot(Instant::now() + SNAPSHOT_BUDGET, || {
+            ready(Err::<(), _>(refused("overloaded elsewhere")))
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            error.contains("failed after 1 attempt(s)") && error.contains("overloaded elsewhere"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_late_retry_wake_never_starts_another_snapshot_open() {
+        let deadline = Instant::now() + SNAPSHOT_PAUSE * 2;
+        let mut attempts = 0;
+        let mut opening = Box::pin(open_snapshot(deadline, || {
+            attempts += 1;
+            ready(Err::<(), _>(refused("overloaded")))
+        }));
+        assert!(futures::poll!(opening.as_mut()).is_pending());
+        tokio::time::advance(SNAPSHOT_PAUSE * 3).await;
+        assert_eq!(
+            opening.await.unwrap_err(),
+            "R40 snapshot open deadline expired after 1 attempt(s)"
+        );
+        assert_eq!(attempts, 1);
+    }
 }
