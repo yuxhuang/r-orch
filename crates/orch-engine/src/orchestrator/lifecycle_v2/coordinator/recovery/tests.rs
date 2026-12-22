@@ -1232,6 +1232,7 @@ async fn startup_preserves_a_closed_unleased_run_with_a_leftover_start_intent() 
         assert!(after.lease.is_none());
         assert!(after.pending.is_empty());
         assert_eq!(after.intent.done_at, Some(100));
+        assert_eq!(after.intent.payload, before.intent.payload);
         clock.set_ms(200);
         recovery.settle().await.unwrap();
         assert_eq!(readback(storage.as_ref()).await, after);
