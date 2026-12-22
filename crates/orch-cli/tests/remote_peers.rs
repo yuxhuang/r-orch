@@ -9,7 +9,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read, Seek, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
@@ -1495,6 +1495,55 @@ fn s02_remote_task_executes_on_worker_and_persists_proof_and_forwarded_events() 
     );
 }
 
+fn read_welcome_line(stream: &TcpStream, deadline: Instant) -> io::Result<Vec<u8>> {
+    let mut reader = BufReader::new(stream);
+    let mut line = Vec::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "welcome deadline elapsed after receiving {} bytes",
+                    line.len()
+                ),
+            ));
+        }
+        // Bound the entire frame, including a reply that arrives in pieces.
+        stream.set_read_timeout(Some(remaining))?;
+        let available = match reader.fill_buf() {
+            Ok([]) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!(
+                        "connection closed before welcome newline ({} bytes received)",
+                        line.len()
+                    ),
+                ));
+            }
+            Ok(available) => available,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        if let Some(newline) = available.iter().position(|&byte| byte == b'\n') {
+            line.extend_from_slice(&available[..=newline]);
+            return Ok(line);
+        }
+        line.extend_from_slice(available);
+        let consumed = available.len();
+        reader.consume(consumed);
+    }
+}
+
 #[test]
 fn s03_second_controller_is_busy_and_same_instance_can_take_over_and_restart() {
     let worker = Peer::new("worker-one");
@@ -1522,14 +1571,28 @@ fn s03_second_controller_is_busy_and_same_instance_can_take_over_and_restart() {
     controller.signal(Signal::SIGSTOP);
     let instance = text(controller.path(".orchestry/peer-id"));
     {
-        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
+        let link = ForegroundLink {
+            controller: &controller,
+            worker: &worker,
+            alias: "w1",
+        };
+        let began = Instant::now();
+        let deadline = began + WAIT;
+        let mut stream = TcpStream::connect_timeout(&addr, WAIT)
+            .unwrap_or_else(|error| link.fail("same-instance connect", began, &error.to_string()));
         stream
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
-        writeln!(stream, "{}", json!({"t":"hello", "proto":1, "instance_id":instance.trim(), "name":"controller", "os":"test", "agents":[]})).unwrap();
-        let mut line = String::new();
-        BufReader::new(&stream).read_line(&mut line).unwrap();
-        let welcome: Value = serde_json::from_str(&line).unwrap();
+            .set_write_timeout(Some(deadline.saturating_duration_since(Instant::now())))
+            .unwrap_or_else(|error| {
+                link.fail("same-instance send timeout", began, &error.to_string())
+            });
+        writeln!(stream, "{}", json!({"t":"hello", "proto":1, "instance_id":instance.trim(), "name":"controller", "os":"test", "agents":[]}))
+            .unwrap_or_else(|error| link.fail("same-instance hello", began, &error.to_string()));
+        let line = read_welcome_line(&stream, deadline).unwrap_or_else(|error| {
+            link.fail("same-instance welcome", began, &format!("{error:?}"))
+        });
+        let welcome: Value = serde_json::from_slice(&line).unwrap_or_else(|error| {
+            link.fail("same-instance welcome JSON", began, &error.to_string())
+        });
         assert_eq!(welcome["t"], "welcome", "same-instance takeover: {welcome}");
     }
     controller.signal(Signal::SIGCONT);
