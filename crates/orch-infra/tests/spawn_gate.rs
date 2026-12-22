@@ -113,6 +113,13 @@ const EXCEPTIONS: &[(&str, usize, &str)] = &[
          kill-on-drop bound cleanup",
     ),
     (
+        RECONCILIATION,
+        1,
+        "cfg(test) reconciliation::FixtureChild::spawn re-executes the current libtest binary \
+         with an exact selector, a cleared environment and a private root. The owner collects \
+         the direct child on success and kills and reaps it on timeout or unwind.",
+    ),
+    (
         "orch-engine/src/container.rs",
         1,
         "cfg(test) restart_authority::tests::FileFixture::document runs /usr/bin/sha256sum \
@@ -346,6 +353,8 @@ fn constructions(t: &[String], names: &BTreeSet<String>) -> Vec<usize> {
 }
 
 const CONTAINER: &str = "orch-engine/src/container.rs";
+const START: &str = "orch-engine/src/orchestrator/lifecycle_v2/start.rs";
+const RECONCILIATION: &str = "orch-engine/src/orchestrator/lifecycle_v2/start/tests.rs";
 
 // Index of the brace that closes the one opened at `open`.
 fn closing(t: &[String], open: usize) -> usize {
@@ -396,13 +405,76 @@ fn direct_bodies(
     bodies
 }
 
+// Match statements at brace depth zero so a declaration or call inside a
+// nested item does not stand in for the reviewed one.
+fn direct_statements(
+    t: &[String],
+    within: std::ops::Range<usize>,
+    statement: &str,
+) -> Vec<std::ops::Range<usize>> {
+    let statement = tokens(statement);
+    let mut sites = Vec::new();
+    let mut i = within.start;
+    while i < within.end {
+        if t[i..within.end].starts_with(&statement) {
+            sites.push(i..i + statement.len());
+        }
+        i = if t[i] == "{" {
+            closing(t, i) + 1
+        } else {
+            i + 1
+        };
+    }
+    sites
+}
+
+// start/tests.rs is a separate source file. Its test boundary is the
+// out-of-line declaration in start.rs, not the fixture's Linux cfg.
+fn reconciliation_fixture_scope(
+    t: &[String],
+    start: Option<&[String]>,
+) -> Vec<std::ops::Range<usize>> {
+    let Some(start) = start else {
+        return Vec::new();
+    };
+    if direct_statements(start, 0..start.len(), "#[cfg(test)] mod tests;").len() != 1 {
+        return Vec::new();
+    }
+
+    let [module] = &direct_bodies(t, 0..t.len(), &["mod", "reconciliation"])[..] else {
+        return Vec::new();
+    };
+    let [fixture] = &direct_bodies(t, module.clone(), &["impl", "FixtureChild"])[..] else {
+        return Vec::new();
+    };
+    let spawn = [
+        "fn", "spawn", "(", "name", ":", "&", "str", ",", "limit", ":", "Duration", ")", "-", ">",
+        "Self",
+    ];
+    let [body] = &direct_bodies(t, fixture.clone(), &spawn)[..] else {
+        return Vec::new();
+    };
+    direct_statements(
+        t,
+        body.clone(),
+        "Command::new(std::env::current_exe().unwrap());",
+    )
+}
+
 // The mixed-build file `container.rs` may hold one construction, and only inside
 // `restart_authority::tests::FileFixture::document`: a `#[cfg(test)]` module
 // whose attribute sits directly on its header, one `impl FileFixture` and that
 // one function. The count alone would accept the same single construction
 // moved to production code, so the site must lie inside this body. A construction
 // elsewhere in the file, or in the module once its cfg(test) is removed, lies outside.
-fn reviewed_fixture_scope(relative: &str, t: &[String]) -> Option<Vec<std::ops::Range<usize>>> {
+fn reviewed_fixture_scope(
+    relative: &str,
+    t: &[String],
+    start: Option<&[String]>,
+) -> Option<Vec<std::ops::Range<usize>>> {
+    if relative == RECONCILIATION {
+        return Some(reconciliation_fixture_scope(t, start));
+    }
     if relative != CONTAINER {
         return None;
     }
@@ -449,11 +521,14 @@ fn daemon_linked_process_constructions_are_gated_or_explicitly_excluded() {
     // Track aliases across files and re-exports, not just at a call site.
     let streams: Vec<_> = parsed.iter().map(|(_, t)| t.as_slice()).collect();
     let names = command_names(&streams);
+    let start = parsed
+        .iter()
+        .find_map(|(relative, tokens)| (relative == START).then_some(tokens.as_slice()));
     let mut excluded = BTreeMap::<String, usize>::new();
     let mut gated = BTreeMap::<String, usize>::new();
     for (relative, t) in &parsed {
         let ranges = gated_sections(t);
-        let fixture = reviewed_fixture_scope(relative, t);
+        let fixture = reviewed_fixture_scope(relative, t, start);
         for site in constructions(t, &names) {
             if ranges.iter().any(|r| r.contains(&site)) {
                 *gated.entry(relative.clone()).or_default() += 1;
@@ -539,7 +614,7 @@ fn container_source(tests_cfg: &str, document: &str, sibling: &str, outside: &st
 fn container_sites_in_scope(source: &str) -> Vec<bool> {
     let t = tokens(source);
     let names = command_names(&[&t]);
-    let scope = reviewed_fixture_scope(CONTAINER, &t).unwrap();
+    let scope = reviewed_fixture_scope(CONTAINER, &t, None).unwrap();
     constructions(&t, &names)
         .into_iter()
         .map(|site| scope.iter().any(|r| r.contains(&site)))
@@ -611,7 +686,7 @@ fn container_exception_is_bound_to_the_reviewed_fixture_function() {
         "a look-alike module nested inside a function is not the reviewed one"
     );
     assert_eq!(
-        reviewed_fixture_scope("orch-engine/src/lib.rs", &tokens("fn f() {}")),
+        reviewed_fixture_scope("orch-engine/src/lib.rs", &tokens("fn f() {}"), None),
         None,
         "no other file gains a location binding"
     );

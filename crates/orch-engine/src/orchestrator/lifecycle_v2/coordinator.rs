@@ -791,6 +791,8 @@ impl Drop for Supervising {
 #[cfg(test)]
 tokio::task_local! {
     static BOUND_TEST: Arc<tests::BoundProbe>;
+    // Installed for one dispatch and moved into that dispatch's worker.
+    pub(super) static WORKER_GATE_PENDING: std::cell::Cell<Option<oneshot::Sender<()>>>;
 }
 
 /// Test probe of the claim admissions at the gate: how many reached it and how
@@ -1015,9 +1017,14 @@ impl Runtime {
         let authority = self.authority.clone();
         let continuations = self.continuations.clone();
         let (send, response) = oneshot::channel();
+        #[cfg(test)]
+        let gate_observer = WORKER_GATE_PENDING
+            .try_with(std::cell::Cell::take)
+            .ok()
+            .flatten();
         let _worker = workers.tasks.spawn(async move {
             let id = request.task.clone();
-            let result = execute(
+            let execution = execute(
                 deps,
                 finish,
                 serial,
@@ -1025,8 +1032,11 @@ impl Runtime {
                 control.clone(),
                 authority,
                 continuations,
-            )
-            .await;
+            );
+            #[cfg(test)]
+            let execution =
+                WORKER_GATE_PENDING.scope(std::cell::Cell::new(gate_observer), execution);
+            let result = execution.await;
             #[cfg(test)]
             if let Some(observe) = control.seams.worker_outcome.lock().unwrap().take() {
                 observe(&result);
@@ -1427,7 +1437,24 @@ async fn execute(
     continuations: Arc<Continuations>,
 ) -> Result<Outcome> {
     let token = control.token.clone();
+    #[cfg(not(test))]
     let gate = serial.lock().await;
+    #[cfg(test)]
+    let gate = {
+        use std::future::{Future, poll_fn};
+
+        let mut lock = std::pin::pin!(serial.lock());
+        poll_fn(|cx| {
+            let outcome = lock.as_mut().poll(cx);
+            if outcome.is_pending()
+                && let Ok(Some(observer)) = WORKER_GATE_PENDING.try_with(std::cell::Cell::take)
+            {
+                let _ = observer.send(());
+            }
+            outcome
+        })
+        .await
+    };
     if continuations.restart_remaining.load(Ordering::Acquire) != 0
         || continuations.disposals.pending()
     {
