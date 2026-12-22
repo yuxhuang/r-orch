@@ -1,0 +1,231 @@
+//! R61 at the final collector: a number is given at handover by the run's one
+//! counter, is the number that becomes durable, and is never given again.
+use super::*;
+use crate::container::diagnostic_fixture::Fixture;
+use crate::orchestrator::lifecycle_v2::finish::{
+    owner::{Disposition, Owner},
+    owner_tests::{CommitFault, spool, synthetic_sqlite},
+    tests::seed,
+};
+use orch_core::store::{StorageExt, events::EventGap};
+
+const MAX: u64 = i64::MAX as u64;
+const BACKENDS: [&str; 3] = ["memory", "file", "sqlite"];
+
+fn caller() -> Caller {
+    Caller {
+        project: "p".into(),
+        principal: Principal::Owner {
+            identity: "daemon".into(),
+        },
+    }
+}
+
+fn output(text: &str) -> orch_domain::RunEvent {
+    orch_domain::RunEvent {
+        timestamp: "2026-01-01T00:00:00.000Z".into(),
+        event_type: orch_domain::RunEventType::AgentOutput,
+        data: serde_json::json!({ "text": text }),
+    }
+}
+
+fn numbered(seq: u64) -> SequencedEvent {
+    SequencedEvent {
+        seq,
+        event: output(&format!("event {seq}")),
+    }
+}
+
+async fn resumed(storage: &dyn Storage, run: &str, stop_high: u64) -> Collector {
+    let view = storage.read(caller()).await.unwrap();
+    Collector::new(
+        RunEventSequence::restart(view.as_ref(), run, stop_high)
+            .await
+            .unwrap(),
+    )
+}
+
+async fn stored(
+    storage: &dyn Storage,
+    run: &str,
+    after: u64,
+) -> (Vec<SequencedEvent>, Vec<EventGap>) {
+    let view = storage.read(caller()).await.unwrap();
+    (
+        view.read_events(run, after, 1_000).await.unwrap(),
+        view.read_event_gaps(run).await.unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn a_resumed_collector_numbers_above_the_stored_event_gap_and_stop_highs() {
+    // Stored events, one stored gap and the stop record's high. Each source
+    // holds the greatest number, 9, in one case.
+    let cases: [(&[u64], (u64, u64), u64); 3] = [
+        (&[1, 2, 9], (2, 3), 4),
+        (&[1, 2], (2, 7), 4),
+        (&[1, 2], (2, 3), 9),
+    ];
+    for kind in BACKENDS {
+        for (events, (after, dropped), stop_high) in cases {
+            let context = format!("{kind} {events:?} gap {after}+{dropped} stop {stop_high}");
+            let f = Fixture::new(kind).await;
+            let storage = f.storage.as_ref();
+            let mut record = seed(storage).await;
+            let earlier: Vec<_> = events.iter().copied().map(numbered).collect();
+            let (run, lineage, epoch) = (record.run.clone(), record.lineage.clone(), record.epoch);
+            let rows = earlier.clone();
+            storage
+                .transaction(caller(), Lane::Events, move |u| {
+                    u.append_events(&run, &lineage, epoch, &rows)?;
+                    u.record_event_gap(&run, after, dropped)
+                })
+                .await
+                .unwrap();
+
+            let mut collector = resumed(storage, &record.run, stop_high).await;
+            assert_eq!(collector.last_sequence(), 9, "{context}");
+            collector.push(output("event 10")).unwrap();
+            collector.push(output("event 11")).unwrap();
+            assert_eq!(collector.last_sequence(), 11, "{context}");
+            collector.drain(storage, caller(), &mut record).await;
+
+            assert_eq!(record.last_event_number, Some(11), "{context}");
+            assert!(record.event_gaps.is_empty(), "{context}");
+            let expected: Vec<_> = earlier.into_iter().chain([10, 11].map(numbered)).collect();
+            assert_eq!(
+                stored(storage, &record.run, 0).await,
+                (
+                    expected,
+                    vec![EventGap {
+                        after_seq: after,
+                        dropped
+                    }]
+                ),
+                "{context}"
+            );
+            if let Some(sqlite) = &f.sqlite {
+                sqlite.close().await.unwrap();
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_resumed_collector_accounts_its_losses_above_the_resumed_high() {
+    let mut record = seed(Fixture::new("memory").await.storage.as_ref()).await;
+    let mut collector = Collector::new(RunEventSequence::resume(9, 0, 0));
+    for seq in 10..=309 {
+        collector.push(numbered(seq).event).unwrap();
+    }
+    // A refused finish queue keeps every number it was given as one loss.
+    collector.capture_loss(&mut record);
+    assert_eq!(record.last_event_number, Some(309));
+    assert_eq!(record.event_gaps, [(9, 300)]);
+
+    // A drain keeps the newest 256 and records what it dropped before them.
+    let f = Fixture::new("sqlite").await;
+    let storage = f.storage.as_ref();
+    let mut record = seed(storage).await;
+    let mut collector = Collector::new(RunEventSequence::resume(9, 0, 0));
+    for seq in 10..=309 {
+        collector.push(numbered(seq).event).unwrap();
+    }
+    collector.drain(storage, caller(), &mut record).await;
+    assert_eq!(record.last_event_number, Some(309));
+    assert_eq!(record.event_gaps, [(9, 44)]);
+    assert_eq!(
+        stored(storage, &record.run, 0).await,
+        (
+            (54..=309).map(numbered).collect(),
+            vec![EventGap {
+                after_seq: 9,
+                dropped: 44
+            }]
+        )
+    );
+    f.sqlite.as_ref().unwrap().close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_collector_refuses_past_the_largest_storable_number_and_keeps_what_it_numbered() {
+    for kind in BACKENDS {
+        let f = Fixture::new(kind).await;
+        let storage = f.storage.as_ref();
+        let mut record = seed(storage).await;
+        let mut collector = Collector::after(MAX - 1);
+        collector.push(numbered(MAX).event).unwrap();
+        assert!(
+            matches!(
+                collector.push(output("refused")),
+                Err(StoreError::CounterExhausted)
+            ),
+            "{kind}"
+        );
+        assert_eq!(collector.last_sequence(), MAX, "{kind}");
+        collector.drain(storage, caller(), &mut record).await;
+        assert_eq!(record.last_event_number, Some(MAX), "{kind}");
+        assert!(record.event_gaps.is_empty(), "{kind}");
+        assert_eq!(
+            stored(storage, &record.run, MAX - 1).await,
+            (vec![numbered(MAX)], vec![]),
+            "{kind}"
+        );
+        if let Some(sqlite) = &f.sqlite {
+            sqlite.close().await.unwrap();
+        }
+    }
+}
+
+/// The drain's COMMIT answers unknown. The numbers given at handover are the
+/// only ones used: stored once when it committed, one gap when it did not, and
+/// a counter resumed afterwards continues above them.
+#[tokio::test]
+async fn an_unsettled_drain_keeps_its_numbers_and_a_resume_continues_above_them() {
+    for fault in [
+        CommitFault::CommittedUnknown,
+        CommitFault::RolledBackUnknown,
+    ] {
+        let (_root, _data, sql, control) = synthetic_sqlite();
+        let storage: Arc<dyn Storage> = Arc::new(sql.clone());
+        let record = seed(storage.as_ref()).await;
+        let f = Fixture::new("memory").await;
+        let owner = Owner::new(
+            storage.clone(),
+            spool(&f).await,
+            caller(),
+            record.lineage.clone(),
+        );
+        let mut collector = Collector::default();
+        for seq in 1..=3 {
+            collector.push(numbered(seq).event).unwrap();
+        }
+        // The next COMMIT is the drain's own, ahead of the finish.
+        control.arm(fault).unwrap();
+        assert_eq!(
+            owner.submit_collected(record.clone(), collector).await,
+            Ok(Disposition::Committed),
+            "{fault:?}"
+        );
+        let expected = match fault {
+            CommitFault::CommittedUnknown => ((1..=3).map(numbered).collect(), vec![]),
+            CommitFault::RolledBackUnknown => (
+                vec![],
+                vec![EventGap {
+                    after_seq: 0,
+                    dropped: 3,
+                }],
+            ),
+        };
+        assert_eq!(
+            stored(storage.as_ref(), &record.run, 0).await,
+            expected,
+            "{fault:?}"
+        );
+        let mut next = resumed(storage.as_ref(), &record.run, 0).await;
+        next.push(output("after")).unwrap();
+        assert_eq!(next.last_sequence(), 4, "{fault:?}");
+        owner.shutdown().await.unwrap();
+        sql.close().await.unwrap();
+    }
+}

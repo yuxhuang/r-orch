@@ -1,5 +1,6 @@
 //! Final collector drain. Raw output is bounded; the terminal observation is not.
 use super::*;
+use crate::run_events::RunEventSequence;
 use orch_core::store::{CommitEvidence, ReadSnapshot, events::SequencedEvent};
 use std::{
     collections::VecDeque,
@@ -10,35 +11,44 @@ use std::{
 };
 
 const CAPACITY: usize = 256;
-#[derive(Default)]
 pub(in crate::orchestrator::lifecycle_v2) struct Collector {
     rows: VecDeque<SequencedEvent>,
+    /// The run's high when this collector began. Every number it holds or
+    /// drops is above it.
     after: u64,
-    last: u64,
+    numbers: RunEventSequence,
+}
+impl Default for Collector {
+    fn default() -> Self {
+        Self::new(RunEventSequence::resume(0, 0, 0))
+    }
 }
 impl Collector {
-    pub(in crate::orchestrator::lifecycle_v2) fn last_sequence(&self) -> u64 {
-        self.last
-    }
-    pub(in crate::orchestrator::lifecycle_v2) fn after(sequence: u64) -> Self {
+    /// `numbers` is the run's one counter (R61), resumed by the caller above
+    /// what the store and the stop record already hold.
+    pub(in crate::orchestrator::lifecycle_v2) fn new(numbers: RunEventSequence) -> Self {
         Self {
-            after: sequence,
-            last: sequence,
-            ..Self::default()
+            rows: VecDeque::new(),
+            after: numbers.last(),
+            numbers,
         }
+    }
+    pub(in crate::orchestrator::lifecycle_v2) fn last_sequence(&self) -> u64 {
+        self.numbers.last()
+    }
+    #[cfg(test)]
+    pub(in crate::orchestrator::lifecycle_v2) fn after(sequence: u64) -> Self {
+        Self::new(RunEventSequence::resume(sequence, 0, 0))
     }
     pub(in crate::orchestrator::lifecycle_v2) fn push(
         &mut self,
         event: orch_domain::RunEvent,
     ) -> Result<()> {
-        self.last = self
-            .last
-            .checked_add(1)
-            .ok_or(StoreError::CounterExhausted)?;
-        self.rows.push_back(SequencedEvent {
-            seq: self.last,
-            event,
-        });
+        let row = self
+            .numbers
+            .handover(event)
+            .map_err(|_| StoreError::CounterExhausted)?;
+        self.rows.push_back(row);
         if self.rows.len() > CAPACITY {
             self.rows.pop_front();
         }
@@ -47,9 +57,10 @@ impl Collector {
     /// A refused queue cannot retain unbounded raw output, but it must retain
     /// the exact loss facts with the finish before dropping that output.
     pub(in crate::orchestrator::lifecycle_v2) fn capture_loss(&self, record: &mut FinishRecord) {
-        if self.last > self.after {
-            record.last_event_number = Some(self.last);
-            record.event_gaps.push((self.after, self.last - self.after));
+        let last = self.last_sequence();
+        if last > self.after {
+            record.last_event_number = Some(last);
+            record.event_gaps.push((self.after, last - self.after));
         }
     }
 
@@ -61,13 +72,11 @@ impl Collector {
         caller: Caller,
         record: &mut FinishRecord,
     ) {
-        if self.last > self.after {
-            record.last_event_number = Some(self.last);
-        }
-        if self.last == self.after {
+        let last = self.last_sequence();
+        if last == self.after {
             return;
         }
-        record.last_event_number = Some(self.last);
+        record.last_event_number = Some(last);
         let rows: Vec<_> = self.rows.into_iter().collect();
         let first = rows.first().expect("nonempty final collector").seq;
         let gap = (first > self.after + 1).then_some((self.after, first - self.after - 1));
@@ -100,7 +109,7 @@ impl Collector {
         if result.is_err() {
             // The owned entry returned only after settlement. A known failed
             // flush cannot release the lease without its durable loss interval.
-            record.event_gaps.push((self.after, self.last - self.after));
+            record.event_gaps.push((self.after, last - self.after));
         } else if let Some(gap) = gap {
             record.event_gaps.push(gap);
         }
@@ -146,3 +155,6 @@ impl CommitEvidence for CollectorEvidence {
         Ok(true)
     }
 }
+
+#[cfg(test)]
+mod tests;
