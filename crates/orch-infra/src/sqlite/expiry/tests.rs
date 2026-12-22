@@ -338,3 +338,176 @@ fn a_negative_finding_is_damaged_rather_than_wrapped() {
         Err(SqliteError::Sql(Error::FromSqlConversionFailure(10, ..)))
     ));
 }
+
+/// Every column of the one stored row, read without the decoder.
+fn raw_row(conn: &Connection) -> Vec<rusqlite::types::Value> {
+    conn.query_row("SELECT * FROM maintenance_jobs", [], |row| {
+        (0..row.as_ref().column_count())
+            .map(|column| row.get(column))
+            .collect()
+    })
+    .unwrap()
+}
+
+#[test]
+fn a_row_step_must_name_the_original_due() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    install_fixture(&conn);
+    let row = row_step();
+    let complete = ExpiryStepKind::Complete;
+    let tx = conn.transaction().unwrap();
+
+    // No history: a first pass has no D.
+    stale(record_step(&tx, PROJECT, 1, Some(100), &row, None, 100));
+    assert_eq!(read_job(&tx, PROJECT).unwrap(), None);
+    record_step(&tx, PROJECT, 1, None, &row, None, 100).unwrap();
+
+    // Current history whose D is still absent.
+    let first = job(&tx);
+    stale(record_step(&tx, PROJECT, 2, Some(100), &row, None, 101));
+    assert_eq!(job(&tx), first);
+    record_step(&tx, PROJECT, 2, None, &complete, Some(10_200), 200).unwrap();
+
+    // Current history with D present.
+    let completed = job(&tx);
+    for wrong in [None, Some(10_199), Some(10_201)] {
+        stale(record_step(&tx, PROJECT, 3, wrong, &row, None, 201));
+        assert_eq!(job(&tx), completed);
+    }
+    record_step(&tx, PROJECT, 3, Some(10_200), &row, None, 201).unwrap();
+    let old = job(&tx);
+    assert_eq!((old.due_at, old.pass_due), (Some(10_200), Some(10_200)));
+    tx.commit().unwrap();
+
+    // Foreign history stays readable and lends neither its D nor its number.
+    conn.execute("UPDATE daemon_config SET value = ?1", [NEW])
+        .unwrap();
+    let tx = conn.transaction().unwrap();
+    stale(record_step(&tx, PROJECT, 1, old.due_at, &row, None, 300));
+    assert_eq!(job(&tx), old);
+    record_step(&tx, PROJECT, 1, None, &row, None, 300).unwrap();
+    let new = job(&tx);
+    assert_eq!(
+        (
+            new.lineage.as_str(),
+            new.submission,
+            new.pass_due,
+            new.due_at
+        ),
+        (NEW, 1, None, None)
+    );
+}
+
+#[test]
+fn shape_valid_evidence_with_an_inconsistent_due_is_damaged_and_left_alone() {
+    let row = row_step();
+    let complete = ExpiryStepKind::Complete;
+    // A first completion at 100 stores D = 10_100. The step under damage is
+    // either the next completion at 200 (D 20_100) or a row of that pass.
+    for (second, damage) in [
+        (&complete, "UPDATE maintenance_jobs SET due_at = due_at + 1"),
+        (&complete, "UPDATE maintenance_jobs SET due_at = due_at - 1"),
+        (
+            &complete,
+            "UPDATE maintenance_jobs SET due_at = 9223372036854775807",
+        ),
+        (&complete, "UPDATE maintenance_jobs SET pass_due = NULL"),
+        (&complete, "UPDATE maintenance_jobs SET at = 10101"),
+        // The formula overflows, from either operand.
+        (
+            &complete,
+            "UPDATE maintenance_jobs SET at = 9223372036854775807",
+        ),
+        (
+            &complete,
+            "UPDATE maintenance_jobs
+                SET pass_due = 9223372036854775807, due_at = 9223372036854775807",
+        ),
+        (&row, "UPDATE maintenance_jobs SET due_at = due_at + 1"),
+        (&row, "UPDATE maintenance_jobs SET due_at = NULL"),
+        (&row, "UPDATE maintenance_jobs SET pass_due = NULL"),
+    ] {
+        for foreign in [false, true] {
+            let mut conn = Connection::open_in_memory().unwrap();
+            install_fixture(&conn);
+            let tx = conn.transaction().unwrap();
+            record_step(&tx, PROJECT, 1, None, &complete, Some(10_100), 100).unwrap();
+            let next_due = (second == &complete).then_some(20_100);
+            record_step(&tx, PROJECT, 2, Some(10_100), second, next_due, 200).unwrap();
+            tx.commit().unwrap();
+
+            // The fixture's CHECKs stay on: each damaged row still passes them.
+            conn.execute_batch(damage).unwrap();
+            if foreign {
+                conn.execute("UPDATE daemon_config SET value = ?1", [NEW])
+                    .unwrap();
+            }
+            let before = raw_row(&conn);
+            let tx = conn.transaction().unwrap();
+            assert!(
+                matches!(
+                    read_job(&tx, PROJECT),
+                    Err(SqliteError::Sql(Error::FromSqlConversionFailure(1, ..)))
+                ),
+                "{damage}"
+            );
+            let submission = if foreign { 1 } else { 3 };
+            assert!(
+                matches!(
+                    record_step(&tx, PROJECT, submission, None, &row, None, 300),
+                    Err(SqliteError::Sql(Error::FromSqlConversionFailure(1, ..)))
+                ),
+                "{damage}"
+            );
+            tx.commit().unwrap();
+            assert_eq!(raw_row(&conn), before, "{damage}");
+        }
+    }
+}
+
+#[test]
+fn a_completion_that_follows_the_formula_reads_back_at_its_edges() {
+    // D behind, level with and ahead of the writer's time (a reversed clock),
+    // and the largest due the formula can produce.
+    for (pass_due, at) in [
+        (10_100, 20_000),
+        (10_100, 10_100),
+        (10_100, 100),
+        (i64::MAX - PERIOD_MS, 100),
+    ] {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install_fixture(&conn);
+        let tx = conn.transaction().unwrap();
+        record_step(
+            &tx,
+            PROJECT,
+            1,
+            None,
+            &ExpiryStepKind::Complete,
+            Some(10_100),
+            100,
+        )
+        .unwrap();
+        // Store the D under test as the first pass's result would have.
+        tx.execute(
+            "UPDATE maintenance_jobs SET due_at = ?1, at = ?1 - 10000",
+            [pass_due],
+        )
+        .unwrap();
+        let due = pass_due.max(at) + PERIOD_MS;
+        record_step(
+            &tx,
+            PROJECT,
+            2,
+            Some(pass_due),
+            &ExpiryStepKind::Complete,
+            Some(due),
+            at,
+        )
+        .unwrap();
+        assert_eq!(
+            (job(&tx).pass_due, job(&tx).due_at, job(&tx).at),
+            (Some(pass_due), Some(due), at)
+        );
+    }
+}

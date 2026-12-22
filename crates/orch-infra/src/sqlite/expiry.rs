@@ -40,7 +40,11 @@ pub(super) fn record_step(
         return Err(StoreError::StaleExpiryStep.into());
     }
 
+    // Every step names its pass's original D, absent without a current row.
     let due = current.and_then(|job| job.due_at);
+    if pass_due != due {
+        return Err(StoreError::StaleExpiryStep.into());
+    }
     let (kind, due_at, task, run, agent, epoch, effect, finding) = match step {
         ExpiryStepKind::Row {
             task,
@@ -65,13 +69,7 @@ pub(super) fn record_step(
             )
         }
         ExpiryStepKind::Complete => {
-            if pass_due != due {
-                return Err(StoreError::StaleExpiryStep.into());
-            }
-            let computed = due
-                .map_or(at, |due| due.max(at))
-                .checked_add(PERIOD_MS)
-                .ok_or(StoreError::CounterExhausted)?;
+            let computed = following_due(due, at).ok_or(StoreError::CounterExhausted)?;
             if next_due != Some(computed) {
                 return Err(StoreError::Unrepresentable.into());
             }
@@ -110,6 +108,14 @@ pub(super) fn record_step(
     Ok(())
 }
 
+/// The due a completion records: `max(D, at) + 10_000`, or `at + 10_000` for a
+/// first pass. `None` on overflow.
+fn following_due(pass_due: Option<i64>, at: i64) -> Option<i64> {
+    pass_due
+        .map_or(at, |due| due.max(at))
+        .checked_add(PERIOD_MS)
+}
+
 fn sql_integer(value: u64) -> std::result::Result<i64, StoreError> {
     i64::try_from(value).map_err(|_| StoreError::Unrepresentable)
 }
@@ -132,7 +138,7 @@ fn decode(row: &Row<'_>) -> rusqlite::Result<ExpiryJob> {
     }
 
     let kind: String = row.get(3)?;
-    let pass_due = row.get(4)?;
+    let pass_due: Option<i64> = row.get(4)?;
     let task = row.get(5)?;
     let run = row.get(6)?;
     let agent = row.get(7)?;
@@ -168,6 +174,15 @@ fn decode(row: &Row<'_>) -> rusqlite::Result<ExpiryJob> {
         }
         _ => return Err(damaged(3, Type::Text, "invalid expiry step shape")),
     };
+    // A row step preserves D. A completion records the due that follows from
+    // its own D and time, so one that overflows matches no stored value.
+    let derived_due = match &step {
+        ExpiryStepKind::Row { .. } => pass_due,
+        ExpiryStepKind::Complete => following_due(pass_due, at),
+    };
+    if due_at != derived_due {
+        return Err(damaged(1, Type::Integer, "inconsistent expiry due"));
+    }
 
     Ok(ExpiryJob {
         lineage,
