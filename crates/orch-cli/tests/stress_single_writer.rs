@@ -334,9 +334,13 @@ async fn retry_request<T>(
     let mut backoff = Backoff::new(until);
     loop {
         let outcome = attempt().await;
-        match client_refused(&outcome).then(|| backoff.next()).flatten() {
-            Some(pause) => tokio::time::sleep(pause).await,
-            None => return outcome,
+        let Some(pause) = client_refused(&outcome).then(|| backoff.next()).flatten() else {
+            return outcome;
+        };
+        tokio::time::sleep(pause).await;
+        // A busy host may wake this task late: nothing is sent again then.
+        if Instant::now() >= until {
+            return outcome;
         }
     }
 }
@@ -2080,6 +2084,22 @@ fn a_refusal_that_outlasts_the_deadline_is_returned() {
 
     let (attempts, _) = retried(Duration::ZERO, |_| Err(refusal()));
     assert_eq!(attempts, 1, "no attempt follows the deadline");
+}
+
+#[test]
+fn a_pause_that_ends_after_the_deadline_sends_nothing_more() {
+    let window = Duration::from_secs(1);
+    let (attempts, outcome) = retried(window, |n| {
+        if n > 1 {
+            return Ok(());
+        }
+        // Runs as soon as the pause yields and holds the runtime's only
+        // thread past the deadline, so the pause ends late.
+        tokio::spawn(async move { std::thread::sleep(window) });
+        Err(refusal())
+    });
+    assert_eq!(attempts, 1, "sent again after the deadline");
+    assert!(client_refused(&outcome), "{outcome:?}");
 }
 
 #[test]
