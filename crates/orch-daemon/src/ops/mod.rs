@@ -8,6 +8,7 @@
 //! phased execution releases the state permit for external work.
 
 mod authored;
+pub mod authorization;
 mod control;
 mod core;
 mod lifetime;

@@ -1,0 +1,287 @@
+//! The authorization matrix (spec "Authorization matrix"; R52 to R54; plan T18),
+//! **inactive**: the dispatch entries of [`super::protocol3`] call it, and no
+//! session reaches them before activation (T24). The live protocol-2 dispatcher
+//! still applies only the session narrowing of `transport`.
+//!
+//! [`authorize`] is the one decision. It reads nothing: the dispatcher supplies
+//! the served project, the authenticated principal, the session and the current
+//! lease from its own state, never from the request.
+
+use super::{OpContext, transport};
+use orch_core::store::leases::Lease;
+use orch_core::store::{Caller, Principal};
+use orch_proto::error::{ErrorBody, ErrorCode, Execution};
+use orch_proto::handshake::{CallerKind, SessionMode};
+use orch_proto::ops::Request;
+
+/// A storage-port operation that no request names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DaemonOperation {
+    /// Appending run events under the run's lease.
+    AppendEvents,
+    RenewLease,
+    ReleaseLease,
+    FinishRun,
+    ReadIntents,
+    AddIntent,
+    FinishIntent,
+    DeleteFinishedIntents,
+    RecordEventGap,
+    PruneEvents,
+    /// The owner's read of the scheduler metrics (R57).
+    ReadMetrics,
+}
+
+/// What is asked for.
+#[derive(Debug, Clone, Copy)]
+pub enum Subject<'a> {
+    Request(&'a Request),
+    Daemon(DaemonOperation),
+}
+
+/// The lease a call is bound to.
+#[derive(Debug, Clone, Copy)]
+pub struct LeaseState<'a> {
+    /// The lease as the daemon holds it now.
+    pub current: &'a Lease,
+    /// The fencing token the call carries.
+    pub lineage: &'a str,
+    pub epoch: u64,
+    /// Whether the connection is the holder of `current`.
+    pub held_by_caller: bool,
+}
+
+/// The trusted inputs of one decision.
+#[derive(Debug, Clone, Copy)]
+pub struct Authority<'a> {
+    /// The project the daemon serves.
+    pub project: &'a str,
+    /// The authenticated principal and its project.
+    pub caller: &'a Caller,
+    /// `None` only for the daemon's own work; a request always has one.
+    pub session: Option<&'a OpContext>,
+    /// Required for a task principal and for a lease-bound operation.
+    pub lease: Option<LeaseState<'a>>,
+}
+
+/// The row of the matrix an operation is in: who it admits, before the lease,
+/// project and session rules of [`authorize`].
+#[derive(Debug, Clone, Copy)]
+enum Row {
+    Owner,
+    OwnerAndTask,
+    /// Bound to a lease, for its holder.
+    OwnerAndWorker,
+}
+
+/// Every operation has its row here, by name: there is no default arm, so an
+/// operation added to the catalogue does not build until it is given one.
+fn row(subject: Subject<'_>) -> Row {
+    use DaemonOperation as Port;
+    use Request as R;
+    use Subject::{Daemon, Request as Wire};
+    match subject {
+        // The reads of the 1.0 catalogue.
+        Wire(
+            R::StatusGet(_)
+            | R::StateGet(_)
+            | R::UiBootstrap(_)
+            | R::TaskList(_)
+            | R::TaskGet(_)
+            | R::TaskDefinitionGet(_)
+            | R::TaskAttachmentRead(_)
+            | R::AgentList(_)
+            | R::AgentGet(_)
+            | R::AgentDefinitionGet(_)
+            | R::GoalList(_)
+            | R::GoalGet(_)
+            | R::GoalTasks(_)
+            | R::GoalProgress(_)
+            | R::MessageInbox(_)
+            | R::MessageList(_)
+            | R::ContextGet(_)
+            | R::ContextList(_)
+            | R::TeamList(_)
+            | R::TeamGet(_)
+            | R::TeamForAgent(_)
+            | R::ConfigGet(_)
+            | R::ConfigDefinitionGet(_)
+            | R::ConfigGlobalGet(_)
+            | R::ConfigGlobalShow(_)
+            | R::ConfigPromptModeGet(_)
+            | R::RunList(_)
+            | R::RunGet(_)
+            | R::RunEvents(_)
+            | R::RunEventsTail(_)
+            | R::RunHistory(_)
+            | R::RunTimings(_)
+            | R::LogsFollow(_)
+            | R::DaemonStatus(_)
+            | R::RemoteList(_)
+            | R::RemoteStatus(_)
+            | R::DoctorRun(_)
+            | R::ModelsCatalog(_)
+            | R::CatalogAgents(_)
+            | R::CatalogTemplates(_)
+            | R::OrgList(_)
+            | R::OrgTemplateList(_)
+            | R::OrgTemplateShow(_)
+            | R::OrgTemplateDefinitionGet(_)
+            | R::OrgTemplateAgentList(_)
+            | R::OrgTemplateAgentDefinitionGet(_)
+            | R::UpdateCheck(_)
+            // The transport controls of one's own connection.
+            | R::Subscribe(_)
+            | R::Unsubscribe(_)
+            | R::RequestCancel(_)
+            // The five writes a task may make; the port stamps the row with the
+            // run of the caller it is given.
+            | R::TaskCreate(_)
+            | R::MessageSend(_)
+            | R::MessageBroadcast(_)
+            | R::MessageMarkRead(_)
+            | R::ContextSet(_),
+        ) => Row::OwnerAndTask,
+        Wire(
+            R::TaskAssign(_)
+            | R::TaskCancel(_)
+            | R::TaskApprove(_)
+            | R::TaskReviewComplete(_)
+            | R::TaskReject(_)
+            | R::TaskRetry(_)
+            | R::TaskDelete(_)
+            | R::TaskUpdateFields(_)
+            | R::TaskDefinitionApply(_)
+            | R::AttachmentStageImage(_)
+            | R::AgentCreate(_)
+            | R::AgentUpdateFields(_)
+            | R::AgentRemove(_)
+            | R::AgentEnable(_)
+            | R::AgentDisable(_)
+            | R::AgentAutonomous(_)
+            | R::AgentStop(_)
+            | R::AgentDefinitionApply(_)
+            | R::GoalCreate(_)
+            | R::GoalUpdate(_)
+            | R::GoalStatus(_)
+            | R::GoalDelete(_)
+            | R::ContextDelete(_)
+            | R::MaintenanceExpireContext(_)
+            | R::TeamCreate(_)
+            | R::TeamJoin(_)
+            | R::TeamLeave(_)
+            | R::TeamAddTask(_)
+            | R::TeamRemoveTask(_)
+            | R::TeamSetLead(_)
+            | R::TeamDisband(_)
+            | R::ConfigSet(_)
+            | R::ConfigDefinitionApply(_)
+            | R::ConfigGlobalSet(_)
+            | R::UiPreferencesPatch(_)
+            | R::ConfigPromptModeSet(_)
+            | R::ConfigPromptModeToggle(_)
+            | R::StateCompleteOnboarding(_)
+            | R::DispatchSet(_)
+            | R::DispatchTick(_)
+            | R::DispatchRunTask(_)
+            | R::DispatchRunAll(_)
+            | R::DispatchUntilTerminal(_)
+            | R::DaemonStop(_)
+            | R::RemoteAdd(_)
+            | R::RemoteRemove(_)
+            | R::RemoteListen(_)
+            | R::OrgDeploy(_)
+            | R::OrgTemplateInit(_)
+            | R::OrgTemplateDefinitionApply(_)
+            | R::OrgTemplateAgentAdd(_)
+            | R::OrgTemplateAgentDefinitionApply(_)
+            | R::OrgTemplateAgentDelete(_)
+            | R::TransferBegin(_)
+            | R::TransferChunk(_)
+            | R::TransferFinish(_),
+        )
+        | Daemon(
+            Port::ReadIntents
+            | Port::AddIntent
+            | Port::FinishIntent
+            | Port::DeleteFinishedIntents
+            | Port::RecordEventGap
+            | Port::PruneEvents
+            | Port::ReadMetrics,
+        ) => Row::Owner,
+        Daemon(Port::AppendEvents | Port::RenewLease | Port::ReleaseLease | Port::FinishRun) => {
+            Row::OwnerAndWorker
+        }
+    }
+}
+
+fn refusal() -> ErrorBody {
+    ErrorBody::new(
+        ErrorCode::NotPermitted,
+        "operation is not permitted for this session",
+        Execution::NotExecuted,
+    )
+}
+
+/// The one decision (R52), made before any admission or storage call. The
+/// session's mode and the MCP allowlist only narrow what the matrix admits.
+pub fn authorize(authority: &Authority<'_>, subject: Subject<'_>) -> Result<(), ErrorBody> {
+    let row = row(subject);
+    let lease = authority.lease;
+    let superseded = lease.is_some_and(|lease| {
+        !lease.held_by_caller
+            || lease.lineage != lease.current.lineage
+            || lease.epoch != lease.current.epoch
+    });
+    if authority.caller.project != authority.project || superseded {
+        return Err(refusal());
+    }
+    let admitted = match (&authority.caller.principal, row) {
+        (Principal::Owner { .. }, Row::Owner | Row::OwnerAndTask) => true,
+        (Principal::Owner { .. } | Principal::Worker { .. }, Row::OwnerAndWorker) => {
+            lease.is_some()
+        }
+        // A task's own token must be that of the lease held for its run now.
+        (
+            Principal::Task {
+                task,
+                run,
+                lineage,
+                epoch,
+                ..
+            },
+            Row::OwnerAndTask,
+        ) => lease.is_some_and(|LeaseState { current, .. }| {
+            current.task == *task
+                && current.run == *run
+                && current.lineage == *lineage
+                && current.epoch == *epoch
+        }),
+        (Principal::Worker { .. }, Row::Owner | Row::OwnerAndTask)
+        | (Principal::Task { .. }, Row::Owner | Row::OwnerAndWorker) => false,
+    };
+    if !admitted {
+        return Err(refusal());
+    }
+    match (subject, authority.session) {
+        (Subject::Request(request), Some(session)) => transport::authorize(session, request),
+        (Subject::Request(_), None) => Err(refusal()),
+        // The daemon's own work has no session.
+        (Subject::Daemon(_), None) => Ok(()),
+        // No port operation is in an MCP allowlist or open to an agent's
+        // context (R54, AP3).
+        (Subject::Daemon(operation), Some(context)) => {
+            let session = &context.session;
+            let reads = matches!(
+                operation,
+                DaemonOperation::ReadIntents | DaemonOperation::ReadMetrics
+            );
+            if matches!(session.caller.kind, CallerKind::Mcp | CallerKind::Agent)
+                || (session.mode == SessionMode::ReadOnly && !reads)
+            {
+                return Err(refusal());
+            }
+            Ok(())
+        }
+    }
+}
