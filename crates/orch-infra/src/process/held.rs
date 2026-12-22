@@ -1458,11 +1458,12 @@ impl LinuxHeldProcessManager {
                             #[cfg(any(test, feature = "test-support"))]
                             &faults,
                         );
-                        drop(resources);
+                        // Idle observers can read the test record as soon as admission returns.
                         #[cfg(test)]
                         {
                             *hooks.reaped.lock().unwrap() = Some(outcome(status));
                         }
+                        drop(resources);
                         settle(
                             &proof,
                             notify,
@@ -1573,12 +1574,13 @@ impl LinuxHeldProcessManager {
                         registry.remove(&pid);
                     }
                 }
+                // Idle observers can read the test record as soon as admission returns.
+                #[cfg(test)]
+                {
+                    *hooks.reaped.lock().unwrap() = Some(outcome(status));
+                }
                 drop(resources);
                 {
-                    #[cfg(test)]
-                    {
-                        *hooks.reaped.lock().unwrap() = Some(outcome(status));
-                    }
                     settle(
                         &proof,
                         notify,
