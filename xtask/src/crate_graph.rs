@@ -247,6 +247,12 @@ const ENGINE_INFRA_SITES: &[(&str, &str)] = &[
          template still renders the real default user template, as \
          skills.rs does",
     ),
+    (
+        "orchestrator/r40_caller.rs",
+        "cfg(test) R40 caller proof opens the real inactive composition over both stores \
+         under a concrete DataDir and EnvSnapshot, with a scripted ElapsedSource that arms \
+         the SQLite commit-fault control",
+    ),
 ];
 
 /// Paths and tokens that would give `orch-client` a process capability.
