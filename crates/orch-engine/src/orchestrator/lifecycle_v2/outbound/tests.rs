@@ -73,6 +73,63 @@ pub(crate) fn projection() -> Agent {
     agent
 }
 
+fn reservation_input(task: &Record, run: &str, key: &str) -> ClaimInput {
+    ClaimInput {
+        selection: RemoteClaimRequest {
+            task_id: task.entity.id().into(),
+            task_revision: task.revision,
+            agent_id: REMOTE.into(),
+            run_id: run.into(),
+            now_ms: 1_000,
+            prompt: format!("prompt for {run}"),
+            workspace_path: format!("remote:{ALIAS}"),
+        },
+        projection: projection(),
+        explicit: false,
+        key: full(key),
+        hash: crate::container::held_launch::request_hash(b"body"),
+        controller: CONTROLLER.into(),
+        alias: ALIAS.into(),
+    }
+}
+
+/// Exercise the production reservation body on the recovery fixture's store.
+pub(crate) fn reserve_with_readback(
+    unit: &mut dyn UnitOfWork,
+    session: &RestartSession,
+    task: &Record,
+    run: &str,
+    sqlite: bool,
+) -> orch_core::store::Result<Claimed> {
+    let input = reservation_input(task, run, run);
+    let scope = RequestScope::of(unit.caller(), &input.key)?;
+    let retry = unit.get_retry(task.entity.id())?;
+    let leases = unit.list_leases()?;
+    let result = reserve_remote_start(unit, session, input)?;
+    if matches!(result, Claimed::Refused(_) | Claimed::AtCapacity) {
+        assert_eq!(
+            unit.get(EntityKind::Task, task.entity.id())?.as_ref(),
+            Some(task)
+        );
+        assert_eq!(unit.get_retry(task.entity.id())?, retry);
+        assert_eq!(unit.list_leases()?, leases);
+        assert!(unit.get(EntityKind::Run, run)?.is_none());
+        assert!(matches!(
+            unit.check_request_key(
+                &scope,
+                "run.start",
+                &crate::container::held_launch::request_hash(b"body"),
+                1_000,
+            )?,
+            KeyCheck::New
+        ));
+        if sqlite {
+            assert!(unit.get_peer_reservation(ALIAS, run)?.is_none());
+        }
+    }
+    Ok(result)
+}
+
 /// A scripted link: the pin/submit contract of the real authority, with
 /// switches for the failures a transport can have, and a record of every call.
 pub(crate) struct Link {
@@ -491,23 +548,7 @@ impl Fixture {
             .unwrap()
     }
     pub(crate) fn input(&self, task: &Record, run: &str, key: &str) -> ClaimInput {
-        ClaimInput {
-            selection: RemoteClaimRequest {
-                task_id: task.entity.id().into(),
-                task_revision: task.revision,
-                agent_id: REMOTE.into(),
-                run_id: run.into(),
-                now_ms: 1_000,
-                prompt: format!("prompt for {run}"),
-                workspace_path: format!("remote:{ALIAS}"),
-            },
-            projection: projection(),
-            explicit: false,
-            key: full(key),
-            hash: crate::container::held_launch::request_hash(b"body"),
-            controller: CONTROLLER.into(),
-            alias: ALIAS.into(),
-        }
+        reservation_input(task, run, key)
     }
     pub(crate) fn submit(&self, run: &str) -> orch_core::remote::RemoteSubmit {
         orch_core::remote::RemoteSubmit {
