@@ -18,6 +18,9 @@ mod page_tests;
 mod ports;
 #[cfg(test)]
 mod prior_latch_tests;
+mod prune;
+#[cfg(test)]
+mod prune_tests;
 #[cfg(test)]
 mod queue_expiry_tests;
 mod reservation;

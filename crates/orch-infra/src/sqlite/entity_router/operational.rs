@@ -2,6 +2,7 @@
 //! policy belongs to the accepted leaves; these methods bind scope and observe
 //! structured results before a callback can catch or publicly convert them.
 use super::*;
+use crate::sqlite::events::retention::{self, EventRetention};
 use crate::sqlite::retry_message::{Retries, RetryReader};
 use crate::sqlite::{attention, events, intents::Intents, leases, request_keys::RequestKeys};
 use orch_core::store::attention::{
@@ -367,5 +368,28 @@ impl EntityWrite<'_, '_> {
         limit: usize,
     ) -> Result<PruneResult> {
         self.event_operation(|r| events::prune_events(r.tx, &r.caller.project, run, limit))
+    }
+    /// Retention's prune of one run. Any failure aborts the whole transaction.
+    pub(in crate::sqlite) fn prune_retained_events(
+        &mut self,
+        run: &str,
+        now: i64,
+        retention: EventRetention,
+        limit: usize,
+    ) -> Result<Option<PruneResult>> {
+        self.ensure_committable()?;
+        let result = retention::prune_retained_events(
+            self.read.tx,
+            self.read.disk,
+            &self.read.caller.project,
+            run,
+            now,
+            retention,
+            limit,
+        );
+        if result.is_err() {
+            self.read.state.abort_transaction();
+        }
+        self.read.observed(result)
     }
 }
