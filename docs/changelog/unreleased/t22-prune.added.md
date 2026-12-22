@@ -1,0 +1,1 @@
+Added the internal SQLite storage driver for `orch db prune`, with a dry run, bounded transactions and a per-class `--older-than` that never shortens a configured age; the command itself and automatic pruning are still inactive.

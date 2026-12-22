@@ -18,6 +18,9 @@ mod page_tests;
 mod ports;
 #[cfg(test)]
 mod prior_latch_tests;
+mod prune;
+#[cfg(test)]
+mod prune_tests;
 #[cfg(test)]
 mod queue_expiry_tests;
 mod reservation;
@@ -1354,7 +1357,10 @@ impl Storage for SqliteStorage {
         work: WriteWork,
         evidence: Arc<dyn store::CommitEvidence>,
     ) -> store::Result<()> {
-        self.daemon_write(caller, lane, work, evidence).await
+        let work = Box::new(move |unit: &mut Unit<'_, '_>| work(unit));
+        self.daemon_write(caller, lane, work, Arc::new(evidence))
+            .await
+            .0
     }
     async fn write(&self, caller: Caller, lane: store::Lane, work: WriteWork) -> store::Result<()> {
         let now = Instant::now();

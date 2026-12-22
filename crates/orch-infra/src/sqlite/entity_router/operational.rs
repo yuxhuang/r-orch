@@ -2,6 +2,7 @@
 //! policy belongs to the accepted leaves; these methods bind scope and observe
 //! structured results before a callback can catch or publicly convert them.
 use super::*;
+use crate::sqlite::events::retention::{self, EventRetention, Retained};
 use crate::sqlite::retry_message::{Retries, RetryReader};
 use crate::sqlite::{attention, events, intents::Intents, leases, request_keys::RequestKeys};
 use orch_core::store::attention::{
@@ -367,5 +368,35 @@ impl EntityWrite<'_, '_> {
         limit: usize,
     ) -> Result<PruneResult> {
         self.event_operation(|r| events::prune_events(r.tx, &r.caller.project, run, limit))
+    }
+    /// Retention's prune of one run: eligibility at `cutoff`, then, if `admit`
+    /// still allows it after that validation, one delete with its bookkeeping
+    /// stamped with this unit's time. Any failure aborts the whole transaction.
+    pub(in crate::sqlite) fn prune_retained_events(
+        &mut self,
+        run: &str,
+        cutoff: i64,
+        retention: EventRetention,
+        limit: usize,
+        admit: impl FnOnce() -> bool,
+    ) -> Result<Retained> {
+        self.ensure_committable()?;
+        let (tx, project) = (self.read.tx, &self.read.caller.project);
+        let stamp = self.now;
+        let result = retention::eligible(tx, self.read.disk, project, run, cutoff, retention)
+            .and_then(|found| {
+                let Some(found) = found else {
+                    return Ok(Retained::Ineligible);
+                };
+                if !admit() {
+                    return Ok(Retained::Deferred);
+                }
+                let (result, change) = found.prune(tx, project, run, stamp, limit)?;
+                Ok(Retained::Pruned(result, change))
+            });
+        if result.is_err() {
+            self.read.state.abort_transaction();
+        }
+        self.read.observed(result)
     }
 }
