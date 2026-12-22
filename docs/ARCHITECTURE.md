@@ -465,7 +465,7 @@ All three names are the same program:
 | `orch-domain` | `task`, `agent`, `run`, `goal`, `team`, `message`, `state`, `config`, `global_config`, `events`, `error`, `transitions`, `scope`, `model_tiers`, `shop` (agent-shop + org-shop + default-agents) |
 | `orch-core` | `storage` (v1 traits), `store::{entity, page, events, leases, retries, intents, request_keys, attention, blob, fake}` (additive v2 entity, paging, event, lease, retry, intent, request-key, attention and blob-store port, and the memory reference `fake`, built only with the `test-support` feature; `store::Lane` is the port's lane, not the SQLite writer's, §6.6), `adapter` (`Adapter`, `AgentEvent`, `ExecuteParams`, `Registry`), `usage` (`RunUsage`, `RunUsageObserver`), `process` (`ProcessManager`), `workspace` (`WorkspaceManager`), `template` (`TemplateEngine`), `skills` (`SkillLoader`), `clock` (`Clock`), `ids` (`IdGenerator`) |
 | `orch-infra` | `storage::{paths, fs_utils, index, task, agent, run, state, config, global_config, context, message, goal, team, cached, lock, v2}` (`v2` is the file reference `FileStorage` of the v2 port, for the conformance suite only; its submodules are `events`, `leases`, `retries`, `intents`, `request_keys`, `attention`, `order` and `text`), `adapters::{claude, codex, cursor, opencode, pi, grok, antigravity, shell, util, buffer, registry}`, `process`, `workspace::{manager, merge}`, `template`, `skills`, `clipboard`, `models`, `data_dir::{confined, paths, backup}` (`DataDir`, the exclusive data-directory lock, and `ConfinedDir`, the descriptor-confined file access), `blob::{DiskBlobStore, BlobReferences}` (the blob-store adapter, with `BlobHash` and `placement`; `BlobReferences` links task attachments only), `sqlite::{connection, migrations, writer, read_pool, events, leases, intents, attention, request_keys, retry_message, storage, ...}` (the SQLite connection, migrations, writer, read pool and the adapters of the v2 port; `sqlite::Lane` is the writer's lane, §6.6; the daemon does not use it before T24) |
-| `orch-engine` | `events` (bus), `task_service`, `agent_service`, `run_service`, `goal_service`, `team_service`, `message_service`, `agent_factory`, `review_runner`, `doctor_service`, `orchestrator`, `container` |
+| `orch-engine` | `events` (bus), `task_service`, `agent_service`, `run_service`, `goal_service`, `team_service`, `message_service`, `agent_factory`, `review_runner`, `doctor_service`, `orchestrator`, `maintenance::roster` (inactive lease-expiry roster capture), `container` |
 | `orch-cli` | `commands::{agent, config, context, daemon, goal, import, init, msg, org, org_template, remote, rpc, run, status, task, team}`, `doctor`, `logs`, `tui` (`DaemonBackend`), `update`, `web`, `routing`, `tree`, `output` (human rendering and the `--json`/`--yaml` `StructuredFormat`), `context`, `document_input` (bounded JSON/YAML input and `apply_mutation` for `update`/`patch`), `editor`, `shop_picker`, `update_check`, `serve::logger`, `mcp::{server, registry, mode, identity, projections, resources, system, tools::{task, goal, msg, context, agent, team, logs, config, remote}}` (the `orch mcp` stdio server, §3.3.1) |
 | `orch-tui` | **`backend`** (the `TuiBackend` trait + an in-crate `FakeBackend` — the crate's only seam to the engine, §3.1), `app`, `state`, `views::{goals, tasks, agents, logs}`, `widgets::*`, `command_bar`, `wizard`, `theme`, `keys` |
 
@@ -498,8 +498,11 @@ count is a no-op; a conflicting count returns `InvalidEvents` without a write.
 Claim, renew, release and event append share the enclosing transaction. The fake
 uses one per-project lease state and one daemon lineage for every lease-bound
 write, checking task/run/lineage/epoch before event append even for an empty or
-fully duplicate batch. A claim refuses an occupied task, agent or run and consumes
-no epoch; release keeps the task's epoch counter. Lease times are caller-supplied
+fully duplicate batch. SQLite, the file reference and the fake check each task,
+run and agent ID against a 128-byte limit before a claim writes anything, including
+when allocating a claimed Run. See [ADR 0034](decisions/0034-bounded-lease-roster.md).
+A claim refuses an occupied task, agent or run and consumes no epoch. Release
+keeps the task's epoch counter. Lease times are caller-supplied
 UTC milliseconds from `Clock::now_ms()`. Claims and renewals use checked
 `now_ms + LEASE_MS`, where `LEASE_MS = 120_000`. The
 port reads no clock and never expires a lease merely because time advanced:

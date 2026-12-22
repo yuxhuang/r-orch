@@ -433,6 +433,53 @@ mod tests {
         );
     }
 
+    fn stranded() -> AttentionFacts {
+        AttentionFacts::StrandedLease {
+            run: "run_1".into(),
+            task: "tsk_1".into(),
+            lineage: "0123456789abcdef0123456789abcdef".into(),
+            epoch: 7,
+            task_in_progress: true,
+            agent_busy: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn acknowledged_stranded_lease_stays_open_after_reopen() {
+        let root = tempfile::tempdir().unwrap();
+        orch_core::test_support::assert_hermetic(root.path());
+        let storage = FileStorage::new(root.path());
+        let expected = storage
+            .transaction(caller(), Lane::Maintenance, |u| {
+                let row = u.open_attention(&stranded(), 20)?;
+                u.ack_attention(row.id, row.revision, 30)
+            })
+            .await
+            .unwrap();
+        drop(storage);
+        let snap = FileStorage::new(root.path()).read(caller()).await.unwrap();
+        assert_eq!(expected.resolution, None);
+        assert_eq!(
+            snap.read_attention_page(AttentionFilter::Open, None, 1)
+                .await
+                .unwrap()
+                .items,
+            vec![expected]
+        );
+    }
+
+    #[test]
+    fn persisted_stranded_lease_with_a_resolution_is_refused() {
+        let mut table = AttentionRows::default();
+        let (row, _) = table.open("p1", &stranded(), 20).unwrap();
+        table.validate("p1").unwrap();
+        table.rows.get_mut(&row.id).unwrap().resolution = Some(Resolution {
+            reason: ResolutionReason::DispatchEnabled,
+            at: 30,
+        });
+        assert!(table.validate("p1").is_err());
+    }
+
     #[test]
     fn duplicate_persisted_open_subjects_are_refused() {
         let mut table = AttentionRows::default();

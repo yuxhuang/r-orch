@@ -2022,17 +2022,24 @@ async fn permanent_closure_protects_missing_reassigned_and_newer_rows_on_three_a
 }
 
 #[tokio::test]
-async fn oversized_result_identity_uses_permanent_closure_but_no_result_finish_is_exempt() {
+async fn unrepresentable_finish_uses_permanent_closure_but_a_no_result_finish_commits() {
     for kind in ["memory", "file", "sqlite"] {
         for result in [false, true] {
             let f = Fixture::new(kind).await;
-            let mut r = super::tests::seed_named(f.storage.as_ref(), "p", &"r".repeat(65537)).await;
+            let mut r = seed(f.storage.as_ref()).await;
             r.outcome.error = None;
             if !result {
                 r.result = None;
             }
             let sp = spool(&f).await;
-            let owner = Owner::new(f.storage.clone(), sp.clone(), caller(), r.lineage.clone());
+            // A pre-limit oversized claim can still trigger this error.
+            // SQLite finish tests exercise the persisted legacy representation.
+            let storage: Arc<dyn Storage> = if result {
+                Scripted::new(f.storage.clone(), 6)
+            } else {
+                f.storage.clone()
+            };
+            let owner = Owner::new(storage, sp.clone(), caller(), r.lineage.clone());
             assert_eq!(
                 owner.submit(r.clone()).await,
                 Ok(if result {

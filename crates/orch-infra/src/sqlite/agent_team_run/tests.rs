@@ -1005,7 +1005,7 @@ async fn allocation_key_reuses_prechange_watermarks_across_reopen() {
 
     let indirect = "界".repeat(INLINE_TEXT_MAX_BYTES / 3 + 1);
     let literal = BlobHash::of(indirect.as_bytes()).to_string();
-    for task in ["t".into(), "a\0é".into(), indirect, literal] {
+    for task in ["t".into(), "a\0é".into(), "é".repeat(64), literal] {
         let (_temp, data) = crate::sqlite::test_data();
         let data = Arc::new(data);
         let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();

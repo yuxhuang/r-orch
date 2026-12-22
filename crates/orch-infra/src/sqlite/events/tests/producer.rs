@@ -84,14 +84,21 @@ impl Fixture {
     /// A real active lease of `run`, as a claim grants it; the lineage and the
     /// epoch are the database's.
     async fn lease(&self, project: &str, run: &str) -> (String, u64) {
-        let (task, agent, run) = (
-            format!("task-{run}"),
-            format!("agent-{run}"),
-            run.to_owned(),
-        );
+        self.claim(
+            project,
+            NewLease {
+                task: format!("task-{run}"),
+                agent: format!("agent-{run}"),
+                run: run.into(),
+            },
+        )
+        .await
+    }
+
+    async fn claim(&self, project: &str, lease: NewLease) -> (String, u64) {
         self.storage
             .transaction(owner(project), Lane::Claims, move |unit| {
-                match unit.claim_lease(&NewLease { task, agent, run }, 0)? {
+                match unit.claim_lease(&lease, 0)? {
                     ClaimOutcome::Granted(lease) => Ok((lease.lineage, lease.epoch)),
                     ClaimOutcome::Held(lease) => panic!("fixture lease is held: {lease:?}"),
                 }
@@ -1283,14 +1290,31 @@ async fn empty_batches_saturate_their_own_limit_and_the_capacity_comes_back() {
 #[tokio::test]
 async fn metadata_alone_counts_against_the_byte_limit() {
     let mut fx = fixture();
-    let name = |i: u32| format!("{i}-{}", "r".repeat(4096));
-    let [a, b] = [
-        fx.empty_batch("p", &name(1)).await,
-        fx.empty_batch("p", &name(2)).await,
-    ];
+    let empty_batch = async |i| {
+        let run = format!("{i}-{}", "é".repeat(63));
+        let (lineage, epoch) = fx
+            .claim(
+                "p",
+                NewLease {
+                    task: format!("task-{i}"),
+                    agent: format!("agent-{i}"),
+                    run: run.clone(),
+                },
+            )
+            .await;
+        EventBatch {
+            caller: owner("p"),
+            run,
+            lineage,
+            epoch,
+            events: vec![],
+        }
+    };
+    let [a, b] = [empty_batch(1).await, empty_batch(2).await];
     let held = accounted_bytes(&a);
+    let short = fx.empty_batch("p", "r").await;
     assert!(
-        held > 2 * 4096,
+        held >= accounted_bytes(&short) + 2 * (a.run.capacity() - short.run.capacity()),
         "the run name is held, and held again by its plan"
     );
     assert_eq!(held, accounted_bytes(&b));

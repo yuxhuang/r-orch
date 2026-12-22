@@ -194,6 +194,19 @@ impl LeaseRead for Snapshot {
     async fn read_leases(&self) -> store::Result<Vec<Lease>> {
         self.call(move |view| view.router.list_leases()).await
     }
+    async fn read_lease_page(
+        &self,
+        after: Option<&str>,
+        limit: usize,
+    ) -> store::Result<Vec<Lease>> {
+        let after = after.map(str::to_owned);
+        // `call` observes the outcome.
+        self.call(move |view| {
+            super::super::leases::list_lease_page(view.tx, view.caller, after.as_deref(), limit)
+                .map_err(Into::into)
+        })
+        .await
+    }
 }
 use orch_core::store::leases::restart::{ExecutionIdentity, RestartBinding, RestartSession};
 impl LeaseWrite for Unit<'_, '_> {

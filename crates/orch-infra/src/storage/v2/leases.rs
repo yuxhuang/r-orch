@@ -4,8 +4,9 @@
 //! the epoch counter outlives the lease; one fence serves every lease-bound call.
 
 use std::collections::BTreeMap;
+use std::ops::Bound;
 
-use orch_core::store::leases::{ClaimOutcome, LEASE_MS, Lease, NewLease};
+use orch_core::store::leases::{ClaimOutcome, LEASE_MS, Lease, MAX_LEASE_PAGE, NewLease};
 use orch_core::store::{Caller, Principal, StoreError};
 use serde::{Deserialize, Serialize};
 
@@ -80,6 +81,7 @@ impl Leases {
         new: &NewLease,
         now_ms: i64,
     ) -> Result<ClaimOutcome> {
+        new.validate_ids()?;
         let by_task = self.leases.get_key_value(&new.task);
         let by_agent = || self.leases.iter().find(|(_, l)| l.agent == new.agent);
         let by_run = || self.leases.iter().find(|(_, l)| l.run == new.run);
@@ -181,6 +183,20 @@ impl Leases {
     /// In task order.
     pub(super) fn all(&self) -> Vec<Lease> {
         self.leases.iter().map(|(t, l)| lease(t, l)).collect()
+    }
+
+    /// Up to `limit` leases strictly after the task id `after`, in task order.
+    pub(super) fn page(&self, after: Option<&str>, limit: usize) -> Result<Vec<Lease>> {
+        if !(1..=MAX_LEASE_PAGE).contains(&limit) {
+            return Err(StoreError::Unrepresentable);
+        }
+        let start = after.map_or(Bound::Unbounded, Bound::Excluded);
+        Ok(self
+            .leases
+            .range::<str, _>((start, Bound::Unbounded))
+            .take(limit)
+            .map(|(t, l)| lease(t, l))
+            .collect())
     }
 
     /// A restore ends every lease and keeps every counter (R138).

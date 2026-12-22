@@ -3,6 +3,7 @@
 //! owns it, because it belongs to the daemon and not to a project.
 
 use std::collections::BTreeMap;
+use std::ops::Bound;
 
 use super::*;
 use crate::store::{Caller, Principal, StoreError};
@@ -24,6 +25,7 @@ pub enum By<'a> {
 
 impl LeaseState {
     pub fn claim(&mut self, lineage: &str, new: &NewLease, now_ms: i64) -> Result<ClaimOutcome> {
+        new.validate_ids()?;
         let in_the_way = self
             .leases
             .get(&new.task)
@@ -127,6 +129,19 @@ impl LeaseState {
 
     pub fn all(&self) -> Vec<Lease> {
         self.leases.values().cloned().collect()
+    }
+
+    pub(in crate::store) fn page(&self, after: Option<&str>, limit: usize) -> Result<Vec<Lease>> {
+        if !(1..=MAX_LEASE_PAGE).contains(&limit) {
+            return Err(StoreError::Unrepresentable);
+        }
+        let start = after.map_or(Bound::Unbounded, Bound::Excluded);
+        Ok(self
+            .leases
+            .range::<str, _>((start, Bound::Unbounded))
+            .take(limit)
+            .map(|(_, lease)| lease.clone())
+            .collect())
     }
 
     /// A restore ends every lease and keeps every counter (R138).

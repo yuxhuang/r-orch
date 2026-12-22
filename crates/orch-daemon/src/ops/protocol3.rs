@@ -221,6 +221,9 @@ fn store_error_with_execution(error: &StoreError, execution: Execution) -> Error
             "task identifier conflicts with an existing identifier",
         ),
         StoreError::StaleEpoch => (Conflict, "stale lease lineage or epoch"),
+        StoreError::LeaseIdTooLong { .. } => {
+            return ErrorBody::new(InvalidArguments, &error.to_string(), execution);
+        }
         StoreError::InvalidPage(_) => (InvalidArguments, "invalid page"),
         StoreError::InvalidFinish(_) => (InvalidArguments, "invalid finish"),
         StoreError::InvalidEvents(_) => (InvalidArguments, "invalid events"),
