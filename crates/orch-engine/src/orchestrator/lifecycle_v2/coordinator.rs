@@ -22,6 +22,7 @@ use crate::container::{
 use crate::run_events::RunEventSequence;
 mod disposal;
 mod recovery;
+mod renewal;
 use disposal::{Disposals, PendingDisposal};
 use futures::StreamExt;
 use orch_core::{

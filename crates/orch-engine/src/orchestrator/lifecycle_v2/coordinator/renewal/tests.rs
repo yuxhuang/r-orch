@@ -1,0 +1,340 @@
+use super::*;
+use crate::container::{
+    diagnostic_fixture::{Fixture, native_runtime_ports},
+    held_launch::tests::{Seal, factory_for, real},
+};
+use crate::orchestrator::lifecycle_v2::coordinator::{Dependencies, Dispatch};
+use orch_core::{
+    clock::{Clock, iso_from_epoch_ms},
+    process::NoopSpawnAdmission,
+    store::{
+        Caller, Lane, Principal, StorageExt,
+        leases::{ClaimOutcome, LEASE_MS, Lease, NewLease},
+    },
+    test_support::{FakeSkillLoader, SeqIdGenerator, make_agent, make_task},
+};
+use orch_domain::{AgentStatus, TaskStatus, WorkspaceMode};
+use std::sync::{
+    Mutex,
+    atomic::{AtomicI64, Ordering},
+};
+use std::time::Duration;
+
+const START: i64 = 1_000;
+const WAKE: i64 = START + 3 * LEASE_MS;
+
+#[derive(Default)]
+struct TestClock {
+    now: AtomicI64,
+    on_sample: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl Clock for TestClock {
+    fn now_ms(&self) -> i64 {
+        let now = self.now.load(Ordering::SeqCst);
+        let hook = self.on_sample.lock().expect("clock sample hook").take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        now
+    }
+
+    fn now_iso(&self) -> String {
+        iso_from_epoch_ms(self.now_ms())
+    }
+}
+
+struct Rig {
+    _seal: Seal,
+    fixture: Fixture,
+    runtime: Arc<Runtime>,
+    clock: Arc<TestClock>,
+    caller: Caller,
+}
+
+impl Rig {
+    async fn new() -> Self {
+        let fixture = Fixture::new("sqlite").await;
+        let root = fixture.root.path();
+        std::fs::create_dir(root.join(".orchestry")).expect("create the project fixture");
+        let caller = Caller {
+            project: "synthetic".into(),
+            principal: Principal::Owner {
+                identity: "daemon".into(),
+            },
+        };
+        let authority = Arc::new(
+            Authority::begin(
+                Arc::new(fixture.sqlite.clone().expect("SQLite fixture")),
+                caller.clone(),
+            )
+            .await
+            .expect("begin the fixture authority"),
+        );
+        let clock = Arc::new(TestClock::default());
+        clock.now.store(START, Ordering::SeqCst);
+        let (manager, _, seal) = real(root);
+        let ports = native_runtime_ports(root).await;
+        let factory = Arc::new(factory_for(ports.process, manager.clone(), 2));
+        let runtime = Arc::new(
+            Runtime::new_bound(
+                Dependencies {
+                    storage: fixture.storage.clone(),
+                    caller: caller.clone(),
+                    scratch: fixture.scratch.clone(),
+                    process: manager,
+                    factory,
+                    admission: Arc::new(NoopSpawnAdmission),
+                    workspace: ports.workspace,
+                    config: orch_domain::default_config(),
+                    normal: None,
+                    inbound: None,
+                    templates: ports.templates,
+                    skills: Arc::new(FakeSkillLoader::new()),
+                    clock: clock.clone(),
+                    ids: Arc::new(SeqIdGenerator::new()),
+                    events: Arc::new(crate::events::EventBus::new()),
+                    drop_completion_workspace: false,
+                },
+                ports.spool,
+                authority,
+            )
+            .await
+            .expect("open the fixture lifecycle"),
+        );
+        Self {
+            fixture,
+            runtime,
+            clock,
+            caller,
+            _seal: seal,
+        }
+    }
+
+    async fn start(&self, task: &'static str) -> Lease {
+        let agent = format!("{task}-agent");
+        let agent_id = agent.clone();
+        self.fixture
+            .storage
+            .transaction(self.caller.clone(), Lane::Entities, move |unit| {
+                let mut row = make_task();
+                row.id = task.into();
+                row.status = TaskStatus::Todo;
+                row.assignee = None;
+                row.attempts = 0;
+                row.workspace_mode = Some(WorkspaceMode::Shared);
+                unit.create(Entity::Task(Box::new(row)))?;
+                let mut row = make_agent();
+                row.id = agent_id;
+                row.adapter = "shell".into();
+                row.status = AgentStatus::Idle;
+                row.current_task = None;
+                row.config.command =
+                    Some(format!("printf ready > {task}.ready; exec /bin/sleep 120"));
+                unit.create(Entity::Agent(Box::new(row)))?;
+                Ok(())
+            })
+            .await
+            .expect("seed the task and agent");
+        self.runtime
+            .dispatch(Dispatch {
+                task: task.into(),
+                agent,
+                key: format!("synthetic-{task}-start"),
+                explicit: false,
+            })
+            .await
+            .expect("dispatch the native shell fixture");
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                if let Some(supervised) = self.runtime.supervision(task)
+                    && self
+                        .fixture
+                        .root
+                        .path()
+                        .join(format!("{task}.ready"))
+                        .exists()
+                {
+                    break supervised.lease;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the native child becomes supervised and signals readiness")
+    }
+
+    async fn lease(&self, task: &str) -> Lease {
+        self.fixture
+            .storage
+            .read(self.caller.clone())
+            .await
+            .expect("open a lease snapshot")
+            .read_lease(task)
+            .await
+            .expect("read the current lease")
+            .expect("the fixture lease exists")
+    }
+
+    // Keep the existing periodic renewal timer from servicing this jump.
+    // A runnable task prevents time auto-advance while SQLite is on its writer.
+    fn jump(&self) -> tokio::task::JoinSet<()> {
+        tokio::time::pause();
+        let mut keep_awake = tokio::task::JoinSet::new();
+        keep_awake.spawn(async {
+            loop {
+                tokio::task::yield_now().await;
+            }
+        });
+        self.clock.now.store(WAKE, Ordering::SeqCst);
+        keep_awake
+    }
+
+    async fn close(self, keep_awake: tokio::task::JoinSet<()>) {
+        drop(keep_awake);
+        tokio::time::resume();
+        self.runtime.shutdown().await;
+        self.fixture
+            .sqlite
+            .as_ref()
+            .expect("SQLite fixture")
+            .close()
+            .await
+            .expect("close the fixture writer");
+    }
+}
+
+#[tokio::test]
+async fn a_clock_jump_does_not_expire_a_supervised_run() {
+    let rig = Rig::new().await;
+    let before = rig.start("tsk_original").await;
+    let keep_awake = rig.jump();
+    assert!(before.expires_at < rig.clock.now_ms());
+    // The inactive consumer observes a fresh roster candidate at handoff.
+    // E449 owns the real expiry job and its writer-side decision.
+    let (current, eligible) = rig
+        .runtime
+        .after_supervised_renewal(async || {
+            let current = rig.lease(&before.task).await;
+            let eligible = current.expires_at < rig.clock.now_ms();
+            (current, eligible)
+        })
+        .await
+        .unwrap();
+    rig.close(keep_awake).await;
+    assert!(same_lease(&current, &before));
+    assert!(
+        !eligible,
+        "expiry observed the old deadline after the UTC jump"
+    );
+    assert_eq!(current.expires_at, WAKE + LEASE_MS);
+}
+
+#[tokio::test]
+async fn a_stale_owner_cannot_renew_the_replacement_or_open_expiry() {
+    let rig = Rig::new().await;
+    let before = rig.start("tsk_original").await;
+    let keep_awake = rig.jump();
+    let replacement = rig
+        .fixture
+        .storage
+        .transaction(rig.caller.clone(), Lane::Entities, move |unit| {
+            unit.release_lease(&before.task, &before.lineage, before.epoch)?;
+            let ClaimOutcome::Granted(replacement) = unit.claim_lease(
+                &NewLease {
+                    task: before.task,
+                    agent: before.agent,
+                    run: "replacement".into(),
+                },
+                START,
+            )?
+            else {
+                panic!("replacement must be granted")
+            };
+            Ok(replacement)
+        })
+        .await
+        .unwrap();
+    let result = rig
+        .runtime
+        .after_supervised_renewal(async || panic!("stale owner opened expiry"))
+        .await;
+    assert!(
+        matches!(&result, Err(RenewalBlocked::Member { task, cause: RenewError::Store(StoreError::StaleEpoch) })
+        if task == &replacement.task)
+    );
+    assert_eq!(rig.lease(&replacement.task).await, replacement);
+    rig.close(keep_awake).await;
+}
+
+#[tokio::test]
+async fn a_later_renewal_failure_keeps_prior_commit_and_blocks_expiry() {
+    let rig = Rig::new().await;
+    let first = rig.start("tsk_first").await;
+    let second = rig.start("tsk_second").await;
+    let keep_awake = rig.jump();
+    let clock = rig.clock.clone();
+    *rig.clock.on_sample.lock().unwrap() = Some(Box::new(move || {
+        clock.now.store(i64::MAX, Ordering::SeqCst)
+    }));
+
+    let result = rig
+        .runtime
+        .after_supervised_renewal(async || panic!("partial renewal opened expiry"))
+        .await;
+    assert!(
+        matches!(&result, Err(RenewalBlocked::Member { task, cause: RenewError::Store(StoreError::CounterExhausted) })
+        if task == &second.task),
+        "{result:?}"
+    );
+    assert_eq!(rig.lease(&first.task).await.expires_at, WAKE + LEASE_MS);
+    assert_eq!(rig.lease(&second.task).await, second);
+    rig.clock.now.store(WAKE, Ordering::SeqCst);
+    rig.runtime
+        .after_supervised_renewal(async || {})
+        .await
+        .unwrap();
+    assert_eq!(rig.lease(&second.task).await.expires_at, WAKE + LEASE_MS);
+    rig.close(keep_awake).await;
+}
+
+#[tokio::test]
+async fn a_custody_change_during_traversal_blocks_expiry() {
+    let rig = Rig::new().await;
+    let before = rig.start("tsk_original").await;
+    let keep_awake = rig.jump();
+    let control = rig.runtime.cancels.lock().unwrap()[&before.task].clone();
+    let seen = control.supervision().unwrap();
+    let withdraw = control.clone();
+    *rig.clock.on_sample.lock().unwrap() = Some(Box::new(move || {
+        withdraw.supervision.lock().unwrap().take();
+    }));
+
+    let result = rig
+        .runtime
+        .after_supervised_renewal(async || panic!("incomplete traversal opened expiry"))
+        .await;
+    assert!(matches!(result, Err(RenewalBlocked::CustodyChanged)));
+    assert_eq!(rig.lease(&before.task).await.expires_at, WAKE + LEASE_MS);
+    *control.supervision.lock().unwrap() = Some(seen);
+    rig.close(keep_awake).await;
+}
+
+#[tokio::test]
+async fn a_second_clock_jump_invalidates_the_completed_renewals() {
+    let rig = Rig::new().await;
+    let before = rig.start("tsk_original").await;
+    let keep_awake = rig.jump();
+    let clock = rig.clock.clone();
+    *rig.clock.on_sample.lock().unwrap() = Some(Box::new(move || {
+        clock.now.store(WAKE + LEASE_MS + 1, Ordering::SeqCst);
+    }));
+
+    let result = rig
+        .runtime
+        .after_supervised_renewal(async || panic!("an elapsed renewal opened expiry"))
+        .await;
+    assert!(matches!(result, Err(RenewalBlocked::DeadlineElapsed)));
+    assert_eq!(rig.lease(&before.task).await.expires_at, WAKE + LEASE_MS);
+    rig.close(keep_awake).await;
+}
