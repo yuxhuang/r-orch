@@ -15,7 +15,10 @@ use orch_core::{
     },
 };
 use orch_domain::{Run, RunStatus};
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, Mutex},
+};
 
 pub(super) struct PendingStarts<'a> {
     authority: &'a Authority,
@@ -23,6 +26,8 @@ pub(super) struct PendingStarts<'a> {
     caller: &'a Caller,
     process: &'a dyn HeldProcessManager,
     clock: &'a dyn Clock,
+    /// Leased runs left in place because their recorded process is alive.
+    matched: Mutex<BTreeSet<String>>,
 }
 
 impl<'a> PendingStarts<'a> {
@@ -38,7 +43,19 @@ impl<'a> PendingStarts<'a> {
             caller,
             process,
             clock,
+            matched: Mutex::new(BTreeSet::new()),
         })
+    }
+
+    pub(super) fn matched(self) -> BTreeSet<String> {
+        self.matched.into_inner().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn keep(&self, run: String) {
+        self.matched
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(run);
     }
 
     /// Any parked finish remains ahead of judging pending starts. Runs that no
@@ -133,7 +150,10 @@ impl<'a> PendingStarts<'a> {
             return Ok(false);
         }
         match self.retained(&candidate) {
-            Ok(true) => return Ok(true),
+            Ok(true) => {
+                self.keep(candidate.run.id.clone());
+                return Ok(true);
+            }
             Ok(false) => {}
             Err(_) => return Ok(false),
         }
@@ -203,22 +223,29 @@ impl<'a> PendingStarts<'a> {
     async fn commit(&self, intent: Intent, candidate: Candidate, retained: bool) -> Result<()> {
         let now_ms = self.clock.now_ms();
         let session = self.authority.session.clone();
-        self.step(move |unit| {
-            let Some(current) = select(unit, &session, &intent)? else {
-                return Ok(());
-            };
-            current.recheck(&candidate)?;
-            if retained {
-                // The original intent locates this run on the next pass, even
-                // after another restart. It carries no launch authority.
-                return Ok(());
-            }
-            current.close(unit, now_ms)?;
-            // Publish the closure and the completed intent together.
-            unit.finish_intent(intent.id, now_ms)?;
-            Ok(())
-        })
-        .await
+        let run = candidate.run.id.clone();
+        let survivor = self
+            .step(move |unit| {
+                let Some(current) = select(unit, &session, &intent)? else {
+                    return Ok(false);
+                };
+                current.recheck(&candidate)?;
+                if retained {
+                    // The original intent locates this run on the next pass, even
+                    // after another restart. It carries no launch authority.
+                    // A contradicted run stays, but matches no live process.
+                    return Ok(!current.contradicted());
+                }
+                current.close(unit, now_ms)?;
+                // Publish the closure and the completed intent together.
+                unit.finish_intent(intent.id, now_ms)?;
+                Ok(false)
+            })
+            .await?;
+        if survivor {
+            self.keep(run);
+        }
+        Ok(())
     }
 
     async fn step<T: Send + 'static>(
