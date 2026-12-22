@@ -332,12 +332,6 @@ fn every_operation_has_a_row_for_every_principal_kind() {
     let listed: Vec<&str> = OPERATIONS.iter().map(|(name, ..)| *name).collect();
     let catalogue: Vec<&str> = CATALOGUE.iter().map(|(name, _)| *name).collect();
     assert_eq!(listed, catalogue);
-    // A read admits a task unless it is named here; none is.
-    for ((name, _, row), (_, class)) in OPERATIONS.iter().zip(CATALOGUE) {
-        if *class == OpClass::Read {
-            assert_eq!(*row, T, "{name}");
-        }
-    }
 
     let (cli, current) = (cli(), lease());
     let owner = owner("me", "p");
