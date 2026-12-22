@@ -2211,8 +2211,7 @@ defaults:
         assert_eq!(engine.shutdown().await.failed(), 0);
     }
 
-    #[tokio::test]
-    async fn normal_assembly_blocks_prior_lease_without_forged_recovery() {
+    async fn assembly_with_unresolved_prior_lease() -> (tempfile::TempDir, Inactive) {
         use orch_core::store::leases::{ClaimOutcome, NewLease};
         let root = fixture_root();
         std::fs::create_dir(root.path().join(".orchestry")).unwrap();
@@ -2261,6 +2260,81 @@ defaults:
         .await
         .unwrap();
         assert_eq!(engine.lifecycle.drain().await.restart_remaining(), 1);
+        (root, engine)
+    }
+
+    #[tokio::test]
+    async fn r37_native_assembly_refuses_cancellation_during_prior_lease_recovery() {
+        use crate::orchestrator::lifecycle_v2::cancel::{Outcome, Request};
+        use orch_core::store::{
+            Revision,
+            request_keys::{KeyCheck, RequestScope},
+            retries::Retry,
+        };
+
+        let (root, engine) = assembly_with_unresolved_prior_lease().await;
+        let task = "tsk_asm0001";
+        let retry = Retry {
+            task: task.into(),
+            attempt: 1,
+            due_at: 0,
+            error: "synthetic retry".into(),
+        };
+        let retry_to_seed = retry.clone();
+        engine
+            .storage
+            .transaction(caller(), Lane::Entities, move |unit| {
+                unit.put_retry(&retry_to_seed)
+            })
+            .await
+            .unwrap();
+
+        let before = engine.storage.read(caller()).await.unwrap();
+        let task_before = before.get(EntityKind::Task, task).await.unwrap().unwrap();
+        assert_eq!(task_before.revision, Revision::ONE);
+        let leases = before.read_leases().await.unwrap();
+        assert_eq!(leases.len(), 1);
+        assert_ne!(leases[0].task, task);
+        drop(before);
+
+        let key = "synthetic-cancel-during-recovery";
+        let outcome = engine
+            .lifecycle
+            .cancel_unleased(Request {
+                task: task.into(),
+                revision: task_before.revision,
+                key: key.into(),
+            })
+            .await
+            .unwrap();
+
+        let after = engine.storage.read(caller()).await.unwrap();
+        let task_after = after.get(EntityKind::Task, task).await.unwrap();
+        let retry_after = after.read_retry(task).await.unwrap();
+        let leases_after = after.read_leases().await.unwrap();
+        drop(after);
+        let scope = RequestScope::of(&caller(), key).unwrap();
+        let receipt = engine
+            .storage
+            .transaction(caller(), Lane::Entities, move |unit| {
+                // A stored key would return replay or mismatch even with this probe hash.
+                unit.check_request_key(&scope, "task.cancel", &"0".repeat(64), 0)
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(engine.shutdown().await.failed(), 0);
+        assert_eq!(outcome, Outcome::RecoveryPending);
+        assert_eq!(task_after, Some(task_before));
+        assert_eq!(retry_after, Some(retry));
+        assert_eq!(leases_after, leases);
+        assert_eq!(receipt, KeyCheck::New);
+        assert!(!root.path().join("forbidden-marker").exists());
+    }
+
+    #[tokio::test]
+    async fn normal_assembly_blocks_prior_lease_without_forged_recovery() {
+        let (root, engine) = assembly_with_unresolved_prior_lease().await;
         let result = engine
             .lifecycle
             .dispatch(request("prior-refusal"))
