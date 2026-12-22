@@ -62,9 +62,10 @@ pub trait ExpiryWrite {
     ///
     /// An absent or foreign-lineage row admits submission 1 with no usable
     /// due time. A current-lineage row requires the next submission number.
+    /// Both row and completion steps compare the stored due to the original
+    /// pass due, including absence.
     /// Row steps supply no next due and preserve the current lineage's due.
-    /// Completion compares the stored due to the original pass due, including
-    /// absence, and records the supplied next due with the completion evidence.
+    /// Completion records the supplied next due with the completion evidence.
     /// Its due is checked `max(D, at) + 10_000` or checked `at + 10_000` for a
     /// first pass. A failed comparison is a typed noncommit.
     fn record_expiry_step(
