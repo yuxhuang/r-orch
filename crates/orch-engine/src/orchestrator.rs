@@ -50,6 +50,8 @@ mod retry_page_recovery;
 mod tick;
 
 #[cfg(test)]
+mod r40_caller;
+#[cfg(test)]
 mod tests;
 
 use std::collections::{HashMap, HashSet};
