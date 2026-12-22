@@ -1,0 +1,1 @@
+Stage a supervised lease renewal pass that gates SQLite lease expiry on confirmed renewal of live local runs. Standalone renewals use the Claims lane and sample UTC inside the writer. The handoff defers if supervision is published during its final scan or a renewed deadline has already been reached.

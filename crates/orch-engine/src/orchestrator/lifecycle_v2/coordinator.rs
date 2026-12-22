@@ -22,6 +22,7 @@ use crate::container::{
 use crate::run_events::RunEventSequence;
 mod disposal;
 mod recovery;
+mod renewal;
 use disposal::{Disposals, PendingDisposal};
 use futures::StreamExt;
 use orch_core::{
@@ -827,6 +828,24 @@ struct Continuations {
     restart_remaining: std::sync::atomic::AtomicUsize,
     earlier: std::sync::Mutex<EarlierRuns>,
     disposals: Disposals,
+    // A fresh token per publication. A scan retains its token, so a later
+    // publication cannot compare equal even after a publication is withdrawn.
+    supervision_publication: std::sync::Mutex<Arc<()>>,
+}
+impl Continuations {
+    fn publish_supervision(
+        &self,
+        control: &Arc<Control>,
+        supervision: super::assembly::Supervision,
+    ) -> Supervising {
+        let mut publication = self
+            .supervision_publication
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let supervising = control.supervise(supervision);
+        *publication = Arc::new(());
+        supervising
+    }
 }
 /// The runs that held a lease when startup recovery finished.
 #[derive(Default)]
@@ -1836,11 +1855,14 @@ async fn execute(
     if let Some(send) = control.seams.original_proof.lock().unwrap().take() {
         let _ = send.send((lease.clone(), supervised.original_completion()));
     }
-    let supervision = control.supervise(super::assembly::Supervision {
-        run: running.id.clone(),
-        lease: lease.clone(),
-        session: crate::peer_facade::inbound::session_of(&task).map(str::to_owned),
-    });
+    let supervision = continuations.publish_supervision(
+        &control,
+        super::assembly::Supervision {
+            run: running.id.clone(),
+            lease: lease.clone(),
+            session: crate::peer_facade::inbound::session_of(&task).map(str::to_owned),
+        },
+    );
     let supervision_started = tokio::time::Instant::now();
     let mail = std::mem::take(&mut *mail.lock().unwrap_or_else(|e| e.into_inner()));
     // A nonempty acknowledgement after a stop is not sent: the worker resends
@@ -2420,8 +2442,9 @@ async fn renew_supervised(
     let exit = if let Some(exit) = supervised.original_exit() {
         exit
     } else {
+        let clock = deps.clock.clone();
         match authority
-            .renew_checked(lease.clone(), evidence.clone(), deps.clock.now_ms())
+            .renew_with_time(lease.clone(), evidence.clone(), move || clock.now_ms())
             .await
         {
             Ok(_) => return Ok(true),
