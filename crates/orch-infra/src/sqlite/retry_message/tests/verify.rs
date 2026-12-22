@@ -1,5 +1,6 @@
 //! The report-everything check: every fault in one snapshot, nothing opened.
 use rusqlite::ffi::ErrorCode;
+use rusqlite::types::Type;
 
 use super::super::text::MAX_STORED_BYTES;
 use super::super::{RetryFinding, TaskName};
@@ -20,7 +21,8 @@ impl Objects for NoObjects {
 
 const SPLIT: u64 = 16_384;
 
-fn verify(conn: &Connection, project: &str) -> Result<(u64, Vec<RetryFinding>), SqliteError> {
+/// The outcome and the findings handed over before it, an error included.
+fn walk(conn: &Connection, project: &str) -> (Result<u64, SqliteError>, Vec<RetryFinding>) {
     let tx = conn.unchecked_transaction().unwrap();
     let mut found = Vec::new();
     let rows = RetryReader::with_objects(&tx, project, &NoObjects)
@@ -28,8 +30,13 @@ fn verify(conn: &Connection, project: &str) -> Result<(u64, Vec<RetryFinding>), 
         .verify_retries(|finding| {
             found.push(finding);
             Ok(())
-        })?;
-    Ok((rows, found))
+        });
+    (rows, found)
+}
+
+fn verify(conn: &Connection, project: &str) -> Result<(u64, Vec<RetryFinding>), SqliteError> {
+    let (rows, found) = walk(conn, project);
+    Ok((rows?, found))
 }
 
 /// An indirect row of five chunks.
@@ -285,6 +292,137 @@ fn a_column_that_cannot_be_decoded_is_a_finding_and_the_walk_goes_on() {
                 ordinal: 0,
             },
         ]
+    );
+}
+
+/// Rebuilds the empty reference table without `STRICT`, so that it can hold the
+/// incompatible storage that the shipped table refuses on write.
+fn allow_any_ordinal(conn: &Connection) {
+    let strict: String = conn
+        .query_row(
+            "SELECT sql FROM sqlite_schema WHERE name='retry_blob_refs'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let loose = strict.replace("STRICT, WITHOUT ROWID", "WITHOUT ROWID");
+    assert_ne!(loose, strict);
+    conn.execute_batch(&format!("DROP TABLE retry_blob_refs; {loose}"))
+        .unwrap();
+}
+
+/// A chunk row whose ordinal is no integer. It sorts between ordinals 0 and 1.
+fn insert_unreadable_chunk(conn: &Connection, project: &str, task: &str) {
+    conn.execute(
+        "INSERT INTO retry_blob_refs VALUES (?1,?2,0.5,?3,1)",
+        params![project, task, BlobHash::of(b"x").to_string()],
+    )
+    .unwrap();
+}
+
+fn remove_unreadable_chunks(conn: &Connection) {
+    let removed = conn
+        .execute(
+            "DELETE FROM retry_blob_refs WHERE typeof(ordinal)='real'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(removed, 1);
+}
+
+fn is_unreadable_ordinal(result: Result<u64, SqliteError>, column: usize) {
+    assert!(
+        matches!(
+            &result,
+            Err(SqliteError::Sql(rusqlite::Error::InvalidColumnType(index, name, Type::Real)))
+                if *index == column && name == "ordinal"
+        ),
+        "{result:?}"
+    );
+}
+
+// A stray chunk row has nothing but its key to be reported by. An ordinal that
+// cannot be decoded is therefore incompatible storage and ends the walk: the
+// error is returned, no finding stands for the row, and the findings handed over
+// before it are not the whole of them.
+#[test]
+fn an_unreadable_headerless_ordinal_ends_the_walk_before_later_faults() {
+    let rig = rig();
+    allow_any_ordinal(&rig.conn);
+    insert(&rig.conn, "p", "a", 1, 1, Some(INLINE));
+    insert_chunk(&rig.conn, "p", "a", 0);
+    insert_unreadable_chunk(&rig.conn, "p", "a");
+    // Readable faults after it: of the same task, a later row and an orphan.
+    insert_chunk(&rig.conn, "p", "a", 1);
+    insert(&rig.conn, "p", "b", 0, 1, Some(INLINE));
+    insert_chunk(&rig.conn, "p", "gone", 0);
+
+    let (rows, found) = walk(&rig.conn, "p");
+
+    is_unreadable_ordinal(rows, 0);
+    assert_eq!(found, [headerless("a", 0)]);
+    // Without that one row the walk completes and reports each later fault.
+    remove_unreadable_chunks(&rig.conn);
+    assert_eq!(
+        verify(&rig.conn, "p").unwrap(),
+        (
+            2,
+            vec![
+                headerless("a", 0),
+                headerless("a", 1),
+                row("b", "attempt"),
+                orphan("gone", 0),
+            ]
+        )
+    );
+}
+
+#[test]
+fn an_unreadable_orphan_ordinal_ends_the_walk_before_later_faults() {
+    let rig = rig();
+    allow_any_ordinal(&rig.conn);
+    insert(&rig.conn, "p", "b", 0, 1, Some(INLINE));
+    insert_chunk(&rig.conn, "p", "gone", 0);
+    insert_unreadable_chunk(&rig.conn, "p", "gone");
+    insert_chunk(&rig.conn, "p", "gone", 1);
+    insert_chunk(&rig.conn, "p", "later", 0);
+
+    let (rows, found) = walk(&rig.conn, "p");
+
+    is_unreadable_ordinal(rows, 1);
+    assert_eq!(found, [row("b", "attempt"), orphan("gone", 0)]);
+    remove_unreadable_chunks(&rig.conn);
+    assert_eq!(
+        verify(&rig.conn, "p").unwrap(),
+        (
+            1,
+            vec![
+                row("b", "attempt"),
+                orphan("gone", 0),
+                orphan("gone", 1),
+                orphan("later", 0),
+            ]
+        )
+    );
+}
+
+// Under a readable header the chunk is not stray: the same value is damage of
+// that row, which is a finding, and the walk goes on.
+#[test]
+fn an_unreadable_ordinal_under_a_header_is_a_finding_and_the_walk_goes_on() {
+    let mut rig = rig();
+    allow_any_ordinal(&rig.conn);
+    put_chunked(&mut rig, "p", "a", "a");
+    let changed = rig
+        .conn
+        .execute("UPDATE retry_blob_refs SET ordinal=0.5 WHERE ordinal=1", [])
+        .unwrap();
+    assert_eq!(changed, 1);
+    insert(&rig.conn, "p", "b", 0, 1, Some(INLINE));
+
+    assert_eq!(
+        verify(&rig.conn, "p").unwrap(),
+        (2, vec![row("a", "column value"), row("b", "attempt")])
     );
 }
 
