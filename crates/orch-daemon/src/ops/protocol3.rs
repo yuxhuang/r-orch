@@ -14,11 +14,16 @@
 //!   `expected_revision` (R48);
 //! - [`list_page`]: the cursor-paged lists (R49).
 //!
+//! A dispatcher reaches storage through [`dispatch_change`], [`dispatch_get`]
+//! and [`dispatch_list`], which ask the authorization matrix
+//! ([`super::authorization`], T18) first. The functions they wrap take their
+//! caller as already authorized.
+//!
 //! What activation (plan T24) still has to do is in the receipt of the task that
 //! built this: decode a [`RequestFrame3`], build the principal and the lease scope
-//! from the authenticated connection, call the authorization matrix (T18) before
-//! [`execute_change`], and choose the clock.
+//! from the authenticated connection, call those entries, and choose the clock.
 
+use super::authorization::{Authority, Subject, authorize};
 use std::future::Future;
 use std::time::{Duration, Instant};
 
@@ -647,4 +652,80 @@ pub async fn list_page<S: Storage + ?Sized>(
         next_cursor,
         total: found.total,
     })
+}
+
+// -- dispatch --------------------------------------------------------------
+
+fn permit(authority: &Authority<'_>, request: &RequestFrame3) -> Result<(), ErrorBody> {
+    authorize(authority, Subject::Request(&request.req))
+}
+
+/// [`execute_change`] behind the authorization matrix (R52, R134): a refused
+/// caller causes no hash, admission, key lookup or write.
+pub async fn dispatch_change(
+    storage: &SqliteStorage,
+    authority: &Authority<'_>,
+    request: &RequestFrame3,
+    now_ms: i64,
+    change: impl FnOnce(&mut dyn UnitOfWork) -> store::Result<String> + Send + 'static,
+) -> Result<Executed, ErrorBody> {
+    execute_change(
+        storage,
+        authority.caller.clone(),
+        |_| permit(authority, request),
+        request,
+        now_ms,
+        change,
+    )
+    .await
+}
+
+/// [`dispatch_change`] on the port's reference implementation.
+#[doc(hidden)]
+pub async fn dispatch_reference_change<S: Storage + ?Sized>(
+    storage: &S,
+    authority: &Authority<'_>,
+    request: &RequestFrame3,
+    now_ms: i64,
+    change: impl FnOnce(&mut dyn UnitOfWork) -> store::Result<String> + Send + 'static,
+) -> Result<Executed, ErrorBody> {
+    execute_reference_change(
+        storage,
+        authority.caller.clone(),
+        |_| permit(authority, request),
+        request,
+        now_ms,
+        change,
+    )
+    .await
+}
+
+/// [`list_page`] behind the authorization matrix.
+pub async fn dispatch_list<S: Storage + ?Sized>(
+    storage: &S,
+    authority: &Authority<'_>,
+    request: &RequestFrame3,
+) -> Result<Page<Versioned<Value>>, ErrorBody> {
+    permit(authority, request)?;
+    list_page(storage, authority.caller.clone(), request).await
+}
+
+/// [`get_versioned`] behind the authorization matrix. The entity is the one the
+/// authorized request names, so the two cannot differ.
+pub async fn dispatch_get<S: Storage + ?Sized>(
+    storage: &S,
+    authority: &Authority<'_>,
+    request: &RequestFrame3,
+) -> Result<Option<Versioned<Value>>, ErrorBody> {
+    permit(authority, request)?;
+    let (kind, id) = match &request.req {
+        Request::TaskGet(args) => (EntityKind::Task, &args.id),
+        Request::GoalGet(args) => (EntityKind::Goal, &args.id),
+        Request::AgentGet(args) => (EntityKind::Agent, &args.id),
+        Request::TeamGet(args) => (EntityKind::Team, &args.id),
+        Request::RunGet(args) => (EntityKind::Run, &args.id),
+        Request::ContextGet(args) => (EntityKind::Context, &args.key),
+        _ => return Err(refuse("this operation does not read one entity")),
+    };
+    get_versioned(storage, authority.caller.clone(), kind, id).await
 }
