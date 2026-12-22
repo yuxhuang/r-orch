@@ -842,14 +842,20 @@ impl Orchestrator {
                         .await;
                         return Ok(true);
                     }
+                    let usage_feed = orch_core::UsageFeed::new(
+                        adapter.as_ref().expect("local adapter resolved").kind(),
+                    );
                     let usage_seed = super::collect::UsageSeed {
                         adapter: adapter.as_ref().expect("local adapter resolved").kind(),
                         requested_model: params.config.model.clone(),
+                        feed: usage_feed.clone(),
                     };
                     let execution = {
                         let _scope = reservation.expect("local launch reservation").enter();
                         self.execute_prepared(
-                            adapter.as_ref().expect("local adapter resolved").as_ref(), params,
+                            adapter.as_ref().expect("local adapter resolved").as_ref(),
+                            params,
+                            usage_feed,
                         )
                     };
                     let handle = match execution {

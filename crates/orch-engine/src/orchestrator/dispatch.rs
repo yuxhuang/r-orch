@@ -828,11 +828,13 @@ impl Orchestrator {
         }
         self.report_effort_diagnostics(&run.id, &agent.id, &diagnostics);
 
+        let usage_feed = orch_core::UsageFeed::new(adapter.kind());
         let usage_seed = super::collect::UsageSeed {
             adapter: adapter.kind(),
             requested_model: params.config.model.clone(),
+            feed: usage_feed.clone(),
         };
-        let handle = match self.execute_prepared(adapter.as_ref(), params) {
+        let handle = match self.execute_prepared(adapter.as_ref(), params, usage_feed) {
             Ok(handle) => handle,
             Err(err) => {
                 self.fail_before_spawn(
@@ -1165,9 +1167,10 @@ impl Orchestrator {
         &self,
         adapter: &dyn orch_core::adapter::Adapter,
         params: ExecuteParams,
+        usage: orch_core::UsageFeed,
     ) -> std::result::Result<orch_core::adapter::ExecuteHandle, orch_core::adapter::AdapterError>
     {
-        adapter.execute(params)
+        adapter.execute_observing(params, usage)
     }
 
     pub(super) async fn fail_before_spawn(

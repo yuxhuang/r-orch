@@ -1987,6 +1987,12 @@ message; T26 writes what spans the stack.
    `crates/orch-engine/src/orchestrator/tests/{collector_publication,token_eco}.rs`,
    `crates/orch-engine/src/orchestrator/collect/tap_bound_tests.rs` and
    `crates/orch-engine/tests/usage.rs`. Keep the collector clock barrier.
+   Keep the single-caller guard in `crates/orch-engine/tests/token_eco_preparation.rs` aligned
+   with the reviewed preparation call. Add one permanent test in `crates/orch-cli/src/logs.rs`
+   for TV-1. Feed the repeated failure’s persisted diagnostic fixture through the production
+   renderer and compare its single rendered diagnostic with the fixed-clock baseline. Verify
+   legacy tokens and terminal behavior alongside the persistence proof. Keep production CLI
+   behavior and the dependency direction unchanged.
 3. Freeze the implementation for independent code and security reviews in parallel. The lead checks both
    verdicts and resolves findings before acceptance. Qualify the admitted tree on Linux. The legacy vectors
    and mutation controls below are focused work. Normal Linux merge and changed-test qualification applies

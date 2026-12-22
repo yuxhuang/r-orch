@@ -326,6 +326,7 @@ async fn drive(
             Some(super::UsageSeed {
                 adapter,
                 requested_model: None,
+                feed: orch_core::UsageFeed::new(adapter),
             }),
         )
         .await

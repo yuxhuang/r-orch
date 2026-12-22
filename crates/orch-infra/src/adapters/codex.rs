@@ -6,13 +6,13 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use orch_core::RunUsage;
 use orch_core::adapter::{
     Adapter, AdapterError, AdapterTestResult, AgentEvent, AgentEventKind, ExecuteHandle,
     ExecuteParams,
 };
 use orch_core::clock::Clock;
 use orch_core::process::{DEFAULT_KILL_GRACE, ProcessManager, SpawnOptions, StdioMode};
+use orch_core::{RunUsage, UsageFeed};
 use orch_domain::{TokenUsage, extract_error_message, is_model_metadata_warning};
 use serde_json::{Map, Value};
 use tokio::io::AsyncWriteExt;
@@ -41,6 +41,50 @@ impl CodexAdapter {
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = clock;
         self
+    }
+
+    /// The one launch behind [`Adapter::execute`] and
+    /// [`Adapter::execute_observing`]: same child, same parser, with the feed
+    /// attached only to the second.
+    fn launch(
+        &self,
+        params: ExecuteParams,
+        usage: Option<UsageFeed>,
+    ) -> Result<ExecuteHandle, AdapterError> {
+        let args = build_args(&params)?;
+        let mut io = spawn_child(
+            &self.process_manager,
+            "codex",
+            &args,
+            SpawnOptions {
+                cwd: params.workspace,
+                env: params.env,
+                // stdin must be a pipe to carry the prompt.
+                stdin: StdioMode::Pipe,
+                inherit_env: params.inherit_env,
+            },
+            StderrPolicy::Tail,
+            &params.cancel,
+        )?;
+
+        // Codex has no native `--system-prompt`, so it is prepended.
+        write_prompt(
+            io.stdin.take(),
+            build_full_prompt(params.system_prompt.as_deref(), &params.prompt),
+        );
+
+        let pid = io.pid;
+        let clock = Arc::clone(&self.clock);
+        let events = match usage {
+            Some(usage) => streaming_events(
+                io,
+                observing_event_parser(clock, usage),
+                "Codex",
+                params.cancel,
+            ),
+            None => streaming_events(io, event_parser(clock), "Codex", params.cancel),
+        };
+        Ok(ExecuteHandle { pid, events })
     }
 }
 
@@ -127,6 +171,29 @@ fn event_parser(clock: Arc<dyn Clock>) -> impl FnMut(&str) -> Option<AgentEvent>
             last_error = Some((message, observation));
         }
         Some(event)
+    }
+}
+
+/// [`event_parser`], also offering `usage` the decoded top-level record of every
+/// line the parser drops: lifecycle starts, items with nothing to show, and a
+/// repeated failure it suppresses. What the parser emits is exactly what
+/// [`event_parser`] emits, so nothing else changes (ADR 0033). An emitted
+/// record never reaches the feed, and neither does anything nested in a
+/// record: the collector reads emitted events itself.
+fn observing_event_parser(
+    clock: Arc<dyn Clock>,
+    usage: UsageFeed,
+) -> impl FnMut(&str) -> Option<AgentEvent> + Send + 'static {
+    let mut parse = event_parser(clock);
+
+    move |line| {
+        let event = parse(line);
+        if event.is_none()
+            && let Ok(record) = serde_json::from_str::<Value>(line)
+        {
+            usage.observe_dropped(&record);
+        }
+        event
     }
 }
 
@@ -464,36 +531,15 @@ impl Adapter for CodexAdapter {
     }
 
     fn execute(&self, params: ExecuteParams) -> Result<ExecuteHandle, AdapterError> {
-        let args = build_args(&params)?;
-        let mut io = spawn_child(
-            &self.process_manager,
-            "codex",
-            &args,
-            SpawnOptions {
-                cwd: params.workspace,
-                env: params.env,
-                // stdin must be a pipe to carry the prompt.
-                stdin: StdioMode::Pipe,
-                inherit_env: params.inherit_env,
-            },
-            StderrPolicy::Tail,
-            &params.cancel,
-        )?;
+        self.launch(params, None)
+    }
 
-        // Codex has no native `--system-prompt`, so it is prepended.
-        write_prompt(
-            io.stdin.take(),
-            build_full_prompt(params.system_prompt.as_deref(), &params.prompt),
-        );
-
-        let pid = io.pid;
-        let events = streaming_events(
-            io,
-            event_parser(Arc::clone(&self.clock)),
-            "Codex",
-            params.cancel,
-        );
-        Ok(ExecuteHandle { pid, events })
+    fn execute_observing(
+        &self,
+        params: ExecuteParams,
+        usage: UsageFeed,
+    ) -> Result<ExecuteHandle, AdapterError> {
+        self.launch(params, Some(usage))
     }
 
     async fn stop(&self, pid: u32) -> orch_core::Result<()> {
@@ -1528,6 +1574,322 @@ mod tests {
             usage.observe_event("codex", &event);
             assert_eq!(usage.tokens_cache_write, write, "{write:?}");
             assert_eq!(usage.tokens_cache_read, Some(40));
+        }
+    }
+
+    // ── T28: the usage feed behind `execute_observing` (ADR 0033) ──────────
+
+    const F3: &str = r#"{"type":"turn.failed","error":{"message":"synthetic provider failure"},"usage":{"input_tokens":3,"output_tokens":1}}"#;
+    const S8: &str = r#"{"type":"turn.started","thread_id":"synthetic-thread","usage":{"input_tokens":8,"output_tokens":4}}"#;
+    const T0: &str =
+        r#"{"type":"thread.started","usage":{"output_tokens":0,"cached_input_tokens":2}}"#;
+
+    fn frozen() -> Arc<dyn Clock> {
+        Arc::new(orch_core::test_support::FixedClock::new())
+    }
+
+    /// What the legacy collector publishes if stdout ends after `lines`: each
+    /// emitted event observed in order, the feed drained before each of them
+    /// and once more at the end, as `collect.rs` does. Also the raw fold of the
+    /// same lines, and each line's emission (the plain parser's must be the
+    /// same).
+    fn ended_after(lines: &[&str]) -> (RunUsage, RunUsage, Vec<Option<AgentEvent>>) {
+        let feed = UsageFeed::new("codex");
+        let mut observing = observing_event_parser(frozen(), feed.clone());
+        let mut plain = event_parser(frozen());
+        let (mut collected, mut raw) = (RunUsage::default(), RunUsage::default());
+        let mut emitted = Vec::new();
+        for line in lines {
+            let event = observing(line);
+            assert_eq!(event, plain(line), "emission differs for {line}");
+            if let Ok(record) = serde_json::from_str::<Value>(line) {
+                raw.observe_output("codex", &record);
+            }
+            if let Some(event) = &event {
+                feed.drain_into(&mut collected);
+                collected.observe_event("codex", event);
+            }
+            emitted.push(event);
+        }
+        feed.drain_into(&mut collected);
+        (collected, raw, emitted)
+    }
+
+    fn counts(usage: &RunUsage) -> [Option<i64>; 5] {
+        [
+            usage.tokens_input,
+            usage.tokens_output,
+            usage.tokens_reasoning,
+            usage.tokens_cache_read,
+            usage.tokens_cache_write,
+        ]
+    }
+
+    /// Check every prefix of `lines`: the published usage equals the raw
+    /// fold, and the emission pattern is the expected one.
+    fn assert_prefix_parity(lines: &[&str], emission: &[bool]) {
+        assert_eq!(lines.len(), emission.len());
+        for end in 1..=lines.len() {
+            let (collected, raw, emitted) = ended_after(&lines[..end]);
+            assert_eq!(collected, raw, "prefix of {end}: {:?}", &lines[..end]);
+            assert_eq!(
+                emitted.iter().map(Option::is_some).collect::<Vec<_>>(),
+                emission[..end],
+                "emission of prefix {end}"
+            );
+        }
+    }
+
+    #[test]
+    fn failure_start_failure_is_observed_as_3_then_8_then_3_with_one_diagnostic() {
+        // TV-1.
+        let lines = [F3, S8, F3];
+        assert_prefix_parity(&lines, &[true, false, false]);
+        let published: Vec<_> = (1..=3)
+            .map(|end| counts(&ended_after(&lines[..end]).0)[..2].to_vec())
+            .collect();
+        assert_eq!(
+            published,
+            [
+                vec![Some(3), Some(1)],
+                vec![Some(8), Some(4)],
+                vec![Some(3), Some(1)]
+            ]
+        );
+    }
+
+    #[test]
+    fn a_long_run_of_repeats_and_both_start_kinds_keeps_prefix_parity() {
+        // TV-1b.
+        let lines = [F3, F3, S8, F3, F3, T0, F3, F3];
+        assert_prefix_parity(
+            &lines,
+            &[true, false, false, false, false, false, false, false],
+        );
+        let after_t0 = ended_after(&lines[..6]).0;
+        assert_eq!(counts(&after_t0), [Some(3), Some(0), None, Some(2), None]);
+        let last = ended_after(&lines).0;
+        assert_eq!(counts(&last), [Some(3), Some(1), None, Some(2), None]);
+    }
+
+    #[test]
+    fn a_start_only_stream_publishes_the_start() {
+        // TV-4, without a framing loss.
+        assert_prefix_parity(&[S8], &[false]);
+        assert_eq!(
+            counts(&ended_after(&[S8]).0),
+            [Some(8), Some(4), None, None, None]
+        );
+    }
+
+    #[test]
+    fn a_real_correction_after_a_start_is_emitted_as_the_baseline_emits_it() {
+        // TV-5: failure 3, start 8, the same failure now reporting 5.
+        let five = F3.replace("\"input_tokens\":3", "\"input_tokens\":5");
+        let lines = [F3, S8, five.as_str()];
+        assert_prefix_parity(&lines, &[true, false, true]);
+        assert_eq!(ended_after(&lines).0.tokens_input, Some(5));
+    }
+
+    #[test]
+    fn a_model_restored_by_a_suppressed_repeat_is_observed_in_order() {
+        // TV-5b: a model-only start between two identical failures.
+        let model_only = r#"{"type":"turn.started","model":"synthetic-model-x"}"#;
+        let lines = [F3, model_only, F3];
+        assert_prefix_parity(&lines, &[true, false, false]);
+        assert_eq!(
+            ended_after(&lines[..2]).0.model.as_deref(),
+            Some("synthetic-model-x")
+        );
+        // TV-5c: the failure's own model A, a start naming B, the failure again.
+        let with_a = F3.replace(r#""usage""#, r#""model":"model-a","usage""#);
+        let b = r#"{"type":"turn.started","model":"model-b"}"#;
+        let lines = [with_a.as_str(), b, with_a.as_str()];
+        assert_prefix_parity(&lines, &[true, false, false]);
+        let models: Vec<_> = (1..=3)
+            .map(|end| ended_after(&lines[..end]).0.model)
+            .collect();
+        assert_eq!(
+            models,
+            [
+                Some("model-a".to_owned()),
+                Some("model-b".to_owned()),
+                Some("model-a".to_owned())
+            ]
+        );
+    }
+
+    #[test]
+    fn items_and_starts_that_cannot_supply_usage_leave_the_prefix_unchanged() {
+        // TV-6.
+        let ignored = [
+            r#"{"type":"turn.started"}"#,
+            r#"{"type":"turn.started","usage":{"input_tokens":"x"}}"#,
+            r#"{"type":"turn.started","item":{"usage":{"input_tokens":8}}}"#,
+            r#"{"type":"item.started","usage":{"input_tokens":8},"model":"m"}"#,
+            r#"{"type":"turn.started","model":"   "}"#,
+            r#"{"type":"turn.started","model":"bad\u0007model"}"#,
+            r#"{"type":"item.completed","item":{"type":"reasoning","usage":{"input_tokens":8}}}"#,
+            "not json",
+        ];
+        let before = ended_after(&[F3]).0;
+        for line in ignored {
+            let (collected, raw, _) = ended_after(&[F3, line]);
+            assert_eq!(collected, raw, "{line}");
+            if line != "not json" {
+                assert_eq!(collected, before, "{line}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_nested_error_is_never_fed_whatever_its_suppressed_repeat_carries() {
+        // TV-7 and M-c: the emitted nested error reports 9 through the event
+        // fold (a pre-existing carrier difference, E2). A silent start 8 and the
+        // identical nested repeat follow. The repeat is suppressed, and feeding
+        // its nested item would make it 9 again.
+        let nested = r#"{"type":"item.completed","item":{"type":"error","message":"synthetic nested failure","usage":{"input_tokens":9}}}"#;
+        let (collected, raw, emitted) = ended_after(&[nested, S8, nested]);
+        assert_eq!(
+            emitted.iter().map(Option::is_some).collect::<Vec<_>>(),
+            [true, false, false]
+        );
+        assert_eq!(collected.tokens_input, Some(8));
+        // The raw fold ignores `item.completed` entirely, so its 8 is the start's too.
+        assert_eq!(raw.tokens_input, Some(8));
+        // The emitted nested error itself keeps its E2 behaviour.
+        assert_eq!(ended_after(&[nested]).0.tokens_input, Some(9));
+    }
+
+    #[test]
+    fn a_start_between_events_is_applied_before_the_next_event_is_observed() {
+        // TV-14: silent start 8, then failure 3, then EOF. The failure is the
+        // later report, so the run ends at 3. Draining only at the end gives 8,
+        // and draining after the event is observed gives 8 too.
+        let lines = [S8, F3];
+        assert_prefix_parity(&lines, &[false, true]);
+        assert_eq!(ended_after(&lines).0.tokens_input, Some(3));
+        // TV-11: and a message between does not move the order.
+        let message = r#"{"type":"item.completed","item":{"type":"agent_message","text":"hello"}}"#;
+        let lines = [F3, S8, message, F3];
+        assert_prefix_parity(&lines, &[true, false, true, true]);
+        let inputs: Vec<_> = (1..=4)
+            .map(|end| ended_after(&lines[..end]).0.tokens_input)
+            .collect();
+        assert_eq!(inputs, [Some(3), Some(8), Some(8), Some(3)]);
+    }
+
+    #[tokio::test]
+    async fn the_stream_parses_no_line_ahead_of_the_event_in_hand() {
+        // A1: the collector holds event n while the parser has not yet read line
+        // n+1, so what the feed holds at that point is what preceded the event.
+        let later_start = r#"{"type":"turn.started","usage":{"input_tokens":5}}"#;
+        let stdout = [S8, F3, later_start, ""].join("\n");
+        let io = ChildIo {
+            pid: 4242,
+            stdout: Some(Box::new(std::io::Cursor::new(stdout.into_bytes()))),
+            stderr: None,
+            stdin: None,
+            exit: ExitSignal::resolved(ExitOutcome {
+                code: Some(0),
+                signal: None,
+            }),
+            stderr_tail: Default::default(),
+        };
+        let feed = UsageFeed::new("codex");
+        let mut stream = streaming_events(
+            io,
+            observing_event_parser(frozen(), feed.clone()),
+            "Codex",
+            CancellationToken::new(),
+        );
+        let pending = || {
+            let mut usage = RunUsage::default();
+            feed.drain_into(&mut usage);
+            usage
+        };
+        let failure = stream.next().await.unwrap().unwrap();
+        assert_eq!(failure.kind, AgentEventKind::Error);
+        // The start before the failure is parsed; the one after is not.
+        assert_eq!(pending().tokens_input, Some(8));
+        assert_eq!(pending(), RunUsage::default());
+        assert!(stream.next().await.is_none());
+        assert_eq!(pending().tokens_input, Some(5));
+    }
+
+    /// A reader that fails as soon as it is polled.
+    struct FailingRead;
+
+    impl tokio::io::AsyncRead for FailingRead {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            _: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Err(std::io::Error::other("synthetic read failure")))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_read_error_after_a_start_ends_the_stream_with_the_start_in_the_feed() {
+        // The run fails at the read, not at the start: the stream throws once and
+        // ends, and the start parsed before the failure is still the feed's.
+        let prefix = format!("{F3}\n{S8}\n");
+        let io = ChildIo {
+            pid: 4242,
+            stdout: Some(Box::new(tokio::io::AsyncReadExt::chain(
+                std::io::Cursor::new(prefix.into_bytes()),
+                FailingRead,
+            ))),
+            stderr: None,
+            stdin: None,
+            exit: ExitSignal::resolved(ExitOutcome {
+                code: Some(0),
+                signal: None,
+            }),
+            stderr_tail: Default::default(),
+        };
+        let feed = UsageFeed::new("codex");
+        let mut stream = streaming_events(
+            io,
+            observing_event_parser(frozen(), feed.clone()),
+            "Codex",
+            CancellationToken::new(),
+        );
+        assert_eq!(
+            stream.next().await.unwrap().unwrap().kind,
+            AgentEventKind::Error
+        );
+        let failure = stream.next().await.unwrap().unwrap_err();
+        assert!(
+            failure.message.contains("synthetic read failure"),
+            "{failure}"
+        );
+        assert!(stream.next().await.is_none());
+        let mut usage = RunUsage::default();
+        feed.drain_into(&mut usage);
+        assert_eq!(counts(&usage)[..2], [Some(8), Some(4)]);
+    }
+
+    #[test]
+    fn the_observing_parser_equals_the_plain_parser_on_every_vector() {
+        // TV-8 at the parser: `ended_after` already asserts equality per line.
+        for lines in [
+            vec![F3, S8, F3],
+            vec![F3, F3, S8, F3, F3, T0, F3, F3],
+            vec![S8, F3],
+            vec![
+                "",
+                "  ",
+                "not json",
+                "{}",
+                "null",
+                "[]",
+                "7",
+                r#"{"type":7}"#,
+            ],
+        ] {
+            ended_after(&lines);
         }
     }
 }

@@ -312,6 +312,166 @@ mod tests {
         assert!(line.ends_with(&format!("✕ {diagnostic}")), "{line}");
     }
 
+    #[tokio::test]
+    async fn tv1_repeated_codex_failure_renders_one_persisted_diagnostic_as_without_a_start() {
+        use std::{sync::Arc, time::Duration};
+
+        use orch_core::adapter::AdapterRegistry;
+        use orch_core::process::ExitOutcome;
+        use orch_core::storage::RunStore;
+        use orch_core::test_support::{
+            FIXED_NOW_ISO, FakeAgentStore, FakeProcessManager, FakeStateStore, FakeTaskStore,
+            FakeTemplateEngine, FakeWorkspaceManager, FixedClock, SeqIdGenerator, make_agent,
+            make_task,
+        };
+        use orch_core::workspace::PrepareResult;
+        use orch_domain::{AdapterErrorKind, Agent, Task, TaskStatus, TokenUsage, default_config};
+        use orch_engine::events::EventBus;
+        use orch_engine::lock::InMemoryLock;
+        use orch_engine::orchestrator::{Orchestrator, OrchestratorDeps};
+        use orch_engine::review_runner::ProcessCommandRunner;
+        use orch_engine::{AgentService, RunService, TaskService};
+        use orch_infra::adapters::CodexAdapter;
+        use orch_infra::storage::{FileRunStore, Paths};
+
+        // Same TV-1 process inputs as the engine usage test. The RunEvent
+        // passed to the renderer comes from the collector's JSONL readback.
+        const FAILURE_3: &str = r#"{"type":"turn.failed","error":{"message":"synthetic provider failure"},"usage":{"input_tokens":3,"output_tokens":1}}"#;
+        const START_8: &str =
+            r#"{"type":"turn.started","usage":{"input_tokens":8,"output_tokens":4}}"#;
+
+        async fn collect(lines: &[&str]) -> (TaskStatus, Run, Vec<RunEvent>) {
+            let project = tempfile::tempdir().unwrap();
+            let task = Task {
+                max_attempts: 1,
+                ..make_task()
+            };
+            let agent = Agent {
+                adapter: "codex".into(),
+                ..make_agent()
+            };
+            let task_id = task.id.clone();
+            let tasks = Arc::new(FakeTaskStore::with_tasks(vec![task]));
+            let agents = Arc::new(FakeAgentStore::with_agents(vec![agent]));
+            let state = Arc::new(FakeStateStore::new());
+            let paths = Paths::new(project.path());
+            let runs = Arc::new(FileRunStore::new(paths.clone()));
+            let clock = Arc::new(FixedClock::new());
+            let ids = Arc::new(SeqIdGenerator::new());
+            let events = Arc::new(EventBus::new());
+            let config = default_config();
+            let processes = Arc::new(
+                FakeProcessManager::new()
+                    .with_stdout_lines(lines)
+                    .with_exit(ExitOutcome {
+                        code: Some(1),
+                        signal: None,
+                    }),
+            );
+            let mut adapters = AdapterRegistry::new();
+            adapters.register(Arc::new(
+                CodexAdapter::new(processes.clone()).with_clock(clock.clone()),
+            ));
+            let workspace = FakeWorkspaceManager::new();
+            workspace.set_prepare_result(PrepareResult {
+                path: project.path().to_str().unwrap().to_owned(),
+                branch: None,
+            });
+            let orchestrator = Orchestrator::new(OrchestratorDeps {
+                task_store: tasks.clone(),
+                agent_store: agents.clone(),
+                run_store: runs.clone(),
+                state_store: state.clone(),
+                adapters: Arc::new(adapters),
+                workspace: Arc::new(workspace),
+                templates: Arc::new(FakeTemplateEngine::new()),
+                processes,
+                events: events.clone(),
+                task_service: Arc::new(TaskService::new(
+                    tasks.clone(),
+                    agents.clone(),
+                    events.clone(),
+                    config.clone(),
+                    clock.clone(),
+                    ids.clone(),
+                    None,
+                )),
+                agent_service: Arc::new(AgentService::new(
+                    agents,
+                    state,
+                    events.clone(),
+                    config.clone(),
+                    ids.clone(),
+                )),
+                run_service: Arc::new(RunService::new(runs, events, clock.clone(), ids)),
+                clock,
+                lock: Arc::new(InMemoryLock::new()),
+                command_runner: Arc::new(ProcessCommandRunner),
+                config,
+                project_root: project.path().to_owned(),
+                context_store: None,
+                message_service: None,
+                goal_store: None,
+                skill_loader: None,
+            });
+            orchestrator.enable_daemon_mode();
+            orchestrator.daemon_tick(true).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), orchestrator.wait_for_collectors())
+                .await
+                .expect("TV-1 collector must finish");
+
+            let reader = FileRunStore::new(paths);
+            let mut runs = reader.list_for_task(&task_id).await.unwrap();
+            assert_eq!(runs.len(), 1, "one attempted run");
+            let run = runs.remove(0);
+            let events = reader.read_events(&run.id).await.unwrap();
+            (tasks.peek(&task_id).unwrap().status, run, events)
+        }
+
+        let (baseline_task, baseline_run, baseline_events) = collect(&[FAILURE_3, FAILURE_3]).await;
+        let (task, run, events) = collect(&[FAILURE_3, START_8, FAILURE_3]).await;
+
+        let tokens = TokenUsage {
+            input: 3,
+            output: 1,
+            reasoning: 0,
+            cache_read: 0,
+            cache_write: 0,
+            total: 4,
+        };
+        for (status, persisted_run) in [(baseline_task, &baseline_run), (task, &run)] {
+            assert_eq!(status, TaskStatus::Failed);
+            assert_eq!(persisted_run.status, RunStatus::Failed);
+            assert_eq!(persisted_run.finished_at.as_deref(), Some(FIXED_NOW_ISO));
+            assert_eq!(persisted_run.tokens.as_ref(), Some(&tokens));
+            assert_eq!(
+                persisted_run.error.as_deref(),
+                Some("Codex process exited with code 1")
+            );
+            assert_eq!(persisted_run.error_kind, Some(AdapterErrorKind::Unknown));
+        }
+
+        let raw = format!(r#"{{"message":"synthetic provider failure","raw":{FAILURE_3}}}"#);
+        let render = |stored: &[RunEvent]| {
+            let [diagnostic] = stored else {
+                panic!("expected exactly one stored diagnostic, got {stored:?}");
+            };
+            assert_eq!(diagnostic.event_type, RunEventType::Error);
+            assert_eq!(diagnostic.timestamp, FIXED_NOW_ISO);
+            assert_eq!(diagnostic.data.as_str(), Some(raw.as_str()));
+            format_event(&Styles::plain(), diagnostic)
+        };
+        let baseline_line = render(&baseline_events);
+        assert_eq!(
+            baseline_line,
+            format!(
+                r#"  {}  ✕ {{"message":"synthetic provider failure","raw":{{"type":"turn.failed","error":{{"me"#,
+                local_time(FIXED_NOW_ISO)
+            )
+        );
+        assert_eq!(render(&events), baseline_line);
+    }
+
     #[test]
     fn the_live_renderer_covers_the_documented_shapes_and_drops_the_rest() {
         let styles = Styles::plain();

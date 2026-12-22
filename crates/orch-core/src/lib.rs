@@ -57,5 +57,5 @@ pub use template::{
     MessageContext, ProjectContext, PromptContext, RetryContext, SharedContextEntry, TaskContext,
     TemplateEngine,
 };
-pub use usage::{RunUsage, RunUsageObserver};
+pub use usage::{RunUsage, RunUsageObserver, UsageFeed};
 pub use workspace::{MergeResult, PrepareResult, WorkspaceManager};
