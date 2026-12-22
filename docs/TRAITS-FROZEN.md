@@ -826,6 +826,10 @@ inactive code, under ADR 0017 decisions 3 and 23. The approval does not cover ru
 production registration, activation or the migration that would store the job's due time. A further method on this or
 another frozen trait needs a new owner decision.
 
+**Result shape: 2026-12-22, E450, within the E448 approval.** The result of a successful call gains one closed value,
+`extent`: the approved operation reports "everything copied" and "part of it" (R137), and the two frame counts alone
+cannot tell them apart when commits arrive during the call. No method is added.
+
 A separate port, so that the maintenance job can hold it without naming a backend. It is not a supertrait of `Storage`
 and changes no existing item. It reports facts; scheduling, the names of a call's outcome, the timer and the reports are
 the job's.
@@ -834,8 +838,9 @@ the job's.
 // orch_core::store::wal
 pub struct WalFrames { pub log: u64, pub copied: u64 }
 pub struct WalBacklog { pub bytes: Option<u64>, pub oldest_read: Option<Duration> }
+pub enum CheckpointExtent { Complete, Remaining, Uncertain }
 pub struct CheckpointFacts {
-    pub before: Option<WalFrames>, pub after: WalFrames,
+    pub before: Option<WalFrames>, pub after: WalFrames, pub extent: CheckpointExtent,
     pub oldest_read: Option<Duration>, pub interrupted_reads: usize,
 }
 pub enum CheckpointCall { Succeeded(CheckpointFacts), Busy, Failed }
@@ -851,11 +856,21 @@ pub trait WalStore: Send + Sync {        // #[async_trait]; both default to Unre
 - **Backlog.** Frames not yet copied, times the page size, from the writer's commit callback and each checkpoint's result.
   No checkpoint is run to learn it and no file is read. Where the log's generation cannot be told it is the larger count.
   `None` means that nothing has reported since open. It still answers after storage has failed, and not after close.
-- **One call.** A passive checkpoint on its own connection, followed by the R127 interruption. `Err` means that no call was
-  made. `Busy` is `SQLITE_BUSY` or `SQLITE_LOCKED`; `Failed` is any other failed result, and a fatal one latches the
-  shared failure state as before (R140).
-- **Credit.** `before` is present only when it is of the same generation as `after`. When it is `None` the frames copied
-  by the call are unknown and none may be credited; so it is for the first call after open.
+- **One call.** A passive checkpoint on its own connection, followed by the R127 interruption. Calls are made one at a
+  time, and a call that waited for another is admitted again: after a close or a fatal failure it makes no checkpoint.
+  A fatal result latches the shared failure state (R140) before the next call is admitted. `Err` means that no call was
+  made. `Busy` is `SQLITE_BUSY` or `SQLITE_LOCKED`; `Failed` is any other failed result.
+- **Setup failures.** A failure while the call is being set up, such as opening its connection, is `Failed` although
+  SQLite was not asked to checkpoint. R137 counts it as a failed call: it moves no timer and the job tries again.
+- **What is left.** `extent` is settled when the result is captured and counts the commits published by then.
+  `Complete`: no frame was left. `Remaining`: frames were left, held back by a read or committed while the call ran.
+  `Uncertain`: it cannot be told, because the writer was writing or the log may have started again during the call.
+  Only `Complete` says that everything was copied, so `after.copied == after.log` alone says nothing of the kind.
+- **Reads.** An `Uncertain` call interrupts no read. A read that holds back every frame while the writer keeps writing
+  is interrupted by the first call that no write overlaps.
+- **Credit.** `before` is present only when it is of the same generation as `after` and `extent` is not `Uncertain`. When
+  it is `None` the frames copied by the call are unknown and none may be credited; so it is for the first call after
+  open.
 
 Implemented by `orch_infra::sqlite::SqliteStorage`. The file reference and the memory fake do not implement it. No
 production caller exists.

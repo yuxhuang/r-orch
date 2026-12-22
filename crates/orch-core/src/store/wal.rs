@@ -33,15 +33,32 @@ pub struct WalBacklog {
     pub oldest_read: Option<Duration>,
 }
 
+/// What a successful call left to copy, settled when its result was captured and counting
+/// the commits published by then (R137).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckpointExtent {
+    /// No frame of the log was left to copy.
+    Complete,
+    /// Frames were left: held back by a read, or committed while the call ran.
+    Remaining,
+    /// It cannot be told: the writer was writing, or the log may have started again while
+    /// the call ran. It is never to be read as complete, `before` is `None` and the call
+    /// interrupts no read.
+    Uncertain,
+}
+
 /// One successful passive checkpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CheckpointFacts {
     /// The counts before the call, present only when they are of the same generation of
     /// the log as `after`, so that `after.copied - before.copied` is what was copied
-    /// since. `None`: that cannot be told, and no copy may be credited.
+    /// since. `None`: that cannot be told, and no copy may be credited. It is always
+    /// `None` when `extent` is `Uncertain`.
     pub before: Option<WalFrames>,
-    /// The counts that this call returned. Commits made while it ran may be absent.
+    /// The counts that this call returned. Commits made while it ran may be absent, so
+    /// equal counts here do not say that nothing was left: `extent` does.
     pub after: WalFrames,
+    pub extent: CheckpointExtent,
     /// Age of the oldest read that was open when the call returned.
     pub oldest_read: Option<Duration>,
     /// Reads that this call interrupted (R127).
@@ -54,7 +71,8 @@ pub enum CheckpointCall {
     Succeeded(CheckpointFacts),
     /// `SQLITE_BUSY` or `SQLITE_LOCKED`.
     Busy,
-    /// Any other failed result.
+    /// Any other failed result, one met while the call was being set up (opening its
+    /// connection) included: R137 counts that as a failed call too.
     Failed,
 }
 

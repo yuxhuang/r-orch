@@ -1,7 +1,7 @@
 //! The write-ahead-log port over this storage (`orch_core::store::wal`). It schedules
 //! nothing: the calls are made by whoever holds the port.
 use super::*;
-use orch_core::store::wal::{CheckpointCall, CheckpointFacts, WalBacklog, WalStore};
+use orch_core::store::wal::{CheckpointCall, CheckpointFacts, WalBacklog, WalFrames, WalStore};
 
 fn busy(error: &SqliteError) -> bool {
     matches!(
@@ -30,25 +30,32 @@ impl WalStore for SqliteStorage {
         outbound::owner(&caller)?;
         port(self.owner.shared.available())?;
         match self.checkpoint_counted().await {
-            Ok((observation, before)) => Ok(
+            Ok((observation, counted)) => Ok(
                 match (
                     u64::try_from(observation.log_frames),
                     u64::try_from(observation.checkpointed_frames),
+                    counted,
                 ) {
-                    (Ok(log), Ok(copied)) => CheckpointCall::Succeeded(CheckpointFacts {
-                        before,
-                        after: WalFrames { log, copied },
-                        oldest_read: observation.oldest_read,
-                        interrupted_reads: observation.interrupted,
-                    }),
+                    (Ok(log), Ok(copied), Some(counted)) => {
+                        CheckpointCall::Succeeded(CheckpointFacts {
+                            before: counted.before,
+                            extent: counted.extent,
+                            after: WalFrames { log, copied },
+                            oldest_read: observation.oldest_read,
+                            interrupted_reads: observation.interrupted,
+                        })
+                    }
                     // SQLite answers -1 where it has no counts to give.
                     _ => CheckpointCall::Failed,
                 },
             ),
-            // Closed or latched since the check above: no call was made.
-            Err(error @ (SqliteError::WriterClosed | SqliteError::StorageUnavailable(_))) => {
-                port(Err(error))
-            }
+            // Closed, failed or over its memory budget since the check above: no call
+            // was made.
+            Err(
+                error @ (SqliteError::WriterClosed
+                | SqliteError::StorageUnavailable(_)
+                | SqliteError::Memory(_)),
+            ) => port(Err(error)),
             Err(error) if busy(&error) => Ok(CheckpointCall::Busy),
             Err(_) => Ok(CheckpointCall::Failed),
         }

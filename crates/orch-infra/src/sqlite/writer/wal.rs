@@ -1,7 +1,7 @@
-//! The logical backlog of the log (R126) and the same-generation counts of a checkpoint
-//! call (R137), kept from SQLite's own counts alone: the writer's commit callback (frames
-//! in the log) and each checkpoint's result (frames in the log and frames copied). No
-//! checkpoint is run to learn them and no file is read.
+//! The logical backlog of the log (R126), the same-generation counts of a checkpoint call
+//! and what it left to copy (R137), kept from SQLite's own counts alone: the writer's
+//! commit callback (frames in the log) and each checkpoint's result (frames in the log and
+//! frames copied). No checkpoint is run to learn them and no file is read.
 //!
 //! What the counts do not say is whether the log has started again. SQLite starts it again
 //! only inside a write, and only when every frame of it has been copied. So a report
@@ -9,12 +9,18 @@
 //! none, and a report after a complete copy that is no smaller may be either. That last
 //! case counts every frame of the report and credits no copy.
 //!
+//! A result alone does not say what is left either. SQLite takes the size of the log from
+//! the copy of the header that it read before copying, so later commits are not in it, and
+//! it reads the copied count afterwards, so a new start between the two answers the old
+//! size beside no copied frame. What the writer did meanwhile settles it, and where that
+//! cannot be told the result is uncertain.
+//!
 //! Only checkpoints that pass through `begin_call` are known here. Every checkpoint of a
 //! database that a job reads through this has to. The one that does not is offline import's
 //! growth admission (`growth::admit`), which truncates on the writer's connection while no
 //! daemon, and so no job, is running.
-use orch_core::store::wal::WalFrames;
-use std::sync::atomic::{AtomicBool, Ordering};
+use orch_core::store::wal::{CheckpointExtent, WalFrames};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 #[derive(Default)]
@@ -24,13 +30,15 @@ pub(in crate::sqlite) struct WalLog {
     counts: Mutex<Counts>,
     writer: OnceLock<WriterSide>,
     #[cfg(test)]
-    during_call: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    pub(in crate::sqlite) seams: Seams,
 }
 
 struct WriterSide {
     page_size: u64,
     // Set around the writer's COMMIT, inside which SQLite reports the commit.
     committing: Arc<AtomicBool>,
+    // Counted up as the writer enters and leaves a transaction: odd while one is open.
+    transactions: Arc<AtomicU64>,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -42,13 +50,89 @@ struct Counts {
     // `log` and `copied` were both told by SQLite, for one generation.
     known: bool,
     commits: u64,
+    // The writer's last report, and the reports that were no larger than the one before.
+    // A commit adds at least one frame, so each of those is a new start of the log.
+    reported: u64,
+    new_starts: u64,
 }
 
-pub(in crate::sqlite) struct Call<'a> {
+/// The one checkpoint slot.
+pub(in crate::sqlite) struct Slot<'a> {
     wal: &'a WalLog,
     _one: MutexGuard<'a, ()>,
+}
+
+/// One checkpoint in flight, from just before SQLite is called.
+pub(in crate::sqlite) struct Call<'a> {
+    wal: &'a WalLog,
     before: Option<WalFrames>,
     commits: u64,
+    new_starts: u64,
+    transactions: u64,
+}
+
+/// What a call's result says, settled as the result is captured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::sqlite) struct Counted {
+    /// The counts before the call, where a copy may be credited from them (R137).
+    pub(in crate::sqlite) before: Option<WalFrames>,
+    pub(in crate::sqlite) extent: CheckpointExtent,
+}
+
+#[cfg(test)]
+type Hook = Mutex<Option<Box<dyn FnOnce() + Send>>>;
+
+/// Where a test steps into a call.
+#[cfg(test)]
+#[derive(Default)]
+pub(in crate::sqlite) struct Seams {
+    during_call: Hook,
+    at_release: Hook,
+    failing_call: Mutex<Option<std::ffi::c_int>>,
+    waiting: AtomicU64,
+    begun: AtomicU64,
+}
+
+#[cfg(test)]
+impl Seams {
+    /// Runs `during` once, after the next checkpoint has returned and before its result
+    /// is applied.
+    pub(in crate::sqlite) fn during_next_call(&self, during: impl FnOnce() + Send + 'static) {
+        *lock(&self.during_call) = Some(Box::new(during));
+    }
+    /// Runs `check` once, as the slot is next given up.
+    pub(in crate::sqlite) fn at_next_release(&self, check: impl FnOnce() + Send + 'static) {
+        *lock(&self.at_release) = Some(Box::new(check));
+    }
+    /// The next call answers `code` in place of asking SQLite.
+    pub(in crate::sqlite) fn fail_next_call(&self, code: std::ffi::c_int) {
+        *lock(&self.failing_call) = Some(code);
+    }
+    pub(in crate::sqlite) fn injected_failure(&self) -> Option<rusqlite::Error> {
+        lock(&self.failing_call)
+            .take()
+            .map(|code| rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None))
+    }
+    /// Calls that have asked for the slot, and calls that have gone on to SQLite.
+    pub(in crate::sqlite) fn waiting_and_begun(&self) -> (u64, u64) {
+        (
+            self.waiting.load(Ordering::SeqCst),
+            self.begun.load(Ordering::SeqCst),
+        )
+    }
+    fn run(hook: &Hook) {
+        let hook = lock(hook).take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        Seams::run(&self.wal.seams.at_release);
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -56,10 +140,16 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl WalLog {
-    pub(super) fn attach(&self, page_size: u64, committing: Arc<AtomicBool>) {
+    pub(super) fn attach(
+        &self,
+        page_size: u64,
+        committing: Arc<AtomicBool>,
+        transactions: Arc<AtomicU64>,
+    ) {
         let _ = self.writer.set(WriterSide {
             page_size,
             committing,
+            transactions,
         });
     }
 
@@ -78,6 +168,16 @@ impl WalLog {
         counts.log = frames;
         counts.seen = true;
         counts.commits += 1;
+        if frames <= counts.reported {
+            counts.new_starts += 1;
+        }
+        counts.reported = frames;
+    }
+
+    fn transactions(&self) -> u64 {
+        self.writer
+            .get()
+            .map_or(0, |writer| writer.transactions.load(Ordering::SeqCst))
     }
 
     /// Unscaled until a writer is attached, which is before storage serves any call.
@@ -89,41 +189,44 @@ impl WalLog {
             .then(|| (counts.log - counts.copied).saturating_mul(page_size))
     }
 
-    /// Call before a checkpoint, and `finish` with its result. A call that failed is
-    /// dropped instead: it copied nothing that SQLite records.
-    pub(in crate::sqlite) fn begin_call(&self) -> Call<'_> {
-        let one = lock(&self.calls);
-        let counts = *lock(&self.counts);
-        Call {
+    /// Wait for the one checkpoint slot.
+    pub(in crate::sqlite) fn slot(&self) -> Slot<'_> {
+        #[cfg(test)]
+        self.seams.waiting.fetch_add(1, Ordering::SeqCst);
+        Slot {
             wal: self,
-            _one: one,
+            _one: lock(&self.calls),
+        }
+    }
+}
+
+impl Slot<'_> {
+    /// Call just before a checkpoint, and `finish` with its result. A call that failed is
+    /// dropped instead: it copied nothing that SQLite records.
+    pub(in crate::sqlite) fn begin(&self) -> Call<'_> {
+        #[cfg(test)]
+        self.wal.seams.begun.fetch_add(1, Ordering::SeqCst);
+        let transactions = self.wal.transactions();
+        let counts = *lock(&self.wal.counts);
+        Call {
+            wal: self.wal,
             before: counts.known.then_some(WalFrames {
                 log: counts.log,
                 copied: counts.copied,
             }),
             commits: counts.commits,
+            new_starts: counts.new_starts,
+            transactions,
         }
-    }
-
-    /// Runs `during` once, after the next checkpoint has returned and before its result
-    /// is applied.
-    #[cfg(test)]
-    pub(in crate::sqlite) fn during_next_call(&self, during: impl FnOnce() + Send + 'static) {
-        *lock(&self.during_call) = Some(Box::new(during));
     }
 }
 
 impl Call<'_> {
-    /// Apply the call's result, and answer the counts before it where they are of the
-    /// same generation as that result.
-    pub(in crate::sqlite) fn finish(self, log: u64, copied: u64) -> Option<WalFrames> {
+    /// Apply the call's result, and answer what it left and the counts before it where
+    /// they are of the same generation as that result.
+    pub(in crate::sqlite) fn finish(self, log: u64, copied: u64) -> Counted {
         #[cfg(test)]
-        {
-            let during = lock(&self.wal.during_call).take();
-            if let Some(during) = during {
-                during();
-            }
-        }
+        Seams::run(&self.wal.seams.during_call);
         let mut counts = lock(&self.wal.counts);
         let committed = counts.commits != self.commits;
         let committing = self
@@ -131,10 +234,36 @@ impl Call<'_> {
             .writer
             .get()
             .is_some_and(|writer| writer.committing.load(Ordering::SeqCst));
+        // A write too large for the writer's cache reaches the log, and may start it again,
+        // before its commit: an open transaction counts as writing.
+        let wrote = committed
+            || committing
+            || self.transactions % 2 == 1
+            || self.transactions != self.wal.transactions();
+        // Only after a complete copy can the log start again, and then none of it is copied.
+        let maybe_reset = copied == 0 && log > 0 && wrote;
+        let extent = if counts.new_starts != self.new_starts || maybe_reset {
+            CheckpointExtent::Uncertain
+        } else if copied < log {
+            CheckpointExtent::Remaining
+        } else if committed {
+            // A larger report holds frames that this result does not. Any other may be of
+            // a log that started again and grew back.
+            if counts.log > log {
+                CheckpointExtent::Remaining
+            } else {
+                CheckpointExtent::Uncertain
+            }
+        } else if committing {
+            CheckpointExtent::Uncertain
+        } else {
+            CheckpointExtent::Complete
+        };
         // With frames left behind the log could not start again before this call copied
         // them. After a complete copy only a log that no write touched is surely the same.
         let before = self.before.filter(|before| {
-            log >= before.log
+            extent != CheckpointExtent::Uncertain
+                && log >= before.log
                 && copied >= before.copied
                 && (before.copied < before.log || (log == before.log && !committed && !committing))
         });
@@ -146,10 +275,11 @@ impl Call<'_> {
         } else {
             counts.log = if committed { log.max(counts.log) } else { log };
             counts.copied = copied;
-            counts.known = true;
+            // After an ambiguous pair the next call is credited nothing either.
+            counts.known = !maybe_reset;
         }
         counts.seen = true;
-        before
+        Counted { before, extent }
     }
 }
 
@@ -162,20 +292,29 @@ mod tests {
     fn log() -> (WalLog, Arc<AtomicBool>) {
         let wal = WalLog::default();
         let committing = Arc::new(AtomicBool::new(false));
-        wal.attach(PAGE, committing.clone());
+        wal.attach(PAGE, committing.clone(), Arc::default());
         (wal, committing)
     }
     fn frames(log: u64, copied: u64) -> Option<WalFrames> {
         Some(WalFrames { log, copied })
     }
+    fn settle(wal: &WalLog, during: impl FnOnce(), log: u64, copied: u64) -> Counted {
+        let slot = wal.slot();
+        let call = slot.begin();
+        during();
+        call.finish(log, copied)
+    }
     fn call(wal: &WalLog, log: u64, copied: u64) -> Option<WalFrames> {
-        wal.begin_call().finish(log, copied)
+        settle(wal, || (), log, copied).before
+    }
+    /// The writer enters or leaves a transaction.
+    fn step(wal: &WalLog) {
+        let writer = wal.writer.get().unwrap();
+        writer.transactions.fetch_add(1, Ordering::SeqCst);
     }
     /// A call during which the writer reports `commit`.
     fn racing(wal: &WalLog, commit: u64, log: u64, copied: u64) -> Option<WalFrames> {
-        let call = wal.begin_call();
-        wal.committed(commit);
-        call.finish(log, copied)
+        settle(wal, || wal.committed(commit), log, copied).before
     }
 
     #[test]
@@ -263,12 +402,13 @@ mod tests {
 
     #[test]
     fn commits_during_a_complete_copy_count_the_whole_latest_report() {
-        // Appended to (120), or started again (5): either way the latest report, whole.
-        for report in [100, 120, 5] {
+        // Appended to (120), or started again (100, 5): either way the latest report,
+        // whole, and a copy is credited only where the log surely did not start again.
+        for (report, credit) in [(100, None), (120, frames(100, 40)), (5, None)] {
             let (wal, _) = log();
             wal.committed(100);
             call(&wal, 100, 40);
-            assert_eq!(racing(&wal, report, 100, 100), frames(100, 40), "{report}");
+            assert_eq!(racing(&wal, report, 100, 100), credit, "{report}");
             assert_eq!(wal.backlog_bytes(), Some(report * PAGE), "{report}");
             assert_eq!(call(&wal, report, report), None, "{report}");
         }
@@ -283,12 +423,15 @@ mod tests {
         assert_eq!(call(&wal, 8, 8), None);
         committing.store(false, Ordering::SeqCst);
         assert_eq!(call(&wal, 8, 8), frames(8, 8));
-        // Frames left behind cannot be overtaken by a commit in progress.
+        // Frames left behind cannot be overtaken by a commit in progress, but whether
+        // it has left anything to copy is not told, and such a result credits nothing.
         let (wal, committing) = log();
         wal.committed(8);
         call(&wal, 8, 2);
         committing.store(true, Ordering::SeqCst);
-        assert_eq!(call(&wal, 8, 8), frames(8, 2));
+        let counted = settle(&wal, || (), 8, 8);
+        assert_eq!(counted.extent, CheckpointExtent::Uncertain);
+        assert_eq!(counted.before, None);
         // The report that arrives after its result still counts every frame.
         wal.committed(8);
         assert_eq!(wal.backlog_bytes(), Some(8 * PAGE));
@@ -299,8 +442,106 @@ mod tests {
         let (wal, _) = log();
         wal.committed(100);
         call(&wal, 100, 60);
-        drop(wal.begin_call());
+        // A call that failed: begun and never finished.
+        let _ = wal.slot().begin();
         assert_eq!(wal.backlog_bytes(), Some(40 * PAGE));
         assert_eq!(call(&wal, 100, 100), frames(100, 60));
+    }
+
+    #[test]
+    fn what_is_left_is_settled_when_the_result_is_captured() {
+        use CheckpointExtent::{Complete, Remaining, Uncertain};
+        // Every frame of the result is copied. What the writer reported meanwhile decides.
+        for (report, extent) in [
+            (None, Complete),
+            (Some(20), Remaining),
+            (Some(14), Uncertain),
+            (Some(3), Uncertain),
+        ] {
+            let (wal, _) = log();
+            wal.committed(14);
+            call(&wal, 14, 8);
+            let during = || {
+                if let Some(report) = report {
+                    wal.committed(report);
+                }
+            };
+            let counted = settle(&wal, during, 14, 14);
+            assert_eq!(counted.extent, extent, "{report:?}");
+            let credit = (extent != Uncertain).then(|| frames(14, 8)).flatten();
+            assert_eq!(counted.before, credit, "{report:?}");
+        }
+        // A commit that SQLite may already hold and has not reported.
+        let (wal, committing) = log();
+        wal.committed(14);
+        call(&wal, 14, 8);
+        committing.store(true, Ordering::SeqCst);
+        assert_eq!(settle(&wal, || (), 14, 14).extent, Uncertain);
+    }
+
+    /// The pinned SQLite reads the size of the log from its own copy of the header and the
+    /// copied count from the shared one. A new start between the two answers the old size
+    /// beside no copied frame.
+    #[test]
+    fn nothing_copied_beside_a_write_may_be_a_new_start_and_is_uncertain() {
+        use CheckpointExtent::{Remaining, Uncertain};
+        #[derive(Debug, Clone, Copy)]
+        enum Write {
+            None,
+            Reported,
+            Committing,
+            Open,
+            OpenAndClosed,
+        }
+        for write in [
+            Write::None,
+            Write::Reported,
+            Write::Committing,
+            Write::Open,
+            Write::OpenAndClosed,
+        ] {
+            let (wal, committing) = log();
+            wal.committed(14);
+            call(&wal, 14, 14);
+            if matches!(write, Write::Open) {
+                step(&wal);
+            }
+            let during = || match write {
+                Write::None | Write::Open => (),
+                Write::Reported => wal.committed(2),
+                Write::Committing => committing.store(true, Ordering::SeqCst),
+                Write::OpenAndClosed => {
+                    step(&wal);
+                    step(&wal);
+                }
+            };
+            let counted = settle(&wal, during, 14, 0);
+            let extent = if matches!(write, Write::None) {
+                Remaining
+            } else {
+                Uncertain
+            };
+            assert_eq!(counted.extent, extent, "{write:?}");
+            assert_eq!(counted.before, None, "{write:?}");
+            // The upper bound stays, and an ambiguous result credits no later copy.
+            assert_eq!(wal.backlog_bytes(), Some(14 * PAGE), "{write:?}");
+            if !matches!(write, Write::None) {
+                assert_eq!(call(&wal, 14, 14), None, "{write:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_partial_copy_is_uncertain_only_if_the_log_started_again() {
+        use CheckpointExtent::{Remaining, Uncertain};
+        // Frames were copied, so the copied count was read before any new start.
+        let (wal, _) = log();
+        wal.committed(14);
+        call(&wal, 14, 8);
+        step(&wal);
+        let counted = settle(&wal, || wal.committed(20), 14, 10);
+        assert_eq!((counted.extent, counted.before), (Remaining, frames(14, 8)));
+        let counted = settle(&wal, || wal.committed(5), 5, 2);
+        assert_eq!((counted.extent, counted.before), (Uncertain, None));
     }
 }

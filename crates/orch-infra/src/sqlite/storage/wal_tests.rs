@@ -1,10 +1,13 @@
 //! R126, R127, R137 through the WAL port, over real SQLite files. Synthetic data only.
-use super::{SqliteStorage, tests::without_admission_expiry};
+use super::{
+    SqliteStorage,
+    tests::{r127_pressure_backlog, without_admission_expiry},
+};
 use crate::data_dir::{DataDir, Holder, LockKind};
 use orch_core::store::{
     Caller, Lane, Principal, Storage, StorageExt,
     retries::Retry,
-    wal::{CheckpointCall, CheckpointFacts, WalFrames, WalStore},
+    wal::{CheckpointCall, CheckpointExtent, CheckpointFacts, WalFrames, WalStore},
 };
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -113,6 +116,7 @@ async fn backlog_is_logical_page_scaled_and_reset_exactly_without_running_total(
     assert_eq!(call.before, None);
     assert_eq!(call.after.log * PAGE, second);
     assert_eq!(call.after.copied, call.after.log);
+    assert_eq!(call.extent, CheckpointExtent::Complete);
     assert_eq!(backlog(&storage), Some(0));
 
     // Repeated calls report the same totals before and after: nothing was copied.
@@ -171,6 +175,7 @@ async fn frames_held_back_by_a_read_stay_counted_and_are_credited_once() {
     write_large(&storage, 4).await;
     let partial = checkpoint(&storage).await;
     assert!(partial.after.copied < partial.after.log, "{partial:?}");
+    assert_eq!(partial.extent, CheckpointExtent::Remaining);
     assert_eq!(
         backlog(&storage),
         Some((partial.after.log - partial.after.copied) * PAGE)
@@ -233,6 +238,7 @@ fn commit_during_the_next_call(storage: &SqliteStorage) {
         .owner
         .shared
         .wal
+        .seams
         .during_next_call(move || runtime.block_on(write(&writer, 20_000)));
 }
 
@@ -245,6 +251,7 @@ async fn a_commit_during_a_call_that_left_frames_is_not_lost() {
     commit_during_the_next_call(&storage);
     let racing = checkpoint(&storage).await;
     assert!(racing.after.copied < racing.after.log, "{racing:?}");
+    assert_eq!(racing.extent, CheckpointExtent::Remaining);
     let counted = backlog(&storage).unwrap();
     assert!(counted > (racing.after.log - racing.after.copied) * PAGE);
     let next = checkpoint(&storage).await;
@@ -256,18 +263,175 @@ async fn a_commit_during_a_call_that_left_frames_is_not_lost() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_commit_during_a_complete_copy_counts_the_larger_backlog() {
+async fn a_commit_that_starts_the_log_again_during_a_call_is_uncertain() {
     let (_temp, storage) = fresh();
     write_large(&storage, 4).await;
     commit_during_the_next_call(&storage);
     let racing = checkpoint(&storage).await;
     assert_eq!(racing.after.copied, racing.after.log, "{racing:?}");
+    assert_eq!(racing.extent, CheckpointExtent::Uncertain);
     let counted = backlog(&storage).unwrap();
     assert!(counted > 0);
     let next = checkpoint(&storage).await;
     assert_eq!(next.before, None);
     assert_eq!(next.after.log * PAGE, counted);
     assert_eq!(backlog(&storage), Some(0));
+}
+
+/// Waits, within a bound, for another thread to get somewhere.
+fn until(reached: impl Fn() -> bool) {
+    for _ in 0..30_000 {
+        if reached() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    panic!("never reached");
+}
+
+/// A read on a connection of its own, pinned where the log now ends until it is dropped.
+fn pinned_read(storage: &SqliteStorage) -> rusqlite::Connection {
+    let path = storage.synthetic_data().unwrap().database_path();
+    let reader = rusqlite::Connection::open(path).unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    reader
+        .query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))
+        .unwrap();
+    reader
+}
+
+/// SQLite answers that every frame of its result is copied while committed frames wait
+/// (the E448 review's probe): that is `Remaining`, and the same call with no commit is
+/// `Complete`. The probe's commit landed inside the copy and was appended. Here it follows
+/// SQLite's answer, and a read pinned at the end of the log keeps it appended too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_result_with_every_frame_copied_says_whether_commits_still_wait() {
+    for commit in [false, true] {
+        let (_temp, storage) = fresh();
+        write_large(&storage, 4).await;
+        let early = pinned_read(&storage);
+        write_large(&storage, 4).await;
+        let partial = checkpoint(&storage).await;
+        assert!(partial.after.copied < partial.after.log, "{partial:?}");
+        assert_eq!(partial.extent, CheckpointExtent::Remaining);
+        drop(early);
+        // Pinned at the end: it holds no copy back, and the log cannot start again.
+        let at_end = pinned_read(&storage);
+
+        if commit {
+            commit_during_the_next_call(&storage);
+        }
+        let call = checkpoint(&storage).await;
+        assert_eq!(call.after.copied, call.after.log, "{call:?}");
+        // The copy is credited either way: frames were left, so it is the same log.
+        assert_eq!(call.before, Some(partial.after));
+        if !commit {
+            assert_eq!(call.extent, CheckpointExtent::Complete);
+            assert_eq!(backlog(&storage), Some(0));
+            continue;
+        }
+        assert_eq!(call.extent, CheckpointExtent::Remaining);
+        assert!(backlog(&storage).unwrap() > 0);
+        drop(at_end);
+        let next = checkpoint(&storage).await;
+        assert!(next.after.log > call.after.log, "{next:?}");
+        assert_eq!(next.after.copied, next.after.log);
+        assert_eq!(next.extent, CheckpointExtent::Complete);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_copied_beside_an_open_write_is_uncertain_and_interrupts_no_read() {
+    let (_temp, storage) = fresh();
+    write_large(&storage, 2).await;
+    checkpoint_until_complete(&storage).await;
+    // A read begun on a fully copied log holds back every later copy.
+    let held = storage.read(owner()).await.unwrap();
+    r127_pressure_backlog(&storage);
+    storage
+        .owner
+        .shared
+        .active_reads
+        .age_for_test(Duration::from_secs(31));
+
+    let (entered, inside) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    let open = storage
+        .owner
+        .writer
+        .submit(crate::sqlite::writer::Lane::Entities, None, move |_| {
+            entered.send(()).unwrap();
+            let _ = released.recv();
+            Ok(())
+        })
+        .unwrap();
+    inside.recv().unwrap();
+    let during = checkpoint(&storage).await;
+    assert_eq!(during.after.copied, 0, "{during:?}");
+    assert!(during.after.log * PAGE > 256 * 1024 * 1024, "{during:?}");
+    assert_eq!(during.extent, CheckpointExtent::Uncertain);
+    assert_eq!(during.before, None);
+    assert_eq!(during.interrupted_reads, 0);
+    release.send(()).unwrap();
+    open.wait().unwrap();
+
+    let after = checkpoint(&storage).await;
+    assert_eq!(after.after.copied, 0, "{after:?}");
+    assert_eq!(after.extent, CheckpointExtent::Remaining);
+    assert_eq!(after.interrupted_reads, 1);
+    drop(held);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_call_makes_no_checkpoint_after_a_failure_or_a_close() {
+    for close in [false, true] {
+        let (_temp, storage) = fresh();
+        write_large(&storage, 2).await;
+        let (queued, queue) = mpsc::channel();
+        let second = storage.clone();
+        let runtime = tokio::runtime::Handle::current();
+        // The first call holds the slot here until the second one waits for it.
+        storage.owner.shared.wal.seams.during_next_call(move || {
+            let waiter = second.clone();
+            let call = runtime.spawn(async move { waiter.checkpoint_wal(owner()).await });
+            until(|| second.owner.shared.wal.seams.waiting_and_begun().0 == 2);
+            if close {
+                runtime.block_on(second.close()).unwrap();
+            } else {
+                second.failure_state().latch(
+                    crate::sqlite::FailureSource::Writer,
+                    crate::sqlite::FatalCause::SqliteCorrupt,
+                );
+            }
+            queued.send(call).unwrap();
+        });
+        checkpoint(&storage).await;
+        let refused = queue.recv().unwrap().await.unwrap().unwrap_err();
+        let cause = if close {
+            "closed"
+        } else {
+            "storage_unavailable"
+        };
+        assert!(refused.to_string().contains(cause), "{refused}");
+        assert_eq!(storage.owner.shared.wal.seams.waiting_and_begun(), (2, 1));
+    }
+}
+
+#[tokio::test]
+async fn a_fatal_result_is_observed_before_the_slot_is_given_up() {
+    let (_temp, storage) = fresh();
+    write_large(&storage, 2).await;
+    let seams = &storage.owner.shared.wal.seams;
+    seams.fail_next_call(rusqlite::ffi::SQLITE_CORRUPT);
+    let state = storage.failure_state();
+    let (seen, latched) = mpsc::channel();
+    seams.at_next_release(move || seen.send(state.failure().is_some()).unwrap());
+    assert_eq!(
+        storage.checkpoint_wal(owner()).await.unwrap(),
+        CheckpointCall::Failed
+    );
+    assert!(latched.recv().unwrap(), "the next caller could be admitted");
+    assert!(storage.checkpoint_wal(owner()).await.is_err());
 }
 
 #[tokio::test]

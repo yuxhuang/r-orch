@@ -66,7 +66,7 @@ use policy::{Episode, RetryCode, WriteOutcome};
 use rusqlite::{DropBehavior, Transaction, hooks::Wal};
 use std::cell::RefCell;
 use std::ffi::c_int;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
@@ -161,6 +161,9 @@ struct Gate {
     /// Armed only around the executor's COMMIT. The commit hook turns every
     /// other commit into a rollback and the statement into an error.
     committing: Arc<AtomicBool>,
+    /// Odd while the writer may be inside a transaction, whose frames can reach the log,
+    /// and start it again, before its commit.
+    transactions: Arc<AtomicU64>,
     /// A transaction ended by rollback since the request began. A rollback
     /// hook does not run for `ROLLBACK TO`, so a savepoint's rollback is not one.
     rolled_back: AtomicBool,
@@ -335,6 +338,7 @@ impl Gate {
             #[cfg(any(test, feature = "test-support"))]
             synthetic_commit: Arc::new(Mutex::new(None)),
             committing: Arc::default(),
+            transactions: Arc::default(),
             rolled_back: AtomicBool::new(false),
             #[cfg(test)]
             commit_probe: Mutex::new(None),
@@ -350,6 +354,22 @@ impl Gate {
             rollback.rolled_back.store(true, Ordering::SeqCst);
         }))?;
         Ok(gate)
+    }
+}
+
+/// Counts the writer's transaction in and out, whichever way its request ends.
+struct OpenTransaction<'a>(&'a AtomicU64);
+
+impl<'a> OpenTransaction<'a> {
+    fn enter(transactions: &'a AtomicU64) -> Self {
+        transactions.fetch_add(1, Ordering::SeqCst);
+        Self(transactions)
+    }
+}
+
+impl Drop for OpenTransaction<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -462,6 +482,8 @@ fn execute_episode<T>(
             }
         }
     };
+    // Entered after BEGIN, which writes no frame, so that waiting to begin does not count.
+    let _open = OpenTransaction::enter(&gate.transactions);
     state.begin_transaction();
     episode.outcome(WriteOutcome::Unknown, None);
     transaction.set_drop_behavior(DropBehavior::Ignore);
@@ -873,7 +895,11 @@ impl<'a> Writer<'a> {
     pub(in crate::sqlite) fn track_wal(&mut self, wal: &Arc<wal::WalLog>) -> Result<()> {
         let connection = self.connection.for_migration();
         let page_size: i64 = connection.pragma_query_value(None, "page_size", |r| r.get(0))?;
-        wal.attach(page_size.max(0) as u64, Arc::clone(&self.gate.committing));
+        wal.attach(
+            page_size.max(0) as u64,
+            Arc::clone(&self.gate.committing),
+            Arc::clone(&self.gate.transactions),
+        );
         let wal = Arc::clone(wal);
         // It always succeeds: an error here would be reported for a durable commit.
         connection.wal_hook(Some(move |_: &mut Wal, frames: c_int| {

@@ -42,7 +42,7 @@ use super::open_connection;
 use super::{
     ConnectionRole, FailureSource, FailureState, ReadPool, Result, SqliteError, SqliteMemory,
     Synchronous, Writer, WriterHandle, migrations, open_connection_with_memory,
-    writer::wal::WalLog,
+    writer::wal::{Counted, WalLog},
 };
 use super::{non_task_cursor::NonTaskCursors, task_adapter::TaskCursors};
 use crate::{blob::DiskBlobStore, data_dir::DataDir};
@@ -51,7 +51,7 @@ use orch_core::{
     clock::Clock,
     store::{
         self, Caller, Entity, EntityKind, Filter, Page, PageRequest, ReadSnapshot, Record,
-        Revision, Storage, StoreError, WriteWork, wal::WalFrames,
+        Revision, Storage, StoreError, WriteWork,
     },
 };
 use std::{
@@ -839,13 +839,12 @@ impl SqliteStorage {
         }
     }
     /// One passive checkpoint on its own connection, followed by R127 reader
-    /// interruption from the actual backlog. T15 owns when this is scheduled.
+    /// interruption from the actual backlog, except where the log's counts are uncertain
+    /// (R137). T15 owns when this is scheduled.
     pub async fn checkpoint(&self) -> Result<super::CheckpointObservation> {
         Ok(self.checkpoint_counted().await?.0)
     }
-    async fn checkpoint_counted(
-        &self,
-    ) -> Result<(super::CheckpointObservation, Option<WalFrames>)> {
+    async fn checkpoint_counted(&self) -> Result<(super::CheckpointObservation, Option<Counted>)> {
         self.owner.shared.available()?;
         let owner = self.owner.clone();
         tokio::task::spawn_blocking(move || {
@@ -861,7 +860,7 @@ impl SqliteStorage {
                 owner.sync,
                 &owner.shared.state,
                 &owner.shared.memory,
-                Some(&owner.shared.wal),
+                Some((&owner.shared.wal, &|| owner.shared.available())),
             )
         })
         .await

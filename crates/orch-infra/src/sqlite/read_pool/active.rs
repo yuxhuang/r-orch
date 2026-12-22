@@ -1,7 +1,7 @@
 //! Active-reader retirement from an actual passive-checkpoint observation (R127).
 use super::*;
-use crate::sqlite::writer::wal::WalLog;
-use orch_core::store::wal::WalFrames;
+use crate::sqlite::writer::wal::{Counted, Slot, WalLog};
+use orch_core::store::wal::CheckpointExtent;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -69,17 +69,25 @@ impl ActiveReads {
             .max()
     }
 
-    /// Also answers the counts before the call when `wal` can tell that they are of the
-    /// same generation of the log as the result (R137).
+    /// With `counted`, waits for the log's one checkpoint slot, admits the call again
+    /// through the second value, and also answers what the result says (R137).
     pub(in crate::sqlite) fn checkpoint_with_memory(
         &self,
         data: &DataDir,
         sync: Synchronous,
         state: &FailureState,
         memory: &crate::sqlite::SqliteMemory,
-        wal: Option<&WalLog>,
-    ) -> Result<(CheckpointObservation, Option<WalFrames>)> {
+        counted: Option<(&WalLog, &dyn Fn() -> Result<()>)>,
+    ) -> Result<(CheckpointObservation, Option<Counted>)> {
         state.ensure_available()?;
+        // Held until any failure is observed, so that the next caller sees it. Storage
+        // may have failed or closed while this call waited, so it is admitted again.
+        let slot = counted
+            .map(|(wal, admit)| {
+                let slot = wal.slot();
+                admit().map(|()| slot)
+            })
+            .transpose()?;
         let result = (|| {
             // A checkpoint never runs on the writer or a connection held by a read.
             let conn = crate::sqlite::open_connection_with_memory(
@@ -89,11 +97,17 @@ impl ActiveReads {
                 memory,
             )?;
             let page_size: i64 = conn.pragma_query_value(None, "page_size", |r| r.get(0))?;
-            let call = wal.map(WalLog::begin_call);
+            let call = slot.as_ref().map(Slot::begin);
+            #[cfg(test)]
+            if let Some((wal, _)) = counted
+                && let Some(error) = wal.seams.injected_failure()
+            {
+                return Err(error.into());
+            }
             let (log, copied) =
                 conn.wal_checkpoint_v2(Some("main"), rusqlite::wal::CheckpointMode::PASSIVE)?;
-            let before = match (call, u64::try_from(log), u64::try_from(copied)) {
-                (Some(call), Ok(log), Ok(copied)) => call.finish(log, copied),
+            let told = match (call, u64::try_from(log), u64::try_from(copied)) {
+                (Some(call), Ok(log), Ok(copied)) => Some(call.finish(log, copied)),
                 _ => None,
             };
             // SQLite returns -1 for a non-WAL database. No backlog is inferred from it.
@@ -102,7 +116,10 @@ impl ActiveReads {
             } else {
                 0
             };
-            Ok((self.apply(log, copied, backlog, Instant::now()), before))
+            // No read is interrupted on counts that may belong to an earlier log.
+            let retire = told.is_none_or(|told| told.extent != CheckpointExtent::Uncertain);
+            let observation = self.apply(log, copied, backlog, Instant::now(), retire);
+            Ok((observation, told))
         })();
         if let Err(error) = &result {
             memory.observe(error);
@@ -117,6 +134,7 @@ impl ActiveReads {
         checkpointed_frames: i32,
         backlog_bytes: u64,
         now: Instant,
+        retire: bool,
     ) -> CheckpointObservation {
         let reads = self
             .0
@@ -137,7 +155,8 @@ impl ActiveReads {
                     .unwrap_or_else(std::sync::PoisonError::into_inner),
             );
             observation.oldest_read = Some(observation.oldest_read.map_or(age, |old| old.max(age)));
-            if backlog_bytes > MAX_BACKLOG
+            if retire
+                && backlog_bytes > MAX_BACKLOG
                 && age > MAX_AGE
                 && !read.expired.swap(true, Ordering::SeqCst)
             {
@@ -196,7 +215,7 @@ mod tests {
         let started = *registration.active.started.lock().unwrap();
         assert_eq!(
             reads
-                .apply(1, 0, MAX_BACKLOG + 1, started + MAX_AGE)
+                .apply(1, 0, MAX_BACKLOG + 1, started + MAX_AGE, true)
                 .interrupted,
             0
         );
@@ -206,7 +225,8 @@ mod tests {
                     1,
                     0,
                     MAX_BACKLOG,
-                    started + MAX_AGE + Duration::from_nanos(1)
+                    started + MAX_AGE + Duration::from_nanos(1),
+                    true
                 )
                 .interrupted,
             0
@@ -217,7 +237,8 @@ mod tests {
                     1,
                     0,
                     MAX_BACKLOG + 1,
-                    started + MAX_AGE + Duration::from_nanos(1)
+                    started + MAX_AGE + Duration::from_nanos(1),
+                    true
                 )
                 .interrupted,
             1
@@ -229,7 +250,8 @@ mod tests {
                     1,
                     0,
                     MAX_BACKLOG + 1,
-                    started + MAX_AGE + Duration::from_secs(1)
+                    started + MAX_AGE + Duration::from_secs(1),
+                    true
                 )
                 .interrupted,
             0
