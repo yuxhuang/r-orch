@@ -1,4 +1,6 @@
 //! Startup judgment of runs that no pending start names (R41, E445).
+mod spool;
+
 use super::*;
 use crate::container::finish_spool::port::{
     FinishRecord, FinishSpool, FinishTraversal, Result as SpoolResult, SelectedFinish, Selection,
