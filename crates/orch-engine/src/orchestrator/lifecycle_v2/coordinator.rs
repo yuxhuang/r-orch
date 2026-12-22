@@ -38,7 +38,7 @@ use orch_core::{
 };
 use orch_domain::{Agent, ApprovalPolicy, OrchestratorConfig, RunStatus, Task, TaskStatus};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -823,8 +823,49 @@ pub(super) struct Runtime {
 }
 #[derive(Default)]
 struct Continuations {
+    /// Earlier leases in place when last read.
     restart_remaining: std::sync::atomic::AtomicUsize,
+    earlier: std::sync::Mutex<EarlierRuns>,
     disposals: Disposals,
+}
+/// The runs that held a lease when startup recovery finished.
+#[derive(Default)]
+struct EarlierRuns {
+    /// The recorded process matched: each holds only its own task and agent.
+    matched: BTreeSet<String>,
+    /// Not cleared: while one of these holds its lease, no claim is granted.
+    uncleared: BTreeSet<String>,
+}
+#[derive(Default)]
+struct EarlierLeases {
+    matched: Vec<Lease>,
+    uncleared: bool,
+}
+impl Continuations {
+    /// The earlier leases still in place, read each time so that a removal
+    /// counts without a restart. No earlier lease comes back, so a count of
+    /// zero ends the reading.
+    async fn earlier_leases(&self, deps: &Dependencies) -> Result<EarlierLeases> {
+        let mut found = EarlierLeases::default();
+        if self.restart_remaining.load(Ordering::Acquire) == 0 {
+            return Ok(found);
+        }
+        let view = deps.storage.read(deps.caller.clone()).await?;
+        let leases = view.read_leases().await?;
+        let earlier = self.earlier.lock().unwrap_or_else(|e| e.into_inner());
+        let mut uncleared = 0;
+        for lease in leases {
+            if earlier.matched.contains(&lease.run) {
+                found.matched.push(lease);
+            } else if earlier.uncleared.contains(&lease.run) {
+                uncleared += 1;
+            }
+        }
+        found.uncleared = uncleared != 0;
+        self.restart_remaining
+            .store(found.matched.len() + uncleared, Ordering::Release);
+        Ok(found)
+    }
 }
 impl Runtime {
     #[cfg(test)]
@@ -907,14 +948,15 @@ impl Runtime {
         Ok(runtime)
     }
     /// Replaying a finish is not process reattachment. Report every remaining
-    /// prior lease and refuse new admission until its actual recovery settles.
+    /// prior lease. One matched to its live process holds its own task, agent
+    /// and capacity; any other refuses new admission until it is gone.
     pub(super) async fn recover_startup(&self) -> Result<Report> {
         self.recover_startup_inner(false).await
     }
 
     /// Entry for the inactive R41 composition. Existing inactive consumers
-    /// still use their replay-only startup until their restart expectations
-    /// are updated together with the remaining no-intent recovery sweep.
+    /// still use their replay-only startup, which matches no lease, until
+    /// their restart expectations are updated.
     async fn recover_startup_r41(&self) -> Result<Report> {
         self.recover_startup_inner(true).await
     }
@@ -935,21 +977,36 @@ impl Runtime {
         if let Some(authority) = &self.authority {
             sampled(authority)?;
         }
-        let finish = if settle_pending_starts {
+        let (finish, mut matched) = if settle_pending_starts {
             let authority = self.authority.as_deref().ok_or(Error::Stopped)?;
-            recovery::PendingStarts::new(
+            let pending = recovery::PendingStarts::new(
                 authority,
                 &self.deps.caller,
                 self.deps.process.as_ref(),
                 self.deps.clock.as_ref(),
-            )?
-            .recover(&self.finish)
-            .await?
+            )?;
+            let finish = pending.recover(&self.finish).await?;
+            (finish, pending.matched())
         } else {
-            replay(&self.finish).await?
+            (replay(&self.finish).await?, BTreeSet::new())
         };
         let view = self.deps.storage.read(self.deps.caller.clone()).await?;
-        let remaining = view.read_leases().await?.len();
+        let leases = view.read_leases().await?;
+        let remaining = leases.len();
+        {
+            let mut earlier = self
+                .continuations
+                .earlier
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            // A later pass does not judge a run without a pending start again,
+            // so an earlier match stands.
+            matched.append(&mut earlier.matched);
+            (earlier.matched, earlier.uncleared) = leases
+                .into_iter()
+                .map(|lease| lease.run)
+                .partition(|run| matched.contains(run));
+        }
         self.continuations
             .restart_remaining
             .store(remaining, Ordering::Release);
@@ -993,6 +1050,20 @@ impl Runtime {
             });
         }
 
+        // A matched survivor is a local run: it fills one worker slot for as
+        // long as its lease stands.
+        let survivors = self
+            .continuations
+            .earlier_leases(&self.deps)
+            .await?
+            .matched
+            .len();
+        let slots = self
+            .deps
+            .config
+            .scheduling
+            .max_concurrent_agents
+            .saturating_sub(survivors);
         let mut workers = self.workers.try_lock().map_err(|_| Error::Stopped)?;
         while let Some(result) = workers.tasks.try_join_next() {
             self.joined(&mut workers, result);
@@ -1001,7 +1072,7 @@ impl Runtime {
         if self.closed.load(Ordering::Acquire)
             || self.admission_failed()
             || cancels.contains_key(&request.task)
-            || workers.tasks.len() >= self.deps.config.scheduling.max_concurrent_agents
+            || workers.tasks.len() >= slots
         {
             return Err(Error::Stopped);
         }
@@ -1154,7 +1225,13 @@ impl Runtime {
         if self.closed.load(Ordering::Acquire) || self.admission_failed() {
             return Err(Error::Stopped);
         }
-        if self.continuations.restart_remaining.load(Ordering::Acquire) != 0
+        // A matched survivor's task and agent are refused by the claim
+        // transaction, which finds their lease.
+        if self
+            .continuations
+            .earlier_leases(&self.deps)
+            .await?
+            .uncleared
             || self.continuations.disposals.pending()
         {
             return Ok(Err(Blocked::Recovery));
@@ -1210,6 +1287,8 @@ impl Runtime {
         while let Some(result) = workers.tasks.join_next().await {
             self.joined(&mut workers, result);
         }
+        // A failed read leaves the last count standing.
+        let _ = self.continuations.earlier_leases(&self.deps).await;
         workers.report.restart_remaining =
             self.continuations.restart_remaining.load(Ordering::Acquire);
         workers.report.pending_disposals = self.continuations.disposals.len();
@@ -1456,9 +1535,8 @@ async fn execute(
         })
         .await
     };
-    if continuations.restart_remaining.load(Ordering::Acquire) != 0
-        || continuations.disposals.pending()
-    {
+    let earlier = continuations.earlier_leases(&deps).await?;
+    if earlier.uncleared || continuations.disposals.pending() {
         return Ok(Outcome::Blocked(Blocked::Recovery));
     }
     if let Some(authority) = &authority {
@@ -1482,6 +1560,15 @@ async fn execute(
     }
     if token.is_cancelled() {
         return Ok(Outcome::Cancelled);
+    }
+    // Refused before selection, whatever the two rows now say: a spent retry
+    // budget would otherwise take the task to the exhaustion writer.
+    if earlier
+        .matched
+        .iter()
+        .any(|lease| lease.task == request.task || lease.agent == request.agent)
+    {
+        return Ok(Outcome::Blocked(Blocked::Recovery));
     }
     let selected = match select(&deps, &request).await? {
         Ok(selected) => selected,
