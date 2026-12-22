@@ -4,6 +4,12 @@
 #[allow(dead_code, reason = "inactive T12 assembly awaits full acceptance")]
 pub(crate) mod assembly;
 #[cfg(target_os = "linux")]
+#[allow(
+    dead_code,
+    reason = "inactive R37 entry awaits native cancellation admission"
+)]
+pub(crate) mod cancel;
+#[cfg(target_os = "linux")]
 mod completion;
 #[cfg(target_os = "linux")]
 mod coordinator;
