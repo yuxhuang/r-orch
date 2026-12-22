@@ -61,6 +61,9 @@ pub(in crate::orchestrator::lifecycle_v2) struct Report {
     pub unowned_removals: usize,
     /// The last inventory of those removals did not finish, so none can be ruled out.
     pub inventory_incomplete: bool,
+    /// Unfinished runs that startup judgment left in place because their finish
+    /// custody, stored facts or process could not be cleared (R41).
+    pub kept_runs: usize,
 }
 impl Report {
     pub(in crate::orchestrator::lifecycle_v2) fn claims_allowed(&self) -> bool {
@@ -117,6 +120,8 @@ struct State {
     /// register theirs when they commit, so it stays true until a later
     /// completed pass finds something unexamined.
     examined: bool,
+    /// A recovery pass or a finish submission has used this Owner.
+    used: bool,
 }
 impl State {
     /// Counts derived from the tickets themselves, never carried across passes.
@@ -324,6 +329,7 @@ impl Owner {
         mut record: FinishRecord,
         collector: super::collector::Collector,
     ) -> OwnedResult<Disposition> {
+        self.state.lock().await.used = true;
         replay::bound_summary(&mut record.result);
         // Only a stored record may lack decision provenance: absence is the
         // earlier (v2) spool format, which `recover` reads. A finish authored
@@ -797,7 +803,11 @@ impl Owner {
                 state.report.active = state.report.active.saturating_sub(1);
             }
         }
-        self.state.lock().await.report.active += 1;
+        {
+            let mut state = self.state.lock().await;
+            state.used = true;
+            state.report.active += 1;
+        }
         let owner = self.clone();
         let (send, receive) = oneshot::channel();
         workers.tasks.spawn(async move {
@@ -929,6 +939,47 @@ impl Owner {
         }
         state.tally();
         state.report.clone()
+    }
+    /// True once, and only if nothing has used this Owner yet. Every claim
+    /// admission runs a recovery pass first and every finish is submitted here,
+    /// so a true answer means this process has done neither (E445).
+    pub(in crate::orchestrator::lifecycle_v2) async fn first_use(&self) -> bool {
+        !std::mem::replace(&mut self.state.lock().await.used, true)
+    }
+    /// The last completed pass reached the end of the spool.
+    pub(in crate::orchestrator::lifecycle_v2) async fn examined(&self) -> bool {
+        let state = self.state.lock().await;
+        state.examined && state.report.unexamined == 0
+    }
+    /// The serial guard, only while neither a ticket nor a spool file has
+    /// custody of `run`'s finish; a failed lookup keeps it too. Hold the guard
+    /// through the fenced write that judges the run.
+    pub(in crate::orchestrator::lifecycle_v2) async fn custody_free(
+        &self,
+        run: &str,
+    ) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        let serial = self.serial.lock().await;
+        let ticketed = {
+            let state = self.state.lock().await;
+            state.volatile.contains_key(run)
+                || state.settled.contains_key(run)
+                || state.workspace_intents.contains_key(run)
+                || state
+                    .parked
+                    .keys()
+                    .chain(&state.exhausted)
+                    .any(|key| key.0 == run)
+        };
+        if ticketed {
+            return None;
+        }
+        // Only a synced absence answers `None`: any file under this run's name,
+        // whatever it holds, is found or refused.
+        let probe = presence_probe(&self.caller.project, run);
+        matches!(self.spool.select_exact(probe).await, Ok(None)).then_some(serial)
+    }
+    pub(in crate::orchestrator::lifecycle_v2) async fn report_kept(&self, kept: usize) {
+        self.state.lock().await.report.kept_runs = kept;
     }
     async fn restore_footprint(&self, run: &str) -> OwnedResult<bool> {
         let snapshot = self
@@ -1131,6 +1182,45 @@ impl Owner {
         } else {
             Ok(report)
         }
+    }
+}
+
+/// R129 names a finish file by project and run alone, which is all this asks
+/// for. The other fields are placeholders: a file that differs is a refusal.
+fn presence_probe(project: &str, run: &str) -> FinishRecord {
+    use crate::container::finish_spool::port::FinishPolicy;
+    FinishRecord {
+        project: project.to_owned(),
+        run: run.to_owned(),
+        task: String::new(),
+        agent: String::new(),
+        lineage: String::new(),
+        epoch: 0,
+        outcome: orch_core::store::finish::RunOutcome {
+            status: RunStatus::Cancelled,
+            finished_at: String::new(),
+            error: None,
+            error_kind: None,
+            tokens: None,
+        },
+        result: None,
+        usage: Default::default(),
+        last_event_number: None,
+        event_gaps: Vec::new(),
+        policy: FinishPolicy {
+            decision: None,
+            attempt: 0,
+            max_attempts: 0,
+            task_autonomous: false,
+            remote_controlled: false,
+            approval_policy: None,
+            completion_override: None,
+            local_accounting: false,
+            runtime_ms: 0,
+            remove_workspace: false,
+            now_ms: 0,
+            retry: None,
+        },
     }
 }
 
