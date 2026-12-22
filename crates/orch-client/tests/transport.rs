@@ -1,14 +1,19 @@
-use orch_client::{Client, Project};
+use orch_client::{Client, ClientConfig, ClientError, NoDaemon, Project};
 use orch_proto::bounded::{BoundedString, Id};
+use orch_proto::error::NoDaemonDetail;
 use orch_proto::frame::{MAX_FRAME_BYTES, OkFrame, RequestFrame};
 use orch_proto::handshake::{
     Caller, CallerKind, HandshakeReply, HelloFrame, MAX_HANDSHAKE_BYTES, SessionMode, Welcome,
 };
 use orch_proto::ndjson::{FrameReader, write_frame};
+use orch_proto::ops::{Request, args};
 use orch_proto::path::WirePath;
 use std::fs;
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::process::Command;
+use std::time::Duration;
 use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::net::UnixListener;
 
 fn project() -> (tempfile::TempDir, Project) {
     let dir = tempfile::tempdir().unwrap();
@@ -429,4 +434,123 @@ async fn control_deadline_poisons_lane_without_replay() {
     );
     drop(client);
     task.await.unwrap();
+}
+
+fn assert_outcome_unknown(error: &ClientError) {
+    assert!(
+        matches!(
+            error,
+            ClientError::Connection(NoDaemon::NoDaemon {
+                detail: NoDaemonDetail::RequestOutcomeUnknown,
+                ..
+            })
+        ),
+        "{error:?}"
+    );
+    assert_eq!(error.exit_code(), 7);
+}
+
+/// The daemon has read the whole `dispatch.run_task` frame when the reply is
+/// lost. A real socket and `connect`, so that a second dial would be seen.
+#[tokio::test]
+async fn lost_dispatch_run_task_reply_is_unknown_with_one_connection_and_one_frame() {
+    const CHILD: &str = "ORCH_TEST_LOST_DISPATCH_REPLY_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let root = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        // Set a permissive umask only in the child running this one test.
+        let status = Command::new("/bin/sh")
+            .args(["-c", "umask 000 && exec \"$@\"", "sh"])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "lost_dispatch_run_task_reply_is_unknown_with_one_connection_and_one_frame",
+                "--nocapture",
+                "--test-threads",
+                "1",
+            ])
+            .env(CHILD, "1")
+            .env("TMPDIR", root.path())
+            .status()
+            .unwrap();
+        assert!(status.success(), "reply-loss fixture child exited {status}");
+        return;
+    }
+
+    let dir = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    assert_eq!(
+        fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777,
+        0o700,
+        "socket parent must be private before bind"
+    );
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(dir.path().join(".orchestry"))
+        .unwrap();
+    let socket = dir.path().join("s");
+    let listener = UnixListener::bind(&socket).unwrap();
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let mut read = FrameReader::new(BufReader::new(read));
+        let hello: HelloFrame = read.read(MAX_HANDSHAKE_BYTES).await.unwrap().unwrap();
+        write_frame(
+            &mut write,
+            &HandshakeReply::welcome(welcome(&hello)),
+            MAX_HANDSHAKE_BYTES,
+        )
+        .await
+        .unwrap();
+        let request: RequestFrame = read.read(MAX_FRAME_BYTES).await.unwrap().unwrap();
+        // Lose the reply: the client reads end of stream, while this end still
+        // reads whatever the client writes until it is dropped.
+        write.shutdown().await.unwrap();
+        let after = read.read_line(MAX_FRAME_BYTES).await.unwrap();
+        (listener, request, after)
+    });
+    let config = ClientConfig {
+        cwd: dir.path().into(),
+        project_root: Some(dir.path().into()),
+        socket: Some(socket),
+        test_socket_root: Some(dir.path().into()),
+        caller: caller(),
+        mode: SessionMode::Normal,
+        agent_context: false,
+    };
+    let run = args::DispatchRunTaskArgs {
+        task_id: Id::new("tsk_1").unwrap(),
+    };
+    let exchange = async {
+        let mut client = Client::connect(&config).await.unwrap();
+        let call = client.start(run.clone()).await.unwrap();
+        assert_outcome_unknown(&call.finish().await.err().unwrap());
+        // The same session refuses a second start without writing it.
+        let again = match client.start(run.clone()).await {
+            Ok(call) => call.finish().await.err(),
+            Err(error) => Some(error),
+        };
+        assert_outcome_unknown(&again.unwrap());
+        drop(client);
+        server.await.unwrap()
+    };
+    let (listener, request, after) = tokio::time::timeout(Duration::from_secs(5), exchange)
+        .await
+        .unwrap();
+    assert_eq!(request.id.0.get(), 1);
+    assert_eq!(request.req, Request::DispatchRunTask(run));
+    assert_eq!(after, None, "a second frame was written");
+    // A Unix connect is queued on the listener before it returns, so an empty
+    // backlog shows that the client dialled once.
+    let second = listener.into_std().unwrap().accept();
+    assert_eq!(
+        second.map(drop).map_err(|error| error.kind()),
+        Err(std::io::ErrorKind::WouldBlock),
+        "the client dialled again"
+    );
 }
