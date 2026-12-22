@@ -2454,13 +2454,18 @@ mod r39 {
         }
     }
 
+    type OutboxControl = (
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    );
+
     /// The transport hub's owner reference. Every operation is the real native
-    /// facade's; only its own drop is recorded, so the drop is the moment the
-    /// hub (and with it the transport's whole claim on the owner) is gone.
+    /// facade's unless the setup control parks and refuses a single poll.
     struct Observed {
         inner: Arc<NativePeerOwner>,
         log: Log,
         link: LinkWatch,
+        outbox_control: Mutex<Option<OutboxControl>>,
     }
     impl Drop for Observed {
         fn drop(&mut self) {
@@ -2523,7 +2528,17 @@ mod r39 {
             self.inner.report_error(error, context)
         }
         async fn outbox(&self, alias: &str) -> Result<Vec<Message>> {
-            self.inner.outbox(alias).await.inspect_err(|error| {
+            let control = self.outbox_control.lock().unwrap().take();
+            let result = if let Some((entered, release)) = control {
+                entered.send(()).unwrap();
+                release.await.unwrap();
+                Err(Error::Domain(orch_domain::DomainError::Other(
+                    OUTBOX_OVERLOAD.into(),
+                )))
+            } else {
+                self.inner.outbox(alias).await
+            };
+            result.inspect_err(|error| {
                 self.link.note(
                     if alias == LINK_ALIAS
                         && matches!(error, Error::Domain(orch_domain::DomainError::Other(reason))
@@ -2634,6 +2649,10 @@ mod r39 {
         log: Log,
         link: LinkWatch,
         worker: Worker,
+        setup_listener: Option<tokio::net::TcpListener>,
+        // A facade-injected refusal exercises the real link disconnect but
+        // never entered the native owner and is absent from its drain report.
+        injected_outbox_refusal: bool,
         /// Every task id the fixture seeded, so the reopened directory can be
         /// required to hold each one. The wide task is there only when the
         /// fixture seeded it.
@@ -2671,31 +2690,26 @@ mod r39 {
                 self.link.notes()
             )
         }
-        /// Dispatch one task over the worker's link, retrying only while the
-        /// answer is "not ready yet", which leaves nothing behind. A claim that
-        /// comes back `Held` after the transport reported its own link lost is
-        /// the product's refusal of an enqueue on a link that went away, which
-        /// is a different fact from every check below and is named as such.
-        pub(super) async fn dispatch(
-            &self,
-            task: &str,
-            key: &str,
-        ) -> std::result::Result<NativeRemoteOutcome, NativeRemoteError> {
-            let outcome = self.dispatch_selectable(task, key).await;
-            if let Ok(NativeRemoteOutcome::Held { reason, .. }) = &outcome
-                && self.link.notes().iter().any(|note| {
-                    matches!(
-                        note,
-                        LinkEvent::OutboxDisconnectReported | LinkEvent::OtherError(_)
-                    )
-                })
-            {
-                panic!(
-                    "the transport lost its link between the pin and the enqueue, so the claim was held unsent ({reason}): {}",
-                    self.trace()
-                );
+        async fn first_dispatch(&self) -> std::result::Result<NativeRemoteOutcome, String> {
+            match tokio::time::timeout(HANG, self.selectable_dispatch(TASK_ONE, "one")).await {
+                Ok(Ok(outcome @ NativeRemoteOutcome::Submitted { .. })) => Ok(outcome),
+                other => Err(format!("first dispatch: {other:?}")),
             }
-            outcome
+        }
+
+        async fn finish_setup(
+            &mut self,
+            dispatch: std::result::Result<NativeRemoteOutcome, String>,
+        ) -> std::result::Result<NativeRemoteOutcome, SetupFailure> {
+            let outcome = match dispatch {
+                Ok(outcome) => outcome,
+                Err(error) => return Err(self.submit_setup_failure(error, false).await),
+            };
+            let NativeRemoteOutcome::Submitted { ref run, .. } = outcome else {
+                unreachable!("first dispatch requires Submitted");
+            };
+            self.decoded_submit(run, HANG, true).await?;
+            Ok(outcome)
         }
 
         async fn dispatch_selectable(
@@ -2703,41 +2717,162 @@ mod r39 {
             task: &str,
             key: &str,
         ) -> std::result::Result<NativeRemoteOutcome, NativeRemoteError> {
-            tokio::time::timeout(HANG, async {
-                loop {
-                    let outcome = self
-                        .runtime()
-                        .dispatch_remote(NativeRemoteDispatch {
-                            task: task.into(),
-                            agent: "w-agent@w1".into(),
-                            key: format!("request-{key}-0123456789"),
-                            explicit: false,
-                        })
-                        .await;
-                    match outcome {
-                        Ok(NativeRemoteOutcome::Blocked("unavailable" | "remote")) => {
-                            tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::time::timeout(HANG, self.selectable_dispatch(task, key))
+                .await
+                .unwrap_or_else(|_| panic!("the worker never became selectable: {}", self.trace()))
+        }
+
+        async fn selectable_dispatch(
+            &self,
+            task: &str,
+            key: &str,
+        ) -> std::result::Result<NativeRemoteOutcome, NativeRemoteError> {
+            loop {
+                let outcome = self
+                    .runtime()
+                    .dispatch_remote(NativeRemoteDispatch {
+                        task: task.into(),
+                        agent: "w-agent@w1".into(),
+                        key: format!("request-{key}-0123456789"),
+                        explicit: false,
+                    })
+                    .await;
+                match outcome {
+                    Ok(NativeRemoteOutcome::Blocked("unavailable" | "remote")) => {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    other => return other,
+                }
+            }
+        }
+
+        async fn require_decoded_submit(
+            &mut self,
+            run: &str,
+            budget: Duration,
+        ) -> std::result::Result<(), String> {
+            self.decoded_submit(run, budget, false)
+                .await
+                .map_err(|failure| failure.trace)
+        }
+
+        async fn decoded_submit(
+            &mut self,
+            run: &str,
+            budget: Duration,
+            before_scenario: bool,
+        ) -> std::result::Result<(), SetupFailure> {
+            let deadline = tokio::time::Instant::now() + budget;
+            let mut arrived = self.worker.arrived.clone();
+            let mut events = self.link.0.subscribe();
+            let (failure, retry) =
+                match tokio::time::timeout_at(deadline, arrived.wait_for(|total| *total > 0)).await
+                {
+                    Ok(Ok(_)) => {
+                        let keys = self.submitted_keys();
+                        if keys == [run] {
+                            return Ok(());
                         }
-                        other => break other,
+                        (
+                            format!("expected one decoded Submit for {run}, got {keys:?}"),
+                            false,
+                        )
+                    }
+                    Ok(Err(_)) => {
+                        // EOF can wake the observer just before the controller records
+                        // Offline. Use the original wait deadline for that evidence.
+                        let retry = before_scenario
+                            && self.log.position("worker-eof").is_some()
+                            && self.submitted_keys().is_empty()
+                            && matches!(
+                                events.borrow().as_slice(),
+                                [
+                                    LinkEvent::Handshake,
+                                    LinkEvent::Negotiated,
+                                    LinkEvent::OutboxOverloaded,
+                                    ..
+                                ]
+                            )
+                            && matches!(
+                                tokio::time::timeout_at(deadline, events.wait_for(|trace| {
+                                    trace.len() >= 5
+                                })).await,
+                                Ok(Ok(trace)) if pre_submit_overload(&trace)
+                            );
+                        (
+                            format!("the worker's socket ended before decoding Submit for {run}"),
+                            retry,
+                        )
+                    }
+                    Err(_) => (
+                        format!("timed out before the worker decoded Submit for {run}"),
+                        false,
+                    ),
+                };
+            Err(self.submit_setup_failure(failure, retry).await)
+        }
+
+        /// Join in owner-safe order. A timeout only bounds the caller and
+        /// requests best-effort abort. Only a verified release allows rebuilding.
+        async fn submit_setup_failure(&mut self, failure: String, retry: bool) -> SetupFailure {
+            let before = self.trace();
+            let retry = retry && pre_submit_overload(&self.link.notes());
+            let deadline = tokio::time::Instant::now() + HANG;
+            let cleanup = tokio::time::timeout_at(deadline, async {
+                self.transport.take().unwrap().shutdown().await;
+                let report = self.runtime().shutdown().await;
+                let worker = (&mut self.worker.pump).await;
+                (report, worker)
+            })
+            .await;
+            if cleanup.is_err() {
+                self.worker.pump.abort();
+            }
+            drop(self.bridge.take());
+            drop(self.authority.take());
+            drop(self.runtime.take());
+            let expected_failures = usize::from(retry && !self.injected_outbox_refusal);
+            let joined = matches!(&cleanup, Ok((report, Ok(())))
+                if report.completed == 0 && report.failed == expected_failures
+                && report.restart_remaining == 0 && report.workspace_outstanding.is_empty());
+            let holders_gone =
+                self.facade.upgrade().is_none() && self.hub_owner.upgrade().is_none();
+            let directory = if joined && holders_gone {
+                loop {
+                    if tokio::time::Instant::now() >= deadline {
+                        break None;
+                    }
+                    match DataDir::acquire(&self.root.path().join("data"), &owner::holder()) {
+                        // The retired owner hands the lock back
+                        // when its storage threads finish releasing it.
+                        Err(DataDirError::Held(_)) => {
+                            tokio::time::sleep_until(
+                                (tokio::time::Instant::now() + Duration::from_millis(5))
+                                    .min(deadline),
+                            )
+                            .await;
+                        }
+                        other => break Some(other.map(drop)),
                     }
                 }
-            })
-            .await
-            .unwrap_or_else(|_| panic!("the worker never became selectable: {}", self.trace()))
-        }
-        /// Wait until `n` Submits have been decoded by the worker, ending at the
-        /// Submit itself.
-        pub(super) async fn until_submits(&self, n: usize) {
-            let mut arrived = self.worker.arrived.clone();
-            tokio::time::timeout(HANG, arrived.wait_for(|total| *total >= n))
-                .await
-                .unwrap_or_else(|_| panic!("the Submit never crossed the socket: {}", self.trace()))
-                .unwrap_or_else(|_| {
-                    panic!(
-                        "the worker's socket ended before the Submit crossed it: {}",
-                        self.trace()
-                    )
-                });
+            } else {
+                None
+            };
+            let released =
+                matches!(directory, Some(Ok(()))) && tokio::time::Instant::now() < deadline;
+            let trace = self.link.notes();
+            // The joined link records Offline again when its run loop drops.
+            let same_disconnect = pre_submit_overload(&trace)
+                || trace
+                    .strip_suffix(&[LinkEvent::Offline])
+                    .is_some_and(pre_submit_overload);
+            SetupFailure {
+                retry: retry && released && self.submitted_keys().is_empty() && same_disconnect,
+                trace: format!(
+                    "R39 Submit setup failed: {failure}; before cleanup: {before}; cleanup: {cleanup:?}; released: {released}; directory reacquire: {directory:?}; after cleanup: {}",
+                    self.trace()
+                ),
+            }
         }
         /// Wait until the controller closed the worker's socket.
         pub(super) async fn until_eof(&self) {
@@ -2757,6 +2892,74 @@ mod r39 {
                 self.trace()
             );
         }
+    }
+
+    fn pre_submit_overload(trace: &[LinkEvent]) -> bool {
+        use LinkEvent::*;
+        matches!(
+            trace,
+            [
+                Handshake,
+                Negotiated,
+                OutboxOverloaded,
+                Offline,
+                OutboxDisconnectReported
+            ]
+        )
+    }
+
+    struct SetupFailure {
+        retry: bool,
+        trace: String,
+    }
+
+    async fn try_claimed_fixture(
+        mut attempt: impl AsyncFnMut(usize) -> (Live, std::result::Result<NativeRemoteOutcome, String>),
+    ) -> std::result::Result<(Live, NativeRemoteOutcome), String> {
+        const ATTEMPTS: usize = 3;
+        let mut failures = Vec::new();
+        for number in 1..=ATTEMPTS {
+            eprintln!("R39 Submit setup attempt {number}/{ATTEMPTS}");
+            let (mut live, dispatch) = attempt(number).await;
+            match live.finish_setup(dispatch).await {
+                Ok(outcome) => return Ok((live, outcome)),
+                Err(failure) => {
+                    eprintln!("attempt {number}/{ATTEMPTS}: {}", failure.trace);
+                    failures.push(format!("attempt {number}/{ATTEMPTS}: {}", failure.trace));
+                    if !failure.retry {
+                        return Err(failures.join("\n"));
+                    }
+                    if let Err(error) = live.root.close() {
+                        failures.push(format!(
+                            "attempt {number}/{ATTEMPTS}: fixture removal failed: {error}"
+                        ));
+                        return Err(failures.join("\n"));
+                    }
+                }
+            }
+        }
+        Err(format!(
+            "R39 Submit setup exhausted:\n{}",
+            failures.join("\n")
+        ))
+    }
+
+    async fn claimed_fixture(
+        mut build: impl AsyncFnMut(&tokio::net::TcpListener) -> Live,
+    ) -> (Live, NativeRemoteOutcome) {
+        try_claimed_fixture(async |_| {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut live = build(&listener).await;
+            live.setup_listener = Some(listener);
+            let dispatch = live.first_dispatch().await;
+            (live, dispatch)
+        })
+        .await
+        .unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    async fn claimed() -> (Live, NativeRemoteOutcome) {
+        claimed_fixture(open).await
     }
 
     /// Whether another acquisition of the exclusive directory is refused for
@@ -2846,6 +3049,7 @@ mod r39 {
             inner: runtime.owner(),
             log: log.clone(),
             link: link.clone(),
+            outbox_control: Mutex::default(),
         });
         let hub_owner = Arc::downgrade(&observed);
         let mut transport = NativePeerRuntime::prepare(observed, runtime.take_issuer().unwrap())
@@ -2886,6 +3090,8 @@ mod r39 {
             log: log.clone(),
             link: link.clone(),
             worker: Worker::spawn(io, log, link.clone()),
+            setup_listener: None,
+            injected_outbox_refusal: false,
             seeded: vec![TASK_ONE.into(), TASK_TWO.into(), TASK_THREE.into()],
         }
     }
@@ -2953,19 +3159,13 @@ mod r39 {
     /// `authority` handle after the owner is gone (the negative control): a
     /// retained handle must keep the whole owner, and the data directory, alive.
     async fn scenario(retain: bool) -> Log {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut live = open(&listener).await;
+        let (mut live, _) = claimed().await;
         let log = live.log.clone();
         let root = live.root.path().to_path_buf();
 
         // Live: one real remote dispatch crossed the socket exactly once. The
         // owner, the transport hub's owner reference and the directory are all
         // live, and the hub is held by the transport, the owner and the caller.
-        let NativeRemoteOutcome::Submitted { .. } = live.dispatch(TASK_ONE, "one").await.unwrap()
-        else {
-            panic!("the first dispatch was not submitted")
-        };
-        live.until_submits(1).await;
         assert_eq!(live.submits(), 1);
         assert!(live.data_dir_is_held(), "a live owner holds the directory");
         assert!(live.facade.upgrade().is_some());
@@ -3211,13 +3411,7 @@ mod r39 {
     /// the caller's handles alone.
     #[tokio::test]
     async fn draining_the_owner_before_the_transport_leaves_the_transport_holding_the_hub() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut live = open(&listener).await;
-        let NativeRemoteOutcome::Submitted { .. } = live.dispatch(TASK_ONE, "one").await.unwrap()
-        else {
-            panic!("the first dispatch was not submitted")
-        };
-        live.until_submits(1).await;
+        let (mut live, _) = claimed().await;
         let hub_live = live.hub_strong();
 
         let report = live.runtime().shutdown().await;
@@ -3800,10 +3994,8 @@ mod r39 {
         #[tokio::test]
         async fn each_drain_has_joined_when_it_returns_and_each_holder_is_absent_at_its_own_check()
         {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let mut live = open(&listener).await;
-            let first = submitted(TASK_ONE, live.dispatch(TASK_ONE, "one").await.unwrap());
-            live.until_submits(1).await;
+            let (mut live, outcome) = claimed().await;
+            let first = submitted(TASK_ONE, outcome);
             assert_eq!(live.submitted_keys(), vec![first.1.clone()]);
             let canaries = Canaries::of(&live);
             let hub_live = live.hub_strong();
@@ -4545,6 +4737,7 @@ mod r39 {
                 inner: runtime.owner(),
                 log: log.clone(),
                 link: link.clone(),
+                outbox_control: Mutex::default(),
             });
             let hub_owner = Arc::downgrade(&observed);
             let mut transport =
@@ -4589,6 +4782,8 @@ mod r39 {
                 log: log.clone(),
                 link: link.clone(),
                 worker: Worker::spawn(io, log, link.clone()),
+                setup_listener: None,
+                injected_outbox_refusal: false,
                 seeded,
             }
         }
@@ -5444,11 +5639,16 @@ mod r39 {
                 let early = drive_to(dispatch.as_mut(), loss).await;
                 match early {
                     Some(outcome) => {
+                        drop(dispatch);
                         let live_delivery =
-                            matches!(outcome, Ok(NativeRemoteOutcome::Submitted { .. }));
-                        if live_delivery {
-                            live.until_submits(1).await;
-                        }
+                            if let Ok(NativeRemoteOutcome::Submitted { run, .. }) = &outcome {
+                                if let Err(error) = live.require_decoded_submit(run, HANG).await {
+                                    panic!("{error}");
+                                }
+                                true
+                            } else {
+                                false
+                            };
                         live.transport.take().unwrap().shutdown().await;
                         (outcome, None, live_delivery)
                     }
@@ -5577,10 +5777,7 @@ mod r39 {
         /// else has been released: the caller's two handles and the two the
         /// owner installed.
         async fn hub_count_with_only_the_owner_and_the_handles() -> usize {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let mut live = open(&listener).await;
-            submitted(TASK_ONE, live.dispatch(TASK_ONE, "one").await.unwrap());
-            live.until_submits(1).await;
+            let (mut live, _) = claimed().await;
             live.transport.take().unwrap().shutdown().await;
             live.hub_strong()
         }
@@ -5592,10 +5789,8 @@ mod r39 {
         /// then the owner's joined drain ends the owner's own hold at the
         /// moment it returns. Returns whether the shutdown was cancelled.
         async fn cancelled_transport_shutdown(polls: usize, owner_and_handles: usize) -> bool {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let mut live = open(&listener).await;
-            let first = submitted(TASK_ONE, live.dispatch(TASK_ONE, "one").await.unwrap());
-            live.until_submits(1).await;
+            let (mut live, outcome) = claimed().await;
+            let first = submitted(TASK_ONE, outcome);
             let canaries = Canaries::of(&live);
 
             let transport = live.transport.take().unwrap();
@@ -5670,10 +5865,8 @@ mod r39 {
         #[tokio::test]
         async fn a_worker_that_dies_after_its_claim_leaves_the_lease_and_ends_in_the_same_custody()
         {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let mut live = open(&listener).await;
-            let first = submitted(TASK_ONE, live.dispatch(TASK_ONE, "one").await.unwrap());
-            live.until_submits(1).await;
+            let (mut live, outcome) = claimed().await;
+            let first = submitted(TASK_ONE, outcome);
             let canaries = Canaries::of(&live);
 
             live.worker.pump.abort();
@@ -5737,10 +5930,8 @@ mod r39 {
         /// ended by force: it panics, or it is aborted while parked. The
         /// unwinding or the abort drops all four, with no drain.
         async fn forced_end(end: End) {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let mut live = open(&listener).await;
-            let first = submitted(TASK_ONE, live.dispatch(TASK_ONE, "one").await.unwrap());
-            live.until_submits(1).await;
+            let (mut live, outcome) = claimed().await;
+            let first = submitted(TASK_ONE, outcome);
             let canaries = Canaries::of(&live);
 
             let custody = (
@@ -5793,14 +5984,15 @@ mod r39 {
         /// One claim, completed and released in the required order, whose rows
         /// the controls below then change.
         async fn after_one_clean_claim(wide: bool) -> (Live, Claim) {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let mut live = if wide {
-                open_ready(&listener, Weight::Light).await
-            } else {
-                open(&listener).await
-            };
-            let first = submitted(TASK_ONE, live.dispatch(TASK_ONE, "one").await.unwrap());
-            live.until_submits(1).await;
+            let (mut live, outcome) = claimed_fixture(async |listener| {
+                if wide {
+                    open_ready(listener, Weight::Light).await
+                } else {
+                    open(listener).await
+                }
+            })
+            .await;
+            let first = submitted(TASK_ONE, outcome);
             let canaries = Canaries::of(&live);
             live.transport.take().unwrap().shutdown().await;
             live.runtime().shutdown().await;
@@ -5809,6 +6001,179 @@ mod r39 {
             drop(live.runtime.take());
             canaries.settle_absent("the clean claim is released").await;
             (live, Claim::named(first))
+        }
+
+        // Park the real link in its outbox poll before queueing the first
+        // Submit. Release that poll with a refusal instead of letting the link
+        // send the queued frame. The worker and the Offline trace are real.
+        async fn overloaded_first_dispatch(
+            live: &Live,
+        ) -> std::result::Result<NativeRemoteOutcome, String> {
+            let (entered, waiting) = tokio::sync::oneshot::channel();
+            let (release, parked) = tokio::sync::oneshot::channel();
+            *live
+                .hub_owner
+                .upgrade()
+                .unwrap()
+                .outbox_control
+                .lock()
+                .unwrap() = Some((entered, parked));
+            tokio::time::timeout(HANG, waiting).await.unwrap().unwrap();
+            let result = live.first_dispatch().await;
+            release.send(()).unwrap();
+            assert!(result.is_ok(), "{result:?}");
+            result
+        }
+
+        async fn controlled_setup(
+            refuse: usize,
+            retain_holder: bool,
+        ) -> std::result::Result<(Live, NativeRemoteOutcome), String> {
+            let mut roots: Vec<std::path::PathBuf> = Vec::new();
+            let mut retained = None;
+            let result = try_claimed_fixture(async |attempt| {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let mut live = open(&listener).await;
+                live.setup_listener = Some(listener);
+                let root = live.root.path().to_path_buf();
+                assert!(!roots.contains(&root), "fixture directory was reused");
+                if let Some(previous) = roots.last() {
+                    assert!(!previous.exists(), "retired fixture directory still exists");
+                }
+                roots.push(root);
+                if retain_holder {
+                    retained = live.hub_owner.upgrade();
+                }
+                let dispatch = if attempt <= refuse {
+                    live.injected_outbox_refusal = true;
+                    overloaded_first_dispatch(&live).await
+                } else {
+                    live.first_dispatch().await
+                };
+                (live, dispatch)
+            })
+            .await;
+            drop(retained);
+            result
+        }
+
+        #[tokio::test]
+        async fn submit_setup_recovers_on_a_fresh_fixture_after_two_overloads() {
+            let (mut live, outcome) = controlled_setup(2, false).await.unwrap();
+            let (_, run, _) = submitted(TASK_ONE, outcome);
+            assert_eq!(live.submitted_keys(), [run]);
+            let retired = live
+                .submit_setup_failure("control finished".into(), false)
+                .await;
+            assert!(
+                retired.trace.contains("released: true"),
+                "{}",
+                retired.trace
+            );
+        }
+
+        #[tokio::test]
+        async fn submit_setup_exhaustion_reports_all_three_overloads() {
+            let Err(error) = controlled_setup(3, false).await else {
+                panic!("three failed fixtures must exhaust setup");
+            };
+            assert!(error.contains("setup exhausted"), "{error}");
+            assert_eq!(error.matches("before cleanup: worker decoded 0 Submit(s), socket closed: true, link reported [Handshake, Negotiated, OutboxOverloaded, Offline").count(), 3, "{error}");
+        }
+
+        #[tokio::test]
+        async fn submit_setup_does_not_rebuild_when_cleanup_leaves_a_holder() {
+            let Err(error) = controlled_setup(1, true).await else {
+                panic!("a retained holder makes setup replacement unsafe");
+            };
+            assert!(
+                error.contains("attempt 1/3")
+                    && error.contains("released: false")
+                    && !error.contains("attempt 2/3"),
+                "{error}"
+            );
+        }
+
+        #[test]
+        fn submit_setup_refuses_unrelated_or_incomplete_link_evidence() {
+            use LinkEvent::*;
+            for trace in [
+                vec![Handshake, Negotiated, OutboxOverloaded],
+                vec![Handshake, Negotiated, Offline, OutboxOverloaded],
+                vec![Handshake, Negotiated, Offline],
+                vec![
+                    Handshake,
+                    Negotiated,
+                    OutboxOverloaded,
+                    Offline,
+                    OtherError("unrelated".into()),
+                ],
+            ] {
+                assert!(!pre_submit_overload(&trace), "{trace:?}");
+            }
+        }
+
+        #[tokio::test]
+        async fn submit_setup_rejects_duplicate_decoded_keys() {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut live = open(&listener).await;
+            let dispatch = live.first_dispatch().await;
+            let mut arrived = live.worker.arrived.clone();
+            tokio::time::timeout(HANG, arrived.wait_for(|count| *count > 0))
+                .await
+                .unwrap()
+                .unwrap();
+            let keys = live.submitted_keys();
+            live.worker.keys.lock().unwrap().extend(keys);
+            let Err(failure) = live.finish_setup(dispatch).await else {
+                panic!("duplicate keys cannot establish setup");
+            };
+            assert!(
+                !failure.retry && failure.trace.contains("expected one decoded Submit"),
+                "{}",
+                failure.trace
+            );
+        }
+
+        #[tokio::test]
+        async fn submit_setup_without_a_frame_times_out_and_releases_the_fixture() {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut live = open(&listener).await;
+            let canaries = Canaries::of(&live);
+
+            let error = live
+                .require_decoded_submit("run_missing", Duration::ZERO)
+                .await
+                .expect_err("setup needs an actual Submit");
+            assert!(
+                error.contains("timed out before the worker decoded Submit for run_missing"),
+                "{error}"
+            );
+            assert!(error.contains("cleanup: Ok"), "{error}");
+            canaries.assert_joined_absent("missing Submit");
+            canaries.settle_absent("missing Submit").await;
+            assert!(live.worker.pump.is_finished());
+        }
+
+        #[tokio::test]
+        async fn submit_setup_rejects_a_decoded_frame_for_a_different_run() {
+            let (mut live, outcome) = claimed().await;
+            let first = submitted(TASK_ONE, outcome);
+            let canaries = Canaries::of(&live);
+
+            let error = live
+                .require_decoded_submit("run_other", HANG)
+                .await
+                .expect_err("a real Submit for another run must not satisfy setup");
+            assert!(
+                error.contains(&format!(
+                    "expected one decoded Submit for run_other, got {:?}",
+                    [first.1]
+                )),
+                "{error}"
+            );
+            assert!(error.contains("cleanup: Ok"), "{error}");
+            canaries.assert_joined_absent("wrong Submit");
         }
 
         /// The durable checks must be able to fail: a clean claim passes them,
