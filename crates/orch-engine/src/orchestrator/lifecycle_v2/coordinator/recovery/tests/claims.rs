@@ -1,7 +1,7 @@
 //! Claim admission beside leases that startup left in place (R41, R35).
 use super::*;
 use crate::orchestrator::claim_v2::{self, ClaimRequest, ClaimResult, Refusal};
-use crate::orchestrator::lifecycle_v2::coordinator::{Blocked, Dispatch, Error, Outcome};
+use crate::orchestrator::lifecycle_v2::coordinator::{Blocked, Dispatch, Error, Outcome, rows};
 use crate::orchestrator::lifecycle_v2::outbound::tests as outbound;
 use crate::peer_facade::runtime::Claimed;
 use orch_core::store::retries::Retry;
@@ -10,6 +10,8 @@ use orch_core::store::retries::Retry;
 const SURVIVOR: u32 = 5_000_000;
 /// A recorded process whose observation fails.
 const UNREADABLE: u32 = 5_000_001;
+/// Above `pid_max` too, and no process: the host's own observation finds none.
+const GONE: u32 = 4_999_999;
 /// A live process recorded with the start identity that local evidence spells.
 const BOUND: u32 = 5_000_002;
 const BOUND_START: &str = "linux:synthetic-boot:1";
@@ -191,6 +193,22 @@ impl Earlier {
             .unwrap();
     }
 
+    async fn add_intent(&self, intent: IntentPayload) {
+        self.storage
+            .transaction(caller(), Lane::Entities, move |unit| {
+                unit.add_intent(&intent, 1)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    /// A pending removal of `task` with no ticket in any process (E451).
+    async fn leftover(&self, task: &str) {
+        self.add_intent(IntentPayload::WorkspaceRemove { task: task.into() })
+            .await;
+    }
+
     /// Restart over the same data. `r41` selects the composition that judges
     /// unfinished runs; the other one only replays finishes.
     async fn restart(self, r41: bool, cap: usize) -> Started {
@@ -250,6 +268,14 @@ impl Earlier {
             fixture,
         }
     }
+}
+
+#[derive(Debug, PartialEq)]
+struct Footprint {
+    records: Vec<Record>,
+    leases: Vec<Lease>,
+    retries: [Option<Retry>; 2],
+    intents: Vec<Intent>,
 }
 
 struct Started {
@@ -408,6 +434,58 @@ impl Started {
 
     async fn remaining(&self) -> usize {
         self.runtime.drain().await.restart_remaining
+    }
+
+    /// The pending removals the Owner counts, from a complete inventory.
+    async fn unowned(&self) -> usize {
+        let report = self.runtime.finish.report().await;
+        assert!(!report.inventory_incomplete);
+        report.unowned_removals
+    }
+
+    /// Everything a claim can write, so a refusal can be shown to leave none.
+    async fn footprint(&self) -> Footprint {
+        let view = self.storage.read(caller()).await.unwrap();
+        let mut records = Vec::new();
+        for filter in [
+            Filter::Tasks {
+                status: None,
+                goal: None,
+            },
+            Filter::Agents,
+            Filter::Runs {
+                task: None,
+                agent: None,
+            },
+        ] {
+            records.extend(rows(view.as_ref(), filter).await.unwrap());
+        }
+        Footprint {
+            records,
+            leases: view.read_leases().await.unwrap(),
+            retries: [
+                view.read_retry("u2").await.unwrap(),
+                view.read_retry("u4").await.unwrap(),
+            ],
+            intents: view.read_pending_intents(0, 1_000).await.unwrap(),
+        }
+    }
+
+    async fn set_task(&self, id: &str, status: TaskStatus, attempts: u32) {
+        let id = id.to_owned();
+        self.storage
+            .transaction(caller(), Lane::Entities, move |unit| {
+                let row = unit.get(EntityKind::Task, &id)?.unwrap();
+                let Entity::Task(mut task) = row.entity else {
+                    unreachable!()
+                };
+                task.status = status;
+                task.attempts = attempts;
+                unit.update(Entity::Task(task), row.revision)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
     }
 
     async fn close(self) {
@@ -678,18 +756,32 @@ async fn sqlite_a_contradicted_binding_is_not_a_survivor() {
 }
 
 async fn parked_finish_stops_every_claim(sqlite: bool) {
-    let earlier = Earlier::new(sqlite).await;
-    let mut parked = earlier.leased(9, SURVIVOR).await;
-    parked.lineage = "earlier-synthetic-lineage".into();
-    earlier.ports.spool.persist(parked).await.unwrap();
-    let started = earlier.restart(true, 6).await;
-    started.assert_stopped().await;
+    // A leftover removal alone holds only its own task (E451); it must not
+    // loosen the parked finish's hold on every other one.
+    for leftover in [false, true] {
+        let earlier = Earlier::new(sqlite).await;
+        if leftover {
+            earlier.leftover("u3").await;
+        }
+        let mut parked = earlier.leased(9, SURVIVOR).await;
+        parked.lineage = "earlier-synthetic-lineage".into();
+        earlier.ports.spool.persist(parked).await.unwrap();
+        let started = earlier.restart(true, 6).await;
+        started.assert_stopped().await;
 
-    // Without its lease, only the parked finish stands, beside the survivor.
-    started.release("t9").await;
-    assert_eq!(started.remaining().await, 1);
-    started.assert_stopped().await;
-    started.close().await;
+        // Without its lease, only the parked finish stands, beside the survivor.
+        started.release("t9").await;
+        assert_eq!(started.remaining().await, 1);
+        let before = started.footprint().await;
+        started.assert_stopped().await;
+        assert!(matches!(
+            started.runtime.admit_task_claim("u1").await.unwrap(),
+            Err(Blocked::Recovery)
+        ));
+        assert_eq!(started.footprint().await, before, "leftover={leftover}");
+        assert_eq!(started.unowned().await, usize::from(leftover));
+        started.close().await;
+    }
 }
 
 #[tokio::test]
@@ -831,4 +923,153 @@ async fn file_outbound_capacity_follows_survivor_release() {
 #[tokio::test]
 async fn sqlite_outbound_capacity_follows_survivor_release() {
     outbound_capacity_follows_survivor_release(true).await;
+}
+
+/// E451: a pending removal with no ticket in this process is counted and holds
+/// only its own task. `u3` (todo) and `u4` (a due retry) are left with one each.
+async fn leftover_removal_holds_only_its_own_task(sqlite: bool) {
+    let earlier = Earlier::new(sqlite).await;
+    earlier.leftover("u3").await;
+    earlier.leftover("u4").await;
+    // Beside them, a start whose process is gone is still settled.
+    earlier.leased(9, GONE).await;
+    earlier
+        .add_intent(IntentPayload::ProcessStart { run: "r9".into() })
+        .await;
+    let started = earlier.restart(true, 6).await;
+    assert_eq!(started.unowned().await, 2);
+    assert_eq!(
+        started.remaining().await,
+        1,
+        "only the survivor's lease stays"
+    );
+
+    let before = started.footprint().await;
+    for (task, agent) in [("u3", "b3"), ("u4", "b4")] {
+        started.assert_blocked(task, agent).await;
+        assert!(
+            matches!(
+                started.runtime.admit_task_claim(task).await.unwrap(),
+                Err(Blocked::Recovery)
+            ),
+            "{task}"
+        );
+    }
+    assert_eq!(
+        started.footprint().await,
+        before,
+        "a refusal writes nothing"
+    );
+
+    // Neither an explicit rerun nor a spent retry budget gets past it; the
+    // latter would otherwise reach the exhaustion writer.
+    started.set_task("u3", TaskStatus::Failed, 1).await;
+    started.set_task("u4", TaskStatus::Retrying, 3).await;
+    let before = started.footprint().await;
+    let rerun = started
+        .runtime
+        .dispatch(Dispatch {
+            task: "u3".into(),
+            agent: "b3".into(),
+            key: "synthetic-leftover-rerun".into(),
+            explicit: true,
+        })
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert!(
+        matches!(rerun.as_ref(), Ok(Outcome::Blocked(Blocked::Recovery))),
+        "{rerun:?}"
+    );
+    started.assert_blocked("u4", "b4").await;
+    assert_eq!(
+        started.footprint().await,
+        before,
+        "a refusal writes nothing"
+    );
+    for task in ["u3", "u4"] {
+        let marker = started.fixture.root.path().join(format!("claimed-{task}"));
+        assert!(!marker.exists(), "{task} ran");
+    }
+
+    // Unrelated work is claimed on both paths, with the refused tasks' agents.
+    started.assert_runs("u1", "b3", 1).await;
+    drop(
+        started
+            .runtime
+            .admit_task_claim("u2")
+            .await
+            .unwrap()
+            .expect("an unrelated task is admitted"),
+    );
+    assert!(matches!(
+        started.claim("u2", "b4", true).await,
+        ClaimResult::Reserved { .. }
+    ));
+    assert_eq!(started.unowned().await, 2, "reported, never removed");
+    started.assert_blocked("u3", "b1").await;
+    started.close().await;
+}
+
+#[tokio::test]
+async fn file_a_leftover_removal_holds_only_its_own_task() {
+    leftover_removal_holds_only_its_own_task(false).await;
+}
+
+#[tokio::test]
+async fn sqlite_a_leftover_removal_holds_only_its_own_task() {
+    leftover_removal_holds_only_its_own_task(true).await;
+}
+
+/// E451: the removal the exhaustion writer leaves in this same process holds its
+/// task from the next claim on, while other work still runs.
+async fn exhaustion_leftover_holds_only_its_own_task(sqlite: bool) {
+    let started = Earlier::new(sqlite).await.restart(true, 6).await;
+    started.set_task("u4", TaskStatus::Retrying, 3).await;
+    let exhausted = started.run("u4", "b4").await;
+    assert!(
+        matches!(exhausted.as_ref(), Ok(Outcome::Exhausted(1))),
+        "{exhausted:?}"
+    );
+
+    started.assert_runs("u1", "b1", 1).await;
+    assert_eq!(started.unowned().await, 1);
+    let before = started.footprint().await;
+    let rerun = started
+        .runtime
+        .dispatch(Dispatch {
+            task: "u4".into(),
+            agent: "b4".into(),
+            key: "synthetic-exhausted-rerun".into(),
+            explicit: true,
+        })
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert!(
+        matches!(rerun.as_ref(), Ok(Outcome::Blocked(Blocked::Recovery))),
+        "{rerun:?}"
+    );
+    assert_eq!(
+        started.footprint().await,
+        before,
+        "a refusal writes nothing"
+    );
+    assert!(!started.fixture.root.path().join("claimed-u4").exists());
+    started.assert_runs("u3", "b4", 1).await;
+    started.close().await;
+}
+
+#[tokio::test]
+async fn file_an_exhaustion_leftover_holds_only_its_own_task() {
+    exhaustion_leftover_holds_only_its_own_task(false).await;
+}
+
+#[tokio::test]
+async fn sqlite_an_exhaustion_leftover_holds_only_its_own_task() {
+    exhaustion_leftover_holds_only_its_own_task(true).await;
 }

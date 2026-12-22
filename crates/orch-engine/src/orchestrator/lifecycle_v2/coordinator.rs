@@ -1252,6 +1252,17 @@ impl Runtime {
         }
         Ok(Ok(gate))
     }
+    /// `admit_claim` for a claim of `task`, which a pending removal of its
+    /// workspace also refuses (E451).
+    pub(super) async fn admit_task_claim(
+        &self,
+        task: &str,
+    ) -> Result<std::result::Result<tokio::sync::OwnedMutexGuard<()>, Blocked>> {
+        Ok(match self.admit_claim().await? {
+            Ok(_) if self.finish.removal_pending(task).await => Err(Blocked::Recovery),
+            admitted => admitted,
+        })
+    }
     pub(super) async fn cancel(&self, task: &str) -> bool {
         let cancels = self.cancels.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(token) = cancels.get(task) {
@@ -1574,6 +1585,7 @@ async fn execute(
         .matched
         .iter()
         .any(|lease| lease.task == request.task || lease.agent == request.agent)
+        || finish.removal_pending(&request.task).await
     {
         return Ok(Outcome::Blocked(Blocked::Recovery));
     }

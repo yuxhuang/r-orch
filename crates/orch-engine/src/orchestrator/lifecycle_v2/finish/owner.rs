@@ -58,6 +58,8 @@ pub(in crate::orchestrator::lifecycle_v2) struct Report {
     /// (#834 resolves them). Rows left by an earlier process and rows a writer
     /// of this process committed without handing back custody (the prelaunch
     /// exhaustion writers) count alike. A failed inventory never lowers it.
+    /// They leave claims open: each holds back only a claim of its own task
+    /// (E451, `Owner::removal_pending`).
     pub unowned_removals: usize,
     /// The last inventory of those removals did not finish, so none can be ruled out.
     pub inventory_incomplete: bool,
@@ -73,7 +75,6 @@ impl Report {
             && self.held_acknowledgements == 0
             && self.awaiting_handoff == 0
             && self.refused_replays == 0
-            && self.unowned_removals == 0
             && !self.inventory_incomplete
             && !self.recovery_required
             && !self.failed
@@ -105,9 +106,19 @@ struct Settled {
     selected: Arc<dyn SelectedFinish>,
     answer: Disposition,
 }
+/// The pending removals one inventory found no ticket for: how many rows, and
+/// which tasks they name.
+#[derive(Default)]
+struct Unowned {
+    rows: usize,
+    tasks: BTreeSet<String>,
+}
 #[derive(Default)]
 struct State {
     report: Report,
+    /// The tasks behind `report.unowned_removals`, kept out of the report
+    /// because it carries no identities.
+    unowned_tasks: BTreeSet<String>,
     workspace_intents: BTreeMap<String, WorkspaceDisposal>,
     settled: BTreeMap<String, Settled>,
     volatile: BTreeMap<String, Volatile>,
@@ -135,23 +146,23 @@ impl State {
             .count();
     }
     /// Take one inventory result into the report. A completed one is exact; a
-    /// failed one is a lower bound that never lowers an earlier count and
-    /// leaves the inventory incomplete. Only the failure comes back.
+    /// failed one is a lower bound that never lowers an earlier count or drops
+    /// a named task, and leaves the inventory incomplete. Only the failure
+    /// comes back.
     fn absorb_inventory(
         &mut self,
-        inventory: std::result::Result<usize, (usize, Failure)>,
+        inventory: std::result::Result<Unowned, (Unowned, Failure)>,
     ) -> Option<Failure> {
         match inventory {
-            Ok(count) => {
-                self.report.unowned_removals = count;
+            Ok(found) => {
+                self.report.unowned_removals = found.rows;
+                self.unowned_tasks = found.tasks;
                 self.report.inventory_incomplete = false;
-                if count != 0 {
-                    self.report.recovery_required = true;
-                }
                 None
             }
-            Err((counted, failure)) => {
-                self.report.unowned_removals = self.report.unowned_removals.max(counted);
+            Err((found, failure)) => {
+                self.report.unowned_removals = self.report.unowned_removals.max(found.rows);
+                self.unowned_tasks.extend(found.tasks);
                 self.report.inventory_incomplete = true;
                 Some(failure)
             }
@@ -873,9 +884,9 @@ impl Owner {
     /// deducted only by a ticket with its exact id and typed payload, so tracked
     /// live work is not counted twice. Rows are read in bounded pages, each
     /// counted once; a page that does not advance is a failure. A row is never
-    /// turned into authority and nothing is written. On failure the count so far
-    /// comes back with the failure.
-    async fn inventory_removals(&self) -> std::result::Result<usize, (usize, Failure)> {
+    /// turned into authority and nothing is written. On failure what was found so
+    /// far comes back with the failure.
+    async fn inventory_removals(&self) -> std::result::Result<Unowned, (Unowned, Failure)> {
         use orch_core::store::intents::IntentPayload;
 
         let known: Vec<_> = self
@@ -890,32 +901,41 @@ impl Owner {
             .storage
             .read(self.caller.clone())
             .await
-            .map_err(|_| (0, Failure::Storage))?;
-        let (mut after, mut counted) = (0, 0);
+            .map_err(|_| (Unowned::default(), Failure::Storage))?;
+        let (mut after, mut found) = (0, Unowned::default());
         loop {
-            let page = view
-                .read_pending_intents(after, INVENTORY_PAGE)
-                .await
-                .map_err(|_| (counted, Failure::Storage))?;
+            let Ok(page) = view.read_pending_intents(after, INVENTORY_PAGE).await else {
+                return Err((found, Failure::Storage));
+            };
             if page.is_empty() {
-                return Ok(counted);
+                return Ok(found);
             }
             // A page that does not advance would never end: it is incomplete.
             if page.iter().any(|row| row.id <= after) || page.windows(2).any(|w| w[0].id >= w[1].id)
             {
-                return Err((counted, Failure::Storage));
+                return Err((found, Failure::Storage));
             }
             after = page[page.len() - 1].id;
-            counted += page
-                .iter()
-                .filter(|row| matches!(row.payload, IntentPayload::WorkspaceRemove { .. }))
-                .filter(|row| {
-                    !known
-                        .iter()
-                        .any(|ticket| ticket.id == row.id && ticket.payload == row.payload)
-                })
-                .count();
+            for row in &page {
+                let IntentPayload::WorkspaceRemove { task } = &row.payload else {
+                    continue;
+                };
+                if !known
+                    .iter()
+                    .any(|ticket| ticket.id == row.id && ticket.payload == row.payload)
+                {
+                    found.rows += 1;
+                    found.tasks.insert(task.clone());
+                }
+            }
         }
+    }
+    /// Whether the last inventory found a removal of `task`'s workspace that is
+    /// pending with no ticket here. Such a task must not be claimed: the claim
+    /// would reuse the directory that the removal still names (E451). The answer
+    /// is as fresh as the recovery pass the claim has just run.
+    pub(in crate::orchestrator::lifecycle_v2) async fn removal_pending(&self, task: &str) -> bool {
+        self.state.lock().await.unowned_tasks.contains(task)
     }
     /// The report a joined caller reads. Once recovery has examined every
     /// finish, the removals written since the last admission are counted first,
