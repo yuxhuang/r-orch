@@ -9,6 +9,11 @@
 //! file engine uses `GitWorkspaceManager::new`, which binds no project and
 //! refuses every checked operation.
 //!
+//! One `cleanup_for_task` answer needs no usable repository (R28 replay): with
+//! no recorded branch and nothing of the task's at `workspaces/<id>`, there is
+//! nothing to remove, so it succeeds after reading only. That includes a
+//! checked construction that bound no project, as in shared mode outside Git.
+//!
 //! # Mutation custody and settlement (E130-W3)
 //!
 //! A checked operation holds project custody from its first check to its last.
@@ -693,12 +698,7 @@ pub(super) struct Project {
 impl Project {
     pub(super) fn open(root: &Path, state: &Path) -> std::result::Result<Self, String> {
         (|| -> Result<Self> {
-            if !root.is_absolute()
-                || root
-                    .components()
-                    .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
-                || state != root.join(".orchestry")
-            {
+            if !trusted_layout(root, state) {
                 return at(
                     "construction",
                     "requires an absolute trusted project and its .orchestry",
@@ -795,6 +795,15 @@ impl Project {
         prefix.recheck(self)?;
         Ok(prefix)
     }
+}
+/// The paths a checked manager may look below: an absolute project root without
+/// `.` or `..`, and its own `.orchestry`.
+fn trusted_layout(root: &Path, state: &Path) -> bool {
+    root.is_absolute()
+        && !root
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+        && state == root.join(".orchestry")
 }
 fn descend(parent: &ConfinedDir, name: &str, create: bool) -> Result<ConfinedDir> {
     match parent.open_dir_no_mount(name) {
@@ -941,6 +950,30 @@ impl GitWorkspaceManager {
     }
     fn project(&self) -> Result<&Project> {
         self.checked.as_deref().map_err(|e| refusal(e))
+    }
+    /// Whether nothing below `root` is this task's to remove: the prefix or the
+    /// entry is absent, or only another name's entry answers to the id (R118).
+    /// Reads only. A link, a mount, a non-directory or an unreadable step is a
+    /// refusal, not absence.
+    fn no_task_directory(&self, root: &ConfinedDir, id: &str) -> Result<bool> {
+        let state = match root.open_dir_no_mount(".orchestry") {
+            Ok(dir) => dir,
+            Err(e) if missing(&e) => return Ok(true),
+            Err(e) => return at("prefix", e),
+        };
+        let parent = match state.open_dir_no_mount("workspaces") {
+            Ok(dir) => dir,
+            Err(e) if missing(&e) => return Ok(true),
+            Err(e) => return at("prefix", e),
+        };
+        if exact(&self.task_names(&parent)?, id) {
+            return Ok(false);
+        }
+        match parent.open_dir_no_mount(id) {
+            Ok(_) => Ok(true),
+            Err(e) if missing(&e) => Ok(true),
+            Err(e) => at("preflight", e),
+        }
     }
     /// Every tool call has a before and after check, even after an exit/spawn
     /// failure. These observations do not close the Git pathname residuals.
@@ -1749,8 +1782,25 @@ impl TaskWorkspaceManager for GitWorkspaceManager {
         if let Some(branch) = branch {
             check_branch(id, branch)?;
         }
+        // A project that bound no repository still has a root to read. The
+        // legacy constructor grants not even that.
+        if branch.is_none()
+            && let Err(unbound) = &self.checked
+            && unbound != super::CHECKED_UNBOUND
+            && trusted_layout(&self.project_root, &self.orchestry_dir)
+        {
+            let root = checked("preflight", ConfinedDir::open(&self.project_root))?;
+            if self.no_task_directory(&root, id)? {
+                return Ok(());
+            }
+        }
         let project = self.project()?;
         let _lock = project.hold().await?;
+        // Without a recorded branch there is no ref to judge, so an absent
+        // workspace does not wait on the repository's layout.
+        if branch.is_none() && self.no_task_directory(&project.root, id)? {
+            return Ok(());
+        }
         self.layout(project).await?;
         let Some(prefix) = project.prefix_if_present()? else {
             return self.missing_cleanup(project, id, branch).await;
@@ -1893,6 +1943,9 @@ fn validate_new_ref(id: &str, branch: &str, listing: &str) -> Result<()> {
     find_ref(id, branch, &row).map(|_| ())
 }
 
+#[cfg(test)]
+#[path = "checked/replay_tests.rs"]
+mod replay_tests;
 #[cfg(test)]
 #[path = "checked_tests.rs"]
 mod tests;
