@@ -1692,9 +1692,8 @@ print('null')
 }
 
 #[test]
-fn e104_admissible_task_import_continues_the_same_keys_through_bind_claim() {
-    use orch_core::store::leases::ClaimedRunOutcome;
-    use orch_core::store::{Caller, Lane, Principal, StorageExt};
+fn e104_admissible_long_task_import_keeps_keys_when_a_new_claim_is_refused() {
+    use orch_core::store::{Caller, Lane, Principal, StorageExt, StoreError};
     use orch_infra::data_dir::{DataDir, Holder, LockKind};
     use orch_infra::sqlite::{SqliteStorage, StorageOptions};
     let root = fixture();
@@ -1754,29 +1753,21 @@ print(json.dumps(c.execute('SELECT max(run_no),max(attempt_no),max(epoch) FROM r
                     identity: "test".into(),
                 },
             };
-            let outcome = storage
+            let error = storage
                 .transaction(caller, Lane::Entities, move |unit| {
-                    unit.allocate_claimed_run(new, 0)
+                    let error = unit.allocate_claimed_run(new, 0).unwrap_err();
+                    assert!(unit.list_leases()?.is_empty());
+                    Ok(error)
                 })
                 .await
                 .unwrap();
-            let ClaimedRunOutcome::Granted { lease, .. } = outcome else {
-                panic!("held")
-            };
-            assert_eq!(lease.epoch, 25);
-            // Release so the same synthetic agent can claim the other Task.
-            let caller = Caller {
-                project: project.clone(),
-                principal: Principal::Owner {
-                    identity: "test".into(),
-                },
-            };
-            storage
-                .transaction(caller, Lane::Entities, move |unit| {
-                    unit.release_lease(&lease.task, &lease.lineage, lease.epoch)
-                })
-                .await
-                .unwrap();
+            assert!(matches!(
+                error,
+                StoreError::LeaseIdTooLong {
+                    kind: "task",
+                    limit: 128
+                }
+            ));
         }
         storage.close().await.unwrap();
     });
@@ -1788,9 +1779,10 @@ c=sqlite3.connect(sys.argv[1])
 assert c.execute("SELECT count(*) FROM runs WHERE id LIKE 'run_%' AND run_no<=24 AND epoch<=24").fetchone()[0]==48
 assert c.execute("SELECT count(*) FROM counters WHERE name LIKE 'claimed_run:%'").fetchone()[0]==4
 assert c.execute('SELECT count(*) FROM task_epochs').fetchone()[0]==2
-assert c.execute('SELECT min(next_epoch),max(next_epoch) FROM task_epochs').fetchone()==(26,26)
+assert c.execute('SELECT min(next_epoch),max(next_epoch) FROM task_epochs').fetchone()==(25,25)
+assert c.execute("SELECT min(value),max(value) FROM counters WHERE name LIKE 'claimed_run:%'").fetchone()==(1,24)
 print(json.dumps(c.execute("SELECT run_no,attempt_no,epoch FROM runs WHERE id LIKE 'claimed_%' ORDER BY id").fetchall()))
 "#,
     );
-    assert_eq!(result, json!([[25, 2, 25], [25, 2, 25]]));
+    assert_eq!(result, json!([]));
 }

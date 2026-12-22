@@ -25,7 +25,7 @@
 
 use async_trait::async_trait;
 
-use super::Result;
+use super::{Result, StoreError, intents::MAX_ID_BYTES};
 pub mod restart;
 use restart::{
     ExecutionIdentity, PeerDiscovery, PeerReservation, ReservationClose, ReservationOutcome,
@@ -39,6 +39,11 @@ mod tests;
 
 /// Milliseconds added to the caller's UTC clock by a claim or renewal.
 pub const LEASE_MS: i64 = 120_000;
+/// Largest page of [`LeaseRead::read_lease_page`].
+pub const MAX_LEASE_PAGE: usize = 256;
+/// Most leases one expiry pass nominates from a snapshot (OD-1). A pass that
+/// finds more fails closed before any write.
+pub const MAX_EXPIRY_ROSTER: usize = 4_096;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Lease {
@@ -57,6 +62,25 @@ pub struct NewLease {
     pub task: String,
     pub agent: String,
     pub run: String,
+}
+
+impl NewLease {
+    /// Check the byte limit on newly claimed IDs before mutating lease state.
+    pub fn validate_ids(&self) -> Result<()> {
+        for (kind, id) in [
+            ("task", &self.task),
+            ("agent", &self.agent),
+            ("run", &self.run),
+        ] {
+            if id.len() > MAX_ID_BYTES {
+                return Err(StoreError::LeaseIdTooLong {
+                    kind,
+                    limit: MAX_ID_BYTES,
+                });
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,8 +116,18 @@ pub trait LeaseRead: Send + Sync {
     }
     async fn read_lease(&self, task: &str) -> Result<Option<Lease>>;
     async fn read_agent_lease(&self, agent: &str) -> Result<Option<Lease>>;
-    /// Ordered by task id. Bounded by the number of agents, so not paged.
+    /// Ordered by task id. Bounded by the number of agents, and returned whole.
     async fn read_leases(&self) -> Result<Vec<Lease>>;
+    /// At most `limit` (1 to [`MAX_LEASE_PAGE`]) of this project's leases whose
+    /// task id is strictly after `after`, ascending by the bytes of the task id,
+    /// as of this snapshot. `after` is a position and need not name a lease; a
+    /// page shorter than `limit` is the last one. Another limit, and a backend
+    /// without paging, are refused as [`StoreError::Unrepresentable`].
+    ///
+    /// [`StoreError::Unrepresentable`]: super::StoreError::Unrepresentable
+    async fn read_lease_page(&self, _after: Option<&str>, _limit: usize) -> Result<Vec<Lease>> {
+        Err(super::StoreError::Unrepresentable)
+    }
 }
 
 /// Operations share the enclosing unit of work, so a claim commits or rolls

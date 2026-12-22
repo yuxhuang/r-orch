@@ -1143,8 +1143,26 @@ mod tests {
             run.id = format!("run-{i}");
             run.task_id = task;
             run.agent_id = format!("agent-{i}");
-            sql.allocate_claimed_run(&allocation_caller(), run, 0)
+            if i == 0 {
+                // Preserve the original counter-key collision case with legacy
+                // data. New claims cannot create this tuple.
+                sql.create(Entity::Run(Box::new(run.clone()))).unwrap();
+                sql.bind_claim(
+                    &run,
+                    &orch_core::store::leases::Lease {
+                        task: run.task_id.clone(),
+                        agent: run.agent_id.clone(),
+                        run: run.id.clone(),
+                        lineage: "legacy".into(),
+                        epoch: 1,
+                        expires_at: 120_000,
+                    },
+                )
                 .unwrap();
+            } else {
+                sql.allocate_claimed_run(&allocation_caller(), run, 0)
+                    .unwrap();
+            }
         }
         let numbers: Vec<(i64, i64)> = tx
             .prepare("SELECT run_no,attempt_no FROM runs ORDER BY position")

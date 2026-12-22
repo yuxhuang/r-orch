@@ -377,7 +377,7 @@ async fn sqlite_finish_is_one_entities_lane_job() {
 
 #[tokio::test]
 async fn sqlite_finish_long_run_and_task_keys_allow_no_result_finish_and_replay() {
-    let (_temp, _data, storage, base) = fixture().await;
+    let (_temp, data, storage, base) = fixture().await;
     for task_key in [false, true] {
         for bytes in [65_536, 65_537] {
             let long = format!("{}{}", "é".repeat(bytes / 2), "x".repeat(bytes % 2));
@@ -387,26 +387,72 @@ async fn sqlite_finish_long_run_and_task_keys_allow_no_result_finish_and_replay(
             } else {
                 (long, short)
             };
-            let mut request = base.clone();
-            request.result = None;
-            let request = storage
-                .transaction(owner(), Lane::Claims, move |u| {
-                    let mut run = orch_core::test_support::make_run();
-                    run.id = id;
-                    run.task_id = task;
-                    run.agent_id = format!("long-agent-{task_key}-{bytes}");
-                    let ClaimedRunOutcome::Granted { lease, .. } =
-                        u.allocate_claimed_run(run, 0)?
-                    else {
-                        panic!("held")
-                    };
-                    request.run = lease.run;
-                    request.lineage = lease.lineage;
-                    request.epoch = lease.epoch;
-                    Ok(request)
+            let mut run = orch_core::test_support::make_run();
+            run.id = id.clone();
+            run.task_id = task.clone();
+            run.agent_id = format!("long-agent-{task_key}-{bytes}");
+            let agent = run.agent_id.clone();
+            storage
+                .transaction(owner(), Lane::Entities, move |u| {
+                    u.create(Entity::Run(Box::new(run)))
                 })
                 .await
                 .unwrap();
+
+            // Recreate a pre-limit active claim through stored rows.
+            let (form, key) = if id.len() > 65_536 {
+                (1, crate::blob::BlobHash::of(id.as_bytes()).to_string())
+            } else {
+                (0, id.clone())
+            };
+            let mut conn =
+                open_connection(&data, ConnectionRole::Writer, Synchronous::Normal).unwrap();
+            let tx = conn.transaction().unwrap();
+            assert_eq!(tx.execute(
+                "UPDATE runs SET run_no=1,counted=1,epoch=1,attempt_no=1,worker_id='local_worker'
+                 WHERE project_id='p' AND id_form=?1 AND id=?2",
+                rusqlite::params![form, key],
+            ).unwrap(), 1);
+            tx.execute(
+                "INSERT INTO task_epochs(project_id,task_id,next_epoch) VALUES('p',?1,2)",
+                [&task],
+            )
+            .unwrap();
+            for counter in ["run_no", "attempt_no"] {
+                let key = crate::sqlite::agent_team_run::NativeSql::allocation_key(&task, counter);
+                tx.execute(
+                    "INSERT INTO counters(project_id,name,value) VALUES('p',?1,1)",
+                    [key],
+                )
+                .unwrap();
+            }
+            tx.execute(
+                "INSERT INTO leases(project_id,task_id,run_id,agent_id,worker_id,epoch,lineage,state,granted_at,renewed_at,expires_at)
+                 VALUES('p',?1,?2,?3,'local_worker',1,?4,'active',0,0,120000)",
+                rusqlite::params![task, id, agent, base.lineage],
+            ).unwrap();
+            tx.commit().unwrap();
+            drop(conn);
+
+            let mut request = base.clone();
+            request.run = id;
+            request.epoch = 1;
+            if bytes == 65_537 {
+                let rejected = request.clone();
+                let before = dump(&data);
+                storage
+                    .transaction(owner(), Lane::Entities, move |u| {
+                        assert!(matches!(
+                            u.finish_run(&rejected, 42),
+                            Err(StoreError::Unrepresentable)
+                        ));
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(dump(&data), before);
+            }
+            request.result = None;
             let replay = request.clone();
             storage
                 .transaction(owner(), Lane::Entities, move |u| {

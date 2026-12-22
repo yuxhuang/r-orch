@@ -75,6 +75,73 @@ fn both_kinds_and_both_disk_subjects_round_trip_after_real_reopen() {
     );
 }
 
+fn stranded() -> AttentionFacts {
+    AttentionFacts::StrandedLease {
+        run: "run_1".into(),
+        task: "tsk_1".into(),
+        lineage: "0123456789abcdef0123456789abcdef".into(),
+        epoch: 7,
+        task_in_progress: true,
+        agent_busy: true,
+    }
+}
+
+#[test]
+fn acknowledged_stranded_lease_stays_open_after_real_reopen() {
+    let (_root, data) = crate::sqlite::test_data();
+    let expected = {
+        let mut conn = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal).unwrap();
+        migrations::migrate(&data, &mut conn).unwrap();
+        let tx = conn.transaction().unwrap();
+        let row = open(&tx, "p1", &stranded(), 20).unwrap();
+        let row = ack(&tx, &owner("p1"), row.id, row.revision, 30).unwrap();
+        tx.commit().unwrap();
+        row
+    };
+    let conn = open_connection(&data, ConnectionRole::Reader, Synchronous::Normal).unwrap();
+    assert_eq!(expected.resolution, None);
+    assert_eq!(
+        page(&conn, "p1", AttentionFilter::Open, None, 1)
+            .unwrap()
+            .items,
+        vec![expected]
+    );
+    let metadata: [String; 5] = conn
+        .query_row(
+            "SELECT kind,subject_kind,subject_id,severity,title FROM attention",
+            [],
+            |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?]),
+        )
+        .unwrap();
+    assert_eq!(
+        metadata,
+        [
+            "stranded_lease",
+            "run",
+            "run_1",
+            "warning",
+            "A released lease left stranded work"
+        ]
+    );
+}
+
+#[test]
+fn damaged_or_resolved_stored_stranded_lease_is_refused() {
+    for update in [
+        "UPDATE attention SET subject_kind='dispatch'",
+        "UPDATE attention SET subject_id='run_2'",
+        "UPDATE attention SET facts_json=json_set(facts_json,'$.epoch',0)",
+        "UPDATE attention SET resolved_at=40,resolved_by='daemon',resolved_reason='dispatch_enabled'",
+    ] {
+        let mut conn = db();
+        let tx = conn.transaction().unwrap();
+        open(&tx, "p1", &stranded(), 20).unwrap();
+        assert!(get(&tx, "p1", 1).unwrap().is_some());
+        assert_eq!(tx.execute(update, []).unwrap(), 1);
+        assert!(get(&tx, "p1", 1).is_err(), "{update}");
+    }
+}
+
 #[test]
 fn numeric_pages_and_bounded_strict_expiry_cross_nine_ten_eleven() {
     let root = tempfile::tempdir().unwrap();

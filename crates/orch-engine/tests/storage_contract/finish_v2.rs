@@ -1248,7 +1248,7 @@ pub async fn finish_refuses_a_malformed_request_before_any_write(b: Backend) {
         );
     }
     for (i, task) in [
-        "t".repeat(129),
+        format!("{}/x", "t".repeat(126)),
         "bad/part".into(),
         ".".into(),
         "..".into(),

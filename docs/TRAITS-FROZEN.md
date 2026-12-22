@@ -148,6 +148,7 @@ prune_events(run: &str, max_rows: usize) -> Result<PruneResult>;
 read_lease(task: &str) -> Result<Option<Lease>>;
 read_agent_lease(agent: &str) -> Result<Option<Lease>>;
 read_leases() -> Result<Vec<Lease>>;
+read_lease_page(after: Option<&str>, limit: usize) -> Result<Vec<Lease>>; // default: Unrepresentable; ADR 0034
 // leases::LeaseWrite (&mut self for changes; &self for reads)
 allocate_claimed_run(run: orch_domain::Run, now_ms: i64) -> Result<ClaimedRunOutcome>;   // required; issue 441
 claim_lease(new: &NewLease, now_ms: i64) -> Result<ClaimOutcome>;
@@ -169,7 +170,10 @@ gaps. Read/prune bounds are 1..=1000; a tail of zero is empty.
 `Lease { task, agent, run, lineage, epoch, expires_at }`. Lease clocks use UTC
 milliseconds from `Clock::now_ms()`; claims/renewals store checked
 `now_ms + LEASE_MS`, where `LEASE_MS: i64 = 120_000`. A late renewal is allowed until explicit release
-(AP12). `ClaimOutcome` is `Granted(Lease)` or `Held(Lease)`; an occupied task, agent
+(AP12). Under [ADR 0034](decisions/0034-bounded-lease-roster.md), `claim_lease` and
+`allocate_claimed_run` refuse any task, run or agent ID longer than 128 UTF-8 bytes before
+a claim write on SQLite, the file reference or the test-support fake. The error names the
+ID kind and limit. `ClaimOutcome` is `Granted(Lease)` or `Held(Lease)`; an occupied task, agent
 or run is checked in that order and burns no epoch. `ClaimedRunOutcome`, declared beside it, is
 `Granted { lease: Lease, record: Record }` or `Held(Lease)` (`Record` is `orch_core::store::Record`;
 "Added for issue 441 (ADR 0020 decision 10)" below). Renew, release and append
@@ -363,13 +367,15 @@ trait RequestKeyWrite {
     fn delete_expired_request_keys(&mut self, now_ms: i64, max_rows: usize) -> Result<usize>;
 }
 
-// store::attention (AttentionRead, AttentionWrite)
+// store::attention (AttentionRead, AttentionWrite; stranded lease: ADR 0035)
 pub const MAX_ATTENTION_PAGE: usize = 1_000;   pub const MAX_ATTENTION_DELETE: usize = 1_000;
-pub enum AttentionKind { DiskFloor, DispatchOffWithWork }   pub enum Severity { Blocking, Warning }
+pub enum AttentionKind { DiskFloor, DispatchOffWithWork, StrandedLease }   pub enum Severity { Blocking, Warning }
 pub enum DiskSubject { DataDirectory, ProjectWorkspaces { project: String } }
 pub enum AttentionFacts {
     DiskFloor { subject: DiskSubject, free_bytes: u64, floor_bytes: u64 },
     DispatchOffWithWork { waiting_tasks: u64, oldest_waiting_at: i64 },
+    StrandedLease { run: String, task: String, lineage: String, epoch: u64,
+                    task_in_progress: bool, agent_busy: bool },
 }                                             // kind() -> AttentionKind, validate(&self, project: &str, at: i64) -> Result<()>
                                               // (scope and facts, checked before even a duplicate-open lookup),
                                               // subject_id() -> String (the uniqueness key within kind and scope),

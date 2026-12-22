@@ -109,6 +109,7 @@ pub mod doctor_service;
 pub mod events;
 pub mod goal_service;
 pub mod lock;
+pub mod maintenance;
 pub mod message_service;
 pub mod orchestrator;
 pub mod org_templates;

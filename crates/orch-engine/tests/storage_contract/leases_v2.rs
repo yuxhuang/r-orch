@@ -162,6 +162,79 @@ pub async fn a_refused_claim_uses_no_epoch(fixture: Fixture) {
     );
 }
 
+pub async fn claim_id_byte_boundaries_leave_state_unchanged_on_refusal(fixture: Fixture) {
+    let s = fixture.storage;
+    for kind in ["task", "agent", "run"] {
+        for (encoding, boundary) in [("ascii", "x".repeat(128)), ("utf8", "é".repeat(64))] {
+            for allocation in [false, true] {
+                let project = format!("{kind}-{encoding}-{allocation}");
+                let claim_with = |id: &str| match kind {
+                    "task" => new(id, "agent", "run"),
+                    "agent" => new("task", id, "run"),
+                    "run" => new("task", "agent", id),
+                    _ => unreachable!(),
+                };
+                let accepted = claim_with(&boundary);
+                let refused = claim_with(&format!("{boundary}x"));
+                let baseline =
+                    granted(claim(s.as_ref(), &project, new("held", "busy", "other"), 0).await);
+                let who = owner(&project);
+                s.transaction(who, Lane::Claims, move |u| {
+                    let before = u.list_leases()?;
+                    let error = if allocation {
+                        let mut run = crate::contract::run(&refused.run, crate::contract::STAMP);
+                        run.task_id = refused.task.clone();
+                        run.agent_id = refused.agent.clone();
+                        u.allocate_claimed_run(run, 0).unwrap_err()
+                    } else {
+                        u.claim_lease(&refused, 0).unwrap_err()
+                    };
+                    assert!(matches!(error, StoreError::LeaseIdTooLong { kind: actual, limit: 128 } if actual == kind));
+                    assert_eq!(error.to_string(), format!("lease claim {kind} ID exceeds the 128-byte limit"));
+                    assert_eq!(u.list_leases()?, before);
+                    assert_eq!(u.get(EntityKind::Run, &refused.run)?, None);
+                    Ok(())
+                }).await.unwrap();
+                let view = s.read(owner(&project)).await.unwrap();
+                assert_eq!(view.read_leases().await.unwrap(), vec![baseline]);
+                assert_eq!(
+                    view.get(EntityKind::Run, &accepted.run).await.unwrap(),
+                    None
+                );
+                assert_eq!(view.read_totals().await.unwrap(), Default::default());
+                drop(view);
+
+                // Both claims share a task except when the task itself was too long.
+                // Its rejected key cannot be used for a later successful claim.
+                let expected = accepted.clone();
+                let lease = if allocation {
+                    s.transaction(owner(&project), Lane::Claims, move |u| {
+                        let mut run = crate::contract::run(&accepted.run, crate::contract::STAMP);
+                        run.task_id = accepted.task.clone();
+                        run.agent_id = accepted.agent.clone();
+                        let ClaimedRunOutcome::Granted { lease, record } =
+                            u.allocate_claimed_run(run, 0)?
+                        else {
+                            panic!("128-byte allocation held");
+                        };
+                        assert_eq!(record.revision, Revision::ONE);
+                        Ok(lease)
+                    })
+                    .await
+                    .unwrap()
+                } else {
+                    granted(claim(s.as_ref(), &project, accepted, 0).await)
+                };
+                assert_eq!(lease.epoch, 1);
+                assert_eq!(
+                    (lease.task, lease.agent, lease.run),
+                    (expected.task, expected.agent, expected.run)
+                );
+            }
+        }
+    }
+}
+
 pub async fn one_of_many_concurrent_claims_wins(fixture: Fixture) {
     let s = fixture.storage.clone();
     // One task, three agents; then three tasks, one agent. No FIFO promise.
@@ -547,6 +620,139 @@ pub async fn a_task_principal_that_differs_only_in_its_task_is_refused(fixture: 
     assert_eq!(all(s.as_ref(), P).await, vec![l]);
 }
 
+/// One lease per task, claimed in the order given, in one unit of work. The
+/// agent and run names carry the project, so a leaked row is recognisable.
+async fn claim_each(s: &dyn Storage, project: &'static str, ids: Vec<String>) {
+    s.transaction(owner(project), Lane::Claims, move |u| {
+        for id in &ids {
+            let n = new(
+                id,
+                &format!("{project}-a-{id}"),
+                &format!("{project}-r-{id}"),
+            );
+            assert!(matches!(u.claim_lease(&n, 0)?, ClaimOutcome::Granted(_)));
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+fn ids(tasks: &[&str]) -> Vec<String> {
+    tasks.iter().map(|t| (*t).to_owned()).collect()
+}
+
+fn tasks(leases: &[Lease]) -> Vec<&str> {
+    leases.iter().map(|l| l.task.as_str()).collect()
+}
+
+async fn page(snap: &dyn ReadSnapshot, after: Option<&str>, limit: usize) -> Vec<Lease> {
+    snap.read_lease_page(after, limit).await.unwrap()
+}
+
+pub async fn lease_pages_follow_task_id_bytes_strictly_after_the_cursor(fixture: Fixture) {
+    let s = fixture.storage.clone();
+    claim_each(s.as_ref(), P, ids(&["b", "a10", "é", "a", "B", "a2"])).await;
+    let snap = s.read(owner(P)).await.unwrap();
+    let whole = snap.read_leases().await.unwrap();
+    assert_eq!(tasks(&whole), ["B", "a", "a10", "a2", "b", "é"]);
+    // Walks that end on a full page, on a short one, and that need one page.
+    for limit in [1, 2, 3, 4, 5, 6, MAX_LEASE_PAGE] {
+        let mut walked = Vec::new();
+        let mut after: Option<String> = None;
+        loop {
+            let next = page(snap.as_ref(), after.as_deref(), limit).await;
+            assert!(next.len() <= limit);
+            let last = next.len() < limit;
+            after = next.last().map(|l| l.task.clone()).or(after);
+            walked.extend(next);
+            // Without this an inclusive cursor would loop for ever.
+            assert!(walked.len() <= whole.len(), "limit {limit}");
+            if last {
+                break;
+            }
+        }
+        assert_eq!(walked, whole, "limit {limit}");
+    }
+    // A cursor is a position: held, never held, before all and past all.
+    for (after, expected) in [
+        ("a", &["a10", "a2", "b", "é"][..]),
+        ("a1", &["a10", "a2", "b", "é"]),
+        ("", &["B", "a", "a10", "a2", "b", "é"]),
+        ("zz", &["é"]),
+        ("é", &[]),
+    ] {
+        let got = page(snap.as_ref(), Some(after), MAX_LEASE_PAGE).await;
+        assert_eq!(tasks(&got), expected, "after {after:?}");
+    }
+}
+
+pub async fn a_lease_page_holds_only_the_callers_project(fixture: Fixture) {
+    let s = fixture.storage.clone();
+    claim_each(s.as_ref(), P, ids(&["t1", "t3"])).await;
+    claim_each(s.as_ref(), "other", ids(&["t2", "t3"])).await;
+    for (project, after, expected) in [
+        (P, None, &["t1", "t3"][..]),
+        (P, Some("t1"), &["t3"]),
+        // Another project's task is only a position here.
+        (P, Some("t2"), &["t3"]),
+        ("other", None, &["t2", "t3"]),
+        ("other", Some("t2"), &["t3"]),
+        ("empty", None, &[]),
+    ] {
+        let snap = s.read(owner(project)).await.unwrap();
+        let got = page(snap.as_ref(), after, MAX_LEASE_PAGE).await;
+        assert_eq!(tasks(&got), expected, "{project} after {after:?}");
+        assert!(got.iter().all(|l| l.agent.starts_with(project)), "{got:?}");
+    }
+}
+
+pub async fn a_lease_page_limit_outside_1_to_256_is_refused(fixture: Fixture) {
+    async fn refused(snap: &dyn ReadSnapshot) {
+        for limit in [0, MAX_LEASE_PAGE + 1, usize::MAX] {
+            for after in [None, Some("t000")] {
+                assert!(
+                    matches!(
+                        snap.read_lease_page(after, limit).await,
+                        Err(StoreError::Unrepresentable)
+                    ),
+                    "limit {limit} after {after:?}"
+                );
+            }
+        }
+    }
+    assert_eq!(MAX_LEASE_PAGE, 256);
+    let s = fixture.storage.clone();
+    // Refused for the limit alone, with nothing to return.
+    refused(s.read(owner(P)).await.unwrap().as_ref()).await;
+    let held = (0..=MAX_LEASE_PAGE).map(|i| format!("t{i:03}")).collect();
+    claim_each(s.as_ref(), P, held).await;
+    let snap = s.read(owner(P)).await.unwrap();
+    refused(snap.as_ref()).await;
+    // A refusal leaves the snapshot usable.
+    assert_eq!(tasks(&page(snap.as_ref(), None, 1).await), ["t000"]);
+    let full = page(snap.as_ref(), None, MAX_LEASE_PAGE).await;
+    assert_eq!(full.len(), 256);
+    assert_eq!(full[255].task, "t255");
+    let rest = page(snap.as_ref(), Some("t255"), MAX_LEASE_PAGE).await;
+    assert_eq!(tasks(&rest), ["t256"]);
+}
+
+pub async fn lease_pages_of_one_snapshot_ignore_later_writes(fixture: Fixture) {
+    let s = fixture.storage.clone();
+    claim_each(s.as_ref(), P, ids(&["t1", "t2", "t3"])).await;
+    let before = s.read(owner(P)).await.unwrap();
+    assert_eq!(tasks(&page(before.as_ref(), None, 1).await), ["t1"]);
+    let t2 = before.read_lease("t2").await.unwrap().unwrap();
+    release(s.as_ref(), owner(P), &t2).await.unwrap();
+    claim_each(s.as_ref(), P, ids(&["t4"])).await;
+    let old = page(before.as_ref(), Some("t1"), MAX_LEASE_PAGE).await;
+    assert_eq!(tasks(&old), ["t2", "t3"]);
+    let now = s.read(owner(P)).await.unwrap();
+    let latest = page(now.as_ref(), Some("t1"), MAX_LEASE_PAGE).await;
+    assert_eq!(tasks(&latest), ["t3", "t4"]);
+}
+
 fn assert_one_winner(outcomes: [ClaimOutcome; 3]) {
     let winners: Vec<_> = outcomes
         .iter()
@@ -578,6 +784,7 @@ macro_rules! lease_suite {
             case!(an_agent_holds_at_most_one_active_lease);
             case!(the_task_lease_is_named_before_the_agent_lease);
             case!(a_refused_claim_uses_no_epoch);
+            case!(claim_id_byte_boundaries_leave_state_unchanged_on_refusal);
             case!(one_of_many_concurrent_claims_wins);
             case!(a_claim_rolls_back_with_its_unit_of_work);
             case!(agent_lookup_sees_own_claim_and_keeps_only_committed_leases_after_rollback);
@@ -598,3 +805,24 @@ macro_rules! lease_suite {
     };
 }
 pub(crate) use lease_suite;
+
+/// Backends that page leases, including the memory double.
+macro_rules! lease_page_suite {
+    ($module:ident, $factory:path) => {
+        mod $module {
+            macro_rules! case {
+                ($name:ident) => {
+                    #[tokio::test]
+                    async fn $name() {
+                        crate::leases_v2::$name($factory().await).await;
+                    }
+                };
+            }
+            case!(lease_pages_follow_task_id_bytes_strictly_after_the_cursor);
+            case!(a_lease_page_holds_only_the_callers_project);
+            case!(a_lease_page_limit_outside_1_to_256_is_refused);
+            case!(lease_pages_of_one_snapshot_ignore_later_writes);
+        }
+    };
+}
+pub(crate) use lease_page_suite;
