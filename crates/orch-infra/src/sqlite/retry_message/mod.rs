@@ -19,7 +19,7 @@ pub(super) use retries::{BoundedRetryError, bounded_retry_page};
     unused_imports,
     reason = "internal retry mapping awaits the combined T10 Storage adapter"
 )]
-pub(super) use retries::{NamedObject, Retries, RetryReader};
+pub(super) use retries::{NamedObject, Retries, RetryFinding, RetryReader, TaskName};
 
 #[allow(
     unused_imports,
