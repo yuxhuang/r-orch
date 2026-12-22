@@ -33,9 +33,10 @@ const AGENT: &str = "agt_assigned";
 const ACROSS_PAGES: usize = 101;
 /// Completed races R38's named test counts on each store.
 const RACES: usize = 1000;
-/// Contests that share one project before the next one gets a fresh store. A
-/// transaction takes longer as its project grows, and a claim queued behind a
-/// slow pause is refused.
+/// Contests that share one project before the next one gets a fresh store,
+/// which bounds how far a project grows. An earlier run observed an admission
+/// refusal after 124 races. Its cause was not established; slower transactions
+/// in the larger project are only a possible explanation.
 const PER_PROJECT: usize = 50;
 /// Contests one store may refuse admission to before the named test fails.
 const MAX_REFUSED: usize = 100;
