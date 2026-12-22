@@ -1,10 +1,12 @@
 //! The storage execution of `orch db prune` (R62, R79): a dry run on read
 //! snapshots and bounded Maintenance transactions on the writer. It is inactive:
-//! no protocol operation, CLI command or timer calls it. Who may call it is the
-//! dispatcher's decision, as for the port's `prune_events`.
+//! no protocol operation, CLI command or timer calls it. Who may call it, and
+//! with which configured retention, is the dispatcher's decision, as for the
+//! port's `prune_events`.
+use super::daemon::Evidence;
 use super::*;
 use crate::sqlite::WriteAccounting;
-use crate::sqlite::events::retention::{self, EventRetention};
+use crate::sqlite::events::retention::{self, CountChange, EventRetention, Retained};
 
 /// The most events one `DELETE` removes. R27's 20 ms is looked at between
 /// statements and never inside one, so a statement stays as small as the event
@@ -25,6 +27,14 @@ pub(in crate::sqlite) struct PruneSummary {
     pub events: u64,
 }
 
+/// What one invocation did or would do, and why it keeps what a caller may
+/// expect it to prune.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::sqlite) struct PruneReport {
+    pub pruned: PruneSummary,
+    pub explanations: Vec<String>,
+}
+
 /// The elapsed clock of the 20 ms cut.
 pub(super) type CutClock = Arc<dyn Fn() -> Instant + Send + Sync>;
 
@@ -37,26 +47,50 @@ struct Selection {
 }
 
 /// What one transaction did, meaningful only once it has committed.
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Default)]
 struct Batch {
     /// Runs of the input that need no further statement.
     finished: usize,
     pruned: PruneSummary,
+    /// What an unknown COMMIT is read back against.
+    changes: Vec<CountChange>,
+}
+
+/// The read-back of one batch after an unknown COMMIT.
+struct BatchEvidence(Arc<Mutex<Batch>>);
+
+#[async_trait]
+impl Evidence for BatchEvidence {
+    async fn committed(&self, snapshot: &Snapshot) -> store::Result<bool> {
+        let changes = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .changes
+            .clone();
+        snapshot
+            .call(move |view| retention::committed(view.tx, &view.caller.project, &changes))
+            .await
+    }
 }
 
 impl SqliteStorage {
-    /// Deletes the events that `retention` no longer keeps in the caller's
-    /// project; `dry_run` only counts them. It returns when nothing eligible is
-    /// left. A failure undoes its own transaction, and the transactions before it
-    /// stay committed, so a later call resumes where this one stopped.
+    /// Deletes the events that the `configured` retention no longer keeps in the
+    /// caller's project; `dry_run` only counts them. `older_than` can only
+    /// lengthen an age for this invocation. Ages are judged at one time, read
+    /// here. Runs are scanned forward by id: one that gains events or becomes
+    /// eligible behind the cursor waits for a later call. A failure undoes its
+    /// own transaction and the transactions before it stay committed, so a
+    /// later call resumes where this one stopped.
     pub(in crate::sqlite) async fn prune_run_events(
         &self,
         caller: Caller,
-        retention: EventRetention,
+        configured: EventRetention,
+        older_than: Option<u32>,
         dry_run: bool,
-    ) -> store::Result<PruneSummary> {
+    ) -> store::Result<PruneReport> {
         let clock: CutClock = Arc::new(Instant::now);
-        self.prune_run_events_with(caller, retention, dry_run, clock, &mut |_| {})
+        self.prune_run_events_with(caller, configured, older_than, dry_run, clock, &mut |_| {})
             .await
     }
 
@@ -65,17 +99,19 @@ impl SqliteStorage {
     pub(super) async fn prune_run_events_with(
         &self,
         caller: Caller,
-        retention: EventRetention,
+        configured: EventRetention,
+        older_than: Option<u32>,
         dry_run: bool,
         clock: CutClock,
         observe: &mut (dyn FnMut(WriteAccounting) + Send),
-    ) -> store::Result<PruneSummary> {
-        let now = self.owner.shared.clock.now_ms();
+    ) -> store::Result<PruneReport> {
+        let cutoff = self.owner.shared.clock.now_ms();
+        let retention = older_than.map_or(configured, |days| configured.older_than(days));
         let mut total = PruneSummary::default();
         let mut after = None;
         loop {
             let selection = self
-                .select_prunable(caller.clone(), now, retention, after)
+                .select_prunable(caller.clone(), cutoff, retention, after)
                 .await?;
             if dry_run {
                 total.runs += selection.runs.len() as u64;
@@ -89,6 +125,7 @@ impl SqliteStorage {
                             caller.clone(),
                             runs.clone(),
                             next,
+                            cutoff,
                             retention,
                             clock.clone(),
                             observe,
@@ -100,7 +137,10 @@ impl SqliteStorage {
                 }
             }
             if selection.after.is_none() {
-                return Ok(total);
+                return Ok(PruneReport {
+                    pruned: total,
+                    explanations: configured.explain(older_than),
+                });
             }
             after = selection.after;
         }
@@ -110,7 +150,7 @@ impl SqliteStorage {
     async fn select_prunable(
         &self,
         caller: Caller,
-        now: i64,
+        cutoff: i64,
         retention: EventRetention,
         mut after: Option<String>,
     ) -> store::Result<Selection> {
@@ -128,9 +168,12 @@ impl SqliteStorage {
                         break;
                     };
                     let disk = &view.shared.disk;
-                    if retention::eligible(view.tx, disk, project, &run, now, retention)?.is_some()
+                    if let Some(found) =
+                        retention::eligible(view.tx, disk, project, &run, cutoff, retention)?
                     {
-                        events += retention::count_events(view.tx, project, &run)?;
+                        let left = retention::count_events(view.tx, project, &run)?;
+                        found.total_after(left)?;
+                        events += left;
                         runs.push(run.clone());
                     }
                     after = Some(run);
@@ -146,44 +189,57 @@ impl SqliteStorage {
 
     /// One Maintenance transaction over `runs[from..]`. It is queued only after
     /// the one before it has committed (R26), and it is never rebuilt: what is
-    /// left is still in the database for a later call.
+    /// left is still in the database for a later call. An unknown COMMIT is read
+    /// back with every lane held, even if this caller has gone.
+    #[allow(clippy::too_many_arguments, reason = "one private call site")]
     async fn prune_batch(
         &self,
         caller: Caller,
         runs: Arc<[String]>,
         from: usize,
+        cutoff: i64,
         retention: EventRetention,
         clock: CutClock,
         observe: &mut (dyn FnMut(WriteAccounting) + Send),
     ) -> store::Result<Batch> {
         let done = Arc::new(Mutex::new(Batch::default()));
         let staged = done.clone();
-        let attempt = self
-            .retained_write(caller, store::Lane::Maintenance, None)
-            .attempt_unit(Box::new(move |unit| {
-                let batch = unit.prune_runs(&runs[from..], retention, &*clock)?;
-                *staged
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = batch;
-                Ok(())
-            }))
-            .await?;
-        observe(attempt.accounting);
-        attempt.result?;
-        let batch = *done
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (result, accounting) = self
+            .daemon_write(
+                caller,
+                store::Lane::Maintenance,
+                Box::new(move |unit| {
+                    let batch = unit.prune_runs(&runs[from..], cutoff, retention, &*clock)?;
+                    *staged
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = batch;
+                    Ok(())
+                }),
+                Arc::new(BatchEvidence(done.clone())),
+            )
+            .await;
+        if let Some(accounting) = accounting {
+            observe(accounting);
+        }
+        result?;
+        let batch = std::mem::take(
+            &mut *done
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
         Ok(batch)
     }
 }
 
 impl Unit<'_, '_> {
-    /// Statements of `prune_retained_events`, run by run, while the transaction
-    /// has rows and time left. Each takes its events and one update of its run,
-    /// so the budget counts both. The first statement always runs.
+    /// Units of `prune_retained_events`, run by run, while the transaction has
+    /// rows and time left. Each takes its events and one update of its run, so
+    /// the budget counts both. The 20 ms are looked at between a run's
+    /// validation and its delete; the first delete always runs.
     fn prune_runs(
         &mut self,
         runs: &[String],
+        cutoff: i64,
         retention: EventRetention,
         clock: &(dyn Fn() -> Instant + Send + Sync),
     ) -> store::Result<Batch> {
@@ -195,20 +251,30 @@ impl Unit<'_, '_> {
                 let used = self.tx.total_changes() - before;
                 // One row of what is left belongs to the run update.
                 let room = TRANSACTION_ROWS.saturating_sub(used).saturating_sub(1);
-                if room == 0
-                    || !first && clock().saturating_duration_since(started) >= TRANSACTION_WORK
-                {
+                if room == 0 {
                     return Ok(batch);
                 }
-                first = false;
                 port(self.ensure_committable())?;
                 let limit = STATEMENT_EVENTS.min(room as usize);
+                let admit =
+                    || first || clock().saturating_duration_since(started) < TRANSACTION_WORK;
                 let result = self
                     .router
-                    .prune_retained_events(run, self.now, retention, limit);
-                let Some(result) = self.observed(result)? else {
-                    break;
+                    .prune_retained_events(run, cutoff, retention, limit, admit);
+                let (result, change) = match self.observed(result)? {
+                    Retained::Ineligible => break,
+                    Retained::Deferred => return Ok(batch),
+                    Retained::Pruned(result, change) => (result, change),
                 };
+                first = false;
+                if let Some(change) = change {
+                    match batch.changes.last_mut() {
+                        Some(last) if (last.form, &last.key) == (change.form, &change.key) => {
+                            last.after = change.after;
+                        }
+                        _ => batch.changes.push(change),
+                    }
+                }
                 batch.pruned.events += result.deleted as u64;
                 if result.complete {
                     batch.pruned.runs += u64::from(result.deleted > 0);

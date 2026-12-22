@@ -10,11 +10,29 @@ use crate::sqlite::{
 use orch_core::store::Entity;
 use orch_core::store::events::PruneResult;
 use orch_domain::Run;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, Transaction, params};
 
 const DAY: i64 = 86_400_000;
 // 2026-01-01 UTC; threshold values below are independent arithmetic in whole days.
 const FINISH: i64 = 1_767_225_600_000;
+
+/// One run in one borrowed Maintenance transaction, at one time for both
+/// eligibility and stamp. `None` means not eligible.
+fn prune_retained_events(
+    tx: &Transaction<'_>,
+    disk: &DiskBlobStore,
+    project: &str,
+    run: &str,
+    now: i64,
+    retention: EventRetention,
+    max_rows: usize,
+) -> Result<Option<PruneResult>> {
+    crate::sqlite::events::bound(max_rows).map_err(crate::sqlite::events::execution)?;
+    let Some(found) = eligible(tx, disk, project, run, now, retention)? else {
+        return Ok(None);
+    };
+    Ok(Some(found.prune(tx, project, run, now, max_rows)?.0))
+}
 
 struct Fixture {
     _temp: tempfile::TempDir,
@@ -576,6 +594,7 @@ fn invalid_batch_bound_missing_run_empty_run_and_extreme_age() {
         )
         .unwrap()
         .unwrap();
-    assert_eq!((got.deleted, got.complete), (0, true));
-    assert_eq!(f.state("p", "r"), (0, Some(0), Some(i64::MAX)));
+    // R62 stamps a run only when pruning removes events.
+    assert_eq!((got.deleted, got.complete, f.changes), (0, true, 0));
+    assert_eq!(f.state("p", "r"), (0, None, None));
 }

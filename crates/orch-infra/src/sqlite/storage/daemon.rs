@@ -4,7 +4,7 @@ use super::*;
 #[cfg(test)]
 mod tests;
 
-use crate::sqlite::WriteOutcome;
+use crate::sqlite::{WriteAccounting, WriteOutcome};
 use futures::FutureExt;
 use orch_core::store::CommitEvidence;
 use std::panic::AssertUnwindSafe;
@@ -13,14 +13,27 @@ use std::panic::AssertUnwindSafe;
 const FINAL_EVIDENCE_BOUND: Duration = Duration::from_secs(2);
 const FAILURE_POLL: Duration = Duration::from_millis(50);
 
+/// How an unknown COMMIT is read back: the port's `CommitEvidence`, or for the
+/// adapter's own work, rows that the port does not show.
+#[async_trait]
+pub(super) trait Evidence: Send + Sync + 'static {
+    async fn committed(&self, snapshot: &Snapshot) -> store::Result<bool>;
+}
+#[async_trait]
+impl Evidence for Arc<dyn CommitEvidence> {
+    async fn committed(&self, snapshot: &Snapshot) -> store::Result<bool> {
+        self.as_ref().committed(snapshot).await
+    }
+}
+
 impl SqliteStorage {
     pub(super) async fn daemon_write(
         &self,
         caller: Caller,
         lane: store::Lane,
-        work: WriteWork,
-        evidence: Arc<dyn CommitEvidence>,
-    ) -> store::Result<()> {
+        work: UnitWork,
+        evidence: Arc<dyn Evidence>,
+    ) -> (store::Result<()>, Option<WriteAccounting>) {
         let storage = self.clone();
         // Dropping this wait loses only its answer. The adapter operation keeps
         // its retained token until settlement or shutdown, never the caller.
@@ -35,7 +48,7 @@ impl SqliteStorage {
         match operation.await {
             Ok(result) => result,
             Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-            Err(_) => Err(backend("storage_unavailable")),
+            Err(_) => (Err(backend("storage_unavailable")), None),
         }
     }
 
@@ -43,9 +56,10 @@ impl SqliteStorage {
         &self,
         caller: Caller,
         lane: store::Lane,
-        work: WriteWork,
-        evidence: Arc<dyn CommitEvidence>,
-    ) -> store::Result<()> {
+        work: UnitWork,
+        evidence: Arc<dyn Evidence>,
+    ) -> (store::Result<()>, Option<WriteAccounting>) {
+        let mut accounting = None;
         let mut guard = SettlementGuard {
             write: self.retained_write(caller.clone(), lane, None),
             shared: self.owner.shared.clone(),
@@ -56,17 +70,19 @@ impl SqliteStorage {
             &caller,
             work,
             evidence.as_ref(),
+            &mut accounting,
         ))
         .catch_unwind()
         .await;
-        match answer {
+        let result = match answer {
             Ok(result) => {
                 if guard.write.receipt_pending() {
                     guard.fail();
-                    return Err(backend("storage_unavailable"));
+                    Err(backend("storage_unavailable"))
+                } else {
+                    guard.armed = false;
+                    result
                 }
-                guard.armed = false;
-                result
             }
             Err(payload)
                 if !guard.write.receipt_pending()
@@ -81,17 +97,20 @@ impl SqliteStorage {
                 guard.fail();
                 Err(backend("storage_unavailable"))
             }
-        }
+        };
+        (result, accounting)
     }
 
     async fn run_daemon_operation(
         &self,
         write: &mut RetainedWrite,
         caller: &Caller,
-        work: WriteWork,
-        evidence: &dyn CommitEvidence,
+        work: UnitWork,
+        evidence: &dyn Evidence,
+        accounting: &mut Option<WriteAccounting>,
     ) -> store::Result<()> {
-        let attempt = write.attempt(work).await?;
+        let attempt = write.attempt_unit(work).await?;
+        *accounting = Some(attempt.accounting);
         if attempt.result.is_ok() {
             assert_eq!(attempt.outcome, WriteOutcome::Committed);
         }
@@ -140,11 +159,7 @@ impl SqliteStorage {
         }
     }
 
-    async fn ask_evidence(
-        &self,
-        caller: &Caller,
-        evidence: &dyn CommitEvidence,
-    ) -> store::Result<bool> {
+    async fn ask_evidence(&self, caller: &Caller, evidence: &dyn Evidence) -> store::Result<bool> {
         #[cfg(test)]
         if let Some(probe) = &self.owner.shared.daemon_ask_probe {
             probe();
@@ -167,7 +182,7 @@ impl SqliteStorage {
     async fn final_evidence(
         &self,
         caller: &Caller,
-        evidence: &dyn CommitEvidence,
+        evidence: &dyn Evidence,
         write: &mut RetainedWrite,
     ) -> store::Result<()> {
         let answer = tokio::select! {

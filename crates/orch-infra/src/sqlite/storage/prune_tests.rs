@@ -1,5 +1,5 @@
 //! The `db prune` driver on the real writer and read pool. Synthetic data only.
-use super::prune::{CutClock, PruneSummary};
+use super::prune::{CutClock, PruneReport, PruneSummary};
 use super::*;
 use crate::blob::DiskBlobStore;
 use crate::data_dir::DataDir;
@@ -7,10 +7,11 @@ use crate::sqlite::events::retention::EventRetention;
 use crate::sqlite::migrations::migrate;
 use crate::sqlite::{ConnectionRole, Synchronous, WriteAccounting, open_connection};
 use orch_core::clock::Clock;
-use orch_core::store::Principal;
+use orch_core::store::{Principal, StorageExt};
 use orch_domain::Run;
 use rusqlite::{Connection, params};
-use std::sync::atomic::AtomicUsize;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicI64, AtomicUsize};
 
 const DAY: i64 = 86_400_000;
 // 2026-01-01 UTC.
@@ -144,13 +145,35 @@ async fn prune(
     let mut seen = Vec::new();
     let mut observe = |a| seen.push(a);
     // Bounded, so that a driver that stops making progress fails the test.
-    let answer = await_test_result(
-        storage,
-        "the prune",
-        storage.prune_run_events_with(owner(project), retention, dry_run, clock, &mut observe),
-    )
-    .await;
-    (answer, seen)
+    let call = storage.prune_run_events_with(
+        owner(project),
+        retention,
+        None,
+        dry_run,
+        clock,
+        &mut observe,
+    );
+    let answer = await_test_result(storage, "the prune", call).await;
+    (answer.map(|report| report.pruned), seen)
+}
+
+/// `prune` with an `--older-than`, keeping the whole report.
+async fn report(
+    storage: &SqliteStorage,
+    configured: EventRetention,
+    older_than: Option<u32>,
+    dry_run: bool,
+) -> PruneReport {
+    let mut observe = |_| {};
+    let call = storage.prune_run_events_with(
+        owner("p"),
+        configured,
+        older_than,
+        dry_run,
+        frozen(),
+        &mut observe,
+    );
+    await_test_result(storage, "the prune", call).await.unwrap()
 }
 
 fn rows(seen: &[WriteAccounting]) -> Vec<u64> {
@@ -440,31 +463,478 @@ async fn events_left_after_a_completed_prune_are_reported_and_never_deleted() {
     storage.close().await.unwrap();
 }
 
-// The spec names `--older-than` (R79) and does not say what it does to a
-// shorter age or to `never`; only the readings' common ground is accepted.
-#[test]
-fn older_than_is_accepted_only_where_it_cannot_shorten_an_age_or_override_never() {
-    let ages = |policy: Option<EventRetention>| policy.map(|p| (p.success_days, p.failed_days));
-    let default = EventRetention::default();
-    for days in [365, 366, u32::MAX] {
-        assert_eq!(
-            ages(default.older_than(days)),
-            Some((Some(days), Some(days)))
+fn io_error() -> rusqlite::Error {
+    rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR), None)
+}
+
+/// What a fixture saw of the settlement of an unknown COMMIT.
+#[derive(Default)]
+struct Settlement {
+    state: OnceLock<crate::sqlite::FailureState>,
+    commits: AtomicUsize,
+    asked: AtomicUsize,
+    asked_while_fenced: AtomicUsize,
+}
+
+/// Commit number `at` after `arm` reaches disk (`durable`) or is rolled back,
+/// and either way reports an I/O error, so that its outcome is unknown.
+fn unknown_commit(
+    options: &mut StorageOptions,
+    seen: &Arc<Settlement>,
+    armed: &Arc<AtomicBool>,
+    at: usize,
+    durable: bool,
+) {
+    let (probe, arm) = (seen.clone(), armed.clone());
+    if !durable {
+        // Hide the rollback's own evidence, so that the outcome stays unknown.
+        options.writer_setup = Some(Box::new(|c| {
+            c.rollback_hook(None::<fn()>).unwrap();
+        }));
+    }
+    options.writer_commit_probe = Some(Box::new(move |tx| {
+        if !arm.load(Ordering::SeqCst) || probe.commits.fetch_add(1, Ordering::SeqCst) + 1 != at {
+            return None;
+        }
+        tx.execute_batch(if durable { "COMMIT" } else { "ROLLBACK" })
+            .unwrap();
+        Some(Err(io_error()))
+    }));
+    let ask = seen.clone();
+    options.daemon_ask_probe = Some(Arc::new(move || {
+        ask.asked.fetch_add(1, Ordering::SeqCst);
+        if ask.state.get().is_some_and(|s| s.claims_suppressed()) {
+            ask.asked_while_fenced.fetch_add(1, Ordering::SeqCst);
+        }
+    }));
+}
+
+#[tokio::test]
+async fn a_commit_that_happened_but_reported_failure_is_read_back_and_never_replayed() {
+    let seed = Seed::new();
+    seed.run("p", "r", "succeeded", FINISHED, 2003);
+    let (seen, armed) = (Arc::new(Settlement::default()), Arc::default());
+    let storage = seed.open_with(AFTER_SUCCESS, |o| unknown_commit(o, &seen, &armed, 2, true));
+    seen.state.set(storage.failure_state()).ok().unwrap();
+    armed.store(true, Ordering::SeqCst);
+    let (got, accounting) = prune(&storage, "p", EventRetention::default(), false, frozen()).await;
+    assert_eq!(
+        got.unwrap(),
+        PruneSummary {
+            runs: 1,
+            events: 2003
+        }
+    );
+    assert_eq!(rows(&accounting), [1000, 1000, 68]);
+    assert_eq!(seen.commits.load(Ordering::SeqCst), 3, "no batch replayed");
+    assert_eq!(seen.asked.load(Ordering::SeqCst), 1);
+    assert_eq!(seen.asked_while_fenced.load(Ordering::SeqCst), 1);
+    assert_eq!(seed.marks("p", "r"), (Some(2003), Some(AFTER_SUCCESS)));
+    assert!(!storage.failure_state().claims_suppressed());
+    storage
+        .transaction(owner("p"), store::Lane::Claims, |_| Ok(()))
+        .await
+        .unwrap();
+    storage.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_unknown_commit_that_did_not_happen_fails_the_call_and_a_later_one_resumes() {
+    let seed = Seed::new();
+    seed.run("p", "r", "succeeded", FINISHED, 2003);
+    let (seen, armed) = (Arc::new(Settlement::default()), Arc::default());
+    let storage = seed.open_with(AFTER_SUCCESS, |o| {
+        unknown_commit(o, &seen, &armed, 2, false)
+    });
+    seen.state.set(storage.failure_state()).ok().unwrap();
+    armed.store(true, Ordering::SeqCst);
+    let (got, _) = prune(&storage, "p", EventRetention::default(), false, frozen()).await;
+    assert!(got.is_err());
+    assert_eq!(seen.commits.load(Ordering::SeqCst), 2, "no batch replayed");
+    assert_eq!(seen.asked_while_fenced.load(Ordering::SeqCst), 1);
+    assert_eq!(seed.left("p", "r"), 2003 - 969);
+    assert_eq!(seed.marks("p", "r"), (Some(969), None));
+    assert!(!storage.failure_state().claims_suppressed());
+    let (got, _) = prune(&storage, "p", EventRetention::default(), false, frozen()).await;
+    assert_eq!(
+        got.unwrap(),
+        PruneSummary {
+            runs: 1,
+            events: 2003 - 969
+        }
+    );
+    assert_eq!(seed.marks("p", "r"), (Some(2003), Some(AFTER_SUCCESS)));
+    storage.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_caller_that_leaves_during_an_unknown_commit_does_not_release_the_fence_unread() {
+    let seed = Seed::new();
+    seed.run("p", "r", "succeeded", FINISHED, 40);
+    let (seen, armed) = (
+        Arc::new(Settlement::default()),
+        Arc::<AtomicBool>::default(),
+    );
+    let (entered, at_commit) = oneshot::channel();
+    let (release, held) = mpsc::sync_channel::<()>(1);
+    let storage = seed.open_with(AFTER_SUCCESS, |o| {
+        unknown_commit(o, &seen, &armed, 1, true);
+        let (mut probe, mut entered, arm) = (
+            o.writer_commit_probe.take().unwrap(),
+            Some(entered),
+            armed.clone(),
         );
+        o.writer_commit_probe = Some(Box::new(move |tx| {
+            if arm.load(Ordering::SeqCst)
+                && let Some(entered) = entered.take()
+            {
+                entered.send(()).unwrap();
+                held.recv_timeout(TEST_WAIT).unwrap();
+            }
+            probe(tx)
+        }));
+    });
+    seen.state.set(storage.failure_state()).ok().unwrap();
+    armed.store(true, Ordering::SeqCst);
+    {
+        let mut observe = |_| {};
+        let call = storage.prune_run_events_with(
+            owner("p"),
+            EventRetention::default(),
+            None,
+            false,
+            frozen(),
+            &mut observe,
+        );
+        tokio::select! {
+            _ = call => panic!("the COMMIT is held"),
+            entered = at_commit => entered.unwrap(),
+        }
     }
-    for days in [0, 30, 90, 364] {
-        assert!(default.older_than(days).is_none(), "{days}");
-    }
-    for never in [
-        EventRetention {
-            success_days: None,
-            failed_days: Some(1),
-        },
-        EventRetention {
-            success_days: Some(1),
-            failed_days: None,
-        },
+    release.send(()).unwrap();
+    let mut claim = storage.retained_write(owner("p"), store::Lane::Claims, None);
+    let answer = await_test_result(
+        &storage,
+        "the claim behind the fence",
+        claim.attempt(Box::new(|_| Ok(()))),
+    )
+    .await
+    .unwrap();
+    assert!(answer.result.is_ok());
+    assert_eq!(seen.asked_while_fenced.load(Ordering::SeqCst), 1);
+    assert_eq!(seed.marks("p", "r"), (Some(40), Some(AFTER_SUCCESS)));
+    assert!(!storage.failure_state().claims_suppressed());
+    drop(claim);
+    storage.close().await.unwrap();
+}
+
+/// A cut clock that reaches R27's 20 ms exactly while a unit that follows a
+/// delete is being validated, and at no earlier point. The writer's authorizer
+/// marks both: the DELETE, then the next read of the run's prune bookkeeping.
+fn expiring_in_validation(options: &mut StorageOptions) -> CutClock {
+    let expired = Arc::new(AtomicBool::new(false));
+    let mark = expired.clone();
+    options.writer_setup = Some(Box::new(move |connection| {
+        let mut deleted = false;
+        connection
+            .authorizer(Some(move |ctx: rusqlite::hooks::AuthContext<'_>| {
+                use rusqlite::hooks::{AuthAction, Authorization};
+                match ctx.action {
+                    AuthAction::Delete {
+                        table_name: "run_events",
+                    } => deleted = true,
+                    AuthAction::Read {
+                        table_name: "runs",
+                        column_name: "events_pruned_at",
+                    } if deleted => mark.store(true, Ordering::SeqCst),
+                    _ => {}
+                }
+                Authorization::Allow
+            }))
+            .unwrap();
+    }));
+    let start = Instant::now();
+    Arc::new(move || {
+        if expired.load(Ordering::SeqCst) {
+            start + Duration::from_millis(20)
+        } else {
+            start
+        }
+    })
+}
+
+#[tokio::test]
+async fn a_unit_whose_validation_reaches_20_ms_is_left_to_the_next_transaction() {
+    for (runs, events, expected) in [
+        // Within one run, and between two runs: the cursor stays on the unit.
+        (&["r"][..], 100, vec![33, 71]),
+        (&["a", "b"][..], 10, vec![11, 11]),
     ] {
-        assert!(never.older_than(u32::MAX).is_none());
+        let seed = Seed::new();
+        for id in runs {
+            seed.run("p", id, "succeeded", FINISHED, events);
+        }
+        let mut clock = None;
+        let storage = seed.open_with(AFTER_SUCCESS, |o| {
+            clock = Some(expiring_in_validation(o));
+        });
+        let (got, seen) = prune(
+            &storage,
+            "p",
+            EventRetention::default(),
+            false,
+            clock.unwrap(),
+        )
+        .await;
+        assert_eq!(
+            got.unwrap(),
+            PruneSummary {
+                runs: runs.len() as u64,
+                events: (runs.len() * events) as u64
+            }
+        );
+        assert_eq!(rows(&seen), expected, "{runs:?}");
+        for id in runs {
+            assert_eq!(
+                seed.marks("p", id),
+                (Some(events as i64), Some(AFTER_SUCCESS))
+            );
+        }
+        storage.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_stored_count_that_cannot_take_the_remaining_events_is_refused_alike_in_both_modes() {
+    for (stored, events) in [(i64::MAX, 1), (i64::MAX - 40, 100)] {
+        let seed = Seed::new();
+        seed.run("p", "r", "succeeded", FINISHED, events);
+        seed.raw()
+            .execute("UPDATE runs SET events_pruned_count=?1", [stored])
+            .unwrap();
+        let storage = seed.open(AFTER_SUCCESS);
+        let mut refusals = Vec::new();
+        for dry_run in [true, false] {
+            let (got, seen) =
+                prune(&storage, "p", EventRetention::default(), dry_run, frozen()).await;
+            refusals.push(got.expect_err("overflow").to_string());
+            assert!(seen.is_empty(), "{stored} dry_run {dry_run}");
+            assert_eq!(seed.left("p", "r"), events as i64);
+            assert_eq!(seed.marks("p", "r"), (Some(stored), None));
+        }
+        assert_eq!(refusals[0], refusals[1]);
+        storage.close().await.unwrap();
+    }
+}
+
+/// The first reading answers `first` and every later one `later`.
+struct Corrected {
+    reads: AtomicUsize,
+    first: AtomicI64,
+    later: AtomicI64,
+}
+impl Clock for Corrected {
+    fn now_ms(&self) -> i64 {
+        if self.reads.fetch_add(1, Ordering::SeqCst) == 0 {
+            self.first.load(Ordering::SeqCst)
+        } else {
+            self.later.load(Ordering::SeqCst)
+        }
+    }
+    fn now_iso(&self) -> String {
+        orch_core::clock::iso_from_epoch_ms(self.now_ms())
+    }
+}
+
+#[tokio::test]
+async fn a_utc_correction_after_selection_changes_the_stamp_and_not_eligibility() {
+    let seed = Seed::new();
+    seed.run("p", "r", "succeeded", FINISHED, 40);
+    let earlier = FINISH + 89 * DAY;
+    let clock = Arc::new(Corrected {
+        reads: AtomicUsize::new(0),
+        first: AtomicI64::new(AFTER_SUCCESS),
+        later: AtomicI64::new(earlier),
+    });
+    let given = clock.clone();
+    let storage = seed.open_with(AFTER_SUCCESS, |o| o.clock = given);
+    clock.reads.store(0, Ordering::SeqCst);
+    let (got, _) = prune(&storage, "p", EventRetention::default(), false, frozen()).await;
+    assert_eq!(
+        got.unwrap(),
+        PruneSummary {
+            runs: 1,
+            events: 40
+        }
+    );
+    assert_eq!(seed.marks("p", "r"), (Some(40), Some(earlier)));
+    storage.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn the_scan_only_moves_forward_and_a_later_call_takes_what_appeared_behind_it() {
+    let seed = Seed::new();
+    seed.run("p", "a", "succeeded", FINISHED, 0);
+    seed.run("p", "b", "succeeded", FINISHED, 3);
+    let mut once = true;
+    let armed = Arc::new(AtomicBool::new(false));
+    let arm = armed.clone();
+    let storage = seed.open_with(AFTER_SUCCESS, |o| {
+        o.writer_commit_probe = Some(Box::new(move |tx| {
+            if arm.load(Ordering::SeqCst) && std::mem::take(&mut once) {
+                tx.execute(r#"INSERT INTO run_events(project_id,run_id,seq,at,type,payload) VALUES('p','a',1,0,'agent_output','{"timestamp":"2026-01-01T00:00:00Z","type":"agent_output","data":{}}')"#, []).unwrap();
+            }
+            None
+        }));
+    });
+    armed.store(true, Ordering::SeqCst);
+    let (got, _) = prune(&storage, "p", EventRetention::default(), false, frozen()).await;
+    assert_eq!(got.unwrap(), PruneSummary { runs: 1, events: 3 });
+    assert_eq!(seed.left("p", "a"), 1);
+    assert_eq!(seed.marks("p", "a"), (None, None));
+    let (got, _) = prune(&storage, "p", EventRetention::default(), false, frozen()).await;
+    assert_eq!(got.unwrap(), PruneSummary { runs: 1, events: 1 });
+    assert_eq!(seed.marks("p", "a"), (Some(1), Some(AFTER_SUCCESS)));
+    storage.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_damaged_run_stops_the_pass_and_earlier_commits_stand() {
+    let seed = Seed::new();
+    // One read page of sound runs, then the damaged one on the next.
+    for n in 0..65 {
+        seed.run("p", &format!("r{n:02}"), "succeeded", FINISHED, 1);
+    }
+    seed.raw()
+        .execute_batch("UPDATE runs SET events_pruned_count=-1 WHERE id='r64'")
+        .unwrap();
+    let storage = seed.open(AFTER_SUCCESS);
+    let (got, _) = prune(&storage, "p", EventRetention::default(), false, frozen()).await;
+    assert!(got.is_err());
+    assert_eq!(seed.marks("p", "r00"), (Some(1), Some(AFTER_SUCCESS)));
+    assert_eq!(seed.marks("p", "r63"), (Some(1), Some(AFTER_SUCCESS)));
+    assert_eq!(seed.left("p", "r64"), 1);
+    storage.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn older_than_keeps_each_class_for_the_longer_age_with_a_strict_boundary() {
+    for (older_than, success, failed) in [
+        (None, 90, 365),
+        (Some(30), 90, 365),
+        (Some(180), 180, 365),
+        (Some(400), 400, 400),
+    ] {
+        for (status, days) in [("succeeded", success), ("failed", failed)] {
+            let seed = Seed::new();
+            seed.run("p", "r", status, FINISHED, 2);
+            for (now, events) in [(FINISH + days * DAY, 0), (FINISH + days * DAY + 1, 2)] {
+                let storage = seed.open(now);
+                let case = format!("{older_than:?} {status} {now}");
+                let dry = report(&storage, EventRetention::default(), older_than, true).await;
+                assert_eq!(dry.pruned.events, events, "{case}");
+                assert_eq!(seed.left("p", "r"), 2, "{case}");
+                assert_eq!(seed.marks("p", "r"), (None, None), "{case}");
+                let real = report(&storage, EventRetention::default(), older_than, false).await;
+                assert_eq!(real, dry, "{case}");
+                assert_eq!(seed.left("p", "r"), 2 - events as i64, "{case}");
+                storage.close().await.unwrap();
+                drop(storage);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn both_modes_say_why_each_unreached_class_is_kept() {
+    const SUCCESS_NEVER: &str = "successful runs: events are kept forever by configuration \
+        (never). To prune sooner, change retention.events.success_days.";
+    const FAILED_NEVER_30: &str = "failed runs: events are kept forever by configuration \
+        (never); --older-than 30 has no effect. To prune sooner, change \
+        retention.events.failed_days.";
+    const SUCCESS_NEVER_30: &str = "successful runs: events are kept forever by configuration \
+        (never); --older-than 30 has no effect. To prune sooner, change \
+        retention.events.success_days.";
+    const SUCCESS_90: &str = "successful runs: kept for 90 days by configuration; \
+        --older-than 30 has no effect. To prune sooner, change retention.events.success_days.";
+    const FAILED_365_30: &str = "failed runs: kept for 365 days by configuration; \
+        --older-than 30 has no effect. To prune sooner, change retention.events.failed_days.";
+    const FAILED_365_180: &str = "failed runs: kept for 365 days by configuration; \
+        --older-than 180 has no effect. To prune sooner, change retention.events.failed_days.";
+    let policy = |success_days, failed_days| EventRetention {
+        success_days,
+        failed_days,
+    };
+    let default = EventRetention::default();
+    let seed = Seed::new();
+    seed.run("p", "ok", "succeeded", FINISHED, 2);
+    seed.run("p", "bad", "failed", FINISHED, 2);
+    // Nothing is old enough, so every case is also a no-op that still explains.
+    let storage = seed.open(FINISH + DAY);
+    for (configured, older_than, expected) in [
+        (default, None, &[][..]),
+        (default, Some(30), &[SUCCESS_90, FAILED_365_30]),
+        (default, Some(90), &[FAILED_365_30]),
+        (default, Some(180), &[FAILED_365_180]),
+        (default, Some(365), &[]),
+        (default, Some(400), &[]),
+        (policy(None, Some(365)), None, &[SUCCESS_NEVER]),
+        (
+            policy(None, Some(365)),
+            Some(30),
+            &[SUCCESS_NEVER_30, FAILED_365_30],
+        ),
+        (
+            policy(Some(90), None),
+            Some(30),
+            &[SUCCESS_90, FAILED_NEVER_30],
+        ),
+        (
+            policy(None, None),
+            Some(30),
+            &[SUCCESS_NEVER_30, FAILED_NEVER_30],
+        ),
+    ] {
+        // `--older-than 90` is not below the configured 90 days.
+        let expected: Vec<String> = expected
+            .iter()
+            .map(|line| match older_than {
+                Some(90) => line.replace("--older-than 30", "--older-than 90"),
+                _ => (*line).to_owned(),
+            })
+            .collect();
+        for dry_run in [true, false] {
+            let got = report(&storage, configured, older_than, dry_run).await;
+            assert_eq!(got.pruned, PruneSummary::default());
+            assert_eq!(got.explanations, expected, "{older_than:?} {dry_run}");
+        }
+    }
+    storage.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_never_class_survives_any_older_than_and_both_never_is_a_successful_no_op() {
+    for (success_days, failed_days, pruned) in [
+        (None, Some(365), &["bad"][..]),
+        (Some(90), None, &["ok"]),
+        (None, None, &[]),
+    ] {
+        let seed = Seed::new();
+        seed.run("p", "ok", "succeeded", FINISHED, 2);
+        seed.run("p", "bad", "failed", FINISHED, 2);
+        let storage = seed.open(FINISH + 999 * DAY);
+        let configured = EventRetention {
+            success_days,
+            failed_days,
+        };
+        let dry = report(&storage, configured, Some(400), true).await;
+        let real = report(&storage, configured, Some(400), false).await;
+        assert_eq!(real, dry);
+        assert_eq!(real.pruned.runs, pruned.len() as u64);
+        for id in ["ok", "bad"] {
+            let left = if pruned.contains(&id) { 0 } else { 2 };
+            assert_eq!(seed.left("p", id), left, "{id}");
+        }
+        storage.close().await.unwrap();
     }
 }
