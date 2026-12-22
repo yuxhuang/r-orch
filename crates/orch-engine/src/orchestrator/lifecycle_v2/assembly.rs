@@ -895,12 +895,15 @@ pub(super) async fn acknowledge(
 #[cfg(test)]
 pub(super) mod recovery_fixture {
     use super::*;
-    pub(in crate::orchestrator::lifecycle_v2) use orch_infra::sqlite::test_support::CommitControl;
+    pub(in crate::orchestrator::lifecycle_v2) use orch_infra::sqlite::{
+        ConnectionRole, SqliteStorage, Synchronous, open_connection,
+        test_support::{CommitControl, OfflineDatabase},
+    };
     use orch_infra::{
         data_dir::{DataDir, Holder, LockKind},
         sqlite::{
-            SqliteStorage, StorageOptions,
-            test_support::{CommitFault, OfflineDatabase, open},
+            StorageOptions,
+            test_support::{CommitFault, open},
         },
         storage::v2::FileStorage,
     };
