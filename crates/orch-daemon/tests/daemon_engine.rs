@@ -9,7 +9,9 @@ use orch_daemon::testing::DaemonHarness;
 use serde_json::json;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use support::{Raw, Reaper, TestClock, err_code, ok, running_pid, shell_agent, task, task_status};
+use support::{
+    DEADLINE, Raw, Reaper, TestClock, err_code, ok, running_pid, shell_agent, task, task_status,
+};
 
 // -- cancel ---------------------------------------------------------------
 
@@ -560,12 +562,32 @@ async fn mode_enforced_daemon_side_with_raw_client() {
 /// death is owner maintenance, even while all scheduling stays switched off.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn maintenance_reconciles_adopted_death_without_dispatch_or_idle_publication() {
+    /// Liveness probes so far. Once started, with dispatch off, only maintenance
+    /// probes: once per running entry per pass, and passes never overlap.
+    #[derive(Clone, Copy, Default)]
+    struct Probes {
+        alive: usize,
+        /// `alive` as it stood when a probe first found a process dead.
+        alive_at_first_death: Option<usize>,
+    }
     #[derive(Default)]
     struct AdoptedProcesses {
         dead: std::sync::Mutex<Vec<u32>>,
         starts: std::sync::atomic::AtomicUsize,
+        probes: tokio::sync::watch::Sender<Probes>,
     }
     impl AdoptedProcesses {
+        async fn wait_for_probes(
+            &self,
+            failure: &str,
+            done: impl FnMut(&Probes) -> bool,
+        ) -> Probes {
+            let mut probes = self.probes.subscribe();
+            *tokio::time::timeout(DEADLINE, probes.wait_for(done))
+                .await
+                .expect(failure)
+                .expect("the process fake outlives the wait")
+        }
         fn set_dead(&self, pid: u32) {
             self.dead.lock().unwrap().push(pid);
         }
@@ -576,7 +598,15 @@ async fn maintenance_reconciles_adopted_death_without_dispatch_or_idle_publicati
     #[async_trait::async_trait]
     impl orch_core::ProcessManager for AdoptedProcesses {
         fn is_alive(&self, pid: u32) -> bool {
-            !self.dead.lock().unwrap().contains(&pid)
+            let alive = !self.dead.lock().unwrap().contains(&pid);
+            self.probes.send_modify(|probes| {
+                if alive {
+                    probes.alive += 1;
+                } else {
+                    probes.alive_at_first_death.get_or_insert(probes.alive);
+                }
+            });
+            alive
         }
         fn kill(&self, pid: u32, _: orch_core::Signal) {
             self.set_dead(pid);
@@ -744,18 +774,24 @@ async fn maintenance_reconciles_adopted_death_without_dispatch_or_idle_publicati
         .request(2, "subscribe", json!({"stores": ["tasks", "state"]}))
         .await);
     processes.set_dead(701);
-    let mut task_pushed = false;
-    let mut state_pushed = false;
-    tokio::time::timeout(std::time::Duration::from_secs(4), async {
-        while !task_pushed || !state_pushed {
-            let frame = observer.recv().await.unwrap();
-            let ev = &frame["ev"];
-            task_pushed |= ev["store"] == "tasks";
-            state_pushed |= ev["store"] == "state";
-        }
-    })
-    .await
-    .expect("adopted death must push its task and state outcome with dispatch off");
+    // Maintenance, persistence and delivery are awaited separately, so a slow
+    // disk or runner cannot spend one stage's time on another's.
+    let observed = processes
+        .wait_for_probes(
+            "maintenance never observed the adopted death with dispatch off",
+            |probes| probes.alive_at_first_death.is_some(),
+        )
+        .await;
+    // Each pass probes the surviving PID once. A second probe of it since the
+    // death belongs to a later pass, so the pass that saw the death has
+    // returned: its writes are done and its commit is published.
+    let completed = observed.alive_at_first_death.unwrap() + 2;
+    processes
+        .wait_for_probes(
+            "the maintenance pass that observed the death never completed",
+            |probes| probes.alive >= completed,
+        )
+        .await;
     assert_eq!(task_status(&mut owner, "tsk_dead").await, "failed");
     assert_eq!(
         daemon
@@ -792,11 +828,32 @@ async fn maintenance_reconciles_adopted_death_without_dispatch_or_idle_publicati
         processes.spawned().is_empty(),
         "maintenance started an agent"
     );
+    let mut task_pushed = false;
+    let mut state_pushed = false;
+    // The frames are already queued. This bound is shorter than `Raw::recv`'s
+    // own, so a missing frame is reported as a delivery failure.
+    tokio::time::timeout(DEADLINE / 2, async {
+        while !task_pushed || !state_pushed {
+            let frame = observer.recv().await.unwrap();
+            let ev = &frame["ev"];
+            task_pushed |= ev["store"] == "tasks";
+            state_pushed |= ev["store"] == "state";
+        }
+    })
+    .await
+    .expect("adopted death must push its task and state outcome with dispatch off");
 
     let path = project.path().join(".orchestry/state.json");
     let before = std::fs::metadata(&path).unwrap();
     let seq = owner.request(3, "daemon.status", json!({})).await["commit_seq"].clone();
-    tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+    // Idle passes are counted, not timed. The first new probe may belong to a
+    // pass already running; the third proves two passes have since finished.
+    let idle = processes.probes.borrow().alive + 3;
+    processes
+        .wait_for_probes("idle maintenance passes stopped", |probes| {
+            probes.alive >= idle
+        })
+        .await;
     let status = owner.request(4, "daemon.status", json!({})).await;
     assert_eq!(
         status["commit_seq"], seq,

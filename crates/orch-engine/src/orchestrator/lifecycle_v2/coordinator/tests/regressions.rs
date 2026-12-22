@@ -1,8 +1,13 @@
 //! Native review regressions, called by the existing registered lifecycle test.
 use super::*;
+use crate::container::restart_authority::{
+    RenewError,
+    renewal_witness::{Cause, RenewalWitness},
+};
 use crate::orchestrator::lifecycle_v2::finish::owner::FinishEvent;
 use orch_core::store::intents::Intent;
-use std::path::Path;
+use std::{path::Path, time::Duration};
+use tokio::time::{Instant as TokioInstant, sleep_until, timeout_at};
 
 #[derive(Debug, PartialEq)]
 enum X5Event {
@@ -421,6 +426,151 @@ async fn e266_successful_agent_reaches_workspace_refusal_and_owner_failures() {
     ] {
         one_with_refusal("e266_effects", "sqlite", Some(fault)).await;
     }
+}
+
+// Keep the request fixed across attempts. The deadline bounds admission retries
+// and waits for settlement. A missing receipt fails without another submission.
+async fn expect_stale_identity<T>(
+    deadline: TokioInstant,
+    mut renew: impl AsyncFnMut() -> (std::result::Result<T, RenewError>, bool),
+) -> std::result::Result<(), String> {
+    let mut attempts = 0;
+    while TokioInstant::now() < deadline {
+        attempts += 1;
+        let Ok((result, proven_non_entry)) = timeout_at(deadline, renew()).await else {
+            return Err(format!(
+                "renewal attempt {attempts} produced no receipt before deadline"
+            ));
+        };
+        let category = match result {
+            Err(RenewError::Store(StoreError::StaleEpoch)) => return Ok(()),
+            Err(error) if Cause::of(&error) == Cause::Overloaded && proven_non_entry => {
+                // SQLite admission can refuse before our transaction callback.
+                // The exact port error plus the per-request witness proves non-entry.
+                sleep_until((TokioInstant::now() + Duration::from_millis(10)).min(deadline)).await;
+                continue;
+            }
+            Err(error) if Cause::of(&error) == Cause::Overloaded => {
+                "overloaded without proof of non-entry"
+            }
+            Err(RenewError::Stopped) => "authority stopped",
+            Err(RenewError::Store(StoreError::Backend(orch_core::Error::Domain(
+                orch_domain::DomainError::Other(ref message),
+            )))) => match message.as_str() {
+                "storage_unavailable" => "storage_unavailable",
+                "SQLite writer is closed" => "SQLite writer is closed",
+                "SQLite storage operation failed" => "SQLite storage operation failed",
+                _ => "other backend error",
+            },
+            Err(RenewError::Store(StoreError::Backend(_))) => "other backend error",
+            Err(RenewError::Store(StoreError::CounterExhausted)) => "CounterExhausted",
+            Err(RenewError::Store(StoreError::Unrepresentable)) => "Unrepresentable",
+            Err(RenewError::Store(_)) => "other store error",
+            Ok(_) => "Ok (unexpected renewal success)",
+        };
+        return Err(format!(
+            "expected StaleEpoch, got {category} on attempt {attempts}"
+        ));
+    }
+    Err(format!(
+        "pre-execution overloaded through deadline after {attempts} attempt(s)"
+    ))
+}
+
+fn synthetic_renewal_backend_error(message: &str) -> RenewError {
+    StoreError::Backend(orch_core::Error::other(message)).into()
+}
+
+#[tokio::test(start_paused = true)]
+async fn altered_identity_renewal_retries_only_pre_execution_overload_until_stale_epoch() {
+    let mut responses = [
+        (Err(synthetic_renewal_backend_error("overloaded")), true),
+        (Err::<(), _>(StoreError::StaleEpoch.into()), false),
+    ]
+    .into_iter();
+    let result = expect_stale_identity(TokioInstant::now() + Duration::from_secs(2), async || {
+        responses.next().expect("unexpected additional renewal")
+    })
+    .await;
+    assert_eq!((result, responses.len()), (Ok(()), 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn altered_identity_renewal_fails_without_retry_on_unexpected_outcomes() {
+    for (outcome, category) in [
+        ((Ok(()), true), "Ok (unexpected renewal success)"),
+        ((Err(RenewError::Stopped), false), "authority stopped"),
+        (
+            (
+                Err(synthetic_renewal_backend_error("overloaded elsewhere")),
+                false,
+            ),
+            "other backend error",
+        ),
+        (
+            (
+                Err(StoreError::Backend(orch_core::Error::invalid_arguments("overloaded")).into()),
+                false,
+            ),
+            "other backend error",
+        ),
+        (
+            (Err(synthetic_renewal_backend_error("overloaded")), false),
+            "overloaded without proof of non-entry",
+        ),
+        (
+            (Err(StoreError::CounterExhausted.into()), true),
+            "CounterExhausted",
+        ),
+    ] {
+        let mut outcome = Some(outcome);
+        let result =
+            expect_stale_identity(TokioInstant::now() + Duration::from_secs(2), async || {
+                outcome.take().expect("unexpected retry")
+            })
+            .await;
+        assert_eq!(
+            result.unwrap_err(),
+            format!("expected StaleEpoch, got {category} on attempt 1")
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn altered_identity_renewal_exhausts_one_deadline_without_submitting_again() {
+    let deadline = TokioInstant::now() + Duration::from_millis(25);
+    let result = expect_stale_identity(deadline, async || {
+        assert!(TokioInstant::now() < deadline);
+        (
+            Err::<(), _>(synthetic_renewal_backend_error("overloaded")),
+            true,
+        )
+    })
+    .await;
+    assert_eq!(
+        (result.unwrap_err(), TokioInstant::now()),
+        (
+            "pre-execution overloaded through deadline after 3 attempt(s)".into(),
+            deadline
+        )
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn altered_identity_renewal_without_a_receipt_fails_without_retry() {
+    let deadline = TokioInstant::now() + Duration::from_millis(25);
+    let result = expect_stale_identity(
+        deadline,
+        std::future::pending::<(std::result::Result<(), RenewError>, bool)>,
+    )
+    .await;
+    assert_eq!(
+        (result.unwrap_err(), TokioInstant::now()),
+        (
+            "renewal attempt 1 produced no receipt before deadline".into(),
+            deadline
+        )
+    );
 }
 
 async fn one(case: &str, kind: &str) {
@@ -971,29 +1121,53 @@ async fn one_watched(
             authority.observe(runtime.deps.process.as_ref(), &wrong_identity),
             Err(StoreError::StaleEpoch)
         ));
-        for evidence in [
-            orch_core::store::leases::restart::ExecutionIdentity::Local {
-                boot_id: boot_id.clone(),
-                pid: *pid,
-                start_ticks: start_ticks + 1,
-            },
-            orch_core::store::leases::restart::ExecutionIdentity::Local {
-                boot_id: boot_id.clone(),
-                pid: u32::MAX,
-                start_ticks: *start_ticks,
-            },
-            orch_core::store::leases::restart::ExecutionIdentity::Peer {
-                alias: "peer".into(),
-                execution_key: "key".into(),
-                session: "asserted".into(),
-            },
+        for (variant, evidence) in [
+            (
+                "changed start ticks",
+                orch_core::store::leases::restart::ExecutionIdentity::Local {
+                    boot_id: boot_id.clone(),
+                    pid: *pid,
+                    start_ticks: start_ticks + 1,
+                },
+            ),
+            (
+                "different PID",
+                orch_core::store::leases::restart::ExecutionIdentity::Local {
+                    boot_id: boot_id.clone(),
+                    pid: u32::MAX,
+                    start_ticks: *start_ticks,
+                },
+            ),
+            (
+                "peer evidence",
+                orch_core::store::leases::restart::ExecutionIdentity::Peer {
+                    alias: "peer".into(),
+                    execution_key: "key".into(),
+                    session: "asserted".into(),
+                },
+            ),
         ] {
-            assert!(matches!(
-                authority
-                    .renew(before.clone(), evidence, clock.now_ms())
-                    .await,
-                Err(StoreError::StaleEpoch)
-            ));
+            let now_ms = clock.now_ms();
+            expect_stale_identity(TokioInstant::now() + Duration::from_secs(2), async || {
+                let witness = Arc::new(RenewalWitness::default());
+                let result = witness
+                    .scope(authority.renew_checked(before.clone(), evidence.clone(), now_ms))
+                    .await;
+                let observed = witness.snapshot();
+                let proven_non_entry = observed.attempts == 1 && observed.entered == 0;
+                if result
+                    .as_ref()
+                    .is_err_and(|error| Cause::of(error) == Cause::Overloaded)
+                {
+                    eprintln!(
+                        "{case}, {variant}: overloaded (attempts witnessed: {}, callbacks entered: {})",
+                        observed.attempts, observed.entered,
+                    );
+                }
+                (result, proven_non_entry)
+            })
+            .await
+            .unwrap_or_else(|reason| panic!("{case}, {variant}: {reason}"));
         }
         assert_eq!(
             f.storage
