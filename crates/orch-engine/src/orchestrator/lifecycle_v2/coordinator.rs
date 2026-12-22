@@ -17,7 +17,7 @@ use crate::container::{
     RetryDiagnosticScratch,
     finish_spool::port::{FinishPolicy, FinishRecord, FinishSpool, RetryObservation},
     held_launch::{Factory, LaunchRefused, LaunchSettlement, ReapUnresolved, classify_shell_exit},
-    restart_authority::RenewError,
+    restart_authority::{RenewError, observe_not_started},
 };
 use crate::run_events::RunEventSequence;
 mod disposal;
@@ -44,7 +44,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tokio::{
     sync::{Mutex, oneshot},
@@ -478,6 +478,10 @@ pub(super) struct Seams {
     pub(super) criterion_timeout: std::sync::Mutex<Option<std::time::Duration>>,
     /// What this dispatch's live renewals and its reap observed, for a test.
     pub(super) renewal: Arc<crate::container::restart_authority::renewal_witness::RenewalWitness>,
+    supervision_events:
+        std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<SupervisionEvent>>>,
+    pub(super) before_start_renewal: StartBarrier,
+    pub(super) before_live_renewal: StartBarrier,
     pub(super) finish_submissions: std::sync::atomic::AtomicUsize,
     pub(super) before_hold: StartBarrier,
     /// Parks an exhausted start before its removals are written, with the
@@ -670,20 +674,29 @@ impl Control {
     pub(super) fn release(
         &self,
         child: orch_core::process::HeldChild,
+        grace: Option<&SupervisionGrace>,
     ) -> std::result::Result<
         orch_core::Result<orch_core::process::SpawnedChild>,
-        orch_core::process::HeldChild,
+        (orch_core::process::HeldChild, StartError),
     > {
         let _phase = self.phase.lock().unwrap_or_else(|error| error.into_inner());
         if self.token.is_cancelled() {
-            return Err(child);
+            return Err((child, StartError::Cancelled));
         }
-        Ok(child.release())
+        let released = SupervisionGrace::release(grace, child);
+        #[cfg(test)]
+        self.observe_supervision(SupervisionEvent::ReleaseChecked(tokio::time::Instant::now()));
+        released
     }
 
     #[cfg(test)]
     pub(super) fn take_x6_start(&self) -> Option<Arc<start::X6Start>> {
         self.seams.x6_start.lock().unwrap().take()
+    }
+
+    #[cfg(test)]
+    pub(super) async fn before_start_renewal(&self) {
+        Self::start_barrier(&self.seams.before_start_renewal).await;
     }
 
     #[cfg(test)]
@@ -1751,6 +1764,9 @@ async fn execute(
                     .map_err(LaunchRefused::into_cause)?;
                 #[cfg(test)]
                 Control::start_barrier(&control.seams.after_hold).await;
+                if authority.is_some() {
+                    prepared.supervision_clock = Some(deps.clock.clone());
+                }
                 prepared.restart = authority;
                 prepared.control = Some(control);
                 *prepared_capability
@@ -1844,7 +1860,10 @@ async fn execute(
         run,
         lease,
         mut supervised,
+        supervision_grace,
     } = *started;
+    let mut grace =
+        supervision_grace.unwrap_or_else(|| SupervisionGrace::new(tokio::time::Instant::now()));
     let Entity::Run(running) = &run.entity else {
         return Err(StoreError::Unrepresentable.into());
     };
@@ -1872,8 +1891,17 @@ async fn execute(
         Some(authority) if !mail.is_empty() => {
             let fence = authority.fence(deps.storage.clone());
             let bound = deps.rebound(fence.clone());
-            let result = super::assembly::acknowledge(&bound, &run, &lease, mail).await;
-            (result, fence.refused())
+            let result = grace
+                .bounded(super::assembly::acknowledge(&bound, &run, &lease, mail))
+                .await;
+            match result {
+                Ok(result) => (result, fence.refused()),
+                Err(expired) => {
+                    let reaped = supervised.reap().await;
+                    return Err(after_reap(reaped, Some(expired.into()), &None, false)
+                        .expect("expired supervision always fails"));
+                }
+            }
         }
         _ => (
             super::assembly::acknowledge(&deps, &run, &lease, mail).await,
@@ -1918,10 +1946,8 @@ async fn execute(
     let mut error_kind = None;
     let mut tokens = None;
     let evidence = restart.map(|bound| bound.evidence);
-    let mut renewal = tokio::time::interval_at(
-        tokio::time::Instant::now() + std::time::Duration::from_secs(1),
-        std::time::Duration::from_secs(1),
-    );
+    let mut renewal =
+        tokio::time::interval_at(tokio::time::Instant::now() + RENEWAL_TICK, RENEWAL_TICK);
     renewal.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // Why the last renewal did not settle, by the failing call and never by a
     // later read of the latch.
@@ -1953,18 +1979,43 @@ async fn execute(
                 error = Some("Agent stalled (no events)".into());
                 break;
             }
+            _ = tokio::time::sleep_until(grace.deadline), if renewing => {
+                renewal_failure = Some(supervision_expired().into());
+                break;
+            }
             _ = renewal.tick(), if renewing => {
                 let authority = authority.as_ref().expect("bound runtime");
                 let Some(evidence) = evidence.clone() else {
                     renewal_failure = Some(StoreError::StaleEpoch.into()); break;
                 };
-                let renewed = renew_supervised(&deps, authority, &mut supervised, &run, &lease, &evidence);
+                #[cfg(test)]
+                Control::start_barrier(&control.seams.before_live_renewal).await;
+                let exit = supervised.original_exit();
+                let renewed = renew_supervised(&deps, authority, exit, &run, &lease, &evidence);
                 #[cfg(test)]
                 let renewed = control.seams.renewal.scope(renewed);
-                match renewed.await {
-                    Ok(live) => renewing = live,
-                    Err(error) => {
+                let submitted = tokio::time::Instant::now();
+                match grace.bounded(observe_not_started(renewed)).await {
+                    Ok((Ok(true), _)) => {
+                        grace.confirm_renewal(submitted);
+                        renewal.reset_after(RENEWAL_TICK);
+                    }
+                    Ok((Ok(false), _)) => renewing = false,
+                    Ok((Err(RenewError::Store(StoreError::Backend(_))), true)) => {
+                        renewal.reset_at(grace.defer());
+                        #[cfg(test)]
+                        if exit.is_none() {
+                            control.observe_supervision(SupervisionEvent::LiveRefused(lease.clone(), grace.deadline));
+                        }
+                    }
+                    Ok((Err(error), _)) => {
+                        #[cfg(test)]
+                        control.observe_supervision(SupervisionEvent::LiveTerminal(tokio::time::Instant::now()));
                         renewal_failure = Some(error);
+                        break;
+                    }
+                    Err(expired) => {
+                        renewal_failure = Some(expired.into());
                         break;
                     }
                 }
@@ -2053,6 +2104,10 @@ async fn execute(
     // Keep its bounded wait running through deadline or cancellation.
     #[cfg(test)]
     if let Ok(proof) = supervised.original_completion() {
+        control.observe_supervision(SupervisionEvent::Reaping(
+            proof.identity().clone(),
+            tokio::time::Instant::now(),
+        ));
         control.seams.renewal.reap_started(
             proof.identity(),
             proof.state(),
@@ -2110,23 +2165,43 @@ async fn execute(
     }
     let ended_now = deps.clock.now_ms();
     let ended_runtime = clock.elapsed().as_millis() as u64;
-    let _completion_gate = serial.lock().await;
-    // An exit that no renewal confirmed settles only after the same session
-    // confirms it here, under the coordinator lock and before the first finish,
-    // effect or lease release. The sample above confers nothing on its own: a
-    // stop that arrived since, or arrives in this step, wins. A completion a
-    // renewal already confirmed (`renewing == false`) was committed before any
-    // later stop and finishes normally.
-    confirm_completion(
-        &deps,
-        authority.as_deref(),
-        renewing,
-        &run,
-        &lease,
-        evidence.as_ref(),
-        &error,
-    )
-    .await?;
+    // Keep the lock after confirmation through the first completion effect.
+    // A proven refusal releases it during the wait so other jobs can settle.
+    let _completion_gate = if renewing {
+        loop {
+            let (guard, confirmed, not_started) = grace
+                .bounded(async {
+                    tokio::time::sleep_until(grace.retry_at).await;
+                    let guard = serial.lock().await;
+                    grace.ensure_open()?;
+                    #[cfg(test)]
+                    control
+                        .observe_supervision(SupervisionEvent::CompletionSubmitted(lease.clone()));
+                    let (confirmed, not_started) = observe_not_started(confirm_completion(
+                        &deps,
+                        authority.as_deref(),
+                        true,
+                        &run,
+                        &lease,
+                        evidence.as_ref(),
+                        &error,
+                    ))
+                    .await;
+                    Ok::<_, StoreError>((guard, confirmed, not_started))
+                })
+                .await??;
+            if matches!(confirmed, Err(Error::Store(StoreError::Backend(_)))) && not_started {
+                grace.defer();
+                #[cfg(test)]
+                control.observe_supervision(SupervisionEvent::CompletionRefused(lease.clone()));
+                continue;
+            }
+            confirmed?;
+            break guard;
+        }
+    } else {
+        serial.lock().await
+    };
     let mut task = task;
     task.attempts = running.attempt;
     let status = if token.is_cancelled() {
@@ -2395,6 +2470,168 @@ fn disposal_error(error: Error) -> Error {
         cleanup: None,
     }
 }
+#[cfg(test)]
+enum SupervisionEvent {
+    InitialRefused,
+    InitialConfirmed(tokio::time::Instant),
+    ReleaseChecked(tokio::time::Instant),
+    LiveRefused(Lease, tokio::time::Instant),
+    LiveTerminal(tokio::time::Instant),
+    Reaping(orch_core::process::ProcessIdentity, tokio::time::Instant),
+    CompletionSubmitted(Lease),
+    CompletionRefused(Lease),
+}
+
+#[cfg(test)]
+impl Control {
+    fn observe_supervision(&self, event: SupervisionEvent) {
+        if let Some(observer) = self.seams.supervision_events.lock().unwrap().as_ref() {
+            let _ = observer.send(event);
+        }
+    }
+}
+
+const RENEWAL_TICK: Duration = Duration::from_secs(1);
+const SUPERVISION_GRACE: Duration =
+    Duration::from_millis(orch_core::store::leases::LEASE_MS as u64 / 2);
+
+pub(super) struct SupervisionGrace {
+    deadline: tokio::time::Instant,
+    retry_at: tokio::time::Instant,
+    refusals: u64,
+}
+
+impl SupervisionGrace {
+    /// Confirm the installed binding after setup, while the child is held.
+    pub(super) async fn confirm_start(
+        authority: &crate::container::restart_authority::Authority,
+        lease: &Lease,
+        evidence: &ExecutionIdentity,
+        clock: &Arc<dyn orch_core::clock::Clock>,
+        cancellation: &CancellationToken,
+        #[cfg(test)] control: Option<&Control>,
+    ) -> std::result::Result<(Self, Lease), StartError> {
+        let mut grace = Self::new(tokio::time::Instant::now());
+        loop {
+            let attempt = grace.bounded(async {
+                tokio::time::sleep_until(grace.retry_at).await;
+                grace.ensure_open()?;
+                let submitted = tokio::time::Instant::now();
+                let clock = clock.clone();
+                let (renewed, not_started) = observe_not_started(authority.renew_with_time(
+                    lease.clone(),
+                    evidence.clone(),
+                    move || clock.now_ms(),
+                ))
+                .await;
+                Ok::<_, StoreError>((submitted, renewed, not_started))
+            });
+            let (submitted, renewed, not_started) = tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => return Err(StartError::Cancelled),
+                _ = authority.wait_stopped() => return Err(StartError::ReleaseRefused),
+                result = attempt => result??,
+            };
+            match renewed {
+                Ok(lease) => {
+                    grace.confirm_renewal(submitted);
+                    #[cfg(test)]
+                    if let Some(control) = control {
+                        control.observe_supervision(SupervisionEvent::InitialConfirmed(
+                            grace.deadline,
+                        ));
+                    }
+                    return Ok((grace, lease));
+                }
+                Err(RenewError::Store(StoreError::Backend(_))) if not_started => {
+                    grace.defer();
+                    #[cfg(test)]
+                    if let Some(control) = control {
+                        control.observe_supervision(SupervisionEvent::InitialRefused);
+                    }
+                }
+                Err(RenewError::Store(error)) => return Err(error.into()),
+                Err(RenewError::Stopped) => return Err(StartError::ReleaseRefused),
+            }
+        }
+    }
+
+    pub(super) fn release(
+        grace: Option<&Self>,
+        child: orch_core::process::HeldChild,
+    ) -> std::result::Result<
+        orch_core::Result<orch_core::process::SpawnedChild>,
+        (orch_core::process::HeldChild, StartError),
+    > {
+        if let Some(grace) = grace {
+            if tokio::time::Instant::now() >= grace.deadline {
+                return Err((child, supervision_expired().into()));
+            }
+            Ok(crate::container::held_launch::with_release_deadline(
+                grace.deadline,
+                || child.release(),
+            ))
+        } else {
+            Ok(child.release())
+        }
+    }
+
+    fn new(grant: tokio::time::Instant) -> Self {
+        Self {
+            deadline: grant + SUPERVISION_GRACE,
+            retry_at: grant,
+            refusals: 0,
+        }
+    }
+
+    fn confirm_renewal(&mut self, submitted: tokio::time::Instant) {
+        // The grant is anchored at submission, before the writer samples the
+        // lease clock. Slow receipt delivery cannot extend the deadline.
+        self.deadline = submitted + SUPERVISION_GRACE;
+        self.refusals = 0;
+    }
+
+    fn defer(&mut self) -> tokio::time::Instant {
+        self.refusals = self.refusals.saturating_add(1);
+        tracing::debug!(
+            refusals = self.refusals,
+            "supervised write refused before starting"
+        );
+        self.retry_at = tokio::time::Instant::now() + RENEWAL_TICK;
+        self.retry_at
+    }
+
+    fn ensure_open(&self) -> std::result::Result<(), StoreError> {
+        if tokio::time::Instant::now() >= self.deadline {
+            return Err(supervision_expired());
+        }
+        Ok(())
+    }
+
+    async fn bounded<T>(
+        &self,
+        operation: impl Future<Output = T>,
+    ) -> std::result::Result<T, StoreError> {
+        self.ensure_open()?;
+        // A timeout stops waiting, not the storage operation. Its outcome is
+        // uncertain and the caller must fail closed without another write.
+        tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(self.deadline) => Err(supervision_expired()),
+            result = operation => {
+                self.ensure_open()?;
+                Ok(result)
+            }
+        }
+    }
+}
+
+fn supervision_expired() -> StoreError {
+    StoreError::Backend(orch_core::Error::other(
+        "supervised lease renewal deadline elapsed",
+    ))
+}
+
 /// A terminal original reaper result ends live renewal, but never replaces the
 /// current session/run/lease fences. Expiry alone may have changed on wake.
 async fn confirm_original_completion(
@@ -2434,50 +2671,23 @@ async fn confirm_original_completion(
 async fn renew_supervised(
     deps: &Dependencies,
     authority: &crate::container::restart_authority::Authority,
-    supervised: &mut crate::container::held_launch::Supervised,
+    exit: Option<orch_core::process::ExitOutcome>,
     run: &Record,
     lease: &Lease,
     evidence: &ExecutionIdentity,
 ) -> std::result::Result<bool, RenewError> {
-    let exit = if let Some(exit) = supervised.original_exit() {
+    let exit = if let Some(exit) = exit {
         exit
     } else {
         let clock = deps.clock.clone();
-        match authority
+        let renewed = authority
             .renew_with_time(lease.clone(), evidence.clone(), move || clock.now_ms())
-            .await
-        {
-            Ok(_) => return Ok(true),
-            // A stopped lifetime never waits for an exit that cannot be committed.
-            // Only the stop itself is that: a replaced or missing lease keeps its
-            // grace even when a sibling latched the stop meanwhile.
-            Err(RenewError::Stopped) => return Err(RenewError::Stopped),
-            Err(RenewError::Store(StoreError::StaleEpoch)) => {
-                // Kernel exit can precede the original reaper's notification.
-                // Give only that owned result one interval to settle. A live
-                // replacement or missing custody still times out and is reaped;
-                // PID absence is never completion evidence.
-                tokio::time::timeout(std::time::Duration::from_secs(1), async move {
-                    loop {
-                        if let Some(exit) = supervised.original_exit() {
-                            break exit;
-                        }
-                        // Supervised owns a Send, non-Sync event stream; retain
-                        // its mutable owner across waits rather than sharing it.
-                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-                    }
-                })
-                .await
-                .map_err(|_| StoreError::StaleEpoch)?
-            }
-            Err(error) => {
-                #[cfg(test)]
-                crate::container::restart_authority::renewal_witness::refused(
-                    lease, evidence, &error,
-                );
-                return Err(error);
-            }
+            .await;
+        #[cfg(test)]
+        if let Err(error) = &renewed {
+            crate::container::restart_authority::renewal_witness::refused(lease, evidence, error);
         }
+        return renewed.map(|_| true);
     };
     if exit.code.is_none() && exit.signal.is_none() {
         return Err(StoreError::StaleEpoch.into());
