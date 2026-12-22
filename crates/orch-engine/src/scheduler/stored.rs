@@ -9,16 +9,22 @@
 //! breaks ties by the stored position, and the sample counts the open tasks of
 //! the view. A view that lacks a row, repeats one or loses the order would
 //! therefore decide, and count, something other than the store holds, and the
-//! difference would not show. So the walk proves the set before it decides. It
-//! asks the first page for the total, and refuses the lists unless the rows
-//! read are exactly that many, each once, in strictly rising stored position.
-//! A failed read, a short walk and a repeated row are errors; the decision is
-//! not taken, the clock is not read and the last sample stays as it was, so a
-//! sample never describes part of a tick.
+//! difference would not show. So the walk checks the set before it decides. For
+//! tasks and agents it asks the first page for the total, and refuses the lists
+//! unless the rows read are exactly that many, each once, in strictly rising
+//! stored position. Retries have no total: the walk refuses a page that breaks
+//! the [`RetryPage`] contract (a `next` that is not the cursor after the last
+//! row, an empty page after a promised one, more rows than the limit) and rows
+//! that repeat or fall out of order. It cannot see a row that a store drops
+//! while keeping that evidence consistent. A failed read, a short walk and a
+//! repeated row are errors; the decision is not taken, the clock is not read
+//! and the last sample stays as it was, so a sample never describes part of a
+//! tick.
 //!
-//! Count, uniqueness and order prove completeness only against one stable
-//! view. Pages read from different views could swap one row for another and
-//! keep all three. Both stores give every read of a [`ReadSnapshot`] one
+//! These checks give completeness only against one stable view, and for retries
+//! only the consistency of what the store reported. Pages read from different
+//! views could swap one row for another and keep all of them. Both stores give
+//! every read of a [`ReadSnapshot`] one
 //! committed state (the file store loads one private project, SQLite pins its
 //! connection before it acknowledges the snapshot), and
 //! [`MeasuredTick::tick_snapshot`] reads only from the snapshot it is given: it
@@ -119,6 +125,12 @@ pub enum Defect {
     OutOfOrder(String),
     #[error("row {0} is not of the kind listed")]
     WrongKind(String),
+    #[error("the next page does not start after the last row of this one")]
+    NotContinued,
+    #[error("a page the one before it promised has no rows")]
+    PromisedPageEmpty,
+    #[error("{rows} rows came back for a limit of {limit}")]
+    OverLimit { limit: usize, rows: usize },
     #[error("the lease of task {0} names an agent that is not in the agent list")]
     UnknownAgent(String),
 }
@@ -354,10 +366,21 @@ async fn lease_views<P: TickSource + ?Sized>(
     Ok(views)
 }
 
-/// Every retry of the snapshot, earliest deadline first, or the reason it is
-/// not all of them. The store gives no total, so completeness is the cursor
-/// running out: each page must hold a row, and the rows must rise strictly in
-/// their sort key and name no task twice.
+/// Every retry of the snapshot, earliest deadline first, or the reason the
+/// pages that came back do not hold together as one walk. The store gives no
+/// total, so nothing here proves that no row is missing; what a walk can refuse
+/// is evidence that contradicts the [`RetryPage`] contract:
+///
+/// - a page with more rows than the limit asked for;
+/// - rows that repeat a task or do not rise strictly in (deadline, task);
+/// - a `next` that is not the cursor after the last row of its page, whether
+///   it skips ahead, falls back or ties on the wrong task;
+/// - a page that was promised by the one before it and has no rows, whether
+///   it names a further page or ends the walk.
+///
+/// An empty first page that ends the walk and a final page of exactly the
+/// limit are valid, and rows tied on a deadline continue by task. A store that
+/// drops a row and keeps all of this consistent is not detected.
 ///
 /// The scheduler needs only the task and the deadline, but a store returns each
 /// retry with its whole diagnostic, however large, so a tick reads every
@@ -385,8 +408,21 @@ async fn retry_waits<P: TickSource + ?Sized>(
                 list: "retries",
                 source,
             })?;
-        if page.rows.is_empty() && page.next.is_some() {
-            return Err(incomplete(Defect::EmptyPage));
+        if page.rows.len() > limit {
+            return Err(incomplete(Defect::OverLimit {
+                limit,
+                rows: page.rows.len(),
+            }));
+        }
+        if page.rows.is_empty() {
+            // A first page may be empty and end the walk. Any page after a
+            // promise, or one that makes a promise, must hold a row.
+            if page.next.is_some() {
+                return Err(incomplete(Defect::EmptyPage));
+            }
+            if after.is_some() {
+                return Err(incomplete(Defect::PromisedPageEmpty));
+            }
         }
         for retry in &page.rows {
             if !seen.insert(retry.task.clone()) {
@@ -402,6 +438,10 @@ async fn retry_waits<P: TickSource + ?Sized>(
         let Some(next) = page.next else {
             return Ok(waits);
         };
+        // `rows` is not empty here: an empty page with a `next` was refused.
+        if page.rows.last().map(RetryCursor::after).as_ref() != Some(&next) {
+            return Err(incomplete(Defect::NotContinued));
+        }
         after = Some(next);
     }
 }
@@ -488,9 +528,11 @@ impl<S: Scheduler, C: MonotonicClock> MeasuredTick<S, C> {
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
-    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
+    use orch_core::store::retries::Retry;
     use orch_core::store::{Cursor, Entity, Revision};
     use orch_core::test_support::{make_agent, make_task};
     use orch_domain::{Task, TaskStatus};
@@ -727,5 +769,285 @@ mod tests {
         assert_eq!(view.paused_goals, context.paused_goals);
         assert_eq!(view.max_local_runs, 3);
         assert!(view.tasks.iter().all(|t| t.task.status == TaskStatus::Todo));
+    }
+
+    // ── Continuation evidence of a retry walk ───────────────────────────────
+    //
+    // `RetryPage` promises that `next` is the cursor after the last row and is
+    // `Some` exactly when a row follows. A walk that is shown otherwise is
+    // refused before it decides, reads the clock or touches the sample.
+
+    /// A snapshot whose tasks, agents and leases are empty and whose retry
+    /// pages are scripted, recording what each retry read asked for.
+    struct Wire {
+        lists: Script,
+        retries: Mutex<VecDeque<Result<RetryPage, StoreError>>>,
+        asked: Mutex<Vec<(Option<RetryCursor>, usize)>>,
+    }
+
+    impl Wire {
+        fn new(retries: Vec<Result<RetryPage, StoreError>>) -> Self {
+            Self {
+                lists: Script::new(vec![
+                    page(Vec::new(), false, Some(0)),
+                    page(Vec::new(), false, Some(0)),
+                ]),
+                retries: Mutex::new(retries.into()),
+                asked: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn asked(&self) -> Vec<(Option<RetryCursor>, usize)> {
+            self.asked.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl PageSource for Wire {
+        async fn list(&self, f: &Filter, p: &PageRequest) -> Result<Page<Record>, StoreError> {
+            PageSource::list(&self.lists, f, p).await
+        }
+    }
+
+    #[async_trait]
+    impl TickSource for Wire {
+        async fn leases(&self) -> Result<Vec<Lease>, StoreError> {
+            Ok(Vec::new())
+        }
+
+        async fn run(&self, _: &str) -> Result<Option<Record>, StoreError> {
+            panic!("no lease names a run")
+        }
+
+        async fn retries(
+            &self,
+            after: Option<&RetryCursor>,
+            limit: usize,
+        ) -> Result<RetryPage, StoreError> {
+            self.asked.lock().unwrap().push((after.cloned(), limit));
+            self.retries
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("the walk asked for more retry pages than scripted")
+        }
+    }
+
+    fn due(task: &str, due_at: i64) -> Retry {
+        Retry {
+            task: task.into(),
+            attempt: 1,
+            due_at,
+            error: "synthetic".into(),
+        }
+    }
+
+    fn after(retry: &Retry) -> Option<RetryCursor> {
+        Some(RetryCursor::after(retry))
+    }
+
+    fn retry_page(rows: Vec<Retry>, next: Option<RetryCursor>) -> Result<RetryPage, StoreError> {
+        Ok(RetryPage { rows, next })
+    }
+
+    /// The waits a walk over `pages` returns at a limit of two, and what it asked.
+    async fn accepted(
+        pages: Vec<Result<RetryPage, StoreError>>,
+    ) -> (Vec<(String, i64)>, Vec<(Option<RetryCursor>, usize)>) {
+        let wire = Wire::new(pages);
+        let view = assemble_snapshot_view(&wire, 2, 0, TickSettings::new(1))
+            .await
+            .unwrap();
+        let waits = view
+            .retries
+            .into_iter()
+            .map(|w| (w.task_id, w.due_at_ms))
+            .collect();
+        (waits, wire.asked())
+    }
+
+    /// Counts the ticks it was asked to decide.
+    #[derive(Clone, Default)]
+    struct Counted(Arc<AtomicUsize>);
+
+    impl Scheduler for Counted {
+        fn decide(&self, view: &SchedulerView) -> Decision {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            LegacyScheduler.decide(view)
+        }
+    }
+
+    /// A good tick, then a tick over `pages`. The second must be refused as an
+    /// incomplete list of retries without a decision, a clock read or a new
+    /// sample, and without asking for a page past the scripted ones. Returns
+    /// the defect and how many pages the walk read.
+    async fn refused(pages: Vec<Result<RetryPage, StoreError>>) -> (Defect, usize) {
+        let scripted = pages.len();
+        let clock = Ticks(Mutex::new([10, 14].into()));
+        let decided = Counted::default();
+        let mut measured = MeasuredTick::new(decided.clone(), &clock).with_page_limit(2);
+        let good = Wire::new(vec![retry_page(Vec::new(), None)]);
+        measured
+            .tick_snapshot(&good, 0, TickSettings::new(1))
+            .await
+            .unwrap();
+        let sample = measured.last().cloned().unwrap();
+        assert_eq!(decided.0.load(Ordering::SeqCst), 1);
+
+        let wire = Wire::new(pages);
+        let error = measured
+            .tick_snapshot(&wire, 0, TickSettings::new(1))
+            .await
+            .expect_err("the walk must be refused");
+        assert_eq!(decided.0.load(Ordering::SeqCst), 1, "nothing was decided");
+        assert_eq!(measured.last(), Some(&sample), "the sample is the last one");
+        assert!(clock.0.lock().unwrap().is_empty(), "the clock was not read");
+        let read = wire.asked().len();
+        assert!(read <= scripted);
+        match error {
+            StoredInputError::Incomplete {
+                list: "retries",
+                defect,
+            } => (defect, read),
+            other => panic!("expected an incomplete walk of retries, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_empty_first_page_with_no_next_is_the_complete_empty_walk() {
+        let (waits, asked) = accepted(vec![retry_page(Vec::new(), None)]).await;
+        assert!(waits.is_empty());
+        assert_eq!(asked, [(None, 2)]);
+    }
+
+    #[tokio::test]
+    async fn a_final_page_of_exactly_the_limit_ends_the_walk() {
+        let (a, b, c, d) = (due("a", 1), due("b", 2), due("c", 3), due("d", 4));
+        let (waits, asked) = accepted(vec![
+            retry_page(vec![a.clone(), b.clone()], after(&b)),
+            retry_page(vec![c, d], None),
+        ])
+        .await;
+        assert_eq!(
+            waits,
+            [
+                ("a".into(), 1),
+                ("b".into(), 2),
+                ("c".into(), 3),
+                ("d".into(), 4)
+            ]
+        );
+        // The cursor given back is the one the page named, with the same limit.
+        assert_eq!(asked, [(None, 2), (after(&b), 2)]);
+    }
+
+    #[tokio::test]
+    async fn rows_tied_on_the_deadline_continue_across_pages_by_task() {
+        let (a, b, c) = (due("a", 5), due("b", 5), due("c", 5));
+        let (waits, asked) = accepted(vec![
+            retry_page(vec![a, b.clone()], after(&b)),
+            retry_page(vec![c], None),
+        ])
+        .await;
+        assert_eq!(waits, [("a".into(), 5), ("b".into(), 5), ("c".into(), 5)]);
+        assert_eq!(
+            asked[1].0,
+            Some(RetryCursor {
+                due_at: 5,
+                task: "b".into()
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_next_that_skips_ahead_of_the_last_row_is_refused() {
+        // Rows a and b, but the cursor starts after a row that is not b: the
+        // rows between are never read.
+        let (a, b, skipped) = (due("a", 1), due("b", 2), due("c", 3));
+        let (defect, read) = refused(vec![retry_page(vec![a, b], after(&skipped))]).await;
+        assert_eq!(defect, Defect::NotContinued);
+        assert_eq!(read, 1, "the cursor was not followed");
+    }
+
+    #[tokio::test]
+    async fn a_next_with_the_wrong_task_on_a_tied_deadline_is_refused() {
+        let (a, b) = (due("a", 5), due("b", 5));
+        // Past the tie: a row tied with b and after it is skipped.
+        let later = RetryCursor {
+            due_at: 5,
+            task: "z".into(),
+        };
+        let (defect, _) = refused(vec![retry_page(vec![a.clone(), b.clone()], Some(later))]).await;
+        assert_eq!(defect, Defect::NotContinued);
+        // Behind the last row: b would be read again.
+        let (defect, _) = refused(vec![retry_page(vec![a.clone(), b], after(&a))]).await;
+        assert_eq!(defect, Defect::NotContinued);
+    }
+
+    #[tokio::test]
+    async fn a_next_that_names_the_wrong_deadline_is_refused() {
+        let (a, b) = (due("a", 1), due("b", 2));
+        let behind = RetryCursor {
+            due_at: 1,
+            task: "b".into(),
+        };
+        let (defect, _) = refused(vec![retry_page(vec![a, b], Some(behind))]).await;
+        assert_eq!(defect, Defect::NotContinued);
+    }
+
+    #[tokio::test]
+    async fn an_empty_end_after_a_promised_page_is_refused() {
+        // Page one promises a row; the walk ends without one.
+        let (a, b) = (due("a", 1), due("b", 2));
+        let (defect, read) = refused(vec![
+            retry_page(vec![a, b.clone()], after(&b)),
+            retry_page(Vec::new(), None),
+        ])
+        .await;
+        assert_eq!(defect, Defect::PromisedPageEmpty);
+        assert_eq!(read, 2);
+    }
+
+    #[tokio::test]
+    async fn an_empty_page_that_names_a_next_is_still_empty_page() {
+        let (defect, read) = refused(vec![retry_page(
+            Vec::new(),
+            Some(RetryCursor {
+                due_at: 1,
+                task: "a".into(),
+            }),
+        )])
+        .await;
+        assert_eq!(defect, Defect::EmptyPage);
+        assert_eq!(read, 1);
+    }
+
+    #[tokio::test]
+    async fn a_page_over_the_limit_is_refused_whether_or_not_it_continues() {
+        let rows = vec![due("a", 1), due("b", 2), due("c", 3)];
+        let over = Defect::OverLimit { limit: 2, rows: 3 };
+        let (defect, read) = refused(vec![retry_page(rows.clone(), None)]).await;
+        assert_eq!(defect, over);
+        assert_eq!(read, 1);
+        let (defect, _) = refused(vec![retry_page(rows.clone(), after(&rows[2]))]).await;
+        assert_eq!(defect, over);
+        // A later page, too.
+        let (a, b) = (due("a", 1), due("b", 2));
+        let (defect, read) = refused(vec![
+            retry_page(vec![a, b.clone()], after(&b)),
+            retry_page(vec![due("c", 3), due("d", 4), due("e", 5)], None),
+        ])
+        .await;
+        assert_eq!(defect, over);
+        assert_eq!(read, 2);
+    }
+
+    #[tokio::test]
+    async fn the_duplicate_and_order_checks_still_name_their_defects() {
+        let (a, b) = (due("a", 1), due("b", 2));
+        let (defect, _) = refused(vec![retry_page(vec![a.clone(), a.clone()], None)]).await;
+        assert_eq!(defect, Defect::Repeated("a".into()));
+        let (defect, _) = refused(vec![retry_page(vec![b, a], None)]).await;
+        assert_eq!(defect, Defect::OutOfOrder("a".into()));
     }
 }
