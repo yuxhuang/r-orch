@@ -3383,6 +3383,8 @@ fn concurrent_patches_of_the_same_key_leave_exactly_one_winners_value() {
     );
 }
 
+const PUBLICATION_PATCH_ROUNDS: usize = 45;
+
 #[derive(Clone, Copy)]
 enum PublicationCall {
     Patch { writer: usize, round: usize },
@@ -3407,7 +3409,7 @@ impl PublicationCall {
         move |_| format!("{self}: orch outlived its {RUN_BUDGET:?} budget")
     }
 
-    fn failure(self, output: &Output) -> Option<String> {
+    fn failure(self, output: &Output, home: &Path) -> Option<String> {
         if output.status.success() {
             return None;
         }
@@ -3416,33 +3418,52 @@ impl PublicationCall {
             (None, Some(signal)) => format!("signal {signal}"),
             (None, None) => "status unavailable".to_owned(),
         };
-        // Match fixed diagnostic text in a bounded prefix. Child output never
-        // enters the assertion, even when the diagnostic is unfamiliar.
-        let prefix = &output.stderr[..output.stderr.len().min(256)];
-        let category = if prefix.is_empty() {
-            "empty"
-        } else if prefix
-            .windows(b"Template I/O at ".len())
-            .any(|bytes| bytes == b"Template I/O at ")
-        {
-            "template I/O"
-        } else {
-            "other"
-        };
-        Some(format!("{self}: {status}; stderr: {category}"))
+        let stderr = redact(&output.stderr, home);
+        Some(format!("{self}: {status}; stderr: {stderr:?}"))
     }
+}
+
+/// The first 300 bytes of `stderr`, shown lossily, with the temporary and home
+/// directories replaced by fixed words. The whole text is replaced before the
+/// cut, so the cut cannot leave part of a path behind, and the longer path goes
+/// first, so a directory nested in the other is matched whole.
+fn redact(stderr: impl AsRef<[u8]>, home: &Path) -> String {
+    let temp = std::env::temp_dir();
+    let mut paths: Vec<(String, &str)> = [(temp.as_path(), "<TMP>"), (home, "<HOME>")]
+        .into_iter()
+        .flat_map(|(dir, word)| {
+            // A child may report the resolved form of a symlinked directory.
+            [fs::canonicalize(dir).ok(), Some(dir.to_path_buf())]
+                .into_iter()
+                .flatten()
+                .map(move |path| {
+                    (
+                        path.to_string_lossy().trim_end_matches('/').to_owned(),
+                        word,
+                    )
+                })
+        })
+        .filter(|(path, _)| !path.is_empty())
+        .collect();
+    paths.sort_by_key(|(path, _)| std::cmp::Reverse(path.len()));
+    let mut text = String::from_utf8_lossy(stderr.as_ref()).into_owned();
+    for (path, word) in paths {
+        text = text.replace(&path, word);
+    }
+    String::from_utf8_lossy(&text.as_bytes()[..text.len().min(300)]).into_owned()
 }
 
 fn first_publication_patch_failure(
     writer: usize,
+    home: &Path,
     mut patch: impl FnMut(PublicationCall, usize) -> Output,
 ) -> Option<String> {
-    (0..15).find_map(|round| {
+    (0..PUBLICATION_PATCH_ROUNDS).find_map(|round| {
         let call = PublicationCall::Patch {
             writer: writer + 1,
             round: round + 1,
         };
-        call.failure(&patch(call, round))
+        call.failure(&patch(call, round), home)
     })
 }
 
@@ -3461,16 +3482,20 @@ fn assert_publication_succeeded(writers: Vec<String>, reads: Vec<String>) {
 /// rename its `.<name>.yml.<hex>.tmp` away before the reader stats it, so this
 /// pins that a vanished member is tolerated instead of surfacing
 /// `Template I/O ...: No such file or directory`.
+///
+/// Two writers: a mutation gives up after 5 s on a template lock that keeps no
+/// queue, so among several waiters one can be passed over until it times out.
 #[test]
 fn a_reader_never_sees_a_truncated_member_while_writers_publish() {
     let sb = sandbox();
     let root = small_team(&sb, "atomic");
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
     let (writer_failures, read_failures) = std::thread::scope(|scope| {
-        let writers: Vec<_> = (0..6)
+        let writers: Vec<_> = (0..2)
             .map(|i| {
-                let (sb, root) = (&sb, &root);
+                let (sb, root, home) = (&sb, &root, home.as_path());
                 scope.spawn(move || {
-                    first_publication_patch_failure(i, |call, round| {
+                    first_publication_patch_failure(i, home, |call, round| {
                         let doc = json!({"description": "y".repeat(2000 + i * 10 + round)});
                         let mut args = vec!["org", "template", "agent", "patch"];
                         args.extend(agent_sel(root, "worker"));
@@ -3495,7 +3520,7 @@ fn a_reader_never_sees_a_truncated_member_while_writers_publish() {
                 ],
                 None,
             );
-            read_failures.extend(call.failure(&output));
+            read_failures.extend(call.failure(&output, &home));
         }
         let writer_failures = writers
             .into_iter()
@@ -3518,27 +3543,32 @@ fn publication_panic_text(panic: Box<dyn std::any::Any + Send>) -> String {
     *panic.downcast::<String>().expect("formatted panic message")
 }
 
+const PUBLICATION_CONTROL_HOME: &str = "/PUBLICATION_HOME_CANARY";
+
 #[test]
 fn publication_diagnostics_report_first_patch_failures_and_every_failed_read() {
-    let first = first_publication_patch_failure(1, |_, round| match round {
+    let home = Path::new(PUBLICATION_CONTROL_HOME);
+    let first = first_publication_patch_failure(1, home, |_, round| match round {
         0 => publication_control_output(0, b"PUBLICATION_CLEAN_CANARY"),
-        1 => publication_control_output(2 << 8, b"error: Template I/O at /PUBLICATION_PATH_CANARY"),
+        1 => publication_control_output(2 << 8, PUBLICATION_CONTROL_HOME.as_bytes()),
         _ => panic!("writer continued after failure"),
     })
     .expect("first patch failed");
-    let second = first_publication_patch_failure(4, |_, round| {
+    let second = first_publication_patch_failure(4, home, |_, round| {
         assert_eq!(round, 0);
         publication_control_output(9, b"PUBLICATION_SIGNAL_CANARY")
     })
     .expect("second writer failed");
     let reads = [
-        PublicationCall::Read { read: 2 }.failure(&publication_control_output(1 << 8, b"")),
-        PublicationCall::Read { read: 3 }
-            .failure(&publication_control_output(0, b"PUBLICATION_CLEAN_CANARY")),
-        PublicationCall::Read { read: 7 }.failure(&publication_control_output(
-            3 << 8,
-            b"PUBLICATION_STDERR_CANARY",
-        )),
+        PublicationCall::Read { read: 2 }.failure(&publication_control_output(1 << 8, b""), home),
+        PublicationCall::Read { read: 3 }.failure(
+            &publication_control_output(0, b"PUBLICATION_CLEAN_CANARY"),
+            home,
+        ),
+        PublicationCall::Read { read: 7 }.failure(
+            &publication_control_output(3 << 8, b"PUBLICATION_STDERR_CANARY"),
+            home,
+        ),
     ]
     .into_iter()
     .flatten()
@@ -3549,13 +3579,20 @@ fn publication_diagnostics_report_first_patch_failures_and_every_failed_read() {
             .expect_err("publication failures must fail the test");
     let expected = [
         "commands failed during publication:",
-        "writer 2 round 2: exit 2; stderr: template I/O",
-        "writer 5 round 1: signal 9; stderr: other",
-        "read 2: exit 1; stderr: empty",
-        "read 7: exit 3; stderr: other",
+        "writer 2 round 2: exit 2; stderr: \"<HOME>\"",
+        "writer 5 round 1: signal 9; stderr: \"PUBLICATION_SIGNAL_CANARY\"",
+        "read 2: exit 1; stderr: \"\"",
+        "read 7: exit 3; stderr: \"PUBLICATION_STDERR_CANARY\"",
     ]
     .join("\n");
     assert_eq!(publication_panic_text(panic), expected);
+    assert_eq!(
+        redact(
+            format!("{:295}{}/", "", std::env::temp_dir().display()),
+            home
+        )[295..],
+        *"<TMP>"
+    );
 }
 
 #[test]
@@ -3578,15 +3615,16 @@ fn publication_timeout_diagnostics_keep_command_arguments_private() {
 
 #[test]
 fn publication_diagnostics_accept_clean_outcomes() {
+    let home = Path::new(PUBLICATION_CONTROL_HOME);
     let mut rounds = 0;
-    let writer = first_publication_patch_failure(0, |_, round| {
+    let writer = first_publication_patch_failure(0, home, |_, round| {
         assert_eq!(round, rounds);
         rounds += 1;
         publication_control_output(0, b"PUBLICATION_CLEAN_CANARY")
     });
-    let read = PublicationCall::Read { read: 1 }.failure(&publication_control_output(0, b""));
+    let read = PublicationCall::Read { read: 1 }.failure(&publication_control_output(0, b""), home);
     assert_publication_succeeded(writer.into_iter().collect(), read.into_iter().collect());
-    assert_eq!(rounds, 15);
+    assert_eq!(rounds, PUBLICATION_PATCH_ROUNDS);
 }
 
 /// Restores permissions on drop so a failed assertion cannot leave an

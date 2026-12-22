@@ -91,13 +91,53 @@ const EXCLUSIVE_TESTS: &[(&str, &str)] = &[
         "xtask/src/gate/target/qualification.rs",
         "gate::target::qualification::production_holder_commands_and_discriminators_on_worktree_filesystem",
     ),
+    // #824: the shared fixture writer can refuse a renewal under runner load.
+    (
+        "crates/orch-engine/src/orchestrator/lifecycle_v2/coordinator/tests.rs",
+        "orchestrator::lifecycle_v2::coordinator::tests::bound_original_early_loss_bounded_cancel_keeps_exact_custody",
+    ),
+    (
+        "crates/orch-engine/src/orchestrator/lifecycle_v2/coordinator/tests.rs",
+        "orchestrator::lifecycle_v2::coordinator::tests::bound_original_early_loss_bounded_deadline_keeps_exact_custody",
+    ),
+    (
+        "crates/orch-engine/src/orchestrator/lifecycle_v2/coordinator/tests.rs",
+        "orchestrator::lifecycle_v2::coordinator::tests::bound_original_early_loss_bounded_stall_keeps_exact_custody",
+    ),
+    (
+        "crates/orch-engine/src/orchestrator/lifecycle_v2/coordinator/tests.rs",
+        "orchestrator::lifecycle_v2::coordinator::tests::bound_original_early_loss_keeps_a_live_same_manager_competitor",
+    ),
+    (
+        "crates/orch-engine/src/orchestrator/lifecycle_v2/coordinator/tests.rs",
+        "orchestrator::lifecycle_v2::coordinator::tests::bound_original_empty_advisory_keeps_a_live_same_manager_competitor",
+    ),
+    (
+        "crates/orch-engine/src/orchestrator/lifecycle_v2/coordinator/tests.rs",
+        "orchestrator::lifecycle_v2::coordinator::tests::bound_original_empty_bounded_cancel_keeps_exact_custody",
+    ),
+    (
+        "crates/orch-engine/src/orchestrator/lifecycle_v2/coordinator/tests.rs",
+        "orchestrator::lifecycle_v2::coordinator::tests::bound_original_empty_bounded_deadline_keeps_exact_custody",
+    ),
+    (
+        "crates/orch-engine/src/orchestrator/lifecycle_v2/coordinator/tests.rs",
+        "orchestrator::lifecycle_v2::coordinator::tests::bound_original_empty_bounded_stall_keeps_exact_custody",
+    ),
+    (
+        "crates/orch-engine/src/orchestrator/lifecycle_v2/coordinator/tests.rs",
+        "orchestrator::lifecycle_v2::coordinator::tests::bound_original_native_drop_follows_proof_with_competitor_live",
+    ),
+    (
+        "crates/orch-engine/src/orchestrator/lifecycle_v2/coordinator/tests.rs",
+        "orchestrator::lifecycle_v2::coordinator::tests::bound_original_normal_advisory_settles_with_competitor_live",
+    ),
 ];
 
-/// A helper that binds an ephemeral port, takes the address and **releases**
-/// the listener, so the address is rebound later. Its callers race every other
-/// process on the host for that port, so their binary must be host-exclusive
-/// or the calling test must be listed in `EXCLUSIVE_TESTS`.
-const PORT_REUSE_HELPERS: &[&str] = &["free_loopback_port()"];
+/// Helpers that release a listener and return its address for a later bind.
+/// Callers must be covered by the alone pass, host-wide exclusivity, or a
+/// test-level reservation in `EXCLUSIVE_TESTS`.
+const PORT_REUSE_HELPERS: &[&str] = &["free_loopback_port()", "probe_reusable_peer_port()"];
 
 /// Every file under `crates/` and `xtask/` that matches a pattern below, with
 /// its verdict. Keep it sorted by path. A row whose file matches nothing is
@@ -247,11 +287,11 @@ const LEDGER: &[(&str, Verdict)] = &[
     (
         "crates/orch-cli/tests/remote_peers.rs",
         Verdict::AlonePass(
-            "`port()` at :700 binds 127.0.0.1:0, takes the address and drops \
-             the listener, and a peer rebinds that same address across a \
-             restart (:414-425 retries only a confirmed collision, until a \
-             deadline) — so it races every other process on the host for one \
-             ephemeral port. 36 of its 42 tests reach that helper. Observed \
+            "`probe_reusable_peer_port()` probes a bounded loopback port window, \
+             releases the listener and returns the address for a later bind. \
+             A peer can rebind that address across a restart, retrying only a \
+             confirmed collision until a deadline. A competing process can \
+             still claim the released address. Observed \
              2026-11-24: qualification run 1 failed \
              s23b_sigterm_run_watch_while_offline_keeps_the_remote_run with \
              \"Address already in use\". The process-table reads here are \
@@ -919,6 +959,9 @@ fn owning_binary(path: &str) -> Option<&str> {
     if path == "xtask/src/gate/target/qualification.rs" {
         return Some("xtask");
     }
+    if path == "crates/orch-engine/src/orchestrator/lifecycle_v2/coordinator/tests.rs" {
+        return Some("orch_engine");
+    }
     let rest = path.strip_prefix("crates/")?;
     let (_, rest) = rest.split_once('/')?;
     let rest = rest.strip_prefix("tests/")?;
@@ -1078,8 +1121,38 @@ fn an_unscoped_process_table_helper_is_only_called_with_host_wide_exclusivity() 
     assert!(callers >= 2, "found only {callers} callers; scan is broken");
 }
 
+/// Pin each #824 custody override's complete selector and reservation, using
+/// the same exact-table check as the holder matrices.
+fn assert_custody_tests_are_exclusive(config: &str) {
+    let overrides = tables(config);
+    for (_, test) in EXCLUSIVE_TESTS.iter().filter(|(path, _)| {
+        *path == "crates/orch-engine/src/orchestrator/lifecycle_v2/coordinator/tests.rs"
+    }) {
+        let selector = format!("test(={test})");
+        let expected = vec![
+            format!("filter = 'package(orch-engine) & binary(orch_engine) & {selector}'"),
+            r#"threads-required = "num-test-threads""#.to_owned(),
+            "priority = 100".to_owned(),
+        ];
+        let actual: Vec<_> = overrides
+            .iter()
+            .filter(|(header, body)| {
+                header == "[[profile.default.overrides]]"
+                    && body.iter().any(|line| line.contains(&selector))
+            })
+            .map(|(_, body)| body)
+            .collect();
+        assert_eq!(
+            actual,
+            [&expected],
+            "#824 custody test {test} must have one exact override reserving all nextest slots"
+        );
+    }
+}
+
 #[test]
 fn a_released_ephemeral_port_is_only_reused_with_host_wide_exclusivity() {
+    assert_custody_tests_are_exclusive(CONFIG);
     let files = sources(&workspace());
     let config = configured();
     let exclusive_tests: BTreeMap<&str, &str> = EXCLUSIVE_TESTS.iter().copied().collect();

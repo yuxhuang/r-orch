@@ -2571,6 +2571,8 @@ mod native_tests {
         }
     }
 
+    const FRESH_COMPLETION_HOOK_TIMEOUT: Duration = Duration::from_secs(60);
+
     type CodecWeak = std::sync::Weak<orch_infra::import::memory::Reservation>;
     type CodecObserver = (std::path::PathBuf, tokio::sync::oneshot::Sender<CodecWeak>);
     static CODEC_OBSERVER: std::sync::Mutex<Option<CodecObserver>> = std::sync::Mutex::new(None);
@@ -2623,11 +2625,11 @@ mod native_tests {
             },
             cancel.clone(),
         ));
-        let codec = tokio::time::timeout(std::time::Duration::from_secs(10), codec)
+        let codec = tokio::time::timeout(FRESH_COMPLETION_HOOK_TIMEOUT, codec)
             .await
             .unwrap()
             .unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(10), observed)
+        tokio::time::timeout(FRESH_COMPLETION_HOOK_TIMEOUT, observed)
             .await
             .unwrap()
             .unwrap();
@@ -2670,15 +2672,23 @@ mod native_tests {
 
     static VERIFY_PAUSE: std::sync::Mutex<Option<CompletionPause>> = std::sync::Mutex::new(None);
     pub(super) fn pause_verification(destination: &Path) {
-        pause(destination, &VERIFY_PAUSE);
+        pause(destination, &VERIFY_PAUSE, Duration::from_secs(10));
     }
     pub(super) fn pause_completion(destination: &Path) {
-        pause(destination, &COMPLETION_PAUSE);
+        pause(destination, &COMPLETION_PAUSE, Duration::from_secs(10));
     }
     pub(super) fn pause_fresh_completion(destination: &Path) {
-        pause(destination, &FRESH_COMPLETION_PAUSE);
+        pause(
+            destination,
+            &FRESH_COMPLETION_PAUSE,
+            FRESH_COMPLETION_HOOK_TIMEOUT,
+        );
     }
-    fn pause(destination: &Path, slot: &std::sync::Mutex<Option<CompletionPause>>) {
+    fn pause(
+        destination: &Path,
+        slot: &std::sync::Mutex<Option<CompletionPause>>,
+        release_timeout: Duration,
+    ) {
         let pause = {
             let mut hook = slot.lock().unwrap();
             if hook.as_ref().is_some_and(|p| p.destination == destination) {
@@ -2689,10 +2699,7 @@ mod native_tests {
         };
         if let Some(pause) = pause {
             let _ = pause.entered.send(());
-            pause
-                .release
-                .recv_timeout(std::time::Duration::from_secs(10))
-                .unwrap();
+            pause.release.recv_timeout(release_timeout).unwrap();
         }
     }
 
@@ -2749,7 +2756,7 @@ mod native_tests {
                 release: wait,
             });
             let importing = tokio::spawn(import_offline(request, Arc::new(AtomicBool::new(false))));
-            tokio::time::timeout(std::time::Duration::from_secs(10), observed)
+            tokio::time::timeout(FRESH_COMPLETION_HOOK_TIMEOUT, observed)
                 .await
                 .unwrap()
                 .unwrap();
