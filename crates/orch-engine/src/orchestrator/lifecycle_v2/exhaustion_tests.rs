@@ -608,3 +608,279 @@ async fn a_dense_large_text_cascade_keeps_order_revisions_and_rollback_on_every_
         }
     }
 }
+
+// ── R39 permanent failure of a running run: the finish of the last attempt ──
+
+/// Every row the finish of `run` can publish, read on a fresh snapshot.
+async fn finish_fingerprint(storage: &dyn Storage) -> String {
+    let shared = fingerprint(storage).await;
+    let view = storage.read(caller()).await.unwrap();
+    format!(
+        "{shared}{:?}",
+        (
+            view.get(EntityKind::Run, "run").await.unwrap(),
+            view.get(EntityKind::Agent, "agent").await.unwrap(),
+            view.read_run_usage("run").await.unwrap(),
+            view.read_run_result("run").await.unwrap(),
+            view.read_totals().await.unwrap(),
+            view.read_event_gaps("run").await.unwrap(),
+            view.read_retry("task").await.unwrap(),
+        )
+    )
+}
+
+/// Refuses the first daemon-owned write after its whole callback ran, and reads
+/// the store before it lets any later one through.
+struct RefuseFirstFinish {
+    inner: Arc<dyn Storage>,
+    intents: usize,
+    writes: std::sync::atomic::AtomicUsize,
+    staged_whole: Arc<std::sync::atomic::AtomicBool>,
+    before_retry: std::sync::Mutex<Vec<String>>,
+}
+#[async_trait::async_trait]
+impl Storage for RefuseFirstFinish {
+    async fn read(&self, c: Caller) -> orch_core::store::Result<Box<dyn ReadSnapshot>> {
+        self.inner.read(c).await
+    }
+    async fn write(&self, c: Caller, l: Lane, w: WriteWork) -> orch_core::store::Result<()> {
+        self.inner.write(c, l, w).await
+    }
+    async fn write_daemon_owned(
+        &self,
+        c: Caller,
+        l: Lane,
+        w: WriteWork,
+        e: Arc<dyn CommitEvidence>,
+    ) -> orch_core::store::Result<()> {
+        if self
+            .writes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            > 0
+        {
+            let state = finish_fingerprint(self.inner.as_ref()).await;
+            self.before_retry.lock().unwrap().push(state);
+            return self.inner.write_daemon_owned(c, l, w, e).await;
+        }
+        let (staged_whole, intents) = (self.staged_whole.clone(), self.intents);
+        self.inner
+            .write_daemon_owned(
+                c,
+                l,
+                Box::new(move |u| {
+                    w(u)?;
+                    let failed_run = matches!(u.get(EntityKind::Run, "run")?,
+                        Some(Record { entity: Entity::Run(run), .. })
+                            if run.status == orch_domain::RunStatus::Failed);
+                    let failed_task = matches!(u.get(EntityKind::Task, "task")?,
+                        Some(Record { entity: Entity::Task(task), .. })
+                            if task.status == TaskStatus::Failed);
+                    staged_whole.store(
+                        failed_run
+                            && failed_task
+                            && u.get_lease("task")?.is_none()
+                            && u.list_pending_intents(0, 2)?.len() == intents,
+                        std::sync::atomic::Ordering::SeqCst,
+                    );
+                    Err(StoreError::Backend(orch_core::Error::other(
+                        "injected after the finish was staged",
+                    )))
+                }),
+                e,
+            )
+            .await
+    }
+}
+
+#[tokio::test]
+async fn a_last_attempt_finish_refused_late_publishes_nothing_and_its_retry_applies_once() {
+    use super::finish::owner::{Disposition, FinishEvent, Owner};
+    use crate::container::finish_spool::port::DecisionContext;
+    use orch_core::store::intents::IntentPayload;
+    use orch_domain::{AgentStatus, RunStatus};
+    // The ordinary shape asks for no workspace removal. An explicit `failed`
+    // decision may ask for it, so that shape also carries a workspace intent.
+    for (kind, removes) in [
+        ("file", false),
+        ("file", true),
+        ("sqlite", false),
+        ("sqlite", true),
+    ] {
+        let case = format!("{kind} removes={removes}");
+        let f = Fixture::new(kind).await;
+        let mut record = super::finish::disposal_test_record(f.storage.as_ref()).await;
+        record.policy.max_attempts = 1;
+        record.policy.retry = None;
+        if removes {
+            record.policy.decision = Some(DecisionContext::ExplicitOverride);
+            record.policy.completion_override = Some(TaskStatus::Failed);
+            record.policy.remove_workspace = true;
+        }
+        record.last_event_number = Some(5);
+        record.event_gaps = vec![(0, 5)];
+        f.storage
+            .transaction(caller(), Lane::Entities, |u| {
+                u.create(Entity::Goal(Box::new(orch_domain::Goal {
+                    id: "goal".into(),
+                    title: "synthetic".into(),
+                    description: String::new(),
+                    status: orch_domain::GoalStatus::Active,
+                    assignee: None,
+                    created_at: "synthetic".into(),
+                    updated_at: None,
+                })))?;
+                let row = u.get(EntityKind::Task, "task")?.unwrap();
+                let Entity::Task(mut task) = row.entity else {
+                    unreachable!()
+                };
+                task.max_attempts = 1;
+                task.goal_id = Some("goal".into());
+                u.update(Entity::Task(task), row.revision)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let view = f.storage.read(caller()).await.unwrap();
+        let get = |kind, id| view.get(kind, id);
+        let run_before = get(EntityKind::Run, "run").await.unwrap().unwrap();
+        let task_before = get(EntityKind::Task, "task").await.unwrap().unwrap();
+        let goal_before = get(EntityKind::Goal, "goal").await.unwrap().unwrap();
+        assert!(view.read_lease("task").await.unwrap().is_some(), "{case}");
+        drop(view);
+        let before = finish_fingerprint(f.storage.as_ref()).await;
+
+        let storage = Arc::new(RefuseFirstFinish {
+            inner: f.storage.clone(),
+            intents: usize::from(removes),
+            writes: Default::default(),
+            staged_whole: Default::default(),
+            before_retry: Default::default(),
+        });
+        let spool = super::finish::disposal_test_spool(&f).await;
+        let owner = Owner::new(
+            storage.clone(),
+            spool.clone(),
+            caller(),
+            record.lineage.clone(),
+        );
+        let settled = Arc::new(std::sync::Mutex::new(Vec::new()));
+        *owner.finish_observer.lock().unwrap() = Some(Box::new({
+            let (settled, storage) = (settled.clone(), storage.clone());
+            move |event| {
+                let step = match event {
+                    FinishEvent::SettlementConsumed(_) => "consumed",
+                    FinishEvent::Ack(..) => "acknowledged",
+                    _ => return,
+                };
+                let writes = storage.writes.load(std::sync::atomic::Ordering::SeqCst);
+                settled.lock().unwrap().push((step, writes));
+            }
+        }));
+
+        assert_eq!(
+            owner.submit(record.clone()).await,
+            Ok(Disposition::Committed),
+            "{case}"
+        );
+        assert!(
+            storage
+                .staged_whole
+                .load(std::sync::atomic::Ordering::SeqCst),
+            "{case}: the refusal must come after the whole finish was staged"
+        );
+        assert_eq!(
+            *storage.before_retry.lock().unwrap(),
+            vec![before],
+            "{case}: a late refusal leaves every row as it was"
+        );
+        // Settlement is announced only after the second write, the retry.
+        assert_eq!(
+            *settled.lock().unwrap(),
+            vec![("consumed", 2), ("acknowledged", 2)],
+            "{case}"
+        );
+
+        let view = f.storage.read(caller()).await.unwrap();
+        let run = view.get(EntityKind::Run, "run").await.unwrap().unwrap();
+        assert_eq!(run.revision, run_before.revision.next().unwrap(), "{case}");
+        let Entity::Run(run) = run.entity else {
+            unreachable!()
+        };
+        assert_eq!(run.status, RunStatus::Failed, "{case}");
+        assert_eq!(run.error, record.outcome.error, "{case}");
+        let task = view.get(EntityKind::Task, "task").await.unwrap().unwrap();
+        assert_eq!(
+            task.revision,
+            task_before.revision.next().unwrap(),
+            "{case}"
+        );
+        assert!(
+            matches!(task.entity, Entity::Task(t) if t.status == TaskStatus::Failed && t.attempts == 1),
+            "{case}"
+        );
+        assert!(
+            matches!(view.get(EntityKind::Agent, "agent").await.unwrap(),
+                Some(Record { entity: Entity::Agent(agent), .. })
+                    if agent.status == AgentStatus::Idle
+                        && agent.current_task.is_none()
+                        && agent.stats.total_runs == 1
+                        && agent.stats.tasks_failed == 1),
+            "{case}"
+        );
+        assert_eq!(
+            view.get(EntityKind::Goal, "goal").await.unwrap(),
+            Some(goal_before),
+            "{case}: the goal is left as it was"
+        );
+        assert!(view.read_leases().await.unwrap().is_empty(), "{case}");
+        assert!(view.read_retry("task").await.unwrap().is_none(), "{case}");
+        let intents: Vec<_> = view
+            .read_pending_intents(0, 2)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|intent| intent.payload)
+            .collect();
+        let removal = IntentPayload::WorkspaceRemove {
+            task: "task".into(),
+        };
+        assert_eq!(
+            intents,
+            Vec::from_iter(removes.then_some(removal)),
+            "{case}"
+        );
+        assert_eq!(
+            view.read_run_usage("run").await.unwrap().as_ref(),
+            Some(&record.usage),
+            "{case}"
+        );
+        assert_eq!(
+            view.read_run_result("run")
+                .await
+                .unwrap()
+                .map(|r| r.summary),
+            record.result,
+            "{case}"
+        );
+        let totals = view.read_totals().await.unwrap();
+        assert_eq!((totals.runs, totals.tasks_failed), (1, 1), "{case}");
+        let gaps = view.read_event_gaps("run").await.unwrap();
+        assert!(
+            matches!(gaps.as_slice(), [gap] if gap.after_seq == 0 && gap.dropped == 5),
+            "{case}: {gaps:?}"
+        );
+        drop(view);
+
+        let after = finish_fingerprint(f.storage.as_ref()).await;
+        owner.submit(record).await.unwrap();
+        assert_eq!(
+            finish_fingerprint(f.storage.as_ref()).await,
+            after,
+            "{case}: a replayed finish publishes nothing more"
+        );
+        owner.shutdown().await.unwrap();
+        if let Some(sql) = &f.sqlite {
+            sql.close().await.unwrap();
+        }
+    }
+}
