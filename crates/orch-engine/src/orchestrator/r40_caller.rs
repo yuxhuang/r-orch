@@ -6,7 +6,9 @@
 //! evidence wrote its rows straight into a store (`put_retry`); this module
 //! produces every row the way the product does. An ordinary local child fails,
 //! its original owner reaps it, and the finish commit both settles the run and
-//! writes the retry row in one unit of work.
+//! writes the retry row in one unit of work. A separate three-attempt case
+//! proves the second failure schedules a fresh deadline that survives reopening
+//! the store and admits exactly one final attempt.
 //!
 //! Both arms drive one lifecycle assembly: the compiled SQLite owner
 //! (`build_with_seam`) and the reference file owner (`build_file_native`). The
@@ -164,18 +166,17 @@ fn environment(root: &Path) -> orch_infra::process::EnvSnapshot {
     }
 }
 
-/// The project configuration: a backoff whose base and cap agree, and a
-/// prompt that is the task's description alone, which the synthetic agent
-/// reads to choose its own exit code.
-fn config() -> String {
+/// The project configuration: a backoff with the supplied base and cap, and a
+/// prompt that supplies the synthetic agent's exit code.
+fn config(base_delay_ms: i64, max_delay_ms: i64, prompt: &str) -> String {
     format!(
         "scheduling:
   poll_interval_ms: 1000
   max_concurrent_agents: 2
-  retry_base_delay_ms: {DELAY_MS}
-  retry_max_delay_ms: {DELAY_MS}
+  retry_base_delay_ms: {base_delay_ms}
+  retry_max_delay_ms: {max_delay_ms}
 prompt:
-  template: '{{{{ task.description }}}}'
+  template: '{prompt}'
 "
     )
 }
@@ -187,10 +188,14 @@ struct Site {
 }
 
 impl Site {
-    fn new() -> Self {
+    fn new(base_delay_ms: i64, max_delay_ms: i64, prompt: &str) -> Self {
         let root = fixture_root();
         std::fs::create_dir(root.path().join(".orchestry")).unwrap();
-        std::fs::write(root.path().join(".orchestry/config.yml"), config()).unwrap();
+        std::fs::write(
+            root.path().join(".orchestry/config.yml"),
+            config(base_delay_ms, max_delay_ms, prompt),
+        )
+        .unwrap();
         Self {
             root,
             clock: Arc::new(FixedClock::new()),
@@ -379,16 +384,16 @@ impl Owner {
         }
     }
 
-    async fn seed(&self) {
+    async fn seed(&self, task_count: usize, max_attempts: u32) {
         self.storage
-            .transaction(caller(), Lane::Entities, |u| {
-                for index in 0..FAILURES {
+            .transaction(caller(), Lane::Entities, move |u| {
+                for index in 0..task_count {
                     let mut task = orch_core::test_support::make_task();
                     task.id = task_id(index);
                     task.description = code(index).to_string();
                     task.status = TaskStatus::Todo;
                     task.attempts = 0;
-                    task.max_attempts = 2;
+                    task.max_attempts = max_attempts;
                     task.assignee = None;
                     task.workspace_mode = Some(WorkspaceMode::Shared);
                     u.create(Entity::Task(Box::new(task)))?;
@@ -398,8 +403,8 @@ impl Owner {
                 agent.adapter = "shell".into();
                 agent.status = AgentStatus::Idle;
                 agent.current_task = None;
-                // Every child takes its exit code from the prompt, which is the
-                // task's description, using only the shell's own builtins.
+                // Every child takes its exit code from the prompt using only
+                // the shell's own builtins.
                 agent.config.command =
                     Some("p=$ORCHESTRY_TASK_PROMPT; exit \"${p%%[!0-9]*}\"".into());
                 u.create(Entity::Agent(Box::new(agent)))?;
@@ -662,9 +667,9 @@ async fn assert_every_failure_is_whole(owner: &Owner, count: usize) {
 /// and the first deadline's row is then consumed by exactly one automatic
 /// start at its exact due instant, and by nothing earlier or again.
 async fn prove(backend: Backend) {
-    let site = Site::new();
+    let site = Site::new(DELAY_MS, DELAY_MS, "{{ task.description }}");
     let mut owner = site.open(backend).await;
-    owner.seed().await;
+    owner.seed(FAILURES, 2).await;
 
     // 100 failures fill the queue the old daemon capped; the 101st must not
     // push the oldest out.
@@ -821,4 +826,203 @@ async fn the_101st_failure_keeps_every_retry_and_the_first_due_one_starts_once_o
 async fn the_101st_failure_keeps_every_retry_and_the_first_due_one_starts_once_on_the_file_reference()
  {
     prove(Backend::File).await;
+}
+
+/// The second failure renews the retry from its own finish time, applying the
+/// next delay in the configured policy. The reopened owner consumes it once.
+async fn prove_retry_renewal(backend: Backend) {
+    const BASE_MS: i64 = 17_000;
+    const CAP_MS: i64 = 51_000;
+    let second_code = code(1);
+    let prompt = format!(
+        "{{% if attempt == 2 %}}{second_code}{{% else %}}{{{{ task.description }}}}{{% endif %}}"
+    );
+    let site = Site::new(BASE_MS, CAP_MS, &prompt);
+    let mut owner = site.open(backend).await;
+    owner.seed(1, 3).await;
+    let id = task_id(0);
+    let first_error = expected(0).error;
+    let second_error = format!("Shell command exited with code {second_code}");
+
+    let first_finish = finished_at(0);
+    site.clock.set_ms(first_finish);
+    owner.fail(0).await;
+    // The inactive caller uses the completed attempt as the exponent, so
+    // failure one waits twice the base and failure two hits the cap.
+    let first_due = first_finish + 2 * BASE_MS;
+    assert_eq!(
+        owner.retries().await,
+        [Retry {
+            task: id.clone(),
+            attempt: 2,
+            due_at: first_due,
+            error: first_error.clone(),
+        }]
+    );
+
+    site.clock.set_ms(first_due);
+    let (wait, held) = owner.tick(&id, "renew-second").await.started();
+    assert!(
+        owner.retries().await.is_empty(),
+        "the second claim consumed the first row"
+    );
+    let second_finish = first_due + STEP_MS;
+    site.clock.set_ms(second_finish);
+    held.proceed();
+    assert_eq!(settle(wait).await, Settled::Finished(Finish::Committed));
+
+    let renewed_due = second_finish + CAP_MS;
+    let renewed = owner.world().await;
+    assert_eq!(
+        renewed.retries,
+        [Retry {
+            task: id.clone(),
+            attempt: 3,
+            due_at: renewed_due,
+            error: second_error.clone(),
+        }],
+        "the second finish must write exactly one renewed retry"
+    );
+    let second = renewed
+        .runs
+        .iter()
+        .find_map(|record| match &record.entity {
+            Entity::Run(run) if run.task_id == id && run.attempt == 2 => Some(run),
+            _ => None,
+        })
+        .expect("the second attempt has a persisted run");
+    assert_eq!(second.status, RunStatus::Failed);
+    assert_eq!(
+        second.error.as_deref(),
+        Some(second_error.as_str()),
+        "the second run must retain its own diagnostic"
+    );
+    let task = owner.task(&id).await;
+    assert_eq!(
+        (task.status, task.attempts, task.max_attempts),
+        (TaskStatus::Retrying, 2, 3)
+    );
+    assert_eq!(task.assignee.as_deref(), Some(AGENT));
+    assert_eq!(renewed.leases, 0);
+
+    owner.close().await;
+    let mut owner = site.open(backend).await;
+    assert_eq!(owner.lifecycle.drain().await.restart_remaining(), 0);
+    assert_eq!(
+        owner.world().await,
+        renewed,
+        "the renewed state survived reopen"
+    );
+
+    let key = "renew-third";
+    site.clock.set_ms(renewed_due - 1);
+    assert_eq!(
+        owner.tick(&id, key).await.settled(),
+        Settled::Blocked("unavailable")
+    );
+    owner.no_helper();
+    assert_eq!(
+        owner.world().await,
+        renewed,
+        "the refused early third attempt"
+    );
+
+    site.clock.set_ms(renewed_due);
+    let (wait, held) = owner.tick(&id, key).await.started();
+    let reserved = owner.world().await;
+    assert!(
+        reserved.retries.is_empty(),
+        "the third claim consumed the renewed row"
+    );
+    assert_eq!(reserved.leases, 1);
+    let task = owner.task(&id).await;
+    assert_eq!((task.status, task.attempts), (TaskStatus::InProgress, 3));
+    let runs = owner.runs_of(&id).await;
+    assert_eq!(runs.len(), 3);
+    let third = &runs[0];
+    assert_eq!(
+        (
+            third.task_id.as_str(),
+            third.agent_id.as_str(),
+            third.attempt,
+            third.status
+        ),
+        (id.as_str(), AGENT, 3, RunStatus::Preparing)
+    );
+    assert_eq!(
+        reserved
+            .runs
+            .iter()
+            .filter(|r| r.entity.id() != third.id)
+            .cloned()
+            .collect::<Vec<_>>(),
+        renewed.runs,
+        "the third claim kept both earlier runs"
+    );
+    assert_eq!(owner.tick(&id, key).await.settled(), Settled::Replay);
+    assert_eq!(
+        owner.tick(&id, "renew-third-again").await.refused(),
+        Failure::Stopped
+    );
+    owner.no_helper();
+    assert_eq!(owner.world().await, reserved, "duplicate third dispatches");
+
+    held.proceed();
+    assert_eq!(settle(wait).await, Settled::Finished(Finish::Committed));
+    let exhausted = owner.world().await;
+    assert!(exhausted.retries.is_empty());
+    assert_eq!(exhausted.leases, 0);
+    let Entity::Agent(agent) = &exhausted.agent.entity else {
+        panic!("the fixture agent disappeared");
+    };
+    assert_eq!(
+        (agent.status, agent.current_task.as_deref()),
+        (AgentStatus::Idle, None)
+    );
+    let task = owner.task(&id).await;
+    assert_eq!((task.status, task.attempts), (TaskStatus::Failed, 3));
+    let mut runs = owner.runs_of(&id).await;
+    runs.sort_by_key(|run| run.attempt);
+    assert_eq!(runs.len(), 3);
+    for (run, (attempt, finish, error)) in runs.iter().zip([
+        (1, first_finish, &first_error),
+        (2, second_finish, &second_error),
+        (3, renewed_due, &first_error),
+    ]) {
+        assert_eq!(
+            (
+                run.task_id.as_str(),
+                run.agent_id.as_str(),
+                run.attempt,
+                run.status
+            ),
+            (id.as_str(), AGENT, attempt, RunStatus::Failed)
+        );
+        assert_eq!(run.error.as_deref(), Some(error.as_str()));
+        assert_eq!(
+            run.finished_at.as_deref(),
+            Some(orch_core::clock::iso_from_epoch_ms(finish).as_str())
+        );
+        assert!(run.pid.is_some() && run.process_start.is_some());
+    }
+    assert_eq!(runs[2].id, third.id);
+
+    assert_eq!(
+        owner.tick(&id, "renew-after-exhaustion").await.settled(),
+        Settled::Blocked("unavailable")
+    );
+    owner.no_helper();
+    assert_eq!(owner.world().await, exhausted);
+    owner.close().await;
+}
+
+#[tokio::test]
+async fn the_second_failure_renews_the_retry_for_one_exact_due_third_attempt_on_sqlite() {
+    prove_retry_renewal(Backend::Sqlite).await;
+}
+
+#[tokio::test]
+async fn the_second_failure_renews_the_retry_for_one_exact_due_third_attempt_on_the_file_reference()
+{
+    prove_retry_renewal(Backend::File).await;
 }
