@@ -5,7 +5,7 @@ use crate::container::finish_spool::port::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    sync::{Arc, Weak},
     time::Duration,
 };
 use tokio::sync::{Mutex, Semaphore, oneshot};
@@ -88,6 +88,9 @@ struct Volatile {
     record: FinishRecord,
     disposition: Option<Disposition>,
     published: bool,
+    // The admitted worker owns the only strong reference, including while it
+    // waits for serial. Its exit makes retained records eligible for recovery.
+    submitter: Weak<()>,
 }
 struct Parked {
     kind: Disposition,
@@ -362,6 +365,7 @@ impl Owner {
                 state.report.active = state.report.active.saturating_sub(1);
             }
         }
+        let submitter = Arc::new(());
         {
             let mut state = self.state.lock().await;
             if let Some(old) = state.volatile.get(&record.run) {
@@ -380,6 +384,7 @@ impl Owner {
                     record: record.clone(),
                     disposition: None,
                     published: false,
+                    submitter: Arc::downgrade(&submitter),
                 });
             state.report.active += 1;
         }
@@ -388,6 +393,8 @@ impl Owner {
         workers.tasks.spawn(async move {
             let _permit = permit;
             let _serial = owner.serial.lock().await;
+            // Release ownership before unlocking serial, including on unwind.
+            let _submitter = submitter;
             collector
                 .drain(owner.storage.as_ref(), owner.caller.clone(), &mut record)
                 .await;
@@ -432,6 +439,7 @@ impl Owner {
                 record,
                 disposition: None,
                 published: false,
+                submitter: Weak::new(),
             });
         state.report.recovery_required = true;
         state.report.last_error = Some(failure);
@@ -517,6 +525,7 @@ impl Owner {
                 record: record.clone(),
                 disposition: previous,
                 published: false,
+                submitter: Weak::new(),
             });
         let mut published = false;
         if previous.is_none() {
@@ -998,6 +1007,7 @@ impl Owner {
             .await
             .volatile
             .values()
+            .filter(|v| v.submitter.strong_count() == 0)
             .map(|v| v.record.clone())
             .collect();
         for record in retry {
@@ -1129,6 +1139,99 @@ mod rejection_tests {
     use super::super::{collector::Collector, owner_tests::spool, tests::seed};
     use super::*;
     use crate::container::diagnostic_fixture::Fixture;
+    #[tokio::test]
+    async fn recovery_leaves_admitted_collector_with_its_worker() {
+        for kind in ["file", "sqlite"] {
+            let f = Fixture::new(kind).await;
+            let record = seed(f.storage.as_ref()).await;
+            let owner = Owner::new(
+                f.storage.clone(),
+                spool(&f).await,
+                caller(),
+                record.lineage.clone(),
+            );
+            let final_output = orch_domain::RunEvent {
+                timestamp: "2026-01-01T00:00:00.000Z".into(),
+                event_type: orch_domain::RunEventType::AgentOutput,
+                data: serde_json::json!({"text": "final output"}),
+            };
+            let mut collector = Collector::default();
+            collector.push(final_output.clone()).unwrap();
+
+            // Run the recovery pass with its production serial guard. Polling
+            // submission once admits the worker, which cannot drain under this guard.
+            let serial = owner.serial.lock().await;
+            let mut submission = std::pin::pin!(owner.submit_collected(record.clone(), collector));
+            assert!(futures::poll!(&mut submission).is_pending());
+            assert_eq!(owner.report().await.active, 1);
+            assert!(owner.recover_pass().await.unwrap());
+            let running_during_recovery = {
+                let view = f.storage.read(caller()).await.unwrap();
+                view.read_lease(&record.task).await.unwrap().is_some()
+            };
+            drop(serial);
+
+            let answer = submission.await;
+            owner.recover().await.unwrap();
+            let stopped = owner.shutdown().await.map(|report| report.active);
+            let view = f.storage.read(caller()).await.unwrap();
+            let rows = view.read_events(&record.run, 0, 10).await.unwrap();
+            let output: Vec<_> = rows
+                .iter()
+                .filter(|row| row.event.event_type == orch_domain::RunEventType::AgentOutput)
+                .map(|row| (row.seq, row.event.clone()))
+                .collect();
+            assert_eq!(
+                (running_during_recovery, answer, stopped, output),
+                (
+                    true,
+                    Ok(Disposition::Committed),
+                    Ok(0),
+                    vec![(1, final_output)]
+                ),
+                "{kind}"
+            );
+            assert!(view.read_event_gaps(&record.run).await.unwrap().is_empty());
+            assert_eq!(view.read_totals().await.unwrap().runs, 1);
+            drop(view);
+            if let Some(sqlite) = &f.sqlite {
+                sqlite.close().await.unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn recovery_retries_after_admitted_worker_is_cancelled() {
+        let f = Fixture::new("memory").await;
+        let record = seed(f.storage.as_ref()).await;
+        let owner = Owner::new(
+            f.storage.clone(),
+            spool(&f).await,
+            caller(),
+            record.lineage.clone(),
+        );
+
+        let serial = owner.serial.lock().await;
+        let mut submission = std::pin::pin!(owner.submit(record.clone()));
+        assert!(futures::poll!(&mut submission).is_pending());
+        assert!(owner.recover_pass().await.unwrap());
+        assert_eq!(owner.unsafe_finishes().await, vec![record.run.clone()]);
+        assert_eq!(owner.submit(record).await, Err(Failure::Full));
+        assert_eq!(owner.report().await.active, 1);
+        owner.workers.lock().await.tasks.abort_all();
+        assert_eq!(submission.await, Err(Failure::Stopped));
+        drop(serial);
+
+        let report = owner.recover().await.unwrap();
+        assert!(report.failed);
+        assert_eq!(report.active, 0);
+        assert_eq!(report.unspooled, 0);
+        assert_eq!(report.removed, 1);
+        assert_eq!(owner.shutdown().await.unwrap_err(), Failure::Stopped);
+        let view = f.storage.read(caller()).await.unwrap();
+        assert_eq!(view.read_totals().await.unwrap().runs, 1);
+    }
+
     #[tokio::test]
     async fn full_or_stopped_queue_keeps_finish_and_captures_the_dropped_final_collector_gap() {
         for kind in ["memory", "file", "sqlite"] {
