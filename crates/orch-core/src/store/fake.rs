@@ -332,6 +332,9 @@ impl View {
     }
 }
 
+impl super::expiry::ExpiryRead for View {}
+impl super::expiry::ExpiryWrite for View {}
+
 #[async_trait]
 impl ReadSnapshot for View {
     fn caller(&self) -> &Caller {

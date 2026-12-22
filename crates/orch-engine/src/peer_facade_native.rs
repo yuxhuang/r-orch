@@ -2033,6 +2033,8 @@ mod tests {
         }
     }
 
+    impl orch_core::store::expiry::ExpiryRead for FaultView {}
+
     #[async_trait]
     impl ReadSnapshot for FaultView {
         fn caller(&self) -> &Caller {

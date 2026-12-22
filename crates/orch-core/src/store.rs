@@ -100,6 +100,9 @@ pub enum StoreError {
     InvalidCursor,
     #[error("stale lease lineage or epoch")]
     StaleEpoch,
+    /// The expiry step failed its comparison. Its unit did not commit.
+    #[error("stale expiry step")]
+    StaleExpiryStep,
     #[error("invalid finish: {0}")]
     InvalidFinish(String),
     #[error("invalid events: {0}")]
@@ -137,6 +140,7 @@ pub trait ReadSnapshot:
     + retries::stream::RetryTextRead
     + attention::AttentionRead
     + events::EventRead
+    + expiry::ExpiryRead
     + intents::IntentRead
     + leases::LeaseRead
     + retries::RetryRead
@@ -194,6 +198,7 @@ pub trait UnitOfWork:
     finish::FinishWrite
     + attention::AttentionWrite
     + events::EventWrite
+    + expiry::ExpiryWrite
     + intents::IntentWrite
     + leases::LeaseWrite
     + request_keys::RequestKeyWrite

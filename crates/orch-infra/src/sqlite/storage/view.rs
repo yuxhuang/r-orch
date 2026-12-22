@@ -263,6 +263,10 @@ impl store::UnitOfWork for Unit<'_, '_> {
         self.observed(result)
     }
 }
+
+impl store::expiry::ExpiryRead for Snapshot {}
+impl store::expiry::ExpiryWrite for Unit<'_, '_> {}
+
 #[async_trait]
 impl ReadSnapshot for Snapshot {
     async fn outbound_identity(
