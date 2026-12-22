@@ -1,0 +1,1 @@
+Add an authorization matrix to the inactive protocol 3 dispatcher. It checks which operations owner, worker and task principals may request before storage access. Production requests still use protocol 2 and file storage.
