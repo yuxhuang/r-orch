@@ -5,7 +5,7 @@ use super::{
 };
 use crate::data_dir::{DataDir, Holder, LockKind};
 use orch_core::store::{
-    Caller, Lane, Principal, Storage, StorageExt,
+    Caller, Lane, Principal, Storage, StorageExt, StoreError,
     retries::Retry,
     wal::{CheckpointCall, CheckpointExtent, CheckpointFacts, WalFrames, WalStore},
 };
@@ -415,6 +415,63 @@ async fn a_queued_call_makes_no_checkpoint_after_a_failure_or_a_close() {
         assert!(refused.to_string().contains(cause), "{refused}");
         assert_eq!(storage.owner.shared.wal.seams.waiting_and_begun(), (2, 1));
     }
+}
+
+#[tokio::test]
+async fn a_fatal_latch_after_checkpoint_setup_refuses_sql() {
+    let (_temp, storage) = fresh();
+    write_large(&storage, 2).await;
+    let shared = &storage.owner.shared;
+    let state = storage.failure_state();
+    shared.active_reads.after_next_checkpoint_setup(move || {
+        state.latch(
+            crate::sqlite::FailureSource::Writer,
+            crate::sqlite::FatalCause::SqliteCorrupt,
+        );
+    });
+
+    let result = storage.checkpoint_wal(owner()).await;
+    assert!(
+        matches!(&result, Err(StoreError::Backend(error)) if error.to_string() == "storage_unavailable"),
+        "{result:?}"
+    );
+    assert_eq!(shared.wal.seams.waiting_and_begun(), (1, 0));
+}
+
+#[tokio::test]
+async fn a_close_after_checkpoint_setup_refuses_sql() {
+    let (_temp, storage) = fresh();
+    write_large(&storage, 2).await;
+    let shared = &storage.owner.shared;
+    let closing = storage.clone();
+    let runtime = tokio::runtime::Handle::current();
+    shared.active_reads.after_next_checkpoint_setup(move || {
+        runtime.block_on(closing.close()).unwrap();
+    });
+
+    let result = storage.checkpoint_wal(owner()).await;
+    assert!(
+        matches!(&result, Err(StoreError::Backend(error)) if error.to_string() == "SQLite writer is closed"),
+        "{result:?}"
+    );
+    assert_eq!(shared.wal.seams.waiting_and_begun(), (1, 0));
+}
+
+#[tokio::test]
+async fn an_available_checkpoint_after_setup_reaches_sql() {
+    let (_temp, storage) = fresh();
+    write_large(&storage, 2).await;
+    let shared = &storage.owner.shared;
+    let (send, observed) = mpsc::channel();
+    shared.active_reads.after_next_checkpoint_setup(move || {
+        send.send(()).unwrap();
+    });
+
+    let result = checkpoint(&storage).await;
+    assert_eq!(observed.try_recv(), Ok(()));
+    assert!(result.after.log > 0);
+    assert_eq!(result.extent, CheckpointExtent::Complete);
+    assert_eq!(shared.wal.seams.waiting_and_begun(), (1, 1));
 }
 
 #[tokio::test]

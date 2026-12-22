@@ -49,8 +49,8 @@ impl WalStore for SqliteStorage {
                     _ => CheckpointCall::Failed,
                 },
             ),
-            // Closed, failed or over its memory budget since the check above: no call
-            // was made.
+            // A late admission refusal stays an error. SQLite BUSY/LOCKED below
+            // can come from connection setup or from PASSIVE itself.
             Err(
                 error @ (SqliteError::WriterClosed
                 | SqliteError::StorageUnavailable(_)

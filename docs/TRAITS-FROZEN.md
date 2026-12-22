@@ -856,12 +856,15 @@ pub trait WalStore: Send + Sync {        // #[async_trait]; both default to Unre
 - **Backlog.** Frames not yet copied, times the page size, from the writer's commit callback and each checkpoint's result.
   No checkpoint is run to learn it and no file is read. Where the log's generation cannot be told it is the larger count.
   `None` means that nothing has reported since open. It still answers after storage has failed, and not after close.
-- **One call.** A passive checkpoint on its own connection, followed by the R127 interruption. Calls are made one at a
-  time, and a call that waited for another is admitted again: after a close or a fatal failure it makes no checkpoint.
-  A fatal result latches the shared failure state (R140) before the next call is admitted. `Err` means that no call was
-  made. `Busy` is `SQLITE_BUSY` or `SQLITE_LOCKED`; `Failed` is any other failed result.
-- **Setup failures.** A failure while the call is being set up, such as opening its connection, is `Failed` although
-  SQLite was not asked to checkpoint. R137 counts it as a failed call: it moves no timer and the job tries again.
+- **One call.** A passive checkpoint on its own connection, followed by the R127 reader interruption. Calls are
+  serialized. Admission is checked after acquiring the checkpoint slot and again after connection setup and the
+  page-size query, immediately before starting PASSIVE. A close or fatal latch seen by either check refuses the call.
+  The final check is the admission boundary. A later close or latch does not cancel already admitted work. The call
+  keeps its data-directory guard through completion and observes any fatal result (R140) before releasing the slot.
+- **Refusals and failures.** Admission refusals (close, a latched storage failure or a memory limit) return `Err`
+  before PASSIVE. `SQLITE_BUSY` and `SQLITE_LOCKED` return `Busy`, including during setup. Other setup or checkpoint
+  failures, and results without frame counts, return `Failed`. A setup failure can therefore return `Busy` or `Failed`
+  without reaching PASSIVE. Neither outcome advances the R137 timer.
 - **What is left.** `extent` is settled when the result is captured and counts the commits published by then.
   `Complete`: no frame was left. `Remaining`: frames were left, held back by a read or committed while the call ran.
   `Uncertain`: it cannot be told, because the writer was writing or the log may have started again during the call.

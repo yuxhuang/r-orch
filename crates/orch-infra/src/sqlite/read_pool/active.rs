@@ -29,7 +29,11 @@ struct Active {
 }
 
 #[derive(Default)]
-pub(in crate::sqlite) struct ActiveReads(Mutex<Vec<Arc<Active>>>);
+pub(in crate::sqlite) struct ActiveReads {
+    reads: Mutex<Vec<Arc<Active>>>,
+    #[cfg(test)]
+    after_checkpoint_setup: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
 
 impl ActiveReads {
     pub(super) fn register(
@@ -42,7 +46,7 @@ impl ActiveReads {
             expired,
             interrupt: tx.get_interrupt_handle(),
         });
-        self.0
+        self.reads
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(active.clone());
@@ -54,7 +58,7 @@ impl ActiveReads {
 
     pub(in crate::sqlite) fn oldest(&self) -> Option<Duration> {
         let now = Instant::now();
-        self.0
+        self.reads
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
@@ -69,8 +73,8 @@ impl ActiveReads {
             .max()
     }
 
-    /// With `counted`, waits for the log's one checkpoint slot, admits the call again
-    /// through the second value, and also answers what the result says (R137).
+    /// With `counted`, holds the log's checkpoint slot and uses the supplied admission
+    /// check after waiting and after setup. Returns call-scoped facts (R137).
     pub(in crate::sqlite) fn checkpoint_with_memory(
         &self,
         data: &DataDir,
@@ -97,6 +101,20 @@ impl ActiveReads {
                 memory,
             )?;
             let page_size: i64 = conn.pragma_query_value(None, "page_size", |r| r.get(0))?;
+            #[cfg(test)]
+            {
+                let hook = self.after_checkpoint_setup.lock().unwrap().take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
+            // Setup can overlap shutdown or a fatal observation. This is the last
+            // admission check before starting PASSIVE. Once admitted, the call
+            // may finish with its directory guard even if storage stops.
+            match counted {
+                Some((_, admit)) => admit()?,
+                None => state.ensure_available()?,
+            }
             let call = slot.as_ref().map(Slot::begin);
             #[cfg(test)]
             if let Some((wal, _)) = counted
@@ -137,7 +155,7 @@ impl ActiveReads {
         retire: bool,
     ) -> CheckpointObservation {
         let reads = self
-            .0
+            .reads
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut observation = CheckpointObservation {
@@ -168,8 +186,16 @@ impl ActiveReads {
     }
 
     #[cfg(test)]
+    pub(in crate::sqlite) fn after_next_checkpoint_setup(
+        &self,
+        hook: impl FnOnce() + Send + 'static,
+    ) {
+        *self.after_checkpoint_setup.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
     pub(in crate::sqlite) fn age_for_test(&self, age: Duration) {
-        for read in self.0.lock().unwrap().iter() {
+        for read in self.reads.lock().unwrap().iter() {
             *read.started.lock().unwrap() = Instant::now() - age;
         }
     }
@@ -183,7 +209,7 @@ impl Registration<'_> {
     pub(super) fn finish(self) -> bool {
         let mut reads = self
             .reads
-            .0
+            .reads
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         reads.retain(|read| !Arc::ptr_eq(&read.expired, &self.active.expired));
@@ -195,7 +221,7 @@ impl Drop for Registration<'_> {
         // Removal and interruption share a lock, so an expired registration can
         // never interrupt a later transaction on a reused connection.
         self.reads
-            .0
+            .reads
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|read| !Arc::ptr_eq(&read.expired, &self.active.expired));
@@ -257,6 +283,6 @@ mod tests {
             0
         );
         assert!(registration.finish());
-        assert!(reads.0.lock().unwrap().is_empty());
+        assert!(reads.reads.lock().unwrap().is_empty());
     }
 }
