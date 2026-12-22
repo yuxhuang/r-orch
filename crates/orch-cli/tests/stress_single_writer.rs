@@ -45,6 +45,14 @@
 //!    work, and the renewer keeps renewing until just before the daemon stop;
 //! 5. **no swallowed errors**: no client operation failed and the daemon's
 //!    log carries no error line.
+//!
+//! The daemon may refuse an operation at admission (`Overloaded`, execution
+//! `NotExecuted`: nothing ran). That is its documented answer to a busy host,
+//! so the in-process `orch-client` clients send the same request again, with
+//! backoff, until the run's deadline (`Shared::retry_until`). A refusal that
+//! outlasts it, and every other error, fails the run as before. `orch`, `orch
+//! mcp` and the TUI show their callers no execution, so nothing retries them:
+//! a refusal there fails the run.
 
 mod daemon_support;
 
@@ -119,6 +127,9 @@ struct Shared {
     /// `(n, sent, acked)` of the last acknowledged renewal of `live`: the
     /// renewal number and the instants it was sent and acknowledged.
     live_times: Mutex<Option<(u64, Instant, Instant)>>,
+    /// No refused operation is sent again after this instant: the run's whole
+    /// allowance, fixed before any client starts and never extended.
+    retry_until: Instant,
     failures: Mutex<Vec<String>>,
     created: Mutex<Created>,
 }
@@ -275,6 +286,62 @@ fn patch_for(client: &str, n: u64) -> Value {
         "labels" => json!({"labels": [format!("c3-{n}")]}),
         "priority" => json!({"priority": priority_of(n)}),
         other => panic!("unknown writer {other}"),
+    }
+}
+
+// ── admission refusals ─────────────────────────────────────────────────────
+
+const FIRST_PAUSE: Duration = Duration::from_millis(5);
+const LONGEST_PAUSE: Duration = Duration::from_millis(100);
+
+fn client_refused<T>(outcome: &Result<T, orch_client::ClientError>) -> bool {
+    matches!(
+        outcome,
+        Err(orch_client::ClientError::Remote(body))
+            if body.code == orch_proto::error::ErrorCode::Overloaded
+                && body.execution == orch_proto::error::Execution::NotExecuted
+    )
+}
+
+/// The pauses between the attempts of one operation.
+struct Backoff {
+    until: Instant,
+    pause: Duration,
+}
+
+impl Backoff {
+    fn new(until: Instant) -> Self {
+        Self {
+            until,
+            pause: FIRST_PAUSE,
+        }
+    }
+
+    /// The next pause, or `None` if it would not end before the deadline.
+    fn next(&mut self) -> Option<Duration> {
+        let pause = self.pause;
+        self.pause = (pause * 2).min(LONGEST_PAUSE);
+        (Instant::now() + pause < self.until).then_some(pause)
+    }
+}
+
+/// `attempt` until its outcome is not a refusal, or `until` is reached; the
+/// last outcome either way.
+async fn retry_request<T>(
+    until: Instant,
+    mut attempt: impl AsyncFnMut() -> Result<T, orch_client::ClientError>,
+) -> Result<T, orch_client::ClientError> {
+    let mut backoff = Backoff::new(until);
+    loop {
+        let outcome = attempt().await;
+        let Some(pause) = client_refused(&outcome).then(|| backoff.next()).flatten() else {
+            return outcome;
+        };
+        tokio::time::sleep(pause).await;
+        // A busy host may wake this task late: nothing is sent again then.
+        if Instant::now() >= until {
+            return outcome;
+        }
     }
 }
 
@@ -612,7 +679,10 @@ fn spawn_client_field_writer(
                     _ => args.priority = Some(i64::try_from(priority_of(n)).unwrap()),
                 }
                 counter(shared).attempted.store(n, Ordering::SeqCst);
-                client.task_update_fields(args).await?;
+                retry_request(shared.retry_until, async || {
+                    client.task_update_fields(args.clone()).await
+                })
+                .await?;
                 if field == "priority" {
                     // The sequence of THIS acknowledgement (same connection,
                     // no other call in between): the exact oracle's input.
@@ -638,37 +708,37 @@ fn spawn_client_creator(sandbox: &Sandbox, shared: Arc<Shared>, worker: String) 
             let mut n = 0_u64;
             while !shared.stopped() {
                 n += 1;
-                let task = client
-                    .task_create(new_task(
-                        &format!("c4-{n}"),
-                        n.is_multiple_of(3).then_some(worker.as_str()),
-                    ))
-                    .await?;
-                let goal = client
-                    .goal_create(GoalCreateArgs {
-                        title: short(&format!("g-{n}")),
-                        description: None,
-                        assignee: None,
-                    })
-                    .await?;
-                let messages = client
-                    .message_send(MessageSendArgs {
-                        from_agent_id: Id::new("cli").unwrap(),
-                        to_agent_id: Id::new(worker.clone()).unwrap(),
-                        subject: short(""),
-                        body: Text::new(format!("message {n}")).unwrap(),
-                        ttl_ms: None,
-                        reply_to: None,
-                    })
-                    .await?;
+                let until = shared.retry_until;
+                let args = new_task(
+                    &format!("c4-{n}"),
+                    n.is_multiple_of(3).then_some(worker.as_str()),
+                );
+                let task =
+                    retry_request(until, async || client.task_create(args.clone()).await).await?;
+                let args = GoalCreateArgs {
+                    title: short(&format!("g-{n}")),
+                    description: None,
+                    assignee: None,
+                };
+                let goal =
+                    retry_request(until, async || client.goal_create(args.clone()).await).await?;
+                let args = MessageSendArgs {
+                    from_agent_id: Id::new("cli").unwrap(),
+                    to_agent_id: Id::new(worker.clone()).unwrap(),
+                    subject: short(""),
+                    body: Text::new(format!("message {n}")).unwrap(),
+                    ttl_ms: None,
+                    reply_to: None,
+                };
+                let messages =
+                    retry_request(until, async || client.message_send(args.clone()).await).await?;
                 let key = format!("short-{n}");
-                client
-                    .context_set(ContextSetArgs {
-                        key: Id::new(key.clone()).unwrap(),
-                        value: Text::new("v").unwrap(),
-                        ttl_ms: Some(SHORT_TTL_MS),
-                    })
-                    .await?;
+                let args = ContextSetArgs {
+                    key: Id::new(key.clone()).unwrap(),
+                    value: Text::new("v").unwrap(),
+                    ttl_ms: Some(SHORT_TTL_MS),
+                };
+                retry_request(until, async || client.context_set(args.clone()).await).await?;
                 {
                     let mut created = shared.created.lock().unwrap();
                     created.tasks.insert(task.id);
@@ -694,14 +764,18 @@ async fn renew_live(
     use orch_proto::ops::args::ContextSetArgs;
     let renewal = shared.live.attempted.load(Ordering::SeqCst) + 1;
     shared.live.attempted.store(renewal, Ordering::SeqCst);
-    let sent = Instant::now();
-    client
-        .context_set(ContextSetArgs {
-            key: Id::new("live").unwrap(),
-            value: Text::new(format!("live-{renewal}")).unwrap(),
-            ttl_ms: Some(LIVE_TTL_MS),
-        })
-        .await?;
+    let args = ContextSetArgs {
+        key: Id::new("live").unwrap(),
+        value: Text::new(format!("live-{renewal}")).unwrap(),
+        ttl_ms: Some(LIVE_TTL_MS),
+    };
+    // `sent` is the attempt the daemon admitted.
+    let mut sent = Instant::now();
+    retry_request(shared.retry_until, async || {
+        sent = Instant::now();
+        client.context_set(args.clone()).await
+    })
+    .await?;
     shared.live_acked(renewal, sent);
     Ok(())
 }
@@ -718,17 +792,21 @@ fn spawn_client_renewer(sandbox: &Sandbox, shared: Arc<Shared>) -> JoinHandle<()
                 // Renewed before AND after the other work (see the MCP
                 // renewer).
                 renew_live(client, shared).await?;
-                let task = client
-                    .task_create(new_task(&format!("m2-{n}"), None))
-                    .await?;
+                let args = new_task(&format!("m2-{n}"), None);
+                let task = retry_request(shared.retry_until, async || {
+                    client.task_create(args.clone()).await
+                })
+                .await?;
                 let key = format!("keep-m2-{n}");
-                client
-                    .context_set(ContextSetArgs {
-                        key: Id::new(key.clone()).unwrap(),
-                        value: Text::new("kept").unwrap(),
-                        ttl_ms: None,
-                    })
-                    .await?;
+                let args = ContextSetArgs {
+                    key: Id::new(key.clone()).unwrap(),
+                    value: Text::new("kept").unwrap(),
+                    ttl_ms: None,
+                };
+                retry_request(shared.retry_until, async || {
+                    client.context_set(args.clone()).await
+                })
+                .await?;
                 renew_live(client, shared).await?;
                 {
                     let mut created = shared.created.lock().unwrap();
@@ -801,9 +879,12 @@ fn spawn_observer(
                     shared.labels.acked.load(Ordering::SeqCst),
                     shared.priority.acked.load(Ordering::SeqCst),
                 );
-                let task = match client
-                    .task_get(orch_proto::ops::args::TaskGetArgs { id: id.clone() })
-                    .await
+                let task = match retry_request(shared.retry_until, async || {
+                    client
+                        .task_get(orch_proto::ops::args::TaskGetArgs { id: id.clone() })
+                        .await
+                })
+                .await
                 {
                     Ok(task) => task,
                     Err(err) => {
@@ -909,11 +990,14 @@ fn spawn_live_observer(sandbox: &Sandbox, shared: Arc<Shared>) -> JoinHandle<(u6
             };
             while !shared.stopped() {
                 let renewal = *shared.live_times.lock().unwrap();
-                let read = client
-                    .context_get(orch_proto::ops::args::ContextGetArgs {
-                        key: orch_proto::bounded::Id::new("live").unwrap(),
-                    })
-                    .await;
+                let read = retry_request(shared.retry_until, async || {
+                    client
+                        .context_get(orch_proto::ops::args::ContextGetArgs {
+                            key: orch_proto::bounded::Id::new("live").unwrap(),
+                        })
+                        .await
+                })
+                .await;
                 let read_done = Instant::now();
                 let entry = match read {
                     Ok(entry) => entry,
@@ -1322,12 +1406,18 @@ impl FinalRenewal {
             Err(err) => return shared.fail(format!("final renewal connect: {err:?}")),
         };
         shared.live.attempted.store(n, Ordering::SeqCst);
-        let sent = Instant::now();
-        let result = self.runtime.block_on(client.context_set(ContextSetArgs {
+        let args = ContextSetArgs {
             key: Id::new("live").unwrap(),
             value: Text::new(format!("live-{n}")).unwrap(),
             ttl_ms: Some(LIVE_TTL_MS),
-        }));
+        };
+        let mut sent = Instant::now();
+        let result = self
+            .runtime
+            .block_on(retry_request(shared.retry_until, async || {
+                sent = Instant::now();
+                client.context_set(args.clone()).await
+            }));
         match result {
             Ok(_) => shared.live_acked(n, sent),
             Err(err) => shared.fail(format!("final renewal #{n}: {err:?}")),
@@ -1371,6 +1461,7 @@ fn stress_shared() -> Arc<Shared> {
         creator_stage: Mutex::new(("not started".into(), Instant::now())),
         tui_stage: Mutex::new(("not started".into(), Instant::now())),
         live_times: Mutex::new(None),
+        retry_until: Instant::now() + LEGS_READY + stress_duration() + EXTENSION_CAP,
         failures: Mutex::default(),
         created: Mutex::default(),
     })
@@ -1933,6 +2024,107 @@ fn exact_priority_oracle_stays_informative_when_many_writes_pile_up_between_read
 fn exact_priority_oracle_rejects_acknowledgements_that_are_not_in_commit_order() {
     assert_eq!(exact_priority_violations(&[(1, 40), (2, 40)], &[]).len(), 1);
     assert_eq!(exact_priority_violations(&[(1, 40), (3, 50)], &[]).len(), 1);
+}
+
+// ── the refusal retry's own contract (pure, no daemon) ─────────────────────
+
+fn remote_error(
+    code: orch_proto::error::ErrorCode,
+    execution: orch_proto::error::Execution,
+) -> orch_client::ClientError {
+    orch_client::ClientError::Remote(orch_proto::error::ErrorBody::new(
+        code, "refused", execution,
+    ))
+}
+
+fn refusal() -> orch_client::ClientError {
+    remote_error(
+        orch_proto::error::ErrorCode::Overloaded,
+        orch_proto::error::Execution::NotExecuted,
+    )
+}
+
+/// What `retry_request` returns, and how often it asked, when attempt `n`
+/// returns `outcome(n)`.
+fn retried(
+    window: Duration,
+    mut outcome: impl FnMut(u32) -> Result<(), orch_client::ClientError>,
+) -> (u32, Result<(), orch_client::ClientError>) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut attempts = 0;
+    let last = runtime.block_on(retry_request(Instant::now() + window, async || {
+        attempts += 1;
+        outcome(attempts)
+    }));
+    (attempts, last)
+}
+
+#[test]
+fn a_refused_operation_is_sent_again_until_it_is_admitted() {
+    let (attempts, outcome) = retried(Duration::from_secs(10), |n| {
+        if n < 3 { Err(refusal()) } else { Ok(()) }
+    });
+    assert!(outcome.is_ok(), "{outcome:?}");
+    assert_eq!(attempts, 3);
+}
+
+#[test]
+fn a_refusal_that_outlasts_the_deadline_is_returned() {
+    let window = Duration::from_millis(400);
+    let started = Instant::now();
+    let (attempts, outcome) = retried(window, |_| Err(refusal()));
+    assert!(client_refused(&outcome), "{outcome:?}");
+    // It waited for the deadline, give or take the last pause, and backed
+    // off instead of spinning.
+    assert!(started.elapsed() >= window - LONGEST_PAUSE);
+    assert!((3..=16).contains(&attempts), "{attempts} attempts");
+
+    let (attempts, _) = retried(Duration::ZERO, |_| Err(refusal()));
+    assert_eq!(attempts, 1, "no attempt follows the deadline");
+}
+
+#[test]
+fn a_pause_that_ends_after_the_deadline_sends_nothing_more() {
+    let window = Duration::from_secs(1);
+    let (attempts, outcome) = retried(window, |n| {
+        if n > 1 {
+            return Ok(());
+        }
+        // Runs as soon as the pause yields and holds the runtime's only
+        // thread past the deadline, so the pause ends late.
+        tokio::spawn(async move { std::thread::sleep(window) });
+        Err(refusal())
+    });
+    assert_eq!(attempts, 1, "sent again after the deadline");
+    assert!(client_refused(&outcome), "{outcome:?}");
+}
+
+#[test]
+fn only_an_unexecuted_overload_is_sent_again() {
+    use orch_proto::error::{ErrorCode, Execution};
+    let others: [fn() -> orch_client::ClientError; 5] = [
+        // The outcome of these is not known to be "nothing ran".
+        || remote_error(ErrorCode::Overloaded, Execution::Unknown),
+        || remote_error(ErrorCode::Overloaded, Execution::Completed),
+        // Nothing ran, but it is not an overload.
+        || remote_error(ErrorCode::ShuttingDown, Execution::NotExecuted),
+        || remote_error(ErrorCode::Conflict, Execution::NotExecuted),
+        // A lost reply.
+        || {
+            orch_client::ClientError::Connection(orch_client::NoDaemon::no_daemon(
+                "/p",
+                orch_proto::error::NoDaemonDetail::RequestOutcomeUnknown,
+            ))
+        },
+    ];
+    for error in others {
+        let (attempts, outcome) = retried(Duration::from_secs(10), |_| Err(error()));
+        assert!(outcome.is_err());
+        assert_eq!(attempts, 1, "{}", error().render(false));
+    }
 }
 
 // A subprocess gives the regression a watchdog: the old Drop hangs forever,
