@@ -1,5 +1,7 @@
 //! Active-reader retirement from an actual passive-checkpoint observation (R127).
 use super::*;
+use crate::sqlite::writer::wal::WalLog;
+use orch_core::store::wal::WalFrames;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -50,13 +52,33 @@ impl ActiveReads {
         }
     }
 
+    pub(in crate::sqlite) fn oldest(&self) -> Option<Duration> {
+        let now = Instant::now();
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|read| {
+                now.saturating_duration_since(
+                    *read
+                        .started
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                )
+            })
+            .max()
+    }
+
+    /// Also answers the counts before the call when `wal` can tell that they are of the
+    /// same generation of the log as the result (R137).
     pub(in crate::sqlite) fn checkpoint_with_memory(
         &self,
         data: &DataDir,
         sync: Synchronous,
         state: &FailureState,
         memory: &crate::sqlite::SqliteMemory,
-    ) -> Result<CheckpointObservation> {
+        wal: Option<&WalLog>,
+    ) -> Result<(CheckpointObservation, Option<WalFrames>)> {
         state.ensure_available()?;
         let result = (|| {
             // A checkpoint never runs on the writer or a connection held by a read.
@@ -67,15 +89,20 @@ impl ActiveReads {
                 memory,
             )?;
             let page_size: i64 = conn.pragma_query_value(None, "page_size", |r| r.get(0))?;
+            let call = wal.map(WalLog::begin_call);
             let (log, copied) =
                 conn.wal_checkpoint_v2(Some("main"), rusqlite::wal::CheckpointMode::PASSIVE)?;
+            let before = match (call, u64::try_from(log), u64::try_from(copied)) {
+                (Some(call), Ok(log), Ok(copied)) => call.finish(log, copied),
+                _ => None,
+            };
             // SQLite returns -1 for a non-WAL database. No backlog is inferred from it.
             let backlog = if log >= 0 && copied >= 0 {
                 (log.saturating_sub(copied) as u64).saturating_mul(page_size.max(0) as u64)
             } else {
                 0
             };
-            Ok(self.apply(log, copied, backlog, Instant::now()))
+            Ok((self.apply(log, copied, backlog, Instant::now()), before))
         })();
         if let Err(error) = &result {
             memory.observe(error);

@@ -135,8 +135,10 @@ impl<'a> ReadPool<'a> {
     /// Run a passive checkpoint and retire only readers over both R127 limits.
     /// T15 owns scheduling and repeat/backlog reporting; this call starts no job.
     pub fn checkpoint(&self) -> Result<CheckpointObservation> {
+        // A pool on its own has no writer whose commits it could count.
         self.active
-            .checkpoint_with_memory(self.data, self.sync, &self.state, &self.memory)
+            .checkpoint_with_memory(self.data, self.sync, &self.state, &self.memory, None)
+            .map(|(observation, _)| observation)
     }
 
     pub(in crate::sqlite) fn read_tracked<T>(

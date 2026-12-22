@@ -26,6 +26,7 @@ pub mod outbound;
 pub mod page;
 pub mod request_keys;
 pub mod retries;
+pub mod wal;
 
 pub use entity::{ConfigEntry, Entity, EntityKind, Record, Revision, TemplateEntry};
 pub use page::{Cursor, Filter, Page, PageRequest, Sort};

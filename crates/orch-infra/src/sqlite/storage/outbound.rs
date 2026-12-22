@@ -5,7 +5,7 @@ use orch_domain::{Message, MessageStatus};
 use rusqlite::OptionalExtension;
 use sha2::{Digest, Sha256};
 
-fn owner(caller: &Caller) -> store::Result<()> {
+pub(super) fn owner(caller: &Caller) -> store::Result<()> {
     if matches!(caller.principal, store::Principal::Owner { .. }) {
         Ok(())
     } else {

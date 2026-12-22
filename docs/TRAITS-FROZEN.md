@@ -819,6 +819,47 @@ pub fn verify_retry_object_stream<B: BlobStore + ?Sized>(
 - **No other item changes.** No port trait, method, error variant, constant or admission rule is added or changed. The
   memory fake and the file reference are untouched.
 
+#### Added for R126, R127 and R137: the write-ahead-log port (T15 prerequisite)
+
+**Approval: owner, 2026-12-22, E448.** The owner approved this port, this entry and the SQLite implementation as
+inactive code, under ADR 0017 decisions 3 and 23. The approval does not cover running the maintenance job, a timer,
+production registration, activation or the migration that would store the job's due time. A further method on this or
+another frozen trait needs a new owner decision.
+
+A separate port, so that the maintenance job can hold it without naming a backend. It is not a supertrait of `Storage`
+and changes no existing item. It reports facts; scheduling, the names of a call's outcome, the timer and the reports are
+the job's.
+
+```rust
+// orch_core::store::wal
+pub struct WalFrames { pub log: u64, pub copied: u64 }
+pub struct WalBacklog { pub bytes: Option<u64>, pub oldest_read: Option<Duration> }
+pub struct CheckpointFacts {
+    pub before: Option<WalFrames>, pub after: WalFrames,
+    pub oldest_read: Option<Duration>, pub interrupted_reads: usize,
+}
+pub enum CheckpointCall { Succeeded(CheckpointFacts), Busy, Failed }
+
+pub trait WalStore: Send + Sync {        // #[async_trait]; both default to Unrepresentable
+    fn wal_backlog(&self, caller: Caller) -> Result<WalBacklog>;
+    async fn checkpoint_wal(&self, caller: Caller) -> Result<CheckpointCall>;
+}
+```
+
+- **Callers.** Only an `Owner` principal is served; any other is refused with `Unrepresentable`. The log belongs to the
+  whole database, so the caller's project selects nothing.
+- **Backlog.** Frames not yet copied, times the page size, from the writer's commit callback and each checkpoint's result.
+  No checkpoint is run to learn it and no file is read. Where the log's generation cannot be told it is the larger count.
+  `None` means that nothing has reported since open. It still answers after storage has failed, and not after close.
+- **One call.** A passive checkpoint on its own connection, followed by the R127 interruption. `Err` means that no call was
+  made. `Busy` is `SQLITE_BUSY` or `SQLITE_LOCKED`; `Failed` is any other failed result, and a fatal one latches the
+  shared failure state as before (R140).
+- **Credit.** `before` is present only when it is of the same generation as `after`. When it is `None` the frames copied
+  by the call are unknown and none may be credited; so it is for the first call after open.
+
+Implemented by `orch_infra::sqlite::SqliteStorage`. The file reference and the memory fake do not implement it. No
+production caller exists.
+
 ## 3. `orch_core::adapter`
 
 [Amendment 6](#amendment-6--usage-from-silent-codex-records-t28) proposes a provided method for T28.
