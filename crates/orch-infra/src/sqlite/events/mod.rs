@@ -550,6 +550,7 @@ mod tests;
 
 mod adapter;
 pub(in crate::sqlite) mod producer;
+pub(in crate::sqlite) mod retention;
 
 pub(super) use adapter::execution;
 pub use producer::{
