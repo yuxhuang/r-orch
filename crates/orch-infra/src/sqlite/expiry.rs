@@ -15,18 +15,6 @@ SELECT lineage, due_at, submission, step, pass_due, task_id, run_id,
   FROM maintenance_jobs
  WHERE project_id = ?1 AND job = 'leases.expire'";
 
-const WRITE: &str = "
-INSERT INTO maintenance_jobs (
-    project_id, job, lineage, due_at, submission, step, pass_due,
-    task_id, run_id, agent_id, epoch, effect, finding, at
-)
-VALUES (?1, 'leases.expire', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
-ON CONFLICT (project_id, job) DO UPDATE SET
-    lineage = excluded.lineage, due_at = excluded.due_at,
-    submission = excluded.submission, step = excluded.step, pass_due = excluded.pass_due,
-    task_id = excluded.task_id, run_id = excluded.run_id, agent_id = excluded.agent_id,
-    epoch = excluded.epoch, effect = excluded.effect, finding = excluded.finding, at = excluded.at";
-
 /// Returns the physical evidence, including foreign-lineage history for settlement.
 pub(super) fn read_job(tx: &Transaction<'_>, project: &str) -> Result<Option<ExpiryJob>> {
     Ok(tx.query_row(READ, [project], decode).optional()?)
@@ -91,8 +79,18 @@ pub(super) fn record_step(
         }
     };
 
+    // Inline: the adapter source audit exempts only a literal first argument.
     tx.execute(
-        WRITE,
+        "INSERT INTO maintenance_jobs (
+             project_id, job, lineage, due_at, submission, step, pass_due,
+             task_id, run_id, agent_id, epoch, effect, finding, at
+         )
+         VALUES (?1, 'leases.expire', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+         ON CONFLICT (project_id, job) DO UPDATE SET
+             lineage = excluded.lineage, due_at = excluded.due_at,
+             submission = excluded.submission, step = excluded.step, pass_due = excluded.pass_due,
+             task_id = excluded.task_id, run_id = excluded.run_id, agent_id = excluded.agent_id,
+             epoch = excluded.epoch, effect = excluded.effect, finding = excluded.finding, at = excluded.at",
         params![
             project,
             lineage,

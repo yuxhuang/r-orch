@@ -52,17 +52,22 @@ fn empty_strict_fixture_requires_a_non_null_positive_row_epoch() {
         .unwrap();
     assert_eq!((strict, rows), (1, 0));
 
-    let insert = "INSERT INTO maintenance_jobs (
+    let insert = |epoch: Option<i64>| {
+        conn.execute(
+            "INSERT INTO maintenance_jobs (
         project_id, job, lineage, submission, step, task_id, run_id, agent_id, epoch, effect, at
-    ) VALUES (?1, 'leases.expire', ?2, 1, 'row', 'task', 'run', 'agent', ?3, 'cancel_unowned', 0)";
+    ) VALUES (?1, 'leases.expire', ?2, 1, 'row', 'task', 'run', 'agent', ?3, 'cancel_unowned', 0)",
+            params![PROJECT, OLD, epoch],
+        )
+    };
     for invalid_epoch in [None, Some(0), Some(-1_i64)] {
         assert!(matches!(
-            conn.execute(insert, params![PROJECT, OLD, invalid_epoch]),
+            insert(invalid_epoch),
             Err(Error::SqliteFailure(failure, _))
                 if failure.code == ErrorCode::ConstraintViolation
         ));
     }
-    assert_eq!(conn.execute(insert, params![PROJECT, OLD, 1]).unwrap(), 1);
+    assert_eq!(insert(Some(1)).unwrap(), 1);
 }
 
 #[test]
