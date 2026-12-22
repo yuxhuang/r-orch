@@ -16,6 +16,7 @@ pub mod attention;
 pub mod blob;
 pub mod entity;
 pub mod events;
+pub mod expiry;
 #[cfg(feature = "test-support")]
 pub mod fake;
 pub mod finish;
