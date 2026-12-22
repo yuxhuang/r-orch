@@ -1363,6 +1363,145 @@ async fn a_running_scope_blocks_across_pages_until_its_run_drains(storage: &dyn 
     assert_eq!(snapshot.read_leases().await.unwrap(), [lease]);
 }
 
+/// Every task, agent and run as stored, with its position and revision.
+async fn stored_rows(storage: &dyn Storage) -> Vec<Record> {
+    let snapshot = storage.read(caller()).await.unwrap();
+    let tasks = Filter::Tasks {
+        status: None,
+        goal: None,
+    };
+    let runs = Filter::Runs {
+        task: None,
+        agent: None,
+    };
+    let mut rows = Vec::new();
+    for filter in [tasks, Filter::Agents, runs] {
+        let page = ReadSnapshot::list(snapshot.as_ref(), &filter, &PageRequest::default())
+            .await
+            .unwrap();
+        assert!(page.next_cursor.is_none(), "one page holds {filter:?}");
+        rows.extend(page.items);
+    }
+    rows
+}
+
+async fn set_scope(storage: &dyn Storage, id: &'static str, scope: &'static str) {
+    storage
+        .transaction(caller(), Lane::Entities, move |unit| {
+            let row = unit.get(EntityKind::Task, id)?.expect("task to update");
+            let Entity::Task(mut task) = row.entity else {
+                panic!("expected task {id}");
+            };
+            task.scope = Some(vec![scope.into()]);
+            unit.update(Entity::Task(task), row.revision)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+/// Nothing holds a task at the start, so only a pair decided earlier in the same
+/// tick can keep the overlapping task back. That task is stored on the first page
+/// of tasks and the winner on the last.
+async fn a_scope_taken_in_a_tick_blocks_a_later_task_before_any_claim(storage: &dyn Storage) {
+    let scoped = |id: &str, priority, scope: &str| Task {
+        priority,
+        scope: Some(vec![scope.into()]),
+        ..task(id, Todo)
+    };
+    seed(
+        storage,
+        vec![
+            scoped("tsk_overlap", 3, "synthetic/src/api/**"),
+            scoped("tsk_later", 4, "synthetic/tests/**"),
+            scoped("tsk_aside", 2, "synthetic/docs/**"),
+            scoped("tsk_winner", 1, "synthetic/src/**"),
+        ],
+        ["agt_1", "agt_2", "agt_3", "agt_4"].map(agent).into(),
+    )
+    .await;
+    let seeded = stored_rows(storage).await;
+
+    // One row a page. `tsk_aside` is also taken before the overlapping task and
+    // its id sorts below the winner's, so the blocker is not merely the lowest
+    // id taken. An agent and a slot stay free.
+    let (first, view, reads, _) = tapped_tick(storage, 1, 0, 4).await;
+    assert_eq!(reads, [4 + 4, 1, 0, 1], "four task and four agent pages");
+    assert!(view.leases.is_empty(), "{:?}", view.leases);
+    assert_eq!(
+        view.tasks
+            .iter()
+            .map(|t| t.task.id.as_str())
+            .collect::<Vec<_>>(),
+        ["tsk_overlap", "tsk_later", "tsk_aside", "tsk_winner"]
+    );
+    assert_eq!(
+        pairs(&first),
+        [
+            ("tsk_winner", "agt_1"),
+            ("tsk_aside", "agt_2"),
+            ("tsk_later", "agt_3")
+        ]
+    );
+    assert_eq!(
+        first.held,
+        [Held {
+            task_id: "tsk_overlap".into(),
+            reason: HoldReason::ScopeOverlap {
+                blocker: "tsk_winner".into()
+            }
+        }]
+    );
+
+    // The decision claims and rotates nothing, so the next tick repeats it.
+    assert_eq!(stored_rows(storage).await, seeded);
+    let snapshot = storage.read(caller()).await.unwrap();
+    assert!(snapshot.read_leases().await.unwrap().is_empty());
+    drop(snapshot);
+    let (repeated, _, _, _) = tapped_tick(storage, 1, 0, 4).await;
+    assert_eq!(repeated, first);
+
+    // Control: only the scope of the held task differs.
+    set_scope(storage, "tsk_overlap", "synthetic/tools/**").await;
+    let (control, _, _, _) = tapped_tick(storage, 1, 0, 4).await;
+    assert_eq!(
+        pairs(&control),
+        [
+            ("tsk_winner", "agt_1"),
+            ("tsk_aside", "agt_2"),
+            ("tsk_overlap", "agt_3"),
+            ("tsk_later", "agt_4")
+        ]
+    );
+    assert!(control.held.is_empty(), "{control:?}");
+    set_scope(storage, "tsk_overlap", "synthetic/src/api/**").await;
+
+    // Contrast: the first pair stored as a running holder. The same task waits
+    // for the same blocker, now for its lease, and the holder is no candidate.
+    put_runs(
+        storage,
+        vec![run("run_winner", "tsk_winner", "agt_1", RunStatus::Running)],
+    )
+    .await;
+    claim(storage, "tsk_winner", "agt_1", "run_winner").await;
+    let (leased, view, reads, _) = tapped_tick(storage, 1, 0, 4).await;
+    assert_eq!(reads, [4 + 4, 1, 1, 1]);
+    assert_eq!(
+        view.leases,
+        [lease_view(
+            "tsk_winner",
+            "agt_1",
+            LeasePhase::Running,
+            false
+        )]
+    );
+    assert_eq!(leased.held, first.held);
+    assert_eq!(
+        pairs(&leased),
+        [("tsk_aside", "agt_2"), ("tsk_later", "agt_3")]
+    );
+}
+
 async fn a_named_assignee_waits_for_its_leased_agent_across_pages_until_its_run_drains(
     storage: &dyn Storage,
 ) {
@@ -3002,6 +3141,7 @@ on_both_stores!(
     a_timed_out_run_drains_while_its_task_stays_held,
     a_cancelled_run_drains_while_its_task_stays_held,
     a_running_scope_blocks_across_pages_until_its_run_drains,
+    a_scope_taken_in_a_tick_blocks_a_later_task_before_any_claim,
     a_named_assignee_waits_for_its_leased_agent_across_pages_until_its_run_drains,
     a_dependent_waits_for_every_prerequisite_across_pages_whatever_their_order,
     a_task_needing_several_capabilities_waits_for_one_agent_holding_all_of_them,
