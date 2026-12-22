@@ -274,20 +274,24 @@ async fn recovery_matches_1_0_for_dead_alive_and_preparing_runs() {
 
 #[tokio::test]
 async fn an_unfinished_run_without_a_lease_is_ended_without_a_signal() {
-    let root = tempfile::tempdir().unwrap();
-    let holder = real::data(&root.path().join("sqlite"));
-    let (storage, _) = real::sqlite(&holder);
-    let authority = Authority::begin(storage.clone(), caller()).await.unwrap();
-    seed(storage.as_ref(), Vector::Unleased).await;
-    let before = readback(storage.as_ref()).await;
-    let process = Vector::Unleased.process();
-    startup(&authority, &process, &caller(), &FixedClock::at(100))
-        .settle()
-        .await
-        .unwrap();
-    assert_settled(&readback(storage.as_ref()).await, &before, false, 100);
-    assert_eq!(process.probes.load(Ordering::SeqCst), 0);
-    storage.close().await.unwrap();
+    for sqlite in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let holder = real::data(&root.path().join("recovery-data"));
+        let (authority, store) = open_recovery_store(&holder, sqlite).await;
+        let storage = authority.storage(&caller()).unwrap();
+        seed(storage.as_ref(), Vector::Unleased).await;
+        let before = readback(storage.as_ref()).await;
+        let process = Vector::Unleased.process();
+        startup(&authority, &process, &caller(), &FixedClock::at(100))
+            .settle()
+            .await
+            .unwrap();
+        assert_settled(&readback(storage.as_ref()).await, &before, false, 100);
+        assert_eq!(process.probes.load(Ordering::SeqCst), 0);
+        if let Some(store) = store {
+            store.close().await.unwrap();
+        }
+    }
 }
 
 async fn runtime(
@@ -918,8 +922,16 @@ async fn record_local_start(storage: &dyn Storage, start: &'static str) {
         .unwrap();
 }
 
+fn file_restart_document(holder: &DataDir) -> std::path::PathBuf {
+    holder
+        .database_path()
+        .with_file_name("file-native")
+        .join("p-70726f6a") // Encoded fixture project "proj".
+        .join("state.json")
+}
+
 // Both reserve paths verify a real kernel process. Seed the historical binding
-// while the synthetic store is closed so recovery gets a real durable row
+// while the synthetic store has no active writer so recovery gets a durable row
 // without involving any process other than the scripted observer.
 fn seed_offline_binding(holder: &DataDir, sqlite: bool, binding: &RestartBinding) {
     let lease = &binding.lease;
@@ -929,9 +941,10 @@ fn seed_offline_binding(holder: &DataDir, sqlite: bool, binding: &RestartBinding
             .execute(
                 "INSERT INTO restart_bindings
                     (project_id, task_id, agent_id, run_id, lineage, epoch, expires_at, session, evidence)
-                 SELECT project_id, task_id, agent_id, run_id, lineage, epoch, expires_at, ?1, ?2
-                 FROM leases WHERE project_id = ?3 AND task_id = ?4",
+                 SELECT project_id, task_id, agent_id, run_id, lineage, epoch, ?1, ?2, ?3
+                 FROM leases WHERE project_id = ?4 AND task_id = ?5",
                 (
+                    lease.expires_at,
                     binding.session,
                     serde_json::to_string(&binding.evidence).unwrap(),
                     caller().project,
@@ -941,11 +954,7 @@ fn seed_offline_binding(holder: &DataDir, sqlite: bool, binding: &RestartBinding
             .unwrap();
         assert_eq!(inserted, 1);
     } else {
-        let path = holder
-            .database_path()
-            .with_file_name("file-native")
-            .join("p-70726f6a") // Encoded fixture project "proj".
-            .join("state.json");
+        let path = file_restart_document(holder);
         let mut document: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         let bindings = document["restart"]["bindings"].as_object_mut().unwrap();
@@ -1092,5 +1101,144 @@ async fn sqlite_startup_retains_live_local_start_after_observation_error_until_d
         eprintln!("reopen before retry: {reopen}");
         let root = tempfile::tempdir().unwrap();
         assert_live_start_recovers_from_observation_error(root.path(), true, reopen).await;
+    }
+}
+
+#[tokio::test]
+async fn ineligible_restart_bindings_refuse_before_observing() {
+    const START: &str = "linux:synthetic-boot:1";
+    for sqlite in [false, true] {
+        for reason in ["stale lease", "same session", "peer binding"] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("recovery-data");
+            let holder = real::data(&path);
+            let (previous, store) = open_recovery_store(&holder, sqlite).await;
+            let storage = previous.storage(&caller()).unwrap();
+            record_local_start(storage.as_ref(), START).await;
+            let before = readback(storage.as_ref()).await;
+            let prior = previous.session.clone();
+
+            // Persist the next session first so the same-session arm uses an
+            // existing session row on both backends.
+            if let Some(store) = store {
+                store.close().await.unwrap();
+            }
+            drop((previous, storage, holder));
+            let holder = real::data(&path);
+            let (authority, store) = open_recovery_store(&holder, sqlite).await;
+            let storage = authority.storage(&caller()).unwrap();
+            assert_eq!(authority.session.previous, Some(prior.sequence));
+            let mut binding = RestartBinding {
+                lease: before.lease.clone().unwrap(),
+                session: prior.sequence,
+                evidence: ExecutionIdentity::Local {
+                    boot_id: "synthetic-boot".into(),
+                    pid: PID,
+                    start_ticks: 1,
+                },
+            };
+            match reason {
+                "stale lease" => binding.lease.expires_at += 1,
+                "same session" => binding.session = authority.session.sequence,
+                "peer binding" => {
+                    binding.evidence = ExecutionIdentity::Peer {
+                        alias: "synthetic-peer".into(),
+                        execution_key: "synthetic-execution".into(),
+                        session: "synthetic-session".into(),
+                    };
+                }
+                _ => unreachable!(),
+            }
+
+            // No storage operation is active while the fixture seeds this
+            // row. Another session would turn the same-session arm into a
+            // valid earlier-generation binding.
+            let (holder, binding) = tokio::task::spawn_blocking(move || {
+                seed_offline_binding(&holder, sqlite, &binding);
+                (holder, binding)
+            })
+            .await
+            .unwrap();
+            let process = Processes::new(Some(START));
+            let caller = caller();
+            let clock = FixedClock::at(100);
+            let recovery = startup(&authority, &process, &caller, &clock);
+
+            if !sqlite && reason == "peer binding" {
+                // The file reference refuses peer bindings while decoding the
+                // fixture, before recovery can read a candidate.
+                let path = file_restart_document(&holder);
+                let persisted = std::fs::read(&path).unwrap();
+                let error = recovery.settle().await.unwrap_err();
+                assert!(
+                    matches!(&error, Error::Store(StoreError::Backend(cause))
+                        if cause.to_string().contains("is not local evidence")),
+                    "{error:?}"
+                );
+                assert_eq!(std::fs::read(path).unwrap(), persisted);
+                assert_eq!(process.probes.load(Ordering::SeqCst), 0, "{reason}");
+                continue;
+            }
+
+            assert_eq!(read_binding(storage.as_ref()).await, Some(binding.clone()));
+            assert!(
+                matches!(
+                    recovery.settle().await,
+                    Err(Error::Store(StoreError::StaleEpoch))
+                ),
+                "sqlite={sqlite}: {reason}"
+            );
+            assert_eq!(process.probes.load(Ordering::SeqCst), 0, "{reason}");
+            assert_eq!(readback(storage.as_ref()).await, before, "{reason}");
+            assert_eq!(read_binding(storage.as_ref()).await, Some(binding));
+            if let Some(store) = store {
+                store.close().await.unwrap();
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn startup_preserves_a_closed_unleased_run_with_a_leftover_start_intent() {
+    for sqlite in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let holder = real::data(&root.path().join("recovery-data"));
+        let (authority, store) = open_recovery_store(&holder, sqlite).await;
+        let storage = authority.storage(&caller()).unwrap();
+        seed(storage.as_ref(), Vector::Unleased).await;
+        // Model the closed persisted run at the recovery boundary, with
+        // historical process fields and an independently seeded stale intent.
+        storage
+            .transaction(caller(), Lane::Entities, |unit| {
+                let row = unit.get(EntityKind::Run, "r1")?.unwrap();
+                let Entity::Run(mut run) = row.entity else {
+                    unreachable!();
+                };
+                run.status = RunStatus::Cancelled;
+                run.finished_at = Some(iso_from_epoch_ms(50));
+                unit.update(Entity::Run(run), row.revision)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let before = readback(storage.as_ref()).await;
+        let process = Processes::new(Some(IDENTITY));
+        let caller = caller();
+        let clock = FixedClock::at(100);
+        let recovery = startup(&authority, &process, &caller, &clock);
+        recovery.settle().await.unwrap();
+        let after = readback(storage.as_ref()).await;
+        assert_eq!(after.records, before.records);
+        assert!(after.lease.is_none());
+        assert!(after.pending.is_empty());
+        assert_eq!(after.intent.done_at, Some(100));
+        assert_eq!(after.intent.payload, before.intent.payload);
+        clock.set_ms(200);
+        recovery.settle().await.unwrap();
+        assert_eq!(readback(storage.as_ref()).await, after);
+        assert_eq!(process.probes.load(Ordering::SeqCst), 0);
+        if let Some(store) = store {
+            store.close().await.unwrap();
+        }
     }
 }
