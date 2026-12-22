@@ -8,7 +8,11 @@ use crate::orchestrator::{
 };
 use orch_core::{
     process::{NoopSpawnAdmission, SpawnAdmission},
-    store::{Principal, Storage, retries::Retry},
+    store::{
+        Principal, Storage,
+        leases::{ClaimOutcome, LEASE_MS, Lease, NewLease},
+        retries::Retry,
+    },
     test_support::clock::FixedClock,
 };
 use tokio_util::sync::CancellationToken;
@@ -245,6 +249,109 @@ async fn fresh_cancel_refuses_the_lease_after_claim_commits() {
             panic!("expected a claim");
         };
         assert_claim_preserved(&f, *prepared).await;
+    }
+}
+
+async fn assert_refusal_preserves_custody(f: &Fixture, leases: &[Lease]) {
+    let before = f.view().await;
+    let task = before.get(EntityKind::Task, TASK).await.unwrap().unwrap();
+    let retry = before
+        .read_retry(TASK)
+        .await
+        .unwrap()
+        .expect("seeded retry");
+    assert_eq!(before.read_leases().await.unwrap(), leases);
+    drop(before);
+
+    let request = Request {
+        revision: task.revision,
+        ..request()
+    };
+    assert_eq!(
+        f.cancel.apply(request.clone()).await.unwrap(),
+        Outcome::ActiveExecution
+    );
+
+    let after = f.view().await;
+    assert_eq!(after.get(EntityKind::Task, TASK).await.unwrap(), Some(task));
+    assert_eq!(after.read_retry(TASK).await.unwrap(), Some(retry));
+    assert_eq!(after.read_leases().await.unwrap(), leases);
+    assert!(after.get(EntityKind::Run, RUN).await.unwrap().is_none());
+    assert!(after.read_pending_intents(0, 10).await.unwrap().is_empty());
+    drop(after);
+
+    let scope = RequestScope::of(&caller(), &request.key).unwrap();
+    let body = serde_json::to_vec(&(&request.task, request.revision)).unwrap();
+    let hash = request_hash(&body);
+    assert_eq!(
+        f.storage
+            .transaction(caller(), Lane::Entities, move |unit| {
+                unit.check_request_key(&scope, OP, &hash, NOW)
+            })
+            .await
+            .unwrap(),
+        KeyCheck::New
+    );
+}
+
+async fn seed_residual_lease(f: &Fixture, claimed_at: i64) -> Lease {
+    f.storage
+        .transaction(caller(), Lane::Entities, move |unit| {
+            // Standalone custody leaves the task in its cancellable Retrying state.
+            let ClaimOutcome::Granted(lease) = unit.claim_lease(
+                &NewLease {
+                    task: TASK.into(),
+                    agent: AGENT.into(),
+                    run: RUN.into(),
+                },
+                claimed_at,
+            )?
+            else {
+                panic!("expected an unoccupied synthetic lease");
+            };
+            Ok(lease)
+        })
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn cancel_refuses_active_lease_on_retrying_task() {
+    for sqlite in [true, false] {
+        let f = Fixture::new(sqlite).await;
+        let lease = seed_residual_lease(&f, NOW).await;
+        assert!(lease.expires_at > NOW);
+        assert_refusal_preserves_custody(&f, &[lease]).await;
+    }
+}
+
+#[tokio::test]
+async fn cancel_refuses_expired_lease_on_retrying_task() {
+    for sqlite in [true, false] {
+        let f = Fixture::new(sqlite).await;
+        let lease = seed_residual_lease(&f, NOW - LEASE_MS - 1).await;
+        assert!(lease.expires_at < NOW);
+        assert_refusal_preserves_custody(&f, &[lease]).await;
+    }
+}
+
+#[tokio::test]
+async fn cancel_refuses_in_progress_task_without_a_lease() {
+    for sqlite in [true, false] {
+        let f = Fixture::new(sqlite).await;
+        f.storage
+            .transaction(caller(), Lane::Entities, |unit| {
+                let row = unit.get(EntityKind::Task, TASK)?.unwrap();
+                let Entity::Task(mut task) = row.entity else {
+                    panic!("expected task");
+                };
+                task.status = TaskStatus::InProgress;
+                unit.update(Entity::Task(task), row.revision)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_refusal_preserves_custody(&f, &[]).await;
     }
 }
 
