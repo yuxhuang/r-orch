@@ -683,7 +683,8 @@ points, DL for delivery. Checkout instructions and tracker metadata are not requ
 Changed by the owner on 2026-11-21 (record I of "Owner's answers"): deliverable D is dropped. The goal's
 record now reads "D was dropped by the owner on 2026-11-21. The historical experiment is recorded in
 [issue 98](https://github.com/yuxhuang/r-orch/issues/98)." The line above is kept as first asked; R5 says what
-became of it.
+became of it. The owner's 2026-12-21 decision narrows deliverable I for the two transfer-backed
+definition apply forms listed under [Request keys](#request-keys).
 
 ### G. The gate to leave this phase
 
@@ -702,7 +703,8 @@ became of it.
 Changed by the owner on 2026-11-21 (record I of "Owner's answers"): line 7 is retired. The goal's record now
 opens the gate with "Each active gate (1–6, 8 and 9) needs a named test or a recorded check." and reads, at 7,
 "Retired by the owner on 2026-11-21. The original number is reserved for references to the historical
-experiment." The lines above are kept as first asked; "Gate lines" has the gate as it stands.
+experiment." The lines above are kept as first asked. The owner's 2026-12-21 decision narrows line 8
+for the two forms listed under [Request keys](#request-keys). [Gate lines](#gate-lines) has the gate as it stands.
 
 ### X. Out of scope
 
@@ -821,15 +823,15 @@ holds them.
 | R36 | Finishing a run shall be one transaction: the run's outcome and usage, its result row, the task's next status, its retry row or its `landing_state`, the release of the lease, the agent's totals and position, and the intents to clean up. A finish shall carry the lineage and the epoch of its lease (R132), and the transaction shall check both. A finish with the current lineage and a stale epoch shall change only that run's row (its outcome and usage, which deliverable Q wants for every run); in 1.1 the only caller of a finish is the daemon's own supervisor of that run. A finish with an earlier lineage shall be refused as stale and shall change no row of any table, that run's row included. A run of an earlier lineage that a restore brought back is closed by the daemon's own recovery under the new lineage (R41, R100), which is not a caller's path. | H; the security re-review's condition C1 (S6: the earlier text let an earlier-lineage finish change its run's row while R132 refused it) | must | `transactions::finish_run_is_all_or_nothing`, `::finish_with_a_stale_epoch_changes_only_the_run`, `::finish_with_an_earlier_lineage_changes_no_row` (after a restore and again after a restart of the daemon: every row of every table, the daemon-wide ones included, is read before and after the refused finish and is identical, and no spool file is written for it); both |
 | R37 | Cancelling a task shall be one transaction that also ends its run, releases its lease, removes its retry row and writes the intent to stop its process; the process shall be stopped after the commit and again after a restart if it still runs. | H | must | `transactions::cancel_task_is_all_or_nothing`, `intents::stop_intent_is_repeated_until_the_process_is_gone`; both |
 | R38 | Pausing a goal shall be one transaction with the cancellations it implies, and no claim for a task it cancelled shall commit after it. | H | must | `transactions::pause_goal_is_atomic_with_dispatch` (claims and pause raced 1,000 times); both |
-| R39 | A permanent failure shall be one transaction with its whole cascade. | H | must | `transactions::permanent_failure_and_its_cascade_are_one_transaction`, `::a_cascade_over_1000_rows_is_still_one_transaction`; both |
+| R39 | A permanent failure shall be one transaction with its whole cascade. Recovery of an outstanding refusal follows [Permanent failure recovery](#permanent-failure-recovery). | H | must | `transactions::permanent_failure_and_its_cascade_are_one_transaction`, `::a_cascade_over_1000_rows_is_still_one_transaction`; both |
 | R40 | Leases and the retry table shall replace `state.json`; a retry shall never be dropped for lack of room. (AP10) | H | must | `crates/orch-engine/tests/leases.rs::running_and_claimed_are_leases`, `crates/orch-engine/tests/retries.rs::the_101st_retry_is_kept`; both |
 | R41 | At every start the daemon shall take a new generation and treat every lease of an earlier generation as 1.0's startup recovery treats a running entry (`docs/internal/orchestration.md`, "Startup recovery"): a run whose recorded process is gone is ended and its task handled as 1.0 handles it; a run whose recorded process is alive (the recorded pid, observed with the recorded start identity: R146) keeps its lease until the process exits; a run still `preparing` is ended. A pid that the run records without a start identity (one that is unknown, "The start identity of a process") cannot be observed with it, so it is not alive in this sense: the run is ended as a run whose process is gone, no signal is sent, and no identity is written for it from a later observation of the pid. An unfinished run that holds no lease (an export carries none, R105) shall be ended, and its task handled, as a run whose process is gone, without reading its recorded pid or its start identity. Before it judges a run it shall apply that run's spooled finish (R129), by R36's rule for lineage and epoch. The closure of a run whose finish is permanently refused in a running daemon ("A spooled finish and its errors") and this judgement of one run shall be one function, which writes the run's task and its agent only in a transaction that reads the task stored in progress and the agent whose current task names it, and writes nothing of either otherwise ("A spooled finish and its errors"). For a run that is not owned that is a deliberate narrowing of 1.0, which cancelled a non-terminal task by its running entry and tested no ownership, and it can leave a task in progress that no run and no lease names (item 7 of "What stays open"), for example after a stop while a run was still `preparing` and its agent did not yet name the task (item 10); for a local run that was `preparing`, 1.0 ended the run and no more, apart from a task that a start's sweep cancelled because it had found some other dead entry, so no parity with 1.0 is claimed for the task of such a run. It shall never start a process for an intent of an earlier generation. | H, G9; security review S2 | must | `leases::recovery_matches_1_0_for_dead_alive_and_preparing_runs` (parity with 1.0 for a run that is owned, except the task and agent of a local `preparing` run (the run is ended in both; no parity is claimed for its task or agent), and for no other run: for a run that is not owned this function writes less than 1.0 did, and C13 of "Tests the consumer owes" asserts what it writes and what it preserves), `::an_unfinished_run_without_a_lease_is_ended_without_a_signal`, `::a_spooled_finish_is_applied_before_recovery_judges_the_run`, `intents::a_start_intent_of_an_earlier_generation_is_not_performed`; both |
 | R42 | A lease shall not be taken from a live local run because the machine was suspended: after a resume the daemon shall renew the leases of processes it still supervises before it expires any. (F10; AP12, which the owner answered as recommended) | E | must | `leases::a_clock_jump_does_not_expire_a_supervised_run` (clock seam; the clock is injected, so it proves renewal ordering only); Linux. And a recorded check on Linux: a supervised run in flight through a real suspend and resume of an isolated Linux host that the owner has authorized, noting which clock the product reads (issue 110; D6). That check is pending: nothing has been recorded and no host has been suspended. The check that this row once held on an isolated macOS machine is withdrawn by record K; a physical macOS observation is deferred to the After 2.0 milestone (issue 178) |
-| R43 | The 1.1 maintenance jobs in "Maintenance jobs" shall run from one timer with a due time per job, stored so that a restart neither skips a due job nor runs every job at once. (O5) | H, O5 | must | `crates/orch-engine/tests/maintenance.rs::each_job_runs_when_due`, `::due_times_survive_a_restart`; both |
+| R43 | The 1.1 maintenance jobs in "Maintenance jobs" shall run from one timer with a due time per job, stored so that a restart neither skips a due job nor runs every job at once. (O5). Lease expiry follows the [T15 contract](#lease-expiry-contract). | H, O5 | must | `crates/orch-engine/tests/maintenance.rs::each_job_runs_when_due`, `::due_times_survive_a_restart`; both ; lease expiry qualification pending |
 | R44 | The daemon shall start with dispatch as it was when it last stopped, and off after an import, a restore or a start that applied a migration; `--dispatch on\|off` shall override; the start shall print the state and its reason. (O4) | O4 | must | `crates/orch-daemon/tests/daemon_dispatch.rs::dispatch_resumes_as_it_was`, `::dispatch_is_off_after_import_restore_and_migration`; both |
-| R45 | When a mutate or destructive request whose change is a database transaction carries a key already stored for its scope with the same request hash, the daemon shall make no change and return the first result marked as a replay. | I, G8 | must | `crates/orch-daemon/tests/ops_request_keys.rs::a_repeated_change_runs_once`, `::a_reply_lost_before_delivery_is_replayed`; both |
-| R46 | When a request carries a key already stored for its scope with a different request hash, the daemon shall refuse it with `conflict`, execution `not_executed`. | I, G8 | must | `ops_request_keys::same_key_with_a_different_body_is_refused`; both |
-| R47 | A key shall be stored in the same transaction as its change, kept for one hour and then deleted by the `request_keys.expire` job; a result over 64 KiB shall not be kept, and its replay shall say so. | I, O8 | must | `ops_request_keys::key_and_change_commit_together`, `::a_key_expires_after_an_hour`, `::a_result_over_64_kib_is_not_kept`; both |
+| R45 | When a key-eligible mutate or destructive request whose change is a database transaction carries a key already stored for its scope with the same request hash, the daemon shall make no change and return the first result marked as a replay. | I, G8 | must | `crates/orch-daemon/tests/ops_request_keys.rs::a_repeated_change_runs_once`, `::a_reply_lost_before_delivery_is_replayed`; both |
+| R46 | When a key-eligible request carries a key already stored for its scope with a different request hash, the daemon shall refuse it with `conflict`, execution `not_executed`. | I, G8 | must | `ops_request_keys::same_key_with_a_different_body_is_refused`; both |
+| R47 | On a key-eligible request, a key shall be stored in the same transaction as its change, kept for one hour and then deleted by the `request_keys.expire` job; a result over 64 KiB shall not be kept, and its replay shall say so. | I, O8 | must | `ops_request_keys::key_and_change_commit_together`, `::a_key_expires_after_an_hour`, `::a_result_over_64_kib_is_not_kept`; both |
 | R48 | Every entity returned by the API shall carry its `revision`; a change that names `expected_revision` shall fail with `stale_revision` when it is not the stored one; a change that names none shall apply as in 1.0. | I | must | `crates/orch-daemon/tests/ops_revisions.rs::entities_carry_a_revision`, `::stale_expected_revision_is_refused`, `::a_change_without_one_applies`; both |
 | R49 | Every list operation shall accept `limit`, `cursor`, `sort` and `with_count` with the bounds of R9. CLI list commands shall return all rows in their 1.0 shape and order unless `--limit` or `--cursor` is given: they walk the pages by the immutable sort `id`, so that every row present throughout the walk is returned exactly once, and order the result as 1.0 did. (AP4) | I | must | `crates/orch-daemon/tests/ops_paging.rs::list_operations_page`, `crates/orch-cli/tests/list_paging.rs::default_output_is_unchanged`, `::a_row_changed_during_the_walk_is_returned_once`, `::limit_returns_one_page_and_a_cursor`; both |
 | R50 | `LOCAL_PROTOCOL` shall be 3, and a client and a daemon of different protocol versions shall refuse each other as in 1.0, with the frozen handshake and the stop intent unchanged. | I | must | `crates/orch-proto` test `protocol_is_3`, `crates/orch-daemon/tests/daemon_wire.rs::protocol_2_client_is_refused_by_a_protocol_3_daemon`, `::stop_intent_crosses_the_skew`; both |
@@ -860,10 +862,10 @@ holds them.
 | R75 | `orch db backup` shall write, while the daemon runs, one directory holding a consistent copy of the database, every blob that copy names, the repositories and a manifest with hashes. The directory shall be one that the command creates exclusively below `backups/` of the data directory, mode 0700, with every file created exclusively at 0600 whatever the umask. The command shall take no other destination, shall refuse where a name it needs exists or is a link, shall never change the mode or owner of anything that exists, and shall leave no partial directory when it fails. | O, G3; security review S4 | must | `crates/orch-cli/tests/db_backup_restore.rs::backup_is_consistent_under_concurrent_writes`, `::a_backup_is_private_under_a_permissive_umask`, `::an_existing_name_or_a_link_refuses_the_backup`, `::a_failed_backup_leaves_nothing`; both |
 | R76 | `orch db restore` shall run with the daemon stopped, verify the backup against its manifest before changing anything, keep the replaced state aside, and leave the database, the blobs and the repositories as they were at the backup. The copy that R124 makes before a migration is the one exception: its manifest says that it holds the database alone, and restoring it replaces the database and leaves blobs and repositories as they are. | O, G3 | must | `db_backup_restore::backup_then_restore_round_trips_database_blobs_and_repos`, `::a_damaged_backup_is_refused_before_any_change`; both |
 | R77 | A restore shall start a new generation and a new restore lineage. The lineage is a random 128-bit id made when a database is created, replaced by every restore, kept by every other start, stored in `daemon_config` and held by every lease beside its epoch. No pair of lineage and epoch shall be issued twice, which is gate line 9 as the owner amended it (AP11). An epoch's number alone may repeat under another lineage, and nothing shall compare the epochs of two lineages. A task's next epoch shall come from `task_epochs` alone and never from a clock. | O, G9 as amended; AP11; security review S6 | must | `crates/orch-cli/tests/restore_fencing.rs::no_lineage_and_epoch_pair_is_reused_after_restore`, `::a_restore_onto_an_empty_directory_starts_a_new_lineage`, `::a_clock_set_back_changes_no_epoch_and_no_lineage`, `::lineage_survives_a_normal_restart`; both |
-| R78 | A restore shall list every identity and token that the backup holds enabled, mark those the replaced state had disabled or revoked, and proceed only on a typed confirmation or `--yes`; without a terminal and without `--yes` it shall exit 2. | O, G9 | must | `restore_fencing::restore_lists_reenabled_identities_and_tokens`, `::restore_without_confirmation_changes_nothing`; both |
+| R78 | A restore shall list every identity and token that the backup holds enabled, mark those the replaced state had disabled or revoked, and proceed only on a typed confirmation or `--yes`; without a terminal and without `--yes` it shall exit 2. The restore discloses held finishes and their backup effects under [D-1](#restore-disposition-and-finish-disclosure). | O, G9 | must | `restore_fencing::restore_lists_reenabled_identities_and_tokens`, `::restore_without_confirmation_changes_nothing`; both ; disclosure qualification pending |
 | R79 | `orch db prune` shall run the event pruning now, with `--dry-run` and `--older-than`, and `orch db vacuum` shall rebuild the database with the daemon stopped. | O | must | `db_commands::prune_dry_run_deletes_nothing`, `crates/orch-cli/tests/db_offline.rs::vacuum_runs_offline_and_keeps_every_row`; both |
 | R80 | `orch db export` shall write one file holding one project's rows and blob bytes, in the export format of "Import bounds"; `orch import --from <file>` into a data directory that holds no database shall reproduce every portable exported row and every blob hash, excluding authority markers under E41 above. All portable artifacts exclude private runtime and producer files; database backup retains SQL marker history, which confers no authority after old-lineage restore. The product's own export shall pass every check and limit that R113 and R114 put on an export. | O, B8, G4; security review S1 | must | `crates/orch-cli/tests/db_export_import.rs::export_then_import_reproduces_every_row_and_hash`, `::a_truncated_export_is_refused`, `crates/orch-cli/tests/export_hostile.rs::the_products_own_export_passes_every_limit` (with blobs of 0 bytes, of 1,048,576 bytes and of one byte more); both |
-| R81 | Only the daemon shall write the attention queue; at most one open item shall exist per project, kind and subject; the owner shall be able to list, show and acknowledge items, and `ack` shall be the only action on one. Acknowledgment resolves only a `retry_diagnostic_deleted` item, in the same write. R131 and [Paged retry dispatch and deletion reporting](#paged-retry-dispatch-and-deletion-reporting) govern item content and provenance. | P; security review S5 | must | `crates/orch-engine/tests/attention.rs::one_open_item_per_subject`, `crates/orch-cli/tests/attention.rs::owner_lists_and_acknowledges`; both; third-kind proof is pending in [the plan](../plans/2026-11-20-sqlite-storage.md#paged-retry-dispatch-qualification) |
+| R81 | Only the daemon shall write the attention queue; at most one open item shall exist per project, kind and subject; the owner shall be able to list, show and acknowledge items, and `ack` shall be the only action on one. Acknowledgment resolves only a `retry_diagnostic_deleted` item, in the same write. `stranded_lease` acknowledgement consumes the finding and leaves it open under the [T15 expiry contract](#lease-expiry-contract). R131 and [Paged retry dispatch and deletion reporting](#paged-retry-dispatch-and-deletion-reporting) govern item content and provenance. | P; security review S5 | must | `crates/orch-engine/tests/attention.rs::one_open_item_per_subject`, `crates/orch-cli/tests/attention.rs::owner_lists_and_acknowledges`; both; third-kind proof is pending in [the plan](../plans/2026-11-20-sqlite-storage.md#paged-retry-dispatch-qualification) ; separate expiry finding proof pending |
 | R82 | While free space is under the floor, a blocking `disk_floor` item shall be open; it shall resolve by itself when free space is back above the floor plus 1 GiB. | P, B11 | must | `attention::disk_floor_opens_and_resolves` (disk probe seam); both |
 | R83 | While dispatch is off and a task that could be dispatched has waited 10 minutes, a warning `dispatch_off_with_work` item shall be open; it shall resolve when dispatch turns on or no such task remains. | P | must | `attention::dispatch_off_with_work_opens_and_resolves` (fake clock); both |
 | R84 | Resolved attention items shall be deleted after `attention.resolved_retention_days` (90); `orch doctor` shall list open items, with the count and at most 20 retry deletion reports, and exit 1 while a blocking item is open. (O6) | P, O6 | must | `maintenance::resolved_attention_expires`, `crates/orch-cli/tests/attention.rs::doctor_fails_on_a_blocking_item`; both |
@@ -896,7 +898,7 @@ holds them.
 | R111 | `orch import` shall read a run's event file as a stream that holds at most one line of 65,536 bytes and one byte more. A line that is longer, that nests deeper than 64, or that does not parse shall not be stored; the rest of an over-long line shall be skipped to the next newline without being kept; and lines not stored that follow one another shall be recorded as one gap, so that a file adds at most one gap more than it adds events. A source that lists more than 1,000,000 entries shall be refused before any document is read. Free space shall be checked again at every batch, and an import under the floor shall stop as R112 says for a stop. | security review S1; F4 | must | `crates/orch-cli/tests/import_hostile.rs::a_line_without_a_newline_is_not_kept` (one line of 256 MiB), `::unusable_event_lines_become_one_gap` (over-long, over-deep, not UTF-8 and not JSON lines, in a row and between stored events), `::a_listing_over_the_entry_limit_is_refused_before_any_document_is_read` (the limit injected), `import::free_space_is_checked_at_every_batch` (disk probe seam); both |
 | R112 | `orch import` from a 1.0 directory shall first do everything its dry run does, with only the native Run planning scratch exception of "Escalation 15: native Run planning and R116 (2026-11-30)" and the locked destination-read exception of "Escalation 18: locked destination reads (2026-12-01)" under "Import bounds". Scratch is not a destination write for this row; its space and I/O failures shall be accounted for before destination mutation. Where that finds a refusal it shall exit 2 having created and changed nothing below the data home and nothing in the project directory, except the destination-read housekeeping authorized by escalation 18; on a `--resume`, nothing beyond what the stopped import left apart from that housekeeping, with the retained prefix preserved and every table and row logically identical before and after either permitted read. A stop after its first destination write (a source that changed since it was checked, an input or output error, the disk floor, selected-memory exhaustion under escalation 26, a stopped process) shall exit 1 and leave an unfinished import: the transaction in progress rolled back, no document stored in part, no pointer file, a daemon that refuses to start on it and `--resume` able to continue (R67). The report shall name, for each of at most 1,000 refusals and with a count of the rest, the escaped path, the rule, the limit and what was observed. The source shall be unchanged in every case (R64). | security review S1 | must | `import_hostile::every_hostile_document_is_refused_before_any_write` (each entry of the hostile corpus as a task, an agent, `config.yml`, a run, `state.json` and an index; exit 2, the rule and the path in the `--json` report, no file below the data home except escalation 18 authorized destination sidecars, a byte-identical source), the escalation 15 scratch and escalation 18 destination-read verification obligations of "Import bounds"; `::the_report_of_refusals_is_bounded` (2,000 refused files), `::a_document_changed_after_the_check_stops_the_import_resumably` (a file replaced by a hostile one between the check and the load; exit 1, nothing of that document stored, and `--resume` completes once the file is put back); both |
 | R113 | `orch import --from <file>` shall treat an export file as hostile. Before any SQL runs on it the importer shall have read its first 100 bytes itself and refused a file whose header is not that of an export ("Import bounds"). It shall open the file on a connection of its own, read-only and immutable, never attached to another connection, with defensive mode on, the schema untrusted, triggers and views off, extension loading unavailable, memory mapping off, cell-size checking on, the run-time limits and the heap limit of "Import bounds", an authorizer that allows only the statements listed there, and a progress handler that stops a statement when the import is cancelled or past its step budget. Its first statement on the file's content shall be `PRAGMA quick_check(1)`, and any answer but `ok` shall refuse the file. No statement shall be built from text read from the file, and no file beside it shall be read or created. | security review S1 (an export is an arbitrary SQLite file; its own manifest of hashes shows that it agrees with itself, not that it can be trusted); F13 | must | `crates/orch-cli/tests/export_hostile.rs::a_file_that_is_not_an_export_is_refused_by_its_header`, `::planted_companion_files_are_neither_read_nor_created`, `::a_corrupt_file_is_refused_by_the_integrity_check`, `::the_connection_is_configured_before_the_first_statement` (each setting and limit read back), `::no_function_trigger_view_or_extension_of_the_file_runs` (an outside canary is unchanged), `::a_statement_past_its_step_budget_is_stopped` (the budget injected); `git grep -n 'ATTACH' crates/orch-infra/src/import` prints nothing; both |
-| R114 | An export shall be accepted only when its `sqlite_schema` is, row for row, the set this binary writes for an export of its own schema version: the project tables without `leases`, `intents` and `request_keys`, the manifest and the blob-chunk table, with the automatic indexes of their keys and nothing else. The importer shall create the destination by its own migrations and never from the file's schema, and shall copy rows only by the fixed statements of "Import bounds" and by inserts with bound values, so that every type, check, key and reference is enforced by the destination. It shall refuse a file with a row count other than its manifest states, a row of another project, a value over the row bounds, text that is not UTF-8, a blob chunk outside the chunk rules, blob bytes that do not hash to their name, a blob no row names and a row naming a blob the file lacks. It shall take over no lease, intent, request key, identity, token or daemon-wide setting from a file. | security review S1 | must | `export_hostile::a_schema_that_is_not_the_contract_is_refused` (one table, index, view, trigger or virtual table more; a generated column; a changed check; a missing table; `leases`, `intents` or `request_keys` present; 10,000 tables more), `::a_row_outside_the_contract_is_refused`, `::blob_chunks_outside_the_contract_are_refused`, `::no_runtime_or_daemon_wide_row_is_taken_over`; both |
+| R114 | An export shall be accepted only when its `sqlite_schema` is, row for row, the set this binary writes for an export of its own schema version: the project tables without `leases`, `intents`, `request_keys` and `maintenance_jobs`, the manifest and the blob-chunk table, with the automatic indexes of their keys and nothing else. The importer shall create the destination by its own migrations and never from the file's schema, and shall copy rows only by the fixed statements of "Import bounds" and by inserts with bound values, so that every type, check, key and reference is enforced by the destination. It shall refuse a file with a row count other than its manifest states, a row of another project, a value over the row bounds, text that is not UTF-8, a blob chunk outside the chunk rules, blob bytes that do not hash to their name, a blob no row names and a row naming a blob the file lacks. It shall take over no lease, intent, request key, expiry job evidence or due time, identity, token or daemon-wide setting from a file. | security review S1 | must | `export_hostile::a_schema_that_is_not_the_contract_is_refused` (one table, index, view, trigger or virtual table more; a generated column; a changed check; a missing table; `leases`, `intents`, `request_keys` or `maintenance_jobs` present; 10,000 tables more), `::a_row_outside_the_contract_is_refused`, `::blob_chunks_outside_the_contract_are_refused`, `::no_runtime_or_daemon_wide_row_is_taken_over`; both ; pending OD-2 proof in [the plan](../plans/2026-11-20-sqlite-storage.md#lease-expiry-qualification) |
 | R115 | An import from an export file shall build its database under a scratch name and give it the name `orch.db`, and only then write the project's record and `.orch-project`, after every check of R113 and R114 has passed for every row and every blob. A refusal (exit 2) or a stop (exit 1) at any earlier point shall leave a data directory that holds no database, no record and no pointer; the scratch database shall be removed by the attempt, or by the next import where the attempt was killed; and a blob file already written shall be an unreferenced file named by the hash of its bytes. The data directory shall not be created before the file has passed its header, its integrity check, its schema and its manifest. | security review S1 (no partial publication) | must | `export_hostile::every_hostile_export_is_refused_before_anything_is_published` (each entry of the hostile export corpus; exit 2, the rule in the `--json` report, no `orch.db`, no record, no pointer, a byte-identical export), `::a_refusal_at_the_last_row_leaves_no_database`, `::a_killed_import_leaves_no_database_and_the_next_one_succeeds` (a stop injected at every batch boundary and before the rename), `::an_export_changed_during_the_import_is_refused`; both |
 | R116 | For every entry of the hostile corpora of "Import bounds", an import and a dry run, each in a process of its own, shall end with the stated outcome within 30 s (except that each writing import and retained resume of the 48-key synthetic native Run fixture must finish successfully within 60 s for release 1.1, as escalation 16 under "Import bounds" specifies) and with the selected memory ceiling enforced in safe orch code under escalation 26 of "Import bounds", regardless of the input's claimed sizes, counts, depth or aliases. `--memory-limit-bytes` defaults to 1,073,741,824 bytes; the supported Linux default-limit matrix must measure peak RSS at most that value, with lower-limit enforcement tests and both R112 write-boundary outcomes. Escalation 26 retires universal pre-main and per-glibc proofs, preserves successful ordinary replay/resume at the default, and specifies parsing, dry-run and resume semantics. An import shall use a constant number of source-byte passes and total work literally linear in the source's size in bytes in orch's importer and data structures, including long common prefixes and comparator work; growing-prefix rescans are forbidden. The SQLite B-tree exception and only those named hash sites activated under escalations 22 and 28 qualify that rule; escalation 23 defines its dependency scope. Escalation 29 of "Import bounds" governs destination blob observations during recovery and their accepted residuals; its independent conditions and E29-1–5 checks remain required. Preflight shall enforce the aggregate 640 MiB listing metadata admission budget with checked arithmetic before allocating over-budget catalogue state, exit 2 before any write on overflow or excess, and admit equality subject to all other limits (escalation 19 under "Import bounds"). | security review S1 (bounded time and memory, shown by tests and not by a deadline) | must | `import_hostile::every_hostile_document_is_refused_before_any_write` and `export_hostile::every_hostile_export_is_refused_before_anything_is_published` measure both for each entry (the child's peak resident memory from its resource usage, at most the default 1,073,741,824 bytes on the supported Linux image); escalation 26 additionally requires selected-limit enforcement, lower-limit refusals on both write boundaries and adequate-limit resume; the escalation 18 verification requires all 18 release cases on the corrected freeze (three repetitions × two fixture families × dry run, fresh write and retained resume), a nonempty unfinished prefix before every resume, and per-run success, elapsed time and peak RSS; the escalation 16 verification must establish successful complete write and retained resume within 60 s on its fixture, rather than count partial-stage exit 1 as completion, and retain the original measurements and verdicts; the escalation 15 resource proof, as qualified by escalation 19, must establish linear importer work, including long common prefixes, and escalation 26 enforcement/measurement coverage rather than infer either from timings; escalation 19 requires allocation coverage, simultaneous nonmetadata RSS, all-phase work and restart accounting, first-use index construction, boundary/refusal evidence and independent Q3 disposition on the same successor; `import::memory_stays_bounded_on_a_large_project`, `crates/orch-cli/tests/db_export_import.rs::memory_stays_bounded_on_a_large_export`; both |
 | R117 | No two tasks of a project shall have ids with one fold key, which is the id with `A` to `Z` read as `a` to `z` ("Filesystem names"). The rule shall be the same on every platform, whatever the filesystem tells apart, and the key shall only ever be compared: no id shall be lower-cased, rewritten or renamed to pass, and every read of a task by its id shall stay exact to the byte. The schema shall enforce it by a unique index on `tasks` over the project and the id under SQLite's `NOCASE` collation, and the file reference by the same comparison. `task.create` shall draw another id, at most 8 times, when the one it drew is refused, and then fail and change nothing. `orch import`, from a 1.0 directory and from an export file, and `orch db restore` shall refuse, before they publish a database or replace anything, a source in which two task ids have one fold key (rule `id_alias`), and a project directory whose `.orchestry/workspaces/` lists a name that has the fold key of one of the source's task ids and that this task may not own (rule `workspace_alias`): for a 1.0 directory and for a backup, a name that is not that id byte for byte (for a backup this clause is provisional until the owner rules on the fifth point of AP14); for an export, which carries no workspace, any such name. They shall list `workspaces/` for its names alone and open or enter no entry of it; the refusal shall name both ids, or the id and the entry, and leave every directory as it was; a restore shall make the comparison itself and refuse a backup whose database lacks the index. The dry run shall report the same, and shall list a workspace that no task names as left in place; nothing shall adopt or remove such a workspace. (AP14) | security review S2, re-review finding S2-R1 (`tsk_Case` and `tsk_case` pass R104 and R106, are two rows with two leases, and are one workspace on a filesystem that folds case; F14) | must | The bare filters `two_task_ids_that_differ_only_in_case_are_refused` (`tsk_Case`, then `tsk_case` refused; `tsk_cas3`, and `tsk_case` in another project, accepted; a read of `tsk_case` finds nothing), `task_ascii_aliases_are_refused_without_rewriting_ids`, `task_lookups_stay_exact_to_the_byte` and `only_task_ids_fold_and_only_the_ascii_letters`, each selecting the 4 entity references (3 until #385 registered `sqlite_v2`; plan: "T8 consumer contracts (issue 109)"); `cargo test -p orch-infra --test sqlite_schema -- task_ids_are_unique_under_ascii_case_only_within_a_project`; the importer preflight unit test `import::preflight::tests::two_task_ids_that_differ_only_in_case_are_refused_before_any_write` in `orch-infra`'s library; `crates/orch-engine/tests/task_ids.rs::create_draws_again_when_an_id_folds_onto_an_existing_one` (a seeded generator), `crates/orch-cli/tests/import_hostile.rs::two_task_ids_that_differ_only_in_case_are_refused_before_any_write` (exit 2, `id_alias`, both paths in the `--json` report, nothing below the data home, a byte-identical source in which both ids stand as written), `::a_workspace_that_folds_onto_a_task_id_is_refused_and_left_unchanged` (task `tsk_case`, a directory `workspaces/tsk_Case` of mode 0000 holding a canary: exit 2, `workspace_alias`, the directory not opened, its bytes and metadata unchanged), `crates/orch-cli/tests/import.rs::a_workspace_at_its_tasks_exact_name_is_kept_and_one_without_a_task_is_reported`, `crates/orch-cli/tests/export_hostile.rs::two_task_ids_that_differ_only_in_case_are_refused_before_publication` (no `orch.db`, no record, no pointer), `::a_directory_already_at_a_tasks_name_is_refused_and_left_unchanged` (under the exact name and under another spelling, each with a canary), `crates/orch-cli/tests/db_backup_restore.rs::a_backup_with_two_task_ids_of_one_fold_key_is_refused_before_any_change` (also a backup whose database lacks the index), `::a_workspace_that_folds_onto_a_restored_task_id_is_refused_before_any_change`; both, and none depends on what the test's filesystem folds |
@@ -2456,7 +2458,7 @@ milliseconds; the API keeps ISO-8601 strings. Recommendation for O2: 1.1 creates
 | Raw output | `run_events`, `run_event_gaps` |
 | Blobs | `blobs` |
 | Messages and context | `messages`, `context_entries` |
-| Housekeeping, per project | `attention` (its `project_id` is empty for a daemon-wide item), `counters`, `import_manifest` |
+| Housekeeping, per project | `attention` (its `project_id` is empty for a daemon-wide item), `counters`, `import_manifest`; `maintenance_jobs` under the approved [expiry contract](#lease-expiry-contract), pending implementation |
 | Daemon-wide | `daemon_config`, `identities`, `identity_tokens`, `schema_migrations` |
 
 | Arrives by migration in | Tables |
@@ -2501,7 +2503,8 @@ empty outside tests.
 | 12 | Migration 007 (`007_retry_occurrences.sql`) adds `retry_blob_refs` and converts the embedded manifests of `retry_queue.error` (["Retry diagnostic format v2 (SQLite, issue 546)"](#retry-diagnostic-format-v2-sqlite-issue-546)). Built by PR #578; the daemon does not use it before T24. | The lead's decision of 2026-11-29 on issue 546: the retry mapping was the one R97 mapping that kept its chunk list inside a document, and a document bound refuses a valid diagnostic from about 2.72 TiB. One table of rows keyed by task and ordinal, as the Task and entity formats already do, removes the bound. It widens the answer to O2 by one table, which the owner's merge of this text approves. |
 
 Rows the daemon keeps without a table of their own: the generation, the restore lineage and the saved
-dispatch state in `daemon_config`; each maintenance job's times under `maintenance/<job>` in `daemon_config`; 1.0's totals in
+dispatch state in `daemon_config`; maintenance times under `maintenance/<job>` in `daemon_config` except
+`leases.expire`, whose due and evidence are in [`maintenance_jobs`](#due-time-and-evidence-od-2-and-od-3); 1.0's totals in
 `counters`; `run_cap`, `preapproval`, the retention settings and `legacy.config` in `project_config`.
 
 ### What the stored format does not version (issue 485)
@@ -4298,6 +4301,29 @@ signalled (R105).
 Change notifications to subscribers are not intents: they stay in memory, and a subscriber that missed one gets
 the resync that protocol 2 already defines. Done intents are deleted after 7 days.
 
+### Permanent failure recovery
+
+Under E399 A ([#900](https://github.com/yuxhuang/r-orch/issues/900)), while an R39 refusal is
+outstanding and the root remains unchanged and owned, the system must preserve the exact lease
+through maintenance, release paths and restart. A refused or pre-marker restore retains live custody.
+A standing marker freezes custody and blocks normal startup. Abandonment restores exact custody.
+A completed forward restore, including a manual choice that keeps the restored state, disposes of
+the held finishes under [D-1](#restore-disposition-and-finish-disclosure) with the replaced state
+set aside whole. If external drift removes that exact lease while the root stays unchanged,
+recovery can silently lose the refusal. That loss falls outside the recovery guarantee and proves
+neither a cascade nor a prior commit.
+
+E386's typed R39 parking holds ordinary and due claims project-wide until durable settlement or
+recorded owner disposition. A restart, an older daemon generation or a gone process cannot clear
+that hold or authorize ordinary R41 closure of the protected Run. Restart retention covers proven
+synced finishes. The generic bounded retry-wait rules and their C11/C14 tests address that wait's
+own hold; they do not remove this separate custody fence. E400 separately keeps unresolved Failed
+refusals fenced and spent holds closed.
+
+Before T24 activation, require integration evidence for T15 maintenance including lease expiry,
+T23 restore and every release path. Require separate evidence of refusal retention across a physical
+restart and of the atomic R39 cascade.
+
 ### The finish operation on the port (R36; ADR 0020 decision 12)
 
 This is the storage contract of R36's transaction, written on 2026-11-29 by the lead's decision of that day (option A
@@ -4384,8 +4410,8 @@ fact that nothing has yet verified, a duty that belongs to another owner, or a r
    shuts down, and that at most one retained episode is open at a time, are read from the source and not tested.
    The builder verifies both (S12 and S16 below) before the entry is trusted, and this text does not rely on either
    as a fact.
-4. *The expiry of a lease that nothing renews (O-5).* What `leases.expire` does to such a lease, its run and its task is
-   the maintenance job's (T15). This contract asserts no cleanup by it.
+4. *The expiry of a lease that nothing renews (O-5).* The [T15 expiry contract](#lease-expiry-contract)
+   defines the ordinary effects and protected or unresolved cases. Implementation, execution and proof remain pending.
 5. *Usage, result, totals and rotation of a closed run (O-3).* A run that the closure ends keeps its usage unknown and
    adds nothing to any total; R86's obligation to record usage for every outcome is met for it only if T20 records
    whatever usage, model and agent CLI version are available to the collector by a path of its own. That coverage does
@@ -5316,13 +5342,14 @@ condition is reported for the project, once and not per run, and stays present i
 unspooled finish (`daemon.status`, `orch status` and `orch doctor`) for as long as any file is parked for it. A poll of those
 places reads it; no timer renews it, and this text adds no surface, command or interval. R129 attaches exit 1 of `orch doctor`
 to the count of unspooled finishes; whether a parked `CounterExhausted` file also moves that exit status is R129's and
-T22's to decide and is not decided here, and C10 asserts presence only. The consumer does not cancel each run for it and does not drop a run's totals. A parked file holds no claim:
-what holds claims is the wait below, and nothing else that this section names.
+T22's to decide and is not decided here, and C10 asserts presence only. The consumer does not cancel each run for it
+and does not drop a run's totals. This ordinary `CounterExhausted` parking creates no retry-wait claim hold.
+[Permanent failure recovery](#permanent-failure-recovery) governs the distinct protected refusal.
 
 *Claims.* While a finish is WAITING, that is, it has had a retry answer, its budget is not spent and it has reached neither
 its next submission's answer nor a disposition, the engine grants no claim (R128: "no claim shall be granted while it
-lasts"), beside the gate that R129 already requires for an unspooled finish. The hold is an actual bounded wait for the
-ordinary resubmission: it ends at the finish's disposition or its parking for any reason. The end of the budget forbids a
+lasts"), beside the gate that R129 already requires for an unspooled finish. The retry-wait hold is an actual bounded
+wait for ordinary resubmission. That hold ends at the finish's disposition or parking. The end of the budget forbids a
 new admission, so it lasts for the budget and, if a submission was admitted before that end and has not answered, through
 the settlement of that submission, to its answer. That submission runs under the writer's own bounds (R128) and may itself
 wait while an unknown commit is settled, so this text promises no end-to-end time: it promises only that no submission is
@@ -5331,7 +5358,8 @@ disposition, or by the parking that a retry answer after the budget requires. A 
 at 61 s therefore holds claims to 61 s, and the failed writer's refusals and the all-lane settlement fence (the settlement
 of an unknown commit holds every lane) stand throughout; the consumer sets neither. The hold queues nothing (a full queue still refuses before the
 callback). Each waiting finish, the number of submissions so far and the time left in its budget are reported in the places
-where R129 reports unspooled finishes. A parked file, whatever its reason, holds no claim by itself. A failed writer is
+where R129 reports unspooled finishes. Ordinary parking ends the retry-wait hold.
+[Permanent failure recovery](#permanent-failure-recovery) governs the distinct protected refusal. A failed writer is
 independent of all of this: it grants no claim whatever the consumer holds (R128), it refuses every submission before the
 callback runs, and it is reported by the writer's own health; the consumer neither sets nor clears that latch.
 
@@ -5395,9 +5423,8 @@ agent and its lease: it can only be seen as `mine` false, and as not `owned` by 
   the agent busy with that task as its current task, and the task's retry row if it has one, each as it was. That is a
   finished run that a lease names, which the invariant of plan T22 ("a finished claimed run holds no lease") calls damage,
   and `orch db verify` reports it, and it is a task and an agent that stay claimed. The closure does not end this state
-  and this contract asserts no path that does: ending the lease is T15's (a lease that nothing renews once supervision
-  ends, O-5) or a start's, and what a start does to a lease that names a finished run, and to the task and the agent it
-  leaves claimed, is for T13 and R41 to specify, and they must establish it. Nothing here widens the closure to do it.
+  itself. For T15 the [expiry contract](#lease-expiry-contract) specifies exact lease release and atomic
+  reporting for a positively ordinary residue. T13 and R41 still owe the separate startup path and proof.
 - `Refused(UnknownRun)` and an absent run: nothing to end. A lease that is `mine` is released. **What it leaves, exactly:**
   the task in progress and the agent busy with it, and no run and no lease that names either. R41's judgement is keyed on
   an unfinished run or a lease, and neither exists afterwards; 1.0's startup recovery cancelled an in-progress task with
@@ -5489,8 +5516,8 @@ disclose to the owner (item 5 of "What stays open after the 2026-11-29 rulings")
 | The writer latches while the outcome is unknown | The evidence is asked once more, bounded. `true`: `Ok(())` and the file may go. Otherwise `Err(Backend)` (the writer's `storage_unavailable`) | Live for `true`; otherwise the file waits out its budget, is parked, and a restart settles it |
 | The caller's future is dropped | The operation still settles; the answer is lost; the file stays. A later submission queues behind the settlement and is judged on settled state | Live, or a restart |
 | The process stops or crashes at any point | The fence dies with the process; the file is on disk | **A start:** R129 checks the file, classifies it and applies it before R41 judges the run and before any admission (a file that classifies `EarlierLineage` is kept as the removal table says). Committed before the stop: `RunOnly { Nothing }`, file removed. Not committed: row 7, the whole finish, once |
-| A restore intervenes | It needs the daemon stopped. The lineage changes, every lease ends, each run is closed and the replaced state's spool is set aside (R100, R138), so no live handle and no file of the replaced state survives it | Nothing reaches the consumer by the specified path. A leftover file at a start, or a defective handle in a live daemon, is `Refused(EarlierLineage)` and is judged as above |
-| The finish's retry budget is spent, with no submission outstanding (one admitted before the end answers first: `Ok` ends the record, a retry answer parks) | The file is parked and reported, and the claim hold ends | A start applies it, with a fresh record |
+| A forward restore completes | With the daemon stopped, R100 ends the backup leases in the staged transaction and closes their Runs. R138 archives the replaced state and spool under [D-1](#restore-disposition-and-finish-disclosure); the new lineage has no live handle or finish from the replaced state | Nothing reaches the consumer by the specified path. A leftover file at a start, or a defective handle in a live daemon, is `Refused(EarlierLineage)` and is judged as above |
+| The finish's retry budget is spent, with no submission outstanding (one admitted before the end answers first: `Ok` ends the record, a retry answer parks) | The file is parked and reported, and the retry-wait hold ends. A protected refusal remains subject to [Permanent failure recovery](#permanent-failure-recovery) | A start applies an ordinary finish with a fresh record |
 
 A start is the one place where delivering the file again is the reconciliation, and it is sound there for two reasons that
 do not hold live: the earlier process's transaction is over (SQLite's recovery decided it atomically), and nothing else is
@@ -5526,7 +5553,7 @@ scripted `Storage` double for the answers that no adapter produces on demand and
 | C8 the closure's own commit is unknown | Settled by its evidence; the file is removed only after `Ok` |
 | C9 the entry is the only write path | The double records that neither the finish nor the closure went through `write` |
 | C10 `CounterExhausted` | The file is parked at the first answer and is not submitted again by the running daemon; the condition is present once for the project, not once per run, in `daemon.status`, `orch status` and `orch doctor` for as long as the file is parked, and is gone once a start has applied or removed every such file; no run is cancelled and no total is dropped; with other tasks waiting, a claim for them is granted: the parked file holds none |
-| C11 claims held back | While a finish is WAITING within its budget, no claim is granted, the waiting finish, its submission count and the time left are reported, and the queue is not filled. The hold ends at the finish's disposition or its parking; the end of the budget stops any new submission, and a submission already admitted before it keeps the hold until it answers (a later `Backend` then parks the file), so a submission admitted at 59 s that settles at 61 s holds claims to 61 s and none is admitted at 60 s or later; claims resume while the file stays parked. Crossed with other waiting work: tasks that are waiting for an agent are refused only while a finish waits; a parked `EarlierLineage` file, a parked `CounterExhausted` file and a spent-budget file each alone hold no claim; and with the writer failed by a planted cause the writer's own refusal of claims and its admission latch stand with or without any file, the consumer neither sets nor clears them, and each submission is refused before its callback runs |
+| C11 claims held back | While a finish is WAITING within its budget, no claim is granted, the waiting finish, its submission count and the time left are reported, and the queue is not filled. The hold ends at the finish's disposition or its parking; the end of the budget stops any new submission, and a submission already admitted before it keeps the hold until it answers (a later `Backend` then parks the file), so a submission admitted at 59 s that settles at 61 s holds claims to 61 s and none is admitted at 60 s or later; claims resume while the file stays parked. Crossed with other waiting work: tasks that are waiting for an agent are refused only while a finish waits; a parked `EarlierLineage` file, a parked `CounterExhausted` file and an ordinary spent-budget file each alone hold no claim; and with the writer failed by a planted cause the writer's own refusal of claims and its admission latch stand with or without any file, the consumer neither sets nor clears them, and each submission is refused before its callback runs |
 | C12 the `Backend` rows, on the real adapter's mapping and its admission boundary | On a real `Storage` of SQLite (a writer failed by a planted cause, a full queue answered `overloaded`, a closed writer, a refused admission), and on a scripted double only for the answers that no adapter produces on demand: every `Err(Backend)` is handled by the one rule. The file stays, the next submission is a fresh callback no sooner than the interval and inside the budget, and on the failed writer the callback of each submission ran zero times (counted) while the writer's health reports the failure. The same cases with the error messages exchanged, and with a message that no adapter produces, behave identically: no consumer branch reads text. At a start the file is applied before R41 judges the run |
 | C13 the closure's ownership test | An unfinished run, with the closure submitted in each state below, **the lease lost** (absent, or a newer run's): (a) the task requeued as `todo`, and as `retrying` with a retry row and changed attempts; (b) the task deleted; (c) the agent deleted; (d) the agent reassigned (its current task names another task, or none) while the task is in progress; (e) the task claimed again by a newer run with its own lease; (f) **no lease and a task that is not in progress**: `done`, `failed` and `cancelled` (terminal), and separately `review`. And **the run's own lease still `mine`** (the same task, run, agent, lineage and epoch): (g) the agent reassigned as in (d), and separately deleted as in (c); (h) the task moved to `done` meanwhile, and separately `failed`, `cancelled`, `review`, `todo`, and `retrying` with a retry row. In every state the closure commits, rows are read before and after, and the task, its retry row, the agent, the newer run and the newer lease are identical. Only this run's record changed (the run ended `cancelled`), and a lease that was `mine` is released and one that was absent is still absent. In (c) and (d) with no lease and the task in progress, and in (g) with the task in progress, the test asserts the stranded state exactly (the run ended, no lease, the task in progress as it was, the agent as it was) and asserts no recovery of it. The positive case, a task in progress that the agent names, ends the run, cancels the task, removes the retry row, idles the agent and, for a lease that is `mine`, releases it. The same states are run at a start through R41's judgement, which is one function with the closure (U-5), on a stored unfinished run of an earlier generation, with the lease present and absent (what `mine` means for a lease of an earlier generation at a start is T13's to define, with the start's token). And (i) **the run still `preparing`**, with a lease that names the run, its agent and its task and the task in progress, in two parts that are kept apart. *Reachability*: the stop is injected after R35 commits and before `process.start` commits the run as `running`, the stored agent row that results is read, and a start through R41 ends the run and releases the lease (when it is `mine`). The vector asserts the outcome of whichever order T13 has pinned for `Agent.current_task` (item 10 of "What stays open"): if R35's transaction names the task, the stored agent names it (`Some` of this task), which is the positive case above, so the task is `cancelled`, the retry row absent and the agent idle; if a later transaction writes it, the stored agent is as it was before R35 and the stranded state follows, the task in progress and the agent as stored after R35 (the retry row already removed by it), and the test says so. *Seeded snapshots*: the agent row is stored directly, under either order, idle with no current task, naming another task, and (where R35 names the task) reassigned to another task or cleared after R35 committed. Each of these is not owned, so the vector asserts that the run is ended, a lease that is `mine` is released, and the task, its retry row and the agent are identical before and after, and it asserts that a stored absence of a current task is never taken as the positive case: it neither cancels the task nor idles the agent. The vector fails if the order is not pinned, and it asserts no atomicity that the transaction does not provide |
 | C14 the finish's retry budget | A `Backend` for every submission, on a scripted double and on a real adapter at its admission boundary, with an injected monotonic clock. The waits are 50 ms doubling to 2 s counted over the finish; the 60 s runs from the first retry answer and no submission, no retry answer and no other finish's commit restarts it; at the bound, with no submission outstanding, the file is parked and reported, the claim hold ends and nothing is submitted live (a submission admitted before the bound is the case below); a first submission whose answer is held (in the double, blocked; on the real adapter, behind an unknown commit's settlement) for longer than the first interval starts the record at its answer and not at its start, so the first wait is 50 ms and the 60 s end 60 s after that answer; a submission admitted before the budget ends (at 59 s) whose answer comes after it (at 61 s, in the double blocked, on the real adapter behind an unknown commit's settlement) holds the claim hold through its settlement and no new submission is admitted at or after 60 s: its answer `Ok` ends the record, or a retry answer parks the file and ends the hold, and in both the writer's own refusals stand, the failed writer still refuses every submission before its callback and the all-lane settlement fence still forbids any claim write while the commit is unknown; a `StaleRevision` counts in the same record; a `Backend` that an unknown commit settled `false` is counted like any other and gains no extra attempt; an `Ok` or a closure ends the record; a restart applies the file with a fresh record |
@@ -6965,12 +6992,22 @@ against 50 ms and 100 ms stands whatever the owner rules. The owner rules on all
 
 ## Request keys
 
-- A request frame may carry `key`: 16 to 128 characters of `A-Z a-z 0-9 _ -`. The CLI makes one per
-  invocation and resends the request once with the same key when the connection drops after sending.
-  `--request-key` and `ORCH_REQUEST_KEY` let a script supply its own. Keys apply to mutate and destructive
-  operations whose change is a database transaction. A key on any other operation is ignored, and the CLI
-  does not resend those: every read and control operation, and `db.backup`, `db.export` and `db.prune`, whose
-  effect is a file or a bounded series of transactions.
+In 1.1 the exception to deliverable I, R45–R47 and G8 applies only to
+`task.definition.apply` with `input_transfer` and `agent.definition.apply` with `input_transfer`
+(E394, [#899](https://github.com/yuxhuang/r-orch/issues/899)). For either form the client strips
+supplied keys, generates none and sends no automatic retry. The daemon refuses a request that
+explicitly carries a key without applying the change. If a reply is lost, commitment can remain
+unknown. A fresh upload, even of identical content, cannot establish the first result. Both inline
+`document` forms remain key-eligible. Custody on a fresh stale transfer request and transfer error
+precedence still require separate decisions and evidence.
+
+- A request frame may carry `key` (16 to 128 characters of `A-Z a-z 0-9 _ -`). The CLI uses a supplied
+  key or generates one per eligible invocation. It resends the request once with the same key when
+  the connection drops after sending. `--request-key` and `ORCH_REQUEST_KEY` let a script supply a key.
+  Keys apply to mutate and destructive operations whose change is a database transaction, subject
+  to the transfer exception above and the credential exclusion below. The daemon ignores keys on
+  reads, control operations, `db.backup`, `db.export` and `db.prune`. The CLI does not resend those
+  operations.
 - Scope: `(identity, project, run, epoch, key)`. The daemon takes run and epoch from the caller's lease, never
   from the request; they are empty and 0 for an owner session.
 - The stored hash is SHA-256 over the operation name and its arguments in canonical JSON (sorted keys, no
@@ -8384,7 +8421,7 @@ The new operations are in no MCP allowlist.
   | Anything else | Not imported; named by the dry run and by the import's report | Unused |
 
 - An export file (R80) is a SQLite database of the same schema version holding one project's rows from the
-  project tables, without `leases`, `intents` and `request_keys`, plus a table of blob bytes in chunks and a
+  project tables, without `leases`, `intents`, `request_keys` and `maintenance_jobs`, plus a table of blob bytes in chunks and a
   manifest with a hash of every table. The file named by `--from` is opened without following a link and must
   be a regular file. It is read as a hostile file: "Import bounds" has its format, how it is opened, what is
   checked before a row is copied, and that the import publishes a database only when all of it has passed
@@ -9444,7 +9481,7 @@ The format, which `orch db export` writes and `docs/storage.md` records (R80):
 - One SQLite file of 4,096-byte pages in the rollback-journal format, with no companion file. Its header
   holds the application id 1330791256 (the bytes `ORCX`) and the user version 1, the version of this format.
 - Tables and nothing else: the project tables of the product's schema version with their own definitions,
-  without `leases`, `intents` and `request_keys` and without any daemon-wide table; `export_manifest`; and
+  without `leases`, `intents`, `request_keys` and `maintenance_jobs` and without any daemon-wide table; `export_manifest`; and
   `export_blob_chunks`. The only indexes are the automatic ones of the tables' keys.
 - `export_manifest` holds the format version, the schema version, the project id, the row count and a
   SHA-256 of the rows of each table, and the number of blobs and their total bytes, and no other row. It
@@ -9953,7 +9990,7 @@ replaced and not staged, or staged and not replaced, and no rule below takes the
 was never staged to mean that something was moved in.
 
 1. *Checks, with nothing written.* The backup against its manifest (R76); the task ids and the workspaces
-   of R117; the processes of R100; the list and the confirmation of R78 and R133; and free space: at least
+   of R117; the processes of R100; the lists and confirmation of R78, R133 and D-1; and free space: at least
    the size of the backup by its manifest (database, blobs and repositories) above the disk floor of B11,
    because the replaced state is kept and the backup is copied. A refusal ends here.
 2. *Staging.* `restore-staging-<random hex>/` is created exclusively in the data directory, so that it
@@ -10002,7 +10039,7 @@ was never staged to mean that something was moved in.
    directory removed and the data directory synced, and after that the marker is removed and the
    directory synced. A check that fails leaves the marker and everything else as it is, and the command
    refuses, exit 1, and names what it found. The restore reports the new generation and lineage, the
-   leases it ended and where the replaced state lies.
+   leases it ended, where the replaced state lies and the held-finish disclosure under D-1.
 
 | A stop in | Leaves | Then |
 |---|---|---|
@@ -10043,10 +10080,10 @@ whether the staging directory is gone. The rule for a staging directory that is 
 
 `orch db restore --continue` runs only while the direction is `forward`. It first finishes the phase
 *out*, for every replaced member that is not yet moved out, and only then moves in what is not yet moved
-in; then it does step 5 with its checks. It asks nothing again, and its result is that of a restore that
-was never stopped. Once the staging directory has been removed under `forward` the restore is complete
-but for the marker: `--continue` then checks the final layout as step 5 does and removes the marker, and
-does nothing else.
+in; then it does step 5 with its checks. It asks nothing again. It yields the same final state as
+an uninterrupted restore and reports the D-1 recomputation with its input limits. Once the staging
+directory has been removed under `forward` the restore is complete but for the marker. In that case
+`--continue` checks the final layout, removes the marker and reports the completed restore under D-1.
 
 `orch db restore --abandon` reads the marker's direction first.
 
@@ -10089,10 +10126,11 @@ marker: nothing starts, and both commands refuse, exit 1, change nothing and nam
 Publishing a marker as step 3 does cannot leave such a file after a stop of the process. After a loss of
 power it can, where a sync had not reached the medium ("What a sync promises"). Otherwise one that fails
 its check was damaged or was not written by this program. In every case no command removes or repairs
-it. The RUNBOOK is to give
-the manual recovery: the owner compares the live names, the staging directory and the `pre-restore`
-directory, puts one whole state at the live names by hand, and removes the marker. That text is a duty of
-the documentation task (T26) and is not written yet. With no marker at all, either command changes
+it. T26's RUNBOOK specifies the D-1.4 whole-state manual choice. Inspect held finishes at the
+replaced spool location, disclose listing limits, choose one whole state, keep the replaced archive
+and remove the marker last. The back choice restores all replaced members and removes staged
+members. The forward choice puts held finishes aside with the replaced state under the manual
+no-record exception. With no marker at all, either command changes
 nothing and says that no restore is unfinished. Either command can be stopped at any point and run again,
 and a rename or a sync that fails stops it with the marker in place.
 
@@ -10136,18 +10174,79 @@ that a new table or column is in no view until someone lists it. The functions a
 `json_array_length`, `json_valid`, `row_number`, `rank`, `lag`, `lead`. Every other function is refused. The
 authorizer is the control; no check reads the statement's text.
 
+#### Restore disposition and finish disclosure
+
+E405 adopts D-1 and checked disclosure for R78, R100, R133 and R138. The
+[qualification plan](../plans/2026-11-20-sqlite-storage.md#restore-disposition-qualification) carries the
+required proof.
+
+| Outcome | Replaced state and lease | Backup side |
+|---|---|---|
+| Retained | Refusal, decline or stop before the marker leaves live custody intact. The next start observes the refusal and both claim fences. | Read-only source. Only its staged copy may be transformed. |
+| Frozen | While the marker stands, the replaced members remain byte-exact at live or archive names. Normal startup and other offline commands refuse. No expiry, release or recovery can run on either side. | Staged closure grants no live authority. |
+| Restored | Abandonment puts back every replaced member byte for byte, including the database, its WAL/SHM where present, spool and generation. Restart observes the exact original lease, checked finish, typed refusal and both claim fences. | The staged members are removed. |
+| Disposed | Completed forward restore archives the replaced state whole. The D-1.4 manual forward choice has the same custody effect under its specific exception. | R100 ends every backup lease and closes its Run in the staged transaction. The new lineage has an empty spool and no carried lease. E41 marker history grants no authority. |
+
+- **D-1.1.** Forward completion, including valid continuation, is the owner's recorded disposition of
+  every finish the replaced spool holds, valid, invalid, unread or unclassified. The finishes leave
+  live custody with the replaced state. They do not apply or settle, and their claim hold ends with
+  the replaced lineage.
+- **D-1.2.** The surviving record is the byte-exact replaced state in `backups/pre-restore-<UTC>/`
+  together with the live lineage change. Typed confirmation and `--yes` authorize the same scope,
+  including an unknown inventory. A valid `--continue` uses the confirmation in the marker.
+- **D-1.3.** After marker removal, the surviving record cannot establish the confirmation mode,
+  human reading, exact historical disclosure, settlement or a prior commit. Label later disclosure
+  as recomputation. Equality requires the original backup and identical readable inputs and checks.
+  A missing backup or changed readability can make recomputation incomplete or different. Removing
+  the archive by hand falls under E399 A external drift.
+- **D-1.4.** For an invalid marker only, the owner's manual whole-state forward choice is
+  disposition even if inventory cannot be listed and the original confirmation cannot be read.
+  This is the scoped exception with no product record. A manual whole-state back choice restores
+  exact custody and fence, and the next start observes the refusal again.
+- **D-1.5.** A backup taken during a parked refusal can hold the same owned unfinished Run and lease,
+  without its spool. Restoring it over the same state releases the backup lease, cancels that Run
+  and its owned root, removes its Retry if present and idles its Agent. There is no cascade.
+  Dependents remain as backed up. The original finish is removed from live custody and retained
+  in the replaced archive, with no automatic replay or rollback.
+
+Under the offline directory lock, step 1 lists the replaced `spool/finish/` through R102 and checks
+names, sizes, checksums and forms under R129. This is read-only. It leaves invalid files in place,
+does no finish classification and adds no SQLite connection at a live name. For every valid file,
+show its project and Run and the effect on the Run and Task from the backup that R78 reads. Distinguish
+unfinished with a lease (owned or unowned), unfinished without a lease, finished and absent. Show
+the applicable R100/closure-ledger effect. Show separate unreadable and failed-check counts. Describe
+entries as held and unapplied by the restore since custody alone cannot distinguish refusal, pending
+commit or already committed. If listing fails, say “could not be listed” with a safe reason.
+That includes the unknown inventory in the authorized disposition without adding a refusal.
+
+Show this disclosure in the typed prompt, before proceeding with `--yes` and in the completion
+report alongside the replaced-state path. Valid continuation recomputes it from the replaced spool
+member identified by the marker layout, normally under `pre-restore`, without asking again.
+When inputs are unavailable or checks differ, report the limits of the recomputation. Keep output
+to checked IDs, counts, effects and the data directory's own names, with no result bytes. The
+existing option set, storage format and record layout suffice.
+
 ## Attention queue, disk floor, usage
 
 - **Attention.** The two evaluator kinds are `disk_floor` (blocking, daemon-wide) and
   `dispatch_off_with_work` (warning, per project). The required third kind is the project-scoped,
-  predicate-free warning `retry_diagnostic_deleted`. `orch attention list|show|ack` uses the existing
-  owner authorization. Acknowledgment records who and when and resolves only the third kind. `orch status`
+  predicate-free warning `retry_diagnostic_deleted`. The [T15 expiry contract](#lease-expiry-contract)
+  adds `stranded_lease`. `orch attention list|show|ack` uses the existing owner authorization.
+  Acknowledgment records who and when. Only retry deletion resolves on acknowledgement. `orch status`
   reports an open-item count. Titles, detail and remedies are fixed prose with checked daemon-derived
   values (R131). Writer failure is reported from memory by status and doctor (R128).
 - **Disk floor** (R85). Free space is what the filesystem offers an unprivileged process. It is read every
   30 s and before a claim, an import, a backup, an export and a vacuum. "Operations that add work" are
   `task.create`, `goal.create`, attachment staging, `db.backup`, `db.export` and `orch import`.
-- **Usage** (R86, R87). The agent CLI's version is probed once per adapter per daemon generation and cached.
+- **Usage** (R86, R87). The daemon owns one version probe per CLI kind per daemon generation,
+  with one fixed kill timeout. Runs never wait for a probe or hold a lease for it. Sample the cache
+  once before ordinary completion locking. Record NULL for cold, in-flight or unavailable results,
+  with no later fill, including when multiple runs finish before the probe publishes a result.
+  Failed starts only sample and never initiate a probe. Diagnostics stay independent and do not
+  count as probes. Log an unreapable probe and leave that kind NULL without retrying in that
+  generation. Capture the resolved executable path used at launch, or NULL if uncertain. Do no
+  extra lookup. Use the cached version only for a proven match to that executable and record NULL
+  for placeholder values.
   The model is the one the adapter was asked to use, replaced by the one the CLI reports when it reports one.
   1.0's per-agent total stays as `agents.tokens_used`.
 
@@ -10248,7 +10347,7 @@ checkpoint, which has a connection of its own and waits in no lane (R126).
 
 | Job | Period | Does |
 |---|---|---|
-| `leases.expire` | 10 s | Renews supervised runs, then expires what is left past its time (lane 1). |
+| `leases.expire` | 10 s | Renews supervised runs first, then considers leases under the [expiry contract](#lease-expiry-contract) (expiry on lane 1). |
 | `intents.perform` | at start, then 30 s | Handles pending intents; deletes done ones after 7 days. |
 | `attention.evaluate` | 30 s | Disk floor and dispatch-off-with-work. |
 | `request_keys.expire` | 5 min | R47. |
@@ -10258,6 +10357,183 @@ checkpoint, which has a connection of its own and waits in no lane (R126).
 | `blobs.sweep` | 24 h | R60. |
 | `attention.expire` | 24 h | R84. |
 | `db.optimize` | 24 h | `PRAGMA optimize`. |
+
+### Lease expiry contract
+
+E406 and E409 OD-1–5 specify the T15 contract. Implementation and execution require separate express
+approval. The [qualification plan](../plans/2026-11-20-sqlite-storage.md#lease-expiry-qualification)
+carries the proof. E413 confirms OD-6. Lease generation means `(lineage, epoch)`,
+distinct from daemon generation. Recheck the exact persisted fence, lineage and
+epoch and retain the existing generation checks.
+
+#### Roster and progress (OD-1)
+
+After supervised renewal, the SQLite daemon captures one finite roster from one committed
+project read snapshot. `LeaseRead::read_lease_page(after, limit)` returns leases in ascending
+task ID order strictly after the cursor, with limits from 1 through 256 and a fail-closed
+`Unrepresentable` default. SQLite uses the project/task index and keeps existing
+`read_leases` callers. T15 uses pages of 256, includes future leases and keeps at most 4,096
+nominations. The 1.1 active lease limit by agent bounds the ordinary roster; future
+`offered` leases require revisiting that relative bound. At exactly 4,096 it takes a 17th read to distinguish EOF from overflow.
+Prove the total resource and R25 snapshot bounds. The proposal estimates under 2.5 MiB
+for the capped roster from bounded ID lengths; actual resource and timing bounds need evidence. Discard a partial roster if a snapshot
+expires or a read fails. Overflow logs `expiry roster over cap`, submits no expiry writes,
+records nothing and leaves the original due time D unchanged. Later ticks retry. Persistent
+overflow stalls expiry.
+
+Drop the snapshot before any expiry write. The roster nominates identities. Each fresh
+serialized decision consumes one member when its write is confirmed, preservation has
+been established and the member is deferred (including per-member custody or damage),
+its deadline is ineligible, or the identity is shown absent or superseded. Keep the live
+position and deferral counts across yields. Unresolved effects stop advancement.
+Replacements and inserted identities enter the next roster. A lease that becomes eligible
+before its turn can be handled now; one that becomes eligible after its turn goes to the
+next pass. Restart of an incomplete pass rebuilds from the head at the same D, with fresh
+classification and committed effects still in force. No cursor is persisted. With healthy
+storage, a capturable roster, fair admission, continued clock eligibility and enough time
+without another interruption, progress is bounded by one resolved decision per roster
+member plus completion. Respect R26 claim priority and R27 yield and writer budgets.
+
+#### Due time and evidence (OD-2 and OD-3)
+
+One forward-only migration creates an empty STRICT `maintenance_jobs` table with no backfill.
+Use the next free migration number (currently 012). The key is `(project_id, job)`; the only job in
+this table is `leases.expire`. Store the checked lineage (32 characters), nullable `due_at`,
+positive submission, step (`row` or `complete`), nullable `pass_due` and writer UTC ms
+(`at`). Row evidence requires non-null Task, Run and Agent IDs, an explicitly non-null positive
+epoch in the DDL (SQL CHECK alone can accept NULL), and an effect of `release_terminal`,
+`cancel_owned` or `cancel_unowned`. It may link an attention ID in `finding`. Completion
+requires a non-null `due_at` and NULL Task, Run, Agent, epoch, effect and finding.
+
+```sql
+-- One row per project and job: its due time and the last committed expiry step.
+CREATE TABLE maintenance_jobs (
+  project_id TEXT NOT NULL,
+  job        TEXT NOT NULL CHECK (job = 'leases.expire'),
+  lineage    TEXT NOT NULL CHECK (length(lineage) = 32),
+  due_at     INTEGER,                      -- NULL: no pass completed in this lineage
+  submission INTEGER NOT NULL CHECK (submission > 0),
+  step       TEXT NOT NULL CHECK (step IN ('row', 'complete')),
+  pass_due   INTEGER,                      -- D of the pass this step belongs to; NULL only for a first pass
+  task_id TEXT, run_id TEXT, agent_id TEXT, epoch INTEGER,
+  effect     TEXT CHECK (effect IN ('release_terminal', 'cancel_owned', 'cancel_unowned')),
+  finding    INTEGER,                      -- attention id committed in the same unit, if any
+  at         INTEGER NOT NULL,             -- serialized writer UTC ms
+  CHECK ((step = 'row' AND task_id IS NOT NULL AND run_id IS NOT NULL AND agent_id IS NOT NULL
+          AND epoch IS NOT NULL AND epoch > 0 AND effect IS NOT NULL)
+      OR (step = 'complete' AND due_at IS NOT NULL AND task_id IS NULL AND run_id IS NULL
+          AND agent_id IS NULL AND epoch IS NULL AND effect IS NULL AND finding IS NULL)),
+  PRIMARY KEY (project_id, job)
+) STRICT;
+```
+
+`ExpiryRead::read_expiry_job` joins `ReadSnapshot`; `ExpiryWrite::get_expiry_job` and
+`record_expiry_step` join `UnitOfWork`. Defaults fail closed with `Unrepresentable`.
+The read methods return an optional scoped job record. The write takes the submission,
+original due, step (row with exact IDs, epoch, effect and optional finding, or completion),
+optional next due and writer UTC ms.
+One expiry owner per project and lineage submits daemon/project lane 1 (`Lane::Claims`)
+through `write_daemon_owned` with exact `ExpiryEvidence`. This approval covers that caller
+only. Row effects, any stranded finding and evidence commit atomically. A no-op or
+established deferral writes nothing. The separate completion unit requires a resolved
+whole roster, including an empty roster. It compares the expected D null-safely under the
+same owner, lineage and submission CAS, then writes due and completion evidence once.
+Row writes preserve D.
+
+An absent or foreign-lineage row is due immediately after recovery, with no usable D or
+predecessor credit and a first submission of 1. Its physical state can establish noncommit
+of submission 1 under ordered settlement. A current row requires the next submission
+number. Failed comparisons are typed `StaleExpiryStep` noncommits. First completion
+with no D uses checked writer completion UTC ms + 10,000. Otherwise use checked
+`max(D, writer completion UTC ms) + 10_000`. Overflow or failure leaves completion
+unconfirmed and is reported with D unchanged. The first-pass rule applies after upgrade,
+portable import or restore into a new lineage.
+
+A single-use callback produces each submission. Without an unresolved predecessor, a
+row unit re-reads the latest state, performs only the authorized effects, and records the
+step without a new due. A completion unit supplies the checked next due only. In an ambiguous COMMIT, exact evidence
+must match project and original caller scope, lineage, submission, original D and step
+identity. For a row, read back the expected decision and binding; for completion, read
+back the old and new due values. Ordered fresh same-caller reads under F4 hold all write
+lanes until settlement. An exact predecessor after authoritative noncommit proves
+noncommit. Lease absence and unrelated domain writes give no commit credit. An in-flight
+commit, conflict or unreadable evidence stays unresolved. No later expiry write may
+overwrite unresolved evidence. Stop the pass and submit nothing more on unresolved
+outcome or failed writer. Known rollback retries the same position with fresh
+classification and new single-use work, reusing the uncommitted submission number.
+A lost reply with exact committed evidence counts once.
+
+After cold storage and finish recovery, read committed job and domain state. Consume
+the committed due (also kept by subsequent row units) or rebuild the incomplete pass
+at its unchanged D. Never replay stale callbacks or infer causal credit from fresh
+classification. Report damaged or unreadable job state as incomplete without a write.
+Only this job keeps its due outside `daemon_config`; R114 excludes `maintenance_jobs`
+from export and database backups keep it. A restore carries old rows as history with
+no due or step authority in the new lineage.
+
+#### Writer-time custody and effects (OD-5 and OD-4)
+
+Renew live supervised Runs first using their existing authority. Capture the roster, then
+acquire the finish owner's `serial` before brief `state` inspection and before writer
+admission. Live publication registers volatile custody before taking `serial`. Expiry
+holds that same ordering boundary through observation, lane-1 decision and settlement.
+Defer the affected member for volatile, parked or custody-pending state. Defer the
+whole pass with D unchanged when cold recovery has yet to establish a checked view or
+the recovery interlock cannot establish safety. D3 specifies whole-pass deferral for
+`report.recovery_required` or `!claims_allowed` at its recovery/admission check. Final
+wiring must establish this ordering and the separately signed progress requirement.
+The existing claim-admission predicate also represents other claim holds. Prove both
+requirements on final bytes before acceptance. No expiry progress grants claim authority. After the
+checked recovery view is established, prove progress past a known protected member
+without opening either claim route. The final wiring must prove no lock cycle and no
+publication race, including both synced cuts and repeat recovery.
+
+Observe the exact trusted `ExecutionIdentity` (boot ID, PID and start ticks) and supervision through the ordered
+supervisor/recovery check before the SQL unit. In the unit rebind project, task, Run,
+Agent, lineage, epoch, the restart binding and relevant generation and custody facts
+to the nominated identity. Sample checked UTC ms inside that decision after renewal.
+Use the latest stored deadline and strict `expires_at < now_ms`. Equality, a future
+lease, successor fence or unresolved renewal for a supervised Run preserves custody.
+A live handle, reused or unverifiable process identity, UTC jump or older daemon
+generation gives no authority to release a protected lease. A fresh SQL read alone
+does not order publication.
+
+| Fresh decision | Permitted effects |
+|---|---|
+| Positively ordinary terminal Run, including row 9 | Release only the current exact residue lease, using that lease's tuple rather than the historical finish token. Preserve terminal Run, result, Task, Retry, Agent, usage and totals. Record an atomically linked finding for proven stranded state. |
+| Ordinary unfinished Run with confirmed gone local process, trusted exact binding and proven ownership | Cancel Run and Task, remove that Task's Retry if present, idle its Agent and release its exact lease atomically. Stored ownership requires the current in-progress Task and the Run's Agent naming it in `current_task`, with no newer claim. |
+| Same unfinished guard with affirmative unownership | Cancel Run and release only its exact lease. Preserve Task, Retry and Agent. Coherent terminal or requeued Task state or verified reassignment can establish unownership when the trusted binding excludes successor release. Record an atomically linked finding for proven stranded state. |
+| Live or supervised, uncertain process or ownership, missing Run, damaged binding, protected or custody-pending | Preserve lease and domain rows. Use applicable diagnostics for preserved state. Time alone supplies neither unownership nor release authority. |
+| Both pre-existing no-lease residues | Preserve all rows. These are the absent Run leaving a claimed Task/Agent and the unowned closure leaving a Task in progress. No separate sweep. |
+
+`stranded_lease` is a per-project attention warning with Run subject and fixed title
+“A released lease left stranded work”. Facts contain checked Run and Task IDs, a checked
+32-character lowercase hex lineage, positive epoch and the Task-in-progress and Agent-busy
+flags (at least one true). The preserved Run names the Agent. Keep the facts within 512
+bytes and use the existing open-subject dedupe. The project, exact lease and stranded
+class identify the finding, and the step links it via the finding ID. Prove that dedupe preserves the exact attribution
+when a subject already has an open finding. An attention refusal
+rolls back the release and evidence. A fresh reader can use the ID or open-attention
+page without the lease. Owner acknowledgement consumes the finding and leaves it open
+indefinitely pending separately admitted resolution. The expiry of resolved attention
+does not remove it. This contract grants no other reconciliation, cleanup, signal, retry,
+accounting, acknowledgement or launch authority.
+
+#### Compatibility and rollback
+
+SQLite alone runs the job. The file reference provides ordered pages and typed attention
+with open, acknowledgement and dedupe, and refuses unsupported expiry evidence. Fakes
+provide in-memory CAS for engine controls; they supply no restart or ambiguous-commit
+proof. The protocol, peer and one-way 1.0 import remain as specified. The previous binary
+must refuse the migrated database as `NewerSchema` before decoding the new kind.
+
+Before activation, reverting the unused changes removes the new contract surfaces. After
+landing and before release, the rollback is to stop scheduling `leases.expire` and leave
+its table and attention inert; disposable development data can be re-imported from
+untouched 1.0 state. After release use a pre-upgrade backup or untouched 1.0 state with
+the corresponding binary. This loses changes made after the rollback point. There is
+no down-migration and the older binary cannot open migrated data. Qualify new-lineage
+restore with a foreign step row and historical attention independently of binary rollback.
 
 ## orch-peer
 
@@ -10839,8 +11115,8 @@ line nor a reason to withhold one, and a defect that Linux shows as well is hand
 | G4 Export then import reproduces every portable project row and blob hash, excluding authority markers (E41) | R80: `db_export_import::export_then_import_reproduces_every_row_and_hash`; consuming evidence must also prove E41 marker/file exclusions, backup history retention and old-lineage non-authority |
 | G5 Worker and task principals are refused | R53: `ops_authorization::worker_is_refused_what_the_matrix_denies`, `::task_is_refused_what_the_matrix_denies` |
 | G6 A second daemon refuses and names the holder | R30: `daemon_data_dir::second_daemon_refuses_and_names_the_holder` |
-| G8 A repeated change runs once; a changed body is refused | R45, R46: `ops_request_keys::a_repeated_change_runs_once`, `::same_key_with_a_different_body_is_refused` |
-| G9 Restore starts a new generation, reuses no pair of lineage and counter, lists and confirms. The owner amended this line on 2026-11-20 (AP11); the goal's text, quoted in Source, said "no epoch is reused" | R77, R78, R132: `restore_fencing::no_lineage_and_epoch_pair_is_reused_after_restore`, `::an_earlier_lineage_is_refused_after_a_restart`, `::restore_lists_reenabled_identities_and_tokens`, `::restore_without_confirmation_changes_nothing` |
+| G8 A dropped and repeated key-eligible change runs once and a changed body under the same live key is refused | R45, R46: `ops_request_keys::a_repeated_change_runs_once`, `::a_reply_lost_before_delivery_is_replayed`, `::same_key_with_a_different_body_is_refused`. Both inline definition apply forms require their own replay and changed-body checks. The two `input_transfer` forms are excluded as stated under [Request keys](#request-keys). |
+| G9 Restore starts a new generation, reuses no pair of lineage and counter, lists and confirms. The owner amended this line on 2026-11-20 (AP11); the goal's text, quoted in Source, said "no epoch is reused" | R77, R78, R132: `restore_fencing::no_lineage_and_epoch_pair_is_reused_after_restore`, `::an_earlier_lineage_is_refused_after_a_restart`, `::restore_lists_reenabled_identities_and_tokens`, `::restore_without_confirmation_changes_nothing` ; [D-1](#restore-disposition-and-finish-disclosure) disclosure and #596 evidence remain required |
 
 G7, retired on 2026-11-21: no gate of release 1.1, and nothing proves or fails it. The number is kept for
 references to the first run ([issue 98](https://github.com/yuxhuang/r-orch/issues/98)). As it stood: "G7
