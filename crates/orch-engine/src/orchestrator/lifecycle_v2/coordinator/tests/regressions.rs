@@ -316,15 +316,99 @@ enum CompletionRefusal {
     EffectsTraverseAfterCounterPark,
 }
 
+/// Below `HANG_GUARD`, so a hung E266 position fails with its stage and the
+/// coordinator's state before an inner guard can fail without them. It cannot
+/// interrupt a synchronous call, which only the job limit ends.
+const E266_POSITION_LIMIT: std::time::Duration = std::time::Duration::from_secs(90);
+
+/// What a timed-out E266 position reports. It waits for no lock and, holding
+/// only weak handles, changes no lifetime.
+#[derive(Default)]
+struct PositionWatch {
+    stage: std::cell::Cell<&'static str>,
+    wired: std::cell::OnceCell<(
+        std::sync::Weak<Runtime>,
+        std::sync::Weak<rq::Wire>,
+        std::sync::Weak<rq::SpoolWire>,
+    )>,
+}
+
+impl PositionWatch {
+    fn report(&self) -> String {
+        let stage = self.stage.get();
+        let Some((runtime, wire, spool)) = self.wired.get() else {
+            return format!("stage `{stage}`; no coordinator yet");
+        };
+        let (Some(runtime), Some(wire), Some(spool)) =
+            (runtime.upgrade(), wire.upgrade(), spool.upgrade())
+        else {
+            return format!("stage `{stage}`; coordinator dropped");
+        };
+        let workers = runtime.workers.try_lock().map_or_else(
+            |_| "locked".to_owned(),
+            |workers| {
+                format!(
+                    "unjoined={} retained={} completed={} failed={} blocked={}",
+                    workers.tasks.len(),
+                    workers.retained.len(),
+                    workers.report.completed,
+                    workers.report.failed,
+                    workers.report.blocked,
+                )
+            },
+        );
+        let jobs = runtime.cancels.try_lock().map_or_else(
+            |_| "locked".to_owned(),
+            |cancels| {
+                let jobs = cancels.iter().map(|(task, control)| {
+                    let phase = control.phase.try_lock().map_or("locked", |p| match *p {
+                        ControlPhase::Open => "open",
+                        ControlPhase::Cancelled => "cancelled",
+                        ControlPhase::Completing => "completing",
+                    });
+                    let child = control
+                        .supervision
+                        .try_lock()
+                        .map_or("locked", |c| if c.is_some() { "held" } else { "none" });
+                    format!("{task} phase={phase} child={child}")
+                });
+                jobs.collect::<Vec<_>>().join(", ")
+            },
+        );
+        format!(
+            "stage `{stage}`; coordinator closed={} failed={}; workers [{workers}]; \
+             jobs [{jobs}]; finish submissions={} callbacks={} persists={} traversals={} acks={}",
+            runtime.closed.load(Ordering::SeqCst),
+            runtime.failed.load(Ordering::SeqCst),
+            wire.submissions.load(Ordering::SeqCst),
+            wire.callbacks.load(Ordering::SeqCst),
+            spool.persists.load(Ordering::SeqCst),
+            spool.traversals.load(Ordering::SeqCst),
+            spool.ack_ok.load(Ordering::SeqCst),
+        )
+    }
+}
+
 #[tokio::test]
 async fn e266_successful_agent_reaches_each_criteria_refusal_and_settlement() {
     for position in 0..6 {
-        one_with_refusal(
+        let watch = PositionWatch::default();
+        let settlement = std::pin::pin!(one_watched(
             "e266_criteria",
             "sqlite",
             Some(CompletionRefusal::Criteria(position)),
-        )
-        .await;
+            &watch,
+        ));
+        // The pinned future outlives the timeout, so the report reads it undropped.
+        if tokio::time::timeout(E266_POSITION_LIMIT, settlement)
+            .await
+            .is_err()
+        {
+            panic!(
+                "E266 Criteria({position}) timed out after {E266_POSITION_LIMIT:?}: {}",
+                watch.report()
+            );
+        }
     }
 }
 
@@ -344,7 +428,17 @@ async fn one(case: &str, kind: &str) {
 }
 
 async fn one_with_refusal(case: &str, kind: &str, refusal: Option<CompletionRefusal>) {
+    one_watched(case, kind, refusal, &PositionWatch::default()).await;
+}
+
+async fn one_watched(
+    case: &str,
+    kind: &str,
+    refusal: Option<CompletionRefusal>,
+    watch: &PositionWatch,
+) {
     use std::os::unix::fs::PermissionsExt;
+    watch.stage.set("fixture setup");
     let f = Fixture::new(kind).await;
     let root = tempfile::tempdir().unwrap();
     std::fs::create_dir(root.path().join(".orchestry")).unwrap();
@@ -608,6 +702,16 @@ async fn one_with_refusal(case: &str, kind: &str, refusal: Option<CompletionRefu
     } else {
         Runtime::new(deps, spool.clone(), lineage).unwrap()
     };
+    let runtime = Arc::new(runtime);
+    if let (Some(wire), Some(spool)) = (&refusal_wire, &refusal_spool) {
+        let wired = (
+            Arc::downgrade(&runtime),
+            Arc::downgrade(wire),
+            Arc::downgrade(spool),
+        );
+        assert!(watch.wired.set(wired).is_ok());
+    }
+    watch.stage.set("dispatch");
     let request = Dispatch {
         task: "tsk_review01".into(),
         agent: "agent".into(),
@@ -1143,6 +1247,7 @@ async fn one_with_refusal(case: &str, kind: &str, refusal: Option<CompletionRefu
         );
         return;
     }
+    watch.stage.set("storage entry");
     storage.entered.notified().await;
     let working = root.path().join(".orchestry/workspaces/tsk_review01");
     if matches!(
@@ -1324,13 +1429,16 @@ async fn one_with_refusal(case: &str, kind: &str, refusal: Option<CompletionRefu
     } else {
         None
     };
+    watch.stage.set("completion outcome");
     let outcome = criterion_within("completion outcome", job.wait())
         .await
         .unwrap();
+    watch.stage.set("drain");
     let report = runtime.drain().await;
     if let (Some(fault), Some(wire), Some(spool)) = (refusal, refusal_wire, refusal_spool) {
         use crate::container::finish_spool::port::SpoolError;
 
+        watch.stage.set("settlement reads");
         let parked = matches!(fault, CompletionRefusal::EffectsTraverseAfterCounterPark);
         let view = f.storage.read(caller()).await.unwrap();
         let row = view
@@ -1431,7 +1539,9 @@ async fn one_with_refusal(case: &str, kind: &str, refusal: Option<CompletionRefu
             "E266 real worker {fault:?}: {outcome:?}, submitted Succeeded, durable {:?}, task {:?}, original child reaped",
             run.status, task.status
         );
+        watch.stage.set("shutdown");
         runtime.shutdown().await;
+        watch.stage.set("storage close");
         f.sqlite.as_ref().unwrap().close().await.unwrap();
         return;
     }
