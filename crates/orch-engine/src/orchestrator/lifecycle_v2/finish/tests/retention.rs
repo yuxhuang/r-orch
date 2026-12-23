@@ -7,21 +7,26 @@ use std::{
     time::Duration,
 };
 
+use orch_core::process::{EnvInheritance, SpawnOptions, StdioMode};
 use orch_core::store::{
     Caller, ConfigEntry, Entity, EntityKind, Lane, Principal, Storage, StorageExt,
     intents::{Intent, IntentPayload},
     retries::Retry,
 };
 use orch_domain::{AgentStatus, ApprovalPolicy, RunStatus, TaskStatus, WorkspaceMode};
+use tokio::io::AsyncReadExt;
 
 use crate::{
     container::{
         EngineSeams,
         assembly::{FileInactive, Inactive, build, build_file_native},
     },
-    orchestrator::lifecycle_v2::assembly::{
-        Job, Lifecycle, Request as Dispatch, recovery_fixture,
-        typed::{Finish, Settled},
+    orchestrator::lifecycle_v2::{
+        assembly::{
+            Job, Lifecycle, Request as Dispatch, recovery_fixture,
+            typed::{Finish, Settled},
+        },
+        coordinator::tests::gated_processes,
     },
 };
 
@@ -57,26 +62,46 @@ fn caller() -> Caller {
     }
 }
 
-fn git(root: &Path, args: &[&str]) -> String {
-    let output = std::process::Command::new("/usr/bin/git")
-        .args(args)
-        .current_dir(root)
-        .env_clear()
-        .env("HOME", root)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .output()
+/// Git through the gated process manager: a test may not build a process of its
+/// own (the daemon's spawn gate). `env -i` closes the inherited environment.
+async fn git(root: &Path, args: &[&str]) -> String {
+    let home = format!("HOME={}", root.display());
+    let closed = [
+        "-i",
+        home.as_str(),
+        "GIT_CONFIG_GLOBAL=/dev/null",
+        "GIT_CONFIG_NOSYSTEM=1",
+        "/usr/bin/git",
+    ];
+    let args: Vec<String> = closed.iter().chain(args).map(ToString::to_string).collect();
+    let options = SpawnOptions {
+        cwd: root.to_owned(),
+        env: Default::default(),
+        stdin: StdioMode::Ignore,
+        inherit_env: EnvInheritance::Full,
+    };
+    let child = gated_processes()
+        .spawn("/usr/bin/env", &args, options)
         .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout).unwrap()
+    let mut stdout = child.stdout.expect("piped stdout");
+    let mut stderr = child.stderr.expect("piped stderr");
+    let (mut output, mut error) = (String::new(), String::new());
+    let (read, logged, exit) = within("git", async {
+        tokio::join!(
+            stdout.read_to_string(&mut output),
+            stderr.read_to_string(&mut error),
+            child.exit.wait(),
+        )
+    })
+    .await;
+    read.unwrap();
+    logged.unwrap();
+    assert!(exit.success(), "{error}");
+    output
 }
 
 /// A private project: its configuration and a repository with one commit.
-fn project() -> tempfile::TempDir {
+async fn project() -> tempfile::TempDir {
     let root = tempfile::Builder::new()
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir()
@@ -89,9 +114,9 @@ fn project() -> tempfile::TempDir {
     )
     .unwrap();
     std::fs::write(path.join("base"), b"synthetic").unwrap();
-    git(path, &["init", "-b", "main"]);
+    git(path, &["init", "-b", "main"]).await;
     // Git's checked merge runs with a cleared environment.
-    git(path, &["config", "--local", "user.name", "Synthetic"]);
+    git(path, &["config", "--local", "user.name", "Synthetic"]).await;
     git(
         path,
         &[
@@ -100,9 +125,10 @@ fn project() -> tempfile::TempDir {
             "user.email",
             "synthetic@example.invalid",
         ],
-    );
-    git(path, &["add", "base"]);
-    git(path, &["commit", "-m", "base"]);
+    )
+    .await;
+    git(path, &["add", "base"]).await;
+    git(path, &["commit", "-m", "base"]).await;
     root
 }
 
@@ -145,7 +171,7 @@ const REMOVED: Workspace = Workspace {
     uncommitted: None,
 };
 
-fn observe(root: &Path, task: &str) -> Workspace {
+async fn observe(root: &Path, task: &str) -> Workspace {
     let path = workspace(root, task);
     let branch = git(
         root,
@@ -154,10 +180,12 @@ fn observe(root: &Path, task: &str) -> Workspace {
             "--format=%(refname) %(objectname)",
             &format!("refs/heads/orchestry/{task}"),
         ],
-    );
+    )
+    .await;
     Workspace {
         directory: path.is_dir(),
         registered: git(root, &["worktree", "list", "--porcelain"])
+            .await
             .lines()
             .any(|line| line == format!("worktree {}", path.display())),
         branch: Some(branch.trim().to_owned()).filter(|line| !line.is_empty()),
@@ -333,10 +361,11 @@ impl Daemon {
                     &format!("orchestry/{id}"),
                     path.to_str().unwrap(),
                 ],
-            );
+            )
+            .await;
             std::fs::write(path.join("marker"), id).unwrap();
-            git(&path, &["add", "marker"]);
-            git(&path, &["commit", "-m", "dependent work"]);
+            git(&path, &["add", "marker"]).await;
+            git(&path, &["commit", "-m", "dependent work"]).await;
             std::fs::write(path.join("uncommitted"), id).unwrap();
         }
         self.storage
@@ -369,7 +398,7 @@ impl Daemon {
 }
 
 async fn failed_workspaces_are_retained(backend: Backend, cascade: bool) {
-    let root = project();
+    let root = project().await;
     let path = root.path();
     let daemon = Daemon::open(backend, path).await;
     if cascade {
@@ -388,11 +417,10 @@ async fn failed_workspaces_are_retained(backend: Backend, cascade: bool) {
     } else {
         &[ROOT]
     };
-    let before: Vec<_> = tasks
-        .iter()
-        .copied()
-        .map(|id| (id, observe(path, id)))
-        .collect();
+    let mut before = Vec::new();
+    for &id in tasks {
+        before.push((id, observe(path, id).await));
+    }
     for (id, workspace) in &before {
         assert!(
             workspace.directory && workspace.registered,
@@ -418,7 +446,11 @@ async fn failed_workspaces_are_retained(backend: Backend, cascade: bool) {
         let view = daemon.storage.read(caller()).await.unwrap();
         assert!(view.read_lease(id).await.unwrap().is_none(), "{id}");
         assert!(view.read_retry(id).await.unwrap().is_none(), "{id}");
-        assert_eq!(&observe(path, id), expected, "failure retention for {id}");
+        assert_eq!(
+            &observe(path, id).await,
+            expected,
+            "failure retention for {id}"
+        );
     }
     let storage = daemon.storage.clone();
     let removals: Vec<_> = Daemon::intents(storage.as_ref())
@@ -431,7 +463,11 @@ async fn failed_workspaces_are_retained(backend: Backend, cascade: bool) {
         .collect();
     daemon.close().await;
     for (id, expected) in &before {
-        assert_eq!(&observe(path, id), expected, "shutdown retention for {id}");
+        assert_eq!(
+            &observe(path, id).await,
+            expected,
+            "shutdown retention for {id}"
+        );
     }
     let after_shutdown: Vec<_> = Daemon::intents(storage.as_ref())
         .await
@@ -446,7 +482,7 @@ async fn failed_workspaces_are_retained(backend: Backend, cascade: bool) {
 
 /// The same observer sees a live owner's approved removal and its done intent.
 async fn approved_workspace_is_removed(backend: Backend) {
-    let root = project();
+    let root = project().await;
     let path = root.path();
     let daemon = Daemon::open(backend, path).await;
     daemon
@@ -460,7 +496,7 @@ async fn approved_workspace_is_removed(backend: Backend) {
         .await;
     let job = daemon.dispatch(ROOT).await;
     let run = daemon.running(path).await;
-    let before = observe(path, ROOT);
+    let before = observe(path, ROOT).await;
     assert!(before.directory && before.registered && before.branch.is_some());
 
     std::fs::write(workspace(path, ROOT).join("release"), b"").unwrap();
@@ -468,7 +504,7 @@ async fn approved_workspace_is_removed(backend: Backend) {
     assert_eq!(answer.typed(), Settled::Finished(Finish::Committed));
     assert_eq!(daemon.run(&run).await.status, RunStatus::Succeeded);
     assert_eq!(daemon.task(ROOT).await.status, TaskStatus::Done);
-    assert_eq!(observe(path, ROOT), REMOVED);
+    assert_eq!(observe(path, ROOT).await, REMOVED);
     assert!(
         Daemon::intents(daemon.storage.as_ref())
             .await

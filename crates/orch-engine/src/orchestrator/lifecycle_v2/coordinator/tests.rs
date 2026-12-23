@@ -13,6 +13,13 @@ use orch_infra::{
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+/// The gated process manager, for a fixture in a file that may not name the
+/// concrete crate (ENGINE_INFRA_SITES).
+pub(in crate::orchestrator::lifecycle_v2) fn gated_processes()
+-> std::sync::Arc<dyn orch_core::process::ProcessManager> {
+    std::sync::Arc::new(orch_infra::process::SystemProcessManager)
+}
+
 mod cascade_events;
 mod disposal;
 mod elapsed_stop;
