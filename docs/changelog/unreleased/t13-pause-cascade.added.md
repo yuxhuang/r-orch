@@ -1,0 +1,1 @@
+The inactive SQLite goal pause now ends the run of a cancelled task that still holds a lease and records a stop for any recorded process in the same write; it refuses the whole pause only when a lease does not match one live run.

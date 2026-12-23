@@ -1,8 +1,8 @@
 //! Inactive R38 goal pause. One writer transaction pauses the goal and cancels
-//! the tasks 1.0's pause cancels. It refuses while one of them holds a lease, so
-//! none it cancels has a current run to stop: it writes no intent and performs
-//! nothing outside its transaction. A retrying task may still have a historical
-//! run, which the pause leaves as it is.
+//! the tasks 1.0's pause cancels, ending the execution each one's lease stands
+//! for as R37 does. It signals nothing: a recorded process is stopped by the
+//! `process.stop` intent that the same transaction writes, which R28 replays
+//! after the commit. A historical run of a cancelled task is left as it is.
 use std::sync::Arc;
 
 use orch_core::{
@@ -15,7 +15,7 @@ use orch_core::{
 };
 use orch_domain::{GoalStatus, Task, TaskStatus};
 
-use super::super::claim_v2;
+use super::{super::claim_v2, cancel::Execution};
 use crate::container::{held_launch::request_hash, restart_authority::Authority};
 
 /// The public operation that pauses a goal; it also activates and achieves one,
@@ -94,12 +94,18 @@ impl Transaction {
                     Some(assignee) => pending_tasks(unit, &request.goal, assignee)?,
                     None => Vec::new(),
                 };
-                // A lease belongs to its run even when expired, and only the
-                // run's owner settles it. Refuse before the first write: this
-                // callback commits whatever it has staged.
+                // Expiry does not end a lease, so an expired one still names
+                // the run to end. Rows that do not describe one execution are
+                // custody that recovery or the run's supervisor settles. Judge
+                // every lease before the first write: this callback commits
+                // whatever it has staged.
+                let mut executions = Vec::new();
                 for (task, _) in &pending {
-                    if unit.get_lease(&task.id)?.is_some() {
-                        return Ok(Outcome::ActiveExecution);
+                    if let Some(lease) = unit.get_lease(&task.id)? {
+                        match Execution::of(unit, lease)? {
+                            Some(execution) => executions.push(execution),
+                            None => return Ok(Outcome::ActiveExecution),
+                        }
                     }
                 }
 
@@ -113,6 +119,11 @@ impl Transaction {
                     task.updated_at = at.clone();
                     unit.update(Entity::Task(task), revision)?;
                     unit.delete_retry(&id)?;
+                }
+                // Before the autonomy write: an execution updates its agent at
+                // the revision read above.
+                for execution in executions {
+                    execution.end(unit, now)?;
                 }
                 if let Some(assignee) = &assignee {
                     end_autonomy_after_last_goal(unit, assignee)?;
