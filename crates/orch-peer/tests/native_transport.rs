@@ -2145,10 +2145,8 @@ async fn an_oversized_dispatch_changes_no_durable_row_and_a_fitting_one_beside_i
     // The control: the fitting task is claimed on the same fixture, which
     // consumes its due retry, so the unchanged retry above is the refusal's.
     let e = owner::open(root, data, &listener).await;
-    assert!(matches!(
-        e.dispatch("tsk_fits", "fits").await.unwrap(),
-        Outcome::Submitted { .. }
-    ));
+    let fits = e.dispatch("tsk_fits", "fits").await.unwrap();
+    assert!(matches!(fits, Outcome::Submitted { .. }), "{fits:?}");
     e.worker.until(1).await;
     let (_root, data) = e.close().await;
     let claimed = owner::durable(data.clone(), "wide").await;
