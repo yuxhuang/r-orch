@@ -6,11 +6,16 @@
 //! within [`LOOK_INTERVAL`]. A look reads the backlog before it decides, and
 //! again after a call that it made.
 //!
+//! A caller that has to go on observing while a call is in progress takes the
+//! two halves apart: [`WalCheckpoint::sample`] reads, and
+//! [`WalCheckpoint::call`] makes the call that the caller has chosen. Such a
+//! caller holds the due time itself.
+//!
 //! The due time is held in memory and nothing stores it, so it survives a
 //! restart only where the caller hands a saved one to [`WalCheckpoint::new`].
 
 use std::num::NonZeroU64;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use orch_core::clock::Clock;
@@ -18,7 +23,7 @@ use orch_core::store::wal::{
     CheckpointCall, CheckpointExtent, CheckpointFacts, WalBacklog, WalStore,
 };
 use orch_core::store::{Caller, Result};
-use tokio::time::Instant;
+use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::CancellationToken;
 
 use crate::maintenance::timer::next_due_at;
@@ -102,6 +107,15 @@ pub struct CallRecord {
     pub call: CheckpointCall,
 }
 
+/// One call, and what it establishes for the timer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Called {
+    pub record: CallRecord,
+    /// The due time that replaces the old one, in UTC milliseconds. `None`:
+    /// the call did not succeed (R137), or the time after it cannot be stored.
+    pub next_due_at: Option<i64>,
+}
+
 /// What R140 reports from memory, as of the last look.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct WalReports {
@@ -133,6 +147,12 @@ pub struct WalCheckpoint {
     caller: Caller,
     clock: Arc<dyn Clock>,
     stop: CancellationToken,
+    /// Locked for one bounded update at a time and never across a call, so
+    /// that a sample answers while a call is in progress.
+    state: Mutex<State>,
+}
+
+struct State {
     due_at: i64,
     not_before: Option<Instant>,
     failed_calls: u32,
@@ -156,33 +176,65 @@ impl WalCheckpoint {
             caller,
             clock,
             stop,
-            due_at,
-            not_before: None,
-            failed_calls: 0,
-            last_outcome: None,
-            over_ceiling: None,
+            state: Mutex::new(State {
+                due_at,
+                not_before: None,
+                failed_calls: 0,
+                last_outcome: None,
+                over_ceiling: None,
+            }),
         }
     }
 
     /// The due time of the next timer call, in UTC milliseconds.
     pub fn due_at(&self) -> i64 {
-        self.due_at
+        self.state().due_at
     }
 
     pub fn reports(&self) -> WalReports {
+        let state = self.state();
         WalReports {
-            failing_calls: (self.failed_calls >= FAILED_CALLS_REPORTED)
-                .then_some(self.failed_calls),
-            backlog_stays: self.over_ceiling.and_then(|over| {
+            failing_calls: (state.failed_calls >= FAILED_CALLS_REPORTED)
+                .then_some(state.failed_calls),
+            backlog_stays: state.over_ceiling.and_then(|over| {
                 let over_for = over.seen.duration_since(over.since);
                 (over_for > CEILING_GRACE).then_some(BacklogStays {
                     bytes: over.bytes,
                     over_for,
                     oldest_read: over.oldest_read,
-                    last_outcome: self.last_outcome,
+                    last_outcome: state.last_outcome,
                 })
             }),
         }
+    }
+
+    /// Read the backlog and keep R127's report of it. Makes no call. An error
+    /// keeps what the report holds.
+    pub fn sample(&self) -> Result<WalBacklog> {
+        // Read and applied under one lock, so that a read from before a
+        // complete call cannot be applied after it.
+        let mut state = self.state();
+        let backlog = self.store.wal_backlog(self.caller.clone())?;
+        state.watch_ceiling(backlog, Instant::now());
+        Ok(backlog)
+    }
+
+    /// Make one call for a trigger that the caller has chosen from a
+    /// [`sample`](Self::sample). Waits out the spacing from the call before
+    /// (R137) instead of refusing. `Ok(None)`: a stop came first and no call
+    /// was made. `Err`: the port refused the call, so none was made. The caller
+    /// awaits each call to its end before it makes the next.
+    pub async fn call(&self, trigger: Trigger) -> Result<Option<Called>> {
+        let not_before = self.state().not_before;
+        if let Some(at) = not_before.filter(|&at| at > Instant::now()) {
+            tokio::select! {
+                () = self.stop.cancelled() => return Ok(None),
+                () = sleep_until(at) => {}
+            }
+        }
+        let started = Instant::now();
+        let started_at = self.clock.now_ms();
+        self.submit(trigger, started, started_at).await
     }
 
     /// Read the backlog, and make one call if its size or the due time asks for
@@ -193,10 +245,9 @@ impl WalCheckpoint {
         if self.stop.is_cancelled() {
             return Ok(None);
         }
-        let backlog = self.store.wal_backlog(self.caller.clone())?;
+        let backlog = self.sample()?;
         let started = Instant::now();
-        self.watch_ceiling(backlog, started);
-        if self.not_before.is_some_and(|at| started < at) {
+        if self.state().not_before.is_some_and(|at| started < at) {
             return Ok(None);
         }
         let started_at = self.clock.now_ms();
@@ -205,37 +256,53 @@ impl WalCheckpoint {
             .is_some_and(|bytes| bytes >= SIZE_TRIGGER_BYTES)
         {
             Trigger::Size
-        } else if self.due_at <= started_at {
+        } else if self.due_at() <= started_at {
             Trigger::Timer
         } else {
             return Ok(None);
         };
 
+        let called = self.submit(trigger, started, started_at).await?;
+        Ok(called.map(|called| called.record))
+    }
+
+    /// The call itself, its record and what it leaves behind.
+    async fn submit(
+        &self,
+        trigger: Trigger,
+        started: Instant,
+        started_at: i64,
+    ) -> Result<Option<Called>> {
         // A stop can arrive during the reads above. Asked again here, with no
         // await between this and the call (R139).
         if self.stop.is_cancelled() {
             return Ok(None);
         }
         // Set before the call, so that a dropped look does not lift the limit.
-        self.not_before = Some(started + LOOK_INTERVAL);
+        self.state().not_before = Some(started + LOOK_INTERVAL);
         let result = self.store.checkpoint_wal(self.caller.clone()).await;
         let ended = Instant::now();
         if !matches!(result, Ok(CheckpointCall::Succeeded(_))) {
-            self.not_before = Some(ended + LOOK_INTERVAL);
+            self.state().not_before = Some(ended + LOOK_INTERVAL);
         }
         let call = result?;
 
         let (outcome, copied) = outcome_of(&call);
-        if outcome.completed() {
-            self.failed_calls = 0;
-            // An unrepresentable deadline is refused and the old one stays.
-            if let Some(next) = next_due_at(self.clock.now_ms(), PERIOD_MS) {
-                self.due_at = next;
+        // An unrepresentable deadline is refused and the old one stays.
+        let next_due_at = outcome
+            .completed()
+            .then(|| next_due_at(self.clock.now_ms(), PERIOD_MS))
+            .flatten();
+        {
+            let mut state = self.state();
+            if outcome.completed() {
+                state.failed_calls = 0;
+                state.due_at = next_due_at.unwrap_or(state.due_at);
+            } else {
+                state.failed_calls = state.failed_calls.saturating_add(1);
             }
-        } else {
-            self.failed_calls = self.failed_calls.saturating_add(1);
+            state.last_outcome = Some(outcome);
         }
-        self.last_outcome = Some(outcome);
         self.watch_ceiling_after(&call, ended);
 
         let record = CallRecord {
@@ -252,7 +319,14 @@ impl WalCheckpoint {
             ?record,
             "wal.checkpoint"
         );
-        Ok(Some(record))
+        Ok(Some(Called {
+            record,
+            next_due_at,
+        }))
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The ceiling after a call. A complete one left no frame, so the stay over
@@ -261,17 +335,20 @@ impl WalCheckpoint {
     /// read again because the one before the call does not count what it copied
     /// and the port assumes the larger one where it cannot tell. A refused read
     /// keeps what is held and does not lose the call's record.
-    fn watch_ceiling_after(&mut self, call: &CheckpointCall, ended: Instant) {
+    fn watch_ceiling_after(&self, call: &CheckpointCall, ended: Instant) {
+        let mut state = self.state();
         if let CheckpointCall::Succeeded(facts) = call
             && facts.extent == CheckpointExtent::Complete
         {
-            self.over_ceiling = None;
+            state.over_ceiling = None;
         }
         if let Ok(backlog) = self.store.wal_backlog(self.caller.clone()) {
-            self.watch_ceiling(backlog, ended);
+            state.watch_ceiling(backlog, ended);
         }
     }
+}
 
+impl State {
     fn watch_ceiling(&mut self, backlog: WalBacklog, now: Instant) {
         self.over_ceiling = backlog
             .bytes
@@ -320,9 +397,11 @@ mod tests {
     use std::sync::{Mutex, MutexGuard};
 
     use async_trait::async_trait;
+    use futures::{FutureExt, pin_mut};
     use orch_core::store::wal::WalFrames;
     use orch_core::store::{Principal, StoreError};
     use orch_core::test_support::{FIXED_NOW_MS, FixedClock};
+    use tokio::sync::Notify;
     use tokio::time::advance;
 
     use super::*;
@@ -351,6 +430,10 @@ mod tests {
         leaves: Option<WalBacklog>,
         /// Reads of the backlog are refused once the next call has returned.
         refuses_backlog_after: bool,
+        /// The next call does not return until this is notified.
+        held: Option<Arc<Notify>>,
+        /// When each call reached the store.
+        started: Vec<Instant>,
     }
 
     struct Fake {
@@ -394,14 +477,18 @@ mod tests {
         }
 
         async fn checkpoint_wal(&self, _caller: Caller) -> Result<CheckpointCall> {
-            let takes = {
+            let (takes, held) = {
                 let mut state = self.state();
                 state.calls += 1;
+                state.started.push(Instant::now());
                 if let Some(stop) = state.stop_during.take() {
                     stop.cancel();
                 }
-                state.takes
+                (state.takes, state.held.take())
             };
+            if let Some(held) = held {
+                held.notified().await;
+            }
             advance(takes).await;
             self.clock
                 .advance_ms(i64::try_from(takes.as_millis()).unwrap());
@@ -883,5 +970,134 @@ mod tests {
         assert_eq!(f.job.due_at(), FIXED_NOW_MS + 2_000 + PERIOD);
         f.wait(Duration::from_secs(600)).await;
         f.idle().await;
+    }
+
+    async fn made(f: &Fixture, trigger: Trigger) -> Called {
+        f.job.call(trigger).await.unwrap().expect("a call")
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_sample_reads_the_backlog_and_keeps_the_ceiling_report_without_a_call() {
+        let f = Fixture::due(FIXED_NOW_MS);
+        f.backlog(CEILING_BYTES + 1);
+        assert_eq!(f.job.sample().unwrap().bytes, Some(CEILING_BYTES + 1));
+        f.wait(CEILING_GRACE + MS).await;
+        f.job.sample().unwrap();
+        assert_eq!(
+            f.job.reports().backlog_stays.map(|stays| stays.over_for),
+            Some(CEILING_GRACE + MS)
+        );
+        f.fake.state().bytes = None;
+        assert_eq!(f.job.sample().unwrap().bytes, None);
+        assert_eq!(f.job.reports().backlog_stays, None);
+        // Due and over the size trigger, and still a sample made no call.
+        assert_eq!(f.calls(), 0);
+        f.fake.state().backlog_refused = true;
+        assert!(matches!(f.job.sample(), Err(StoreError::Unrepresentable)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_sample_answers_while_a_call_is_in_progress() {
+        let f = Fixture::due(FIXED_NOW_MS);
+        let held = Arc::new(Notify::new());
+        f.fake.state().held = Some(held.clone());
+        let call = f.job.call(Trigger::Timer);
+        pin_mut!(call);
+        assert!(call.as_mut().now_or_never().is_none());
+        assert_eq!(f.calls(), 1);
+        f.backlog(CEILING_BYTES + 1);
+        assert_eq!(f.job.sample().unwrap().bytes, Some(CEILING_BYTES + 1));
+        assert_eq!(f.job.reports(), WalReports::default());
+        assert_eq!(f.job.due_at(), FIXED_NOW_MS);
+        held.notify_one();
+        call.await.unwrap().expect("a call");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_call_records_the_trigger_it_was_given_and_gives_the_next_due() {
+        for trigger in [Trigger::Timer, Trigger::Size] {
+            // Neither due nor over the size trigger: its caller has decided.
+            let f = Fixture::due(DUE_LATER);
+            f.fake.state().takes = Duration::from_secs(7);
+            let called = made(&f, trigger).await;
+            assert_eq!(called.record.trigger, trigger);
+            assert_eq!(called.record.started_at, FIXED_NOW_MS);
+            assert_eq!(called.record.duration, Duration::from_secs(7));
+            assert_eq!(called.next_due_at, Some(FIXED_NOW_MS + 7_000 + PERIOD));
+            assert_eq!(f.job.due_at(), FIXED_NOW_MS + 7_000 + PERIOD);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_successful_call_gives_a_due() {
+        for answer in [CheckpointCall::Busy, CheckpointCall::Failed] {
+            let f = Fixture::due(FIXED_NOW_MS);
+            f.answer(Ok(answer));
+            assert_eq!(made(&f, Trigger::Timer).await.next_due_at, None);
+            assert_eq!(f.job.due_at(), FIXED_NOW_MS);
+        }
+        let f = Fixture::due(FIXED_NOW_MS);
+        f.answer(Err(StoreError::Unrepresentable));
+        assert!(matches!(
+            f.job.call(Trigger::Timer).await,
+            Err(StoreError::Unrepresentable)
+        ));
+        assert_eq!(f.job.due_at(), FIXED_NOW_MS);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_due_that_cannot_be_stored_is_not_given() {
+        let f = Fixture::due(FIXED_NOW_MS);
+        f.clock.advance_ms(i64::MAX - FIXED_NOW_MS);
+        let called = made(&f, Trigger::Timer).await;
+        assert_eq!(called.record.outcome, Outcome::NothingToCopy);
+        assert_eq!(called.next_due_at, None);
+        assert_eq!(f.job.due_at(), FIXED_NOW_MS);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_call_waits_out_the_spacing_instead_of_refusing() {
+        let f = Fixture::due(DUE_LATER);
+        made(&f, Trigger::Size).await;
+        advance(Duration::from_millis(300)).await;
+        made(&f, Trigger::Size).await;
+        // Start to start after a success.
+        let started = f.fake.state().started.clone();
+        assert_eq!(started[1] - started[0], LOOK_INTERVAL);
+
+        // From its end after a call that did not complete.
+        f.fake.state().takes = Duration::from_secs(5);
+        f.answer(Ok(CheckpointCall::Busy));
+        made(&f, Trigger::Size).await;
+        f.fake.state().takes = Duration::ZERO;
+        made(&f, Trigger::Size).await;
+        let started = f.fake.state().started.clone();
+        assert_eq!(
+            started[3] - started[2],
+            Duration::from_secs(5) + LOOK_INTERVAL
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_while_a_call_waits_submits_nothing() {
+        let f = Fixture::due(DUE_LATER);
+        made(&f, Trigger::Size).await;
+        let waiting = Instant::now();
+        let call = f.job.call(Trigger::Size);
+        pin_mut!(call);
+        assert!(call.as_mut().now_or_never().is_none());
+        f.stop.cancel();
+        assert_eq!(call.await.unwrap(), None);
+        // It does not sit out the rest of the wait either.
+        assert!(waiting.elapsed() < LOOK_INTERVAL);
+        assert_eq!(f.calls(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_during_the_wall_clock_read_of_a_call_submits_nothing() {
+        let f = Fixture::due(FIXED_NOW_MS);
+        f.fake.state().stop_during_now = Some(f.stop.clone());
+        assert_eq!(f.job.call(Trigger::Timer).await.unwrap(), None);
+        assert_eq!(f.calls(), 0);
     }
 }
