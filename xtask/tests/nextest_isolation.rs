@@ -192,6 +192,13 @@ const LEDGER: &[(&str, Verdict)] = &[
         ),
     ),
     (
+        "crates/orch-cli/tests/daemon_ownership_notice.rs",
+        Verdict::Scoped(
+            "the diagnostic at :140 reads only /proc/<pid>/stat for the fixture's direct \
+             daemon child, using its PID while the fixture retains the Child handle",
+        ),
+    ),
+    (
         "crates/orch-cli/tests/daemon_skew_two_binaries.rs",
         Verdict::Scoped(
             "the watch counts only processes that run from the pair's private hard links of \

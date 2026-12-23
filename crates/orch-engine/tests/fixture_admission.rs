@@ -35,7 +35,8 @@ fn open(root: &tempfile::TempDir, options: StorageOptions) -> SqliteStorage {
     SqliteStorage::open(Arc::new(data), options).unwrap()
 }
 
-/// Ends every wait of this file, so that a broken limit fails a test and cannot hang it.
+/// Bounds the busy writer callback's wait for release and the contested reader's
+/// wait for an admission result.
 const WATCHDOG: Duration = Duration::from_secs(30);
 
 /// The answer of a write in `lane` queued behind a transaction that stays open for
