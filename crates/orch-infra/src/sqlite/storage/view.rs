@@ -1,7 +1,8 @@
 use super::super::{
     cctg,
     entity_router::{EntityRead, EntityWrite, Family, Payload},
-    expiry, leases,
+    expiry, leases, task_page,
+    task_sql::TaskSql,
 };
 use super::*;
 use orch_core::store::expiry::{ExpiryJob, ExpiryStepKind};
@@ -328,6 +329,52 @@ impl SqliteStorage {
     }
     pub(in crate::sqlite) fn clock(&self) -> Arc<dyn Clock> {
         self.owner.shared.clock.clone()
+    }
+}
+
+/// Database-wide facts for `orch db status` (R72), as one snapshot observes them.
+#[allow(dead_code, reason = "private facts await T22 status wiring")]
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct DatabaseFacts {
+    /// The persisted number of the last applied migration (R21).
+    pub(super) schema_version: u32,
+    /// The journal mode, as SQLite names it.
+    pub(super) journal_mode: String,
+}
+
+impl Snapshot {
+    /// Query the schema version and journal mode. Neither is set or assumed.
+    #[allow(dead_code, reason = "private facts await T22 status wiring")]
+    pub(super) async fn database_facts(&self) -> store::Result<DatabaseFacts> {
+        self.call(|view| {
+            Ok(DatabaseFacts {
+                schema_version: view
+                    .tx
+                    .pragma_query_value(None, "user_version", |r| r.get(0))?,
+                journal_mode: view
+                    .tx
+                    .pragma_query_value(None, "journal_mode", |r| r.get(0))?,
+            })
+        })
+        .await
+    }
+
+    /// Count Task headers without loading details or walking a page.
+    #[allow(dead_code, reason = "private aggregate awaits T22 status wiring")]
+    pub(super) async fn task_count(&self) -> store::Result<u64> {
+        self.call(|view| {
+            let project = &view.caller.project;
+            TaskSql {
+                tx: view.tx,
+                project,
+                state: view.shared.state.clone(),
+                source: FailureSource::Reader,
+                disk: &view.shared.disk,
+            }
+            .ensure_visible()?;
+            Ok(task_page::count_project(view.tx, project)?)
+        })
+        .await
     }
 }
 

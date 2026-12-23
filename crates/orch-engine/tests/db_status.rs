@@ -8,22 +8,27 @@
 use std::{
     path::Path,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
+    time::Duration,
 };
 
 use async_trait::async_trait;
 use orch_core::store::{
     Caller, CommitEvidence, Lane, Principal, ReadSnapshot, Result, Storage, StorageExt, StoreError,
-    WriteWork, entity::Entity, wal::WalStore,
+    WriteWork,
+    entity::Entity,
+    wal::{WalBacklog, WalStore},
 };
 use orch_core::test_support::{assert_hermetic, make_task};
 use orch_domain::TaskStatus;
 use orch_engine::db_status::{self, DbStatus, DbStatusError, Missing, Origin};
 use orch_infra::{
     data_dir::{DataDir, Holder, LockKind},
-    sqlite::{SqliteStorage, StorageOptions},
+    sqlite::{
+        ConnectionRole, FailureSource, SqliteStorage, StorageOptions, Synchronous, open_connection,
+    },
 };
 
 const SENTINEL: &str = "private-sentinel";
@@ -44,9 +49,9 @@ fn owner(project: &str) -> Caller {
     )
 }
 
-fn open(root: &Path) -> SqliteStorage {
+fn data_dir(root: &Path) -> Arc<DataDir> {
     assert_hermetic(root);
-    let data = Arc::new(
+    Arc::new(
         DataDir::acquire(
             &root.join("data"),
             &Holder {
@@ -58,8 +63,11 @@ fn open(root: &Path) -> SqliteStorage {
             },
         )
         .unwrap(),
-    );
-    SqliteStorage::open(data, StorageOptions::default()).unwrap()
+    )
+}
+
+fn open(root: &Path) -> SqliteStorage {
+    SqliteStorage::open(data_dir(root), StorageOptions::default()).unwrap()
 }
 
 async fn add_task(storage: &SqliteStorage, project: &str, id: &str) {
@@ -166,25 +174,66 @@ async fn the_log_backlog_is_the_one_the_port_reports() {
     assert_eq!(report.wal_backlog_bytes, expected);
 }
 
-/// The real storage, which commits another task as soon as a snapshot is open and
-/// counts every other call a status read could make.
+#[derive(Clone, Copy)]
+enum OnSnapshot {
+    Open,
+    Refuse,
+    InsertLateTask,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Stage {
+    Wal,
+    OpenSnapshot,
+    SnapshotOpened,
+    Write,
+    DaemonWrite,
+    Checkpoint,
+}
+
+/// Observe the ports without replacing the snapshot's SQLite reads.
 struct Observed {
     inner: SqliteStorage,
-    reads: AtomicUsize,
-    writes: AtomicUsize,
-    checkpoints: AtomicUsize,
+    on_snapshot: OnSnapshot,
+    wal_sample: Option<WalBacklog>,
+    stages: Mutex<Vec<Stage>>,
+}
+
+impl Observed {
+    fn new(inner: SqliteStorage, on_snapshot: OnSnapshot) -> Self {
+        Self {
+            inner,
+            on_snapshot,
+            wal_sample: None,
+            stages: Mutex::default(),
+        }
+    }
+
+    fn record(&self, stage: Stage) {
+        self.stages.lock().unwrap().push(stage);
+    }
+
+    fn assert_stages(&self, expected: &[Stage]) {
+        assert_eq!(*self.stages.lock().unwrap(), expected);
+    }
 }
 
 #[async_trait]
 impl Storage for Observed {
     async fn read(&self, caller: Caller) -> Result<Box<dyn ReadSnapshot>> {
+        self.record(Stage::OpenSnapshot);
+        if matches!(self.on_snapshot, OnSnapshot::Refuse) {
+            return Err(StoreError::Backend(orch_core::Error::other("overloaded")));
+        }
         let snapshot = self.inner.read(caller).await?;
-        self.reads.fetch_add(1, Ordering::SeqCst);
-        add_task(&self.inner, "synthetic", "tsk_late").await;
+        self.record(Stage::SnapshotOpened);
+        if matches!(self.on_snapshot, OnSnapshot::InsertLateTask) {
+            add_task(&self.inner, "synthetic", "tsk_late").await;
+        }
         Ok(snapshot)
     }
     async fn write(&self, _: Caller, _: Lane, _: WriteWork) -> Result<()> {
-        self.writes.fetch_add(1, Ordering::SeqCst);
+        self.record(Stage::Write);
         Err(StoreError::Unrepresentable)
     }
     async fn write_daemon_owned(
@@ -194,18 +243,22 @@ impl Storage for Observed {
         _: WriteWork,
         _: Arc<dyn CommitEvidence>,
     ) -> Result<()> {
-        self.writes.fetch_add(1, Ordering::SeqCst);
+        self.record(Stage::DaemonWrite);
         Err(StoreError::Unrepresentable)
     }
 }
 
 #[async_trait]
 impl WalStore for Observed {
-    fn wal_backlog(&self, caller: Caller) -> Result<orch_core::store::wal::WalBacklog> {
-        self.inner.wal_backlog(caller)
+    fn wal_backlog(&self, caller: Caller) -> Result<WalBacklog> {
+        self.record(Stage::Wal);
+        match self.wal_sample {
+            Some(sample) => Ok(sample),
+            None => self.inner.wal_backlog(caller),
+        }
     }
     async fn checkpoint_wal(&self, _: Caller) -> Result<orch_core::store::wal::CheckpointCall> {
-        self.checkpoints.fetch_add(1, Ordering::SeqCst);
+        self.record(Stage::Checkpoint);
         Err(StoreError::Unrepresentable)
     }
 }
@@ -215,21 +268,92 @@ async fn the_count_comes_from_one_snapshot_and_nothing_is_written() {
     let root = tempfile::tempdir().unwrap();
     let inner = open(root.path());
     add_task(&inner, "synthetic", "tsk_a").await;
-    let storage = Observed {
-        inner,
-        reads: AtomicUsize::new(0),
-        writes: AtomicUsize::new(0),
-        checkpoints: AtomicUsize::new(0),
-    };
+    let storage = Observed::new(inner, OnSnapshot::InsertLateTask);
 
     let report = db_status::execute(&storage, &storage, owner("synthetic"), Origin::Local)
         .await
         .unwrap();
 
     assert_eq!(report.tasks, 1);
-    assert_eq!(storage.reads.load(Ordering::SeqCst), 1);
-    assert_eq!(storage.writes.load(Ordering::SeqCst), 0);
-    assert_eq!(storage.checkpoints.load(Ordering::SeqCst), 0);
+    storage.assert_stages(&[Stage::Wal, Stage::OpenSnapshot, Stage::SnapshotOpened]);
+}
+
+#[tokio::test]
+async fn an_unknown_wal_backlog_stays_distinct_from_zero_regardless_of_oldest_read() {
+    for bytes in [None, Some(0)] {
+        for oldest_read in [None, Some(Duration::from_secs(3))] {
+            let root = tempfile::tempdir().unwrap();
+            let inner = open(root.path());
+            add_task(&inner, "synthetic", "tsk_a").await;
+            let mut storage = Observed::new(inner, OnSnapshot::Open);
+            storage.wal_sample = Some(WalBacklog { bytes, oldest_read });
+
+            let report = db_status::execute(&storage, &storage, owner("synthetic"), Origin::Local)
+                .await
+                .unwrap();
+
+            assert_eq!(
+                (report.wal_backlog_bytes, report.oldest_read),
+                (bytes, oldest_read)
+            );
+            assert_eq!(report.tasks, 1);
+            storage.assert_stages(&[Stage::Wal, Stage::OpenSnapshot, Stage::SnapshotOpened]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn snapshot_refusal_after_a_wal_sample_returns_only_the_refusal() {
+    let root = tempfile::tempdir().unwrap();
+    let storage = Observed::new(open(root.path()), OnSnapshot::Refuse);
+
+    let error = db_status::execute(&storage, &storage, owner("synthetic"), Origin::Local)
+        .await
+        .unwrap_err();
+
+    assert!(matches!(
+        error,
+        DbStatusError::Store(StoreError::Backend(_))
+    ));
+    assert_eq!(error.to_string(), "overloaded");
+    storage.assert_stages(&[Stage::Wal, Stage::OpenSnapshot]);
+}
+
+#[tokio::test]
+async fn a_failed_task_list_after_opening_the_snapshot_returns_only_the_storage_error() {
+    let root = tempfile::tempdir().unwrap();
+    let data = data_dir(root.path());
+    let inner = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+    let task_id = format!("{SENTINEL}-id");
+    add_task(&inner, "synthetic", &task_id).await;
+    // Leave one task countable but make the list fail when it loads that task.
+    let removed = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal)
+        .unwrap()
+        .execute(
+            "DELETE FROM task_details WHERE project_id='synthetic' AND task_id=?1",
+            [&task_id],
+        )
+        .unwrap();
+    assert_eq!(removed, 1);
+    let state = inner.failure_state();
+    assert!(state.failure().is_none());
+    let storage = Observed::new(inner, OnSnapshot::Open);
+
+    let error = db_status::execute(&storage, &storage, owner("synthetic"), Origin::Local)
+        .await
+        .unwrap_err();
+
+    assert!(matches!(
+        error,
+        DbStatusError::Store(StoreError::Backend(_))
+    ));
+    assert_eq!(error.to_string(), "storage_unavailable");
+    storage.assert_stages(&[Stage::Wal, Stage::OpenSnapshot, Stage::SnapshotOpened]);
+    assert_eq!(
+        state.failure().unwrap().source,
+        FailureSource::Reader,
+        "the reader must have observed the damaged task during the list"
+    );
 }
 
 /// A storage that only counts how often it is reached.

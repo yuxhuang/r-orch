@@ -15,7 +15,7 @@ mod verify;
     unused_imports,
     reason = "internal retry verification awaits the db verify consumer"
 )]
-pub(in crate::sqlite) use verify::{RetryFinding, TaskName};
+pub(in crate::sqlite) use verify::{RetryFinding, RetryVerifyStop, TaskName};
 
 const CHUNKS: &str = "SELECT r.ordinal,r.sha256,r.size,b.size,b.storage_location
     FROM retry_blob_refs r LEFT JOIN blobs b ON b.project_id=r.project_id AND b.sha256=r.sha256
@@ -295,13 +295,15 @@ impl<'a> RetryReader<'a> {
     }
 
     /// The read check of one row without opening an object: its native columns,
-    /// its document and, behind a header, its chunk rows.
-    fn check_row(&self, row: &Raw) -> Result<()> {
+    /// its document and, behind a header, its chunk rows. Returns whether the
+    /// validated row contains a header.
+    fn check_row(&self, row: &Raw) -> Result<bool> {
         let (_, stored) = self.parse_document(row)?;
-        if let Stored::Blob(blob) = stored {
-            self.walk_chunks(&row.task, blob.bytes, |_| Ok(()))?;
-        }
-        Ok(())
+        let Stored::Blob(blob) = stored else {
+            return Ok(false);
+        };
+        self.walk_chunks(&row.task, blob.bytes, |_| Ok(()))?;
+        Ok(true)
     }
 
     /// Enumerates names conservatively, including orphan occurrences. This is

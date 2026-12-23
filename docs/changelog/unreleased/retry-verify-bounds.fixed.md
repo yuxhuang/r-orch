@@ -1,0 +1,1 @@
+The inactive SQLite retry verifier checks SQLite integrity before scanning retries and reports when its scan is incomplete. Oversized IDs in a damaged file can still exhaust memory during SQLite reads.
