@@ -9,8 +9,10 @@ tokio::task_local! {
 }
 
 impl SqliteStorage {
-    /// Observe the receipt of one ordinary SQLite port write. The scope is
-    /// local to the polling task, and must contain at most one write.
+    /// Observe the receipt of one ordinary SQLite port write: whether it was
+    /// refused as overloaded without its callback running, leaving nothing
+    /// behind. The scope is local to the polling task, and must contain at most
+    /// one write.
     pub async fn observe_not_started<T>(write: impl Future<Output = T>) -> (T, bool) {
         NOT_STARTED_REFUSAL
             .scope(std::cell::Cell::new(false), async {
@@ -245,7 +247,8 @@ impl RetainedWrite {
             && result.is_err()
             && retry_code.is_some()
             && matches!(outcome, WriteOutcome::RolledBack | WriteOutcome::NotStarted);
-        let refused = outcome == WriteOutcome::NotStarted
+        let unentered = outcome == WriteOutcome::NotStarted || self.episode.refused_unentered();
+        let refused = unentered
             && matches!(result, Err(SqliteError::Overloaded))
             && self.storage.owner.shared.state.ensure_available().is_ok();
         let result = match result {
@@ -386,6 +389,89 @@ mod tests {
         write.may_submit = false;
         write.pending = Some(tokio::task::spawn_blocking(move || receipt.wait()));
         write.receive().await.unwrap()
+    }
+
+    /// A writer whose clock stays at its base, with one Entities attempt whose
+    /// admission expires between BEGIN and the callback.
+    async fn expired_after_begin(
+        options: StorageOptions,
+    ) -> (WriteAttempt, bool, SqliteStorage, tempfile::TempDir) {
+        let (root, data) = crate::sqlite::test_data();
+        let (storage, control) =
+            crate::sqlite::test_support::open(Arc::new(data), options).unwrap();
+        control.expire_next_after_begin();
+        let mut write = storage.retained_write(owner(), store::Lane::Entities, None);
+        let (answer, receipt) = SqliteStorage::observe_not_started(
+            write.attempt(Box::new(|_| panic!("expired request entered its callback"))),
+        )
+        .await;
+        assert!(!control.expiry_pending());
+        drop(write);
+        (answer.unwrap(), receipt, storage, root)
+    }
+
+    #[tokio::test]
+    async fn only_a_clean_rollback_proves_a_post_begin_refusal() {
+        let (answer, receipt, storage, _root) =
+            expired_after_begin(StorageOptions::default()).await;
+        assert_eq!(answer.outcome, WriteOutcome::RolledBack);
+        assert!(!answer.retryable());
+        assert!(receipt);
+        storage.close().await.unwrap();
+
+        let (answer, receipt, _latched, _root) = expired_after_begin(StorageOptions {
+            writer_setup: Some(Box::new(|conn| {
+                use rusqlite::hooks::{
+                    AuthAction, AuthContext, Authorization, TransactionOperation,
+                };
+                conn.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+                    AuthAction::Transaction {
+                        operation: TransactionOperation::Rollback,
+                    } => Authorization::Deny,
+                    _ => Authorization::Allow,
+                }))
+                .unwrap();
+            })),
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(answer.outcome, WriteOutcome::Unknown);
+        assert!(answer.result.is_err());
+        assert!(!receipt, "an unproven rollback and a failed writer");
+    }
+
+    #[tokio::test]
+    async fn an_overload_answered_from_inside_the_callback_carries_no_receipt() {
+        let (_root, data) = crate::sqlite::test_data();
+        let storage = SqliteStorage::open(Arc::new(data), StorageOptions::default()).unwrap();
+        let mut write = storage.retained_write(owner(), store::Lane::Entities, None);
+        // Only an internal caller can answer the typed variant: a port callback
+        // can answer no more than its text.
+        let receipt = storage
+            .owner
+            .writer
+            .submit_episode(
+                super::super::super::Lane::Entities,
+                write.episode.clone(),
+                |_| Err::<(), _>(SqliteError::Overloaded),
+                || {},
+            )
+            .unwrap();
+        write.may_submit = false;
+        write.pending = Some(tokio::task::spawn_blocking(move || receipt.wait()));
+        let (answer, receipt) = SqliteStorage::observe_not_started(write.receive()).await;
+        let answer = answer.unwrap();
+        assert_eq!(answer.outcome, WriteOutcome::RolledBack);
+        assert!(
+            answer
+                .result
+                .unwrap_err()
+                .to_string()
+                .contains("overloaded")
+        );
+        assert!(!receipt);
+        drop(write);
+        storage.close().await.unwrap();
     }
 
     #[tokio::test]

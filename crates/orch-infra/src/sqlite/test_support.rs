@@ -11,6 +11,10 @@
 //! separate instance for concurrent unrelated writers. Failed callback/BEGIN
 //! attempts do not consume the fault. A successful settlement consumes it once.
 //!
+//! `CommitControl::expire_next_after_begin` is separate: it selects the next
+//! request whose BEGIN IMMEDIATE succeeds with its deadline still ahead, and
+//! answers it as expired there, before its callback. The rollback is real.
+//!
 //! ```no_run
 //! use orch_infra::sqlite::{StorageOptions, test_support::{open, CommitFault}};
 //! use orch_infra::data_dir::DataDir;
@@ -28,6 +32,7 @@
 //! ```
 use super::{Result, SqliteError, SqliteStorage, StorageOptions};
 use crate::data_dir::DataDir;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 
 /// Durable settlement hidden from the writer's receipt.
@@ -44,10 +49,19 @@ pub enum CommitFault {
 #[derive(Clone)]
 pub struct CommitControl {
     pending: Arc<Mutex<Option<CommitFault>>>,
+    expiry: Arc<AtomicBool>,
 }
 impl CommitControl {
-    pub(super) fn new(pending: Arc<Mutex<Option<CommitFault>>>) -> Self {
-        Self { pending }
+    pub(super) fn new(pending: Arc<Mutex<Option<CommitFault>>>, expiry: Arc<AtomicBool>) -> Self {
+        Self { pending, expiry }
+    }
+    /// Arm one admission expiry between BEGIN IMMEDIATE and the callback.
+    pub fn expire_next_after_begin(&self) {
+        self.expiry.store(true, Ordering::SeqCst);
+    }
+    /// Whether an armed expiry still waits for a request.
+    pub fn expiry_pending(&self) -> bool {
+        self.expiry.load(Ordering::SeqCst)
     }
     /// Arm the next COMMIT. Refuse to overwrite an unconsumed fault.
     pub fn arm(&self, fault: CommitFault) -> std::result::Result<(), AlreadyArmed> {
