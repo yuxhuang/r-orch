@@ -9,12 +9,17 @@
 //! The entry is for calls a connection makes. The daemon's own work has no
 //! session and does not pass here: it renews the runs it supervises whatever
 //! their deadline (R42).
+//!
+//! The intent reads and lease changes below are those handlers behind the entry.
+//! Each names its own operation and takes its authority, and the time of a
+//! renewal, from the same facts the entry decided on.
 
-use orch_core::store::Caller;
+use orch_core::store::intents::Intent;
 use orch_core::store::leases::Lease;
+use orch_core::store::{Caller, Storage};
 use orch_proto::error::ErrorBody;
 
-use super::{Authority, LeaseState, Subject, authorize, refusal};
+use super::{Authority, DaemonOperation, LeaseState, Subject, authorize, intents, leases, refusal};
 use crate::ops::OpContext;
 
 /// What the daemon recorded when it authenticated one connection.
@@ -37,14 +42,14 @@ pub(super) struct Served<'a> {
     pub(super) now_ms: i64,
 }
 
-/// `open` runs once, with the authenticated caller, for an admitted call, and not
-/// at all for a refused one.
-pub(super) fn enter<T>(
-    served: &Served<'_>,
-    connection: &OpContext,
-    authenticated: Option<&Authenticated>,
+/// `open` runs once, with the authority the matrix admitted, for an admitted
+/// call, and not at all for a refused one.
+pub(super) fn enter<'a, T>(
+    served: &Served<'a>,
+    connection: &'a OpContext,
+    authenticated: Option<&'a Authenticated>,
     subject: Subject<'_>,
-    open: impl FnOnce(Caller) -> T,
+    open: impl FnOnce(Authority<'a>) -> T,
 ) -> Result<T, ErrorBody> {
     let authenticated = authenticated
         .filter(|record| record.session_id == connection.session_id)
@@ -71,5 +76,75 @@ pub(super) fn enter<T>(
         lease,
     };
     authorize(&authority, subject)?;
-    Ok(open(authenticated.caller.clone()))
+    Ok(open(authority))
+}
+
+pub(super) async fn read_intent(
+    served: &Served<'_>,
+    connection: &OpContext,
+    authenticated: Option<&Authenticated>,
+    storage: &dyn Storage,
+    id: u64,
+) -> Result<Option<Intent>, ErrorBody> {
+    enter(
+        served,
+        connection,
+        authenticated,
+        Subject::Daemon(DaemonOperation::ReadIntents),
+        |authority| async move { intents::read_intent(storage, &authority, id).await },
+    )?
+    .await
+}
+
+pub(super) async fn read_pending_intents(
+    served: &Served<'_>,
+    connection: &OpContext,
+    authenticated: Option<&Authenticated>,
+    storage: &dyn Storage,
+    after: u64,
+    limit: usize,
+) -> Result<Vec<Intent>, ErrorBody> {
+    enter(
+        served,
+        connection,
+        authenticated,
+        Subject::Daemon(DaemonOperation::ReadIntents),
+        |authority| async move {
+            intents::read_pending_intents(storage, &authority, after, limit).await
+        },
+    )?
+    .await
+}
+
+pub(super) async fn renew_lease(
+    served: &Served<'_>,
+    connection: &OpContext,
+    authenticated: Option<&Authenticated>,
+    storage: &dyn Storage,
+) -> Result<Lease, ErrorBody> {
+    let now_ms = served.now_ms;
+    enter(
+        served,
+        connection,
+        authenticated,
+        Subject::Daemon(DaemonOperation::RenewLease),
+        |authority| async move { leases::renew_lease(storage, &authority, now_ms).await },
+    )?
+    .await
+}
+
+pub(super) async fn release_lease(
+    served: &Served<'_>,
+    connection: &OpContext,
+    authenticated: Option<&Authenticated>,
+    storage: &dyn Storage,
+) -> Result<Lease, ErrorBody> {
+    enter(
+        served,
+        connection,
+        authenticated,
+        Subject::Daemon(DaemonOperation::ReleaseLease),
+        |authority| async move { leases::release_lease(storage, &authority).await },
+    )?
+    .await
 }

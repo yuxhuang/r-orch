@@ -49,14 +49,15 @@ pub(super) async fn release_lease(
 
 #[cfg(test)]
 mod tests {
-    use orch_core::store::leases::{ClaimOutcome, LEASE_MS, NewLease};
+    use orch_core::store::leases::LEASE_MS;
     use orch_proto::error::{ErrorCode, Execution};
     use orch_proto::handshake::{CallerKind, SessionMode};
 
     use super::*;
     use crate::ops::authorization::LeaseState;
     use crate::ops::authorization::tests::{
-        PROJECT, Untouched, assert_refused, authority, owner, session, storages, task, worker,
+        PROJECT, Untouched, assert_refused, authority, claim, owner, session, storages, task,
+        worker,
     };
 
     fn held(current: &Lease) -> LeaseState<'_> {
@@ -135,26 +136,6 @@ mod tests {
             })
             .await;
         }
-    }
-
-    async fn claim(storage: &dyn Storage, run: &'static str, now_ms: i64) -> Lease {
-        let result = storage
-            .transaction(owner(PROJECT), Lane::Claims, move |unit| {
-                unit.claim_lease(
-                    &NewLease {
-                        task: "tsk_1".into(),
-                        agent: "agt_1".into(),
-                        run: run.into(),
-                    },
-                    now_ms,
-                )
-            })
-            .await
-            .unwrap();
-        let ClaimOutcome::Granted(lease) = result else {
-            panic!("expected to claim the lease, got {result:?}");
-        };
-        lease
     }
 
     #[tokio::test]
