@@ -2,12 +2,14 @@ use super::*;
 use crate::container::diagnostic_fixture::Fixture;
 use crate::container::finish_spool::port as spool_port;
 use crate::container::held_launch::tests::{factory_for, real};
+use orch_core::store::events::SequencedEvent;
 use orch_core::store::{
     CommitEvidence, Lane, ReadSnapshot, StorageExt, WriteWork,
     leases::{ClaimOutcome, NewLease},
 };
 use orch_core::test_support::{FakeSkillLoader, FixedClock, SeqIdGenerator};
 use orch_infra::{
+    process::{gate::SpawnWork, held::LinuxHeldProcessManager},
     sqlite::{SqliteStorage, StorageOptions, WriteOutcome},
     storage::v2::FileStorage,
 };
@@ -26,15 +28,64 @@ mod elapsed_stop;
 mod event_numbering;
 mod grace_waits;
 mod interrupted_usage;
+mod normal_finish_usage;
 mod preparing_overload;
 mod prespawn_usage;
 mod read_overload;
 mod regressions;
 mod renewal_overload;
 mod supervision_grace;
+mod withdrawn;
 
 pub(super) use regressions::OriginalProof;
 use regressions::{BlobHash, BoundFixture, Proof, SettleStage, finish_file_name};
+
+/// A fixture's files under a storage instance opened anew.
+struct Reopened {
+    storage: Arc<dyn Storage>,
+    sqlite: Option<SqliteStorage>,
+    /// Outlives storage readback and the SQLite worker join.
+    _root: tempfile::TempDir,
+}
+
+/// Open the fixture's files again, after every handle it held is gone. The
+/// SQLite data directory is locked again, so a handle that outlived shutdown
+/// fails here.
+fn reopen_fixture(kind: &str, f: Fixture) -> std::result::Result<Reopened, String> {
+    let Fixture {
+        root,
+        scratch,
+        storage,
+        sqlite,
+        ..
+    } = f;
+    drop((scratch, storage, sqlite));
+    if kind == "file" {
+        return Ok(Reopened {
+            storage: Arc::new(FileStorage::new(root.path().join("file"))),
+            sqlite: None,
+            _root: root,
+        });
+    }
+    let data = orch_infra::data_dir::DataDir::acquire(
+        &root.path().join("data"),
+        &orch_infra::data_dir::Holder {
+            kind: orch_infra::data_dir::LockKind::Daemon,
+            pid: std::process::id(),
+            started_at: "synthetic".into(),
+            binary_version: "test".into(),
+            executable: "/synthetic".into(),
+        },
+    )
+    .map_err(|_| "the data directory is still held".to_owned())?;
+    let sql = SqliteStorage::open(Arc::new(data), StorageOptions::default())
+        .map_err(|_| "reopen SQLite failed".to_owned())?;
+    Ok(Reopened {
+        storage: Arc::new(sql.clone()),
+        sqlite: Some(sql),
+        _root: root,
+    })
+}
 
 struct ObservedFinishSpool {
     inner: Arc<dyn FinishSpool>,
@@ -82,13 +133,24 @@ pub(in crate::orchestrator::lifecycle_v2) async fn steady_authority(
     f: &Fixture,
     kind: &str,
 ) -> SteadyAuthority {
+    steady_authority_with_stop(f, kind, Arc::new(AtomicBool::new(false))).await
+}
+
+async fn steady_authority_with_stop(
+    f: &Fixture,
+    kind: &str,
+    stop: Arc<AtomicBool>,
+) -> SteadyAuthority {
     use crate::container::restart_authority::Authority;
     use orch_core::clock::{ElapsedOrigin, ElapsedSample};
 
     #[derive(Debug)]
-    struct Steady;
+    struct Steady(Arc<AtomicBool>);
     impl orch_infra::clock::ElapsedSource for Steady {
         fn read(&mut self, session: &str) -> std::io::Result<ElapsedSample> {
+            if self.0.load(Ordering::Acquire) {
+                return Err(std::io::Error::other("synthetic elapsed source stopped"));
+            }
             Ok(ElapsedSample {
                 origin: ElapsedOrigin {
                     boot_id: "00000000-0000-4000-8000-000000000001".into(),
@@ -101,10 +163,13 @@ pub(in crate::orchestrator::lifecycle_v2) async fn steady_authority(
 
     if kind == "sqlite" {
         let sqlite = f.sqlite.as_ref().unwrap();
-        let authority =
-            Authority::begin_with_source(Arc::new(sqlite.clone()), caller(), Box::new(Steady))
-                .await
-                .unwrap();
+        let authority = Authority::begin_with_source(
+            Arc::new(sqlite.clone()),
+            caller(),
+            Box::new(Steady(stop)),
+        )
+        .await
+        .unwrap();
         return SteadyAuthority {
             authority: Arc::new(authority),
             storage: f.storage.clone(),
@@ -126,7 +191,7 @@ pub(in crate::orchestrator::lifecycle_v2) async fn steady_authority(
         .unwrap(),
     );
     let file = Arc::new(orch_infra::storage::v2::FileStorage::native(&data).unwrap());
-    let authority = Authority::begin_file(file.clone(), caller(), Some(Box::new(Steady)))
+    let authority = Authority::begin_file(file.clone(), caller(), Some(Box::new(Steady(stop))))
         .await
         .unwrap();
     SteadyAuthority {

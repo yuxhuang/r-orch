@@ -46,6 +46,31 @@ pub(crate) struct Lifecycle {
     pause: pause::Transaction,
 }
 
+/// The actual R37 and R38 entries over a test's own coordinator and authority,
+/// on either store.
+#[cfg(test)]
+impl Lifecycle {
+    pub(super) fn over(
+        inner: coordinator::Runtime,
+        authority: Arc<Authority>,
+        caller: Caller,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        let cancellation =
+            cancel::Transaction::new(authority.clone(), caller.clone(), clock.clone());
+        let pause = pause::Transaction::new(authority, caller, clock);
+        Self {
+            inner,
+            cancellation,
+            pause,
+        }
+    }
+
+    pub(super) fn runtime(&self) -> &coordinator::Runtime {
+        &self.inner
+    }
+}
+
 /// The live original child of one task, as this lifecycle holds it. It exists
 /// only in memory, only from the child's release until it is reaped, so a
 /// lifecycle that did not launch the child has none and no stored row can
@@ -528,12 +553,12 @@ impl Lifecycle {
         self.inner.cancel(task).await
     }
     /// Inactive R37 entry. Settle parked finishes before admitting cancellation
-    /// and share the claim gate with dispatch through the writer's reply.
+    /// and share the serial gate with dispatch through the writer's reply.
     pub(crate) async fn cancel_unleased(
         &self,
         request: cancel::Request,
     ) -> Result<cancel::Outcome, cancel::Error> {
-        let _gate = match self.inner.admit_claim().await {
+        let _gate = match self.inner.admit_transition().await {
             Ok(Ok(gate)) => gate,
             Ok(Err(_)) => return Ok(cancel::Outcome::RecoveryPending),
             Err(error) => return Err(cancel::Error::Admission(error.into())),
@@ -546,7 +571,7 @@ impl Lifecycle {
         &self,
         request: pause::Request,
     ) -> Result<pause::Outcome, cancel::Error> {
-        let _gate = match self.inner.admit_claim().await {
+        let _gate = match self.inner.admit_transition().await {
             Ok(Ok(gate)) => gate,
             Ok(Err(_)) => return Ok(pause::Outcome::RecoveryPending),
             Err(error) => return Err(cancel::Error::Admission(error.into())),
