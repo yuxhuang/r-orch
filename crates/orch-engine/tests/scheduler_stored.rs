@@ -11,8 +11,9 @@
 //! one fails the tick. "Retry decisions carried through a claim" (T14) takes one
 //! chosen pair from such a snapshot to its claim.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -33,8 +34,8 @@ use orch_core::store::leases::{LEASE_MS, Lease, LeaseRead, NewLease};
 use orch_core::store::retries::stream::{self, RetryTextPage, RetryTextRead, RetryTextSink};
 use orch_core::store::retries::{MAX_RETRY_ERROR_BYTES, Retry, RetryCursor, RetryPage, RetryRead};
 use orch_core::store::{
-    Caller, Entity, EntityKind, Filter, Lane, Page, PageRequest, Principal, ReadSnapshot, Record,
-    Revision, Sort, Storage, StorageExt, StoreError, WriteWork,
+    Caller, ConfigEntry, Entity, EntityKind, Filter, Lane, Page, PageRequest, Principal,
+    ReadSnapshot, Record, Revision, Sort, Storage, StorageExt, StoreError, WriteWork,
 };
 use orch_core::test_support::{FixedClock, make_agent, make_run, make_task};
 use orch_domain::TaskStatus::{self, Cancelled, Done, Failed, InProgress, Retrying, Review, Todo};
@@ -42,8 +43,8 @@ use orch_domain::{Agent, Goal, GoalStatus, RemoteRef, Run, RunStatus, Task};
 use orch_engine::scheduler::LegacyScheduler;
 use orch_engine::scheduler::metrics::{MonotonicClock, TickSample};
 use orch_engine::scheduler::stored::{
-    ClaimAttempt, Defect, MeasuredTick, PageSource, Selection, StoredInputError, TickContext,
-    TickSettings, TickSource, select,
+    Admission, AdmissionPolicy, ClaimAttempt, Defect, MeasuredTick, PageSource, Selection,
+    StoredInputError, TickContext, TickSettings, TickSource, select,
 };
 use orch_infra::blob::BlobHash;
 use orch_infra::data_dir::{DataDir, Holder, LockKind};
@@ -3106,32 +3107,27 @@ async fn an_unreadable_diagnostic_refuses_the_tick_and_keeps_the_last_sample(
 
 const DUE: i64 = 5_000;
 
-/// One pair chosen from a fresh snapshot, read one row to a page.
-async fn choose(
-    storage: &dyn Storage,
-    request: Request,
-    now_ms: i64,
-    max_local_runs: usize,
-) -> Option<Selection<LegacyScheduler>> {
-    let snapshot = storage.read(caller()).await.unwrap();
-    let settings = TickSettings::new(max_local_runs);
-    select(
-        LegacyScheduler,
-        snapshot.as_ref(),
-        1,
-        request,
-        now_ms,
-        settings,
-    )
-    .await
-    .unwrap()
+/// The daemon's admission of one test, over the store under test.
+type Desk<'a> = Admission<&'a dyn Storage>;
+
+fn admit(storage: &dyn Storage, max_local_runs: usize) -> Desk<'_> {
+    Admission::new(storage, caller(), AdmissionPolicy::new(max_local_runs))
 }
 
-/// The pair a tick at the deadline gives, with slots to spare.
-async fn due_pair(storage: &dyn Storage) -> Selection<LegacyScheduler> {
-    choose(storage, Request::Tick, DUE, 5)
+/// One pair chosen from a fresh snapshot, read one row to a page.
+async fn choose(
+    desk: &Desk<'_>,
+    request: Request,
+    now_ms: i64,
+) -> Option<Selection<LegacyScheduler>> {
+    select(LegacyScheduler, desk, 1, request, now_ms)
         .await
-        .expect("a pair")
+        .unwrap()
+}
+
+/// The pair a tick at the deadline gives.
+async fn due_pair(desk: &Desk<'_>) -> Selection<LegacyScheduler> {
+    choose(desk, Request::Tick, DUE).await.expect("a pair")
 }
 
 fn chosen(selection: &Selection<LegacyScheduler>) -> (&str, &str) {
@@ -3140,12 +3136,12 @@ fn chosen(selection: &Selection<LegacyScheduler>) -> (&str, &str) {
 }
 
 async fn attempt(
-    storage: &dyn Storage,
+    desk: &Desk<'_>,
     selection: Selection<LegacyScheduler>,
     run: &str,
 ) -> ClaimAttempt {
     selection
-        .claim(storage, caller(), run.into(), Arc::new(FixedClock::at(DUE)))
+        .claim(desk, caller(), run.into(), Arc::new(FixedClock::at(DUE)))
         .await
         .unwrap()
 }
@@ -3189,12 +3185,13 @@ async fn seed_tied_retries(storage: &dyn Storage) {
 /// order instead, one pair at a time.
 async fn tied_deadlines_are_claimed_one_by_one_in_stored_order(storage: &dyn Storage) {
     seed_tied_retries(storage).await;
-    assert!(choose(storage, Request::Tick, DUE - 1, 5).await.is_none());
+    let desk = admit(storage, 5);
+    assert!(choose(&desk, Request::Tick, DUE - 1).await.is_none());
     let agents_before = stored_rows(storage).await;
 
-    let first = due_pair(storage).await;
+    let first = due_pair(&desk).await;
     assert_eq!(chosen(&first), ("tsk_b", "agt_1"));
-    let ClaimAttempt::Claimed { task, run, lease } = attempt(storage, first, "run_b").await else {
+    let ClaimAttempt::Claimed { task, run, lease } = attempt(&desk, first, "run_b").await else {
         panic!("the first claim was not made");
     };
     let (Entity::Task(task), Entity::Run(run)) = (task.entity, run.entity) else {
@@ -3212,20 +3209,20 @@ async fn tied_deadlines_are_claimed_one_by_one_in_stored_order(storage: &dyn Sto
     // The claim saves no agent, so the order of tied agents is still the finish's.
     assert_eq!(agent_rows(&rows), agent_rows(&agents_before));
 
-    let second = due_pair(storage).await;
+    let second = due_pair(&desk).await;
     assert_eq!(chosen(&second), ("tsk_a", "agt_2"));
     assert!(matches!(
-        attempt(storage, second, "run_a").await,
+        attempt(&desk, second, "run_a").await,
         ClaimAttempt::Claimed { .. }
     ));
-    assert!(choose(storage, Request::Tick, DUE, 5).await.is_none());
+    assert!(choose(&desk, Request::Tick, DUE).await.is_none());
 }
 
 /// Forwards the real store's selection reads, with a malformed first retry cursor.
-struct MalformedRetrySnapshot<'a>(&'a dyn ReadSnapshot);
+struct MalformedRetrySnapshot(Box<dyn ReadSnapshot>);
 
 #[async_trait]
-impl ReadSnapshot for MalformedRetrySnapshot<'_> {
+impl ReadSnapshot for MalformedRetrySnapshot {
     fn caller(&self) -> &Caller {
         self.0.caller()
     }
@@ -3240,7 +3237,7 @@ impl ReadSnapshot for MalformedRetrySnapshot<'_> {
 }
 
 #[async_trait]
-impl RetryRead for MalformedRetrySnapshot<'_> {
+impl RetryRead for MalformedRetrySnapshot {
     async fn read_retry(&self, task: &str) -> Result<Option<Retry>, StoreError> {
         self.0.read_retry(task).await
     }
@@ -3263,7 +3260,7 @@ impl RetryRead for MalformedRetrySnapshot<'_> {
 }
 
 #[async_trait]
-impl LeaseRead for MalformedRetrySnapshot<'_> {
+impl LeaseRead for MalformedRetrySnapshot {
     async fn read_lease(&self, task: &str) -> Result<Option<Lease>, StoreError> {
         self.0.read_lease(task).await
     }
@@ -3277,10 +3274,10 @@ impl LeaseRead for MalformedRetrySnapshot<'_> {
     }
 }
 
-impl ExpiryRead for MalformedRetrySnapshot<'_> {}
+impl ExpiryRead for MalformedRetrySnapshot {}
 
 #[async_trait]
-impl FinishRead for MalformedRetrySnapshot<'_> {
+impl FinishRead for MalformedRetrySnapshot {
     async fn read_run_usage(&self, _: &str) -> Result<Option<RunUsage>, StoreError> {
         Err(StoreError::Unrepresentable)
     }
@@ -3295,7 +3292,7 @@ impl FinishRead for MalformedRetrySnapshot<'_> {
 }
 
 #[async_trait]
-impl IntentRead for MalformedRetrySnapshot<'_> {
+impl IntentRead for MalformedRetrySnapshot {
     async fn read_intent(&self, _: u64) -> Result<Option<Intent>, StoreError> {
         Err(StoreError::Unrepresentable)
     }
@@ -3306,7 +3303,7 @@ impl IntentRead for MalformedRetrySnapshot<'_> {
 }
 
 #[async_trait]
-impl AttentionRead for MalformedRetrySnapshot<'_> {
+impl AttentionRead for MalformedRetrySnapshot {
     async fn read_attention(&self, _: u64) -> Result<Option<Attention>, StoreError> {
         Err(StoreError::Unrepresentable)
     }
@@ -3322,7 +3319,7 @@ impl AttentionRead for MalformedRetrySnapshot<'_> {
 }
 
 #[async_trait]
-impl EventRead for MalformedRetrySnapshot<'_> {
+impl EventRead for MalformedRetrySnapshot {
     async fn read_events(
         &self,
         _: &str,
@@ -3342,7 +3339,7 @@ impl EventRead for MalformedRetrySnapshot<'_> {
 }
 
 #[async_trait]
-impl RetryTextRead for MalformedRetrySnapshot<'_> {
+impl RetryTextRead for MalformedRetrySnapshot {
     async fn read_retry_text(
         &self,
         _: Option<&RetryCursor>,
@@ -3354,21 +3351,40 @@ impl RetryTextRead for MalformedRetrySnapshot<'_> {
     }
 }
 
+/// The real store, whose snapshots are [`MalformedRetrySnapshot`]s.
+struct MalformedRetries<'a>(&'a dyn Storage);
+
+#[async_trait]
+impl Storage for MalformedRetries<'_> {
+    async fn read(&self, caller: Caller) -> Result<Box<dyn ReadSnapshot>, StoreError> {
+        Ok(Box::new(MalformedRetrySnapshot(self.0.read(caller).await?)))
+    }
+
+    async fn write(&self, caller: Caller, lane: Lane, work: WriteWork) -> Result<(), StoreError> {
+        self.0.write(caller, lane, work).await
+    }
+
+    async fn write_daemon_owned(
+        &self,
+        caller: Caller,
+        lane: Lane,
+        work: WriteWork,
+        evidence: Arc<dyn orch_core::store::CommitEvidence>,
+    ) -> Result<(), StoreError> {
+        self.0
+            .write_daemon_owned(caller, lane, work, evidence)
+            .await
+    }
+}
+
 /// A walk that cannot be trusted gives no selection, so there is nothing to claim.
 async fn a_malformed_continuation_refuses_selection_without_writing(storage: &dyn Storage) {
     seed_tied_retries(storage).await;
     let before = claimable_state(storage).await;
-    let snapshot = storage.read(caller()).await.unwrap();
+    let malformed = MalformedRetries(storage);
+    let desk = admit(&malformed, 5);
 
-    let refused = select(
-        LegacyScheduler,
-        &MalformedRetrySnapshot(snapshot.as_ref()),
-        1,
-        Request::Tick,
-        DUE,
-        TickSettings::new(5),
-    )
-    .await;
+    let refused = select(LegacyScheduler, &desk, 1, Request::Tick, DUE).await;
     let Err(StoredInputError::Incomplete { list, defect }) = refused else {
         panic!("selection did not propagate the malformed retry page");
     };
@@ -3381,13 +3397,14 @@ async fn a_malformed_continuation_refuses_selection_without_writing(storage: &dy
 /// outright (`overloaded`) when the winner holds the writer too long.
 async fn competing_claims_of_one_pair_grant_it_once(storage: &dyn Storage) {
     seed_tied_retries(storage).await;
-    let (one, two) = (due_pair(storage).await, due_pair(storage).await);
-    let late = due_pair(storage).await;
+    let desk = admit(storage, 5);
+    let (one, two) = (due_pair(&desk).await, due_pair(&desk).await);
+    let late = due_pair(&desk).await;
     assert_eq!(chosen(&one), chosen(&two));
     let clock: Arc<dyn Clock> = Arc::new(FixedClock::at(DUE));
     let results = tokio::join!(
-        one.claim(storage, caller(), "run_one".into(), Arc::clone(&clock)),
-        two.claim(storage, caller(), "run_two".into(), clock)
+        one.claim(&desk, caller(), "run_one".into(), Arc::clone(&clock)),
+        two.claim(&desk, caller(), "run_two".into(), clock)
     );
     let lost = |result: &Result<ClaimAttempt, StoreError>| match result {
         Ok(ClaimAttempt::Stale) => true,
@@ -3399,7 +3416,7 @@ async fn competing_claims_of_one_pair_grant_it_once(storage: &dyn Storage) {
             | (other, Ok(ClaimAttempt::Claimed { .. })) if lost(other)),
         "{results:?}"
     );
-    refused(storage, late, stale).await;
+    refused(&desk, late, stale).await;
     let (rows, leases, retries) = claimable_state(storage).await;
     assert_eq!((leases.len(), leases[0].epoch), (1, 1));
     assert_eq!(retries, [retry("tsk_a", DUE)]);
@@ -3420,12 +3437,13 @@ async fn competing_claims_of_one_pair_grant_it_once(storage: &dyn Storage) {
 
 /// The claim must write nothing and answer as `refused` says.
 async fn refused(
-    storage: &dyn Storage,
+    desk: &Desk<'_>,
     selection: Selection<LegacyScheduler>,
     refused: fn(&ClaimAttempt) -> bool,
 ) {
+    let storage = *desk.store();
     let before = claimable_state(storage).await;
-    let result = attempt(storage, selection, "run_refused").await;
+    let result = attempt(desk, selection, "run_refused").await;
     assert!(refused(&result), "{result:?}");
     assert_eq!(claimable_state(storage).await, before);
 }
@@ -3455,42 +3473,41 @@ async fn a_claim_rechecks_the_deadline_and_the_rules_in_its_unit(storage: &dyn S
     )
     .await;
     put_retries(storage, vec![retry("tsk_r", DUE)]).await;
+    let desk = admit(storage, 5);
 
     // The task is saved again, eligible as before.
-    let selection = due_pair(storage).await;
+    let selection = due_pair(&desk).await;
     set_status(storage, "tsk_r", Retrying).await;
-    refused(storage, selection, stale).await;
+    refused(&desk, selection, stale).await;
 
     // The retry is put back further than the tick time.
-    let selection = due_pair(storage).await;
+    let selection = due_pair(&desk).await;
     put_retries(storage, vec![retry("tsk_r", DUE + 1)]).await;
-    refused(storage, selection, stale).await;
+    refused(&desk, selection, stale).await;
     put_retries(storage, vec![retry("tsk_r", DUE)]).await;
 
     // A dependency is reopened.
-    let selection = due_pair(storage).await;
+    let selection = due_pair(&desk).await;
     set_status(storage, "tsk_dep", Review).await;
-    refused(storage, selection, stale).await;
+    refused(&desk, selection, stale).await;
     set_status(storage, "tsk_dep", Done).await;
 
     // A lease takes the scope.
-    let selection = due_pair(storage).await;
+    let selection = due_pair(&desk).await;
     let lease = claim(storage, "tsk_other", "agt_2", "run_scope").await;
-    refused(storage, selection, stale).await;
+    refused(&desk, selection, stale).await;
     release(storage, lease).await;
 
     // A running run takes the only local slot.
-    let selection = choose(storage, Request::Tick, DUE, 1)
-        .await
-        .expect("a pair");
+    let one_slot = admit(storage, 1);
+    let selection = due_pair(&one_slot).await;
     let launch = choose(
-        storage,
+        &one_slot,
         Request::Launch {
             task_id: "tsk_r".into(),
             override_retry_wait: true,
         },
         DUE,
-        1,
     )
     .await
     .expect("an override");
@@ -3500,15 +3517,15 @@ async fn a_claim_rechecks_the_deadline_and_the_rules_in_its_unit(storage: &dyn S
     )
     .await;
     let lease = claim(storage, "tsk_busy", "agt_2", "run_busy").await;
-    refused(storage, selection, stale).await;
-    refused(storage, launch, stale).await;
+    refused(&one_slot, selection, stale).await;
+    refused(&one_slot, launch, stale).await;
     release(storage, lease).await;
 
     // A lease with no run yet holds the agent in the lease port alone.
-    let selection = due_pair(storage).await;
+    let selection = due_pair(&desk).await;
     let lease = claim(storage, "tsk_busy", "agt_1", "run_unrecorded").await;
     refused(
-        storage,
+        &desk,
         selection,
         |result| matches!(result, ClaimAttempt::Held(lease) if lease.task == "tsk_busy"),
     )
@@ -3516,7 +3533,7 @@ async fn a_claim_rechecks_the_deadline_and_the_rules_in_its_unit(storage: &dyn S
     release(storage, lease).await;
 
     // The chosen agent is saved and moves behind the one it was tied with.
-    let selection = due_pair(storage).await;
+    let selection = due_pair(&desk).await;
     assert_eq!(chosen(&selection), ("tsk_r", "agt_1"));
     storage
         .transaction(caller(), Lane::Entities, |unit| {
@@ -3526,11 +3543,11 @@ async fn a_claim_rechecks_the_deadline_and_the_rules_in_its_unit(storage: &dyn S
         })
         .await
         .unwrap();
-    refused(storage, selection, stale).await;
-    let next = due_pair(storage).await;
+    refused(&desk, selection, stale).await;
+    let next = due_pair(&desk).await;
     assert_eq!(chosen(&next), ("tsk_r", "agt_2"));
     assert!(matches!(
-        attempt(storage, next, "run_r").await,
+        attempt(&desk, next, "run_r").await,
         ClaimAttempt::Claimed { .. }
     ));
 }
@@ -3551,16 +3568,17 @@ async fn an_explicit_override_skips_the_deadline_alone(storage: &dyn Storage) {
         task_id: task.into(),
         override_retry_wait,
     };
-    let early = choose(storage, launch("tsk_wait", false), DUE, 5).await;
+    let desk = admit(storage, 5);
+    let early = choose(&desk, launch("tsk_wait", false), DUE).await;
     assert!(early.is_none());
-    let spent = choose(storage, launch("tsk_spent", true), DUE, 5).await;
+    let spent = choose(&desk, launch("tsk_spent", true), DUE).await;
     assert!(spent.is_none());
 
-    let selection = choose(storage, launch("tsk_wait", true), DUE, 5)
+    let selection = choose(&desk, launch("tsk_wait", true), DUE)
         .await
         .expect("an override");
     put_retries(storage, vec![retry("tsk_wait", 3 * DUE)]).await;
-    let ClaimAttempt::Claimed { task, .. } = attempt(storage, selection, "run_early").await else {
+    let ClaimAttempt::Claimed { task, .. } = attempt(&desk, selection, "run_early").await else {
         panic!("the override was not claimed");
     };
     let Entity::Task(task) = task.entity else {
@@ -3594,14 +3612,17 @@ impl<F: Fn(WriteWork) -> WriteWork + Send + Sync> Storage for WriterProbe<'_, F>
         self.inner.write(caller, lane, (self.wrap)(work)).await
     }
 
+    /// The daemon's own work, its admission replacements, is not wrapped.
     async fn write_daemon_owned(
         &self,
-        _: Caller,
-        _: Lane,
-        _: WriteWork,
-        _: Arc<dyn orch_core::store::CommitEvidence>,
+        caller: Caller,
+        lane: Lane,
+        work: WriteWork,
+        evidence: Arc<dyn orch_core::store::CommitEvidence>,
     ) -> Result<(), StoreError> {
-        unreachable!("a claim is made for a caller")
+        self.inner
+            .write_daemon_owned(caller, lane, work, evidence)
+            .await
     }
 }
 
@@ -3610,18 +3631,22 @@ impl<F: Fn(WriteWork) -> WriteWork + Send + Sync> Storage for WriterProbe<'_, F>
 async fn a_claim_is_one_unit(storage: &dyn Storage) {
     seed_tied_retries(storage).await;
     let before = claimable_state(storage).await;
-    let writes = AtomicUsize::new(0);
+    let writes = Arc::new(AtomicUsize::new(0));
     let failing = WriterProbe::new(storage, |work| {
-        writes.fetch_add(1, Ordering::SeqCst);
+        let first = writes.fetch_add(1, Ordering::SeqCst) == 0;
         Box::new(move |unit| {
             work(unit)?;
-            Err(orch_core::Error::other(LATE_FAILURE).into())
+            if first {
+                return Err(orch_core::Error::other(LATE_FAILURE).into());
+            }
+            Ok(())
         })
     });
-    let error = due_pair(storage)
+    let desk = admit(&failing, 5);
+    let error = due_pair(&desk)
         .await
         .claim(
-            &failing,
+            &desk,
             caller(),
             "run_lost".into(),
             Arc::new(FixedClock::at(DUE)),
@@ -3632,9 +3657,8 @@ async fn a_claim_is_one_unit(storage: &dyn Storage) {
     assert_eq!(writes.load(Ordering::SeqCst), 1);
     assert_eq!(claimable_state(storage).await, before);
 
-    let ClaimAttempt::Claimed { lease, .. } =
-        attempt(storage, due_pair(storage).await, "run_kept").await
-    else {
+    let selection = due_pair(&desk).await;
+    let ClaimAttempt::Claimed { lease, .. } = attempt(&desk, selection, "run_kept").await else {
         panic!("the claim after the failure was not made");
     };
     assert_eq!(lease.epoch, 1, "the failed claim used no epoch");
@@ -3645,23 +3669,27 @@ async fn a_claim_is_one_unit(storage: &dyn Storage) {
 async fn a_delayed_claim_uses_the_shifted_retry_deadline_and_writer_time(storage: &dyn Storage) {
     seed(storage, vec![retrying("tsk_r")], vec![agent("agt_1")]).await;
     put_retries(storage, vec![retry("tsk_r", DUE)]).await;
-    let before_due = due_pair(storage).await;
-    let due = due_pair(storage).await;
+    let clock = Arc::new(FixedClock::at(DUE));
+    let writer_now = Arc::new(AtomicI64::new(DUE));
+    let writer = WriterProbe::new(storage, |work| {
+        let (clock, now) = (Arc::clone(&clock), Arc::clone(&writer_now));
+        Box::new(move |unit| {
+            clock.set_ms(now.load(Ordering::SeqCst));
+            work(unit)
+        })
+    });
+    let desk = admit(&writer, 5);
+    let before_due = due_pair(&desk).await;
+    let due = due_pair(&desk).await;
     let shifted = DUE + LEASE_MS + 1;
     put_retries(storage, vec![retry("tsk_r", shifted)]).await;
     let before = claimable_state(storage).await;
 
     for (selection, now_ms) in [(before_due, shifted - 1), (due, shifted)] {
-        let clock = Arc::new(FixedClock::at(DUE));
-        let writer = WriterProbe::new(storage, |work| {
-            let clock = Arc::clone(&clock);
-            Box::new(move |unit| {
-                clock.set_ms(now_ms);
-                work(unit)
-            })
-        });
+        clock.set_ms(DUE);
+        writer_now.store(now_ms, Ordering::SeqCst);
         let claim = selection
-            .claim(&writer, caller(), "run_delayed".into(), clock.clone())
+            .claim(&desk, caller(), "run_delayed".into(), clock.clone())
             .await
             .unwrap();
         if now_ms < shifted {
@@ -3706,15 +3734,15 @@ async fn a_goal_paused_after_selection_refuses_tick_and_explicit_override(storag
         .await
         .unwrap();
     put_retries(storage, vec![retry("tsk_r", DUE)]).await;
-    let tick = due_pair(storage).await;
+    let desk = admit(storage, 5);
+    let tick = due_pair(&desk).await;
     let launch = choose(
-        storage,
+        &desk,
         Request::Launch {
             task_id: "tsk_r".into(),
             override_retry_wait: true,
         },
         DUE,
-        5,
     )
     .await
     .expect("an override");
@@ -3736,7 +3764,7 @@ async fn a_goal_paused_after_selection_refuses_tick_and_explicit_override(storag
     let before = claimable_state(storage).await;
     let tick = tick
         .claim(
-            storage,
+            &desk,
             caller(),
             "run_tick".into(),
             Arc::new(FixedClock::at(DUE + 1)),
@@ -3745,7 +3773,7 @@ async fn a_goal_paused_after_selection_refuses_tick_and_explicit_override(storag
         .unwrap();
     assert!(stale(&tick), "{tick:?}");
     assert_eq!(claimable_state(storage).await, before);
-    refused(storage, launch, stale).await;
+    refused(&desk, launch, stale).await;
 }
 
 async fn a_claim_refuses_a_different_project_or_caller_before_opening_the_writer(
@@ -3764,37 +3792,755 @@ async fn a_claim_refuses_a_different_project_or_caller_before_opening_the_writer
     worker.principal = Principal::Worker {
         identity: "test-worker".into(),
     };
-    let worker_snapshot = storage.read(worker.clone()).await.unwrap();
+    let workers = Admission::new(storage, worker.clone(), AdmissionPolicy::new(5));
     let capture = Capture::default();
-    assert!(
-        select(
-            capture.clone(),
-            worker_snapshot.as_ref(),
-            1,
-            Request::Tick,
-            DUE,
-            TickSettings::new(5),
-        )
-        .await
-        .unwrap()
-        .is_none()
-    );
+    let chosen = select(capture.clone(), &workers, 1, Request::Tick, DUE).await;
+    assert!(chosen.unwrap().is_none());
     assert!(!capture.decided());
-    drop(worker_snapshot);
+    let desk = admit(&writer, 5);
     for other in [project, owner, worker] {
-        let result = due_pair(storage)
+        let result = due_pair(&desk)
             .await
             .claim(
-                &writer,
+                &desk,
                 other,
                 "run_refused".into(),
                 Arc::new(FixedClock::at(DUE)),
             )
             .await
             .unwrap();
-        assert!(stale(&result), "{result:?}");
+        assert!(unauthorized(&result), "{result:?}");
         assert_eq!(claimable_state(storage).await, before);
     }
+}
+
+// ── Claims bound to the daemon's admission (#1057) ──────────────────────────
+
+fn unauthorized(result: &ClaimAttempt) -> bool {
+    matches!(result, ClaimAttempt::Unauthorized)
+}
+
+fn granted(result: &ClaimAttempt) -> bool {
+    matches!(result, ClaimAttempt::Claimed { .. })
+}
+
+fn launch(task: &str) -> Request {
+    Request::Launch {
+        task_id: task.into(),
+        override_retry_wait: true,
+    }
+}
+
+/// `tsk_r` with a goal and a scope, a second task `tsk_busy` that holds
+/// nothing, and two tied agents.
+async fn seed_admission(storage: &dyn Storage) {
+    let mut chosen_task = retrying("tsk_r");
+    chosen_task.goal_id = Some("goal_work".into());
+    chosen_task.scope = Some(vec!["src/**".into()]);
+    seed(
+        storage,
+        vec![chosen_task, task("tsk_busy", Review)],
+        vec![agent("agt_1"), agent("agt_2")],
+    )
+    .await;
+    storage
+        .transaction(caller(), Lane::Entities, |unit| {
+            unit.create(Entity::Goal(Box::new(Goal {
+                id: "goal_work".into(),
+                title: "Synthetic goal".into(),
+                description: String::new(),
+                status: GoalStatus::Active,
+                assignee: None,
+                created_at: iso_from_epoch_ms(DUE),
+                updated_at: None,
+            })))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    put_retries(storage, vec![retry("tsk_r", DUE)]).await;
+}
+
+/// A replacement of the daemon's facts, and what can be selected after it.
+struct Change {
+    name: &'static str,
+    caller: Caller,
+    policy: AdmissionPolicy,
+    tick_after: bool,
+    launch_after: bool,
+}
+
+fn changes() -> Vec<Change> {
+    let change = |name, edit: fn(&mut AdmissionPolicy), tick_after, launch_after| {
+        let mut policy = AdmissionPolicy::new(5);
+        edit(&mut policy);
+        Change {
+            name,
+            caller: caller(),
+            policy,
+            tick_after,
+            launch_after,
+        }
+    };
+    let mut project = change("project substitution", |_| {}, false, false);
+    project.caller.project = "other-project".into();
+    vec![
+        change("generation rollover", |_| {}, true, true),
+        change(
+            "pause policy",
+            |p| {
+                p.tick.paused_goals.insert("goal_work".into());
+            },
+            false,
+            false,
+        ),
+        change(
+            "controller",
+            |p| p.tick.controller = Some("ctl_next".into()),
+            true,
+            true,
+        ),
+        change("local limit", |p| p.tick.max_local_runs = 0, false, false),
+        change("project limit", |p| p.run_cap = Some(0), false, false),
+        change("dispatch off", |p| p.dispatch = false, false, true),
+        change("launch denied", |p| p.explicit_launch = false, true, false),
+        change("disk floor", |p| p.below_disk_floor = true, false, false),
+        project,
+    ]
+}
+
+/// A selection is spent on the admission it was made under. Replacing that,
+/// for any reason, refuses it; the replacement's facts then decide what can be
+/// selected again.
+async fn a_replaced_admission_refuses_the_selection(storage: &dyn Storage) {
+    seed_admission(storage).await;
+    let desk = admit(storage, 5);
+    let open = || AdmissionPolicy::new(5);
+    for change in changes() {
+        desk.replace(caller(), open()).await.unwrap();
+        let tick = due_pair(&desk).await;
+        let explicit = choose(&desk, launch("tsk_r"), DUE).await.expect("a launch");
+        desk.replace(change.caller, change.policy).await.unwrap();
+        let before = claimable_state(storage).await;
+        for selection in [tick, explicit] {
+            let result = attempt(&desk, selection, "run_stale").await;
+            assert!(stale(&result), "{}: {result:?}", change.name);
+        }
+        assert_eq!(claimable_state(storage).await, before, "{}", change.name);
+        let tick = choose(&desk, Request::Tick, DUE).await;
+        assert_eq!(tick.is_some(), change.tick_after, "{}", change.name);
+        let explicit = choose(&desk, launch("tsk_r"), DUE).await;
+        assert_eq!(explicit.is_some(), change.launch_after, "{}", change.name);
+    }
+
+    // The unchanged control: one grant, the first of the epoch and the budget.
+    desk.replace(caller(), open()).await.unwrap();
+    let (first, second) = (due_pair(&desk).await, due_pair(&desk).await);
+    let ClaimAttempt::Claimed { task, lease, .. } = attempt(&desk, first, "run_once").await else {
+        panic!("the unchanged control was not granted");
+    };
+    let Entity::Task(task) = task.entity else {
+        panic!("expected task");
+    };
+    assert_eq!(
+        (lease.epoch, task.attempts),
+        (1, 2),
+        "no refusal spent either"
+    );
+    refused(&desk, second, stale).await;
+}
+
+/// A selection belongs to one admission: neither another one over the same
+/// store nor a retired one grants it.
+async fn another_or_a_retired_admission_grants_nothing(storage: &dyn Storage) {
+    seed_admission(storage).await;
+    let (desk, restarted) = (admit(storage, 5), admit(storage, 5));
+    let before = claimable_state(storage).await;
+    let carried = due_pair(&desk).await;
+    refused(&restarted, carried, stale).await;
+
+    let held = due_pair(&desk).await;
+    desk.retire().await.unwrap();
+    refused(&desk, held, stale).await;
+    assert!(choose(&desk, Request::Tick, DUE).await.is_none());
+    assert_eq!(claimable_state(storage).await, before);
+    let next = due_pair(&restarted).await;
+    assert!(granted(&attempt(&restarted, next, "run_next").await));
+}
+
+async fn put_run_cap(storage: &dyn Storage, value: &'static str) {
+    storage
+        .transaction(caller(), Lane::Entities, move |unit| {
+            let entry = Entity::Config(ConfigEntry {
+                key: "run_cap".into(),
+                value: value.into(),
+            });
+            match unit.get(EntityKind::Config, "run_cap")? {
+                Some(row) => unit.update(entry, row.revision)?,
+                None => unit.create(entry)?,
+            };
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+/// The writer counts the leases it finds against both project limits. The
+/// lease here has no run, so it holds no local slot and no agent: the limit
+/// alone refuses.
+async fn capacity_is_recounted_by_the_writer(storage: &dyn Storage) {
+    seed_admission(storage).await;
+    let mut policy = AdmissionPolicy::new(5);
+    policy.run_cap = Some(1);
+    let desk = Admission::new(storage, caller(), policy);
+
+    // The daemon's limit, consumed after the selection.
+    let selection = due_pair(&desk).await;
+    let lease = claim(storage, "tsk_busy", "agt_2", "run_other").await;
+    refused(&desk, selection, stale).await;
+    assert!(choose(&desk, Request::Tick, DUE).await.is_none());
+    release(storage, lease).await;
+
+    // The owner's stored cap, consumed after the selection.
+    let desk = admit(storage, 5);
+    put_run_cap(storage, "1").await;
+    let selection = due_pair(&desk).await;
+    let lease = claim(storage, "tsk_busy", "agt_2", "run_other").await;
+    refused(&desk, selection, stale).await;
+    release(storage, lease).await;
+
+    // The owner's stored cap, reduced after the selection.
+    let selection = due_pair(&desk).await;
+    put_run_cap(storage, "0").await;
+    refused(&desk, selection, stale).await;
+
+    // A cap that cannot be read is a storage error, not a refusal.
+    let selection = due_pair(&desk).await;
+    put_run_cap(storage, "not a number").await;
+    let before = claimable_state(storage).await;
+    let error = selection
+        .claim(
+            &desk,
+            caller(),
+            "run_unread".into(),
+            Arc::new(FixedClock::at(DUE)),
+        )
+        .await
+        .expect_err("an unreadable cap");
+    assert!(matches!(error, StoreError::Unrepresentable), "{error:?}");
+    assert_eq!(claimable_state(storage).await, before);
+
+    put_run_cap(storage, "1").await;
+    let selection = due_pair(&desk).await;
+    assert!(granted(&attempt(&desk, selection, "run_capped").await));
+}
+
+/// A row deleted and made again under its id has the old revision. The claim
+/// must still tell the two apart, for the task and for the agent.
+async fn a_row_replaced_at_an_equal_revision_is_refused(storage: &dyn Storage) {
+    seed(storage, vec![task("tsk_w", Todo)], vec![agent("agt_1")]).await;
+    let desk = admit(storage, 5);
+    for (kind, id) in [(EntityKind::Task, "tsk_w"), (EntityKind::Agent, "agt_1")] {
+        let selection = due_pair(&desk).await;
+        let (old, new) = storage
+            .transaction(caller(), Lane::Entities, move |unit| {
+                let old = unit.get(kind, id)?.expect("row");
+                unit.delete(kind, id, old.revision)?;
+                let new = unit.create(old.entity.clone())?;
+                Ok((old, new))
+            })
+            .await
+            .unwrap();
+        assert_eq!((&old.entity, old.revision), (&new.entity, new.revision));
+        refused(&desk, selection, stale).await;
+    }
+    let selection = due_pair(&desk).await;
+    assert!(granted(&attempt(&desk, selection, "run_w").await));
+}
+
+/// Start checks that no row of the chosen pair shows.
+async fn the_writer_rechecks_the_goal_and_scopes_in_progress(storage: &dyn Storage) {
+    seed_admission(storage).await;
+    set_scope(storage, "tsk_busy", "src/**").await;
+    let desk = admit(storage, 5);
+
+    // Overlapping work goes in progress with no lease to show for it.
+    let selection = due_pair(&desk).await;
+    set_status(storage, "tsk_busy", InProgress).await;
+    refused(&desk, selection, stale).await;
+    set_status(storage, "tsk_busy", Review).await;
+
+    // The goal the selection saw is gone. A later selection sees that and,
+    // as in 1.0, a deleted goal holds nothing back.
+    let selection = due_pair(&desk).await;
+    storage
+        .transaction(caller(), Lane::Entities, |unit| {
+            let row = unit.get(EntityKind::Goal, "goal_work")?.expect("goal");
+            unit.delete(EntityKind::Goal, "goal_work", row.revision)
+        })
+        .await
+        .unwrap();
+    refused(&desk, selection, stale).await;
+    let selection = due_pair(&desk).await;
+    assert!(granted(&attempt(&desk, selection, "run_r").await));
+}
+
+/// Parks one unit between its work and its commit.
+struct Park {
+    entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    go: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl Park {
+    /// The park, the news that its unit is in it and the way to let it go.
+    fn new() -> (
+        Arc<Self>,
+        tokio::sync::oneshot::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (entered, parked) = tokio::sync::oneshot::channel();
+        let (go, held) = std::sync::mpsc::channel();
+        let park = Arc::new(Self {
+            entered: Mutex::new(Some(entered)),
+            go: Mutex::new(held),
+        });
+        (park, parked, go)
+    }
+
+    fn wait(&self) {
+        let entered = self.entered.lock().unwrap().take().expect("one unit");
+        entered.send(()).expect("the test is waiting");
+        let go = self.go.lock().unwrap();
+        go.recv_timeout(Duration::from_secs(20)).expect("released");
+    }
+}
+
+/// A replacement or a retirement returns only after a claim already on the
+/// writer has committed, also when the claim's caller has stopped waiting.
+async fn replacement_during_a_claim(storage: &dyn Storage, abandoned: bool, retire: bool) {
+    seed_tied_retries(storage).await;
+    let (park, parked, go) = Park::new();
+    let writer = WriterProbe::new(storage, |work| {
+        let park = Arc::clone(&park);
+        Box::new(move |unit| {
+            work(unit)?;
+            park.wait();
+            Ok(())
+        })
+    });
+    let desk = admit(&writer, 5);
+    let selection = due_pair(&desk).await;
+    let mut claiming = Box::pin(selection.claim(
+        &desk,
+        caller(),
+        "run_parked".into(),
+        Arc::new(FixedClock::at(DUE)),
+    ));
+    tokio::select! {
+        result = &mut claiming => panic!("the claim did not park: {result:?}"),
+        entered = parked => entered.unwrap(),
+    }
+    let claiming = (!abandoned).then_some(claiming);
+    let mut replacing = Box::pin(async {
+        if retire {
+            desk.retire().await
+        } else {
+            desk.replace(caller(), AdmissionPolicy::new(1)).await
+        }
+    });
+    let early = tokio::time::timeout(Duration::from_millis(200), &mut replacing).await;
+    assert!(early.is_err(), "replaced while a grant was uncommitted");
+    go.send(()).unwrap();
+    replacing.await.unwrap();
+    let (_, leases, _) = claimable_state(storage).await;
+    assert_eq!(leases.len(), 1, "the grant is committed first");
+    if let Some(claiming) = claiming {
+        assert!(granted(&claiming.await.unwrap()));
+    }
+}
+
+async fn a_replacement_waits_for_a_claim_on_the_writer(storage: &dyn Storage) {
+    replacement_during_a_claim(storage, false, false).await;
+}
+
+async fn a_replacement_waits_for_an_abandoned_claim(storage: &dyn Storage) {
+    replacement_during_a_claim(storage, true, false).await;
+}
+
+async fn a_retirement_waits_for_a_claim_on_the_writer(storage: &dyn Storage) {
+    replacement_during_a_claim(storage, false, true).await;
+}
+
+/// A store whose request writes wait, outside the writer, until released.
+struct Delayed<'a> {
+    inner: &'a dyn Storage,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl Storage for Delayed<'_> {
+    async fn read(&self, caller: Caller) -> Result<Box<dyn ReadSnapshot>, StoreError> {
+        self.inner.read(caller).await
+    }
+
+    async fn write(&self, caller: Caller, lane: Lane, work: WriteWork) -> Result<(), StoreError> {
+        self.entered.notify_one();
+        self.release.notified().await;
+        self.inner.write(caller, lane, work).await
+    }
+
+    async fn write_daemon_owned(
+        &self,
+        caller: Caller,
+        lane: Lane,
+        work: WriteWork,
+        evidence: Arc<dyn orch_core::store::CommitEvidence>,
+    ) -> Result<(), StoreError> {
+        self.inner
+            .write_daemon_owned(caller, lane, work, evidence)
+            .await
+    }
+}
+
+/// The admission is asked about on the writer: a claim that entered the store
+/// before a replacement, and reaches the writer after it returned, is stale.
+async fn a_claim_reaching_the_writer_after_a_replacement_is_stale(storage: &dyn Storage) {
+    seed_tied_retries(storage).await;
+    let delayed = Delayed {
+        inner: storage,
+        entered: Default::default(),
+        release: Default::default(),
+    };
+    let desk = admit(&delayed, 5);
+    let selection = due_pair(&desk).await;
+    let before = claimable_state(storage).await;
+    let mut claiming = Box::pin(selection.claim(
+        &desk,
+        caller(),
+        "run_late".into(),
+        Arc::new(FixedClock::at(DUE)),
+    ));
+    tokio::select! {
+        result = &mut claiming => panic!("the claim did not wait: {result:?}"),
+        () = delayed.entered.notified() => {}
+    }
+    desk.replace(caller(), AdmissionPolicy::new(5))
+        .await
+        .unwrap();
+    delayed.release.notify_one();
+    let result = claiming.await.unwrap();
+    assert!(stale(&result), "{result:?}");
+    assert_eq!(claimable_state(storage).await, before);
+}
+
+/// A store whose daemon writes fail: a replacement cannot be fenced.
+struct Unfenced<'a>(&'a dyn Storage);
+
+#[async_trait]
+impl Storage for Unfenced<'_> {
+    async fn read(&self, caller: Caller) -> Result<Box<dyn ReadSnapshot>, StoreError> {
+        self.0.read(caller).await
+    }
+
+    async fn write(&self, caller: Caller, lane: Lane, work: WriteWork) -> Result<(), StoreError> {
+        self.0.write(caller, lane, work).await
+    }
+
+    async fn write_daemon_owned(
+        &self,
+        _: Caller,
+        _: Lane,
+        _: WriteWork,
+        _: Arc<dyn orch_core::store::CommitEvidence>,
+    ) -> Result<(), StoreError> {
+        Err(orch_core::Error::other(LATE_FAILURE).into())
+    }
+}
+
+/// A replacement that cannot be fenced leaves nothing admitted.
+async fn an_unfenced_replacement_leaves_admission_closed(storage: &dyn Storage) {
+    seed_tied_retries(storage).await;
+    let unfenced = Unfenced(storage);
+    let desk = admit(&unfenced, 5);
+    let selection = due_pair(&desk).await;
+    let error = desk
+        .replace(caller(), AdmissionPolicy::new(5))
+        .await
+        .expect_err("not fenced");
+    assert!(error.to_string().contains(LATE_FAILURE), "{error}");
+    let before = claimable_state(storage).await;
+    let result = attempt(&desk, selection, "run_closed").await;
+    assert!(stale(&result), "{result:?}");
+    assert!(choose(&desk, Request::Tick, DUE).await.is_none());
+    assert_eq!(claimable_state(storage).await, before);
+}
+
+/// How one daemon-owned write of a [`Fences`] store goes.
+enum Fence {
+    /// Refused before its work runs.
+    Refused,
+    /// Its work runs, then its unit fails and is rolled back.
+    RolledBack,
+    /// The store's own, once the test opens it.
+    Held(tokio::sync::oneshot::Receiver<()>),
+    /// Its work runs, then parks its unit before commit.
+    Parked(Arc<Park>),
+}
+
+/// A store whose daemon-owned writes, which are an admission's fences, go as
+/// scripted in the order they are asked for, and past the script as the
+/// store's own.
+struct Fences<'a> {
+    inner: &'a dyn Storage,
+    script: Mutex<VecDeque<Fence>>,
+}
+
+impl<'a> Fences<'a> {
+    fn new(inner: &'a dyn Storage) -> Self {
+        let script = Mutex::default();
+        Self { inner, script }
+    }
+
+    fn next(&self, fence: Fence) {
+        self.script.lock().unwrap().push_back(fence);
+    }
+
+    /// Hold the next unscripted fence until the returned sender opens it.
+    fn hold(&self) -> tokio::sync::oneshot::Sender<()> {
+        let (open, held) = tokio::sync::oneshot::channel();
+        self.next(Fence::Held(held));
+        open
+    }
+}
+
+#[async_trait]
+impl Storage for Fences<'_> {
+    async fn read(&self, caller: Caller) -> Result<Box<dyn ReadSnapshot>, StoreError> {
+        self.inner.read(caller).await
+    }
+
+    async fn write(&self, caller: Caller, lane: Lane, work: WriteWork) -> Result<(), StoreError> {
+        self.inner.write(caller, lane, work).await
+    }
+
+    async fn write_daemon_owned(
+        &self,
+        caller: Caller,
+        lane: Lane,
+        work: WriteWork,
+        evidence: Arc<dyn orch_core::store::CommitEvidence>,
+    ) -> Result<(), StoreError> {
+        let fence = self.script.lock().unwrap().pop_front();
+        let work: WriteWork = match fence {
+            None => work,
+            Some(Fence::Refused) => return Err(orch_core::Error::other(LATE_FAILURE).into()),
+            Some(Fence::RolledBack) => Box::new(move |unit| {
+                work(unit)?;
+                Err(orch_core::Error::other(LATE_FAILURE).into())
+            }),
+            Some(Fence::Held(open)) => {
+                open.await.expect("the test opens the fence");
+                work
+            }
+            Some(Fence::Parked(park)) => Box::new(move |unit| {
+                work(unit)?;
+                park.wait();
+                Ok(())
+            }),
+        };
+        self.inner
+            .write_daemon_owned(caller, lane, work, evidence)
+            .await
+    }
+}
+
+/// Whether the admission gives a tick pair and an explicit launch pair.
+async fn selectable(desk: &Desk<'_>) -> (bool, bool) {
+    let tick = choose(desk, Request::Tick, DUE).await.is_some();
+    let launch = choose(desk, launch("tsk_b"), DUE).await.is_some();
+    (tick, launch)
+}
+
+/// Facts that admit a tick and no explicit launch.
+fn ticks_alone() -> AdmissionPolicy {
+    let mut policy = AdmissionPolicy::new(5);
+    policy.explicit_launch = false;
+    policy
+}
+
+/// Facts that admit an explicit launch and no tick.
+fn launches_alone() -> AdmissionPolicy {
+    let mut policy = AdmissionPolicy::new(5);
+    policy.dispatch = false;
+    policy
+}
+
+/// The unchanged control: a fenced replacement admits again and grants once.
+async fn a_fenced_replacement_grants_once(desk: &Desk<'_>) {
+    desk.replace(caller(), AdmissionPolicy::new(5))
+        .await
+        .unwrap();
+    let (first, second) = (due_pair(desk).await, due_pair(desk).await);
+    let ClaimAttempt::Claimed { lease, .. } = attempt(desk, first, "run_fenced").await else {
+        panic!("the fenced replacement did not grant");
+    };
+    assert_eq!(lease.epoch, 1, "no refusal spent one");
+    refused(desk, second, stale).await;
+}
+
+/// The fence's work runs and its unit does not commit: its facts stay out.
+async fn a_rolled_back_fence_admits_nothing(storage: &dyn Storage) {
+    seed_tied_retries(storage).await;
+    let fences = Fences::new(storage);
+    let desk = admit(&fences, 5);
+    let selection = due_pair(&desk).await;
+    fences.next(Fence::RolledBack);
+    let error = desk
+        .replace(caller(), AdmissionPolicy::new(5))
+        .await
+        .expect_err("not fenced");
+    assert!(error.to_string().contains(LATE_FAILURE), "{error}");
+    let before = claimable_state(storage).await;
+    assert_eq!(selectable(&desk).await, (false, false), "rolled back");
+    refused(&desk, selection, stale).await;
+    assert_eq!(claimable_state(storage).await, before);
+    a_fenced_replacement_grants_once(&desk).await;
+}
+
+/// Of two overlapping replacements the newer one's facts are admitted, after
+/// its own fence has succeeded and not under the older one's, whichever of the
+/// two settles first.
+async fn a_replacement_is_admitted_by_its_own_fence(storage: &dyn Storage) {
+    seed_tied_retries(storage).await;
+    let fences = Fences::new(storage);
+    let desk = admit(&fences, 5);
+
+    let (open_older, open_newer) = (fences.hold(), fences.hold());
+    let mut older = Box::pin(desk.replace(caller(), ticks_alone()));
+    let mut newer = Box::pin(desk.replace(caller(), launches_alone()));
+    assert!(futures::poll!(older.as_mut()).is_pending());
+    assert!(futures::poll!(newer.as_mut()).is_pending());
+    open_older.send(()).unwrap();
+    older.await.unwrap();
+    assert_eq!(selectable(&desk).await, (false, false), "not yet fenced");
+    open_newer.send(()).unwrap();
+    newer.await.unwrap();
+    assert_eq!(selectable(&desk).await, (false, true));
+
+    let open_older = fences.hold();
+    let mut older = Box::pin(desk.replace(caller(), launches_alone()));
+    assert!(futures::poll!(older.as_mut()).is_pending());
+    desk.replace(caller(), ticks_alone()).await.unwrap();
+    assert_eq!(selectable(&desk).await, (true, false));
+    open_older.send(()).unwrap();
+    older.await.unwrap();
+    assert_eq!(selectable(&desk).await, (true, false), "superseded");
+    a_fenced_replacement_grants_once(&desk).await;
+}
+
+/// The newer replacement cannot be fenced. The older one's fence, settling
+/// afterwards, admits neither.
+async fn a_failed_newer_replacement_leaves_admission_closed(storage: &dyn Storage) {
+    seed_tied_retries(storage).await;
+    let fences = Fences::new(storage);
+    let desk = admit(&fences, 5);
+    let selection = due_pair(&desk).await;
+    let open_older = fences.hold();
+    fences.next(Fence::Refused);
+    let mut older = Box::pin(desk.replace(caller(), ticks_alone()));
+    assert!(futures::poll!(older.as_mut()).is_pending());
+    desk.replace(caller(), launches_alone())
+        .await
+        .expect_err("not fenced");
+    open_older.send(()).unwrap();
+    older.await.unwrap();
+    let before = claimable_state(storage).await;
+    assert_eq!(selectable(&desk).await, (false, false), "neither");
+    refused(&desk, selection, stale).await;
+    assert_eq!(claimable_state(storage).await, before);
+    a_fenced_replacement_grants_once(&desk).await;
+}
+
+/// The caller goes while its fence is on the writer. The fence still commits,
+/// and nobody is left to have seen it succeed: nothing is admitted.
+async fn an_abandoned_replacement_admits_nothing(storage: &dyn Storage) {
+    seed_tied_retries(storage).await;
+    let fences = Fences::new(storage);
+    let desk = admit(&fences, 5);
+    let selection = due_pair(&desk).await;
+    let (park, parked, go) = Park::new();
+    fences.next(Fence::Parked(park));
+    let mut replacing = Box::pin(desk.replace(caller(), AdmissionPolicy::new(5)));
+    tokio::select! {
+        result = &mut replacing => panic!("the fence did not park: {result:?}"),
+        entered = parked => entered.unwrap(),
+    }
+    drop(replacing);
+    go.send(()).unwrap();
+    // A later unit of the fence's lane runs after the fence has settled.
+    storage
+        .transaction(caller(), Lane::Claims, |_| Ok(()))
+        .await
+        .unwrap();
+    let before = claimable_state(storage).await;
+    assert_eq!(selectable(&desk).await, (false, false), "abandoned");
+    refused(&desk, selection, stale).await;
+    assert_eq!(claimable_state(storage).await, before);
+    a_fenced_replacement_grants_once(&desk).await;
+}
+
+/// A retired admission selects and grants nothing; a new one over the store,
+/// which a new store generation gets, grants once.
+async fn stays_retired(desk: &Desk<'_>, held: Selection<LegacyScheduler>) {
+    let storage = *desk.store();
+    let before = claimable_state(storage).await;
+    assert_eq!(selectable(desk).await, (false, false), "reopened");
+    refused(desk, held, stale).await;
+    assert_eq!(claimable_state(storage).await, before);
+    let next = admit(storage, 5);
+    let selection = due_pair(&next).await;
+    assert!(granted(&attempt(&next, selection, "run_next").await));
+}
+
+/// A policy refresh that arrives after retirement.
+async fn a_refresh_after_retirement_does_not_reopen_it(storage: &dyn Storage) {
+    seed_tied_retries(storage).await;
+    let desk = admit(storage, 5);
+    let held = due_pair(&desk).await;
+    desk.retire().await.unwrap();
+    desk.replace(caller(), AdmissionPolicy::new(5))
+        .await
+        .unwrap();
+    stays_retired(&desk, held).await;
+}
+
+/// A policy refresh that arrives while retirement waits for the writer, with a
+/// fence of its own that succeeds or one that does not.
+async fn a_refresh_during_retirement(storage: &dyn Storage, fenced: bool) {
+    seed_tied_retries(storage).await;
+    let fences = Fences::new(storage);
+    let desk = admit(&fences, 5);
+    let held = due_pair(&desk).await;
+    let open_retirement = fences.hold();
+    if !fenced {
+        fences.next(Fence::Refused);
+    }
+    let mut retiring = Box::pin(desk.retire());
+    assert!(futures::poll!(retiring.as_mut()).is_pending());
+    let refresh = desk.replace(caller(), AdmissionPolicy::new(5)).await;
+    assert_eq!(refresh.is_ok(), fenced, "{refresh:?}");
+    open_retirement.send(()).unwrap();
+    retiring.await.unwrap();
+    stays_retired(&desk, held).await;
+}
+
+async fn a_refresh_during_retirement_does_not_reopen_it(storage: &dyn Storage) {
+    a_refresh_during_retirement(storage, true).await;
+}
+
+async fn retirement_publishes_no_unfenced_refresh(storage: &dyn Storage) {
+    a_refresh_during_retirement(storage, false).await;
 }
 
 fn sqlite(root: &Path) -> SqliteStorage {
@@ -3874,6 +4620,23 @@ on_both_stores!(
     a_delayed_claim_uses_the_shifted_retry_deadline_and_writer_time,
     a_goal_paused_after_selection_refuses_tick_and_explicit_override,
     a_claim_refuses_a_different_project_or_caller_before_opening_the_writer,
+    a_replaced_admission_refuses_the_selection,
+    another_or_a_retired_admission_grants_nothing,
+    capacity_is_recounted_by_the_writer,
+    a_row_replaced_at_an_equal_revision_is_refused,
+    the_writer_rechecks_the_goal_and_scopes_in_progress,
+    a_replacement_waits_for_a_claim_on_the_writer,
+    a_replacement_waits_for_an_abandoned_claim,
+    an_unfenced_replacement_leaves_admission_closed,
+    a_retirement_waits_for_a_claim_on_the_writer,
+    a_claim_reaching_the_writer_after_a_replacement_is_stale,
+    a_rolled_back_fence_admits_nothing,
+    a_replacement_is_admitted_by_its_own_fence,
+    a_failed_newer_replacement_leaves_admission_closed,
+    an_abandoned_replacement_admits_nothing,
+    a_refresh_after_retirement_does_not_reopen_it,
+    a_refresh_during_retirement_does_not_reopen_it,
+    retirement_publishes_no_unfenced_refresh,
 );
 
 /// Scenarios that also damage the stored objects under `root`.

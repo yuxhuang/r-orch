@@ -54,7 +54,9 @@ use orch_core::store::{
 
 use super::metrics::{MonotonicClock, TickRecorder, TickSample};
 
+mod admission;
 mod claim;
+pub use admission::{Admission, AdmissionPolicy};
 pub use claim::{ClaimAttempt, Selection, select};
 
 /// What a page walk needs of a snapshot: one filtered, sorted page of records.

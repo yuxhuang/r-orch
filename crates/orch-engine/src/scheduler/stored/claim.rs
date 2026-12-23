@@ -1,25 +1,26 @@
 //! One chosen pair, from its snapshot to its claim.
 //!
 //! Inactive: nothing in the production tick or the daemon calls it. [`select`]
-//! decides over [`assemble_snapshot_view`]'s view and keeps the first pair with
-//! the revisions that snapshot holds. [`Selection::claim`] spends it on one
-//! write unit, which grants only if both rows are unchanged and the same
-//! scheduler, asked again about that pair, still gives it at the writer's
-//! current time. The unit reads the task and its dependencies, its goal, the
-//! agent, the leases with their runs, agents and tasks, and the task's retry.
-//! The scheduler uses these rows to recheck eligibility for the selected pair.
+//! reads one snapshot of the store an [`Admission`] is bound to, decides over it
+//! and keeps the first pair, the two rows as that snapshot holds them and the
+//! admission as it stood. [`Selection::claim`] spends it on one write unit,
+//! which grants only if that admission still stands, both rows are the same
+//! ones, unchanged, and the same scheduler, asked again about the pair, still
+//! gives it at the writer's current time. The unit reads the task and its
+//! dependencies, its goal, the agent, the leases with their runs, agents and
+//! tasks, and the task's retry. It counts those leases against the project
+//! limits, and for a scoped task it looks for overlapping work in progress.
 //! Order among candidates is not asked again.
 //!
 //! The grant is what the reservation of
 //! [`claim_v2`](crate::orchestrator::claim_v2) writes: the claimed run as
 //! `preparing`, the task `in_progress` with one more attempt and no retry row,
 //! and the agent not saved, so tied agents keep their stored order. It is only
-//! part of starting a run (R35). Full start admission, trusted authorization
-//! and daemon generation binding are prerequisites for wiring this path.
+//! part of starting a run (R35) and no authority to launch. A trusted provider
+//! of the admission's facts is a prerequisite for wiring this path.
 //!
-//! [`assemble_snapshot_view`]: super::assemble_snapshot_view
-
 use std::collections::BTreeMap;
+use std::ops::Deref;
 use std::sync::Arc;
 
 use orch_core::clock::{Clock, iso_from_epoch_ms};
@@ -28,12 +29,13 @@ use orch_core::scheduler::{
 };
 use orch_core::store::leases::{ClaimedRunOutcome, Lease};
 use orch_core::store::{
-    Caller, Entity, EntityKind, Lane, Principal, ReadSnapshot, Record, Revision, Storage,
+    Caller, Entity, EntityKind, Filter, Lane, PageRequest, Principal, Record, Revision, Storage,
     StorageExt, StoreError, UnitOfWork,
 };
-use orch_domain::{GoalStatus, Run, RunStatus, TaskStatus};
+use orch_domain::{GoalStatus, Run, RunStatus, Task, TaskStatus, scopes_overlap};
 
-use super::{StoredInputError, TickSettings, snapshot_view};
+use super::admission::{Admission, Context};
+use super::{StoredInputError, snapshot_view};
 
 /// One pair a scheduler chose, and what its claim holds it to. It is good for
 /// one attempt.
@@ -41,14 +43,16 @@ use super::{StoredInputError, TickSettings, snapshot_view};
 pub struct Selection<S> {
     scheduler: S,
     pair: Assignment,
-    task_revision: Revision,
-    agent_revision: Revision,
+    task: RowMark,
+    agent: RowMark,
+    /// The chosen task named a goal that the snapshot held.
+    goal_seen: bool,
     request: Request,
-    caller: Caller,
-    settings: TickSettings,
+    admitted: Arc<Context>,
 }
 
-/// What one claim attempt came to. Only `Claimed` wrote anything.
+/// What one claim attempt came to. Only `Claimed` wrote anything; a storage
+/// failure is an error of its own.
 #[derive(Debug)]
 pub enum ClaimAttempt {
     Claimed {
@@ -56,50 +60,80 @@ pub enum ClaimAttempt {
         run: Box<Record>,
         lease: Lease,
     },
-    /// The task or the agent changed since the selection, or the scheduler no
-    /// longer gives the pair, or the claim has a different caller.
+    /// The selection no longer holds: the admission was replaced or retired,
+    /// the task or the agent is not the row that was selected, or a start check
+    /// no longer gives the pair.
     Stale,
+    /// The caller is not the one the selection was admitted for.
+    Unauthorized,
     /// The lease port holds the task, the agent or the run id.
     Held(Lease),
 }
 
-/// The first pair `scheduler` gives for `request` over one snapshot, read
-/// `page_limit` rows a page, or `None` when it gives none. A walk that is
-/// refused gives no selection. Bind the choice to the owner caller of the
-/// snapshot. The dispatcher must authenticate that caller before first use.
-pub async fn select<P: ReadSnapshot + ?Sized, S: Scheduler>(
+/// The first pair `scheduler` gives for `request` over one snapshot of the
+/// admitted store, read `page_limit` rows a page. `None` when it gives none,
+/// when the admission's facts refuse the request and when its caller is not an
+/// owner; the dispatcher must have authenticated that owner. A walk that is
+/// refused gives no selection.
+pub async fn select<H, T, S>(
     scheduler: S,
-    snapshot: &P,
+    admission: &Admission<H>,
     page_limit: usize,
     request: Request,
     now_ms: i64,
-    settings: TickSettings,
-) -> Result<Option<Selection<S>>, StoredInputError> {
-    let caller = snapshot.caller();
-    if !matches!(caller.principal, Principal::Owner { .. }) {
+) -> Result<Option<Selection<S>>, StoredInputError>
+where
+    H: Deref<Target = T>,
+    T: Storage + ?Sized,
+    S: Scheduler,
+{
+    let Some(admitted) = admission.current() else {
+        return Ok(None);
+    };
+    if !matches!(admitted.caller.principal, Principal::Owner { .. }) {
         return Ok(None);
     }
+    let read = |list| move |source| StoredInputError::Read { list, source };
+    let snapshot = admission
+        .store()
+        .read(admitted.caller.clone())
+        .await
+        .map_err(read("snapshot"))?;
+    let settings = admitted.policy.tick.clone();
     let (mut view, revisions) =
-        snapshot_view(snapshot, page_limit, now_ms, settings.clone()).await?;
+        snapshot_view(snapshot.as_ref(), page_limit, now_ms, settings).await?;
+    if !admitted.policy.admits(&request, view.leases.len()) {
+        return Ok(None);
+    }
     view.request = request.clone();
     let Some(pair) = scheduler.decide(&view).assignments.into_iter().next() else {
         return Ok(None);
     };
     // A scheduler names rows of its view; one that does not has chosen nothing.
-    let (Some(&task_revision), Some(&agent_revision)) = (
+    let (Some(chosen), Some(&task_revision), Some(agent), Some(&agent_revision)) = (
+        view.tasks.iter().find(|t| t.task.id == pair.task_id),
         revisions.tasks.get(&pair.task_id),
+        view.agents.iter().find(|a| a.agent.id == pair.agent_id),
         revisions.agents.get(&pair.agent_id),
     ) else {
         return Ok(None);
     };
+    let goal_seen = match &chosen.task.goal_id {
+        Some(id) => snapshot
+            .get(EntityKind::Goal, id)
+            .await
+            .map_err(read("goals"))?
+            .is_some(),
+        None => false,
+    };
     Ok(Some(Selection {
+        task: (task_revision, chosen.ordinal),
+        agent: (agent_revision, agent.ordinal),
+        goal_seen,
         scheduler,
         pair,
-        task_revision,
-        agent_revision,
         request,
-        caller: caller.clone(),
-        settings,
+        admitted,
     }))
 }
 
@@ -108,20 +142,33 @@ impl<S: Scheduler + 'static> Selection<S> {
         &self.pair
     }
 
-    /// Claim the pair as run `run_id` in one write unit. A storage error rolls
-    /// the whole unit back. Use the clock once the writer has the unit.
-    pub async fn claim<T: Storage + ?Sized>(
+    /// Claim the pair as run `run_id` in one write unit of the admitted store.
+    /// `caller` is the one the dispatcher authenticated for this claim. Use the
+    /// clock once the writer has the unit. A refused unit rolls back whole.
+    /// An unknown commit can also come back as a storage error, so read the
+    /// stored rows before choosing again.
+    pub async fn claim<H, T>(
         self,
-        storage: &T,
+        admission: &Admission<H>,
         caller: Caller,
         run_id: String,
         clock: Arc<dyn Clock>,
-    ) -> Result<ClaimAttempt, StoreError> {
-        if caller != self.caller {
-            return Ok(ClaimAttempt::Stale);
+    ) -> Result<ClaimAttempt, StoreError>
+    where
+        H: Deref<Target = T>,
+        T: Storage + ?Sized,
+    {
+        if caller != self.admitted.caller {
+            return Ok(ClaimAttempt::Unauthorized);
         }
-        storage
+        let stands = admission.stands();
+        admission
+            .store()
             .transaction(caller, Lane::Claims, move |unit| {
+                // On the writer, so a replacement is wholly before or after.
+                if !stands(&self.admitted) {
+                    return Ok(ClaimAttempt::Stale);
+                }
                 attempt(&self, unit, run_id, clock.as_ref())
             })
             .await
@@ -143,19 +190,14 @@ fn attempt<S: Scheduler>(
     else {
         return Ok(ClaimAttempt::Stale);
     };
-    let Some((agent, agent_revision)) = agent_row(unit, agent_id)? else {
+    let Some((agent, agent_mark)) = agent_row(unit, agent_id)? else {
         return Ok(ClaimAttempt::Stale);
     };
-    if revision != selection.task_revision || agent_revision != selection.agent_revision {
+    // A row made again under its id repeats the revision, never the position.
+    if (revision, position) != selection.task || agent_mark != selection.agent {
         return Ok(ClaimAttempt::Stale);
     }
-    if let Some(goal_id) = &task.goal_id
-        && let Some(Record {
-            entity: Entity::Goal(goal),
-            ..
-        }) = unit.get(EntityKind::Goal, goal_id)?
-        && goal.status == GoalStatus::Paused
-    {
+    if !goal_admits(selection, unit, &task)? || overlaps_work_in_progress(unit, &task)? {
         return Ok(ClaimAttempt::Stale);
     }
     let chosen = SchedTask {
@@ -163,6 +205,13 @@ fn attempt<S: Scheduler>(
         task: (*task).clone(),
     };
     let view = recheck_view(selection, unit, chosen, agent, clock)?;
+    let held = view.leases.len();
+    let policy = &selection.admitted.policy;
+    if !policy.admits(&selection.request, held)
+        || stored_run_cap(unit)?.is_some_and(|cap| held >= cap)
+    {
+        return Ok(ClaimAttempt::Stale);
+    }
     let now_ms = view.now_ms;
     let again = selection.scheduler.decide(&view).assignments;
     if again.first() != Some(&selection.pair) {
@@ -206,14 +255,70 @@ fn attempt<S: Scheduler>(
     })
 }
 
-/// The agent of that id with its revision and stored position.
-fn agent_row(
+/// A stored row as a selection saw it: its revision and its position, which a
+/// store gives once.
+type RowMark = (Revision, u64);
+
+/// The goal of `task` is not paused, and is still there if the selection saw it.
+/// As in 1.0, a goal that was deleted holds nothing back.
+fn goal_admits<S>(
+    selection: &Selection<S>,
     unit: &dyn UnitOfWork,
-    id: &str,
-) -> Result<Option<(SchedAgent, Revision)>, StoreError> {
+    task: &Task,
+) -> Result<bool, StoreError> {
+    let Some(id) = &task.goal_id else {
+        return Ok(true);
+    };
+    Ok(match unit.get(EntityKind::Goal, id)? {
+        Some(Record {
+            entity: Entity::Goal(goal),
+            ..
+        }) => goal.status != GoalStatus::Paused,
+        _ => !selection.goal_seen,
+    })
+}
+
+/// Another task in progress has a scope that overlaps, with a lease or without:
+/// the start transaction refuses both.
+fn overlaps_work_in_progress(unit: &dyn UnitOfWork, task: &Task) -> Result<bool, StoreError> {
+    if task.scope.as_ref().is_none_or(Vec::is_empty) {
+        return Ok(false);
+    }
+    let filter = Filter::Tasks {
+        status: Some(TaskStatus::InProgress),
+        goal: None,
+    };
+    let mut request = PageRequest::default();
+    loop {
+        let page = unit.list(&filter, &request)?;
+        let overlaps = page.items.iter().any(|row| {
+            matches!(&row.entity, Entity::Task(other) if other.id != task.id
+                && scopes_overlap(task.scope.as_deref(), other.scope.as_deref()))
+        });
+        match page.next_cursor {
+            Some(cursor) if !overlaps => request.cursor = Some(cursor),
+            _ => return Ok(overlaps),
+        }
+    }
+}
+
+/// The owner's stored project run cap, read on the claiming writer as the start
+/// transaction reads it.
+fn stored_run_cap(unit: &dyn UnitOfWork) -> Result<Option<usize>, StoreError> {
+    match unit.get(EntityKind::Config, "run_cap")? {
+        Some(Record {
+            entity: Entity::Config(entry),
+            ..
+        }) => serde_json::from_str(&entry.value).map_err(|_| StoreError::Unrepresentable),
+        _ => Ok(None),
+    }
+}
+
+/// The agent of that id with its row mark.
+fn agent_row(unit: &dyn UnitOfWork, id: &str) -> Result<Option<(SchedAgent, RowMark)>, StoreError> {
     Ok(unit.get(EntityKind::Agent, id)?.and_then(|row| {
-        let revision = row.revision;
-        SchedAgent::from_record(row).map(|agent| (agent, revision))
+        let mark = (row.revision, row.position);
+        SchedAgent::from_record(row).map(|agent| (agent, mark))
     }))
 }
 
@@ -271,8 +376,8 @@ fn recheck_view<S>(
         agents,
         leases,
         retries,
-        paused_goals: selection.settings.paused_goals.clone(),
-        controller: selection.settings.controller.clone(),
-        max_local_runs: selection.settings.max_local_runs,
+        paused_goals: selection.admitted.policy.tick.paused_goals.clone(),
+        controller: selection.admitted.policy.tick.controller.clone(),
+        max_local_runs: selection.admitted.policy.tick.max_local_runs,
     })
 }
