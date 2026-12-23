@@ -2,6 +2,7 @@
 
 pub mod dispatch;
 pub mod finished_intents;
+pub mod jobs;
 pub mod prune;
 pub mod roster;
 pub mod timer;
