@@ -232,9 +232,8 @@ impl WalCheckpoint {
                 () = sleep_until(at) => {}
             }
         }
-        let started = Instant::now();
         let started_at = self.clock.now_ms();
-        self.submit(trigger, started, started_at).await
+        self.submit(trigger, started_at).await
     }
 
     /// Read the backlog, and make one call if its size or the due time asks for
@@ -246,8 +245,11 @@ impl WalCheckpoint {
             return Ok(None);
         }
         let backlog = self.sample()?;
-        let started = Instant::now();
-        if self.state().not_before.is_some_and(|at| started < at) {
+        if self
+            .state()
+            .not_before
+            .is_some_and(|at| Instant::now() < at)
+        {
             return Ok(None);
         }
         let started_at = self.clock.now_ms();
@@ -262,25 +264,27 @@ impl WalCheckpoint {
             return Ok(None);
         };
 
-        let called = self.submit(trigger, started, started_at).await?;
+        let called = self.submit(trigger, started_at).await?;
         Ok(called.map(|called| called.record))
     }
 
     /// The call itself, its record and what it leaves behind.
-    async fn submit(
-        &self,
-        trigger: Trigger,
-        started: Instant,
-        started_at: i64,
-    ) -> Result<Option<Called>> {
-        // A stop can arrive during the reads above. Asked again here, with no
-        // await between this and the call (R139).
-        if self.stop.is_cancelled() {
-            return Ok(None);
-        }
-        // Set before the call, so that a dropped look does not lift the limit.
-        self.state().not_before = Some(started + LOOK_INTERVAL);
-        let result = self.store.checkpoint_wal(self.caller.clone()).await;
+    async fn submit(&self, trigger: Trigger, started_at: i64) -> Result<Option<Called>> {
+        let caller = self.caller.clone();
+        let started = {
+            let mut state = self.state();
+            // A stop can arrive during the earlier reads or while acquiring
+            // this lock. Check again immediately before submission (R139).
+            if self.stop.is_cancelled() {
+                return Ok(None);
+            }
+            // Start the interval here, after all blocking preparation. Set it
+            // before the call so dropping the future does not lift the limit.
+            let started = Instant::now();
+            state.not_before = Some(started + LOOK_INTERVAL);
+            started
+        };
+        let result = self.store.checkpoint_wal(caller).await;
         let ended = Instant::now();
         if !matches!(result, Ok(CheckpointCall::Succeeded(_))) {
             self.state().not_before = Some(ended + LOOK_INTERVAL);
@@ -426,6 +430,8 @@ mod tests {
         stop_during_backlog: Option<CancellationToken>,
         /// Cancelled during the next read of the wall clock.
         stop_during_now: Option<CancellationToken>,
+        /// Synchronous delay in the next wall-clock read.
+        delay_during_now: Option<Duration>,
         /// The backlog that the next call leaves behind.
         leaves: Option<WalBacklog>,
         /// Reads of the backlog are refused once the next call has returned.
@@ -451,6 +457,13 @@ mod tests {
         fn now_ms(&self) -> i64 {
             if let Some(stop) = self.state().stop_during_now.take() {
                 stop.cancel();
+            }
+            let delay = self.state().delay_during_now.take();
+            if let Some(delay) = delay {
+                // Let monotonic time elapse while the runtime cannot poll.
+                tokio::time::resume();
+                std::thread::sleep(delay);
+                tokio::time::pause();
             }
             self.clock.now_ms()
         }
@@ -1076,6 +1089,61 @@ mod tests {
             started[3] - started[2],
             Duration::from_secs(5) + LOOK_INTERVAL
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_clock_read_does_not_spend_split_call_spacing() {
+        let f = Fixture::due(DUE_LATER);
+        f.fake.state().delay_during_now = Some(LOOK_INTERVAL);
+        made(&f, Trigger::Size).await;
+        made(&f, Trigger::Size).await;
+
+        let state = f.fake.state();
+        let spacing = state.started[1] - state.started[0];
+        assert!(spacing >= LOOK_INTERVAL, "actual call spacing: {spacing:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_clock_read_does_not_spend_legacy_call_spacing() {
+        let mut f = Fixture::due(DUE_LATER);
+        f.backlog(SIZE_TRIGGER_BYTES);
+        f.fake.state().delay_during_now = Some(LOOK_INTERVAL);
+        f.called().await;
+
+        f.wait(LOOK_INTERVAL - MS).await;
+        f.idle().await;
+        f.wait(MS).await;
+        f.called().await;
+        let state = f.fake.state();
+        assert_eq!(state.started[1] - state.started[0], LOOK_INTERVAL);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn split_calls_wait_after_a_failure_or_refusal() {
+        for answer in [
+            Ok(CheckpointCall::Busy),
+            Ok(CheckpointCall::Failed),
+            Err(StoreError::Unrepresentable),
+        ] {
+            let f = Fixture::due(DUE_LATER);
+            f.fake.state().takes = Duration::from_secs(5);
+            let expected = answer.as_ref().ok().copied();
+            f.answer(answer);
+            let result = f.job.call(Trigger::Size).await;
+            match expected {
+                Some(call) => assert_eq!(result.unwrap().unwrap().record.call, call),
+                None => assert!(matches!(result, Err(StoreError::Unrepresentable))),
+            }
+            assert_eq!(f.job.due_at(), DUE_LATER);
+            f.fake.state().takes = Duration::ZERO;
+            made(&f, Trigger::Size).await;
+
+            let state = f.fake.state();
+            assert_eq!(
+                state.started[1] - state.started[0],
+                Duration::from_secs(5) + LOOK_INTERVAL
+            );
+        }
     }
 
     #[tokio::test(start_paused = true)]
