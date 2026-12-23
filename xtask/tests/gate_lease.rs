@@ -1360,8 +1360,10 @@ fn native_foreign_cargo_and_periodic_samples_are_observed_while_gate_build_is_li
     }}"#,
             ready = rust_literal(ready),
             release = rust_literal(release),
-            // Above the three waits below that run while this build is parked.
-            expiry = (COMMAND_BUDGET * 2 + HANDSHAKE_BUDGET).as_secs(),
+            // A parked build outlasts the foreign-ready, gate-ready, periodic and
+            // gate-finish waits below (three COMMAND_BUDGET, one
+            // HANDSHAKE_BUDGET), with one more COMMAND_BUDGET for the setup.
+            expiry = (COMMAND_BUDGET * 4 + HANDSHAKE_BUDGET).as_secs(),
         )
     };
     let foreign_root = sandbox.temporary.join("foreign");
@@ -1533,26 +1535,39 @@ fn stubborn_child_script(ready: &Path, publish: &Path, release: &Path, polls: u3
 /// reach rather than harder. ADR 0022 Consequences records it for the owner.
 #[test]
 fn suite_cancellation_finishes_the_use_and_leaves_a_term_ignoring_test_child() {
-    use witness::fixture::partial_path;
+    use witness::fixture::{partial_path, rust_literal};
     let sandbox = Sandbox::new();
     sandbox.mini("#[test]\nfn sample() {}\n", true);
     let ready = sandbox.temporary.join("stubborn.pid");
     let publish = sandbox.temporary.join("stubborn.publish");
     let release = sandbox.temporary.join("stubborn.release");
-    let script = stubborn_child_script(&ready, &publish, &release, 1200);
+    // At 50 ms a poll, at least 300 s: longer than the readiness and finish
+    // waits that run between the orphan's publication and its release.
+    let polls = (COMMAND_BUDGET * 2 + HANDSHAKE_BUDGET).as_secs() * 20;
+    let script = stubborn_child_script(&ready, &publish, &release, polls.try_into().unwrap());
+    // Only the cancellation may end the test body. Its expiry outlasts the two
+    // readiness waits and the finish wait, so that a failed run cannot leave it
+    // parked for ever, and leaves a marker: an expired body fails this test.
+    let body = sandbox.temporary.join("test-body.pid");
+    let body_expired = sandbox.temporary.join("test-body.expired");
+    let body_expiry = (COMMAND_BUDGET * 3 + HANDSHAKE_BUDGET).as_secs();
     sandbox.write(
         "fixture/src/lib.rs",
         format!(
             r#"
 #[test]
 fn stubborn_child_outlives_cancellation() {{
+    std::fs::write({body}, std::process::id().to_string()).unwrap();
     std::process::Command::new("/bin/sh")
         .args(["-c", {script:?}])
         .spawn()
         .unwrap();
-    std::thread::sleep(std::time::Duration::from_secs(120));
+    std::thread::sleep(std::time::Duration::from_secs({body_expiry}));
+    std::fs::write({body_expired}, "expired").unwrap();
 }}
 "#,
+            body = rust_literal(&body),
+            body_expired = rust_literal(&body_expired),
             script = script,
         ),
     );
@@ -1571,10 +1586,17 @@ fn stubborn_child_outlives_cancellation() {{
     wait_for(&ready, COMMAND_BUDGET);
     let child: u64 = fs::read_to_string(&ready).unwrap().trim().parse().unwrap();
     gate.signal("TERM");
-    // Not COMMAND_BUDGET: the bound stays under the fixture test's 120 s sleep, so
-    // a gate that waits the test out instead of cancelling it cannot satisfy this.
     let output = gate.finish(HANDSHAKE_BUDGET);
     output.code(143);
+    // The body has ended, and not on its own: the signal ended it.
+    require_process_gone(
+        &sandbox,
+        fs::read_to_string(&body).unwrap().parse().unwrap(),
+    );
+    assert!(
+        !body_expired.exists(),
+        "the test body expired: the cancellation did not end it"
+    );
     let record = sandbox.result();
     assert_eq!(field(&record, "verdict"), "INTERRUPTED (part suite)");
     // THE CHANGE, pinned deliberately. nextest exits cleanly on the gate's
