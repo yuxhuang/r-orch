@@ -11,6 +11,12 @@ fn production_holder_fixture() {
         return;
     };
     let mode = std::env::var("RC18_MODE").unwrap();
+    if mode == "crate-graph" {
+        let worktree = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        crate::crate_graph::run(worktree).unwrap();
+        fs::write(root.join("crate-graph-completed"), b"ok").unwrap();
+        return;
+    }
     let lease = super::super::lease::Lease::Owned(
         super::super::lease::Owned::acquire(
             &root.join("lease"),
@@ -123,10 +129,6 @@ fn qualification(parent: &Path) {
     let output = Command::new("/usr/bin/python3")
         .args(["-c", &format!("{WAIT_FOR_PID}\n{PROBE}")])
         .env("HOME", &home)
-        .env(
-            "RC18_WORKTREE",
-            Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap(),
-        )
         .arg(&root)
         .arg(std::env::current_exe().unwrap())
         .output()
@@ -175,10 +177,6 @@ fn production_native_build_script_test_and_child_descriptor_propagation() {
         .args(["-c", &format!("{WAIT_FOR_PID}\n{PROBE}")])
         .env("HOME", &home)
         .env("RC18_PROPAGATION_ONLY", "1")
-        .env(
-            "RC18_WORKTREE",
-            Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap(),
-        )
         .arg(&root)
         .arg(std::env::current_exe().unwrap())
         .output()
@@ -306,6 +304,7 @@ startup=dict(home=os.environ.get('HOME'),expected_home=str(root/'observer-home')
 (root/'observer-startup.json').write_text(json.dumps(startup,indent=2)+'\n')
 assert startup['home']==startup['expected_home'],('observer HOME must be private before Python startup',startup)
 fixture='gate::target::qualification::production_holder_fixture'
+HANG_TIMEOUT=60
 # Resource-only views; no host settings, credentials, Git configuration or home
 # are passed into any qualification command, even outside the task recorder.
 outer=dict(os.environ)
@@ -376,12 +375,28 @@ def probe(label,argv,mode='normal',source=None):
  (repo/'Cargo.toml').write_text('[package]\nname="rc18-production"\nversion="0.0.0"\nedition="2024"\n[workspace]\n')
  (repo/'Cargo.lock').write_text('version = 4\n[[package]]\nname = "rc18-production"\nversion = "0.0.0"\n')
  (repo/'src/lib.rs').write_text(source or 'pub fn value( )->u8{1}\n#[test] fn native(){assert_eq!(value(),1);}\n')
+ if label=='crate-graph':
+  # Exercise native Cargo run and the production graph check. The tiny binary
+  # execs the already-built test executable so neither matrix recompiles xtask.
+  (repo/'src/main.rs').write_text(r'''
+use std::os::unix::process::CommandExt;
+
+fn main() {
+    assert_eq!(std::env::args().nth(1).as_deref(), Some("crate-graph"));
+    let error = std::process::Command::new(std::env::var_os("RC18_EXE").unwrap())
+        .args(["--exact", "@fixture", "--nocapture"])
+        .env("RC18_MODE", "crate-graph")
+        .exec();
+    panic!("exec crate-graph fixture: {error}");
+}
+'''.replace('@fixture',fixture))
  subprocess.run(['/usr/bin/git','init','-q',str(repo)],env=base_env,check=True)
  (repo/'deleted').write_text('deleted')
  subprocess.run(['/usr/bin/git','-C',str(repo),'add','.'],env=base_env,check=True);(repo/'deleted').unlink()
  argv=[a.replace('@manifest',str(repo/'Cargo.toml')).replace('@repo',str(repo)).replace('@case',str(case)) for a in argv]
  (case/'argv.json').write_text(json.dumps(argv))
  env={**base_env,'RC18_ROOT':str(case),'RC18_MODE':mode,'CARGO_TARGET_DIR':str(repo/'target/gate-warm')}
+ if label=='crate-graph':env['RC18_EXE']=exe
  if mode=='prior-tool-close':
   (case/'bin').mkdir()
   previous=case/'bin/cargo'
@@ -438,7 +453,7 @@ def probe(label,argv,mode='normal',source=None):
  finally:
   if holder.poll() is None:holder.kill();holder.wait(timeout=5)
   # Only release this test's output backpressure. Never signal an orphan PID.
-  end=time.monotonic()+120
+  end=time.monotonic()+HANG_TIMEOUT
   if mode in ['unlock','prior-tool-close']:(case/'release').write_text('release')
   if pid:
    while True:
@@ -463,6 +478,8 @@ def probe(label,argv,mode='normal',source=None):
  (case/'result.json').write_text(json.dumps(row,indent=2)+'\n')
  print(json.dumps({k:v for k,v in row.items() if k not in ['samples','stdin_observation']}),flush=True)
  assert row['actual_exit_observed'] and row['last_close_granted']
+ if label=='crate-graph':
+  assert (case/'crate-graph-completed').is_file(),(label,'production graph check did not complete',out)
  if mode=='normal':
   assert row['same_inode']
   assert 'ADMITTED reset: previous build did not finish; native rebuild completed' in row['admission_after_exit']
@@ -522,7 +539,7 @@ fn observe(tag: &str) {
  subprocess.run(['/usr/bin/git','-C',str(repo),'add','.'],env=base_env,check=True)
  (case/'bin').mkdir();(case/'bin/cargo').symlink_to(case/'cargo-wrapper')
  env={**base_env,'RC18_ROOT':str(case),'RC18_MODE':'propagation','PROP_MARKER':str(repo/'target/.gate-state/warm.use'),'PROP_OUT':str(case/'observations'),'PROP_OBSERVER':str(case/'observe.py'),'RUSTC_WRAPPER':str(case/'rustc-wrapper'),'PATH':str(case/'bin')+os.pathsep+base_env['PATH'],'CARGO_TARGET_DIR':str(repo/'target/gate-warm')}
- p=subprocess.run([exe,'--exact',fixture,'--nocapture'],env=env,capture_output=True,timeout=60)
+ p=subprocess.run([exe,'--exact',fixture,'--nocapture'],env=env,capture_output=True,timeout=HANG_TIMEOUT)
  (case/'holder.stdout').write_bytes(p.stdout);(case/'holder.stderr').write_bytes(p.stderr)
  assert p.returncode==0,p.stderr
  rows=[json.loads(p.read_text()) for p in (case/'observations').glob('*.json')]
@@ -546,7 +563,7 @@ cases=[
  ('clippy',['cargo','--color','never','clippy','--locked','--manifest-path','@manifest','--workspace','--all-targets','--','-D','warnings']),
  ('fmt',['cargo','--color','never','fmt','--manifest-path','@manifest','--all','--check']),
  ('deny-check',['cargo-deny','--manifest-path','@manifest','check','advisories','licenses','bans','sources']),
- ('crate-graph',['cargo','--color','never','run','--locked','--quiet','--manifest-path',str(pathlib.Path(os.environ['RC18_WORKTREE'])/'Cargo.toml'),'-p','xtask','--','crate-graph'])]
+ ('crate-graph',['cargo','--color','never','run','--locked','--quiet','--manifest-path','@manifest','-p','rc18-production','--','crate-graph'])]
 if sys.platform=='darwin':cases += [('load',['sysctl','-n','vm.loadavg']),('boot',['/usr/sbin/sysctl','-n','kern.bootsessionuuid']),('thermal',['/usr/bin/notifyutil','-g','com.apple.system.thermalpressurelevel'])]
 missing=[(label,argv) for label,argv in cases if not shutil.which(argv[0],path=base_env['PATH'])]
 print(json.dumps({'missing_unqualified':missing}),flush=True)
