@@ -18,7 +18,9 @@ const BOUND: Duration = Duration::from_secs(10);
 // parent-owned directory, removed after reaping on ordinary exit/unwind. If the
 // parent itself dies, the child and fixtures can survive; this is not a
 // parent-death/process-group or uninterruptible-I/O cleanup guarantee.
-const SCENARIO_BOUND: Duration = Duration::from_secs(20);
+// A hang guard, not a latency expectation: it sits well above what a stalled
+// disk adds to a sub-second scenario, and expiry still fails the test.
+const SCENARIO_BOUND: Duration = Duration::from_secs(60);
 const CHILD_SCENARIO: &str = "ORCH_WRITER_TEST_SCENARIO";
 const SCENARIO_ENTRY: &str = "ORCH_WRITER_TEST_ENTRY";
 const OUTPUT_TAIL_BYTES: u64 = 64 * 1024;

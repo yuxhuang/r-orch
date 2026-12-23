@@ -212,10 +212,15 @@ async fn all(view: &dyn ReadSnapshot, filter: Filter) -> Vec<Record> {
 
 impl Fixture {
     async fn new(sqlite: bool) -> Self {
+        Self::over(sqlite.then_some(recovery_fixture::sqlite)).await
+    }
+
+    /// SQLite storage when `open` is given, the file reference otherwise.
+    async fn over(open: Option<recovery_fixture::OpenSqlite>) -> Self {
         let root = tempfile::tempdir().unwrap();
         let data = recovery_fixture::data(&root.path().join("data"));
-        let (authority, fault) = if sqlite {
-            let (storage, fault) = recovery_fixture::sqlite(&data);
+        let (authority, fault) = if let Some(open) = open {
+            let (storage, fault) = open(&data);
             (
                 Authority::begin(storage, caller()).await.unwrap(),
                 Some(fault),
@@ -1232,7 +1237,7 @@ async fn behind_a_held_writer<T>(f: &Fixture, request: impl Future<Output = T>) 
 
 #[tokio::test]
 async fn a_refused_contest_wrote_nothing_on_its_refused_side() {
-    let f = Fixture::new(true).await;
+    let f = Fixture::over(Some(recovery_fixture::sqlite_with_production_admission)).await;
     let mut tally = Tally::default();
 
     let both = Contest::new(&f, 0).await;

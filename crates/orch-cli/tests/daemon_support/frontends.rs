@@ -321,6 +321,80 @@ fn scene_process(process: &Proc, scene: &Scene, clients: &[u32], table: &[Proc])
     }
 }
 
+/// The `orch` processes one test answers for, whatever else runs on the host.
+///
+/// The test runs `orch` from a name only it uses: a hard link in a directory of
+/// its own. The product starts `orch` again only through `current_exe()`
+/// (`daemon start --detach`, `orch web` sessions), so whatever a client leaves
+/// behind runs from that same name, whatever its parent, session, arguments or
+/// environment. Another test's `orch` runs from another name.
+pub struct Own {
+    dir: tempfile::TempDir,
+    binaries: Vec<PathBuf>,
+    markers: [String; 2],
+}
+
+impl Own {
+    /// A private name for the binary under test, for the project at `root`
+    /// served at `socket`.
+    pub fn new(root: &Path, socket: &Path) -> Own {
+        // Beside the build output: a hard link cannot cross filesystems.
+        let dir = tempfile::Builder::new()
+            .prefix("own-")
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+            .unwrap();
+        let mut own = Own {
+            dir,
+            binaries: Vec::new(),
+            markers: [
+                format!("ORCH_SOCKET={}", socket.display()),
+                format!("ORCH_PROJECT_ROOT={}", root.display()),
+            ],
+        };
+        own.link(Path::new(env!("CARGO_BIN_EXE_orch")), "orch");
+        own
+    }
+
+    /// Give `exe` a private name too and return it.
+    pub fn link(&mut self, exe: &Path, name: &str) -> PathBuf {
+        // Canonical, because that is how `/proc/<pid>/exe` spells it.
+        let path = self.dir.path().canonicalize().unwrap().join(name);
+        fs::hard_link(exe, &path).unwrap_or_else(|err| {
+            panic!("hard link {} to {}: {err}", exe.display(), path.display())
+        });
+        self.binaries.push(path.clone());
+        path
+    }
+
+    /// The private name of the binary under test.
+    pub fn exe(&self) -> &Path {
+        &self.binaries[0]
+    }
+
+    /// This test's process: it runs from one of the private names, or it is the
+    /// shared binary under test carrying this project's or socket's marker.
+    pub fn holds(&self, process: &Proc) -> bool {
+        let image = fs::read_link(format!("/proc/{}/exe", process.pid)).ok();
+        let from_own_name = self.binaries.iter().any(|exe| {
+            let name = exe.to_string_lossy();
+            image.as_deref() == Some(exe.as_path())
+                || process.command == name
+                || process.command.starts_with(&format!("{name} "))
+        });
+        from_own_name
+            || (!orch_processes(std::slice::from_ref(process)).is_empty()
+                && process_env_line(process.pid).is_some_and(|env| {
+                    env.split_whitespace()
+                        .any(|word| self.markers.iter().any(|m| word == m))
+                }))
+    }
+
+    /// The rows of `table` that are this test's `orch` processes.
+    pub fn processes(&self, table: &[Proc]) -> Vec<Proc> {
+        table.iter().filter(|p| self.holds(p)).cloned().collect()
+    }
+}
+
 /// A process-table baseline taken before a client runs.
 pub struct Watch {
     known: HashSet<u32>,
@@ -374,11 +448,18 @@ impl Watch {
         );
     }
 
-    /// While a client is alive, the only new `orch` process is the client
-    /// itself: `<exe> <subcommand>` with the given pid(s).
-    pub fn assert_only_clients(&self, who: &str, clients: &[u32]) {
+    /// New `orch` processes of the test that owns `own`, detached ones too.
+    pub fn new_own_orch(&self, own: &Own) -> Vec<Proc> {
+        let mut table = process_table();
+        table.retain(|p| !self.known.contains(&p.pid));
+        own.processes(&table)
+    }
+
+    /// While a client is alive, the only new `orch` process of this test is the
+    /// client itself: `<exe> <subcommand>` with the given pid(s).
+    pub fn assert_only_own_clients(&self, who: &str, own: &Own, clients: &[u32]) {
         let offenders: Vec<_> = self
-            .new_orch()
+            .new_own_orch(own)
             .into_iter()
             .filter(|p| !clients.contains(&p.pid))
             .collect();

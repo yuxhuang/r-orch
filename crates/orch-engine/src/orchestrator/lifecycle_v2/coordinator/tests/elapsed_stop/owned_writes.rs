@@ -154,7 +154,8 @@ struct Bound {
     child: HeldChild,
 }
 async fn bound() -> Bound {
-    bound_on(Fixture::new("sqlite").await).await
+    // The held writer must refuse an ordinary write at its production deadline.
+    bound_on(Fixture::with_production_admission("sqlite").await).await
 }
 async fn bound_on(f: Fixture) -> Bound {
     seed(&f).await;

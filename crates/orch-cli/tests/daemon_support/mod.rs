@@ -41,6 +41,7 @@ pub struct Sandbox {
     short: tempfile::TempDir,
     #[cfg(target_os = "linux")]
     _watchdog: orphans::Watchdog,
+    own: Option<frontends::Own>,
 }
 
 impl Sandbox {
@@ -59,7 +60,24 @@ impl Sandbox {
             short,
             #[cfg(target_os = "linux")]
             _watchdog: watchdog,
+            own: None,
         }
+    }
+
+    /// Run every `orch` of this sandbox from a name of its own, so that its
+    /// processes can be told from any other test's. Call it last: it records
+    /// the project root and socket.
+    pub fn with_own_binary(mut self) -> Self {
+        self.own = Some(frontends::Own::new(&self.root(), &self.socket()));
+        self
+    }
+
+    pub fn own(&self) -> &frontends::Own {
+        self.own.as_ref().expect("Sandbox::with_own_binary")
+    }
+
+    pub fn own_mut(&mut self) -> &mut frontends::Own {
+        self.own.as_mut().expect("Sandbox::with_own_binary")
     }
 
     /// Keep the default in-project socket short regardless of the ambient TMPDIR.
@@ -95,7 +113,11 @@ impl Sandbox {
 
     /// The only constructor of an `orch` command in these tests.
     pub fn orch(&self) -> Command {
-        orch_command(&self.root(), &self.socket(), self.short.path())
+        let exe = self
+            .own
+            .as_ref()
+            .map_or(Path::new(env!("CARGO_BIN_EXE_orch")), frontends::Own::exe);
+        orch_command_with(exe, &self.root(), &self.socket(), self.short.path())
     }
 
     /// Run `orch <args>` to completion under a deadline.

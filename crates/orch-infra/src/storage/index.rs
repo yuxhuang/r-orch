@@ -271,6 +271,8 @@ pub fn replace_at_end<T>(mut items: Vec<T>, entity: T, id_of: impl Fn(&T) -> &st
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
     use super::*;
     use crate::storage::fs_utils::{atomic_write, clear_ensured_dirs, write_json, write_yaml};
     use serde::Deserialize;
@@ -399,21 +401,100 @@ mod tests {
         assert_eq!(after.len(), 3);
     }
 
+    /// Only `lock_writer`'s own deadline refusal guarantees the mutation never ran.
+    fn should_resend(error: &Error, deadline: tokio::time::Instant) -> bool {
+        tokio::time::Instant::now() < deadline
+            && matches!(error, Error::Io { context, path: Some(path), source }
+            if source.kind() == std::io::ErrorKind::TimedOut
+                && path.file_name().is_some_and(|name| name == ".index.lock")
+                && *context == format!(
+                    "Timed out after {} ms waiting for index writer lock {}; retry the operation",
+                    WRITER_LOCK_TIMEOUT.as_millis(),
+                    path.display()
+                ))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn writer_lock_refusal_can_be_resent_only_before_the_deadline() {
+        let temp = tempfile::tempdir().unwrap();
+        let index = manager(temp.path());
+        // Hold the manager's mutex to drive a real refusal with Tokio's clock.
+        let _held = index.mutex.lock().await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        let refusal = index
+            .update_index(|_| panic!("a refused write must not reach its mutation"))
+            .await
+            .unwrap_err();
+
+        assert!(should_resend(&refusal, deadline));
+        tokio::time::sleep_until(deadline).await;
+        assert!(!should_resend(&refusal, deadline));
+    }
+
+    #[test]
+    fn rename_timeout_with_lock_phrase_in_path_is_not_resent() {
+        let path = std::path::Path::new("waiting for index writer lock/_index.json");
+        let error = Error::io(
+            format!("rename into {}", path.display()),
+            path,
+            std::io::ErrorKind::TimedOut.into(),
+        );
+
+        assert!(!should_resend(
+            &error,
+            tokio::time::Instant::now() + Duration::from_secs(60),
+        ));
+    }
+
+    #[test]
+    fn exact_lock_diagnostic_with_wrong_error_kind_is_not_resent() {
+        let path = std::path::Path::new(".index.lock");
+        let error = Error::io(
+            format!(
+                "Timed out after {} ms waiting for index writer lock {}; retry the operation",
+                WRITER_LOCK_TIMEOUT.as_millis(),
+                path.display()
+            ),
+            path,
+            std::io::ErrorKind::PermissionDenied.into(),
+        );
+
+        assert!(!should_resend(
+            &error,
+            tokio::time::Instant::now() + Duration::from_secs(60),
+        ));
+    }
+
     #[tokio::test]
     async fn concurrent_updates_do_not_lose_a_write() {
+        // A stalled disk can outlast the product's lock timeout (#594). Only
+        // that refusal is resent, and only within this guard.
+        const RESEND_GUARD: Duration = Duration::from_secs(60);
         let temp = tempfile::tempdir().unwrap();
         let index = Arc::new(manager(temp.path()));
 
+        let resends = Arc::new(AtomicU32::new(0));
+        let deadline = tokio::time::Instant::now() + RESEND_GUARD;
         let mut handles = Vec::new();
         for n in 0..16u32 {
             let index = Arc::clone(&index);
+            let resends = Arc::clone(&resends);
             handles.push(tokio::spawn(async move {
                 let id = format!("item-{n}");
                 // The update result travels out of the task so the joiner can
                 // tell an `update_index` failure from a failed join.
-                index
-                    .update_index(move |items| replace_at_end(items, item(&id, n), |i| &i.id))
-                    .await
+                loop {
+                    let id = id.clone();
+                    let update = index
+                        .update_index(move |items| replace_at_end(items, item(&id, n), |i| &i.id))
+                        .await;
+                    match update {
+                        Err(error) if should_resend(&error, deadline) => {
+                            resends.fetch_add(1, Ordering::Relaxed);
+                        }
+                        update => break update,
+                    }
+                }
             }));
         }
         for (n, handle) in handles.into_iter().enumerate() {
@@ -423,9 +504,16 @@ mod tests {
                 )
             });
             update.unwrap_or_else(|error| {
-                panic!("synthetic writer {n}: update_index failed: {error:?}")
+                panic!(
+                    "synthetic writer {n}: update_index failed after {} resends by all writers: {error:?}",
+                    resends.load(Ordering::Relaxed)
+                )
             });
         }
+        eprintln!(
+            "resends after an index lock timeout: {}",
+            resends.load(Ordering::Relaxed)
+        );
         let actual = index.read_index().await.unwrap();
         assert_eq!(actual.len(), 16);
 

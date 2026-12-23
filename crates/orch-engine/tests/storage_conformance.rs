@@ -70,7 +70,11 @@ leases_v2::lease_suite!(sqlite_leases_v2, crate::v2_sqlite::operations_backend);
 leases_v2::lease_page_suite!(sqlite_lease_pages_v2, crate::v2_sqlite::operations_backend);
 intents_v2::intent_suite!(sqlite_intents_v2, crate::v2_sqlite::operations_backend);
 request_keys_v2::request_key_suite!(sqlite_request_keys_v2, crate::v2_sqlite::operations_backend);
-retries_v2::retry_suite!(sqlite_retries_v2, crate::v2_sqlite::operations_backend);
+retries_v2::retry_suite!(
+    sqlite_retries_v2,
+    crate::v2_sqlite::operations_backend,
+    crate::v2_sqlite::production_operations_backend
+);
 attention_v2::attention_suite!(sqlite_attention_v2, crate::v2_sqlite::operations_backend);
 
 #[path = "storage_contract/daemon_write.rs"]
