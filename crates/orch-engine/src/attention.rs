@@ -1,6 +1,9 @@
-//! Attention decisions over caller-supplied observations (R82, R83).
+//! Attention decisions over caller-supplied observations (R82, R83), and in
+//! [`persist`] the transactions that apply them.
 //!
-//! Inactive: nothing calls them. No probe, timer, clock read or attention write.
+//! Inactive: nothing calls them. No probe, timer or clock read.
+
+pub mod persist;
 
 use std::num::NonZeroU64;
 
