@@ -3205,6 +3205,174 @@ fn hold_lock(root: &Path) -> fs::File {
     lock
 }
 
+/// How long one command is sent again while the template lock keeps refusing it.
+const LOCK_RESEND_GUARD: Duration = Duration::from_secs(60);
+
+/// Send a mutation of `root` fed on stdin until it is admitted, and return how
+/// many times the template lock refused it. The lock keeps no queue, so on a
+/// loaded machine one of several writers can be passed over until it gives up.
+/// That refusal happens before anything is read or written, so the same command
+/// is safe to send again. Any other failure, or a refusal once `guard` has
+/// passed, fails the test with the command's transcript.
+fn until_admitted(
+    root: &Path,
+    what: &str,
+    guard: Duration,
+    mut send: impl FnMut() -> Output,
+) -> usize {
+    let lock = fs::canonicalize(root)
+        .expect("template root")
+        .join(".template.lock");
+    let refusal = format!(
+        "  ✕ <stdin>: Timed out after 5 s locking {}\n",
+        lock.display()
+    );
+    let started = Instant::now();
+    let mut refusals = 0;
+    loop {
+        let output = send();
+        if output.status.success() {
+            return refusals;
+        }
+        let refused = output.status.code() == Some(2)
+            && output.stdout.is_empty()
+            && output.stderr == refusal.as_bytes();
+        assert!(
+            refused && started.elapsed() < guard,
+            "[{what}] {} after {refusals} resent lock refusals\n{}",
+            output.status,
+            transcript(&output)
+        );
+        refusals += 1;
+        eprintln!("[{what}] template lock refusal {refusals}, sending again");
+    }
+}
+
+#[test]
+fn a_patch_the_held_lock_refused_is_sent_again_and_lands_once_the_lock_is_free() {
+    let sb = sandbox();
+    let root = small_team(&sb, "resent");
+    let mut lock = Some(hold_lock(&root));
+    let mut sent = 0;
+    let refusals = until_admitted(&root, "held lock", LOCK_RESEND_GUARD, || {
+        sent += 1;
+        // The first send meets the held lock; the resend does not.
+        if sent == 2 {
+            drop(lock.take());
+        }
+        patch_agent(&sb, &root, "worker", &json!({"description": "resent"}))
+    });
+    assert_eq!(
+        (
+            refusals,
+            sent,
+            stored(&member_path(&root, "worker"))["description"].clone()
+        ),
+        (1, 2, json!("resent"))
+    );
+}
+
+#[test]
+fn a_patch_refused_for_another_reason_fails_at_once_with_its_transcript() {
+    let sb = sandbox();
+    let root = small_team(&sb, "refused");
+    let mut sent = 0;
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        until_admitted(&root, "null role", LOCK_RESEND_GUARD, || {
+            sent += 1;
+            patch_agent(&sb, &root, "worker", &json!({"role": null}))
+        })
+    }))
+    .expect_err("an invalid patch must fail the test");
+    let text = publication_panic_text(panic);
+    assert!(
+        sent == 1
+            && text.starts_with("[null role] exit status: 2 after 0 resent lock refusals\n")
+            && text.contains("stderr:\n  ✕ "),
+        "sent {sent}: {text}"
+    );
+}
+
+/// The refusal as the binary prints it, followed by `more`.
+fn lock_refusal_output(root: &Path, raw_status: i32, stdout: &str, more: &str) -> Output {
+    let lock = fs::canonicalize(root).unwrap().join(".template.lock");
+    Output {
+        status: ExitStatus::from_raw(raw_status),
+        stdout: stdout.into(),
+        stderr: format!(
+            "  ✕ <stdin>: Timed out after 5 s locking {}\n{more}",
+            lock.display()
+        )
+        .into_bytes(),
+    }
+}
+
+/// How often a command answering `output` every time is sent, and whether it
+/// failed the test.
+fn sends_of(root: &Path, guard: Duration, output: &Output) -> (usize, bool) {
+    let mut sent = 0;
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        until_admitted(root, "control", guard, || {
+            sent += 1;
+            // Admit the third send, so that a wrong resend cannot loop.
+            if sent == 3 {
+                publication_control_output(0, b"")
+            } else {
+                output.clone()
+            }
+        })
+    }))
+    .is_err();
+    (sent, failed)
+}
+
+#[test]
+fn only_the_exact_lock_refusal_is_sent_again_and_only_within_the_guard() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let other = tempfile::tempdir().unwrap();
+    let refusal = lock_refusal_output(root, 2 << 8, "", "");
+    let failures = [
+        (
+            "another exit status",
+            lock_refusal_output(root, 1 << 8, "", ""),
+        ),
+        ("a signal", lock_refusal_output(root, 9, "", "")),
+        (
+            "output on stdout",
+            lock_refusal_output(root, 2 << 8, "{}", ""),
+        ),
+        (
+            "more on stderr",
+            lock_refusal_output(root, 2 << 8, "", "  ✕ more\n"),
+        ),
+        (
+            "another lock",
+            lock_refusal_output(other.path(), 2 << 8, "", ""),
+        ),
+    ];
+    let failures =
+        failures.map(|(what, output)| (what, sends_of(root, LOCK_RESEND_GUARD, &output)));
+    assert_eq!(
+        (
+            sends_of(root, LOCK_RESEND_GUARD, &refusal),
+            sends_of(root, Duration::ZERO, &refusal),
+            failures,
+        ),
+        (
+            (3, false),
+            (1, true),
+            [
+                ("another exit status", (1, true)),
+                ("a signal", (1, true)),
+                ("output on stdout", (1, true)),
+                ("more on stderr", (1, true)),
+                ("another lock", (1, true)),
+            ]
+        )
+    );
+}
+
 #[test]
 fn update_and_patch_fail_after_the_lock_budget_while_another_writer_holds_the_lock() {
     let sb = sandbox();
@@ -3275,60 +3443,55 @@ fn update_and_patch_fail_after_the_lock_budget_while_another_writer_holds_the_lo
 fn concurrent_patches_of_different_keys_all_survive() {
     let sb = sandbox();
     let root = small_team(&sb, "concurrent");
-    let results: Vec<bool> = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..6)
-            .map(|i| {
-                let (sb, root) = (&sb, &root);
-                scope.spawn(move || {
+    std::thread::scope(|scope| {
+        for i in 0..6 {
+            let (sb, root) = (&sb, &root);
+            scope.spawn(move || {
+                until_admitted(root, &format!("K{i}"), LOCK_RESEND_GUARD, || {
                     patch_agent(
                         sb,
                         root,
                         "worker",
                         &json!({"env": {format!("K{i}"): format!("v{i}")}}),
                     )
-                    .status
-                    .success()
                 })
-            })
-            .collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+        }
     });
     let env = stored(&member_path(&root, "worker"))["env"].clone();
     let want: serde_json::Map<String, Value> = (0..6)
         .map(|i| (format!("K{i}"), json!(format!("v{i}"))))
         .collect();
-    assert_eq!((results, env), (vec![true; 6], Value::Object(want)));
+    assert_eq!(env, Value::Object(want));
 }
 
 #[test]
 fn concurrent_root_and_member_patches_all_land_and_leave_no_stray_entry() {
     let sb = sandbox();
     let root = small_team(&sb, "mixed");
-    let results: Vec<bool> = std::thread::scope(|scope| {
-        let mut handles = Vec::new();
+    std::thread::scope(|scope| {
         for i in 0..3 {
             let (sb, root) = (&sb, &root);
-            handles.push(scope.spawn(move || {
-                patch_agent(
-                    sb,
-                    root,
-                    "reviewer",
-                    &json!({"env": {format!("M{i}"): "x"}}),
-                )
-                .status
-                .success()
-            }));
-            handles.push(scope.spawn(move || {
-                patch_org(
-                    sb,
-                    root,
-                    &json!({"defaults": {"env": {format!("O{i}"): "y"}}}),
-                )
-                .status
-                .success()
-            }));
+            scope.spawn(move || {
+                until_admitted(root, &format!("M{i}"), LOCK_RESEND_GUARD, || {
+                    patch_agent(
+                        sb,
+                        root,
+                        "reviewer",
+                        &json!({"env": {format!("M{i}"): "x"}}),
+                    )
+                })
+            });
+            scope.spawn(move || {
+                until_admitted(root, &format!("O{i}"), LOCK_RESEND_GUARD, || {
+                    patch_org(
+                        sb,
+                        root,
+                        &json!({"defaults": {"env": {format!("O{i}"): "y"}}}),
+                    )
+                })
+            });
         }
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
     });
     let member_env = stored(&member_path(&root, "reviewer"))["env"]
         .as_object()
@@ -3339,13 +3502,8 @@ fn concurrent_root_and_member_patches_all_land_and_leave_no_stray_entry() {
         .unwrap()
         .len();
     assert_eq!(
-        (
-            results,
-            member_env,
-            org_env,
-            stray_entries(&root.join("agents"))
-        ),
-        (vec![true; 6], 3, 3, Vec::<String>::new())
+        (member_env, org_env, stray_entries(&root.join("agents"))),
+        (3, 3, Vec::<String>::new())
     );
 }
 
@@ -3353,33 +3511,29 @@ fn concurrent_root_and_member_patches_all_land_and_leave_no_stray_entry() {
 fn concurrent_patches_of_the_same_key_leave_exactly_one_winners_value() {
     let sb = sandbox();
     let root = small_team(&sb, "same-key");
-    let results: Vec<bool> = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..5)
-            .map(|i| {
-                let (sb, root) = (&sb, &root);
-                scope.spawn(move || {
+    std::thread::scope(|scope| {
+        for i in 0..5 {
+            let (sb, root) = (&sb, &root);
+            scope.spawn(move || {
+                until_admitted(root, &format!("from {i}"), LOCK_RESEND_GUARD, || {
                     patch_agent(
                         sb,
                         root,
                         "worker",
                         &json!({"description": format!("from {i}")}),
                     )
-                    .status
-                    .success()
                 })
-            })
-            .collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+        }
     });
     let description = stored(&member_path(&root, "worker"))["description"]
         .as_str()
         .unwrap()
         .to_owned();
     assert!(
-        results.iter().all(|ok| *ok)
-            && (0..5).any(|i| description == format!("from {i}"))
+        (0..5).any(|i| description == format!("from {i}"))
             && sb.authored(&root)["agents"].as_array().unwrap().len() == 3,
-        "results {results:?}, description {description:?}"
+        "description {description:?}"
     );
 }
 
