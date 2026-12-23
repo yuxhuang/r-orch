@@ -274,3 +274,5 @@ pub(crate) mod restart;
 mod restart_tests;
 
 pub(crate) mod reservation;
+
+pub(in crate::sqlite) mod verify;
