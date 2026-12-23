@@ -135,6 +135,134 @@ fn event_batch_failure_rolls_back_and_resume_keeps_physical_sequence() {
     run(root.path(), &["--resume"], 0);
     assert_eq!(observe(root.path()), after);
 }
+
+// Spec R111 bounds a source line and spec R97 bounds the stored encoding, both at
+// 65,536 bytes, but over different spellings of one event. Two source lines of exactly
+// that length must land on opposite sides of the spill threshold.
+#[tokio::test]
+async fn imported_utf8_spill_boundary_preserves_bytes_and_reader_order_after_reopen() {
+    use orch_core::store::{
+        Caller, Principal, Storage,
+        events::{EventGap, SequencedEvent, read_event_tail_with_gaps},
+    };
+    use orch_domain::RunEvent;
+    use orch_infra::{
+        blob::{BlobHash, DiskBlobStore},
+        data_dir::{DataDir, Holder, LockKind},
+        sqlite::{SqliteStorage, StorageOptions},
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    source(root.path());
+    let prefix = r#"{"timestamp":"2026-01-02T00:00:00Z","type":"agent_output","data":""#;
+    let inline_line = format!(
+        "{prefix}{}xx\"}}",
+        "é".repeat((65_536 - prefix.len() - 4) / 2)
+    );
+    let prefix = r#"{"timestamp":"2026-01-01T00:00:00Z","type":"agent_output","data":[1e1,""#;
+    let spill_line = format!(
+        "{prefix}{}{}\"]}}",
+        "雪".repeat((65_536 - prefix.len() - 3) / 3),
+        "y".repeat((65_536 - prefix.len() - 3) % 3)
+    );
+    let final_line = r#"{"timestamp":"tail","type":"done","data":null}"#;
+    let expected: Vec<_> = [(1, &*inline_line), (4, &*spill_line), (6, final_line)]
+        .into_iter()
+        .map(|(seq, line)| SequencedEvent {
+            seq,
+            event: serde_json::from_str::<RunEvent>(line).unwrap(),
+        })
+        .collect();
+    let inline = serde_json::to_string(&expected[0].event).unwrap();
+    let spill = serde_json::to_string(&expected[1].event).unwrap();
+    assert_eq!(inline_line.len(), 65_536);
+    assert_eq!(spill_line.len(), 65_536);
+    assert_eq!(inline.len(), 65_536);
+    // Re-encoding 1e1 as 10.0 crosses the storage threshold after source admission.
+    assert_eq!(spill.len(), 65_537);
+    assert!(inline.chars().count() < inline.len());
+    assert!(spill.chars().count() < 65_536);
+    // The same event in its longer spelling exceeds the physical line limit.
+    let bytes = format!("{inline_line}\n\nbroken\n{spill_line}\n{spill}\n{final_line}");
+    let path = root.path().join("source/.orchestry/runs/run_events.jsonl");
+    fs::write(&path, &bytes).unwrap();
+    let dry = run(root.path(), &["--dry-run"], 0);
+    assert_eq!(dry["preflight"]["counts"]["run_events"], 3);
+    assert_eq!(dry["preflight"]["counts"]["run_event_gaps"], 2);
+    run(root.path(), &[], 0);
+
+    // The import child has exited. Inspect the persisted rows and reacquire the data directory.
+    let rows = observe(root.path());
+    assert_eq!(rows["run_events"].as_array().unwrap().len(), 3);
+    let row_at = |seq: i64| {
+        rows["run_events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row[2] == seq)
+            .unwrap()
+    };
+    let inline_row = row_at(1);
+    assert_eq!(
+        inline_row[5].as_str().unwrap().as_bytes(),
+        inline.as_bytes()
+    );
+    let hash = BlobHash::of(spill.as_bytes());
+    let marker = format!(r#"["orch.event.blob.v1","{hash}"]"#);
+    assert_eq!(row_at(4)[5], marker, "canonical event spill marker");
+
+    let db = database(root.path());
+    let data = std::sync::Arc::new(
+        DataDir::acquire(
+            db.parent().unwrap(),
+            &Holder {
+                kind: LockKind::Import,
+                pid: std::process::id(),
+                started_at: "synthetic".into(),
+                binary_version: "test".into(),
+                executable: "event observer".into(),
+            },
+        )
+        .unwrap(),
+    );
+    let disk = DiskBlobStore::open(data.root()).unwrap();
+    assert_eq!(disk.get(&hash).unwrap(), spill.as_bytes());
+    let storage = SqliteStorage::open(data, StorageOptions::default()).unwrap();
+    let view = storage
+        .read(Caller {
+            project: inline_row[0].as_str().unwrap().into(),
+            principal: Principal::Owner {
+                identity: "local_owner".into(),
+            },
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        view.read_events("run_events", 0, 3).await.unwrap(),
+        expected
+    );
+    let tail = read_event_tail_with_gaps(&*view, "run_events", 3)
+        .await
+        .unwrap();
+    assert_eq!(tail.events, expected);
+    assert_eq!(
+        tail.gaps,
+        [
+            EventGap {
+                after_seq: 1,
+                dropped: 2
+            },
+            EventGap {
+                after_seq: 4,
+                dropped: 1
+            },
+        ]
+    );
+    drop(view);
+    storage.close().await.unwrap();
+    assert_eq!(fs::read(path).unwrap(), bytes.as_bytes());
+}
+
 #[tokio::test]
 async fn first_native_event_reader_returns_original_values_and_gaps() {
     use orch_core::store::{Caller, Principal, Storage};
