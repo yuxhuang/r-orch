@@ -1,8 +1,14 @@
 use super::*;
-use orch_proto::bounded::{BoundedString, Id};
+use orch_proto::bounded::{BoundedString, BoundedVec, Id, ShortText, Text};
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
+use orch_proto::frame::RequestId;
 use orch_proto::handshake::{self, CallerKind, HandshakeReply, HelloFrame, Welcome};
 use orch_proto::ndjson::FrameReader;
+use orch_proto::ops::args::{
+    TaskApproveArgs, TaskAssignArgs, TaskCreateArgs, TaskRejectArgs, TaskRetryArgs,
+    TaskReviewCompleteArgs, TaskUpdateFieldsArgs,
+};
+use orch_proto::v3::revision::Revision;
 use std::collections::VecDeque;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -378,6 +384,10 @@ enum Reply {
     /// The welcome is sent, and every byte the client sends until it closes the
     /// connection is returned, complete frame or not.
     Collect,
+    /// The replay of a result that was too large to keep.
+    ReplayWithoutResult,
+    /// This line, whatever the request says.
+    Line(&'static str),
 }
 
 const NOT_PERMITTED: Reply = Reply::Refusal(ErrorCode::NotPermitted, Execution::NotExecuted);
@@ -494,6 +504,13 @@ fn peer_with(reply: Reply, gate: Gate) -> (Wire, tokio::task::JoinHandle<Option<
                     .await
                     .unwrap();
             }
+            Reply::ReplayWithoutResult => {
+                let frame = OkFrame3::replay_without_result(request.id, 42);
+                ndjson::write_frame(&mut writer, &frame, MAX_FRAME_BYTES)
+                    .await
+                    .unwrap();
+            }
+            Reply::Line(line) => writer.write_all(line.as_bytes()).await.unwrap(),
             Reply::ReadError(kind) => *faults.read_error.lock().unwrap() = Some(kind),
             Reply::Refusal(..) | Reply::WrongId => {
                 let (id, code, execution) = match reply {
@@ -1693,4 +1710,486 @@ fn the_public_invocation_futures_are_send() {
     ));
     let mut connections = VecDeque::new();
     assert_send(&harness.invoke_clocked(keyed_request(), &mut connections, &SystemClock));
+}
+
+// -- the task.assign entry ---------------------------------------------------
+
+const ASSIGN_KEY: &str = "fixture-assign-key";
+
+fn assignment(expected_revision: Option<u64>) -> assign::Assignment {
+    assign::Assignment {
+        id: RequestId(std::num::NonZeroU64::new(7).unwrap()),
+        args: TaskAssignArgs {
+            id: Id::new("tsk_fixture").unwrap(),
+            agent_id: Id::new("agt_fixture").unwrap(),
+        },
+        key: RequestKey::new(ASSIGN_KEY).unwrap(),
+        expected_revision: expected_revision.map(|value| Revision::new(value).unwrap()),
+    }
+}
+
+impl Harness {
+    async fn assign(
+        &self,
+        assignment: assign::Assignment,
+        connections: &mut VecDeque<Wire>,
+    ) -> Result<OkFrame3, ClientError> {
+        assign::invoke_with_transport(
+            &self.project,
+            &self.caller,
+            SessionMode::Normal,
+            assignment,
+            async || Ok(connections.pop_front().expect("unexpected dial")),
+        )
+        .await
+    }
+}
+
+#[tokio::test]
+async fn assign_sends_the_same_typed_request_key_and_revision_on_both_attempts() {
+    let harness = Harness::new();
+    // Written out here, so the expectation does not come from the code under test.
+    for (revision, wire) in [
+        (
+            Some(12),
+            r#"{"id":7,"key":"fixture-assign-key","req":{"op":"task.assign","args":{"id":"tsk_fixture","agent_id":"agt_fixture","expected_revision":12}}}"#,
+        ),
+        (
+            None,
+            r#"{"id":7,"key":"fixture-assign-key","req":{"op":"task.assign","args":{"id":"tsk_fixture","agent_id":"agt_fixture"}}}"#,
+        ),
+    ] {
+        let (first, sent) = peer(Reply::Drop);
+        let (second, resent) = peer(Reply::Replay);
+        let ok = harness
+            .assign(assignment(revision), &mut VecDeque::from([first, second]))
+            .await
+            .unwrap();
+        assert!(ok.replayed);
+        let sent = sent.await.unwrap().unwrap();
+        assert_eq!(sent, resent.await.unwrap().unwrap());
+        assert_eq!(
+            RequestFrame3::decode(&sent).unwrap(),
+            RequestFrame3::parse(wire).unwrap()
+        );
+        // Omitted means absent from the arguments, not sent as null.
+        assert_eq!(
+            String::from_utf8(sent)
+                .unwrap()
+                .contains("expected_revision"),
+            revision.is_some()
+        );
+    }
+}
+
+#[tokio::test]
+async fn assign_returns_the_first_refusal_with_its_evidence_and_does_not_resend() {
+    let harness = Harness::new();
+    for (code, execution) in [
+        (ErrorCode::StaleRevision, Execution::NotExecuted),
+        (ErrorCode::Conflict, Execution::NotExecuted),
+        (ErrorCode::NotPermitted, Execution::NotExecuted),
+        (ErrorCode::Overloaded, Execution::Unknown),
+        (ErrorCode::StorageUnavailable, Execution::Unknown),
+        (ErrorCode::General, Execution::Completed),
+    ] {
+        let (stream, sent) = peer(Reply::Refusal(code, execution));
+        // A second dial would panic: the queue holds one connection.
+        let error = harness
+            .assign(assignment(Some(12)), &mut VecDeque::from([stream]))
+            .await
+            .unwrap_err();
+        let ClientError::Remote(body) = error else {
+            panic!("{code:?}: {error:?}");
+        };
+        assert_eq!(body, ErrorBody::new(code, "fixture refusal", execution));
+        assert!(sent.await.unwrap().is_some());
+    }
+}
+
+#[tokio::test]
+async fn assign_resends_once_and_only_an_application_settles_it() {
+    let harness = Harness::new();
+    for second in [
+        Reply::Drop,
+        Reply::Applied,
+        Reply::Refusal(ErrorCode::StaleRevision, Execution::NotExecuted),
+        Reply::Refusal(ErrorCode::Conflict, Execution::NotExecuted),
+    ] {
+        let fresh = matches!(second, Reply::Applied);
+        let (first, sent) = peer(Reply::Drop);
+        let (second, resent) = peer(second);
+        let outcome = harness
+            .assign(assignment(Some(12)), &mut VecDeque::from([first, second]))
+            .await;
+        // A fresh application inside the budget is the one answer that settles it.
+        match outcome {
+            Ok(ok) => assert!(fresh && !ok.replayed),
+            Err(error) => {
+                assert!(!fresh);
+                assert_unknown(error);
+            }
+        }
+        assert_eq!(sent.await.unwrap().unwrap(), resent.await.unwrap().unwrap());
+    }
+}
+
+#[tokio::test]
+async fn assign_keeps_a_replay_without_its_result_apart_from_a_result() {
+    let harness = Harness::new();
+    let (stream, sent) = peer(Reply::ReplayWithoutResult);
+    let ok = harness
+        .assign(assignment(None), &mut VecDeque::from([stream]))
+        .await
+        .unwrap();
+    assert_eq!(
+        (ok.replayed, ok.result_truncated, ok.ok.get()),
+        (true, true, "null")
+    );
+    assert!(sent.await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn assign_treats_an_inconsistent_terminal_frame_as_unknown() {
+    let harness = Harness::new();
+    for line in [
+        // A result that was not kept, on a frame that is not a replay.
+        "{\"id\":7,\"ok\":null,\"commit_seq\":1,\"result_truncated\":true}\n",
+        // Another request's answer.
+        "{\"id\":8,\"ok\":null,\"commit_seq\":1}\n",
+        // Two results.
+        "{\"id\":7,\"ok\":1,\"ok\":2,\"commit_seq\":1}\n",
+    ] {
+        let (stream, sent) = peer(Reply::Line(line));
+        let error = harness
+            .assign(assignment(None), &mut VecDeque::from([stream]))
+            .await
+            .unwrap_err();
+        assert_unknown(error);
+        assert!(sent.await.unwrap().is_some());
+    }
+}
+
+#[tokio::test]
+async fn assign_over_the_project_socket_reports_that_no_daemon_answers() {
+    let harness = Harness::new();
+    let root = harness._root.path().to_path_buf();
+    let config = ClientConfig {
+        cwd: root.clone(),
+        project_root: Some(root.clone()),
+        socket: Some(root.join("absent.sock")),
+        test_socket_root: None,
+        caller: harness.caller.clone(),
+        mode: SessionMode::Normal,
+        agent_context: false,
+    };
+    let error = assign::invoke(&config, assignment(None)).await.unwrap_err();
+    assert!(matches!(error, ClientError::Connection(_)), "{error:?}");
+}
+
+// -- the task change entry ---------------------------------------------------
+
+const CHANGE_KEY: &str = "fixture-change-key";
+const CHANGES: usize = 6;
+
+/// The six changes, each with the request it must send. The wire text is written
+/// out here, so the expectation does not come from the code under test. Creation
+/// has no stored revision, so it never carries one.
+fn task_changes(revision: Option<u64>) -> [(task_change::TaskChange, String); CHANGES] {
+    use task_change::TaskChange;
+    let expected_revision = revision.map(|value| Revision::new(value).unwrap());
+    let tail = revision.map_or_else(String::new, |value| {
+        format!(r#","expected_revision":{value}"#)
+    });
+    let wire = |op: &str, args: &str| {
+        format!(r#"{{"id":7,"key":"{CHANGE_KEY}","req":{{"op":"{op}","args":{{{args}}}}}}}"#)
+    };
+    let id = || Id::new("tsk_fixture").unwrap();
+    let id_only = |op: &str| wire(op, &format!(r#""id":"tsk_fixture"{tail}"#));
+    [
+        (
+            TaskChange::Create(TaskCreateArgs {
+                title: ShortText::new("fixture title").unwrap(),
+                description: Some(Text::new("fixture description").unwrap()),
+                priority: Some(2),
+                assignee: Some(Id::new("agt_fixture").unwrap()),
+                labels: Some(BoundedVec::new(vec![ShortText::new("one").unwrap()]).unwrap()),
+                depends_on: Some(BoundedVec::new(vec![id()]).unwrap()),
+                max_attempts: Some(3),
+                workspace_mode: None,
+                review_criteria: None,
+                scope: Some(BoundedVec::new(vec![ShortText::new("src/**").unwrap()]).unwrap()),
+                goal_id: Some(Id::new("goal_fixture").unwrap()),
+                attachments: None,
+            }),
+            wire(
+                "task.create",
+                r#""title":"fixture title","description":"fixture description","priority":2,"assignee":"agt_fixture","labels":["one"],"depends_on":["tsk_fixture"],"max_attempts":3,"scope":["src/**"],"goal_id":"goal_fixture""#,
+            ),
+        ),
+        (
+            TaskChange::UpdateFields {
+                args: TaskUpdateFieldsArgs {
+                    id: id(),
+                    title: Some(ShortText::new("fixture title").unwrap()),
+                    description: Some(Text::new("fixture description").unwrap()),
+                    priority: Some(1),
+                    labels: Some(BoundedVec::new(vec![ShortText::new("two").unwrap()]).unwrap()),
+                    attachments: None,
+                },
+                expected_revision,
+            },
+            wire(
+                "task.update_fields",
+                &format!(
+                    r#""id":"tsk_fixture","title":"fixture title","description":"fixture description","priority":1,"labels":["two"]{tail}"#
+                ),
+            ),
+        ),
+        (
+            TaskChange::Approve {
+                args: TaskApproveArgs { id: id() },
+                expected_revision,
+            },
+            id_only("task.approve"),
+        ),
+        (
+            TaskChange::ReviewComplete {
+                args: TaskReviewCompleteArgs { id: id() },
+                expected_revision,
+            },
+            id_only("task.review_complete"),
+        ),
+        (
+            TaskChange::Reject {
+                args: TaskRejectArgs {
+                    id: id(),
+                    feedback: Some(Text::new("fixture feedback").unwrap()),
+                },
+                expected_revision,
+            },
+            wire(
+                "task.reject",
+                &format!(r#""id":"tsk_fixture","feedback":"fixture feedback"{tail}"#),
+            ),
+        ),
+        (
+            TaskChange::Retry {
+                args: TaskRetryArgs { id: id() },
+                expected_revision,
+            },
+            id_only("task.retry"),
+        ),
+    ]
+}
+
+fn keyed(change: task_change::TaskChange) -> task_change::KeyedTaskChange {
+    task_change::KeyedTaskChange {
+        id: RequestId(std::num::NonZeroU64::new(7).unwrap()),
+        change,
+        key: RequestKey::new(CHANGE_KEY).unwrap(),
+    }
+}
+
+impl Harness {
+    async fn change(
+        &self,
+        change: task_change::TaskChange,
+        connections: &mut VecDeque<Wire>,
+    ) -> Result<OkFrame3, ClientError> {
+        task_change::invoke_with_transport(
+            &self.project,
+            &self.caller,
+            SessionMode::Normal,
+            keyed(change),
+            async || Ok(connections.pop_front().expect("unexpected dial")),
+        )
+        .await
+    }
+}
+
+#[tokio::test]
+async fn task_changes_send_the_same_typed_request_key_and_revision_on_both_attempts() {
+    let harness = Harness::new();
+    for revision in [Some(12), None] {
+        for (change, wire) in task_changes(revision) {
+            let (first, sent) = peer(Reply::Drop);
+            let (second, resent) = peer(Reply::Replay);
+            let ok = harness
+                .change(change, &mut VecDeque::from([first, second]))
+                .await
+                .unwrap();
+            assert!(ok.replayed, "{wire}");
+            let sent = sent.await.unwrap().unwrap();
+            assert_eq!(sent, resent.await.unwrap().unwrap());
+            assert_eq!(
+                RequestFrame3::decode(&sent).unwrap(),
+                RequestFrame3::parse(&wire).unwrap()
+            );
+            // Omitted means absent from the arguments, not sent as null.
+            assert_eq!(
+                String::from_utf8(sent)
+                    .unwrap()
+                    .contains("expected_revision"),
+                wire.contains("expected_revision")
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn task_changes_return_the_first_refusal_with_its_evidence_and_do_not_resend() {
+    let harness = Harness::new();
+    for (code, execution) in [
+        (ErrorCode::StaleRevision, Execution::NotExecuted),
+        (ErrorCode::Conflict, Execution::NotExecuted),
+        (ErrorCode::NotPermitted, Execution::NotExecuted),
+        (ErrorCode::Overloaded, Execution::Unknown),
+        (ErrorCode::StorageUnavailable, Execution::Unknown),
+        (ErrorCode::General, Execution::Completed),
+    ] {
+        for (change, wire) in task_changes(Some(12)) {
+            let (stream, sent) = peer(Reply::Refusal(code, execution));
+            // A second dial would panic: the queue holds one connection.
+            let error = harness
+                .change(change, &mut VecDeque::from([stream]))
+                .await
+                .unwrap_err();
+            let ClientError::Remote(body) = error else {
+                panic!("{code:?} {wire}: {error:?}");
+            };
+            assert_eq!(body, ErrorBody::new(code, "fixture refusal", execution));
+            assert!(sent.await.unwrap().is_some());
+        }
+    }
+}
+
+#[tokio::test]
+async fn task_changes_resend_once_and_only_an_application_settles_them() {
+    let harness = Harness::new();
+    for second in [
+        || Reply::Drop,
+        || Reply::Applied,
+        || Reply::Refusal(ErrorCode::StaleRevision, Execution::NotExecuted),
+        || Reply::Refusal(ErrorCode::Conflict, Execution::NotExecuted),
+    ] {
+        for (change, wire) in task_changes(Some(12)) {
+            let second = second();
+            let fresh = matches!(second, Reply::Applied);
+            let (first, sent) = peer(Reply::Drop);
+            let (second, resent) = peer(second);
+            // A third dial would panic.
+            let outcome = harness
+                .change(change, &mut VecDeque::from([first, second]))
+                .await;
+            // A fresh application inside the budget is the one answer that settles it.
+            match outcome {
+                Ok(ok) => assert!(fresh && !ok.replayed, "{wire}"),
+                Err(error) => {
+                    assert!(!fresh, "{wire}");
+                    assert_unknown(error);
+                }
+            }
+            assert_eq!(sent.await.unwrap().unwrap(), resent.await.unwrap().unwrap());
+        }
+    }
+}
+
+#[tokio::test]
+async fn task_changes_keep_a_replay_without_its_result_apart_from_a_result() {
+    let harness = Harness::new();
+    // As the first answer, and as the answer to the resend.
+    for lost_first in [false, true] {
+        for (change, wire) in task_changes(None) {
+            let mut connections = VecDeque::new();
+            let lost = lost_first.then(|| {
+                let (stream, sent) = peer(Reply::Drop);
+                connections.push_back(stream);
+                sent
+            });
+            let (stream, sent) = peer(Reply::ReplayWithoutResult);
+            connections.push_back(stream);
+            let ok = harness.change(change, &mut connections).await.unwrap();
+            assert_eq!(
+                (ok.replayed, ok.result_truncated, ok.ok.get()),
+                (true, true, "null"),
+                "{wire}"
+            );
+            assert!(sent.await.unwrap().is_some());
+            if let Some(lost) = lost {
+                assert!(lost.await.unwrap().is_some());
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn task_changes_treat_an_inconsistent_terminal_frame_as_unknown() {
+    let harness = Harness::new();
+    for line in [
+        // A result that was not kept, on a frame that is not a replay.
+        "{\"id\":7,\"ok\":null,\"commit_seq\":1,\"result_truncated\":true}\n",
+        // Another request's answer.
+        "{\"id\":8,\"ok\":null,\"commit_seq\":1}\n",
+        // Two results.
+        "{\"id\":7,\"ok\":1,\"ok\":2,\"commit_seq\":1}\n",
+    ] {
+        for (change, _) in task_changes(None) {
+            let (stream, sent) = peer(Reply::Line(line));
+            let error = harness
+                .change(change, &mut VecDeque::from([stream]))
+                .await
+                .unwrap_err();
+            assert_unknown(error);
+            assert!(sent.await.unwrap().is_some());
+        }
+    }
+}
+
+/// A client of the harness's project whose socket no daemon listens on.
+fn without_a_daemon(harness: &Harness) -> ClientConfig {
+    let root = harness._root.path().to_path_buf();
+    ClientConfig {
+        cwd: root.clone(),
+        project_root: Some(root.clone()),
+        socket: Some(root.join("absent.sock")),
+        test_socket_root: None,
+        caller: harness.caller.clone(),
+        mode: SessionMode::Normal,
+        agent_context: false,
+    }
+}
+
+#[tokio::test]
+async fn task_changes_over_the_project_socket_report_that_no_daemon_answers() {
+    let harness = Harness::new();
+    let config = without_a_daemon(&harness);
+    for (change, wire) in task_changes(Some(12)) {
+        let error = task_change::invoke(&config, keyed(change))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, ClientError::Connection(_)),
+            "{wire}: {error:?}"
+        );
+    }
+}
+
+#[test]
+fn the_task_change_futures_are_send() {
+    // Compile-time, as for the parent's entries. Nothing here is polled.
+    let harness = Harness::new();
+    let config = without_a_daemon(&harness);
+    for (change, _) in task_changes(None) {
+        assert_send(&task_change::invoke(&config, keyed(change)));
+    }
+    for (change, _) in task_changes(None) {
+        assert_send(&task_change::invoke_with_transport(
+            &harness.project,
+            &harness.caller,
+            SessionMode::Normal,
+            keyed(change),
+            async || Ok::<Wire, ClientError>(peer(Reply::Drop).0),
+        ));
+    }
 }
