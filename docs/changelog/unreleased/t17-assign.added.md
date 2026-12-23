@@ -1,0 +1,1 @@
+Add an inactive protocol 3 client entry for `task.assign` that sends one typed request with the caller's request key and, when given, the expected revision, using the existing single resend of the same bytes after a lost reply. Nothing calls it, the daemon and every frontend still speak protocol 2, and no key is issued.
