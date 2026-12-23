@@ -1896,6 +1896,15 @@ pub(crate) mod diagnostic_fixture {
 
     impl Fixture {
         pub(crate) async fn new(kind: &str) -> Self {
+            Self::open(kind, StorageOptions::default()).await
+        }
+
+        /// For a proof of what a busy SQLite writer or reader refuses.
+        pub(crate) async fn with_production_admission(kind: &str) -> Self {
+            Self::open(kind, StorageOptions::default().with_production_admission()).await
+        }
+
+        async fn open(kind: &str, options: StorageOptions) -> Self {
             let root = tempfile::tempdir().unwrap();
             let data = Arc::new(
                 DataDir::acquire(
@@ -1940,7 +1949,7 @@ pub(crate) mod diagnostic_fixture {
                 }
                 "sqlite" => {
                     objects = root.path().join("data");
-                    let sql = SqliteStorage::open(data, StorageOptions::default()).unwrap();
+                    let sql = SqliteStorage::open(data, options).unwrap();
                     sqlite = Some(sql.clone());
                     Arc::new(sql)
                 }

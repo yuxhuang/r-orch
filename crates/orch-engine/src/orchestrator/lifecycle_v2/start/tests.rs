@@ -2480,7 +2480,7 @@ async fn owned_policy_only_enumerates_tasks_for_dependencies_or_scope() {
 async fn sqlite_claim_expires_after_enqueue_without_entering_its_callback() {
     use std::{task::Poll, time::Instant};
     for explicit in [false, true] {
-        let fixture = Fixture::new("sqlite").await;
+        let fixture = Fixture::with_production_admission("sqlite").await;
         seed(fixture.storage.as_ref(), TaskStatus::Todo, 0, false).await;
         let before = state(fixture.storage.as_ref()).await;
         let sql = fixture.sqlite.as_ref().unwrap();

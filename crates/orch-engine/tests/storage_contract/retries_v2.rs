@@ -920,12 +920,19 @@ pub async fn blob_memory_backend() -> Fixture {
 
 macro_rules! retry_suite {
     ($module:ident, $factory:path) => {
+        crate::retries_v2::retry_suite!($module, $factory, $factory);
+    };
+    // `$bulk` builds the store of the two 1,200-row cases (issue 512).
+    ($module:ident, $factory:path, $bulk:path) => {
         mod $module {
             macro_rules! case {
                 ($name:ident) => {
+                    case!($name, $factory);
+                };
+                ($name:ident, $with:path) => {
                     #[tokio::test]
                     async fn $name() {
-                        crate::retries_v2::$name($factory().await).await;
+                        crate::retries_v2::$name($with().await).await;
                     }
                 };
             }
@@ -935,8 +942,11 @@ macro_rules! retry_suite {
             case!(a_task_has_one_row_and_a_put_replaces_it_whole);
             case!(due_rows_are_ordered_by_deadline_then_task_and_bounded);
             case!(the_limit_is_one_to_one_thousand);
-            case!(no_row_is_dropped_for_lack_of_room);
-            case!(the_first_snapshot_opens_after_1200_committed_retry_rows);
+            case!(no_row_is_dropped_for_lack_of_room, $bulk);
+            case!(
+                the_first_snapshot_opens_after_1200_committed_retry_rows,
+                $bulk
+            );
             case!(delete_reports_whether_a_row_existed_and_is_repeatable);
             case!(a_failed_unit_of_work_changes_no_retry_row);
             case!(a_refused_row_changes_nothing_even_when_the_caller_commits);

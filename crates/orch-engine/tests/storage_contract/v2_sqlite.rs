@@ -20,6 +20,14 @@ struct Held {
     _root: tempfile::TempDir,
 }
 fn held() -> Arc<Held> {
+    // A case holds an old snapshot across its writes, which a loaded host stretches
+    // past the 5 s idle bound of production (issue 581).
+    held_with(StorageOptions {
+        snapshot_idle: std::time::Duration::from_secs(60),
+        ..StorageOptions::default()
+    })
+}
+fn held_with(options: StorageOptions) -> Arc<Held> {
     let root = tempfile::tempdir().unwrap();
     assert_hermetic(root.path());
     let data = Arc::new(
@@ -35,7 +43,7 @@ fn held() -> Arc<Held> {
         )
         .unwrap(),
     );
-    let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+    let storage = SqliteStorage::open(data.clone(), options).unwrap();
     Arc::new(Held {
         storage,
         data,
@@ -92,7 +100,17 @@ impl Restore for Held {
     }
 }
 pub async fn operations_backend() -> Fixture {
-    let held = held();
+    operations(held()).await
+}
+/// For the 1,200-row retry cases, which require the production admission deadline
+/// (issue 512).
+pub async fn production_operations_backend() -> Fixture {
+    operations(held_with(
+        StorageOptions::default().with_production_admission(),
+    ))
+    .await
+}
+async fn operations(held: Arc<Held>) -> Fixture {
     held.restore_to_lineage("initial-lineage").await;
     Fixture {
         storage: held.clone(),
