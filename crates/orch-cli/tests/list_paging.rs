@@ -1,13 +1,24 @@
 //! The walker half of P-E4 and the CLI list flags (spec R49, R10; plan T17),
-//! inactive: the walk against a pager that can refuse its cursors.
+//! inactive: the walk against a pager that can refuse its cursors, and against
+//! the timed list executor over SQLite.
 
 use std::cell::{Cell, RefCell};
+use std::sync::Arc;
 
 use orch_cli::list_paging::{
     ListFlagError, ListFlags, Listing, MAX_RESTARTS, WALK_PAGE_LIMIT, WalkError, walk_all,
 };
+use orch_core::store::{Caller, Entity, Lane, Principal, StorageExt};
+use orch_core::test_support::make_run;
+use orch_daemon::ops::protocol3::list_page_at;
+use orch_infra::data_dir::{DataDir, Holder, LockKind};
+use orch_infra::sqlite::{SqliteStorage, StorageOptions};
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
 use orch_proto::v3::page::{Cursor, Page, invalid_cursor_error};
+use orch_proto::v3::request::RequestFrame3;
+use orch_proto::v3::revision::Versioned;
+use orch_proto::v3::time;
+use serde_json::Value;
 
 /// A list the daemon pages by `id`, with hooks between the pages. A cursor is the
 /// last id handed out, as the real one is opaque and resumes after its anchor.
@@ -435,4 +446,137 @@ fn limit_returns_one_page_and_a_cursor() {
         Err(ListFlagError::Cursor)
     );
     assert_eq!(WALK_PAGE_LIMIT, 1000);
+}
+
+// -- the walker over the timed executor ------------------------------------
+
+// 2026-01-10T00:00:00.000Z
+const NOW: i64 = 1_768_003_200_000;
+
+fn owner() -> Caller {
+    Caller {
+        principal: Principal::Owner {
+            identity: "owner".into(),
+        },
+        project: "p".into(),
+    }
+}
+
+/// A SQLite store holding one unfinished run of each identity.
+async fn sqlite_runs(ids: &[&str]) -> (SqliteStorage, tempfile::TempDir) {
+    let root = tempfile::tempdir().unwrap();
+    let data = DataDir::acquire(
+        &root.path().join("data"),
+        &Holder {
+            kind: LockKind::Daemon,
+            pid: std::process::id(),
+            started_at: "synthetic".into(),
+            binary_version: "test".into(),
+            executable: "/synthetic/orch".into(),
+        },
+    )
+    .unwrap();
+    let storage = SqliteStorage::open(Arc::new(data), StorageOptions::default()).unwrap();
+    for id in ids {
+        let mut run = make_run();
+        run.id = (*id).into();
+        storage
+            .transaction(owner(), Lane::Entities, move |unit| {
+                unit.create(Entity::Run(Box::new(run))).map(drop)
+            })
+            .await
+            .unwrap();
+    }
+    (storage, root)
+}
+
+/// `run.list --since` by the sort `id`, one row a page so that a page ends on
+/// each identity.
+async fn timed_page(
+    storage: &SqliteStorage,
+    cursor: Option<&Cursor>,
+) -> Result<Page<Versioned<Value>>, ErrorBody> {
+    let cursor = cursor.map_or_else(String::new, |c| format!(r#","cursor":"{}""#, c.as_str()));
+    let request = RequestFrame3::parse(&format!(
+        r#"{{"id":1,"req":{{"op":"run.list","args":{{"since_ms":1000,"limit":1,"sort":"id"{cursor}}}}}}}"#
+    ))
+    .expect("a valid frame");
+    list_page_at(storage, owner(), &request, NOW).await
+}
+
+/// One request the walker made and the answer it got.
+type Exchange = (Option<Cursor>, Result<Page<Versioned<Value>>, ErrorBody>);
+
+/// Walk the timed list, keeping every exchange.
+async fn timed_walk(storage: &SqliteStorage) -> (Result<Vec<String>, WalkError>, Vec<Exchange>) {
+    let log = RefCell::new(Vec::new());
+    let walked = walk_all(
+        async |cursor| {
+            let answer = timed_page(storage, cursor.as_ref()).await;
+            log.borrow_mut().push((cursor, answer.clone()));
+            answer
+        },
+        |row: &Versioned<Value>| row.entity["id"].as_str().expect("a run has an id"),
+    )
+    .await
+    .map(|rows| {
+        rows.iter()
+            .map(|row| row.entity["id"].as_str().unwrap().to_owned())
+            .collect()
+    });
+    (walked, log.into_inner())
+}
+
+fn row_ids(page: &Page<Versioned<Value>>) -> Vec<&str> {
+    page.items
+        .iter()
+        .map(|row| row.entity["id"].as_str().unwrap())
+        .collect()
+}
+
+// By the sort `id` a storage cursor holds its identity inline as two characters
+// a byte: a 221-byte identity seals to a 511-byte timed cursor, and a 222-byte
+// one would need 513.
+#[tokio::test]
+async fn a_timed_walk_whose_cursors_fit_returns_every_row() {
+    let fits = "b".repeat(221);
+    let (storage, _root) = sqlite_runs(&["a", &fits, "d"]).await;
+    let (walked, log) = timed_walk(&storage).await;
+    assert_eq!(walked.unwrap(), ["a", fits.as_str(), "d"]);
+    assert_eq!(log.len(), 3);
+    let longest = log[2].0.as_ref().expect("a resume");
+    assert_eq!(longest.as_str().len(), 511);
+}
+
+#[tokio::test]
+async fn a_timed_walk_ends_on_an_oversize_cursor_without_a_restart_or_any_row() {
+    let fits = "b".repeat(221);
+    let over = "c".repeat(222);
+    let (storage, _root) = sqlite_runs(&["a", &fits, &over, "d"]).await;
+    let (walked, log) = timed_walk(&storage).await;
+
+    // Three requests: two pages, then the refusal. A restart would ask again
+    // without a cursor.
+    assert_eq!(log.len(), 3);
+    assert_eq!(log[0].0, None);
+    let mut resumed = None;
+    for (number, rows) in [(0, ["a"]), (1, [fits.as_str()])] {
+        assert_eq!(log[number].0, resumed, "request {number}");
+        let page = log[number].1.as_ref().expect("an earlier page succeeded");
+        assert_eq!(row_ids(page), rows);
+        resumed = page.next_cursor.clone();
+    }
+    assert_eq!(log[2].0, resumed);
+    let cursor = resumed.expect("the second page continues");
+    assert_eq!(cursor.as_str().len(), 511);
+    assert_eq!(time::open(&cursor).expect("a timed cursor").0, NOW);
+
+    let refusal = ErrorBody::new(
+        ErrorCode::InvalidArguments,
+        "the next cursor would exceed 512 bytes",
+        Execution::NotExecuted,
+    );
+    assert_eq!(log[2].1, Err(refusal.clone()));
+    // The executor's refusal, unchanged, and none of the rows already read.
+    assert_eq!(walked, Err(WalkError::Daemon(refusal)));
 }

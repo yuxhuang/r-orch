@@ -50,6 +50,15 @@ fn sent(id: &str, from: &str, to: Option<&str>, expires_at: Option<&str>) -> Ent
     }))
 }
 
+fn broadcast(id: &str, from: &str, to: Option<&str>) -> Entity {
+    Entity::Message(Box::new(Message {
+        channel: MessageChannel::Broadcast,
+        from_agent_id: from.into(),
+        to_agent_id: to.map(str::to_owned),
+        ..message(id)
+    }))
+}
+
 fn expiring(key: &str, expires_at: Option<&str>) -> Entity {
     let Entity::Context(mut entry) = context(key) else {
         unreachable!("context() builds a context entry");
@@ -318,6 +327,56 @@ pub async fn message_participant_matches_once_before_paging(b: Backend) {
             .await
             .unwrap();
         assert!(refused, "{cursor:?}");
+    }
+}
+
+/// The `Broadcast` channel changes nothing: a fanout copy has a recipient and
+/// matches either end of it, and a row without one matches only its sender.
+pub async fn message_participant_matches_a_broadcast_by_sender_or_recipient(b: Backend) {
+    let s = b.storage.as_ref();
+    create_all(
+        s,
+        vec![
+            broadcast("msg_to_p", "q", Some("p")),
+            broadcast("msg_from_p", "p", Some("r")),
+            broadcast("msg_between_others", "q", Some("r")),
+            broadcast("msg_self", "p", Some("p")),
+            broadcast("msg_open_from_p", "p", None),
+            broadcast("msg_open_from_q", "q", None),
+        ],
+    )
+    .await;
+
+    for limit in [1, 1000] {
+        assert_eq!(
+            walk(s, &messages(None, Some("p")), Sort::Id, limit).await,
+            ["msg_from_p", "msg_open_from_p", "msg_self", "msg_to_p"]
+        );
+    }
+    // A recipient who sent nothing sees no row that lacks a recipient.
+    assert_eq!(
+        walk(s, &messages(None, Some("r")), Sort::Id, 1).await,
+        ["msg_between_others", "msg_from_p"]
+    );
+    // Creation times are equal, so the default order is that of creation.
+    assert_eq!(
+        walk(s, &messages(None, Some("p")), Sort::Default, 1).await,
+        ["msg_to_p", "msg_from_p", "msg_self", "msg_open_from_p"]
+    );
+    // The fixture is what it says after the round trip through the store.
+    let all = list(
+        s,
+        owner("p"),
+        &messages(None, None),
+        &PageRequest::default(),
+    )
+    .await;
+    assert_eq!(all.items.len(), 6);
+    for record in &all.items {
+        let Entity::Message(stored) = &record.entity else {
+            unreachable!("a message list holds messages");
+        };
+        assert_eq!(stored.channel, MessageChannel::Broadcast, "{}", stored.id);
     }
 }
 

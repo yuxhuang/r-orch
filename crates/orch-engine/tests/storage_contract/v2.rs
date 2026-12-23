@@ -531,6 +531,7 @@ macro_rules! entity_suite {
             case!(optional_filters_omitted_preserve_encoding_and_results);
             case!(finished_since_uses_native_projection_before_paging);
             case!(message_participant_matches_once_before_paging);
+            case!(message_participant_matches_a_broadcast_by_sender_or_recipient);
             case!(context_live_at_uses_inbox_lexical_expiry_before_paging);
             case!(optional_filter_cursor_rejects_changed_query);
         }
@@ -574,6 +575,7 @@ mod filters;
 pub use filters::{
     context_live_at_uses_inbox_lexical_expiry_before_paging,
     finished_since_uses_native_projection_before_paging,
+    message_participant_matches_a_broadcast_by_sender_or_recipient,
     message_participant_matches_once_before_paging, optional_filter_cursor_rejects_changed_query,
     optional_filters_omitted_preserve_encoding_and_results,
 };

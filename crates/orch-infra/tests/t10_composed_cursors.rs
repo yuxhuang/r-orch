@@ -1471,3 +1471,144 @@ async fn p_t3_edited_held_tokens_refuse_except_a_live_same_binding_handle() {
     assert_eq!(ids(&next), ["z"]);
     s.close().await.unwrap();
 }
+
+// The AP1 optional filters on the two held arms (plan T17,
+// `optional_filter_cursor_rejects_changed_query`; the shared contract covers the
+// inline arm). Every row of a fixture matches every filter named with it, so
+// only the cursor's binding can refuse a resume.
+const AS_OF: i64 = 1_768_003_200_000;
+const HOUR_MS: u64 = 3_600_000;
+
+async fn assert_held_cursors_refuse(issued: Filter, changed: &[(&str, Filter)]) {
+    for (suffix, arm) in [("x".repeat(300), "02"), ("x".repeat(70_000), "03")] {
+        let (_root, s) = storage();
+        let kind = issued.kind();
+        let (first_id, second_id) = (format!("a{suffix}"), format!("b{suffix}"));
+        create(&s, vec![entity(kind, &first_id), entity(kind, &second_id)]).await;
+        for (what, filter) in changed {
+            let all = page(&s, filter, Sort::Id, None, 10).await;
+            assert_eq!(all.total, Some(2), "{arm} {what}: every row must match");
+        }
+        let first = page(&s, &issued, Sort::Id, None, 1).await;
+        assert_eq!(ids(&first), [first_id.as_str()], "{arm}");
+        let cursor = token(&first, arm);
+        for (what, filter) in changed {
+            let result = s
+                .read(owner("p"))
+                .await
+                .unwrap()
+                .list(filter, &request(Sort::Id, Some(cursor.clone()), 1))
+                .await;
+            assert!(
+                matches!(result, Err(StoreError::InvalidCursor)),
+                "{arm} {what}: a changed query resumed"
+            );
+        }
+        // The same query still continues after the refusals.
+        let next = page(&s, &issued, Sort::Id, Some(cursor), 1).await;
+        assert_eq!(ids(&next), [second_id.as_str()], "{arm}");
+        assert_eq!(next.total, Some(2), "{arm}");
+        assert!(next.next_cursor.is_none(), "{arm}");
+        s.close().await.unwrap();
+    }
+}
+
+fn runs_since(finished_since: Option<(i64, u64)>) -> Filter {
+    Filter::Runs {
+        task: None,
+        agent: None,
+        finished_since,
+    }
+}
+
+#[tokio::test]
+async fn held_run_cursor_refuses_a_changed_or_omitted_finished_since() {
+    assert_held_cursors_refuse(
+        runs_since(Some((AS_OF, HOUR_MS))),
+        &[
+            // Both move by one, so the derived cutoff is the issued one.
+            ("equal cutoff", runs_since(Some((AS_OF + 1, HOUR_MS + 1)))),
+            ("instant", runs_since(Some((AS_OF + 1, HOUR_MS)))),
+            ("interval", runs_since(Some((AS_OF, HOUR_MS + 1)))),
+            ("omitted", runs_since(None)),
+        ],
+    )
+    .await;
+    // Two intervals beyond the signed range saturate to one cutoff.
+    assert_held_cursors_refuse(
+        runs_since(Some((AS_OF, u64::MAX))),
+        &[(
+            "saturated equal cutoff",
+            runs_since(Some((AS_OF, u64::MAX - 1))),
+        )],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn held_run_cursor_refuses_an_added_finished_since() {
+    assert_held_cursors_refuse(
+        runs_since(None),
+        &[("added", runs_since(Some((AS_OF, HOUR_MS))))],
+    )
+    .await;
+}
+
+/// `message` sends from `sender` to `recipient`, so both names are participants
+/// of every row.
+fn messages_of(recipient: Option<&str>, participant: Option<&str>) -> Filter {
+    Filter::Messages {
+        recipient: recipient.map(str::to_owned),
+        participant: participant.map(str::to_owned),
+    }
+}
+
+#[tokio::test]
+async fn held_message_cursor_refuses_a_changed_or_omitted_participant() {
+    assert_held_cursors_refuse(
+        messages_of(None, Some("recipient")),
+        &[
+            ("changed", messages_of(None, Some("sender"))),
+            ("omitted", messages_of(None, None)),
+            // The same text in the other field is another query.
+            ("moved to recipient", messages_of(Some("recipient"), None)),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn held_message_cursor_refuses_an_added_participant() {
+    assert_held_cursors_refuse(
+        messages_of(None, None),
+        &[("added", messages_of(None, Some("recipient")))],
+    )
+    .await;
+}
+
+fn context_live(live_at: Option<&str>) -> Filter {
+    Filter::Context {
+        live_at: live_at.map(str::to_owned),
+    }
+}
+
+#[tokio::test]
+async fn held_context_cursor_refuses_a_changed_or_omitted_live_at() {
+    assert_held_cursors_refuse(
+        context_live(Some("2026-01-01T00:00:00.000Z")),
+        &[
+            ("changed", context_live(Some("2026-01-01T00:00:00.001Z"))),
+            ("omitted", context_live(None)),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn held_context_cursor_refuses_an_added_live_at() {
+    assert_held_cursors_refuse(
+        context_live(None),
+        &[("added", context_live(Some("2026-01-01T00:00:00.000Z")))],
+    )
+    .await;
+}
