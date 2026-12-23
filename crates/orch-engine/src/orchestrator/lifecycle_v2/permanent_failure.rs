@@ -4,7 +4,6 @@
 use orch_core::store::{
     Caller, CommitEvidence, Entity, EntityKind, Filter, Lane, PageRequest, Principal, ReadSnapshot,
     Record, Storage, StoreError, UnitOfWork,
-    intents::{Intent, IntentPayload},
 };
 use orch_domain::{OrchestratorEvent, TaskStatus};
 use std::{
@@ -16,7 +15,6 @@ type Result<T> = orch_core::store::Result<T>;
 struct Staged {
     before: Vec<Record>,
     after: Vec<Record>,
-    intents: Vec<Intent>,
 }
 struct Evidence {
     caller: Caller,
@@ -28,13 +26,9 @@ impl CommitEvidence for Evidence {
         if view.caller() != &self.caller {
             return Err(StoreError::StaleEpoch);
         }
-        let (before, after, intents) = {
+        let (before, after) = {
             let stage = self.staged.lock().unwrap_or_else(|e| e.into_inner());
-            (
-                stage.before.clone(),
-                stage.after.clone(),
-                stage.intents.clone(),
-            )
+            (stage.before.clone(), stage.after.clone())
         };
         if after.is_empty() {
             return Ok(false);
@@ -47,9 +41,6 @@ impl CommitEvidence for Evidence {
             unchanged &= actual.as_ref() == Some(old);
             applied &= view.read_retry(new.entity.id()).await?.is_none()
                 && view.read_lease(new.entity.id()).await?.is_none();
-        }
-        for intent in &intents {
-            applied &= view.read_intent(intent.id).await?.as_ref() == Some(intent);
         }
         if applied {
             Ok(true)
@@ -123,10 +114,9 @@ struct Fallen {
     id: String,
     from: TaskStatus,
     row: Record,
-    intent: Intent,
 }
-/// Fails one row of a cascade, drops its retry and asks for its workspace's
-/// removal.
+/// Fails one row of a cascade and drops its retry. Its workspace is kept: a
+/// permanent failure asks for no removal (E464).
 fn fail(unit: &mut dyn UnitOfWork, row: &Record, now_ms: i64) -> Result<Fallen> {
     let Entity::Task(mut task) = row.entity.clone() else {
         return Err(StoreError::Unrepresentable);
@@ -137,13 +127,7 @@ fn fail(unit: &mut dyn UnitOfWork, row: &Record, now_ms: i64) -> Result<Fallen> 
     let id = task.id.clone();
     let row = unit.update(Entity::Task(task), row.revision)?;
     unit.delete_retry(&id)?;
-    let intent = unit.add_intent(&IntentPayload::WorkspaceRemove { task: id.clone() }, now_ms)?;
-    Ok(Fallen {
-        id,
-        from,
-        row,
-        intent,
-    })
+    Ok(Fallen { id, from, row })
 }
 /// 1.0's pair for a cascaded task; the root has no dependency to name.
 fn announce(
@@ -285,7 +269,6 @@ pub(super) async fn exhausted(
                     let fallen = fail(unit, row, now_ms)?;
                     stage.before.push(row.clone());
                     stage.after.push(fallen.row);
-                    stage.intents.push(fallen.intent);
                     announce(&mut events, fallen.id, fallen.from, &id, &reason);
                 }
                 // The original final-attempt path leaves the goal and

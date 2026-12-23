@@ -974,13 +974,12 @@ impl Owner {
     /// Pending workspace removals the store holds for this project that none of
     /// this Owner's tickets accounts for, whatever their age. A finish that
     /// committed its removal intent and retired its spool record in an earlier
-    /// process leaves one; so does a writer of this process that returns its
-    /// events and keeps no ticket (`permanent_failure::exhausted`). A row is
-    /// deducted only by a ticket with its exact id and typed payload, so tracked
-    /// live work is not counted twice. Rows are read in bounded pages, each
-    /// counted once; a page that does not advance is a failure. A row is never
-    /// turned into authority and nothing is written. On failure what was found so
-    /// far comes back with the failure.
+    /// process leaves one; so does any write of this process that keeps no
+    /// ticket. A row is deducted only by a ticket with its exact id and typed
+    /// payload, so tracked live work is not counted twice. Rows are read in
+    /// bounded pages, each counted once; a page that does not advance is a
+    /// failure. A row is never turned into authority and nothing is written. On
+    /// failure what was found so far comes back with the failure.
     async fn inventory_removals(&self) -> std::result::Result<Unowned, (Unowned, Failure)> {
         use orch_core::store::intents::IntentPayload;
 

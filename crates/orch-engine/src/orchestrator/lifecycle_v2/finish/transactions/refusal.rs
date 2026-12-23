@@ -34,7 +34,6 @@ enum At {
     LeaseRead,
     Update,
     RetryDelete,
-    Intent,
     /// The write itself answers an opaque failure whatever the unit said, as an
     /// adapter does when it cannot prove the rollback.
     Rollback,
@@ -181,7 +180,6 @@ impl EventWrite for Controlled<'_> {
 impl ExpiryWrite for Controlled<'_> {}
 impl IntentWrite for Controlled<'_> {
     fn add_intent(&mut self, payload: &IntentPayload, now_ms: i64) -> Result<Intent> {
-        self.check(At::Intent)?;
         self.unit.add_intent(payload, now_ms)
     }
     fn finish_intent(&mut self, id: u64, now_ms: i64) -> Result<intents::FinishOutcome> {
@@ -335,57 +333,49 @@ impl Storage for Submissions {
 /// A dependent refusal of one of the three permanent kinds.
 #[derive(Clone, Copy, Debug)]
 enum Refusal {
-    /// A real dependent no `workspace.remove` intent can name.
-    RealIntent,
     /// A real dependent write at a time no stored task can hold: the root keeps
     /// its own `finished_at`, the dependents are stamped from the finish's clock.
     RealClock,
-    /// A controlled unit, at each of the three dependent writes.
+    /// A controlled unit, at each of the two dependent writes.
     Update,
     RetryDelete,
+    /// A controlled unit answering `InvalidIntent`: a permanent kind no write of
+    /// a cascade gives by itself, since it asks for no removal (E464).
+    Intent,
 }
 
 const REFUSALS: [Refusal; 4] = [
-    Refusal::RealIntent,
     Refusal::RealClock,
     Refusal::Update,
     Refusal::RetryDelete,
+    Refusal::Intent,
 ];
-
-/// 10000-01-01T00:00:00.000Z, past the range of a stored task timestamp.
-const UNSTORABLE_MS: i64 = 253_402_300_800_000;
 
 impl Refusal {
     fn answer(self) -> StoreError {
         match self {
-            Self::RealIntent => invalid_intent(),
+            Self::Intent => invalid_intent(),
             Self::RealClock => unrepresentable(),
             Self::Update | Self::RetryDelete => invalid_finish(),
         }
     }
     fn fault(self) -> Option<Fault> {
-        let at = match self {
-            Self::RealIntent | Self::RealClock => return None,
-            Self::Update => At::Update,
-            Self::RetryDelete => At::RetryDelete,
+        let (at, answer): (At, fn() -> StoreError) = match self {
+            Self::RealClock => return None,
+            Self::Update => (At::Update, invalid_finish),
+            Self::RetryDelete => (At::RetryDelete, invalid_finish),
+            Self::Intent => (At::Update, invalid_intent),
         };
-        Some(Fault {
-            at,
-            answer: invalid_finish,
-        })
+        Some(Fault { at, answer })
     }
     /// The root on its last attempt with the dependents that refuse it.
     async fn seed(self, storage: &dyn Storage) -> FinishRecord {
         let mut record = last_attempt(storage).await;
-        if matches!(self, Self::RealIntent) {
-            unnameable_dependent(storage).await;
-        } else {
-            write(storage, |unit| {
-                unit.create(dependent(FREE, TaskStatus::Todo, &[ROOT]))?;
-                Ok(())
-            })
-            .await;
-        }
+        write(storage, |unit| {
+            unit.create(dependent(FREE, TaskStatus::Todo, &[ROOT]))?;
+            Ok(())
+        })
+        .await;
         if matches!(self, Self::RealClock) {
             record.policy.now_ms = UNSTORABLE_MS;
         }
@@ -394,13 +384,11 @@ impl Refusal {
     /// Removes the cause: the dependents no longer refuse.
     async fn repair(self, storage: &dyn Storage, submissions: &Submissions) {
         submissions.repair();
-        let task = match self {
-            Self::RealIntent => UNNAMEABLE,
-            Self::RealClock => FREE,
-            Self::Update | Self::RetryDelete => return,
-        };
-        write(storage, move |unit| {
-            let row = unit.get(EntityKind::Task, task)?.unwrap();
+        if !matches!(self, Self::RealClock) {
+            return;
+        }
+        write(storage, |unit| {
+            let row = unit.get(EntityKind::Task, FREE)?.unwrap();
             let Entity::Task(mut task) = row.entity else {
                 panic!("expected task")
             };
@@ -436,8 +424,7 @@ async fn the_roots_event_gaps_are_judged_before_any_dependent() {
     for kind in ["file", "sqlite"] {
         let f = Fixture::new(kind).await;
         let s = f.storage.as_ref();
-        let mut record = last_attempt(s).await;
-        unnameable_dependent(s).await;
+        let mut record = Refusal::RealClock.seed(s).await;
         // The root's own fault: its stored gap disagrees with the finish's.
         write(s, |unit| unit.record_event_gap("run_a_root", 0, 5)).await;
         record.event_gaps = vec![(0, 3)];
@@ -573,9 +560,10 @@ async fn a_protected_refusal_is_submitted_once_and_held_by_the_live_owner() {
             assert!(!spooled(spool.as_ref()).await, "{case}");
             assert!(state(s).await.failed(ROOT), "{case}");
             let cascaded: BTreeSet<String> = match refusal {
-                Refusal::RealIntent => [FREE.to_owned()].into(),
                 Refusal::RealClock => BTreeSet::new(),
-                Refusal::Update | Refusal::RetryDelete => [FREE.to_owned()].into(),
+                Refusal::Update | Refusal::RetryDelete | Refusal::Intent => {
+                    [FREE.to_owned()].into()
+                }
             };
             assert_announced(&seen.lock().unwrap(), &cascaded);
         }
@@ -587,7 +575,7 @@ async fn a_protected_refusal_holds_claims_without_its_file() {
     for kind in ["file", "sqlite"] {
         let f = Fixture::new(kind).await;
         let s = f.storage.as_ref();
-        let root = Refusal::RealIntent.seed(s).await;
+        let root = Refusal::RealClock.seed(s).await;
         let spool = spool(&f).await;
         let (bus, _) = listen();
         let storage = Submissions::over(f.storage.clone(), None);
@@ -646,7 +634,7 @@ async fn an_unpublished_protected_refusal_is_kept_and_not_submitted_again() {
     for kind in ["file", "sqlite"] {
         let f = Fixture::new(kind).await;
         let s = f.storage.as_ref();
-        let root = Refusal::RealIntent.seed(s).await;
+        let root = Refusal::RealClock.seed(s).await;
         let spool = Arc::new(Unpublishable {
             inner: spool(&f).await,
             down: true.into(),
@@ -718,10 +706,10 @@ async fn only_a_dependents_own_permanent_write_refusal_is_held() {
     for kind in ["file", "sqlite"] {
         let f = Fixture::new(kind).await;
         let s = f.storage.as_ref();
-        let mut root = Refusal::RealIntent.seed(s).await;
+        let mut root = Refusal::Update.seed(s).await;
         root.policy.attempt += 1;
         root.policy.max_attempts += 1;
-        let storage = Submissions::over(f.storage.clone(), None);
+        let storage = Submissions::over(f.storage.clone(), Refusal::Update.fault());
         let (bus, _) = listen();
         let owner = owner_over(storage.clone(), spool(&f).await, &root.lineage, &bus);
         assert_eq!(owner.submit(root).await, Ok(Disposition::Closed), "{kind}");
@@ -793,7 +781,7 @@ async fn an_unproven_rollback_keeps_the_writes_own_answer() {
     for kind in ["file", "sqlite"] {
         let f = Fixture::new(kind).await;
         let s = f.storage.as_ref();
-        let root = Refusal::RealIntent.seed(s).await;
+        let root = Refusal::RealClock.seed(s).await;
         let unproven = Some(Fault {
             at: At::Rollback,
             answer: backend,
@@ -824,7 +812,10 @@ async fn an_unproven_rollback_keeps_the_writes_own_answer() {
         assert_eq!(answer, Ok(Disposition::RecoveryRequired), "{kind}");
         assert!(storage.count() - first >= 2, "{kind}");
         let kept = owner.refusal(&root).await.expect("protected");
-        assert!(kept.starts_with("invalid intent"), "{kind}: {kept}");
+        assert!(
+            kept.starts_with(&unrepresentable().to_string()),
+            "{kind}: {kept}"
+        );
     }
 }
 
@@ -844,7 +835,7 @@ async fn tail_beyond_a_batch(kind: &str) {
     {
         let f = Fixture::new(kind).await;
         let s = f.storage.as_ref();
-        let root = Refusal::RealIntent.seed(s).await;
+        let root = Refusal::RealClock.seed(s).await;
         let first = seed_for(s, "p", "run_b_tail", "tail", "agt_tail").await;
         let second = seed_for(s, "p", "run_c_late", "late", "agt_late").await;
         let spool = spool(&f).await;
@@ -907,7 +898,10 @@ async fn a_protected_refusal_closes_both_claim_gates() {
         let spool = finish_spool::open(data.clone()).await.unwrap();
         let engine = recovery_fixture::assembled(root_dir.path(), data, caller()).await;
         let s = engine.storage.as_ref();
-        let record = last_attempt(s).await;
+        let mut record = last_attempt(s).await;
+        if refused {
+            record.policy.now_ms = UNSTORABLE_MS;
+        }
         write(s, move |unit| {
             let goal = serde_json::from_value(serde_json::json!({
                 "id": GOAL, "title": "synthetic", "description": "", "status": "active",
@@ -916,8 +910,7 @@ async fn a_protected_refusal_closes_both_claim_gates() {
             .unwrap();
             unit.create(Entity::Goal(Box::new(goal)))?;
             unit.create(dependent("ended", TaskStatus::Done, &[]))?;
-            let child = if refused { UNNAMEABLE } else { FREE };
-            unit.create(dependent(child, TaskStatus::Todo, &[ROOT]))?;
+            unit.create(dependent(FREE, TaskStatus::Todo, &[ROOT]))?;
             Ok(())
         })
         .await;
@@ -959,5 +952,84 @@ async fn a_protected_refusal_closes_both_claim_gates() {
             );
         }
         assert_eq!(engine.lifecycle.shutdown().await.failed(), 0);
+    }
+}
+
+/// A spent retry budget with one dependent the exhaustion reaches.
+async fn spent_root(storage: &dyn Storage) -> Record {
+    const SPENT: &str = "spent";
+    write(storage, |unit| {
+        let row = unit.create(dependent(SPENT, TaskStatus::Retrying, &[]))?;
+        let Entity::Task(mut task) = row.entity else {
+            panic!("expected task")
+        };
+        task.attempts = task.max_attempts;
+        unit.update(Entity::Task(task), row.revision)?;
+        unit.create(dependent(FREE, TaskStatus::Todo, &[SPENT]))?;
+        Ok(())
+    })
+    .await;
+    state(storage).await.tasks[SPENT].clone()
+}
+
+async fn exhaust(storage: &dyn Storage, root: Record) -> Result<Vec<OrchestratorEvent>> {
+    let reason = "retry budget exhausted".into();
+    super::super::super::permanent_failure::exhausted(storage, caller(), root, reason, 2_000).await
+}
+
+#[tokio::test]
+async fn an_exhaustion_refused_at_a_remaining_write_changes_nothing() {
+    for at in [At::Update, At::RetryDelete] {
+        for kind in ["file", "sqlite"] {
+            let f = Fixture::new(kind).await;
+            let s = f.storage.as_ref();
+            let root = spent_root(s).await;
+            let fault = Fault {
+                at,
+                answer: invalid_finish,
+            };
+            let storage = Submissions::over(f.storage.clone(), Some(fault));
+            let before = state(s).await;
+
+            let answer = exhaust(storage.as_ref(), root).await;
+
+            assert!(
+                matches!(answer, Err(StoreError::InvalidFinish(_))),
+                "{at:?} {kind}: {answer:?}"
+            );
+            // The root had already been written when the dependent refused.
+            assert_eq!(storage.fired.load(Ordering::SeqCst), 1, "{at:?} {kind}");
+            assert_eq!(state(s).await, before, "{at:?} {kind}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_unknown_sqlite_commit_of_an_exhaustion_is_proved_by_its_rows() {
+    for (fault, committed) in [
+        (CommitFault::CommittedUnknown, true),
+        (CommitFault::RolledBackUnknown, false),
+    ] {
+        let (_root, _data, sql, control) = synthetic_sqlite();
+        let storage: Arc<dyn Storage> = Arc::new(sql);
+        let s = storage.as_ref();
+        let root = spent_root(s).await;
+        let before = state(s).await;
+
+        control.arm(fault).unwrap();
+        let answer = exhaust(s, root).await;
+
+        let after = state(s).await;
+        if committed {
+            assert_eq!(answer.unwrap().len(), 3, "{fault:?}");
+            assert!(after.failed("spent") && after.failed(FREE), "{fault:?}");
+            assert!(after.intents.is_empty(), "{fault:?}");
+        } else {
+            assert!(answer.is_err(), "{fault:?}: {answer:?}");
+            assert_eq!(after, before, "{fault:?}");
+        }
+        control
+            .arm(fault)
+            .expect("the exhaustion consumed the fault");
     }
 }

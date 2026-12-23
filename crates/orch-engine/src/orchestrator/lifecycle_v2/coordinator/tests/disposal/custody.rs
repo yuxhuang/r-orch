@@ -3,7 +3,7 @@
 //! because nothing independent binds a branch to the finished attempt (#834).
 //! Counts come from the tickets, so a failed pass can neither erase nor hide one.
 //! The Owner counts the store's pending removals no ticket accounts for, whether
-//! an earlier process left them or this process's own exhaustion writer did.
+//! an earlier process left them or a write of this process that kept no ticket.
 //! Both genuine stores, one real checked workspace per finish.
 use super::replay::{R2_OUTER, store_retirement_start};
 use super::*;
@@ -1259,6 +1259,27 @@ async fn exhausted_root(storage: &dyn Storage, id: &str, dependents: &[&str]) ->
         .unwrap()
 }
 
+/// A removal some write left pending with no ticket in this process.
+async fn leave_removal(storage: &dyn Storage, task: &str) {
+    let payload = IntentPayload::WorkspaceRemove { task: task.into() };
+    storage
+        .transaction(caller(), Lane::Entities, move |unit| {
+            unit.add_intent(&payload, 2_000)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+async fn status(storage: &dyn Storage, id: &str) -> TaskStatus {
+    let view = storage.read(caller()).await.unwrap();
+    let row = view.get(EntityKind::Task, id).await.unwrap().unwrap();
+    let Entity::Task(task) = row.entity else {
+        panic!("expected task")
+    };
+    task.status
+}
+
 async fn seed_idle_agent(storage: &dyn Storage) {
     storage
         .transaction(caller(), Lane::Entities, |unit| {
@@ -1280,7 +1301,7 @@ async fn seed_idle_agent(storage: &dyn Storage) {
 /// as on both real stores, where only writers are serialized.
 struct ParkWrite {
     inner: Arc<dyn Storage>,
-    /// Pending removals the parked unit itself saw, staged and uncommitted.
+    /// Failed tasks the parked unit itself saw, staged and uncommitted.
     staged: Arc<AtomicUsize>,
     park: std::sync::Mutex<
         Option<(
@@ -1345,7 +1366,12 @@ impl Storage for ParkWrite {
                 let staged = self.staged.clone();
                 Box::new(move |unit| {
                     work(unit)?;
-                    staged.store(unit.list_pending_intents(0, 1_000)?.len(), Ordering::SeqCst);
+                    let failed = orch_core::store::Filter::Tasks {
+                        status: Some(TaskStatus::Failed),
+                        goal: None,
+                    };
+                    let failed = unit.list(&failed, &Default::default())?.items.len();
+                    staged.store(failed, Ordering::SeqCst);
                     let _ = entered.send(());
                     // A dropped sender (the test failed) releases the writer too.
                     let _ = held.recv();
@@ -1415,12 +1441,12 @@ impl Bare {
 }
 
 /// With nothing pending the inventory is empty and claims are not held back by
-/// it. Then the real local exhaustion writer commits a pending removal and hands
-/// back events, not a ticket: the next admission of the same process counts it
-/// with no restart in between and refuses a claim of that task alone. The joined
+/// it. The real local exhaustion writer then asks for no removal (E464). A
+/// removal written without a ticket is counted by the next admission of the same
+/// process, with no restart in between, and refuses a claim of its task alone. The joined
 /// reports of a drain and of a shutdown count rows written after that admission.
 /// Counting writes nothing, and a restarted Owner agrees.
-async fn clean_startup_then_real_exhaustion_is_counted_in_process(kind: &str) {
+async fn clean_startup_then_later_removals_are_counted_in_process(kind: &str) {
     let bare = Bare::new(kind).await;
     let runtime = &bare.runtime;
     let storage = bare.f.storage.as_ref();
@@ -1456,19 +1482,29 @@ async fn clean_startup_then_real_exhaustion_is_counted_in_process(kind: &str) {
         matches!(result.as_ref(), Ok(Outcome::Exhausted(1))),
         "{kind}: {result:?}"
     );
-    let rows = pending(storage).await;
-    assert_eq!(rows.len(), 1, "{kind}: the writer left one pending removal");
-    assert!(matches!(
-        &rows[0].payload,
-        IntentPayload::WorkspaceRemove { task } if task == "tsk_exhausted"
-    ));
+    assert!(
+        pending(storage).await.is_empty(),
+        "{kind}: exhaustion asks for no removal"
+    );
     assert_eq!(
         runtime.continuations.disposals.len(),
         0,
         "{kind}: the writer registered no disposal"
     );
 
-    // The next admission counts it: no restart, and only its task is refused.
+    drop(
+        runtime
+            .admit_task_claim("tsk_exhausted")
+            .await
+            .unwrap()
+            .expect("an exhausted task is not held"),
+    );
+    assert_eq!(runtime.finish.report().await.unowned_removals, 0);
+
+    // A removal written without a ticket is counted by the next admission: no
+    // restart, and only its task is refused.
+    leave_removal(storage, "tsk_exhausted").await;
+    let rows = pending(storage).await;
     storage
         .transaction(caller(), Lane::Entities, |unit| {
             let mut task = orch_core::test_support::make_task();
@@ -1520,31 +1556,19 @@ async fn clean_startup_then_real_exhaustion_is_counted_in_process(kind: &str) {
 
     // A removal written after the last admission is in the next joined report,
     // and one written after that is in the shutdown's: neither needs an admission.
-    let writer = |id: &'static str| async move {
-        let row = exhausted_root(storage, id, &[]).await;
-        crate::orchestrator::lifecycle_v2::permanent_failure::exhausted(
-            runtime.deps.storage.as_ref(),
-            runtime.deps.caller.clone(),
-            row,
-            "retry budget exhausted".into(),
-            runtime.deps.clock.now_ms(),
-        )
-        .await
-        .unwrap();
-    };
-    writer("tsk_second").await;
+    leave_removal(storage, "tsk_second").await;
     let joined = runtime.drain().await;
     assert_eq!(joined.failed, 0);
     assert_eq!(joined.finish.unowned_removals, 2, "{kind}: joined");
     assert!(!joined.finish.inventory_incomplete && joined.finish.claims_allowed());
     assert_eq!(joined.pending_disposals, 0);
-    writer("tsk_late").await;
+    leave_removal(storage, "tsk_late").await;
     let report = runtime.shutdown().await;
     assert_eq!(report.finish.unowned_removals, 3, "{kind}: shutdown");
     assert!(report.finish.claims_allowed());
     // The Owner's own shutdown re-reads the inventory too, rather than relying
     // on the drain the runtime ran just before it.
-    writer("tsk_owner").await;
+    leave_removal(storage, "tsk_owner").await;
     let owned = runtime.finish.shutdown().await.expect("owner shutdown");
     assert_eq!(owned.unowned_removals, 4, "{kind}: owner shutdown");
     // Counting changed nothing, and a restarted Owner reaches the same count.
@@ -1561,17 +1585,15 @@ async fn clean_startup_then_real_exhaustion_is_counted_in_process(kind: &str) {
     bare.close().await;
 }
 
-/// Local exhaustion commits its removals under the admission gate (#782). The
-/// exhausted start is parked after its claim attempt and before the removal
-/// write, so nothing is durable yet. A competing claim admission is then started
-/// for real: it cannot take the gate, so it cannot read an inventory that
-/// predates the write. Once the write commits and the gate is released it reads
-/// the new debt and refuses, with no lease and the committed removal intact.
+/// Local exhaustion commits under the admission gate. The exhausted start is
+/// parked after its claim attempt and before the exhaustion write, so nothing is
+/// durable yet. A competing claim admission is then started for real: it cannot
+/// take the gate. Once the write commits and the gate is released it is
+/// admitted, with no lease and no removal asked for (E464).
 ///
-/// With the gate dropped before the write (the earlier production code) the gate
-/// is free while the start is parked: the first assertion fails there, and the
-/// competing admission would have been admitted on an empty inventory.
-async fn local_exhaustion_holds_the_admission_gate_until_its_removals_are_durable(kind: &str) {
+/// With the gate dropped before the write the gate is free while the start is
+/// parked and the first assertion fails.
+async fn local_exhaustion_holds_the_admission_gate_until_its_write_is_durable(kind: &str) {
     let bare = Bare::new(kind).await;
     let runtime = &bare.runtime;
     let storage = bare.f.storage.as_ref();
@@ -1605,10 +1627,11 @@ async fn local_exhaustion_holds_the_admission_gate_until_its_removals_are_durabl
         .unwrap() = Some((reached_send, wait));
     reached
         .await
-        .expect("the exhausted start reached its removal write");
+        .expect("the exhausted start reached its exhaustion write");
 
-    assert!(
-        pending(storage).await.is_empty(),
+    assert_eq!(
+        status(storage, "tsk_exhausted").await,
+        TaskStatus::Retrying,
         "{kind}: nothing is durable at the boundary"
     );
     assert!(
@@ -1623,7 +1646,6 @@ async fn local_exhaustion_holds_the_admission_gate_until_its_removals_are_durabl
         futures::poll!(contender.as_mut()).is_pending(),
         "{kind}: the competing admission waits behind the exhausted start"
     );
-    assert!(pending(storage).await.is_empty());
 
     proceed.send(()).unwrap();
     let result = job.wait().await.unwrap();
@@ -1631,17 +1653,14 @@ async fn local_exhaustion_holds_the_admission_gate_until_its_removals_are_durabl
         matches!(result.as_ref(), Ok(Outcome::Exhausted(1))),
         "{kind}: {result:?}"
     );
-    // Released after the commit: the contender now reads the committed removal.
-    assert!(
-        matches!(contender.await.unwrap(), Err(Blocked::Recovery)),
-        "{kind}: the competing admission is refused"
+    drop(
+        contender
+            .await
+            .unwrap()
+            .expect("the competing admission is admitted after the commit"),
     );
-    let rows = pending(storage).await;
-    assert_eq!(rows.len(), 1, "{kind}: the committed removal is intact");
-    assert!(matches!(
-        &rows[0].payload,
-        IntentPayload::WorkspaceRemove { task } if task == "tsk_exhausted"
-    ));
+    assert_eq!(status(storage, "tsk_exhausted").await, TaskStatus::Failed);
+    assert!(pending(storage).await.is_empty(), "{kind}: no removal");
     let view = storage.read(caller()).await.unwrap();
     assert!(
         view.read_leases().await.unwrap().is_empty(),
@@ -1653,25 +1672,24 @@ async fn local_exhaustion_holds_the_admission_gate_until_its_removals_are_durabl
         "{kind}: the gate is released"
     );
     let live = runtime.finish.report().await;
-    assert_eq!(live.unowned_removals, 1, "{kind}: counted once");
+    assert_eq!(live.unowned_removals, 0, "{kind}");
     assert!(live.claims_allowed());
     let joined = runtime.drain().await;
     assert_eq!(joined.failed, 0);
-    assert_eq!(joined.finish.unowned_removals, 1, "{kind}: joined");
+    assert_eq!(joined.finish.unowned_removals, 0, "{kind}: joined");
     assert!(joined.finish.claims_allowed());
     runtime.shutdown().await;
     bare.close().await;
 }
 
 /// The real local exhaustion write is parked on the writer after the start has
-/// crossed `before_exhaustion` and before COMMIT, with its removal staged, and a
-/// competing claim admission is polled in that interval (#782). A pending
+/// crossed `before_exhaustion` and before COMMIT, with its failed task staged, and
+/// a competing claim admission is polled in that interval (#782). A pending
 /// admission alone proves nothing there: its claim write would queue behind the
 /// parked writer on both stores whatever holds the gate, and its inventory read
 /// is not parked at all. What shows the admission gate excludes it, independent
 /// of storage serialization, is that the admission has reached the gate and has
-/// not passed it, and that the start still holds the gate. A contender past the
-/// gate would read an inventory with no debt and claim after the commit.
+/// not passed it, and that the start still holds the gate.
 ///
 /// A gate released after the barrier and before the writer fails the passed
 /// check: the contender's first poll takes the free gate.
@@ -1716,7 +1734,7 @@ async fn pending_local_exhaustion_write_keeps_the_competing_admission_at_the_gat
         .unwrap() = Some((reached_send, wait));
     reached
         .await
-        .expect("the exhausted start reached its removal write");
+        .expect("the exhausted start reached its exhaustion write");
 
     // Cross the barrier and park the write the start then makes: the next
     // daemon-owned write through this store is the exhaustion writer's.
@@ -1728,12 +1746,13 @@ async fn pending_local_exhaustion_write_keeps_the_competing_admission_at_the_gat
     assert_eq!(
         parked.staged.load(Ordering::SeqCst),
         1,
-        "{kind}: the parked unit holds its staged removal"
+        "{kind}: the parked unit holds its staged failure"
     );
 
     // Inside the pending write nothing is durable and reads are not held up.
-    assert!(
-        pending(storage).await.is_empty(),
+    assert_eq!(
+        status(storage, "tsk_exhausted").await,
+        TaskStatus::Retrying,
         "{kind}: nothing is durable while the write is pending"
     );
     let gate = &runtime.claim_gate;
@@ -1763,34 +1782,33 @@ async fn pending_local_exhaustion_write_keeps_the_competing_admission_at_the_gat
         runtime.serial.try_lock().is_err(),
         "{kind}: the start still holds the admission gate"
     );
-    assert!(
-        pending(storage).await.is_empty(),
+    assert_eq!(
+        status(storage, "tsk_exhausted").await,
+        TaskStatus::Retrying,
         "{kind}: still nothing durable after the polls"
     );
 
     // Let the write commit: the start settles, releases the gate, and only then
-    // does the contender read the inventory, which now carries the debt.
+    // does the contender pass it.
     release.send(()).unwrap();
     let result = job.wait().await.unwrap();
     assert!(
         matches!(result.as_ref(), Ok(Outcome::Exhausted(1))),
         "{kind}: {result:?}"
     );
-    assert!(
-        matches!(contender.await.unwrap(), Err(Blocked::Recovery)),
-        "{kind}: the competing admission is refused"
+    drop(
+        contender
+            .await
+            .unwrap()
+            .expect("the competing admission is admitted after the commit"),
     );
     assert_eq!(
         gate.passed.load(Ordering::SeqCst),
         passed + 1,
         "{kind}: the competing admission took the gate once it was released"
     );
-    let rows = pending(storage).await;
-    assert_eq!(rows.len(), 1, "{kind}: the committed removal is intact");
-    assert!(matches!(
-        &rows[0].payload,
-        IntentPayload::WorkspaceRemove { task } if task == "tsk_exhausted"
-    ));
+    assert_eq!(status(storage, "tsk_exhausted").await, TaskStatus::Failed);
+    assert!(pending(storage).await.is_empty(), "{kind}: no removal");
     let view = storage.read(caller()).await.unwrap();
     assert!(
         view.read_leases().await.unwrap().is_empty(),
@@ -1802,11 +1820,11 @@ async fn pending_local_exhaustion_write_keeps_the_competing_admission_at_the_gat
         "{kind}: the gate is released"
     );
     let live = runtime.finish.report().await;
-    assert_eq!(live.unowned_removals, 1, "{kind}: counted once");
+    assert_eq!(live.unowned_removals, 0, "{kind}");
     assert!(live.claims_allowed());
     let joined = runtime.drain().await;
     assert_eq!(joined.failed, 0);
-    assert_eq!(joined.finish.unowned_removals, 1, "{kind}: joined");
+    assert_eq!(joined.finish.unowned_removals, 0, "{kind}: joined");
     assert!(joined.finish.claims_allowed());
     runtime.shutdown().await;
     bare.close().await;
@@ -1814,7 +1832,8 @@ async fn pending_local_exhaustion_write_keeps_the_competing_admission_at_the_gat
 
 /// The outbound claim keeps the guard its admission hands it through the same
 /// writer (`outbound.rs`). With that guard held across the real writer a second
-/// claim of the task waits, then reads the committed removal and refuses.
+/// claim of the task waits, and is admitted once it is released: the writer asks
+/// for no removal (E464).
 async fn claim_guard_held_through_the_exhaustion_writer_orders_the_next_admission(kind: &str) {
     let bare = Bare::new(kind).await;
     let runtime = &bare.runtime;
@@ -1847,11 +1866,14 @@ async fn claim_guard_held_through_the_exhaustion_writer_orders_the_next_admissio
         "{kind}: still waiting while the writer's guard is held"
     );
     drop(guard);
-    assert!(
-        matches!(contender.await.unwrap(), Err(Blocked::Recovery)),
-        "{kind}: the competing admission is refused"
+    drop(
+        contender
+            .await
+            .unwrap()
+            .expect("the competing admission is admitted"),
     );
-    assert_eq!(pending(storage).await.len(), 1);
+    assert_eq!(status(storage, "tsk_outbound").await, TaskStatus::Failed);
+    assert!(pending(storage).await.is_empty(), "{kind}: no removal");
     let view = storage.read(caller()).await.unwrap();
     assert!(view.read_leases().await.unwrap().is_empty());
     drop(view);
@@ -1860,10 +1882,10 @@ async fn claim_guard_held_through_the_exhaustion_writer_orders_the_next_admissio
 }
 
 /// The outbound claim path hands its exhausted row to the same writer with the
-/// same arguments (`outbound.rs`), so what it leaves is the same pending removal
-/// with no ticket. A cascade of one root and two dependents counts three rows,
-/// once each, and so does an unowned twin of the tracked ticket's payload, beside
-/// a genuine tracked replay ticket that must not count twice.
+/// same arguments (`outbound.rs`), which asks for no removal (E464). Removals of
+/// the three tasks it failed, left without a ticket, count once each, and so
+/// does an unowned twin of the tracked ticket's payload, beside a genuine tracked
+/// replay ticket that must not count twice.
 async fn outbound_style_exhaustion_beside_a_tracked_ticket_is_counted_once(kind: &str) {
     let mut case = Case::new(kind, Damage::WellFormed).await;
     case.spool.persist(case.stage.record.clone()).await.unwrap();
@@ -1903,6 +1925,15 @@ async fn outbound_style_exhaustion_beside_a_tracked_ticket_is_counted_once(kind:
         3,
         "{kind}: the writer failed the root and both dependents"
     );
+    let rows = pending(case.f.storage.as_ref()).await;
+    assert_eq!(
+        rows.iter().filter(|row| is_removal(row)).count(),
+        1,
+        "{kind}: only the tracked ticket's removal"
+    );
+    for task in ["tsk_outbound", "tsk_dep1", "tsk_dep2"] {
+        leave_removal(case.f.storage.as_ref(), task).await;
+    }
     // A second, unowned row with the very payload of the tracked ticket: custody
     // is the exact intent id with its payload, not the payload alone.
     let twin = {
@@ -2489,16 +2520,16 @@ per_store!(
     fresh_owner_after_a_retired_finish
 );
 per_store!(
-    a_clean_startup_then_a_real_exhaustion_is_counted_in_process_and_holds_its_task,
-    clean_startup_then_real_exhaustion_is_counted_in_process
+    a_clean_startup_then_a_real_exhaustion_leaves_none_and_later_removals_are_counted,
+    clean_startup_then_later_removals_are_counted_in_process
 );
 per_store!(
-    an_outbound_style_exhaustion_beside_a_tracked_ticket_is_counted_once,
+    removals_beside_a_tracked_ticket_are_counted_once_and_exhaustion_adds_none,
     outbound_style_exhaustion_beside_a_tracked_ticket_is_counted_once
 );
 per_store!(
-    local_exhaustion_holds_the_admission_gate_until_its_removals_are_durable,
-    local_exhaustion_holds_the_admission_gate_until_its_removals_are_durable
+    local_exhaustion_holds_the_admission_gate_until_its_write_is_durable,
+    local_exhaustion_holds_the_admission_gate_until_its_write_is_durable
 );
 per_store!(
     a_pending_local_exhaustion_write_keeps_the_competing_admission_at_the_gate,

@@ -157,20 +157,6 @@ impl State {
     fn failed(&self, id: &str) -> bool {
         self.task(id).status == TaskStatus::Failed
     }
-
-    /// The tasks a pending `workspace.remove` names, one entry per intent.
-    fn removals(&self) -> Vec<&str> {
-        let mut tasks: Vec<_> = self
-            .intents
-            .iter()
-            .map(|intent| match &intent.payload {
-                IntentPayload::WorkspaceRemove { task } => task.as_str(),
-                other => panic!("unexpected intent {other:?}"),
-            })
-            .collect();
-        tasks.sort();
-        tasks
-    }
 }
 
 async fn all(view: &dyn ReadSnapshot, filter: Filter) -> Vec<Record> {
@@ -250,10 +236,8 @@ fn assert_cascaded(before: &State, after: &State, reached: &BTreeSet<String>) {
     assert!(after.retries.is_empty());
     let kept = before.leases.iter().filter(|lease| lease.task != ROOT);
     assert_eq!(after.leases, kept.cloned().collect::<Vec<_>>());
-    let mut removals = before.removals();
-    removals.extend(reached.iter().map(String::as_str));
-    removals.sort();
-    assert_eq!(after.removals(), removals);
+    // A permanent failure asks for no removal and keeps an earlier one (E464).
+    assert_eq!(after.intents, before.intents);
     assert_eq!((after.totals.runs, after.totals.tasks_failed), (1, 1));
 }
 
@@ -474,19 +458,10 @@ async fn only_a_running_task_that_fails_for_good_cascades() {
     }
 }
 
-/// A dependent no `workspace.remove` intent can name, between one that could
-/// fail on its own and one behind it.
-const UNNAMEABLE: &str = "not one name";
-
-async fn unnameable_dependent(storage: &dyn Storage) {
-    write(storage, |unit| {
-        unit.create(dependent("free", TaskStatus::Todo, &[ROOT]))?;
-        unit.create(dependent(UNNAMEABLE, TaskStatus::Todo, &["free"]))?;
-        unit.create(dependent("behind", TaskStatus::Todo, &[UNNAMEABLE]))?;
-        Ok(())
-    })
-    .await;
-}
+/// 10000-01-01T00:00:00.000Z, past the range of a stored task timestamp. A
+/// finish stamped with it keeps its root's own `finished_at`, so the first write
+/// the store refuses is a dependent's.
+const UNSTORABLE_MS: i64 = 253_402_300_800_000;
 
 /// Collects what a bus announces.
 fn listen() -> (Arc<EventBus>, Arc<Mutex<Vec<OrchestratorEvent>>>) {
@@ -588,7 +563,7 @@ async fn a_leased_dependent_is_walked_through_and_left_as_it_was() {
                 assert_eq!(row, &before.tasks[id], "{id} {kind}");
             }
         }
-        assert_eq!(after.removals(), ["both", "child", "loose"], "{kind}");
+        assert!(after.intents.is_empty(), "{kind}");
     }
 }
 
@@ -654,8 +629,13 @@ async fn a_held_finish_does_not_stop_the_pass_behind_it() {
     for kind in ["file", "sqlite"] {
         let f = Fixture::new(kind).await;
         let s = f.storage.as_ref();
-        let root = last_attempt(s).await;
-        unnameable_dependent(s).await;
+        let mut root = last_attempt(s).await;
+        root.policy.now_ms = UNSTORABLE_MS;
+        write(s, |unit| {
+            unit.create(dependent("free", TaskStatus::Todo, &[ROOT]))?;
+            Ok(())
+        })
+        .await;
         let other = seed_for(s, "p", "run_b_dep", "other", "agt_dep").await;
         let spool = spool(&f).await;
         let lineage = root.lineage.clone();

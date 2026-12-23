@@ -1024,9 +1024,9 @@ async fn sqlite_a_leftover_removal_holds_only_its_own_task() {
     leftover_removal_holds_only_its_own_task(true).await;
 }
 
-/// E451: the removal the exhaustion writer leaves in this same process holds its
-/// task from the next claim on, while other work still runs.
-async fn exhaustion_leftover_holds_only_its_own_task(sqlite: bool) {
+/// E464: the exhaustion writer fails its task for good and asks for no removal,
+/// so nothing holds that task's workspace and an explicit rerun is claimed.
+async fn exhaustion_leaves_no_removal_to_hold_its_task(sqlite: bool) {
     let started = Earlier::new(sqlite).await.restart(true, 6).await;
     started.set_task("u4", TaskStatus::Retrying, 3).await;
     let exhausted = started.run("u4", "b4").await;
@@ -1036,8 +1036,7 @@ async fn exhaustion_leftover_holds_only_its_own_task(sqlite: bool) {
     );
 
     started.assert_runs("u1", "b1", 1).await;
-    assert_eq!(started.unowned().await, 1);
-    let before = started.footprint().await;
+    assert_eq!(started.unowned().await, 0);
     let rerun = started
         .runtime
         .dispatch(Dispatch {
@@ -1052,25 +1051,20 @@ async fn exhaustion_leftover_holds_only_its_own_task(sqlite: bool) {
         .await
         .unwrap();
     assert!(
-        matches!(rerun.as_ref(), Ok(Outcome::Blocked(Blocked::Recovery))),
+        matches!(rerun.as_ref(), Ok(Outcome::Finished(_))),
         "{rerun:?}"
     );
-    assert_eq!(
-        started.footprint().await,
-        before,
-        "a refusal writes nothing"
-    );
-    assert!(!started.fixture.root.path().join("claimed-u4").exists());
-    started.assert_runs("u3", "b4", 1).await;
+    started.runtime.drain().await;
+    assert!(started.fixture.root.path().join("claimed-u4").exists());
     started.close().await;
 }
 
 #[tokio::test]
-async fn file_an_exhaustion_leftover_holds_only_its_own_task() {
-    exhaustion_leftover_holds_only_its_own_task(false).await;
+async fn file_an_exhaustion_leaves_no_removal_to_hold_its_task() {
+    exhaustion_leaves_no_removal_to_hold_its_task(false).await;
 }
 
 #[tokio::test]
-async fn sqlite_an_exhaustion_leftover_holds_only_its_own_task() {
-    exhaustion_leftover_holds_only_its_own_task(true).await;
+async fn sqlite_an_exhaustion_leaves_no_removal_to_hold_its_task() {
+    exhaustion_leaves_no_removal_to_hold_its_task(true).await;
 }
