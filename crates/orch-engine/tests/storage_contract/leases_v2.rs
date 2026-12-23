@@ -6,6 +6,17 @@
 
 use crate::v2_operations::Fixture;
 use orch_core::store::{leases::*, *};
+use orch_infra::sqlite::SqliteStorage;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+const RACE_HANG_LIMIT: Duration = Duration::from_secs(60);
+const ADMISSION_BACKOFF: Duration = Duration::from_millis(20);
 
 const P: &str = "proj";
 
@@ -235,23 +246,182 @@ pub async fn claim_id_byte_boundaries_leave_state_unchanged_on_refusal(fixture: 
     }
 }
 
+// Each observation covers exactly one write. The receipt proves non-execution;
+// the independent entry marker also makes contradictory evidence fatal.
+async fn retry_race_claim(
+    mut attempt: impl AsyncFnMut(Arc<AtomicBool>) -> (Result<ClaimOutcome>, bool),
+) -> Option<Result<ClaimOutcome>> {
+    tokio::time::timeout(RACE_HANG_LIMIT, async {
+        loop {
+            let entered = Arc::new(AtomicBool::new(false));
+            let (answer, not_started) = attempt(entered.clone()).await;
+            let overloaded = matches!(
+                &answer,
+                Err(StoreError::Backend(orch_core::Error::Domain(
+                    orch_domain::DomainError::Other(message)
+                ))) if message == "overloaded"
+            );
+            if !overloaded || !not_started || entered.load(Ordering::SeqCst) {
+                return answer;
+            }
+            tokio::time::sleep(ADMISSION_BACKOFF).await;
+        }
+    })
+    .await
+    .ok()
+}
+
+async fn observed_claim(
+    s: &dyn Storage,
+    claim: NewLease,
+    entered: Arc<AtomicBool>,
+) -> (Result<ClaimOutcome>, bool) {
+    SqliteStorage::observe_not_started(s.transaction(owner(P), Lane::Claims, move |u| {
+        entered.store(true, Ordering::SeqCst);
+        u.claim_lease(&claim, 0)
+    }))
+    .await
+}
+
+async fn race_claim(s: &dyn Storage, claim: NewLease) -> ClaimOutcome {
+    retry_race_claim(async |entered| observed_claim(s, claim.clone(), entered).await)
+        .await
+        .unwrap_or_else(|| panic!("claim {claim:?} exceeded {RACE_HANG_LIMIT:?}"))
+        .unwrap_or_else(|error| panic!("claim {claim:?} failed: {error:?}"))
+}
+
+#[tokio::test]
+async fn an_expired_sqlite_claim_is_retried_only_after_a_not_started_receipt() {
+    use orch_infra::{
+        data_dir::{DataDir, Holder, LockKind},
+        sqlite::StorageOptions,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    orch_core::test_support::assert_hermetic(root.path());
+    let data = DataDir::acquire(
+        &root.path().join("data"),
+        &Holder {
+            kind: LockKind::Daemon,
+            pid: std::process::id(),
+            started_at: "synthetic".into(),
+            binary_version: "test".into(),
+            executable: "/synthetic/orch".into(),
+        },
+    )
+    .unwrap();
+    let storage = SqliteStorage::open(Arc::new(data), StorageOptions::default()).unwrap();
+    let claim = new("t1", "a1", "r1");
+    let mut attempts = 0;
+    let answer = retry_race_claim(async |entered| {
+        attempts += 1;
+        if attempts == 1 {
+            // A real refusal, independent of scheduler timing. The ordinary
+            // Claims transaction is used for the resubmission.
+            let mut expired = storage.retained_write(
+                owner(P),
+                Lane::Claims,
+                Some(std::time::Instant::now() - ADMISSION_BACKOFF),
+            );
+            let (answer, not_started) =
+                SqliteStorage::observe_not_started(expired.attempt(Box::new(move |_| {
+                    entered.store(true, Ordering::SeqCst);
+                    panic!("expired claim entered its callback")
+                })))
+                .await;
+            let error = answer.and_then(|receipt| receipt.result).unwrap_err();
+            return (Err(error), not_started);
+        }
+        observed_claim(&storage, claim.clone(), entered).await
+    })
+    .await;
+    let winner = granted(answer.unwrap().unwrap());
+    assert!(attempts >= 2);
+    assert_eq!(winner.epoch, 1);
+    assert_eq!(all(&storage, P).await, vec![winner]);
+    storage.close().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn persistent_proven_refusals_end_at_the_race_hang_guard() {
+    let start = tokio::time::Instant::now();
+    let mut attempts = 0;
+    let answer = retry_race_claim(async |_| {
+        attempts += 1;
+        (Err(orch_core::Error::other("overloaded").into()), true)
+    })
+    .await;
+    assert!(answer.is_none());
+    assert_eq!(start.elapsed(), RACE_HANG_LIMIT);
+    assert!(attempts > 1, "the proven refusal must be retried");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_claim_without_a_receipt_ends_at_the_race_hang_guard() {
+    assert!(
+        retry_race_claim(async |_| std::future::pending().await)
+            .await
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn callback_entry_makes_overload_fatal_even_with_a_not_started_receipt() {
+    let mut attempts = 0;
+    let answer = retry_race_claim(async |entered| {
+        attempts += 1;
+        assert_eq!(attempts, 1, "a callback that entered was replayed");
+        entered.store(true, Ordering::SeqCst);
+        (Err(orch_core::Error::other("overloaded").into()), true)
+    })
+    .await;
+    assert_eq!(answer.unwrap().unwrap_err().to_string(), "overloaded");
+}
+
+#[tokio::test]
+async fn unproven_overload_and_other_errors_are_returned_without_retry() {
+    for (error, not_started) in [
+        (orch_core::Error::other("overloaded"), false),
+        (orch_core::Error::other("writer overloaded"), true),
+        (
+            orch_core::Error::io("overloaded", "synthetic", std::io::ErrorKind::Other.into()),
+            true,
+        ),
+    ] {
+        let expected = format!("{error:?}");
+        let mut error = Some(error);
+        let answer = retry_race_claim(async |_| {
+            let error = error.take().expect("an unproven error was retried");
+            (Err(error.into()), not_started)
+        })
+        .await;
+        let StoreError::Backend(error) = answer.unwrap().unwrap_err() else {
+            panic!("expected the original backend error");
+        };
+        assert_eq!(format!("{error:?}"), expected);
+    }
+}
+
 pub async fn one_of_many_concurrent_claims_wins(fixture: Fixture) {
-    let s = fixture.storage.clone();
+    let s = fixture.storage.as_ref();
     // One task, three agents; then three tasks, one agent. No FIFO promise.
     let (x, y, z) = tokio::join!(
-        claim(s.as_ref(), P, new("t1", "a1", "r1"), 0),
-        claim(s.as_ref(), P, new("t1", "a2", "r2"), 0),
-        claim(s.as_ref(), P, new("t1", "a3", "r3"), 0),
+        race_claim(s, new("t1", "a1", "r1")),
+        race_claim(s, new("t1", "a2", "r2")),
+        race_claim(s, new("t1", "a3", "r3")),
     );
-    assert_one_winner([x, y, z]);
+    let task_winner = assert_one_winner([x, y, z]);
 
     let (x, y, z) = tokio::join!(
-        claim(s.as_ref(), P, new("u1", "b1", "q1"), 0),
-        claim(s.as_ref(), P, new("u2", "b1", "q2"), 0),
-        claim(s.as_ref(), P, new("u3", "b1", "q3"), 0),
+        race_claim(s, new("u1", "b1", "q1")),
+        race_claim(s, new("u2", "b1", "q2")),
+        race_claim(s, new("u3", "b1", "q3")),
     );
-    assert_one_winner([x, y, z]);
-    assert_eq!(all(s.as_ref(), P).await.len(), 2);
+    let agent_winner = assert_one_winner([x, y, z]);
+    let leases = all(s, P).await;
+    assert_eq!(leases.len(), 2);
+    assert!(leases.contains(&task_winner));
+    assert!(leases.contains(&agent_winner));
 }
 
 pub async fn a_claim_rolls_back_with_its_unit_of_work(fixture: Fixture) {
@@ -753,7 +923,7 @@ pub async fn lease_pages_of_one_snapshot_ignore_later_writes(fixture: Fixture) {
     assert_eq!(tasks(&latest), ["t3", "t4"]);
 }
 
-fn assert_one_winner(outcomes: [ClaimOutcome; 3]) {
+fn assert_one_winner(outcomes: [ClaimOutcome; 3]) -> Lease {
     let winners: Vec<_> = outcomes
         .iter()
         .filter_map(|o| match o {
@@ -767,6 +937,7 @@ fn assert_one_winner(outcomes: [ClaimOutcome; 3]) {
             assert_eq!(lease, winners[0]);
         }
     }
+    winners[0].clone()
 }
 
 macro_rules! lease_suite {

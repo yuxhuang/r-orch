@@ -32,10 +32,14 @@ connection.settimeout(30)
 connection.connect(address)
 if mode == 'resistant-direct':
     # No expiry and no automatic exit on a signal: only gate KILL can reap it.
-    def forwarded(number, frame):
-        connection.sendall((json.dumps({'forwarded': number}) + '\n').encode())
+    # CPython's C-level handler writes each signal number to this second channel,
+    # so no Python bytecode has to run between delivery and the report.
+    report = socket.socket(socket.AF_UNIX)
+    report.connect(address)
+    report.setblocking(False)
+    signal.set_wakeup_fd(report.fileno())
     for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-        signal.signal(number, forwarded)
+        signal.signal(number, lambda *_: None)
 reader = connection.makefile('rb')
 descriptors = []
 for fd in range(3, 1024):
@@ -121,6 +125,8 @@ struct Peer {
     input: BufReader<UnixStream>,
     output: UnixStream,
     ready: serde_json::Value,
+    /// The resistant direct worker's signal report channel.
+    report: Option<UnixStream>,
 }
 
 impl Boundary {
@@ -137,6 +143,21 @@ impl Boundary {
         Self { listener, path }
     }
     fn accept(&self, holder: &mut OwnedChild) -> Peer {
+        let stream = self.stream(holder);
+        let mut peer = Peer {
+            input: BufReader::new(stream.try_clone().unwrap()),
+            output: stream,
+            ready: serde_json::Value::Null,
+            report: None,
+        };
+        peer.ready = peer.response();
+        if peer.ready["role"] == "resistant-direct" {
+            // Connected before the worker sent its handshake.
+            peer.report = Some(self.stream(holder));
+        }
+        peer
+    }
+    fn stream(&self, holder: &mut OwnedChild) -> UnixStream {
         let deadline = Instant::now() + COMMAND_BUDGET;
         let stream = loop {
             match self.listener.accept() {
@@ -162,15 +183,13 @@ impl Boundary {
         stream.set_nonblocking(false).unwrap();
         stream.set_read_timeout(Some(HANDSHAKE_BUDGET)).unwrap();
         stream.set_write_timeout(Some(HANDSHAKE_BUDGET)).unwrap();
-        let mut peer = Peer {
-            input: BufReader::new(stream.try_clone().unwrap()),
-            output: stream,
-            ready: serde_json::Value::Null,
-        };
-        peer.ready = peer.response();
-        peer
+        stream
     }
     fn exec(&self, sandbox: &Sandbox, mode: &str) -> OwnedChild {
+        sandbox.spawn(&mut self.command(sandbox, mode))
+    }
+
+    fn command(&self, sandbox: &Sandbox, mode: &str) -> std::process::Command {
         let mut command = sandbox.gate(&[
             "lease",
             "exec",
@@ -185,7 +204,7 @@ impl Boundary {
             .arg(sandbox.temporary.join("payload.py"))
             .arg(mode)
             .arg(&self.path);
-        sandbox.spawn(&mut command)
+        command
     }
 }
 
@@ -197,6 +216,31 @@ impl Peer {
             "worker closed before response"
         );
         serde_json::from_str(&line).unwrap()
+    }
+    /// Requires the resistant worker's report of the forwarded signal. A worker
+    /// KILLed without one fails here, with the gate's status and output.
+    fn require_forwarded(&mut self, holder: &mut OwnedChild, number: i32, case: &str) {
+        let mut byte = [0];
+        let report = self.report.as_mut().expect("resistant direct worker");
+        let count = std::io::Read::read(report, &mut byte)
+            .unwrap_or_else(|error| panic!("{case}: signal report: {error}"));
+        if count == 0 {
+            // The KILL closes the channel before the gate has finished.
+            let deadline = Instant::now() + HANDSHAKE_BUDGET;
+            let status = loop {
+                let status = holder.child.try_wait().unwrap();
+                if status.is_some() || Instant::now() >= deadline {
+                    break status;
+                }
+                std::thread::park_timeout(POLL_INTERVAL);
+            };
+            panic!(
+                "{case}: worker {} was gone without reporting signal {number}; gate status: {status:?}; {}",
+                self.ready["pid"],
+                holder.diagnostic()
+            );
+        }
+        assert_eq!(i32::from(byte[0]), number, "{case}: forwarded signal");
     }
     fn request(&mut self, request: serde_json::Value) {
         writeln!(self.output, "{request}").unwrap();
@@ -704,7 +748,7 @@ fn direct_holder_int_term_hup_reaps_direct_writer_and_finishes_owned_target() {
             "HUP" => 1,
             _ => unreachable!(),
         };
-        assert_eq!(worker.response()["forwarded"], number);
+        worker.require_forwarded(&mut holder, number, &format!("{tier} {signal}"));
         let output = holder.finish(HANDSHAKE_BUDGET);
         assert!(!output.status.success());
         let record = sandbox.result();
@@ -1062,47 +1106,148 @@ fn unavailable_load_query_is_disclosed_as_unavailable_measurement_data() {
 // teardown (SR-7), group INT and exact positive wait bounds (SR-8). Channel EOF
 // cannot close these. None of the lifecycle cases is executable acceptance.
 
-// D41 permits escaped descendants; this independently tests the owned direct
-// command with no workload self-expiry and no EOF-as-death inference.
+// A filled stderr FIFO holds the gate at the interrupted-status write,
+// after Runner has reaped its direct child and before the lease can drop.
+#[cfg(target_os = "linux")]
+struct BlockedStderr {
+    path: PathBuf,
+    reader: fs::File,
+    writer: fs::File,
+}
+
+#[cfg(target_os = "linux")]
+impl BlockedStderr {
+    fn new(sandbox: &Sandbox) -> Self {
+        use nix::fcntl::OFlag;
+        use nix::sys::stat::Mode;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let path = sandbox.temporary.join("blocked-stderr");
+        nix::unistd::mkfifo(&path, Mode::S_IRUSR | Mode::S_IWUSR).unwrap();
+        let writer = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(OFlag::O_NONBLOCK.bits())
+            .open(&path)
+            .unwrap();
+        let reader = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(OFlag::O_NONBLOCK.bits())
+            .open(&path)
+            .unwrap();
+        Self {
+            path,
+            reader,
+            writer,
+        }
+    }
+
+    fn fill(&mut self) -> usize {
+        use nix::fcntl::{FcntlArg, fcntl};
+
+        // The gate logs its purpose before it starts the worker. Drain that
+        // setup output only after the handshake, then fill before signaling.
+        let error = std::io::copy(&mut self.reader, &mut std::io::sink()).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+        let capacity =
+            usize::try_from(fcntl(&self.writer, FcntlArg::F_GETPIPE_SZ).unwrap()).unwrap();
+        self.writer.write_all(&vec![b'x'; capacity]).unwrap();
+        capacity
+    }
+
+    fn spawn(&self, sandbox: &Sandbox, command: &std::process::Command) -> OwnedChild {
+        // exec preserves the direct holder PID and the sandbox's owned group.
+        sandbox.spawn(
+            sandbox
+                .command("/bin/sh")
+                .args([
+                    "-c",
+                    r#"stderr=$1; shift; exec "$@" 2>"$stderr""#,
+                    "gate-stderr",
+                ])
+                .arg(&self.path)
+                .arg(command.get_program())
+                .args(command.get_args()),
+        )
+    }
+
+    fn finish(self, holder: OwnedChild, code: i32, padding_len: usize) -> String {
+        use std::io::Read;
+
+        let Self {
+            mut reader, writer, ..
+        } = self;
+        drop(writer);
+        let mut padding = vec![0; padding_len];
+        reader.read_exact(&mut padding).unwrap();
+        assert!(
+            padding.iter().all(|byte| *byte == b'x'),
+            "stderr checkpoint padding"
+        );
+        holder.finish(HANDSHAKE_BUDGET).code(code);
+        let mut stderr = String::new();
+        reader.read_to_string(&mut stderr).unwrap();
+        stderr
+    }
+}
+
+// A zombie still has its proc entry. Observe reap before starting the probe,
+// so a delayed observer cannot mistake a completed teardown for this checkpoint.
+#[cfg(target_os = "linux")]
+fn probe_lease_after_reap(sandbox: &Sandbox, pid: u32) -> witness::fixture::Capture {
+    let proc_entry = PathBuf::from(format!("/proc/{pid}"));
+    let deadline = Instant::now() + HANDSHAKE_BUDGET;
+    while proc_entry.try_exists().unwrap() {
+        assert!(
+            Instant::now() < deadline,
+            "direct child {pid} was not reaped"
+        );
+        std::thread::park_timeout(POLL_INTERVAL);
+    }
+    sandbox.run(&mut sandbox.gate(&[
+        "lease",
+        "exec",
+        "--purpose",
+        "after-direct-reap",
+        "--lease-wait",
+        "0",
+        "--",
+        "/usr/bin/true",
+    ]))
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn lease_exec_int_term_hup_kills_and_reaps_resistant_direct_child_before_releasing_lease() {
     for (signal, number) in [("INT", 2), ("TERM", 15), ("HUP", 1)] {
         let sandbox = Sandbox::new();
         let boundary = Boundary::new(&sandbox);
-        let mut holder = boundary.exec(&sandbox, "resistant-direct");
+        let mut checkpoint = BlockedStderr::new(&sandbox);
+        let mut holder =
+            checkpoint.spawn(&sandbox, &boundary.command(&sandbox, "resistant-direct"));
         let mut peer = boundary.accept(&mut holder);
-        let pid = peer.ready["pid"].as_u64().unwrap();
+        let pid = u32::try_from(peer.ready["pid"].as_u64().unwrap()).unwrap();
+        let padding_len = checkpoint.fill();
         holder.signal(signal);
-        assert_eq!(peer.response()["forwarded"], number, "forwarded {signal}");
-        // A live signal-ignoring direct child must still retain the lease.
-        sandbox
-            .run(&mut sandbox.gate(&[
-                "lease",
-                "exec",
-                "--purpose",
-                "during-teardown",
-                "--lease-wait",
-                "0",
-                "--",
-                "/usr/bin/true",
-            ]))
-            .code(75);
-        let output = holder.finish(HANDSHAKE_BUDGET);
-        output.code(128 + number);
-        output.contains("unix_wait_status(9)");
-        // Read-only observation of the task-owned handshake pid complements
-        // the retained wait status. No numeric PID is used as signal authority.
-        let observed =
-            sandbox.run(
-                sandbox
-                    .command("/bin/ps")
-                    .args(["-p", &pid.to_string(), "-o", "pid="]),
-            );
-        assert!(
-            observed.stdout.trim().is_empty(),
-            "direct child still exists: {}",
-            observed.text()
+        peer.require_forwarded(&mut holder, number, signal);
+
+        // The holder acquires the lease once. While stderr still blocks its
+        // return, contention after reap proves the original lease survived reap.
+        let probe = probe_lease_after_reap(&sandbox, pid);
+        assert_eq!(
+            probe.status.code(),
+            Some(75),
+            "{signal}: lease released before the post-reap checkpoint: {}",
+            probe.text()
         );
+        probe.contains("stage=lease-exclusive");
+        assert!(
+            holder.child.try_wait().unwrap().is_none(),
+            "{signal}: holder escaped stderr checkpoint"
+        );
+
+        let stderr = checkpoint.finish(holder, 128 + number, padding_len);
+        assert!(stderr.contains("unix_wait_status(9)"), "{signal}: {stderr}");
         sandbox
             .run(&mut sandbox.gate(&[
                 "lease",
@@ -1116,6 +1261,29 @@ fn lease_exec_int_term_hup_kills_and_reaps_resistant_direct_child_before_releasi
             ]))
             .code(0);
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn post_reap_probe_detects_early_lease_release_when_observer_starts_after_reap() {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let sandbox = Sandbox::new();
+    let lease = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(sandbox.temporary.join("lease/r-orch-gate.lease"))
+        .unwrap();
+    lease.try_lock().unwrap();
+
+    let mut worker = sandbox.spawn(sandbox.command("/usr/bin/sleep").arg("60"));
+    let pid = worker.child.id();
+    drop(lease);
+    // Release precedes even KILL. Withhold the observer until wait is complete.
+    worker.signal("KILL");
+    assert_eq!(worker.finish(COMMAND_BUDGET).status.signal(), Some(9));
+    probe_lease_after_reap(&sandbox, pid).code(0);
 }
 
 fn require_process_gone(sandbox: &Sandbox, pid: u64) {
@@ -1254,7 +1422,7 @@ fn closed_terminal_pipes_cannot_prevent_signal_reap_or_replace_interrupted_exit(
     let mut writer = boundary.accept(&mut holder);
     writer.alive();
     holder.signal("TERM");
-    assert_eq!(writer.response()["forwarded"], 15);
+    writer.require_forwarded(&mut holder, 15, "TERM, closed terminal pipes");
     let output = holder.finish(HANDSHAKE_BUDGET);
     require_process_gone(&sandbox, writer.ready["pid"].as_u64().unwrap());
     let record = sandbox.result();
@@ -2108,7 +2276,7 @@ fn lease_exec_closed_stderr_keeps_signal_exit_and_reaps_resistant_direct_child()
     let mut holder = sandbox.spawn_with_closed_pipes(&mut command);
     let mut worker = boundary.accept(&mut holder);
     holder.signal("TERM");
-    assert_eq!(worker.response()["forwarded"], 15);
+    worker.require_forwarded(&mut holder, 15, "TERM, closed stderr");
     let output = holder.finish(HANDSHAKE_BUDGET);
     require_process_gone(&sandbox, worker.ready["pid"].as_u64().unwrap());
     output.code(143);
