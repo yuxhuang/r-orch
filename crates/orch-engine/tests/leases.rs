@@ -5,7 +5,7 @@ mod retry_diagnostics;
 mod retry_page_recovery;
 
 use orch_core::store::{
-    Caller, Lane, Principal, Storage, StorageExt,
+    Caller, Lane, Principal, Storage, StorageExt, StoreError,
     retries::{Retry, RetryCursor},
 };
 use orch_infra::{
@@ -13,8 +13,41 @@ use orch_infra::{
     sqlite::{SqliteStorage, StorageOptions},
     storage::v2::FileStorage,
 };
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
+use tokio::time::{Instant, sleep, sleep_until};
 use tokio_util::sync::CancellationToken;
+
+// The 60 s hang guard used for fixture waits (#1013).
+const HANG_LIMIT: Duration = Duration::from_secs(60);
+
+/// The second value says the operation can be resent if admission was refused.
+async fn retry_admission<T>(
+    mut attempt: impl AsyncFnMut() -> (orch_core::store::Result<T>, bool),
+) -> Option<orch_core::store::Result<T>> {
+    let deadline = Instant::now() + HANG_LIMIT;
+    tokio::select! {
+        biased;
+        () = sleep_until(deadline) => None,
+        result = async {
+            while Instant::now() < deadline {
+                let (result, may_resend) = attempt().await;
+                if Instant::now() >= deadline {
+                    break;
+                }
+                if !may_resend || !matches!(
+                    &result,
+                    Err(StoreError::Backend(orch_core::Error::Domain(
+                        orch_domain::DomainError::Other(message)
+                    ))) if message == "overloaded"
+                ) {
+                    return Some(result);
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+            None
+        } => result,
+    }
+}
 
 // Concrete file creation belongs to the composition fixture, outside services.
 fn anonymous_retry_files(
@@ -88,8 +121,8 @@ async fn bounded_file_consumer_walks_limit_1000_on_four_adapters_with_retained_l
             }
             _ => unreachable!(),
         };
-        storage
-            .transaction(caller(), Lane::Entities, |u| {
+        retry_admission(async || {
+            let seed = storage.transaction(caller(), Lane::Entities, |u| {
                 for index in 0..1001 {
                     u.put_retry(&Retry {
                         task: format!("inline-{index:04}"),
@@ -99,11 +132,19 @@ async fn bounded_file_consumer_walks_limit_1000_on_four_adapters_with_retained_l
                     })?;
                 }
                 Ok(())
-            })
-            .await
-            .unwrap();
+            });
+            // Require the writer's receipt that this callback never ran.
+            SqliteStorage::observe_not_started(seed).await
+        })
+        .await
+        .unwrap_or_else(|| panic!("{kind}: seed write exceeded {HANG_LIMIT:?}"))
+        .unwrap_or_else(|error| panic!("{kind}: seed write failed: {error:?}"));
         let directory = Arc::new(ConfinedDir::create(&tmp.path().join("scratch")).unwrap());
-        let view = storage.read(caller()).await.unwrap();
+        // An open that returns the admission refusal yielded no snapshot.
+        let view = retry_admission(async || (storage.read(caller()).await, true))
+            .await
+            .unwrap_or_else(|| panic!("{kind}: snapshot open exceeded {HANG_LIMIT:?}"))
+            .unwrap_or_else(|error| panic!("{kind}: snapshot open failed: {error:?}"));
         let mut cursor = None;
         let mut limit = 1000;
         let mut total = 0;
@@ -180,4 +221,66 @@ async fn bounded_file_consumer_walks_limit_1000_on_four_adapters_with_retained_l
             sql.close().await.unwrap();
         }
     }
+}
+
+fn overload() -> StoreError {
+    StoreError::Backend(orch_core::Error::other("overloaded"))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_open_or_unstarted_write_is_resent_once() {
+    let mut attempts = 0;
+    let result = retry_admission(async || {
+        attempts += 1;
+        if attempts == 1 {
+            (Err(overload()), true)
+        } else {
+            (Ok("admitted"), false)
+        }
+    })
+    .await;
+    assert_eq!((attempts, result.unwrap().unwrap()), (2, "admitted"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn persistent_admission_refusal_expires_at_the_hang_limit() {
+    let started = Instant::now();
+    let result = retry_admission(async || {
+        assert!(started.elapsed() < HANG_LIMIT, "attempt at or after cutoff");
+        (Err::<(), _>(overload()), true)
+    })
+    .await;
+    assert_eq!((result.is_none(), started.elapsed()), (true, HANG_LIMIT));
+}
+
+#[tokio::test(start_paused = true)]
+async fn overload_without_permission_to_resend_is_fatal() {
+    let mut attempts = 0;
+    let result = retry_admission(async || {
+        attempts += 1;
+        (Err::<(), _>(overload()), false)
+    })
+    .await;
+    assert!(matches!((attempts, result), (1, Some(Err(_)))));
+}
+
+#[tokio::test(start_paused = true)]
+async fn other_errors_are_returned_without_resending() {
+    let mut attempts = 0;
+    let result = retry_admission(async || {
+        attempts += 1;
+        (
+            Err::<(), _>(StoreError::Backend(orch_core::Error::other(
+                "overloaded elsewhere",
+            ))),
+            true,
+        )
+    })
+    .await;
+    assert!(matches!(
+        (attempts, result),
+        (1, Some(Err(StoreError::Backend(orch_core::Error::Domain(
+            orch_domain::DomainError::Other(message)
+        ))))) if message == "overloaded elsewhere"
+    ));
 }

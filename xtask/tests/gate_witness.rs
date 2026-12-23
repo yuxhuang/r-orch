@@ -116,8 +116,13 @@ pub mod fixture {
             serde_json::json!({"type":"suite","event":status,"passed":passed,"failed":failed,"ignored":0,"measured":0,"filtered_out":0,"exec_time":0.1,"nextest":suite}),
         )
     }
-    pub const HANDSHAKE_BUDGET: Duration = Duration::from_secs(30);
-    pub const COMMAND_BUDGET: Duration = Duration::from_secs(30);
+    // Both only stop a hung test: a wait under them ends at its event. A wait with
+    // no build behind it takes the 60 s the other crates use.
+    pub const HANDSHAKE_BUDGET: Duration = Duration::from_secs(60);
+    // A command here is often a whole gate tier, which cold-builds a fixture
+    // workspace and runs nextest beside the rest of the suite. 30 s expired in CI.
+    // Waits that sit behind such a build take this limit too.
+    pub const COMMAND_BUDGET: Duration = Duration::from_secs(120);
     pub const POLL_INTERVAL: Duration = Duration::from_millis(10);
     const TOOL_NAMES: [&str; 7] = [
         "cargo",
@@ -376,6 +381,11 @@ def cargo_subcommand(args):
             if closed {
                 command.stdout(Stdio::piped()).stderr(Stdio::piped());
             }
+            let description = format!(
+                "{:?} {:?}",
+                command.get_program(),
+                command.get_args().collect::<Vec<_>>()
+            );
             let mut child = command.spawn().expect("setup: start owned process");
             if closed {
                 // Disconnect actual kernel pipes; no logger mock or production seam.
@@ -384,6 +394,7 @@ def cargo_subcommand(args):
             }
             OwnedChild {
                 child,
+                description,
                 stdout,
                 stderr,
                 reaped: false,
@@ -758,6 +769,7 @@ def cargo_subcommand(args):
     // Those lifecycle cases remain safety-held (FS2/I3), regardless of EOF.
     pub struct OwnedChild {
         pub child: Child,
+        description: String,
         stdout: PathBuf,
         stderr: PathBuf,
         reaped: bool,
@@ -827,7 +839,8 @@ def cargo_subcommand(args):
                 }
                 assert!(
                     Instant::now() < deadline,
-                    "timeout: owned child did not finish within {budget:?}"
+                    "timeout: owned child did not finish within {budget:?}: {}",
+                    self.description
                 );
                 for path in [&self.stdout, &self.stderr] {
                     assert!(

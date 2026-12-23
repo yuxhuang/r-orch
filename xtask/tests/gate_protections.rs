@@ -6,7 +6,9 @@ mod witness;
 use std::fs;
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::symlink;
-use witness::fixture::{AGENTS, SESSION, Sandbox, backdate, field, row, rust_literal};
+use witness::fixture::{
+    AGENTS, COMMAND_BUDGET, SESSION, Sandbox, backdate, field, row, rust_literal,
+};
 
 const PASS: &str = "#[test]\nfn sample() { assert_eq!(2 + 2, 4); }\n";
 const FAIL: &str = "#[test]\nfn planted_failure() { assert_eq!(2 + 2, 5); }\n";
@@ -521,36 +523,49 @@ fn failed_compile_allows_recovery_and_reuse_of_unchanged_source() {
 
 #[test]
 fn source_changed_during_build_then_backdated_revert_cannot_reuse_racing_artifact() {
-    use std::time::Duration;
     use witness::fixture::wait_for;
     let sandbox = passing();
     let ready = sandbox.temporary.join("build-script-ready");
     let release = sandbox.temporary.join("build-script-release");
+    let expired = sandbox.temporary.join("build-script-expired");
     sandbox.write(
         "fixture/build.rs",
         format!(
             r#"
 fn main() {{
     std::fs::write({ready}, "ready").unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs({expiry});
     while !std::path::Path::new({release}).exists() {{
-        assert!(std::time::Instant::now() < deadline, "fixture handshake deadline");
+        if std::time::Instant::now() >= deadline {{
+            std::fs::write({expired}, "expired").unwrap();
+            panic!("fixture handshake deadline");
+        }}
         std::thread::park_timeout(std::time::Duration::from_millis(10));
     }}
 }}
 "#,
             ready = rust_literal(&ready),
-            release = rust_literal(&release)
+            release = rust_literal(&release),
+            expired = rust_literal(&expired),
+            // Longer than the readiness wait below, the one wait it covers.
+            expiry = (COMMAND_BUDGET * 2).as_secs(),
         ),
     );
     let child = sandbox.spawn(&mut sandbox.gate(&["pr", "--part", "suite", "--lease-wait", "0"]));
-    wait_for(&ready, Duration::from_secs(30));
+    wait_for(&ready, COMMAND_BUDGET);
     sandbox.write(
         "fixture/src/lib.rs",
         "#[test]\nfn different_source_still_passes() { assert_eq!(3 + 3, 6); }\n",
     );
     fs::write(&release, "release").unwrap();
-    let output = child.finish(Duration::from_secs(30));
+    let output = child.finish(COMMAND_BUDGET);
+    // An expired build script fails the gate too, but then nothing was built
+    // from the changed source and the checks below would pass for nothing.
+    assert!(
+        !expired.exists(),
+        "fixture expiry cannot stand for the source race: {}",
+        output.text()
+    );
     // Identity instability may fail/refuse this run. It must never bless a
     // record that allows an old-mtime revert to reuse the changed artifact.
     assert!(

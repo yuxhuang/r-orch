@@ -15,10 +15,20 @@
 //! 2. `_index.json` is valid JSON and names exactly the files: no lost update.
 //! 3. The offline recovery still works: with the daemon stopped, deleting the
 //!    index and starting again rebuilds it from the files.
+//!
+//! A command the busy daemon did not admit ran nothing, so it is sent again
+//! (`orch-cli/tests/common/admission.rs`) and counted.
+
+#[path = "../../orch-cli/tests/common/admission.rs"]
+mod admission;
+#[path = "../../orch-cli/tests/common/hang.rs"]
+mod hang;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::AtomicU64;
+use std::time::Instant;
 
 const TASKS: usize = 12;
 const ISOLATION_SCENARIOS_COMPLETED: &str = "concurrent-index isolation scenarios completed";
@@ -30,6 +40,8 @@ struct Harness {
     /// Short directory for `ORCH_SOCKET`: a temp project path can exceed the
     /// 104-byte Unix socket limit on macOS.
     socket_dir: tempfile::TempDir,
+    /// Commands sent again after an admission refusal.
+    resends: AtomicU64,
 }
 
 /// Where cargo put this build's binaries.
@@ -117,6 +129,7 @@ impl Harness {
             home,
             rust,
             socket_dir,
+            resends: AtomicU64::new(0),
         };
         harness.git(&["init", "--initial-branch=main"]);
         harness.git(&["config", "user.email", "a2@r-orch.test"]);
@@ -182,8 +195,23 @@ impl Harness {
         );
     }
 
-    fn run_rust(&self, args: &[&str]) -> std::process::Output {
-        self.command().args(args).output().expect("run orch")
+    fn run_rust(&self, args: &[&str]) -> Output {
+        self.admitted(args, None)
+    }
+
+    /// The output of `orch <args>`, sent again while refused at admission.
+    /// `first` is the first attempt if the caller has already spawned it.
+    fn admitted(&self, args: &[&str], mut first: Option<std::process::Child>) -> Output {
+        admission::until_admitted(
+            Instant::now() + hang::HANG_LIMIT,
+            &self.resends,
+            &args,
+            |out: &Output| admission::cli_not_admitted(out.status.code(), &out.stderr),
+            || match first.take() {
+                Some(child) => child.wait_with_output().expect("wait"),
+                None => self.command().args(args).output().expect("run orch"),
+            },
+        )
     }
 }
 
@@ -260,13 +288,19 @@ fn concurrent_index_mutation_through_the_daemon_loses_nothing() {
         let child = harness
             .command()
             .args(["task", "add", &title, "--quiet"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn()
             .expect("spawn task add");
-        children.push(child);
+        children.push((title, child));
     }
-    for mut child in children {
-        let status = child.wait().expect("wait");
-        assert!(status.success(), "a `task add` failed outright");
+    for (title, child) in children {
+        let output = harness.admitted(&["task", "add", &title, "--quiet"], Some(child));
+        assert!(
+            output.status.success(),
+            "a `task add` failed outright: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     let files = harness.task_files();
@@ -308,11 +342,7 @@ fn sequential_adds_lose_nothing() {
 
     for n in 0..6 {
         let title = format!("task {n}");
-        let output = harness
-            .command()
-            .args(["task", "add", &title, "--quiet"])
-            .output()
-            .expect("run task add");
+        let output = harness.run_rust(&["task", "add", &title, "--quiet"]);
         assert!(output.status.success());
     }
 
