@@ -1,7 +1,7 @@
 use super::super::{
     cctg,
     entity_router::{EntityRead, EntityWrite, Family, Payload},
-    expiry, leases,
+    expiry, leases, task_page,
 };
 use super::*;
 use orch_core::store::expiry::{ExpiryJob, ExpiryStepKind};
@@ -328,6 +328,15 @@ impl SqliteStorage {
     }
     pub(in crate::sqlite) fn clock(&self) -> Arc<dyn Clock> {
         self.owner.shared.clock.clone()
+    }
+}
+
+impl Snapshot {
+    /// Count Task headers without loading details or walking a page.
+    #[allow(dead_code, reason = "private aggregate awaits T22 status wiring")]
+    pub(super) async fn task_count(&self) -> store::Result<u64> {
+        self.call(|view| Ok(task_page::count_project(view.tx, &view.caller.project)?))
+            .await
     }
 }
 

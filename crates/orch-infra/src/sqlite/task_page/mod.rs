@@ -259,6 +259,25 @@ fn prefix_end(prefix: &str) -> Option<String> {
     None
 }
 
+const PROJECT_PREDICATE: &str = "project_id = ?";
+
+/// Count all Task headers for one project on the caller's existing snapshot.
+pub(super) fn count_project(tx: &Transaction<'_>, project: &str) -> rusqlite::Result<u64> {
+    count_matching(tx, PROJECT_PREDICATE, [project])
+}
+
+fn count_matching(
+    tx: &Transaction<'_>,
+    predicate: &str,
+    args: impl rusqlite::Params,
+) -> rusqlite::Result<u64> {
+    tx.query_row(
+        &format!("SELECT COUNT(*) FROM tasks WHERE {predicate}"),
+        args,
+        |row| row.get::<_, i64>(0).map(|count| count as u64),
+    )
+}
+
 /// Borrow an already-open transaction: count and IDs share its snapshot.
 /// Call on the read executor thread, or inside a writer callback. A supplied
 /// public cursor must first be resolved by the integrator to `after`; this
@@ -290,7 +309,7 @@ pub(crate) fn query(
             request.sort,
         )?;
     }
-    let mut predicate = "project_id = ?".to_owned();
+    let mut predicate = PROJECT_PREDICATE.to_owned();
     let mut args = vec![Value::Text(project.to_owned())];
     if let Some(status) = status {
         predicate.push_str(" AND status = ?");
@@ -301,11 +320,7 @@ pub(crate) fn query(
         args.push(Value::Text(goal.clone()));
     }
     let total = if request.with_count {
-        Some(tx.query_row(
-            &format!("SELECT COUNT(*) FROM tasks WHERE {predicate}"),
-            params_from_iter(&args),
-            |r| r.get::<_, i64>(0).map(|count| count as u64),
-        )?)
+        Some(count_matching(tx, &predicate, params_from_iter(&args))?)
     } else {
         None
     };
