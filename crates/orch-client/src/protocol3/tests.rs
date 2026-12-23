@@ -384,8 +384,6 @@ enum Reply {
     /// The welcome is sent, and every byte the client sends until it closes the
     /// connection is returned, complete frame or not.
     Collect,
-    /// The replay of a result that was too large to keep.
-    ReplayWithoutResult,
     /// This line, whatever the request says.
     Line(&'static str),
 }
@@ -500,12 +498,6 @@ fn peer_with(reply: Reply, gate: Gate) -> (Wire, tokio::task::JoinHandle<Option<
                 } else {
                     OkFrame3::applied(request.id, body, 42)
                 };
-                ndjson::write_frame(&mut writer, &frame, MAX_FRAME_BYTES)
-                    .await
-                    .unwrap();
-            }
-            Reply::ReplayWithoutResult => {
-                let frame = OkFrame3::replay_without_result(request.id, 42);
                 ndjson::write_frame(&mut writer, &frame, MAX_FRAME_BYTES)
                     .await
                     .unwrap();
@@ -1834,19 +1826,62 @@ async fn assign_resends_once_and_only_an_application_settles_it() {
     }
 }
 
+// The two replay frames differ only in the truncation flag.
+const NULL_OUTCOMES: [(&str, u64, bool, bool); 3] = [
+    (
+        "{\"id\":7,\"ok\":null,\"commit_seq\":41,\"replayed\":false,\"result_truncated\":false}\n",
+        41,
+        false,
+        false,
+    ),
+    (
+        "{\"id\":7,\"ok\":null,\"commit_seq\":42,\"replayed\":true,\"result_truncated\":false}\n",
+        42,
+        true,
+        false,
+    ),
+    (
+        "{\"id\":7,\"ok\":null,\"commit_seq\":42,\"replayed\":true,\"result_truncated\":true}\n",
+        42,
+        true,
+        true,
+    ),
+];
+
 #[tokio::test]
-async fn assign_keeps_a_replay_without_its_result_apart_from_a_result() {
+async fn assign_null_outcomes_preserve_the_frame_and_distinguish_truncation() {
     let harness = Harness::new();
-    let (stream, sent) = peer(Reply::ReplayWithoutResult);
-    let ok = harness
-        .assign(assignment(None), &mut VecDeque::from([stream]))
-        .await
-        .unwrap();
-    assert_eq!(
-        (ok.replayed, ok.result_truncated, ok.ok.get()),
-        (true, true, "null")
-    );
-    assert!(sent.await.unwrap().is_some());
+    for (line, commit_seq, replayed, truncated) in NULL_OUTCOMES {
+        for lost_first in [false, true] {
+            let mut connections = VecDeque::new();
+            let lost = lost_first.then(|| {
+                let (stream, sent) = peer(Reply::Drop);
+                connections.push_back(stream);
+                sent
+            });
+            let (stream, sent) = peer(Reply::Line(line));
+            connections.push_back(stream);
+            let ok = harness
+                .assign(assignment(None), &mut connections)
+                .await
+                .unwrap_or_else(|err| panic!("{line}: {err}"));
+            assert_eq!(
+                (
+                    ok.id.0.get(),
+                    ok.commit_seq,
+                    ok.replayed,
+                    ok.result_truncated,
+                    ok.ok.get()
+                ),
+                (7, commit_seq, replayed, truncated, "null"),
+                "{line}, lost_first={lost_first}"
+            );
+            assert!(sent.await.unwrap().is_some());
+            if let Some(lost) = lost {
+                assert!(lost.await.unwrap().is_some());
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -2110,28 +2145,38 @@ async fn task_changes_resend_once_and_only_an_application_settles_them() {
 }
 
 #[tokio::test]
-async fn task_changes_keep_a_replay_without_its_result_apart_from_a_result() {
+async fn task_changes_null_outcomes_preserve_the_frame_and_distinguish_truncation() {
     let harness = Harness::new();
-    // As the first answer, and as the answer to the resend.
-    for lost_first in [false, true] {
-        for (change, wire) in task_changes(None) {
-            let mut connections = VecDeque::new();
-            let lost = lost_first.then(|| {
-                let (stream, sent) = peer(Reply::Drop);
+    for (line, commit_seq, replayed, truncated) in NULL_OUTCOMES {
+        for lost_first in [false, true] {
+            for (change, wire) in task_changes(None) {
+                let mut connections = VecDeque::new();
+                let lost = lost_first.then(|| {
+                    let (stream, sent) = peer(Reply::Drop);
+                    connections.push_back(stream);
+                    sent
+                });
+                let (stream, sent) = peer(Reply::Line(line));
                 connections.push_back(stream);
-                sent
-            });
-            let (stream, sent) = peer(Reply::ReplayWithoutResult);
-            connections.push_back(stream);
-            let ok = harness.change(change, &mut connections).await.unwrap();
-            assert_eq!(
-                (ok.replayed, ok.result_truncated, ok.ok.get()),
-                (true, true, "null"),
-                "{wire}"
-            );
-            assert!(sent.await.unwrap().is_some());
-            if let Some(lost) = lost {
-                assert!(lost.await.unwrap().is_some());
+                let ok = harness
+                    .change(change, &mut connections)
+                    .await
+                    .unwrap_or_else(|err| panic!("{wire}: {line}: {err}"));
+                assert_eq!(
+                    (
+                        ok.id.0.get(),
+                        ok.commit_seq,
+                        ok.replayed,
+                        ok.result_truncated,
+                        ok.ok.get()
+                    ),
+                    (7, commit_seq, replayed, truncated, "null"),
+                    "{wire}: {line}, lost_first={lost_first}"
+                );
+                assert!(sent.await.unwrap().is_some());
+                if let Some(lost) = lost {
+                    assert!(lost.await.unwrap().is_some());
+                }
             }
         }
     }

@@ -142,7 +142,7 @@ mod tests {
         revision::accepts_expected_revision,
     };
     use std::collections::{BTreeSet, VecDeque};
-    use tokio::io::{BufReader, DuplexStream};
+    use tokio::io::{AsyncWriteExt, BufReader, DuplexStream};
 
     const KEY: &str = "fixture-change-key";
 
@@ -277,7 +277,7 @@ mod tests {
         Drop,
         Applied,
         Replay,
-        ReplayWithoutResult,
+        Line(&'static str),
         Refusal(ErrorCode, Execution),
     }
 
@@ -327,7 +327,10 @@ mod tests {
                 }
                 Reply::Applied => OkFrame3::applied(id, body(), 42),
                 Reply::Replay => OkFrame3::replay(id, body(), 42),
-                Reply::ReplayWithoutResult => OkFrame3::replay_without_result(id, 42),
+                Reply::Line(line) => {
+                    writer.write_all(line.as_bytes()).await.unwrap();
+                    return bytes;
+                }
             };
             ndjson::write_frame(&mut writer, &ok, MAX_FRAME_BYTES)
                 .await
@@ -477,18 +480,48 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_replay_without_its_result_stays_apart_from_a_result() {
-        for (change, _) in cases() {
-            for replies in [
-                &[Reply::ReplayWithoutResult][..],
-                &[Reply::Drop, Reply::ReplayWithoutResult][..],
-            ] {
-                let (outcome, _) = run(keyed(change.clone()), replies).await;
-                let ok = outcome.unwrap();
-                assert_eq!(
-                    (ok.replayed, ok.result_truncated, ok.ok.get()),
-                    (true, true, "null")
-                );
+    async fn null_outcomes_preserve_the_frame_and_distinguish_truncation() {
+        // The two replay frames differ only in the truncation flag.
+        for (line, commit_seq, replayed, truncated) in [
+            (
+                "{\"id\":7,\"ok\":null,\"commit_seq\":41,\"replayed\":false,\"result_truncated\":false}\n",
+                41,
+                false,
+                false,
+            ),
+            (
+                "{\"id\":7,\"ok\":null,\"commit_seq\":42,\"replayed\":true,\"result_truncated\":false}\n",
+                42,
+                true,
+                false,
+            ),
+            (
+                "{\"id\":7,\"ok\":null,\"commit_seq\":42,\"replayed\":true,\"result_truncated\":true}\n",
+                42,
+                true,
+                true,
+            ),
+        ] {
+            for (change, request) in cases() {
+                for replies in [
+                    &[Reply::Line(line)][..],
+                    &[Reply::Drop, Reply::Line(line)][..],
+                ] {
+                    let (outcome, _) = run(keyed(change.clone()), replies).await;
+                    let ok = outcome.unwrap_or_else(|err| panic!("{request}: {line}: {err}"));
+                    assert_eq!(
+                        (
+                            ok.id.0.get(),
+                            ok.commit_seq,
+                            ok.replayed,
+                            ok.result_truncated,
+                            ok.ok.get()
+                        ),
+                        (7, commit_seq, replayed, truncated, "null"),
+                        "{request}: {line}, attempts={}",
+                        replies.len()
+                    );
+                }
             }
         }
     }
