@@ -1,0 +1,1 @@
+An inactive SQLite database status read reports the task count, the write-ahead log backlog and the oldest open read to the local owner, and names the fields it does not report yet; the daemon continues to use file storage.
