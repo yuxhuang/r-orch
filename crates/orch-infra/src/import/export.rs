@@ -1,4 +1,5 @@
 //! R113's byte-level preflight for an export header.
+mod roundtrip;
 
 const HEADER_BYTES: usize = 100;
 const PAGE_BYTES: u16 = 4096;
