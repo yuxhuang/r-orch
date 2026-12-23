@@ -17,23 +17,24 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use orch_core::clock::{Clock, iso_from_epoch_ms};
 use orch_core::scheduler::{
     Decision, Held, HoldReason, LeasePhase, LeaseView, Request, RetryWait, Scheduler, SchedulerView,
 };
-use orch_core::store::leases::{Lease, NewLease};
+use orch_core::store::leases::{LEASE_MS, Lease, NewLease};
 use orch_core::store::retries::{MAX_RETRY_ERROR_BYTES, Retry, RetryCursor, RetryPage};
 use orch_core::store::{
     Caller, Entity, EntityKind, Filter, Lane, Page, PageRequest, Principal, ReadSnapshot, Record,
     Revision, Sort, Storage, StorageExt, StoreError, WriteWork,
 };
-use orch_core::test_support::{make_agent, make_run, make_task};
+use orch_core::test_support::{FixedClock, make_agent, make_run, make_task};
 use orch_domain::TaskStatus::{self, Cancelled, Done, Failed, InProgress, Retrying, Review, Todo};
-use orch_domain::{Agent, RemoteRef, Run, RunStatus, Task};
+use orch_domain::{Agent, Goal, GoalStatus, RemoteRef, Run, RunStatus, Task};
 use orch_engine::scheduler::LegacyScheduler;
 use orch_engine::scheduler::metrics::{MonotonicClock, TickSample};
 use orch_engine::scheduler::stored::{
     ClaimAttempt, Defect, MeasuredTick, PageSource, Selection, StoredInputError, TickContext,
-    TickSettings, TickSource, select,
+    TickSettings, TickSource, assemble_snapshot_view, select,
 };
 use orch_infra::blob::BlobHash;
 use orch_infra::data_dir::{DataDir, Holder, LockKind};
@@ -3134,7 +3135,7 @@ async fn attempt(
     run: &str,
 ) -> ClaimAttempt {
     selection
-        .claim(storage, caller(), run.into())
+        .claim(storage, caller(), run.into(), Arc::new(FixedClock::at(DUE)))
         .await
         .unwrap()
 }
@@ -3211,7 +3212,7 @@ async fn tied_deadlines_are_claimed_one_by_one_in_stored_order(storage: &dyn Sto
 }
 
 /// A walk that cannot be trusted gives no selection, so there is nothing to claim.
-async fn a_malformed_continuation_claims_nothing(storage: &dyn Storage) {
+async fn a_malformed_continuation_refuses_the_selection_view(storage: &dyn Storage) {
     seed_tied_retries(storage).await;
     let before = claimable_state(storage).await;
     let snapshot = storage.read(caller()).await.unwrap();
@@ -3222,7 +3223,7 @@ async fn a_malformed_continuation_claims_nothing(storage: &dyn Storage) {
         }
     });
     let settings = TickSettings::new(5);
-    let refused = select(LegacyScheduler, &tap, 1, Request::Tick, DUE, settings).await;
+    let refused = assemble_snapshot_view(&tap, 1, DUE, settings).await;
     let Err(StoredInputError::Incomplete { list, defect }) = refused else {
         panic!("the walk was not refused");
     };
@@ -3238,9 +3239,10 @@ async fn competing_claims_of_one_pair_grant_it_once(storage: &dyn Storage) {
     let (one, two) = (due_pair(storage).await, due_pair(storage).await);
     let late = due_pair(storage).await;
     assert_eq!(chosen(&one), chosen(&two));
+    let clock: Arc<dyn Clock> = Arc::new(FixedClock::at(DUE));
     let results = tokio::join!(
-        one.claim(storage, caller(), "run_one".into()),
-        two.claim(storage, caller(), "run_two".into())
+        one.claim(storage, caller(), "run_one".into(), Arc::clone(&clock)),
+        two.claim(storage, caller(), "run_two".into(), clock)
     );
     let lost = |result: &Result<ClaimAttempt, StoreError>| match result {
         Ok(ClaimAttempt::Stale) => true,
@@ -3336,6 +3338,17 @@ async fn a_claim_rechecks_the_deadline_and_the_rules_in_its_unit(storage: &dyn S
     let selection = choose(storage, Request::Tick, DUE, 1)
         .await
         .expect("a pair");
+    let launch = choose(
+        storage,
+        Request::Launch {
+            task_id: "tsk_r".into(),
+            override_retry_wait: true,
+        },
+        DUE,
+        1,
+    )
+    .await
+    .expect("an override");
     put_runs(
         storage,
         vec![run("run_busy", "tsk_busy", "agt_2", RunStatus::Running)],
@@ -3343,6 +3356,7 @@ async fn a_claim_rechecks_the_deadline_and_the_rules_in_its_unit(storage: &dyn S
     .await;
     let lease = claim(storage, "tsk_busy", "agt_2", "run_busy").await;
     refused(storage, selection, stale).await;
+    refused(storage, launch, stale).await;
     release(storage, lease).await;
 
     // A lease with no run yet holds the agent in the lease port alone.
@@ -3411,27 +3425,28 @@ async fn an_explicit_override_skips_the_deadline_alone(storage: &dyn Storage) {
     assert!(claimable_state(storage).await.2.is_empty());
 }
 
-/// A store whose writes fail after their work ran to the end, counting them.
-struct LateFailure<'a> {
+/// Wrap the callback without replacing the real store or its transaction.
+struct WriterProbe<'a, F> {
     inner: &'a dyn Storage,
-    writes: AtomicUsize,
+    wrap: F,
+}
+
+impl<'a, F: Fn(WriteWork) -> WriteWork> WriterProbe<'a, F> {
+    fn new(inner: &'a dyn Storage, wrap: F) -> Self {
+        Self { inner, wrap }
+    }
 }
 
 const LATE_FAILURE: &str = "synthetic failure before commit";
 
 #[async_trait]
-impl Storage for LateFailure<'_> {
+impl<F: Fn(WriteWork) -> WriteWork + Send + Sync> Storage for WriterProbe<'_, F> {
     async fn read(&self, caller: Caller) -> Result<Box<dyn ReadSnapshot>, StoreError> {
         self.inner.read(caller).await
     }
 
     async fn write(&self, caller: Caller, lane: Lane, work: WriteWork) -> Result<(), StoreError> {
-        self.writes.fetch_add(1, Ordering::SeqCst);
-        let work: WriteWork = Box::new(move |unit| {
-            work(unit)?;
-            Err(orch_core::Error::other(LATE_FAILURE).into())
-        });
-        self.inner.write(caller, lane, work).await
+        self.inner.write(caller, lane, (self.wrap)(work)).await
     }
 
     async fn write_daemon_owned(
@@ -3450,17 +3465,26 @@ impl Storage for LateFailure<'_> {
 async fn a_claim_is_one_unit(storage: &dyn Storage) {
     seed_tied_retries(storage).await;
     let before = claimable_state(storage).await;
-    let failing = LateFailure {
-        inner: storage,
-        writes: AtomicUsize::new(0),
-    };
+    let writes = AtomicUsize::new(0);
+    let failing = WriterProbe::new(storage, |work| {
+        writes.fetch_add(1, Ordering::SeqCst);
+        Box::new(move |unit| {
+            work(unit)?;
+            Err(orch_core::Error::other(LATE_FAILURE).into())
+        })
+    });
     let error = due_pair(storage)
         .await
-        .claim(&failing, caller(), "run_lost".into())
+        .claim(
+            &failing,
+            caller(),
+            "run_lost".into(),
+            Arc::new(FixedClock::at(DUE)),
+        )
         .await
         .expect_err("the unit failed");
     assert!(error.to_string().contains(LATE_FAILURE), "{error}");
-    assert_eq!(failing.writes.load(Ordering::SeqCst), 1);
+    assert_eq!(writes.load(Ordering::SeqCst), 1);
     assert_eq!(claimable_state(storage).await, before);
 
     let ClaimAttempt::Claimed { lease, .. } =
@@ -3469,6 +3493,163 @@ async fn a_claim_is_one_unit(storage: &dyn Storage) {
         panic!("the claim after the failure was not made");
     };
     assert_eq!(lease.epoch, 1, "the failed claim used no epoch");
+}
+
+/// Move time only after entry to the real writer, beyond the lifetime a
+/// grant based on selection time would have had.
+async fn a_delayed_claim_uses_the_shifted_retry_deadline_and_writer_time(storage: &dyn Storage) {
+    seed(storage, vec![retrying("tsk_r")], vec![agent("agt_1")]).await;
+    put_retries(storage, vec![retry("tsk_r", DUE)]).await;
+    let before_due = due_pair(storage).await;
+    let due = due_pair(storage).await;
+    let shifted = DUE + LEASE_MS + 1;
+    put_retries(storage, vec![retry("tsk_r", shifted)]).await;
+    let before = claimable_state(storage).await;
+
+    for (selection, now_ms) in [(before_due, shifted - 1), (due, shifted)] {
+        let clock = Arc::new(FixedClock::at(DUE));
+        let writer = WriterProbe::new(storage, |work| {
+            let clock = Arc::clone(&clock);
+            Box::new(move |unit| {
+                clock.set_ms(now_ms);
+                work(unit)
+            })
+        });
+        let claim = selection
+            .claim(&writer, caller(), "run_delayed".into(), clock.clone())
+            .await
+            .unwrap();
+        if now_ms < shifted {
+            assert!(stale(&claim), "{claim:?}");
+            assert_eq!(claimable_state(storage).await, before);
+            continue;
+        }
+        let ClaimAttempt::Claimed { task, run, lease } = claim else {
+            panic!("the retry is due at the writer's clock: {claim:?}");
+        };
+        assert_eq!(lease.epoch, 1);
+        assert_eq!(lease.expires_at, shifted + LEASE_MS);
+        let Entity::Task(task) = task.entity else {
+            panic!("expected task");
+        };
+        let Entity::Run(run) = run.entity else {
+            panic!("expected run");
+        };
+        assert_eq!(task.updated_at, iso_from_epoch_ms(shifted));
+        assert_eq!(run.started_at, task.updated_at);
+        assert!(claimable_state(storage).await.2.is_empty());
+    }
+}
+
+async fn a_goal_paused_after_selection_refuses_tick_and_explicit_override(storage: &dyn Storage) {
+    let mut chosen_task = retrying("tsk_r");
+    chosen_task.goal_id = Some("goal_work".into());
+    seed(storage, vec![chosen_task], vec![agent("agt_1")]).await;
+    storage
+        .transaction(caller(), Lane::Entities, |unit| {
+            unit.create(Entity::Goal(Box::new(Goal {
+                id: "goal_work".into(),
+                title: "Synthetic goal".into(),
+                description: String::new(),
+                status: GoalStatus::Active,
+                assignee: None,
+                created_at: iso_from_epoch_ms(DUE),
+                updated_at: None,
+            })))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    put_retries(storage, vec![retry("tsk_r", DUE)]).await;
+    let tick = due_pair(storage).await;
+    let launch = choose(
+        storage,
+        Request::Launch {
+            task_id: "tsk_r".into(),
+            override_retry_wait: true,
+        },
+        DUE,
+        5,
+    )
+    .await
+    .expect("an override");
+    put_retries(storage, vec![retry("tsk_r", DUE + 1)]).await;
+    storage
+        .transaction(caller(), Lane::Entities, |unit| {
+            let row = unit.get(EntityKind::Goal, "goal_work")?.expect("goal");
+            let Entity::Goal(mut goal) = row.entity else {
+                panic!("expected goal");
+            };
+            goal.status = GoalStatus::Paused;
+            unit.update(Entity::Goal(goal), row.revision)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // At the new deadline, the pause alone should refuse the tick.
+    let before = claimable_state(storage).await;
+    let tick = tick
+        .claim(
+            storage,
+            caller(),
+            "run_tick".into(),
+            Arc::new(FixedClock::at(DUE + 1)),
+        )
+        .await
+        .unwrap();
+    assert!(stale(&tick), "{tick:?}");
+    assert_eq!(claimable_state(storage).await, before);
+    refused(storage, launch, stale).await;
+}
+
+async fn a_claim_refuses_a_different_project_or_caller_before_opening_the_writer(
+    storage: &dyn Storage,
+) {
+    seed_tied_retries(storage).await;
+    let before = claimable_state(storage).await;
+    let writer = WriterProbe::new(storage, |_| panic!("a different caller reached the writer"));
+    let mut project = caller();
+    project.project = "other-project".into();
+    let mut owner = caller();
+    owner.principal = Principal::Owner {
+        identity: "other-owner".into(),
+    };
+    let mut worker = caller();
+    worker.principal = Principal::Worker {
+        identity: "test-worker".into(),
+    };
+    let worker_snapshot = storage.read(worker.clone()).await.unwrap();
+    let capture = Capture::default();
+    assert!(
+        select(
+            capture.clone(),
+            worker_snapshot.as_ref(),
+            1,
+            Request::Tick,
+            DUE,
+            TickSettings::new(5),
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+    assert!(!capture.decided());
+    drop(worker_snapshot);
+    for other in [project, owner, worker] {
+        let result = due_pair(storage)
+            .await
+            .claim(
+                &writer,
+                other,
+                "run_refused".into(),
+                Arc::new(FixedClock::at(DUE)),
+            )
+            .await
+            .unwrap();
+        assert!(stale(&result), "{result:?}");
+        assert_eq!(claimable_state(storage).await, before);
+    }
 }
 
 fn sqlite(root: &Path) -> SqliteStorage {
@@ -3540,11 +3721,14 @@ on_both_stores!(
     the_largest_retry_page_pages_a_thousand_and_one_rows,
     a_task_repeated_at_a_later_deadline_in_one_page_is_refused,
     tied_deadlines_are_claimed_one_by_one_in_stored_order,
-    a_malformed_continuation_claims_nothing,
+    a_malformed_continuation_refuses_the_selection_view,
     competing_claims_of_one_pair_grant_it_once,
     a_claim_rechecks_the_deadline_and_the_rules_in_its_unit,
     an_explicit_override_skips_the_deadline_alone,
     a_claim_is_one_unit,
+    a_delayed_claim_uses_the_shifted_retry_deadline_and_writer_time,
+    a_goal_paused_after_selection_refuses_tick_and_explicit_override,
+    a_claim_refuses_a_different_project_or_caller_before_opening_the_writer,
 );
 
 /// Scenarios that also damage the stored objects under `root`.

@@ -4,35 +4,36 @@
 //! decides over [`assemble_snapshot_view`]'s view and keeps the first pair with
 //! the revisions that snapshot holds. [`Selection::claim`] spends it on one
 //! write unit, which grants only if both rows are unchanged and the same
-//! scheduler, asked again about that pair, still gives it at the same tick time.
-//! That second question reads in the unit only what it turns on: the task and
-//! its dependencies, the agent, every lease with its run, agent and task, and
-//! the task's retry row. So the deadline, the dependencies, the scope, the
-//! local slots and an explicit override are judged by the scheduler's rules,
-//! not by a copy of them. Order among candidates is not asked again.
+//! scheduler, asked again about that pair, still gives it at the writer's
+//! current time. The unit reads the task and its dependencies, its goal, the
+//! agent, the leases with their runs, agents and tasks, and the task's retry.
+//! The scheduler uses these rows to recheck eligibility for the selected pair.
+//! Order among candidates is not asked again.
 //!
 //! The grant is what the reservation of
 //! [`claim_v2`](crate::orchestrator::claim_v2) writes: the claimed run as
 //! `preparing`, the task `in_progress` with one more attempt and no retry row,
 //! and the agent not saved, so tied agents keep their stored order. It is only
-//! part of starting a run (R35): no intent, admission check or authorization,
-//! and nothing is dispatched or spawned.
+//! part of starting a run (R35). Full start admission, trusted authorization
+//! and daemon generation binding are prerequisites for wiring this path.
 //!
 //! [`assemble_snapshot_view`]: super::assemble_snapshot_view
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
-use orch_core::clock::iso_from_epoch_ms;
+use orch_core::clock::{Clock, iso_from_epoch_ms};
 use orch_core::scheduler::{
     Assignment, LeaseView, Request, RetryWait, SchedAgent, SchedTask, Scheduler, SchedulerView,
 };
 use orch_core::store::leases::{ClaimedRunOutcome, Lease};
 use orch_core::store::{
-    Caller, Entity, EntityKind, Lane, Record, Revision, Storage, StorageExt, StoreError, UnitOfWork,
+    Caller, Entity, EntityKind, Lane, Principal, ReadSnapshot, Record, Revision, Storage,
+    StorageExt, StoreError, UnitOfWork,
 };
-use orch_domain::{Run, RunStatus, TaskStatus};
+use orch_domain::{GoalStatus, Run, RunStatus, TaskStatus};
 
-use super::{StoredInputError, TickSettings, TickSource, snapshot_view};
+use super::{StoredInputError, TickSettings, snapshot_view};
 
 /// One pair a scheduler chose, and what its claim holds it to. It is good for
 /// one attempt.
@@ -43,7 +44,7 @@ pub struct Selection<S> {
     task_revision: Revision,
     agent_revision: Revision,
     request: Request,
-    now_ms: i64,
+    caller: Caller,
     settings: TickSettings,
 }
 
@@ -56,7 +57,7 @@ pub enum ClaimAttempt {
         lease: Lease,
     },
     /// The task or the agent changed since the selection, or the scheduler no
-    /// longer gives the pair.
+    /// longer gives the pair, or the claim has a different caller.
     Stale,
     /// The lease port holds the task, the agent or the run id.
     Held(Lease),
@@ -64,8 +65,9 @@ pub enum ClaimAttempt {
 
 /// The first pair `scheduler` gives for `request` over one snapshot, read
 /// `page_limit` rows a page, or `None` when it gives none. A walk that is
-/// refused gives no selection.
-pub async fn select<P: TickSource + ?Sized, S: Scheduler>(
+/// refused gives no selection. Bind the choice to the owner caller of the
+/// snapshot. The dispatcher must authenticate that caller before first use.
+pub async fn select<P: ReadSnapshot + ?Sized, S: Scheduler>(
     scheduler: S,
     snapshot: &P,
     page_limit: usize,
@@ -73,6 +75,10 @@ pub async fn select<P: TickSource + ?Sized, S: Scheduler>(
     now_ms: i64,
     settings: TickSettings,
 ) -> Result<Option<Selection<S>>, StoredInputError> {
+    let caller = snapshot.caller();
+    if !matches!(caller.principal, Principal::Owner { .. }) {
+        return Ok(None);
+    }
     let (mut view, revisions) =
         snapshot_view(snapshot, page_limit, now_ms, settings.clone()).await?;
     view.request = request.clone();
@@ -92,7 +98,7 @@ pub async fn select<P: TickSource + ?Sized, S: Scheduler>(
         task_revision,
         agent_revision,
         request,
-        now_ms,
+        caller: caller.clone(),
         settings,
     }))
 }
@@ -103,16 +109,20 @@ impl<S: Scheduler + 'static> Selection<S> {
     }
 
     /// Claim the pair as run `run_id` in one write unit. A storage error rolls
-    /// the whole unit back.
+    /// the whole unit back. Use the clock once the writer has the unit.
     pub async fn claim<T: Storage + ?Sized>(
         self,
         storage: &T,
         caller: Caller,
         run_id: String,
+        clock: Arc<dyn Clock>,
     ) -> Result<ClaimAttempt, StoreError> {
+        if caller != self.caller {
+            return Ok(ClaimAttempt::Stale);
+        }
         storage
             .transaction(caller, Lane::Claims, move |unit| {
-                attempt(&self, unit, run_id)
+                attempt(&self, unit, run_id, clock.as_ref())
             })
             .await
     }
@@ -122,6 +132,7 @@ fn attempt<S: Scheduler>(
     selection: &Selection<S>,
     unit: &mut dyn UnitOfWork,
     run_id: String,
+    clock: &dyn Clock,
 ) -> Result<ClaimAttempt, StoreError> {
     let Assignment { task_id, agent_id } = &selection.pair;
     let Some(Record {
@@ -138,11 +149,21 @@ fn attempt<S: Scheduler>(
     if revision != selection.task_revision || agent_revision != selection.agent_revision {
         return Ok(ClaimAttempt::Stale);
     }
+    if let Some(goal_id) = &task.goal_id
+        && let Some(Record {
+            entity: Entity::Goal(goal),
+            ..
+        }) = unit.get(EntityKind::Goal, goal_id)?
+        && goal.status == GoalStatus::Paused
+    {
+        return Ok(ClaimAttempt::Stale);
+    }
     let chosen = SchedTask {
         ordinal: position,
         task: (*task).clone(),
     };
-    let view = recheck_view(selection, unit, chosen, agent)?;
+    let view = recheck_view(selection, unit, chosen, agent, clock)?;
+    let now_ms = view.now_ms;
     let again = selection.scheduler.decide(&view).assignments;
     if again.first() != Some(&selection.pair) {
         return Ok(ClaimAttempt::Stale);
@@ -151,7 +172,7 @@ fn attempt<S: Scheduler>(
         .attempts
         .checked_add(1)
         .ok_or(StoreError::CounterExhausted)?;
-    let now = iso_from_epoch_ms(selection.now_ms);
+    let now = iso_from_epoch_ms(now_ms);
     let run = Run {
         id: run_id,
         task_id: task_id.clone(),
@@ -168,7 +189,7 @@ fn attempt<S: Scheduler>(
         error_kind: None,
         tokens: None,
     };
-    let (lease, run) = match unit.allocate_claimed_run(run, selection.now_ms)? {
+    let (lease, run) = match unit.allocate_claimed_run(run, now_ms)? {
         ClaimedRunOutcome::Granted { lease, record } => (lease, record),
         ClaimedRunOutcome::Held(lease) => return Ok(ClaimAttempt::Held(lease)),
     };
@@ -204,6 +225,7 @@ fn recheck_view<S>(
     unit: &dyn UnitOfWork,
     chosen: SchedTask,
     agent: SchedAgent,
+    clock: &dyn Clock,
 ) -> Result<SchedulerView, StoreError> {
     let task_id = chosen.task.id.clone();
     let mut named: Vec<String> = chosen.task.depends_on.clone();
@@ -237,17 +259,18 @@ fn recheck_view<S>(
             tasks.insert(id, task);
         }
     }
+    let retries = unit
+        .get_retry(&task_id)?
+        .iter()
+        .map(RetryWait::from)
+        .collect();
     Ok(SchedulerView {
         request: selection.request.clone(),
-        now_ms: selection.now_ms,
+        now_ms: clock.now_ms(),
         tasks: tasks.into_values().collect(),
         agents,
         leases,
-        retries: unit
-            .get_retry(&task_id)?
-            .iter()
-            .map(RetryWait::from)
-            .collect(),
+        retries,
         paused_goals: selection.settings.paused_goals.clone(),
         controller: selection.settings.controller.clone(),
         max_local_runs: selection.settings.max_local_runs,
