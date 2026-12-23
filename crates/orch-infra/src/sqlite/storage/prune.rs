@@ -328,3 +328,182 @@ impl Unit<'_, '_> {
         Ok(batch)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::blob::DiskBlobStore;
+    use crate::sqlite::{ConnectionRole, Synchronous, agent_team_run::NativeSql, open_connection};
+    use orch_core::clock::{Clock, iso_from_epoch_ms};
+    use orch_core::store::Principal;
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use rusqlite::types::Value;
+
+    const FINISHED: i64 = 1_767_225_600_000;
+    const RUNS: usize = SNAPSHOT_RUNS * 2 + 1;
+
+    struct RetentionClock;
+
+    impl Clock for RetentionClock {
+        fn now_ms(&self) -> i64 {
+            FINISHED + 91 * 86_400_000
+        }
+
+        fn now_iso(&self) -> String {
+            iso_from_epoch_ms(self.now_ms())
+        }
+    }
+
+    fn seed(data: &crate::data_dir::DataDir) {
+        let disk = DiskBlobStore::open(data.root()).unwrap();
+        let mut conn = open_connection(data, ConnectionRole::Writer, Synchronous::Normal).unwrap();
+        crate::sqlite::migrations::migrate(data, &mut conn).unwrap();
+        let tx = conn.transaction().unwrap();
+        let mut native = NativeSql::new(&tx, &disk, "p", FINISHED);
+        for index in 0..RUNS {
+            let id = format!("r-{index:03}");
+            let run = serde_json::from_value(serde_json::json!({
+                "id": id, "task_id": "t", "agent_id": "a", "attempt": 1,
+                "status": "succeeded", "started_at": "2025-12-31T00:00:00Z",
+                "finished_at": "2026-01-01T00:00:00Z", "workspace_path": "/synthetic",
+                "prompt": "synthetic"
+            }))
+            .unwrap();
+            native.create(Entity::Run(Box::new(run))).unwrap();
+            tx.execute(
+                "INSERT INTO run_events(project_id,run_id,seq,at,type,payload)
+                 VALUES('p',?1,1,0,'agent_output',?2)",
+                rusqlite::params![
+                    id,
+                    r#"{"timestamp":"2026-01-01T00:00:00Z","type":"agent_output","data":{}}"#
+                ],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO results(project_id,run_id,task_id,summary,created_at)
+                 VALUES('p',?1,'t','retained result',0)",
+                [&id],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+
+    async fn contents(storage: &SqliteStorage, caller: Caller) -> Vec<Vec<Value>> {
+        await_test_result(storage, "reading retained data", async {
+            storage
+                .snapshot(caller)
+                .await?
+                .call(|view| {
+                    let mut contents = Vec::new();
+                    for sql in [
+                        "SELECT * FROM runs ORDER BY project_id,id_form,id",
+                        "SELECT * FROM run_events ORDER BY project_id,run_id,seq",
+                        "SELECT * FROM results ORDER BY project_id,run_id",
+                    ] {
+                        let mut statement = view.tx.prepare(sql)?;
+                        let columns = statement.column_count();
+                        let rows = statement.query_map([], |row| {
+                            (0..columns).map(|column| row.get(column)).collect()
+                        })?;
+                        for row in rows {
+                            contents.push(row?);
+                        }
+                    }
+                    Ok(contents)
+                })
+                .await
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn cancelling_during_the_second_dry_run_page_releases_the_reader_without_changes() {
+        let (_temp, data) = crate::sqlite::test_data();
+        seed(&data);
+        let (entered, second_page) = oneshot::channel();
+        let (release, resume) = mpsc::channel();
+        let pause = Mutex::new(Some((entered, resume)));
+        let pages = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let traced_pages = pages.clone();
+        let storage = SqliteStorage::open(
+            Arc::new(data),
+            StorageOptions {
+                read_connections: 1,
+                clock: Arc::new(RetentionClock),
+                unbounded_read_admission: true,
+                reader_setup: Some(Box::new(move |connection| {
+                    let mut pause = pause.lock().unwrap().take();
+                    let pages = traced_pages.clone();
+                    let mut scanning = false;
+                    connection
+                        .trace_v2(
+                            TraceEventCodes::SQLITE_TRACE_STMT,
+                            Some(move |event: TraceEvent<'_>| {
+                                let TraceEvent::Stmt(_, sql) = event else {
+                                    return;
+                                };
+                                if sql == "BEGIN DEFERRED" {
+                                    scanning = false;
+                                }
+                                if scanning || !sql.starts_with("SELECT run_id FROM run_events") {
+                                    return;
+                                }
+                                scanning = true;
+                                let page = pages.fetch_add(1, Ordering::SeqCst) + 1;
+                                if page == 2
+                                    && let Some((entered, resume)) = pause.take()
+                                    && entered.send(()).is_ok()
+                                {
+                                    let _ = resume.recv_timeout(TEST_WAIT);
+                                }
+                            }),
+                        )
+                        .unwrap();
+                })),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let caller = Caller {
+            project: "p".into(),
+            principal: Principal::Owner {
+                identity: "synthetic".into(),
+            },
+        };
+        let before = contents(&storage, caller.clone()).await;
+        assert_eq!(before.len(), RUNS * 3);
+
+        let preview = || storage.preview_run_event_prune(caller.clone(), Some(90), Some(365), None);
+        let mut pending = Box::pin(preview());
+        // The driver can start a second scanning snapshot only after the first
+        // page succeeds. Pause inside SQLite on the first scan of page two.
+        await_test_result(&storage, "the second dry-run page", async {
+            tokio::select! {
+                entered = second_page => entered.unwrap(),
+                result = &mut pending => panic!("preview ended before cancellation: {result:?}"),
+            }
+        })
+        .await;
+        assert_eq!(pages.load(Ordering::SeqCst), 2);
+
+        // This is the storage cancellation boundary used by the owner handler.
+        // Drop the in-flight future before allowing its reader to finish.
+        drop(pending);
+        release.send(()).unwrap();
+
+        let report = await_test_result(&storage, "reusing the dry-run reader", preview())
+            .await
+            .unwrap();
+        assert_eq!(report, (RUNS as u64, RUNS as u64, vec![]));
+        // Two scans from the cancelled call and three from the fresh preview.
+        // The trace is installed only on the original pooled connection, so
+        // an untraced replacement would also fail this assertion.
+        assert_eq!(pages.load(Ordering::SeqCst), 5);
+        assert_eq!(contents(&storage, caller).await, before);
+        await_test_result(&storage, "closing the store", storage.close())
+            .await
+            .unwrap();
+    }
+}
