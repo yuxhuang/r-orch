@@ -32,6 +32,7 @@ If you are looking for *what r-orch is* and how to build it, start at the [READM
 | Planning an upgrade that migrates a SQLite database, or a sweep, backup or export that names a damaged retry diagnostic (the migration is built; the commands are specified, not built) | [Retry diagnostics and the pre-upgrade backup](#retry-diagnostics-and-the-pre-upgrade-backup) |
 | `orch import` exits 1 with `cannot start native writer: …` | [An offline import stops while starting the SQLite writer](#an-offline-import-stops-while-starting-the-sqlite-writer) |
 | Need to see what r-orch is doing internally | [Debugging](#debugging) |
+| A provider reports failure even though its process exits 0 | [An adapter reports a terminal failure](#an-adapter-reports-a-terminal-failure) |
 | `Claude reported a failed result` in a run log | [Claude reports a failed result](#claude-reports-a-failed-result) |
 | `Claude stdout frame exceeded 1048576 bytes` in a run log | [Claude stdout frame exceeds the limit](#claude-stdout-frame-exceeds-the-limit) |
 | Agent processes still running after a cancel | [Stray agent subprocesses](#stray-agent-subprocesses-after-a-cancel) |
@@ -796,6 +797,16 @@ orch doctor                           # adapter availability — note it checks 
 `orch doctor` reports whether the AI CLIs are installed and whether you are in a git repository. It does
 **not** check the lock, the state file, index consistency, or disk space. With a daemon it exits 0 even when
 checks fail. Without one it runs no check and exits 7 (3 outside a project).
+
+---
+
+## An adapter reports a terminal failure
+
+A child exit status of 0 can still leave a run failed when the provider reports a terminal failure
+without a later successful completion. Look for `Grok reported an error`, `OpenCode reported a failed step`,
+`Cursor reported a failed result`, `Claude reported an error`, or the provider's own message for a
+failed Codex turn (with `Codex reported a failed turn` as the fallback). An explicit Cursor failure also fails the run if the child exits nonzero. Use
+`orch logs <run-id>` to inspect the stored provider events. The task retries if it has attempts left.
 
 ---
 

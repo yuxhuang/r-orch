@@ -31,8 +31,8 @@ use tokio::io::AsyncWriteExt;
 use tokio::runtime::{Handle, RuntimeFlavor};
 
 use super::util::{
-    FrameLimit, classify, parse_stream_json_line, probe_version,
-    streaming_events_with_result_failure, system_clock, version_probe_failure,
+    FrameLimit, classify, parse_stream_json_line, probe_version, reported_failure,
+    streaming_events_with_reports, system_clock, version_probe_failure,
 };
 use crate::process::spawn::{ChildWriter, StderrPolicy, spawn_child};
 
@@ -402,7 +402,7 @@ fn reason_marker(value: &str) -> &str {
 /// to classify the failure, and the kind travels on the event so the collector
 /// can apply it to the failure the result itself raises. The collector cannot
 /// tell that failure from another one of the same kind, so the stream settles
-/// an independent failure's kind first (see `streaming_events_with_result_failure`).
+/// an independent failure's kind first (see `streaming_events_with_reports`).
 /// Explicit evidence views and peer streams can still carry the result payload.
 fn parse_claude_line(line: &str, clock: &dyn Clock) -> Option<(AgentEvent, Option<AdapterError>)> {
     let mut event = parse_stream_json_line(line, clock, true)?;
@@ -491,14 +491,31 @@ impl Adapter for ClaudeAdapter {
 
         let pid = io.pid;
         let clock = Arc::clone(&self.clock);
-        let events = streaming_events_with_result_failure(
+        // Keep the first failed result's detail within a failed sequence.
+        // A normal result starts a new sequence.
+        let mut failed_result = false;
+        let events = streaming_events_with_reports(
             io,
-            move |line| {
+            move |line, report| {
                 // Owning the file here ties its deletion to the event stream
                 // being dropped; `the_system_prompt_file_is_removed_after_the_run`
                 // and `..._when_the_run_is_dropped` depend on this capture.
                 let _keep_alive = &system_prompt_file;
-                parse_claude_line(line, clock.as_ref())
+                let (event, failure) = parse_claude_line(line, clock.as_ref())?;
+                match event.kind {
+                    AgentEventKind::Error if !failed_result => {
+                        // Only top-level Claude errors use this event kind.
+                        *report = Some(reported_failure(&event, "Claude reported an error".into()));
+                    }
+                    AgentEventKind::Done => {
+                        if !failed_result || failure.is_none() {
+                            report.clone_from(&failure);
+                        }
+                        failed_result = failure.is_some();
+                    }
+                    _ => {}
+                }
+                Some((event, failure))
             },
             "Claude",
             params.cancel,

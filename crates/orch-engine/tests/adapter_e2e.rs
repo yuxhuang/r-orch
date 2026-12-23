@@ -2025,3 +2025,100 @@ async fn a_grok_child_that_floods_stderr_still_completes_and_leaks_nothing_into_
     // The classification came from the exit code, not from the stderr text.
     assert_eq!(last_error.kind, AdapterErrorKind::ProcessCrash.as_str());
 }
+
+#[tokio::test]
+async fn reported_terminal_outcomes() {
+    use orch_core::adapter::Adapter;
+    use orch_core::usage::{RunUsage, RunUsageObserver};
+    use orch_infra::adapters::{CodexAdapter, CursorAdapter, OpenCodeAdapter};
+
+    #[derive(serde::Deserialize)]
+    struct Case {
+        name: String,
+        adapter: String,
+        reports: Vec<serde_json::Value>,
+        diagnostic: serde_json::Value,
+        kind: String,
+        legacy_failed: bool,
+        #[serde(default)]
+        exit_code: i32,
+        model: Option<String>,
+        input: Option<i64>,
+    }
+
+    #[derive(Default)]
+    struct Usage(std::sync::Mutex<Option<RunUsage>>);
+    impl RunUsageObserver for Usage {
+        fn run_usage_observed(&self, _: &str, usage: &RunUsage) {
+            assert!(self.0.lock().unwrap().replace(usage.clone()).is_none());
+        }
+    }
+
+    for line in include_str!("../../../fixtures/adapters/terminal-outcomes.jsonl").lines() {
+        let case: Case = serde_json::from_str(line).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let processes = ScriptedProcessManager::new(12345);
+        let adapter: Arc<dyn Adapter> = match case.adapter.as_str() {
+            "grok" => Arc::new(GrokAdapter::new(processes.clone())),
+            "opencode" => Arc::new(OpenCodeAdapter::new(processes.clone())),
+            "cursor" => Arc::new(CursorAdapter::new(processes.clone())),
+            "claude" => Arc::new(
+                ClaudeAdapter::new(processes.clone())
+                    .with_system_prompt_directory(Some(root.path().join("prompts"))),
+            ),
+            "codex" => Arc::new(CodexAdapter::new(processes.clone())),
+            other => panic!("unknown fixture adapter {other}"),
+        };
+        let mut config = default_config();
+        config.scheduling.retry_base_delay_ms = 100_000;
+        let rig = Rig::with_config(
+            vec![Task {
+                max_attempts: 2,
+                ..task(FAILED_TASK, "Check the reported terminal outcome")
+            }],
+            vec![agent("agt_fixture", "fixture-agent", &case.adapter)],
+            adapter,
+            processes,
+            config,
+        );
+        let observed = Arc::new(Usage::default());
+        rig.orchestrator.set_run_usage_observer(observed.clone());
+        rig.orchestrator.daemon_tick(true).await.unwrap();
+        assert_eq!(rig.task(FAILED_TASK).status, TaskStatus::InProgress);
+        script_child(&rig, &case.reports, case.exit_code).await;
+        let (status, task_status) = if case.legacy_failed {
+            (RunStatus::Failed, TaskStatus::Retrying)
+        } else {
+            (RunStatus::Succeeded, TaskStatus::Done)
+        };
+        rig.wait_for(&case.name, |rig| {
+            rig.task(FAILED_TASK).status == task_status
+        })
+        .await;
+        let run = only_run(&rig);
+        assert_eq!(run.status, status, "{}", case.name);
+        assert_eq!(rig.task(FAILED_TASK).status, task_status, "{}", case.name);
+
+        let expected = match case.diagnostic {
+            serde_json::Value::String(text) => text,
+            data => data.to_string(),
+        };
+        let diagnostics: Vec<_> = rig
+            .runs
+            .peek_events(&run.id)
+            .into_iter()
+            .filter(|event| event.event_type.as_str() == case.kind)
+            .map(|event| event.data)
+            .collect();
+        assert_eq!(
+            diagnostics.first(),
+            Some(&serde_json::Value::String(expected)),
+            "{}",
+            case.name
+        );
+        let usage = observed.0.lock().unwrap();
+        let usage = usage.as_ref().unwrap();
+        assert_eq!(usage.model, case.model, "{}", case.name);
+        assert_eq!(usage.tokens_input, case.input, "{}", case.name);
+    }
+}

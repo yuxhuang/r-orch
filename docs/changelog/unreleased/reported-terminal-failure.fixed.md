@@ -1,0 +1,1 @@
+Record a failed run when Grok, OpenCode, Cursor, Claude or Codex reports a terminal failure and exits zero without a later successful completion. An explicit Cursor failure also fails the run on a nonzero exit.

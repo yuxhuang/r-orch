@@ -236,26 +236,78 @@ pub fn streaming_events<P>(
 where
     P: FnMut(&str) -> Option<AgentEvent> + Send + 'static,
 {
-    streaming_events_with_result_failure(
+    streaming_events_with_reports(
         io,
-        move |line| parse(line).map(|event| (event, None)),
+        move |line, _| parse(line).map(|event| (event, None)),
         adapter_name,
         cancel,
         None,
     )
 }
 
-/// Deliver a failed result's event before returning its failure as a stream
-/// error, so consumers can record the provider payload and usage first.
-pub(super) fn streaming_events_with_result_failure<P>(
+#[cfg(test)]
+fn streaming_events_with_result_failure<P>(
     io: ChildIo,
     mut parse: P,
     adapter_name: &'static str,
     cancel: CancellationToken,
     frame_limit: Option<FrameLimit>,
-) -> BoxStream<'static, std::result::Result<AgentEvent, AdapterError>>
+) -> BoxStream<'static, Result<AgentEvent, AdapterError>>
 where
     P: FnMut(&str) -> Option<(AgentEvent, Option<AdapterError>)> + Send + 'static,
+{
+    streaming_events_with_reports(
+        io,
+        move |line, report| {
+            let parsed = parse(line)?;
+            if report.is_none() {
+                report.clone_from(&parsed.1);
+            }
+            Some(parsed)
+        },
+        adapter_name,
+        cancel,
+        frame_limit,
+    )
+}
+
+/// Apply a provider's terminal failure only after an ordinary zero exit.
+pub(super) fn streaming_events_with_terminal_reports<P>(
+    io: ChildIo,
+    mut parse: P,
+    adapter_name: &'static str,
+    cancel: CancellationToken,
+) -> BoxStream<'static, Result<AgentEvent, AdapterError>>
+where
+    P: FnMut(&str, &mut Option<AdapterError>) -> Option<AgentEvent> + Send + 'static,
+{
+    streaming_events_with_reports(
+        io,
+        move |line, report| parse(line, report).map(|event| (event, None)),
+        adapter_name,
+        cancel,
+        None,
+    )
+}
+
+pub(super) fn reported_failure(event: &AgentEvent, message: String) -> AdapterError {
+    let kind = event.error_kind.unwrap_or_else(|| classify(&message));
+    AdapterError::with_kind(message, kind, Some(0))
+}
+
+/// Deliver the event before returning its failure so consumers can record
+/// the provider payload and usage first.
+pub(super) fn streaming_events_with_reports<P>(
+    io: ChildIo,
+    mut parse: P,
+    adapter_name: &'static str,
+    cancel: CancellationToken,
+    frame_limit: Option<FrameLimit>,
+) -> BoxStream<'static, Result<AgentEvent, AdapterError>>
+where
+    P: FnMut(&str, &mut Option<AdapterError>) -> Option<(AgentEvent, Option<AdapterError>)>
+        + Send
+        + 'static,
 {
     let ChildIo {
         stdout,
@@ -267,6 +319,7 @@ where
     Box::pin(async_stream::try_stream! {
         let mut got_done_event = false;
         let mut result_failure = None;
+        let mut terminal_report = None;
         // What a read error needs to be settled here, not by whoever consumes
         // the stream: the kind a failed result carries, and the last kind an
         // error event carried.
@@ -291,7 +344,7 @@ where
                         break;
                     }
                 };
-                if let Some((event, failure)) = parse(&line) {
+                if let Some((event, failure)) = parse(&line, &mut terminal_report) {
                     if result_failure.is_none() {
                         result_failure = failure;
                     }
@@ -362,7 +415,8 @@ where
 
         let outcome = exit.wait().await;
 
-        if let Some(mut failure) = result_failure
+        let failure = if outcome.code == Some(0) { terminal_report } else { result_failure };
+        if let Some(mut failure) = failure
             && !cancel.is_cancelled()
         {
             failure.exit_code = outcome.code;

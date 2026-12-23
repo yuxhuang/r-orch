@@ -18,8 +18,8 @@ use serde_json::{Map, Value};
 use tokio::io::AsyncWriteExt;
 
 use super::util::{
-    build_full_prompt, classify, extract_tokens, probe_version, streaming_events, system_clock,
-    version_probe_failure,
+    build_full_prompt, classify, extract_tokens, probe_version, reported_failure,
+    streaming_events_with_terminal_reports, system_clock, version_probe_failure,
 };
 use crate::process::spawn::{ChildWriter, StderrPolicy, spawn_child};
 
@@ -75,15 +75,12 @@ impl CodexAdapter {
 
         let pid = io.pid;
         let clock = Arc::clone(&self.clock);
-        let events = match usage {
-            Some(usage) => streaming_events(
-                io,
-                observing_event_parser(clock, usage),
-                "Codex",
-                params.cancel,
-            ),
-            None => streaming_events(io, event_parser(clock), "Codex", params.cancel),
-        };
+        let events = streaming_events_with_terminal_reports(
+            io,
+            observing_event_parser_with_reports(clock, usage),
+            "Codex",
+            params.cancel,
+        );
         Ok(ExecuteHandle { pid, events })
     }
 }
@@ -136,11 +133,30 @@ fn write_prompt(stdin: Option<ChildWriter>, prompt: String) {
 /// Codex reports the same provider failure twice (once as an `error` record,
 /// once inside `turn.failed`). Retain corrections to the usable observations
 /// supplied for that message, including when different records carry them.
+#[cfg(test)]
 fn event_parser(clock: Arc<dyn Clock>) -> impl FnMut(&str) -> Option<AgentEvent> + Send + 'static {
+    let mut parse = event_parser_with_reports(clock);
+    move |line| parse(line, &mut None)
+}
+
+fn event_parser_with_reports(
+    clock: Arc<dyn Clock>,
+) -> impl FnMut(&str, &mut Option<AdapterError>) -> Option<AgentEvent> + Send + 'static {
     let mut last_error: Option<(String, ErrorObservation)> = None;
 
-    move |line| {
+    move |line, report| {
         let mut event = parse_event(line, clock.as_ref())?;
+        if event.kind == AgentEventKind::Done {
+            *report = None;
+        } else if event.data["raw"]["type"].as_str() == Some("turn.failed") {
+            // A preceding generic error can make the terminal diagnostic a
+            // duplicate. Settle the outcome before deduplicating the event.
+            let message = event.data["message"]
+                .as_str()
+                .filter(|message| !message.is_empty())
+                .unwrap_or("Codex reported a failed turn");
+            *report = Some(reported_failure(&event, message.to_owned()));
+        }
         if event.kind != AgentEventKind::Error {
             last_error = None;
             return Some(event);
@@ -180,15 +196,25 @@ fn event_parser(clock: Arc<dyn Clock>) -> impl FnMut(&str) -> Option<AgentEvent>
 /// [`event_parser`] emits, so nothing else changes (ADR 0033). An emitted
 /// record never reaches the feed, and neither does anything nested in a
 /// record: the collector reads emitted events itself.
+#[cfg(test)]
 fn observing_event_parser(
     clock: Arc<dyn Clock>,
     usage: UsageFeed,
 ) -> impl FnMut(&str) -> Option<AgentEvent> + Send + 'static {
-    let mut parse = event_parser(clock);
+    let mut parse = observing_event_parser_with_reports(clock, Some(usage));
+    move |line| parse(line, &mut None)
+}
 
-    move |line| {
-        let event = parse(line);
+fn observing_event_parser_with_reports(
+    clock: Arc<dyn Clock>,
+    usage: Option<UsageFeed>,
+) -> impl FnMut(&str, &mut Option<AdapterError>) -> Option<AgentEvent> + Send + 'static {
+    let mut parse = event_parser_with_reports(clock);
+
+    move |line, report| {
+        let event = parse(line, report);
         if event.is_none()
+            && let Some(usage) = &usage
             && let Ok(record) = serde_json::from_str::<Value>(line)
         {
             usage.observe_dropped(&record);
@@ -552,6 +578,7 @@ impl Adapter for CodexAdapter {
 
 #[cfg(test)]
 mod tests {
+    use super::super::util::streaming_events;
     use super::*;
     use crate::process::line_reader::MAX_LINE_LEN;
     use crate::process::spawn::ChildIo;

@@ -19,8 +19,8 @@ use orch_domain::{
 use serde_json::{Map, Value};
 
 use super::util::{
-    build_full_prompt, copy_present, error_event, number_field, probe_version, streaming_events,
-    stringify, system_clock, version_probe_failure,
+    build_full_prompt, copy_present, error_event, number_field, probe_version, reported_failure,
+    streaming_events_with_terminal_reports, stringify, system_clock, version_probe_failure,
 };
 use crate::process::gate::SpawnDomain;
 use crate::process::spawn::{StderrPolicy, spawn_child};
@@ -225,7 +225,11 @@ fn extract_opencode_tokens(part: &Value) -> Option<TokenUsage> {
     ))
 }
 
-fn parse_event(line: &str, clock: &dyn Clock) -> Option<AgentEvent> {
+fn parse_event(
+    line: &str,
+    clock: &dyn Clock,
+    report: &mut Option<AdapterError>,
+) -> Option<AgentEvent> {
     if line.trim().is_empty() {
         return None;
     }
@@ -291,6 +295,10 @@ fn parse_event(line: &str, clock: &dyn Clock) -> Option<AgentEvent> {
                     };
                     let mut event = error_event(timestamp, part, &message);
                     event.tokens = tokens;
+                    *report = Some(reported_failure(
+                        &event,
+                        "OpenCode reported a failed step".into(),
+                    ));
                     Some(event)
                 }
                 Some("tool-calls") => {
@@ -315,6 +323,9 @@ fn parse_event(line: &str, clock: &dyn Clock) -> Option<AgentEvent> {
                 // Terminal events keep the original part for diagnostics.
                 // The outer model needs a separate observation path.
                 _ => {
+                    if matches!(reason, Some("stop" | "length")) {
+                        *report = None;
+                    }
                     let mut event = AgentEvent::new(AgentEventKind::Done, timestamp, part);
                     event.tokens = tokens;
                     Some(event)
@@ -409,9 +420,9 @@ impl Adapter for OpenCodeAdapter {
 
         let pid = io.pid;
         let clock = Arc::clone(&self.clock);
-        let events = streaming_events(
+        let events = streaming_events_with_terminal_reports(
             io,
-            move |line| parse_event(line, clock.as_ref()),
+            move |line, report| parse_event(line, clock.as_ref(), report),
             "OpenCode",
             params.cancel,
         );
@@ -871,8 +882,8 @@ mod usage_tests {
                     if let Some(model) = &part_model {
                         raw["part"]["model"] = model.clone();
                     }
-                    let event =
-                        parse_event(&raw.to_string(), clock.as_ref()).expect("terminal step");
+                    let event = parse_event(&raw.to_string(), clock.as_ref(), &mut None)
+                        .expect("terminal step");
                     assert_eq!(event.kind, kind);
                     assert_eq!(event.data.to_string(), raw["part"].to_string());
                     assert!(event.data.get("message").is_none());
@@ -890,8 +901,8 @@ mod usage_tests {
                     assert_eq!(usage.tokens_cache_write, Some(2));
 
                     raw["part"]["tokens"]["input"] = serde_json::json!(12);
-                    let event =
-                        parse_event(&raw.to_string(), clock.as_ref()).expect("legacy tokens");
+                    let event = parse_event(&raw.to_string(), clock.as_ref(), &mut None)
+                        .expect("legacy tokens");
                     assert_eq!(event.tokens, extract_opencode_tokens(&raw["part"]));
                     assert!(event.tokens.is_some());
                 }

@@ -8,13 +8,16 @@
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use orch_core::adapter::{Adapter, AdapterError, AdapterTestResult, ExecuteHandle, ExecuteParams};
+use orch_core::adapter::{
+    Adapter, AdapterError, AdapterTestResult, AgentEventKind, ExecuteHandle, ExecuteParams,
+};
 use orch_core::clock::Clock;
 use orch_core::process::{DEFAULT_KILL_GRACE, ProcessManager, SpawnOptions, StdioMode};
 use orch_domain::AdapterErrorKind;
 
 use super::util::{
-    build_full_prompt, parse_stream_json_line, probe_version, streaming_events, system_clock,
+    build_full_prompt, parse_stream_json_line, probe_version, reported_failure,
+    streaming_events_with_reports, system_clock,
 };
 use crate::process::spawn::{StderrPolicy, spawn_child};
 
@@ -149,11 +152,25 @@ impl Adapter for CursorAdapter {
 
         let pid = io.pid;
         let clock = Arc::clone(&self.clock);
-        let events = streaming_events(
+        let events = streaming_events_with_reports(
             io,
-            move |line| parse_stream_json_line(line, clock.as_ref(), false),
+            move |line, report| {
+                let event = parse_stream_json_line(line, clock.as_ref(), false)?;
+                let failure = (event.kind == AgentEventKind::Done
+                    && event
+                        .data
+                        .get("is_error")
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(true))
+                .then(|| reported_failure(&event, "Cursor reported a failed result".into()));
+                if event.kind == AgentEventKind::Done {
+                    report.clone_from(&failure);
+                }
+                Some((event, failure))
+            },
             "Cursor agent",
             params.cancel,
+            None,
         );
         Ok(ExecuteHandle { pid, events })
     }

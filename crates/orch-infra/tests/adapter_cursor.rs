@@ -202,21 +202,30 @@ async fn a_done_event_suppresses_the_exit_error() {
     assert_eq!(collected.kinds(), [AgentEventKind::Done]);
 }
 
-/// Control for the Claude-only failure markers: the shared stream-json result
-/// path is unchanged for Cursor, so a result carrying them is still `done`.
 #[tokio::test]
-async fn a_marker_bearing_result_is_still_done_for_cursor() {
+async fn only_the_explicit_failure_flag_changes_cursors_result_outcome() {
     let result = json!({
         "type": "result",
         "subtype": "error_max_turns",
         "is_error": true,
         "terminal_reason": "max_turns",
     });
-    for exit in [0, 1] {
-        let collected = run(Script::lines([result.to_string()]).exit(exit)).await;
-        collected.expect_ok();
-        assert_eq!(collected.kinds(), [AgentEventKind::Done]);
-    }
+    let failed = run(Script::lines([result.to_string()])).await;
+    assert_eq!(failed.error_message(), "Cursor reported a failed result");
+    assert_eq!(failed.kinds(), [AgentEventKind::Done]);
+    assert_eq!(failed.first().data, result);
+
+    let nonzero = run(Script::lines([result.to_string()]).exit(1)).await;
+    assert_eq!(nonzero.error_message(), "Cursor reported a failed result");
+    assert_eq!(nonzero.error.as_ref().unwrap().exit_code, Some(1));
+    assert_eq!(nonzero.kinds(), [AgentEventKind::Done]);
+    assert_eq!(nonzero.first().data, result);
+
+    let mut without_flag = result;
+    without_flag.as_object_mut().unwrap().remove("is_error");
+    let markers_only = run(Script::lines([without_flag.to_string()])).await;
+    assert_eq!(markers_only.expect_ok().kinds(), [AgentEventKind::Done]);
+    assert_eq!(markers_only.first().data, without_flag);
 }
 
 #[tokio::test]

@@ -1620,6 +1620,25 @@ fn request_hash(request: &Dispatch) -> Result<String> {
         .map_err(|_| StoreError::Unrepresentable)?;
     Ok(crate::container::held_launch::request_hash(&body))
 }
+
+/// The SQLite collector treated a message on any Error event as a run failure.
+/// Keep that fallback for ambiguous reports, but let a later provider
+/// completion supersede it on a clean exit. The stream independently raises
+/// explicitly failed results and owns the adapter's final verdict.
+fn is_reported_completion(adapter: &str, event: &orch_core::adapter::AgentEvent) -> bool {
+    match adapter {
+        "codex" => event.data["raw"]["type"].as_str() == Some("turn.completed"),
+        "grok" => event.data["raw"]["type"].as_str() == Some("end"),
+        "opencode" => matches!(event.data["reason"].as_str(), Some("stop" | "length")),
+        "claude" => event.data["type"].as_str() == Some("result") && event.error_kind.is_none(),
+        "cursor" => {
+            event.data["type"].as_str() == Some("result")
+                && event.data["is_error"].as_bool() != Some(true)
+        }
+        _ => false,
+    }
+}
+
 async fn execute(
     deps: Arc<Dependencies>,
     finish: Arc<Owner>,
@@ -2044,6 +2063,8 @@ async fn execute(
     }
     let mut usage = requested_usage(&agent);
     let mut error = None;
+    let mut reported_completion = false;
+    let mut ordinary_eof = false;
     let mut result = None;
     let mut error_kind = None;
     let mut tokens = None;
@@ -2151,7 +2172,10 @@ async fn execute(
             }
             item = supervised.handle.events.next() => item,
         };
-        let Some(item) = item else { break };
+        let Some(item) = item else {
+            ordinary_eof = true;
+            break;
+        };
         match item {
             Err(cause) if cause.is_unconfirmed_exit() => {
                 unconfirmed_exit = true;
@@ -2208,6 +2232,7 @@ async fn execute(
                         .map(str::to_owned);
                 }
                 if event.kind == AgentEventKind::Done {
+                    reported_completion |= is_reported_completion(&agent.adapter, &event);
                     result = event
                         .data
                         .get("result")
@@ -2272,6 +2297,10 @@ async fn execute(
         reaped = &mut reap => reaped,
     };
     let reaped = reaped.map(|outcome| {
+        if ordinary_eof && reported_completion && outcome.code == Some(0) {
+            error = None;
+        }
+
         if unconfirmed_exit
             && !token.is_cancelled()
             && error.is_none()
