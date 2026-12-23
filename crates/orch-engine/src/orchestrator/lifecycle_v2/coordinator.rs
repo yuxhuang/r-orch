@@ -295,6 +295,18 @@ fn classify_worker_failure(error: &Error, disposal_parked: bool) -> WorkerFailur
     }
 }
 
+/// Fatal closes new admission. A claim already waiting for the gate is refused
+/// too, for good, only if a child of the failed run may still run: the agent's,
+/// with no reap proof, or a criterion command's.
+fn keeps_claims_held(
+    failure: Option<WorkerFailure>,
+    agent_unreaped: bool,
+    result: &Result<Outcome>,
+) -> bool {
+    failure == Some(WorkerFailure::Fatal)
+        && (agent_unreaped || matches!(result, Err(Error::Reap { .. })))
+}
+
 /// What accompanies a stop: the adapter's own error when the child ended
 /// differently, the owned cleanup that is still unresolved when the reap
 /// failed, which is kept typed and never compensated, and the start failure a
@@ -424,6 +436,10 @@ enum ControlPhase {
 pub(super) struct Control {
     token: CancellationToken,
     disposal_failed: AtomicBool,
+    reap_admission_held: AtomicBool,
+    reaps_pending: Arc<std::sync::atomic::AtomicUsize>,
+    /// Set from supervision of the released child until its reap is proven.
+    child_unreaped: AtomicBool,
     phase: std::sync::Mutex<ControlPhase>,
     /// The original child while this lifecycle holds it: set when the child is
     /// released, cleared as soon as it is reaped. It is in memory only, so a
@@ -466,6 +482,7 @@ type CriterionPhysicalObservation = (
 pub(super) struct Seams {
     original_proof: std::sync::Mutex<Option<oneshot::Sender<ProofWitness>>>,
     worker_outcome: std::sync::Mutex<Option<WorkerWitness>>,
+    before_worker_outcome: StartBarrier,
     pub(super) classified: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub(super) ordered: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub(super) start_before_hold: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -511,6 +528,13 @@ pub(super) struct Seams {
     completion_waiting: std::sync::Mutex<Option<oneshot::Sender<()>>>,
     /// What is left of this run's grace from its next grace-bounded step.
     grace_left: std::sync::Mutex<Option<std::time::Duration>>,
+    /// The released child is supervised and its mail is not yet acknowledged.
+    pub(super) before_acknowledgement: StartBarrier,
+    /// A refused renewal is about to read its run row.
+    pub(super) before_cancel_advisory: StartBarrier,
+    after_acknowledgement_failure: StartBarrier,
+    before_cancel_proof: StartBarrier,
+    after_cancel_proof_refusal: StartBarrier,
     pub(super) before_criterion_delivery: StartBarrier,
     pub(super) after_criterion_delivery: StartBarrier,
     pub(super) launch_observer:
@@ -589,10 +613,18 @@ impl LiveEvents {
     }
 }
 impl Control {
+    #[cfg(test)]
     fn new() -> Self {
+        Self::with_reap_counter(Arc::default())
+    }
+
+    fn with_reap_counter(reaps_pending: Arc<std::sync::atomic::AtomicUsize>) -> Self {
         Self {
             token: CancellationToken::new(),
             disposal_failed: AtomicBool::new(false),
+            reap_admission_held: AtomicBool::new(false),
+            reaps_pending,
+            child_unreaped: AtomicBool::new(false),
             phase: std::sync::Mutex::new(ControlPhase::Open),
             supervision: std::sync::Mutex::new(None),
             live: std::sync::Mutex::new(LiveEvents::default()),
@@ -794,12 +826,26 @@ impl Control {
     pub(super) fn admit_failed_completion(&self) {
         *self.phase.lock().unwrap_or_else(|error| error.into_inner()) = ControlPhase::Completing;
     }
-    /// Publish the live original child of this dispatch, and withdraw it again
-    /// when the guard is dropped. The guard must be dropped as soon as the
-    /// child is reaped, on every path.
+    fn hold_reap_admission(&self) {
+        if !self.reap_admission_held.swap(true, Ordering::Relaxed) {
+            self.reaps_pending.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    fn release_reap_admission(&self) {
+        if self.reap_admission_held.swap(false, Ordering::Relaxed) {
+            self.reaps_pending.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Publish the live original child of this dispatch.
     fn supervise(self: &Arc<Self>, supervision: super::assembly::Supervision) -> Supervising {
+        self.child_unreaped.store(true, Ordering::Relaxed);
         *self.supervision.lock().unwrap_or_else(|e| e.into_inner()) = Some(supervision);
-        Supervising(self.clone())
+        Supervising {
+            control: self.clone(),
+            transferred_to_unproven: false,
+        }
     }
     /// The child this dispatch is supervising, for as long as no cancel has
     /// been asked of it: a cancel asked of the lifecycle ends the custody a
@@ -815,12 +861,26 @@ impl Control {
     }
 }
 
-/// Withdraws a dispatch's published supervision when dropped.
-struct Supervising(Arc<Control>);
+/// Withdraws publication only after reap proof or a transfer of claim exclusion.
+struct Supervising {
+    control: Arc<Control>,
+    transferred_to_unproven: bool,
+}
 
 impl Drop for Supervising {
     fn drop(&mut self) {
-        *self.0.supervision.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let mut publication = self
+            .control
+            .supervision
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.control.child_unreaped.load(Ordering::Relaxed) && !self.transferred_to_unproven {
+            // R37 can already have removed the lease. A claim that misses this
+            // publication must see the hold, even before the worker is joined
+            // or its result is classified.
+            self.control.hold_reap_admission();
+        }
+        *publication = None;
     }
 }
 #[cfg(test)]
@@ -839,6 +899,8 @@ pub(super) struct ClaimGate {
     pub(super) passed: std::sync::atomic::AtomicUsize,
 }
 
+type Controls = Arc<std::sync::Mutex<BTreeMap<String, Arc<Control>>>>;
+
 pub(super) struct Runtime {
     #[cfg(test)]
     bound_test: Option<Arc<tests::BoundProbe>>,
@@ -850,7 +912,7 @@ pub(super) struct Runtime {
     serial: Arc<Mutex<()>>,
     failed: Arc<AtomicBool>,
     closed: AtomicBool,
-    cancels: std::sync::Mutex<BTreeMap<String, Arc<Control>>>,
+    cancels: Controls,
     workers: Mutex<Workers>,
     authority: Option<Arc<crate::container::restart_authority::Authority>>,
     continuations: Arc<Continuations>,
@@ -861,6 +923,15 @@ pub(super) struct Runtime {
 }
 #[derive(Default)]
 struct Continuations {
+    controls: Controls,
+    /// Workers whose failed supervision may have lost the lease before proving reap.
+    reaps_pending: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    before_claim_custody: StartBarrier,
+    /// Released children whose reap returned without proof. Until it arrives
+    /// each holds its own task and agent, past its worker and whether or not
+    /// its lease stands: R37 may release it at any later time.
+    unproven: Mutex<Vec<(Lease, ReapUnresolved)>>,
     /// Earlier leases in place when last read.
     restart_remaining: std::sync::atomic::AtomicUsize,
     earlier: std::sync::Mutex<EarlierRuns>,
@@ -889,6 +960,66 @@ impl Drop for AwaitingGate<'_> {
     }
 }
 impl Continuations {
+    /// No claim starts while this holds. R37 and R38 are not claims.
+    fn claims_held(&self) -> bool {
+        self.reaps_pending.load(Ordering::Acquire) != 0
+    }
+
+    /// Whether a child with no reap proof holds `task` or `agent`.
+    async fn unproven_holds(&self, task: &str, agent: Option<&str>) -> bool {
+        for (lease, unresolved) in self.unproven.lock().await.iter() {
+            if (lease.task == task || agent == Some(lease.agent.as_str()))
+                && unresolved
+                    .prove_within(std::time::Duration::ZERO)
+                    .await
+                    .is_err()
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// R37 releases its lease before the worker observes the refusal. Under
+    /// the serial gate, exclude new claims while any such child still has a
+    /// local owner. The durable lease remains the exclusion for healthy runs.
+    async fn withdrawn_child_pending(&self, deps: &Dependencies) -> Result<bool> {
+        #[cfg(test)]
+        Control::start_barrier(&self.before_claim_custody).await;
+        let leases = self
+            .controls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter_map(|control| {
+                control
+                    .supervision
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .map(|supervision| supervision.lease.clone())
+            })
+            .collect::<Vec<_>>();
+        // Check the hold after inspecting the publications. A drop that hid
+        // a publication took its hold under that publication's lock. A lease
+        // we did see cannot be withdrawn by R37 while we own the serial gate.
+        if leases.is_empty() {
+            return Ok(self.claims_held());
+        }
+        let view = deps.storage.read(deps.caller.clone()).await?;
+        for lease in leases {
+            if view
+                .read_lease(&lease.task)
+                .await?
+                .as_ref()
+                .is_none_or(|current| !start::same_lease(current, &lease))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(self.claims_held())
+    }
+
     fn publish_supervision(
         &self,
         control: &Arc<Control>,
@@ -968,6 +1099,7 @@ impl Runtime {
         }
         let finish = Owner::new_runtime(deps.storage.clone(), spool, deps.caller.clone(), lineage);
         finish.publish_to(deps.events.clone());
+        let continuations = Arc::new(Continuations::default());
         Ok(Self {
             #[cfg(test)]
             bound_test: None,
@@ -978,13 +1110,13 @@ impl Runtime {
             expiry_pass: Arc::new(Mutex::new(())),
             #[cfg(test)]
             before_expiry_capture: StartBarrier::default(),
-            continuations: Arc::new(Continuations::default()),
+            continuations: continuations.clone(),
             deps: Arc::new(deps),
             finish,
             serial: Arc::new(Mutex::new(())),
             failed: Arc::new(AtomicBool::new(false)),
             closed: AtomicBool::new(false),
-            cancels: std::sync::Mutex::new(BTreeMap::new()),
+            cancels: continuations.controls.clone(),
             workers: Mutex::new(Workers {
                 tasks: JoinSet::new(),
                 retained: Vec::new(),
@@ -1170,12 +1302,15 @@ impl Runtime {
         let mut cancels = self.cancels.lock().unwrap_or_else(|e| e.into_inner());
         if self.closed.load(Ordering::Acquire)
             || self.admission_failed()
+            || self.continuations.claims_held()
             || cancels.contains_key(&request.task)
             || workers.tasks.len() >= slots
         {
             return Err(Error::Stopped);
         }
-        let control = Arc::new(Control::new());
+        let control = Arc::new(Control::with_reap_counter(
+            self.continuations.reaps_pending.clone(),
+        ));
         #[cfg(test)]
         if let Some(probe) = &self.bound_test {
             probe.prepare_control(&request, &control);
@@ -1202,12 +1337,14 @@ impl Runtime {
                 request,
                 control.clone(),
                 authority,
-                continuations,
+                continuations.clone(),
             );
             #[cfg(test)]
             let execution =
                 WORKER_GATE_PENDING.scope(std::cell::Cell::new(gate_observer), execution);
             let result = execution.await;
+            #[cfg(test)]
+            Control::start_barrier(&control.seams.before_worker_outcome).await;
             #[cfg(test)]
             if let Some(observe) = control.seams.worker_outcome.lock().unwrap().take() {
                 observe(&result);
@@ -1215,8 +1352,16 @@ impl Runtime {
             let failure = result.as_ref().err().map(|error| {
                 classify_worker_failure(error, control.disposal_failed.load(Ordering::Acquire))
             });
+            let unreaped = control.child_unreaped.load(Ordering::Relaxed);
+            let keep_hold = keeps_claims_held(failure, unreaped, &result);
+            if keep_hold {
+                control.hold_reap_admission();
+            }
             if failure == Some(WorkerFailure::Fatal) {
                 failed.store(true, Ordering::Release);
+            }
+            if !keep_hold {
+                control.release_reap_admission();
             }
             let result = Arc::new(result);
             let _ = send.send(result.clone());
@@ -1291,6 +1436,10 @@ impl Runtime {
                     workers.report.cancelled_joins += 1;
                 }
                 workers.report.failed += 1;
+                // An unwound or aborted worker proved no reap.
+                self.continuations
+                    .reaps_pending
+                    .fetch_add(1, Ordering::AcqRel);
                 self.failed.store(true, Ordering::Release);
             }
         }
@@ -1305,7 +1454,25 @@ impl Runtime {
     pub(super) async fn admit_claim(
         &self,
     ) -> Result<std::result::Result<tokio::sync::OwnedMutexGuard<()>, Blocked>> {
-        if self.closed.load(Ordering::Acquire) || self.admission_failed() {
+        self.admit(true).await
+    }
+    /// The same gate for R37 and R38, which start no work: a reap still
+    /// pending refuses new claims, not the owner's next cancel or pause.
+    pub(super) async fn admit_transition(
+        &self,
+    ) -> Result<std::result::Result<tokio::sync::OwnedMutexGuard<()>, Blocked>> {
+        self.admit(false).await
+    }
+    async fn admit(
+        &self,
+        claim: bool,
+    ) -> Result<std::result::Result<tokio::sync::OwnedMutexGuard<()>, Blocked>> {
+        let refused = || {
+            self.closed.load(Ordering::Acquire)
+                || self.admission_failed()
+                || (claim && self.continuations.claims_held())
+        };
+        if refused() {
             return Err(Error::Stopped);
         }
         #[cfg(test)]
@@ -1321,7 +1488,7 @@ impl Runtime {
         self.claim_gate
             .passed
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        if self.closed.load(Ordering::Acquire) || self.admission_failed() {
+        if refused() {
             return Err(Error::Stopped);
         }
         if self.continuations.disposals.pending() {
@@ -1331,7 +1498,12 @@ impl Runtime {
             // The admission sample is the typed stop (E148), not StaleEpoch.
             sampled(authority)?;
         }
-        if !replay(&self.finish).await?.claims_allowed()
+        if (claim
+            && self
+                .continuations
+                .withdrawn_child_pending(&self.deps)
+                .await?)
+            || !replay(&self.finish).await?.claims_allowed()
             || self
                 .continuations
                 .earlier_leases(&self.deps, &self.finish.parked_leases().await)
@@ -1349,7 +1521,12 @@ impl Runtime {
         task: &str,
     ) -> Result<std::result::Result<tokio::sync::OwnedMutexGuard<()>, Blocked>> {
         Ok(match self.admit_claim().await? {
-            Ok(_) if self.finish.removal_pending(task).await => Err(Blocked::Recovery),
+            Ok(_)
+                if self.continuations.unproven_holds(task, None).await
+                    || self.finish.removal_pending(task).await =>
+            {
+                Err(Blocked::Recovery)
+            }
             admitted => admitted,
         })
     }
@@ -1667,13 +1844,15 @@ async fn execute(
         })
         .await
     };
-    if continuations.disposals.pending() {
+    if continuations.claims_held() || continuations.disposals.pending() {
         return Ok(Outcome::Blocked(Blocked::Recovery));
     }
     if let Some(authority) = &authority {
         sampled(authority)?;
     }
-    if !replay(&finish).await?.claims_allowed() {
+    if continuations.withdrawn_child_pending(&deps).await?
+        || !replay(&finish).await?.claims_allowed()
+    {
         return Ok(Outcome::Blocked(Blocked::Recovery));
     }
     let parked = finish.parked_leases().await;
@@ -1704,6 +1883,9 @@ async fn execute(
         .iter()
         .chain(&parked)
         .any(|lease| lease.task == request.task || lease.agent == request.agent)
+        || continuations
+            .unproven_holds(&request.task, Some(&request.agent))
+            .await
         || finish.removal_pending(&request.task).await
     {
         return Ok(Outcome::Blocked(Blocked::Recovery));
@@ -1900,10 +2082,7 @@ async fn execute(
     )
     .await;
     let started = match started {
-        Ok(AdapterLifecycleOutcome::Released(started)) => {
-            drop(gate);
-            started
-        }
+        Ok(AdapterLifecycleOutcome::Released(started)) => started,
         Ok(AdapterLifecycleOutcome::NotStarted(outcome)) => {
             return Ok(match outcome {
                 PrepareOutcome::Replay(receipt) => Outcome::Replay(receipt),
@@ -1983,7 +2162,7 @@ async fn execute(
     if let Some(send) = control.seams.original_proof.lock().unwrap().take() {
         let _ = send.send((lease.clone(), supervised.original_completion()));
     }
-    let supervision = continuations.publish_supervision(
+    let mut supervision = continuations.publish_supervision(
         &control,
         super::assembly::Supervision {
             run: running.id.clone(),
@@ -1991,8 +2170,11 @@ async fn execute(
             session: crate::peer_facade::inbound::session_of(&task).map(str::to_owned),
         },
     );
+    drop(gate);
     let supervision_started = tokio::time::Instant::now();
     let mail = std::mem::take(&mut *mail.lock().unwrap_or_else(|e| e.into_inner()));
+    #[cfg(test)]
+    Control::start_barrier(&control.seams.before_acknowledgement).await;
     // A nonempty acknowledgement after a stop is not sent: the worker resends
     // (#721). It is one write ordered with the stop, so a refusal names the
     // stop and nothing else. The write and its `MessageDelivered` belong to a
@@ -2023,6 +2205,9 @@ async fn execute(
             Ok(result) => result,
             Err(expired) => {
                 let reaped = supervised.reap().await;
+                control
+                    .child_unreaped
+                    .store(reaped.is_err(), Ordering::Relaxed);
                 return Err(after_reap(reaped, Some(expired.into()), &None, false)
                     .expect("expired supervision always fails"));
             }
@@ -2030,15 +2215,13 @@ async fn execute(
     } else {
         write.await
     };
-    if let Err(failure) = acknowledgement {
-        let cleanup = supervised.reap().await.err();
-        return Err(match failure {
-            RenewError::Stopped => Error::elapsed_stopped(None, cleanup),
-            RenewError::Store(primary) => Error::Mail {
-                primary: Box::new(primary),
-                cleanup,
-            },
-        });
+    let mail_failure = acknowledgement.err();
+    if mail_failure.is_some() {
+        // The acknowledgement refused a released child. Stop it before
+        // asking the writer why, and never return to event collection.
+        control.hold_reap_admission();
+        #[cfg(test)]
+        Control::start_barrier(&control.seams.after_acknowledgement_failure).await;
     }
     let mut collector = std::mem::take(&mut *collector.lock().unwrap_or_else(|e| e.into_inner()));
     #[cfg(test)]
@@ -2089,6 +2272,9 @@ async fn execute(
     let mut deadline_status = None;
     let mut unconfirmed_exit = false;
     loop {
+        if mail_failure.is_some() {
+            break;
+        }
         let item = tokio::select! {
             biased;
             _ = token.cancelled() => break,
@@ -2124,13 +2310,33 @@ async fn execute(
                 if exit.is_none()
                     && matches!(renewal_result, Ok((Err(RenewError::Store(StoreError::StaleEpoch)), _)))
                 {
+                    control.hold_reap_admission();
                     #[cfg(test)]
                     control.observe_supervision(SupervisionEvent::AwaitingOriginalExit(grace.deadline));
-                    let remaining = grace.deadline.saturating_duration_since(tokio::time::Instant::now());
+                    // An advisory terminal row avoids waiting for a live child's
+                    // natural exit after R37. It only chooses immediate reap.
+                    // Admission still needs fenced proof after that reap. A
+                    // cancel asked here waits for neither the read nor the exit.
+                    // `grace` bounds the exit wait below; the future owns its
+                    // proof and starts no clock until polled.
+                    let exit_wait = supervised.wait_for_original_completion(
+                        grace.deadline.saturating_duration_since(tokio::time::Instant::now()),
+                    );
                     let completion = tokio::select! {
                         biased;
                         _ = token.cancelled() => Ok(None),
-                        result = grace.bounded(supervised.wait_for_original_completion(remaining)) => result,
+                        result = async {
+                            let cancel_seen = grace.bounded(async {
+                                #[cfg(test)]
+                                Control::start_barrier(&control.seams.before_cancel_advisory).await;
+                                let view = deps.storage.read(deps.caller.clone()).await?;
+                                view.get(EntityKind::Run, &lease.run).await
+                            }).await.is_ok_and(|row| row.is_ok_and(|row| is_cancelled_run(row, &lease)));
+                            if cancel_seen {
+                                return Ok(None);
+                            }
+                            grace.bounded(exit_wait).await
+                        } => result,
                     };
                     if let Ok(Some(outcome)) = completion
                         && (outcome.code.is_some() || outcome.signal.is_some())
@@ -2149,7 +2355,12 @@ async fn execute(
                         grace.confirm_renewal(submitted);
                         renewal.reset_after(RENEWAL_TICK);
                     }
-                    Ok((Ok(false), _)) => renewing = false,
+                    Ok((Ok(false), _)) => {
+                        control.release_reap_admission();
+                        #[cfg(test)]
+                        control.observe_supervision(SupervisionEvent::OriginalExitConfirmed);
+                        renewing = false;
+                    }
                     Ok((Err(RenewError::Store(StoreError::Backend(_))), true)) => {
                         renewal.reset_at(grace.defer());
                         #[cfg(test)]
@@ -2158,6 +2369,7 @@ async fn execute(
                         }
                     }
                     Ok((Err(error), _)) => {
+                        control.hold_reap_admission();
                         #[cfg(test)]
                         control.observe_supervision(SupervisionEvent::LiveTerminal(tokio::time::Instant::now()));
                         renewal_failure = Some(error);
@@ -2310,22 +2522,89 @@ async fn execute(
             error = Some(cause.message);
         }
     });
-    // Live custody ends with the reap attempt, before completion can wait.
-    drop(supervision);
-    // An exit that no renewal confirmed (EOF, a stream error, cancel, deadline
-    // or stall between ticks) reaches the first completion effect only if a
-    // fresh sample still passes: a stop that won must leave the Running row and
-    // exact lease for restart recovery. A confirmed completion skips this.
+    control
+        .child_unreaped
+        .store(reaped.is_err(), Ordering::Relaxed);
+    // Without proof, the hold on this child's task and agent outlives its
+    // published supervision: record it first, so no claim falls between them.
+    let unresolved_recorded = if let Err(cleanup) = &reaped
+        && let Some(unresolved) = ReapUnresolved::of(cleanup)
+    {
+        continuations
+            .unproven
+            .lock()
+            .await
+            .push((lease.clone(), unresolved.clone()));
+        true
+    } else {
+        false
+    };
+    let stale_mail = matches!(
+        mail_failure,
+        Some(RenewError::Store(StoreError::StaleEpoch))
+    );
+    let stale_renewal = matches!(
+        renewal_failure,
+        Some(RenewError::Store(StoreError::StaleEpoch))
+    );
+    let mut withdrawn = false;
+    if let Some(failure) = mail_failure
+        && (!stale_mail || reaped.is_err())
+    {
+        let cleanup = reaped.err();
+        return Err(match failure {
+            RenewError::Stopped => Error::elapsed_stopped(None, cleanup),
+            RenewError::Store(primary) => Error::Mail {
+                primary: Box::new(primary),
+                cleanup,
+            },
+        });
+    }
+    // An unresolved reap keeps the primary failure, even when R37 has
+    // released the lease. The cancelled row cannot establish child custody.
+    let classify_cancel = reaped.is_ok() && (stale_renewal || stale_mail);
     let stopped_now = completion_stopped(renewal_failure.is_some(), renewing, authority.as_deref());
-    if let Some(stop) = after_reap(reaped, renewal_failure, &error, stopped_now) {
+    let stop = after_reap(
+        reaped,
+        if classify_cancel {
+            None
+        } else {
+            renewal_failure
+        },
+        &error,
+        stopped_now && !classify_cancel,
+    );
+    // A custody-only result already protects the exact task and agent. Other
+    // unresolved results hold all claims when the publication is withdrawn.
+    supervision.transferred_to_unproven =
+        unresolved_recorded && matches!(stop, Some(Error::Reap { .. }));
+    drop(supervision);
+    if let Some(stop) = stop {
         return Err(stop);
     }
     let ended_now = deps.clock.now_ms();
     let ended_runtime = clock.elapsed().as_millis() as u64;
-    // Keep the lock after confirmation through the first completion effect.
-    // A proven refusal releases it during the wait so other jobs can settle.
-    // The child is reaped, so waiting for the lock spends no grace (#935).
-    let _completion_gate = if renewing {
+    let _completion_gate = if classify_cancel {
+        let _waiting = AwaitingGate::enter(&continuations.completions_waiting);
+        let guard = tokio::time::timeout(GATE_WAIT, serial.lock())
+            .await
+            .map_err(|_| supervision_expired())?;
+        match cancelled_by_task(&deps, authority.as_deref(), &lease, &control).await {
+            Ok(true) => withdrawn = true,
+            Err(RenewError::Stopped) => return Err(Error::elapsed_stopped(error, None)),
+            Ok(false) | Err(RenewError::Store(_)) if stale_mail => {
+                return Err(Error::Mail {
+                    primary: Box::new(StoreError::StaleEpoch),
+                    cleanup: None,
+                });
+            }
+            Ok(false) | Err(RenewError::Store(_)) => return Err(StoreError::StaleEpoch.into()),
+        }
+        guard
+    } else if renewing {
+        // Keep the gate through the first completion effect. A proven refusal
+        // releases it during the wait so other workers can settle. The child
+        // is reaped, so waiting for the lock spends no grace (#935).
         let _waiting = AwaitingGate::enter(&continuations.completions_waiting);
         let mut gate_wait = GATE_WAIT;
         #[cfg(test)]
@@ -2362,15 +2641,34 @@ async fn execute(
                 control.observe_supervision(SupervisionEvent::CompletionRefused(lease.clone()));
                 continue;
             }
+            if matches!(confirmed, Err(Error::Store(StoreError::StaleEpoch))) {
+                match cancelled_by_task(&deps, authority.as_deref(), &lease, &control).await {
+                    Ok(true) => {
+                        withdrawn = true;
+                        break guard;
+                    }
+                    Err(RenewError::Stopped) => return Err(Error::elapsed_stopped(error, None)),
+                    Ok(false) | Err(RenewError::Store(_)) => {}
+                }
+            }
             confirmed?;
             break guard;
         }
     } else {
-        serial.lock().await
+        let guard = serial.lock().await;
+        // Nothing here confirmed the lease under this gate, which a cancel
+        // also takes: none can commit from now on.
+        withdrawn = match cancelled_by_task(&deps, authority.as_deref(), &lease, &control).await {
+            Ok(cancelled) => cancelled,
+            // Renewal already confirmed completion before a later stop.
+            Err(RenewError::Stopped) => false,
+            Err(RenewError::Store(error)) => return Err(error.into()),
+        };
+        guard
     };
     let mut task = task;
     task.attempts = running.attempt;
-    let status = if token.is_cancelled() {
+    let status = if token.is_cancelled() || withdrawn {
         RunStatus::Cancelled
     } else if let Some(status) = deadline_status {
         status
@@ -2439,7 +2737,13 @@ async fn execute(
     };
     let (criteria, criteria_error) = match criteria {
         Ok(report) => (report, None),
-        Err(error @ Error::Reap { .. }) => return Err(error),
+        Err(error @ Error::Reap { .. }) => {
+            if classify_worker_failure(&error, false) == WorkerFailure::Fatal {
+                // Publish before returning the completion gate to a claimant.
+                control.hold_reap_admission();
+            }
+            return Err(error);
+        }
         Err(primary) => (
             super::criteria::Report::unexecuted(
                 configuration.clone(),
@@ -2568,6 +2872,11 @@ async fn execute(
     if result.is_err() && continuations.disposals.contains_task(&lease_task) {
         control.disposal_failed.store(true, Ordering::Release);
     }
+    // The finish of a cancelled run only fills in its usage (R86): the run, its
+    // task and its agent stay as the cancel left them.
+    if withdrawn && matches!(result, Ok(Outcome::Finished(Disposition::Committed))) {
+        return Ok(Outcome::Cancelled);
+    }
     result
 }
 
@@ -2644,6 +2953,7 @@ enum SupervisionEvent {
     LiveRefused(Lease, tokio::time::Instant),
     AwaitingOriginalExit(tokio::time::Instant),
     LiveTerminal(tokio::time::Instant),
+    OriginalExitConfirmed,
     Reaping(orch_core::process::ProcessIdentity, tokio::time::Instant),
     CompletionSubmitted(Lease),
     CompletionRefused(Lease),
@@ -2916,6 +3226,68 @@ async fn confirm_completion(
     }
 }
 
+fn is_cancelled_run(row: Option<Record>, lease: &Lease) -> bool {
+    matches!(row, Some(Record { entity: Entity::Run(run), .. })
+        if run.status == RunStatus::Cancelled
+            && run.error.is_none()
+            && run.task_id == lease.task
+            && run.agent_id == lease.agent)
+}
+
+fn task_cancel_proof(
+    unit: &mut dyn orch_core::store::UnitOfWork,
+    session: &orch_core::store::leases::restart::RestartSession,
+    lease: &Lease,
+) -> orch_core::store::Result<bool> {
+    Ok(unit.get_restart_session()?.as_ref() == Some(session)
+        && unit.get_lease(&lease.task)?.is_none()
+        && is_cancelled_run(unit.get(EntityKind::Run, &lease.run)?, lease))
+}
+
+/// A reaped worker may recognize R37 only from its own terminal row in its
+/// own restart session. Recovery closes a run with an error; bare revocation
+/// leaves it unfinished. Neither is proof that its task was cancelled.
+async fn cancelled_by_task(
+    deps: &Dependencies,
+    authority: Option<&crate::container::restart_authority::Authority>,
+    lease: &Lease,
+    #[cfg_attr(
+        not(test),
+        expect(unused_variables, reason = "writer refusal test barriers")
+    )]
+    control: &Control,
+) -> std::result::Result<bool, RenewError> {
+    let Some(authority) = authority else {
+        return Ok(false);
+    };
+    let mut grace = SupervisionGrace::new(tokio::time::Instant::now());
+    loop {
+        let session = authority.session.clone();
+        let lease = lease.clone();
+        #[cfg(test)]
+        Control::start_barrier(&control.seams.before_cancel_proof).await;
+        tokio::select! {
+            biased;
+            _ = authority.wait_stopped() => return Err(RenewError::Stopped),
+            result = grace.bounded(tokio::time::sleep_until(grace.retry_at)) => result?,
+        }
+        let (proof, not_started) = grace
+            .bounded(observe_not_started(authority.fenced(
+                deps.storage.as_ref(),
+                deps.caller.clone(),
+                move |unit| task_cancel_proof(unit, &session, &lease),
+            )))
+            .await?;
+        if matches!(proof, Err(RenewError::Store(StoreError::Backend(_)))) && not_started {
+            #[cfg(test)]
+            Control::start_barrier(&control.seams.after_cancel_proof_refusal).await;
+            grace.defer();
+        } else {
+            return proof;
+        }
+    }
+}
+
 /// What a start that failed after its claim owes a stop.
 #[derive(Debug, PartialEq, Eq)]
 enum ClaimStop {
@@ -3012,6 +3384,24 @@ async fn settle_failed_start(
             let held = serial.lock().await;
             match confirm_claim(deps, authority, &failure.claim.lease).await {
                 Ok(()) => Some(held),
+                // A cancel took the gate first: the finish below then only
+                // fills in the run's usage.
+                Err(RenewError::Store(StoreError::StaleEpoch)) => {
+                    match cancelled_by_task(deps, Some(authority), &failure.claim.lease, control)
+                        .await
+                    {
+                        Ok(true) => Some(held),
+                        Err(RenewError::Stopped) => {
+                            return Err(Error::elapsed_stopped_start(failure));
+                        }
+                        Ok(false) | Err(RenewError::Store(_)) => {
+                            return Err(Error::UnconfirmedStart {
+                                start: Box::new(StartError::AfterClaim(failure)),
+                                confirmation: Box::new(StoreError::StaleEpoch),
+                            });
+                        }
+                    }
+                }
                 Err(RenewError::Stopped) => return Err(Error::elapsed_stopped_start(failure)),
                 Err(RenewError::Store(confirmation)) => {
                     return Err(Error::UnconfirmedStart {

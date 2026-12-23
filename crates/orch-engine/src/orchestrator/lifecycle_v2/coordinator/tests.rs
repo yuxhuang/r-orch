@@ -9,6 +9,7 @@ use orch_core::store::{
 };
 use orch_core::test_support::{FakeSkillLoader, FixedClock, SeqIdGenerator};
 use orch_infra::{
+    process::{gate::SpawnWork, held::LinuxHeldProcessManager},
     sqlite::{SqliteStorage, StorageOptions, WriteOutcome},
     storage::v2::FileStorage,
 };
@@ -35,6 +36,7 @@ mod refusal_receipts;
 mod regressions;
 mod renewal_overload;
 mod supervision_grace;
+mod withdrawn;
 
 pub(super) use regressions::OriginalProof;
 use regressions::{BlobHash, BoundFixture, Proof, SettleStage, finish_file_name};
@@ -226,13 +228,24 @@ pub(in crate::orchestrator::lifecycle_v2) async fn steady_authority(
     f: &Fixture,
     kind: &str,
 ) -> SteadyAuthority {
+    steady_authority_with_stop(f, kind, Arc::new(AtomicBool::new(false))).await
+}
+
+async fn steady_authority_with_stop(
+    f: &Fixture,
+    kind: &str,
+    stop: Arc<AtomicBool>,
+) -> SteadyAuthority {
     use crate::container::restart_authority::Authority;
     use orch_core::clock::{ElapsedOrigin, ElapsedSample};
 
     #[derive(Debug)]
-    struct Steady;
+    struct Steady(Arc<AtomicBool>);
     impl orch_infra::clock::ElapsedSource for Steady {
         fn read(&mut self, session: &str) -> std::io::Result<ElapsedSample> {
+            if self.0.load(Ordering::Acquire) {
+                return Err(std::io::Error::other("synthetic elapsed source stopped"));
+            }
             Ok(ElapsedSample {
                 origin: ElapsedOrigin {
                     boot_id: "00000000-0000-4000-8000-000000000001".into(),
@@ -245,10 +258,13 @@ pub(in crate::orchestrator::lifecycle_v2) async fn steady_authority(
 
     if kind == "sqlite" {
         let sqlite = f.sqlite.as_ref().unwrap();
-        let authority =
-            Authority::begin_with_source(Arc::new(sqlite.clone()), caller(), Box::new(Steady))
-                .await
-                .unwrap();
+        let authority = Authority::begin_with_source(
+            Arc::new(sqlite.clone()),
+            caller(),
+            Box::new(Steady(stop)),
+        )
+        .await
+        .unwrap();
         return SteadyAuthority {
             authority: Arc::new(authority),
             storage: f.storage.clone(),
@@ -270,7 +286,7 @@ pub(in crate::orchestrator::lifecycle_v2) async fn steady_authority(
         .unwrap(),
     );
     let file = Arc::new(orch_infra::storage::v2::FileStorage::native(&data).unwrap());
-    let authority = Authority::begin_file(file.clone(), caller(), Some(Box::new(Steady)))
+    let authority = Authority::begin_file(file.clone(), caller(), Some(Box::new(Steady(stop))))
         .await
         .unwrap();
     SteadyAuthority {
