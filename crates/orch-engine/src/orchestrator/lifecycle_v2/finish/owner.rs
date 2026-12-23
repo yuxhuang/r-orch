@@ -1496,12 +1496,10 @@ impl Owner {
                     Ok(Vec::new())
                 };
                 let mut state = self.state.lock().await;
-                state.traversed = true;
                 state.cursor = FinishTraversal::default();
                 state.pass_blocked = false;
                 state.pass_spent.clear();
                 state.pass_counter = false;
-                state.report.recovered = exhausted;
                 // Held even if this walk no longer finds its file.
                 blocked |= !state.refused.is_empty();
                 if exhausted {
@@ -1517,6 +1515,10 @@ impl Owner {
                     });
                     state.only_parked_pending = !blocked && !counter;
                 }
+                // Only now: a pass that could not classify its spent leases
+                // is a failed pass, and must not reopen expiry.
+                state.traversed = true;
+                state.report.recovered = exhausted;
                 state.report.recovery_required = blocked;
                 return Ok(true);
             }

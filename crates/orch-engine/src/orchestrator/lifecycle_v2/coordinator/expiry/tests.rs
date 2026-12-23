@@ -9,7 +9,7 @@ use crate::container::{
 };
 use crate::orchestrator::lifecycle_v2::{
     coordinator::{
-        Blocked, Control, Dispatch, Outcome,
+        BOUND_TEST, Blocked, Control, Dispatch, Outcome,
         recovery::tests::{
             Processes, caller,
             expiry_storage::{
@@ -17,10 +17,11 @@ use crate::orchestrator::lifecycle_v2::{
             },
             runtime, seed_offline_binding,
         },
+        tests::BoundProbe,
     },
     finish::{
         disposal_record_for,
-        owner::{Disposition, Handoff, Owner, Withheld},
+        owner::{Disposition, Failure, Handoff, Owner, Withheld},
     },
 };
 use orch_core::{
@@ -593,6 +594,138 @@ async fn incomplete_removal_inventory_defers_the_whole_pass_until_one_completes(
     f.coordinator.finish.recover().await.unwrap();
     assert!(f.pass().await.unwrap());
     f.assert_ended("r1", "t1").await;
+    f.close().await;
+}
+
+/// The runtime's store, refusing its next write and its next snapshot once each.
+#[derive(Default)]
+struct StoreFaults {
+    write: AtomicBool,
+    read: AtomicBool,
+}
+
+struct RefusesOnce {
+    inner: Arc<dyn Storage>,
+    faults: Arc<StoreFaults>,
+}
+
+fn refusal(armed: &AtomicBool) -> orch_core::store::Result<()> {
+    if armed.swap(false, Ordering::AcqRel) {
+        return Err(orch_core::store::StoreError::Backend(
+            orch_core::Error::other("synthetic refusal"),
+        ));
+    }
+    Ok(())
+}
+
+#[async_trait::async_trait]
+impl Storage for RefusesOnce {
+    async fn read(&self, caller: Caller) -> orch_core::store::Result<Box<dyn ReadSnapshot>> {
+        refusal(&self.faults.read)?;
+        self.inner.read(caller).await
+    }
+    async fn write(
+        &self,
+        caller: Caller,
+        lane: Lane,
+        work: WriteWork,
+    ) -> orch_core::store::Result<()> {
+        self.inner.write(caller, lane, work).await
+    }
+    async fn write_daemon_owned(
+        &self,
+        caller: Caller,
+        lane: Lane,
+        work: WriteWork,
+        evidence: Arc<dyn CommitEvidence>,
+    ) -> orch_core::store::Result<()> {
+        refusal(&self.faults.write)?;
+        self.inner
+            .write_daemon_owned(caller, lane, work, evidence)
+            .await
+    }
+}
+
+#[tokio::test]
+async fn failed_spent_classification_defers_the_whole_pass_until_one_completes() {
+    let faults = Arc::new(StoreFaults::default());
+    let installed = faults.clone();
+    let probe = BoundProbe::installing(
+        move |deps, spool| {
+            deps.storage = Arc::new(RefusesOnce {
+                inner: deps.storage.clone(),
+                faults: installed,
+            });
+            spool
+        },
+        |_| {},
+    );
+    let f = BOUND_TEST
+        .scope(probe, Fixture::new(Identity::Matching))
+        .await;
+    f.add_independent(["r2", "t2", "a2"]).await;
+    let finish = f.coordinator.finish.clone();
+    finish.recover().await.unwrap();
+    assert!(finish.examined().await);
+
+    // r1's finish then spends its budget. The completed inventory still stands.
+    // The budget is shorter than the first retry wait: one refusal spends it.
+    *finish.retry_budget.lock().unwrap() = Some(std::time::Duration::from_millis(40));
+    faults.write.store(true, Ordering::Release);
+    assert_eq!(
+        finish.submit(f.finish.clone()).await,
+        Err(Failure::RetrySpent)
+    );
+    assert!(finish.expiry_inventory_known().await);
+    let before = f.run().await;
+    let view = f.view().await;
+    let other = view.get(EntityKind::Run, "r2").await.unwrap();
+    let other_lease = view.read_lease("t2").await.unwrap().expect("r2 lease");
+    drop(view);
+
+    // The next pass meets the spent file, then cannot read its lease.
+    faults.read.store(true, Ordering::Release);
+    assert_eq!(finish.recover().await.unwrap_err(), Failure::Storage);
+    assert!(!faults.read.load(Ordering::Acquire), "fault not consumed");
+    assert!(finish.examined().await);
+    assert!(finish.parked_leases().await.is_empty());
+    let pass = f.pass().await;
+    assert!(matches!(pass, Err(Error::Unchecked)), "{pass:?}");
+    assert!(matches!(f.member().await, Err(Error::Unchecked)));
+    let member = f
+        .coordinator
+        .expire_member(&mut *f.writer.lock().await, other_lease.clone())
+        .await;
+    assert!(matches!(member, Err(Error::Unchecked)), "{member:?}");
+    f.assert_untouched(before.clone()).await;
+    let view = f.view().await;
+    assert_eq!(view.get(EntityKind::Run, "r2").await.unwrap(), other);
+    assert_eq!(view.read_lease("t2").await.unwrap(), Some(other_lease));
+    drop(view);
+    assert!(!finish.expiry_inventory_known().await);
+    let report = finish.report().await;
+    assert!(!report.recovered && !report.inventory_incomplete && !report.failed);
+    assert_eq!(report.retry_spent, 1);
+
+    // A pass that classifies the lease reopens expiry. r1 stays parked.
+    finish.recover().await.unwrap();
+    assert_eq!(
+        finish.parked_leases().await,
+        std::slice::from_ref(&f.binding.lease)
+    );
+    assert!(f.pass().await.unwrap());
+    f.assert_retained(before).await;
+    f.assert_ended("r2", "t2").await;
+    assert_eq!(
+        f.view()
+            .await
+            .read_expiry_job()
+            .await
+            .unwrap()
+            .unwrap()
+            .step,
+        ExpiryStepKind::Complete
+    );
     f.close().await;
 }
 
