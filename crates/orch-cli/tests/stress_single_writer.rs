@@ -50,10 +50,14 @@
 //! `NotExecuted`: nothing ran). That is its documented answer to a busy host,
 //! so the in-process `orch-client` clients send the same request again, with
 //! backoff, until the run's deadline (`Shared::retry_until`). A refusal that
-//! outlasts it, and every other error, fails the run as before. The harness
-//! also restarts a TUI that exits with the exact admission refusal, without
-//! replaying a wizard or discarding any previously recorded task title.
+//! outlasts it, and every other error, fails the run as before. An `orch`
+//! command or `orch mcp` call answered with exactly that refusal is sent
+//! again within `hang::HANG_LIMIT` (`common/admission.rs`) and counted. The
+//! harness also restarts a TUI that exits with it, without replaying a wizard
+//! or discarding any previously recorded task title.
 
+#[path = "common/admission.rs"]
+mod admission;
 mod daemon_support;
 #[path = "common/hang.rs"]
 mod hang;
@@ -63,7 +67,10 @@ use daemon_support::*;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Write as _;
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -127,6 +134,8 @@ struct Shared {
     /// The same for the TUI driver: the step it is waiting for and since when.
     tui_stage: Mutex<(String, Instant)>,
     tui_restarts: AtomicU64,
+    /// CLI and MCP calls sent again after an admission refusal.
+    resends: AtomicU64,
     /// `(n, sent, acked)` of the last acknowledged renewal of `live`: the
     /// renewal number and the instants it was sent and acknowledged.
     live_times: Mutex<Option<(u64, Instant, Instant)>>,
@@ -350,8 +359,14 @@ async fn retry_request<T>(
 
 // ── CLI clients ────────────────────────────────────────────────────────────
 
-fn cli(sandbox: &Sandbox, args: &[&str]) -> Result<String, String> {
-    let out = sandbox.run(args);
+fn cli(sandbox: &Sandbox, resends: &AtomicU64, args: &[&str]) -> Result<String, String> {
+    let out = admission::until_admitted(
+        Instant::now() + hang::HANG_LIMIT,
+        resends,
+        &args,
+        |out: &Output| admission::cli_not_admitted(out.status.code(), &out.stderr),
+        || sandbox.run(args),
+    );
     if out.status.success() {
         Ok(text(&out.stdout).trim().to_owned())
     } else {
@@ -376,6 +391,7 @@ fn spawn_field_writer(
             counter(&shared).attempted.store(n, Ordering::SeqCst);
             match cli(
                 &sandbox,
+                &shared.resends,
                 &[
                     "task",
                     "patch",
@@ -423,13 +439,17 @@ fn spawn_cli_creator(sandbox: Arc<Sandbox>, shared: Arc<Shared>, worker: String)
                     "--quiet",
                 ];
             }
-            let Some(task) = step("task add", cli(&sandbox, &task_args)) else {
+            let Some(task) = step("task add", cli(&sandbox, &shared.resends, &task_args)) else {
                 return;
             };
             let goal_title = format!("g-{n}");
             let Some(goal) = step(
                 "goal add",
-                cli(&sandbox, &["goal", "add", &goal_title, "--quiet"]),
+                cli(
+                    &sandbox,
+                    &shared.resends,
+                    &["goal", "add", &goal_title, "--quiet"],
+                ),
             ) else {
                 return;
             };
@@ -438,6 +458,7 @@ fn spawn_cli_creator(sandbox: Arc<Sandbox>, shared: Arc<Shared>, worker: String)
                 "msg send",
                 cli(
                     &sandbox,
+                    &shared.resends,
                     &["msg", "send", &worker, &body, "--from", "cli", "--quiet"],
                 ),
             ) else {
@@ -445,7 +466,11 @@ fn spawn_cli_creator(sandbox: Arc<Sandbox>, shared: Arc<Shared>, worker: String)
             };
             let key = format!("short-{n}");
             let ttl = SHORT_TTL_MS.to_string();
-            let set = cli(&sandbox, &["context", "set", &key, "v", "--ttl", &ttl]);
+            let set = cli(
+                &sandbox,
+                &shared.resends,
+                &["context", "set", &key, "v", "--ttl", &ttl],
+            );
             if step("context set", set).is_none() {
                 return;
             }
@@ -468,6 +493,28 @@ fn mcp_ok(response: &Value) -> Result<Value, String> {
         .as_str()
         .unwrap_or("null");
     Ok(serde_json::from_str(text).unwrap_or(Value::Null))
+}
+
+fn mcp_not_admitted(response: &Value) -> bool {
+    response["result"]["isError"] == json!(true)
+        && response["result"]["content"][0]["text"] == json!(admission::NOT_ADMITTED)
+}
+
+/// `Mcp::call_tool`, sent again while refused at admission. Returns when the
+/// answered attempt was sent, and its answer.
+fn mcp_call(mcp: &mut Mcp, resends: &AtomicU64, tool: &str, arguments: &Value) -> (Instant, Value) {
+    let mut sent = Instant::now();
+    let response = admission::until_admitted(
+        sent + hang::HANG_LIMIT,
+        resends,
+        &tool,
+        mcp_not_admitted,
+        || {
+            sent = Instant::now();
+            mcp.call_tool(tool, arguments.clone())
+        },
+    );
+    (sent, response)
 }
 
 fn mcp_client(sandbox: &Sandbox) -> Mcp {
@@ -503,9 +550,11 @@ fn spawn_mcp_priority_writer(
             n += 1;
             fs::write(&file, patch_for("priority", n).to_string()).unwrap();
             shared.priority.attempted.store(n, Ordering::SeqCst);
-            let response = mcp.call_tool(
+            let (_, response) = mcp_call(
+                &mut mcp,
+                &shared.resends,
                 "task_patch",
-                json!({"id": hot, "file": file.to_str().unwrap()}),
+                &json!({"id": hot, "file": file.to_str().unwrap()}),
             );
             match mcp_ok(&response) {
                 Ok(_) => shared.priority.acked.store(n, Ordering::SeqCst),
@@ -535,22 +584,26 @@ fn spawn_mcp_creator(sandbox: Arc<Sandbox>, shared: Arc<Shared>) -> JoinHandle<(
                 let renew = |mcp: &mut Mcp| -> Result<(), String> {
                     let renewal = shared.live.attempted.load(Ordering::SeqCst) + 1;
                     shared.live.attempted.store(renewal, Ordering::SeqCst);
-                    let sent = Instant::now();
-                    mcp_ok(&mcp.call_tool(
+                    let (sent, response) = mcp_call(
+                        mcp,
+                        &shared.resends,
                         "context_set",
-                        json!({"key": "live", "value": format!("live-{renewal}"), "ttl": LIVE_TTL_MS}),
-                    ))?;
+                        &json!({"key": "live", "value": format!("live-{renewal}"), "ttl": LIVE_TTL_MS}),
+                    );
+                    mcp_ok(&response)?;
                     shared.live_acked(renewal, sent);
                     Ok(())
                 };
                 renew(&mut mcp)?;
-                let task = mcp_ok(&mcp.call_tool("task_add", json!({"title": format!("m2-{n}")})))?;
+                let arguments = json!({"title": format!("m2-{n}")});
+                let task = mcp_ok(&mcp_call(&mut mcp, &shared.resends, "task_add", &arguments).1)?;
                 let id = task["id"]
                     .as_str()
                     .ok_or("task_add returned no id")?
                     .to_owned();
                 let key = format!("keep-m2-{n}");
-                mcp_ok(&mcp.call_tool("context_set", json!({"key": key, "value": "kept"})))?;
+                let arguments = json!({"key": key, "value": "kept"});
+                mcp_ok(&mcp_call(&mut mcp, &shared.resends, "context_set", &arguments).1)?;
                 // The renewal under test: a TTL'd key re-set before each sweep
                 // could collect it.
                 renew(&mut mcp)?;
@@ -1386,9 +1439,10 @@ struct Fixtures {
     hot: String,
 }
 
-fn fixtures(sandbox: &Sandbox) -> Fixtures {
+fn fixtures(sandbox: &Sandbox, resends: &AtomicU64) -> Fixtures {
     let worker = cli(
         sandbox,
+        resends,
         &[
             "agent",
             "add",
@@ -1403,6 +1457,7 @@ fn fixtures(sandbox: &Sandbox) -> Fixtures {
     .unwrap();
     let parked = cli(
         sandbox,
+        resends,
         &[
             "agent",
             "add",
@@ -1415,11 +1470,12 @@ fn fixtures(sandbox: &Sandbox) -> Fixtures {
         ],
     )
     .unwrap();
-    cli(sandbox, &["agent", "disable", &parked]).unwrap();
+    cli(sandbox, resends, &["agent", "disable", &parked]).unwrap();
     // The hot task is assigned to the disabled agent, so the dispatcher never
     // runs it: only the clients write its fields.
     let hot = cli(
         sandbox,
+        resends,
         &[
             "task",
             "add",
@@ -1437,10 +1493,16 @@ fn fixtures(sandbox: &Sandbox) -> Fixtures {
     )
     .unwrap();
     for i in 0..4 {
-        cli(sandbox, &["context", "set", &format!("keep-{i}"), "seed"]).unwrap();
+        cli(
+            sandbox,
+            resends,
+            &["context", "set", &format!("keep-{i}"), "seed"],
+        )
+        .unwrap();
     }
     cli(
         sandbox,
+        resends,
         &[
             "context",
             "set",
@@ -1541,6 +1603,7 @@ fn stress_shared() -> Arc<Shared> {
         creator_stage: Mutex::new(("not started".into(), Instant::now())),
         tui_stage: Mutex::new(("not started".into(), Instant::now())),
         tui_restarts: AtomicU64::new(0),
+        resends: AtomicU64::new(0),
         live_times: Mutex::new(None),
         retry_until: Instant::now() + LEGS_READY + stress_duration() + EXTENSION_CAP,
         failures: Mutex::default(),
@@ -1552,10 +1615,10 @@ fn run_stress(fleet: Fleet) {
     let sandbox = Arc::new(Sandbox::new());
     sandbox.init_project();
     let mut daemon = start_ready(&sandbox, &["--dispatch", "on"], "owner");
-    let fixtures = fixtures(&sandbox);
+    let shared = stress_shared();
+    let fixtures = fixtures(&sandbox, &shared.resends);
     let (worker, hot) = (fixtures.worker.clone(), fixtures.hot.clone());
 
-    let shared = stress_shared();
     let patch_dir = sandbox.root().join("stress-patches");
     fs::create_dir(&patch_dir).unwrap();
 
@@ -1765,7 +1828,7 @@ fn run_stress(fleet: Fleet) {
     // runs is the evidence that the assertion is not vacuous.
     eprintln!(
         "STRESS_SUMMARY fleet={} elapsed_ms={} reads={} priority_wide={} priority_writes={} \
-         live_checks={} tui_restarts={} strong_branch={strong}",
+         live_checks={} tui_restarts={} resends={} strong_branch={strong}",
         if fleet == Fleet::Processes {
             "processes"
         } else {
@@ -1776,7 +1839,8 @@ fn run_stress(fleet: Fleet) {
         report.priority_wide,
         shared.priority.acked.load(Ordering::SeqCst),
         live_checks,
-        shared.tui_restarts.load(Ordering::SeqCst)
+        shared.tui_restarts.load(Ordering::SeqCst),
+        shared.resends.load(Ordering::SeqCst)
     );
     let log = daemon.stderr();
     let bad: Vec<_> = log
@@ -2188,6 +2252,134 @@ fn only_an_unexecuted_overload_is_sent_again() {
         assert!(outcome.is_err());
         assert_eq!(attempts, 1, "{}", error().render(false));
     }
+}
+
+// ── the CLI and MCP resend's own contract ──────────────────────────────────
+
+#[test]
+fn only_exit_7_with_the_admission_refusal_alone_counts_as_a_refused_command() {
+    let refusal = format!("  ✕ {}\n", admission::NOT_ADMITTED);
+    assert!(admission::cli_not_admitted(Some(7), refusal.as_bytes()));
+    for code in [Some(0), Some(1), None] {
+        assert!(!admission::cli_not_admitted(code, refusal.as_bytes()));
+    }
+    for other in [
+        String::new(),
+        "  ✕ daemon is stopping\n".into(),
+        format!("{refusal}  ✕ another error\n"),
+        format!("  ✕ store: {}\n", admission::NOT_ADMITTED),
+        format!("  ✕ {} after a write\n", admission::NOT_ADMITTED),
+    ] {
+        assert!(
+            !admission::cli_not_admitted(Some(7), other.as_bytes()),
+            "{other:?}"
+        );
+    }
+}
+
+#[test]
+fn only_a_tool_error_that_is_the_admission_refusal_counts_as_a_refused_call() {
+    let answer = |is_error: bool, text: &str| json!({"result": {"isError": is_error, "content": [{"type": "text", "text": text}]}});
+    assert!(mcp_not_admitted(&answer(true, admission::NOT_ADMITTED)));
+    for other in [
+        answer(false, admission::NOT_ADMITTED),
+        answer(true, "daemon is stopping"),
+        answer(true, "Not executed: the store queue is full"),
+        json!({"error": {"message": admission::NOT_ADMITTED}}),
+    ] {
+        assert!(!mcp_not_admitted(&other), "{other}");
+    }
+}
+
+/// Refused twice, then admitted, against a resend deadline of `until`: the
+/// last answer and the number of resends.
+fn admitted_on_third_send(until: Instant) -> (u32, u64) {
+    let resends = AtomicU64::new(0);
+    let mut sends = 0;
+    let answer = admission::until_admitted(
+        until,
+        &resends,
+        &"call",
+        |n: &u32| *n < 3,
+        || {
+            sends += 1;
+            sends
+        },
+    );
+    (answer, resends.load(Ordering::SeqCst))
+}
+
+#[test]
+fn a_refused_call_is_sent_again_and_counted_until_it_is_admitted() {
+    let until = Instant::now() + hang::HANG_LIMIT;
+    assert_eq!(admitted_on_third_send(until), (3, 2));
+}
+
+#[test]
+fn a_refusal_that_outlasts_the_resend_limit_is_returned() {
+    assert_eq!(admitted_on_third_send(Instant::now()), (1, 0));
+}
+
+/// A real daemon holds its state permit in a `status` read of a FIFO
+/// `config.yml`, so it refuses one CLI and one MCP write when their admission
+/// wait ends. The stall is lifted after both refusals.
+#[test]
+fn a_write_the_busy_daemon_did_not_admit_is_sent_again_and_runs_once() {
+    let sandbox = Sandbox::new();
+    sandbox.init_project();
+    let _daemon = start_ready(&sandbox, &[], "owner");
+    let mut holder = mcp_client(&sandbox);
+    let mut writer = mcp_client(&sandbox);
+
+    let config = sandbox.state_dir().join("config.yml");
+    let real = sandbox.state_dir().join("config.yml.real");
+    let body = fs::read(&config).unwrap();
+    fs::rename(&config, &real).unwrap();
+    let mut mkfifo = Command::new("mkfifo");
+    mkfifo.arg(&config);
+    assert!(output_with_deadline(mkfifo, CALL).status.success());
+
+    let (cli_resends, mcp_resends) = (AtomicU64::new(0), AtomicU64::new(0));
+    std::thread::scope(|scope| {
+        scope.spawn(|| holder.call_tool("status", json!({})));
+        // A write end opens only once the daemon is reading.
+        let mut feeder = wait_for(hang::HANG_LIMIT, "the status read of config.yml", || {
+            fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(nix::libc::O_NONBLOCK)
+                .open(&config)
+                .ok()
+        });
+        let from_cli = scope.spawn(|| {
+            cli(
+                &sandbox,
+                &cli_resends,
+                &["task", "add", "from cli", "--quiet"],
+            )
+        });
+        let from_mcp = scope.spawn(|| {
+            let arguments = json!({"title": "from mcp"});
+            mcp_call(&mut writer, &mcp_resends, "task_add", &arguments).1
+        });
+        wait_for(hang::HANG_LIMIT, "a refusal of each write", || {
+            (cli_resends.load(Ordering::SeqCst) > 0 && mcp_resends.load(Ordering::SeqCst) > 0)
+                .then_some(())
+        });
+        fs::rename(&real, &config).unwrap();
+        feeder.write_all(&body).unwrap();
+        drop(feeder);
+        from_cli.join().unwrap().unwrap();
+        mcp_ok(&from_mcp.join().unwrap()).unwrap();
+    });
+
+    let mut titles: Vec<_> = entities(&sandbox.state_dir().join("tasks"), ".yml")
+        .values()
+        .map(|task| task["title"].as_str().unwrap().to_owned())
+        .collect();
+    titles.sort();
+    assert_eq!(titles, ["from cli", "from mcp"]);
+    assert_eq!(holder.finish(), Some(0));
+    assert_eq!(writer.finish(), Some(0));
 }
 
 // A subprocess gives the regression a watchdog: the old Drop hangs forever,

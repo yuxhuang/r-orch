@@ -69,6 +69,8 @@ struct Writes {
     /// Every write from the injected one on.
     seen: std::sync::Mutex<Vec<Write>>,
     recording: AtomicBool,
+    /// Set once an attempt has taken the injection, after that write answered.
+    delivered: tokio::sync::watch::Sender<bool>,
     sqlite: OnceLock<(Arc<SqliteStorage>, CommitControl)>,
 }
 
@@ -147,6 +149,9 @@ impl Storage for Injecting {
         });
         if !missed && armed.is_some_and(|(_, revoke)| revoke) {
             release_original(sqlite).await;
+        }
+        if armed.is_some() && !missed {
+            self.writes.delivered.send_replace(true);
         }
         result
     }
@@ -290,22 +295,20 @@ async fn confirmation(site: Site, inject: Inject, then: Then) {
         }
 
         if then == Then::Expire {
-            loop {
-                let event = tokio::select! {
-                    event = events.recv() => event.expect("supervision event"),
-                    ended = &mut result => panic!("terminal refusal: {:?}", ended.unwrap().typed()),
-                };
-                if matches!(
-                    event,
-                    SupervisionEvent::LiveRefused(..) | SupervisionEvent::CompletionRefused(_)
-                ) {
-                    break;
-                }
+            // A loaded host can refuse the chosen write before the injection is
+            // reached, so a refusal alone does not show that it has fired. No
+            // event is certain to follow the attempt that takes it: a retried
+            // exit confirmation reports none.
+            let mut delivered = writes.delivered.subscribe();
+            tokio::select! {
+                fired = delivered.wait_for(|fired| *fired) => drop(fired.unwrap()),
+                ended = &mut result => panic!("terminal refusal: {:?}", ended.unwrap().typed()),
             }
             advance_past_grace().await;
         }
         let result = result.await.unwrap().typed();
         let seen = writes.seen();
+        assert!(*writes.delivered.borrow(), "never injected: {seen:?}");
         let finished = inject != Inject::Callback && then == Then::Retry;
         // The injected refusal, plus any the host added on its own.
         let refused = seen.iter().take_while(|write| **write == REFUSED).count();
