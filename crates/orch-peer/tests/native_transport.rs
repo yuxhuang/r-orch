@@ -26,6 +26,10 @@ use orch_peer::{
 };
 use tokio::io::BufReader;
 
+#[path = "support/hang.rs"]
+mod hang;
+use hang::{CLOSE_LIMIT, HANG_LIMIT};
+
 struct Issuer;
 impl PeerAuthority for Issuer {
     fn link(&self, _: &str) -> orch_core::store::Result<Box<dyn PeerLink>> {
@@ -213,7 +217,7 @@ async fn recovered_unknown_is_registered_before_first_dial_and_never_submitted()
             }
         }
     });
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         loop {
             if matches!(
                 streams[0].events.next().await,
@@ -241,7 +245,7 @@ async fn recovered_unknown_is_registered_before_first_dial_and_never_submitted()
     );
     assert!(transport.bridge().submit(request("original")).is_err());
     transport.shutdown().await;
-    tokio::time::timeout(Duration::from_secs(3), peer)
+    tokio::time::timeout(CLOSE_LIMIT, peer)
         .await
         .unwrap()
         .unwrap();
@@ -351,7 +355,7 @@ async fn ready_submit(
     authority: &Arc<dyn orch_core::remote::RemoteExecutionAuthority>,
     key: &str,
 ) -> orch_core::remote::RemoteExecuteHandle {
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         loop {
             if let Ok(handle) = authority
                 .pin_original("w1", key)
@@ -410,7 +414,7 @@ async fn normal_native_original_ack_correlates_and_shutdown_revokes_retained_han
     assert!(authority.submit_original(request("fresh")).is_err());
     transport.start();
     transport.start(); // one manager, no duplicate sockets
-    let mut io = tokio::time::timeout(Duration::from_secs(3), handshake(&listener, Some(1)))
+    let mut io = tokio::time::timeout(HANG_LIMIT, handshake(&listener, Some(1)))
         .await
         .unwrap();
     let (current, reservation) = storage
@@ -441,7 +445,7 @@ async fn normal_native_original_ack_correlates_and_shutdown_revokes_retained_han
         .await
         .unwrap();
     let mut handle = ready_submit(&authority, "fresh").await;
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         loop {
             match read_frame(&mut io).await.unwrap() {
                 Some(Frame::Submit {
@@ -470,7 +474,7 @@ async fn normal_native_original_ack_correlates_and_shutdown_revokes_retained_han
     )
     .await
     .unwrap();
-    let binding = tokio::time::timeout(Duration::from_secs(3), async {
+    let binding = tokio::time::timeout(HANG_LIMIT, async {
         loop {
             if let Ok(binding) = authority.original_binding("w1", "fresh") {
                 assert!(matches!(&binding, orch_core::store::leases::restart::ExecutionIdentity::PeerV2 { worker_task_id, session: actual, .. } if worker_task_id == "tsk_original" && actual == &session));
@@ -496,7 +500,7 @@ async fn normal_native_original_ack_correlates_and_shutdown_revokes_retained_han
     )
     .await
     .unwrap();
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         loop {
             let event = handle.events.next().await.expect("held stream");
             assert!(!matches!(event, RemoteRunEvent::Finished(_)));
@@ -550,11 +554,10 @@ async fn normal_native_original_ack_correlates_and_shutdown_revokes_retained_han
             .await
             .unwrap();
     };
-    let (observed, ()) = tokio::time::timeout(Duration::from_secs(3), async {
-        tokio::join!(observation, reply)
-    })
-    .await
-    .unwrap();
+    let (observed, ()) =
+        tokio::time::timeout(HANG_LIMIT, async { tokio::join!(observation, reply) })
+            .await
+            .unwrap();
     let observed = observed.unwrap();
     assert_eq!(*observed, exact);
     assert!(
@@ -609,7 +612,7 @@ async fn normal_native_original_ack_correlates_and_shutdown_revokes_retained_han
         .store(true, std::sync::atomic::Ordering::Release);
     authority.acknowledge_closed(&closure).unwrap();
     assert!(
-        matches!(tokio::time::timeout(Duration::from_secs(3), read_frame(&mut io)).await.unwrap().unwrap(), Some(Frame::FinishedAck { exec_key }) if exec_key == "fresh")
+        matches!(tokio::time::timeout(HANG_LIMIT, read_frame(&mut io)).await.unwrap().unwrap(), Some(Frame::FinishedAck { exec_key }) if exec_key == "fresh")
     );
     assert!(authority.original_binding("w1", "fresh").is_err());
     owner
@@ -617,14 +620,14 @@ async fn normal_native_original_ack_correlates_and_shutdown_revokes_retained_han
         .store(false, std::sync::atomic::Ordering::Release);
     drop(io);
     let mut io = tokio::time::timeout(
-        Duration::from_secs(5),
+        HANG_LIMIT,
         handshake_with_active(&listener, Some(1), Some(&[])),
     )
     .await
     .unwrap();
     write_frame(io.get_mut(), &hint).await.unwrap();
     assert!(
-        matches!(tokio::time::timeout(Duration::from_secs(3), read_frame(&mut io)).await.unwrap().unwrap(), Some(Frame::FinishedAck { exec_key }) if exec_key == "fresh")
+        matches!(tokio::time::timeout(HANG_LIMIT, read_frame(&mut io)).await.unwrap().unwrap(), Some(Frame::FinishedAck { exec_key }) if exec_key == "fresh")
     );
     transport.shutdown().await;
     assert!(authority.submit_original(request("after")).is_err());
@@ -666,7 +669,7 @@ async fn native_controller_to_legacy_worker_keeps_legacy_submit_and_refuses_nati
         .await
         .unwrap();
     transport.start();
-    let mut io = tokio::time::timeout(Duration::from_secs(3), handshake(&listener, None))
+    let mut io = tokio::time::timeout(HANG_LIMIT, handshake(&listener, None))
         .await
         .unwrap();
     let authority = transport.execution_authority();
@@ -674,7 +677,7 @@ async fn native_controller_to_legacy_worker_keeps_legacy_submit_and_refuses_nati
     let mut handle = bridge.submit(request("legacy")).unwrap();
     assert!(authority.submit_original(request("native")).is_err());
     assert!(
-        matches!(tokio::time::timeout(Duration::from_secs(3), read_frame(&mut io)).await.unwrap().unwrap(), Some(Frame::Submit { exec_key, execution_authority: None, .. }) if exec_key == "legacy")
+        matches!(tokio::time::timeout(HANG_LIMIT, read_frame(&mut io)).await.unwrap().unwrap(), Some(Frame::Submit { exec_key, execution_authority: None, .. }) if exec_key == "legacy")
     );
     write_frame(
         io.get_mut(),
@@ -686,7 +689,7 @@ async fn native_controller_to_legacy_worker_keeps_legacy_submit_and_refuses_nati
     .await
     .unwrap();
     assert!(
-        matches!(tokio::time::timeout(Duration::from_secs(3), handle.events.next()).await.unwrap(), Some(RemoteRunEvent::Finished(orch_core::remote::RemoteOutcome::Failed { error, .. })) if error.contains("synthetic refusal"))
+        matches!(tokio::time::timeout(HANG_LIMIT, handle.events.next()).await.unwrap(), Some(RemoteRunEvent::Finished(orch_core::remote::RemoteOutcome::Failed { error, .. })) if error.contains("synthetic refusal"))
     );
     transport.shutdown().await;
 }
@@ -700,7 +703,7 @@ async fn drop_stops_live_socket_and_revokes_authority_even_with_external_handles
             .await
             .unwrap();
     transport.start();
-    let mut io = tokio::time::timeout(Duration::from_secs(3), handshake(&listener, Some(1)))
+    let mut io = tokio::time::timeout(HANG_LIMIT, handshake(&listener, Some(1)))
         .await
         .unwrap();
     let authority = transport.execution_authority();
@@ -709,7 +712,7 @@ async fn drop_stops_live_socket_and_revokes_authority_even_with_external_handles
     drop(transport);
     assert!(authority.submit_original(request("after")).is_err());
     assert!(bridge.submit(request("after")).is_err());
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(CLOSE_LIMIT, async {
         while read_frame(&mut io).await.unwrap().is_some() {}
     })
     .await
@@ -743,7 +746,7 @@ async fn bound_and_uncertain_streams_are_retained_until_taken_after_start() {
     .await
     .unwrap();
     transport.start();
-    let (socket, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+    let (socket, _) = tokio::time::timeout(HANG_LIMIT, listener.accept())
         .await
         .unwrap()
         .unwrap();
@@ -786,7 +789,7 @@ async fn bound_and_uncertain_streams_are_retained_until_taken_after_start() {
     .unwrap();
     write_frame(io.get_mut(), &Frame::Pong).await.unwrap();
     write_frame(io.get_mut(), &Frame::Ping).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         loop {
             match read_frame(&mut io).await.unwrap() {
                 Some(Frame::Pong) => break,
@@ -821,7 +824,7 @@ async fn bound_and_uncertain_streams_are_retained_until_taken_after_start() {
     );
     for stream in &mut streams {
         assert_eq!(stream.pid, 0);
-        tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             loop {
                 if matches!(stream.events.next().await, Some(RemoteRunEvent::Phase(_))) {
                     break;
@@ -902,16 +905,16 @@ async fn lost_original_ack_reconnects_with_same_sync_key_without_another_submit(
     let authority = transport.execution_authority();
     let bridge = transport.bridge();
     transport.start();
-    let mut io = tokio::time::timeout(Duration::from_secs(3), handshake(&listener, Some(1)))
+    let mut io = tokio::time::timeout(HANG_LIMIT, handshake(&listener, Some(1)))
         .await
         .unwrap();
     let mut stream = ready_submit(&authority, "lost-ack").await;
     assert!(
-        matches!(tokio::time::timeout(Duration::from_secs(3), read_frame(&mut io)).await.unwrap().unwrap(), Some(Frame::Submit { exec_key, .. }) if exec_key == "lost-ack")
+        matches!(tokio::time::timeout(HANG_LIMIT, read_frame(&mut io)).await.unwrap().unwrap(), Some(Frame::Submit { exec_key, .. }) if exec_key == "lost-ack")
     );
     drop(io); // Original write happened; no Submitted acknowledgement reached us.
     assert!(authority.original_binding("w1", "lost-ack").is_err());
-    let (socket, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+    let (socket, _) = tokio::time::timeout(HANG_LIMIT, listener.accept())
         .await
         .unwrap()
         .unwrap();
@@ -950,7 +953,7 @@ async fn lost_original_ack_reconnects_with_same_sync_key_without_another_submit(
     )
     .await
     .unwrap();
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         loop {
             if matches!(stream.events.next().await, Some(RemoteRunEvent::Unknown)) {
                 break;
@@ -981,16 +984,14 @@ async fn ready_link(
     listener: &tokio::net::TcpListener,
     worker: &str,
 ) -> (BufReader<tokio::net::TcpStream>, String) {
-    let (mut io, controller) = tokio::time::timeout(
-        Duration::from_secs(3),
-        handshake_as(listener, Some(1), worker, None),
-    )
-    .await
-    .unwrap();
+    let (mut io, controller) =
+        tokio::time::timeout(HANG_LIMIT, handshake_as(listener, Some(1), worker, None))
+            .await
+            .unwrap();
     // A controller Pong for this Ping shows its reader consumed the Pong
     // above, which is what marks the link ready.
     write_frame(io.get_mut(), &Frame::Ping).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         loop {
             match read_frame(&mut io).await.unwrap() {
                 Some(Frame::Pong) => break,
@@ -1223,7 +1224,7 @@ async fn same_worker_reconnecting_still_receives_its_pinned_original_submit() {
         .submit_original(request(&reservation.execution_key))
         .unwrap();
     assert_eq!(
-        next_submit(&mut again, Duration::from_secs(3)).await,
+        next_submit(&mut again, HANG_LIMIT).await,
         Some(("reserved".into(), Some(1)))
     );
     // One pin buys one Submit.
@@ -1259,7 +1260,7 @@ async fn handshake_holding_submits(
     worker: &str,
     synced: bool,
 ) -> (BufReader<tokio::net::TcpStream>, String) {
-    let (socket, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+    let (socket, _) = tokio::time::timeout(HANG_LIMIT, listener.accept())
         .await
         .unwrap()
         .unwrap();
@@ -1302,7 +1303,7 @@ async fn handshake_holding_submits(
 /// what marks the link ready.
 async fn settled(io: &mut BufReader<tokio::net::TcpStream>) {
     write_frame(io.get_mut(), &Frame::Ping).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         loop {
             match read_frame(io).await.unwrap() {
                 Some(Frame::Pong) => break,
@@ -1349,7 +1350,7 @@ async fn replacement_between_enqueue_and_write_never_receives_the_original_submi
     drop(replacement);
     let (mut again, _) = handshake_holding_submits(&j.listener, "original-worker", true).await;
     assert_eq!(
-        next_submit(&mut again, Duration::from_secs(5)).await,
+        next_submit(&mut again, HANG_LIMIT).await,
         Some(("queued".into(), Some(1))),
         "the pinned worker instance returning did not receive its Submit"
     );
@@ -1439,7 +1440,7 @@ mod owner {
         }
         /// Wait, bounded, until at least `n` Submits have been decoded.
         pub async fn until(&self, n: usize) {
-            tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::time::timeout(HANG_LIMIT, async {
                 while self.count() < n {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
@@ -1545,7 +1546,7 @@ mod owner {
             .unwrap();
         transport.start();
         let (io, _controller) = tokio::time::timeout(
-            Duration::from_secs(5),
+            HANG_LIMIT,
             handshake_advertising(listener, Some(1), WORKER, None, vec![advertised()]),
         )
         .await
@@ -1566,7 +1567,7 @@ mod owner {
             task: &str,
             key: &str,
         ) -> std::result::Result<NativeRemoteOutcome, NativeRemoteError> {
-            tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::time::timeout(HANG_LIMIT, async {
                 loop {
                     let outcome = self
                         .runtime
@@ -1612,7 +1613,7 @@ mod owner {
     /// directory that was seeded with one needs a new guard before an owner.
     pub(super) async fn acquire(root: &std::path::Path) -> Arc<DataDir> {
         let path = root.join("data");
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             loop {
                 if let Ok(data) = DataDir::acquire(&path, &holder()) {
                     break Arc::new(data);
@@ -2402,7 +2403,7 @@ mod r39 {
     /// as a hang. It is a diagnostic bound, never a timing assumption: every
     /// wait below ends at its event, so on a healthy host this is never
     /// approached, and on a loaded one it must not be what decides a result.
-    const HANG: Duration = Duration::from_secs(60);
+    const HANG: Duration = super::HANG_LIMIT;
 
     /// What the transport reported of its own link, as the hub's owner
     /// reference sees it: each time the link went offline, and each error it

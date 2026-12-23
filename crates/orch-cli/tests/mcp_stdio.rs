@@ -2326,6 +2326,10 @@ fn a_refused_store_call_changes_nothing_and_the_lane_serves_again_afterwards() {
     assert!(status_ok(&mut server)["tasks"].is_array());
 }
 
+/// An answer this prompt cannot have waited for a stalled probe, which the
+/// daemon itself gives up on after 10 s.
+const BESIDE_A_STALLED_PROBE: std::time::Duration = std::time::Duration::from_secs(5);
+
 #[cfg(unix)]
 #[test]
 fn a_stalled_doctor_probe_does_not_block_the_store_lane() {
@@ -2343,8 +2347,14 @@ fn a_stalled_doctor_probe_does_not_block_the_store_lane() {
         server.stderr()
     );
 
+    let asked = std::time::Instant::now();
     let status = status_ok(&mut server);
 
+    assert!(
+        asked.elapsed() < BESIDE_A_STALLED_PROBE,
+        "{:?}",
+        asked.elapsed()
+    );
     assert!(status["tasks"].is_array(), "{status}");
 }
 
@@ -2363,8 +2373,14 @@ fn a_stalled_doctor_probe_does_not_block_resource_reads() {
         .started()
         .is_empty()));
 
+    let asked = std::time::Instant::now();
     let result = server.expect_result("resources/read", json!({"uri": "orch://tasks"}));
 
+    assert!(
+        asked.elapsed() < BESIDE_A_STALLED_PROBE,
+        "{:?}",
+        asked.elapsed()
+    );
     assert!(result["contents"][0]["text"].is_string());
 }
 

@@ -607,6 +607,10 @@ impl Drop for PeerRuntime {
 }
 
 #[cfg(test)]
+#[path = "../tests/support/hang.rs"]
+mod test_limits;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};

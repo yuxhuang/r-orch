@@ -4,10 +4,11 @@
 //!
 //! These vectors speak raw NDJSON to the in-process daemon over its real Unix
 //! socket, the way a hostile or future client would, and know nothing of the
-//! hub's internals. Every wait is a hang guard ([`GUARD`]) that only fires
-//! when the daemon never answers; nothing paces itself with a sleep. "No event
-//! arrives" is proved without waiting: a *marker* write that matches the
-//! subscription is made last, and the first event read must be the marker.
+//! hub's internals. Every wait is a hang guard
+//! ([`HANG_LIMIT`](support::HANG_LIMIT)) that only fires when the daemon never
+//! answers; nothing paces itself with a sleep. "No event arrives" is proved
+//! without waiting: a *marker* write that matches the subscription is made last,
+//! and the first event read must be the marker.
 //!
 //! Contract used (frozen API SHA 9214424f, rulings 14.1/14.2):
 //!
@@ -42,13 +43,7 @@ use tokio::sync::oneshot;
 
 #[macro_use]
 mod support;
-use support::TestClock;
-
-/// Upper bound for any single wait. A hang guard, never a pacing delay.
-const GUARD: Duration = Duration::from_secs(10);
-/// Upper bound for an event that must already be on its way. Shorter than
-/// [`GUARD`] so a daemon that never pushes fails fast with a clear message.
-const EVENT_GUARD: Duration = Duration::from_secs(4);
+use support::{HANG_LIMIT, TestClock};
 
 // ---------------------------------------------------------------------------
 // A raw session that keeps the `ev` frames it sees while waiting for replies
@@ -109,7 +104,7 @@ impl Wire {
     /// The next frame; `None` once the daemon closed the connection.
     async fn read_frame(&mut self) -> Option<Value> {
         let mut text = String::new();
-        let read = tokio::time::timeout(GUARD, self.reader.read_line(&mut text))
+        let read = tokio::time::timeout(HANG_LIMIT, self.reader.read_line(&mut text))
             .await
             .expect("timed out waiting for the daemon");
         match read {
@@ -152,11 +147,11 @@ impl Wire {
 
     /// The next pushed event of any subscription (kept or freshly read).
     async fn event(&mut self) -> Value {
-        tokio::time::timeout(EVENT_GUARD, self.event_without_deadline())
+        tokio::time::timeout(HANG_LIMIT, self.event_without_deadline())
             .await
             .unwrap_or_else(|_| {
                 panic!(
-                    "no event was pushed within {EVENT_GUARD:?}: the subscription never delivered"
+                    "no event was pushed within {HANG_LIMIT:?}: the subscription never delivered"
                 )
             })
     }
@@ -269,7 +264,7 @@ fn completed_ticks(
 }
 
 async fn await_tick(ticks: &mut tokio::sync::mpsc::UnboundedReceiver<()>) {
-    tokio::time::timeout(GUARD, ticks.recv())
+    tokio::time::timeout(HANG_LIMIT, ticks.recv())
         .await
         .expect("commit must wake a full tick")
         .unwrap();
