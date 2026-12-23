@@ -20,11 +20,11 @@ use std::time::Duration;
 
 const TASK: &str = "tsk_usage001";
 const AGENT: &str = "agent";
-const RUN: &str = "run_0000001";
+pub(super) const RUN: &str = "run_0000001";
 const KEY: &str = "synthetic-interrupted-usage";
-const REQUESTED: &str = "synthetic-requested-model";
-const REPORTED: &str = "synthetic-reported-model";
-const BACKENDS: [&str; 2] = ["file", "sqlite"];
+pub(super) const REQUESTED: &str = "synthetic-requested-model";
+pub(super) const REPORTED: &str = "synthetic-reported-model";
+pub(super) const BACKENDS: [&str; 2] = ["file", "sqlite"];
 const STAGE_WAIT: Duration = Duration::from_secs(30);
 const COMPLETION_WAIT: Duration = Duration::from_secs(30);
 const STORAGE_WAIT: Duration = Duration::from_secs(15);
@@ -42,13 +42,24 @@ const SILENT: &str =
 
 /// What became durable for the one run.
 #[derive(Debug, PartialEq)]
-struct Landed {
-    status: RunStatus,
-    error: Option<String>,
-    usage: Option<orch_core::RunUsage>,
-    totals: orch_core::store::finish::ProjectTotals,
-    second_run: bool,
-    leases: usize,
+pub(super) struct Landed {
+    pub(super) events: Vec<SequencedEvent>,
+    pub(super) status: RunStatus,
+    pub(super) error: Option<String>,
+    pub(super) usage: Option<orch_core::RunUsage>,
+    pub(super) totals: orch_core::store::finish::ProjectTotals,
+    pub(super) second_run: bool,
+    pub(super) leases: usize,
+}
+
+/// One run's durable record at three points.
+pub(super) struct Seen {
+    pub(super) settled: Landed,
+    /// After the same dispatch key was submitted again.
+    pub(super) replayed: Landed,
+    /// After shutdown, from a new storage instance over the same files.
+    pub(super) reopened: Landed,
+    pub(super) exit: orch_core::process::ExitOutcome,
 }
 
 async fn within<T>(stage: &str, limit: Duration, operation: impl Future<Output = T>) -> Check<T> {
@@ -107,12 +118,12 @@ fn sealed_path(bin: &std::path::Path) -> String {
         .expect("a fixture PATH entry is text")
 }
 
-async fn read(f: &Fixture) -> Check<Landed> {
+async fn read(storage: &dyn Storage) -> Check<Landed> {
     fn stored<T>(stage: &str, result: std::result::Result<T, StoreError>) -> Check<T> {
         result.map_err(|_| format!("{stage} failed"))
     }
 
-    let view = stored("open usage snapshot", f.storage.read(caller()).await)?;
+    let view = stored("open usage snapshot", storage.read(caller()).await)?;
     let Some(Record {
         entity: Entity::Run(run),
         ..
@@ -120,7 +131,18 @@ async fn read(f: &Fixture) -> Check<Landed> {
     else {
         return Err("the run was not stored".into());
     };
+    // The synthetic scripts emit fewer than a page of events. Refuse a full
+    // page so callers never prove absence from a truncated readback.
+    const EVENT_LIMIT: usize = 100;
+    let events = stored(
+        "read run events",
+        view.read_events(RUN, 0, EVENT_LIMIT).await,
+    )?;
+    if events.len() >= EVENT_LIMIT {
+        return Err("run event readback reached the fixture limit".into());
+    }
     Ok(Landed {
+        events,
         status: run.status,
         error: run.error.clone(),
         usage: stored("read run usage", view.read_run_usage(RUN).await)?,
@@ -134,25 +156,53 @@ async fn read(f: &Fixture) -> Check<Landed> {
     })
 }
 
-/// One dispatched run whose synthetic Pi child prints `report`, then fails.
-/// Returns what was durable when the run settled and after the same dispatch
-/// key was replayed.
-async fn failed_after(
-    kind: &str,
-    report: &str,
-) -> (Landed, Landed, orch_core::process::ExitOutcome) {
+/// Reads the run again from storage opened anew.
+async fn reopened(kind: &str, f: Fixture) -> Check<Landed> {
+    let reopened = reopen_fixture(kind, f)?;
+    let retain =
+        || eprintln!("{kind}: reopened storage fixture retained after an unjoined operation");
+    let landed = owned_within(
+        kind,
+        "reopened storage readback",
+        STORAGE_WAIT,
+        read(reopened.storage.as_ref()),
+        retain,
+    )
+    .await
+    .and_then(|read| read);
+
+    // Even a read that fails or joins during grace must close SQLite before
+    // Reopened drops the directory. A hard timeout exits without dropping it.
+    if let Some(sql) = &reopened.sqlite {
+        let closed = owned_within(
+            kind,
+            "reopened SQLite close",
+            CLEANUP_WAIT,
+            sql.close(),
+            retain,
+        )
+        .await
+        .and_then(|result| result.map_err(|_| "reopened SQLite close failed".into()));
+        return match (landed, closed) {
+            (Ok(landed), Ok(())) => Ok(landed),
+            (Err(read), Err(close)) => Err(format!("{read}; {close}")),
+            (Err(error), _) | (_, Err(error)) => Err(error),
+        };
+    }
+    landed
+}
+
+/// One dispatched run of `adapter`, whose synthetic child `command` runs the
+/// shell `body`.
+pub(super) async fn run_once(kind: &str, adapter: &'static str, command: &str, body: &str) -> Seen {
     let root = tempfile::tempdir().unwrap();
     orch_core::test_support::assert_hermetic(root.path());
     std::fs::create_dir(root.path().join(".orchestry")).unwrap();
     let bin = root.path().join("bin");
     std::fs::create_dir(&bin).unwrap();
-    let pi = bin.join("pi");
-    std::fs::write(
-        &pi,
-        format!("#!/bin/sh\n{report}\nprintf '%s\\n' 'synthetic interrupted stream' >&2\nexit 1\n"),
-    )
-    .unwrap();
-    std::fs::set_permissions(&pi, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let child = bin.join(command);
+    std::fs::write(&child, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o700)).unwrap();
     let env: indexmap::IndexMap<String, String> = [("PATH".to_owned(), sealed_path(&bin))].into();
     let ports = crate::container::diagnostic_fixture::native_runtime_ports(root.path()).await;
     let f = Fixture::new(kind).await;
@@ -167,7 +217,7 @@ async fn failed_after(
         u.create(Entity::Task(Box::new(task)))?;
         let mut agent = orch_core::test_support::make_agent();
         agent.id = AGENT.into();
-        agent.adapter = "pi".into();
+        agent.adapter = adapter.into();
         agent.status = orch_domain::AgentStatus::Idle;
         agent.current_task = None;
         agent.config.model = Some(REQUESTED.into());
@@ -278,7 +328,7 @@ async fn failed_after(
             kind,
             "settled storage readback",
             STORAGE_WAIT,
-            read(&f),
+            read(f.storage.as_ref()),
             &mut retain,
         )
         .await??;
@@ -300,7 +350,7 @@ async fn failed_after(
             kind,
             "replayed storage readback",
             STORAGE_WAIT,
-            read(&f),
+            read(f.storage.as_ref()),
             &mut retain,
         )
         .await??;
@@ -407,14 +457,25 @@ async fn failed_after(
     }
     let (settled, replayed) = primary.unwrap_or_else(|error| panic!("{kind}: {error}"));
     assert!(cleanup.is_empty(), "{kind}: cleanup failed: {cleanup:?}");
-    (
+    drop(runtime);
+    let reopened = reopened(kind, f)
+        .await
+        .unwrap_or_else(|error| panic!("{kind}: {error}"));
+    Seen {
         settled,
         replayed,
-        proof.expect("cleanup checked original child proof"),
-    )
+        reopened,
+        exit: proof.expect("cleanup checked original child proof"),
+    }
 }
 
-fn counters(usage: &orch_core::RunUsage) -> [Option<i64>; 5] {
+/// A Pi child that prints `report`, then fails.
+async fn failed_after(kind: &str, report: &str) -> Seen {
+    let body = format!("{report}\nprintf '%s\\n' 'synthetic interrupted stream' >&2\nexit 1");
+    run_once(kind, "pi", "pi", &body).await
+}
+
+pub(super) fn counters(usage: &orch_core::RunUsage) -> [Option<i64>; 5] {
     [
         usage.tokens_input,
         usage.tokens_output,
@@ -424,7 +485,7 @@ fn counters(usage: &orch_core::RunUsage) -> [Option<i64>; 5] {
     ]
 }
 
-fn charged(totals: &orch_core::store::finish::ProjectTotals) -> [Option<u64>; 5] {
+pub(super) fn charged(totals: &orch_core::store::finish::ProjectTotals) -> [Option<u64>; 5] {
     [
         totals.tokens_input,
         totals.tokens_output,
@@ -440,7 +501,13 @@ fn charged(totals: &orch_core::store::finish::ProjectTotals) -> [Option<u64>; 5]
 #[tokio::test]
 async fn a_failure_after_a_partial_pi_report_keeps_that_usage_once() {
     for kind in BACKENDS {
-        let (settled, replayed, exit) = failed_after(kind, PARTIAL).await;
+        let Seen {
+            settled,
+            replayed,
+            reopened,
+            exit,
+        } = failed_after(kind, PARTIAL).await;
+        assert_eq!(reopened, settled, "{kind}: the reopen changed a record");
         assert_eq!(settled.status, RunStatus::Failed, "{kind}");
         assert_eq!(settled.leases, 0, "{kind}: the finish released the claim");
         let usage = settled
@@ -482,7 +549,13 @@ async fn a_failure_after_a_partial_pi_report_keeps_that_usage_once() {
 #[tokio::test]
 async fn a_failure_with_no_pi_report_keeps_unknown_counters_and_the_requested_model() {
     for kind in BACKENDS {
-        let (settled, replayed, exit) = failed_after(kind, SILENT).await;
+        let Seen {
+            settled,
+            replayed,
+            reopened,
+            exit,
+        } = failed_after(kind, SILENT).await;
+        assert_eq!(reopened, settled, "{kind}: the reopen changed a record");
         assert_eq!(settled.status, RunStatus::Failed, "{kind}");
         assert_eq!(settled.leases, 0, "{kind}: the finish released the claim");
         assert_eq!(
