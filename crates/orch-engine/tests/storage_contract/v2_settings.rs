@@ -489,91 +489,125 @@ fn texts_around_the_limit() -> Vec<(&'static str, String)> {
 
 pub async fn text_over_64_kib_round_trips_through_the_blob_store(b: Backend) {
     let s = b.storage.as_ref();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
     for (name, text) in texts_around_the_limit() {
-        let rows = rows_holding(&text, "row");
-        let kinds: Vec<EntityKind> = rows.iter().map(Entity::kind).collect();
-        let written = rows.clone();
-        s.write(
-            owner("p"),
-            Lane::Entities,
-            Box::new(move |u| {
-                for row in written {
-                    u.create(row)?;
-                }
-                Ok(())
-            }),
-        )
+        tokio::time::timeout_at(deadline, async {
+            while let Some(kind) = blob_round_trip_case(s, name, &text).await {
+                // The attempt deleted its updated rows. Recreate the original
+                // rows so the next snapshot can straddle a new write.
+                eprintln!("{name}: {kind:?} old snapshot expired; retrying the case");
+                tokio::task::yield_now().await;
+            }
+        })
         .await
-        .unwrap();
-        // The text comes back whole by `get` and by `list`, and the row beside
-        // it is unchanged, for every family that carries text.
-        let snapshot = s
-            .read(owner("p"))
-            .await
-            .unwrap_or_else(|e| panic!("{name}: stage initial snapshot open after create: {e:?}"));
-        for (kind, row) in kinds.iter().copied().zip(&rows) {
-            let got = snapshot
-                .get(kind, "row")
-                .await
-                .unwrap_or_else(|e| panic!("{name}: {kind:?} stage same-handle get: {e:?}"))
-                .unwrap_or_else(|| panic!("{name}: {kind:?} stage same-handle get: no row"));
-            assert_eq!(&got.entity, row, "{name}: {kind:?} by get");
-            assert_eq!(text_of(&got.entity), text, "{name}: {kind:?} text");
-            let page = snapshot
-                .list(&filter_of(kind), &PageRequest::default())
-                .await
-                .unwrap_or_else(|e| panic!("{name}: {kind:?} stage same-handle list: {e:?}"));
-            assert_eq!(page.items.len(), 1, "{name}: {kind:?} by list");
-            assert_eq!(&page.items[0].entity, row, "{name}: {kind:?} by list");
-        }
-        // An update to other text, over or under the line, replaces it, and the
-        // snapshot taken before still holds the first.
-        let other = if text.len() > INLINE_LIMIT {
-            "short".to_owned()
-        } else {
-            "y".repeat(INLINE_LIMIT + 7)
-        };
-        let replaced = rows_holding(&other, "row");
-        s.write(
-            owner("p"),
-            Lane::Entities,
-            Box::new(move |u| {
-                for row in replaced {
-                    u.update(row, Revision::ONE)?;
-                }
-                Ok(())
-            }),
-        )
-        .await
-        .unwrap();
-        for kind in &kinds {
-            let now = get(s, owner("p"), *kind, "row").await.unwrap();
-            assert_eq!(text_of(&now.entity), other, "{name}: {kind:?} after update");
-            assert_eq!(now.revision.get(), 2, "{name}: {kind:?}");
-            let before = snapshot
-                .get(*kind, "row")
-                .await
-                .unwrap_or_else(|e| panic!("{name}: {kind:?} stage old-snapshot read: {e:?}"))
-                .unwrap_or_else(|| panic!("{name}: {kind:?} stage old-snapshot read: no row"));
-            assert_eq!(
-                text_of(&before.entity),
-                text,
-                "{name}: {kind:?} old snapshot"
-            );
-        }
-        s.write(
-            owner("p"),
-            Lane::Entities,
-            Box::new(move |u| {
-                for kind in kinds {
-                    u.delete(kind, "row", Revision::ONE.next()?)?;
-                }
-                Ok(())
-            }),
-        )
-        .await
-        .unwrap();
+        .unwrap_or_else(|_| panic!("{name}: blob round trip exceeded the 60 s test guard"));
     }
+}
+
+/// Returns the family whose old view expired. Every other error fails the case.
+async fn blob_round_trip_case(s: &dyn Storage, name: &str, text: &str) -> Option<EntityKind> {
+    let rows = rows_holding(text, "row");
+    let kinds: Vec<EntityKind> = rows.iter().map(Entity::kind).collect();
+    let written = rows.clone();
+    s.write(
+        owner("p"),
+        Lane::Entities,
+        Box::new(move |u| {
+            for row in written {
+                u.create(row)?;
+            }
+            Ok(())
+        }),
+    )
+    .await
+    .unwrap();
+    // The text comes back whole by `get` and by `list`, and the row beside
+    // it is unchanged, for every family that carries text.
+    let snapshot = s
+        .read(owner("p"))
+        .await
+        .unwrap_or_else(|e| panic!("{name}: stage initial snapshot open after create: {e:?}"));
+    for (kind, row) in kinds.iter().copied().zip(&rows) {
+        let got = snapshot
+            .get(kind, "row")
+            .await
+            .unwrap_or_else(|e| panic!("{name}: {kind:?} stage same-handle get: {e:?}"))
+            .unwrap_or_else(|| panic!("{name}: {kind:?} stage same-handle get: no row"));
+        assert_eq!(&got.entity, row, "{name}: {kind:?} by get");
+        assert_eq!(text_of(&got.entity), text, "{name}: {kind:?} text");
+        let page = snapshot
+            .list(&filter_of(kind), &PageRequest::default())
+            .await
+            .unwrap_or_else(|e| panic!("{name}: {kind:?} stage same-handle list: {e:?}"));
+        assert_eq!(page.items.len(), 1, "{name}: {kind:?} by list");
+        assert_eq!(&page.items[0].entity, row, "{name}: {kind:?} by list");
+    }
+    drop(snapshot);
+
+    // Prepare the replacement before pinning the view. Read the old values
+    // as soon as the write commits so current reads don't spend the old
+    // snapshot's idle budget.
+    let other = if text.len() > INLINE_LIMIT {
+        "short".to_owned()
+    } else {
+        "y".repeat(INLINE_LIMIT + 7)
+    };
+    let replaced = rows_holding(&other, "row");
+    let before_update = s
+        .read(owner("p"))
+        .await
+        .unwrap_or_else(|e| panic!("{name}: stage pre-update snapshot open: {e:?}"));
+    s.write(
+        owner("p"),
+        Lane::Entities,
+        Box::new(move |u| {
+            for row in replaced {
+                u.update(row, Revision::ONE)?;
+            }
+            Ok(())
+        }),
+    )
+    .await
+    .unwrap();
+    let mut expired_kind = None;
+    for kind in &kinds {
+        let before = match before_update.get(*kind, "row").await {
+            Ok(Some(row)) => row,
+            Ok(None) => panic!("{name}: {kind:?} stage old-snapshot read: no row"),
+            Err(StoreError::Backend(orch_core::Error::Domain(DomainError::Other(reason))))
+                if reason == "snapshot_expired" =>
+            {
+                expired_kind = Some(*kind);
+                break;
+            }
+            Err(e) => panic!("{name}: {kind:?} stage old-snapshot read: {e:?}"),
+        };
+        assert_eq!(
+            text_of(&before.entity),
+            text,
+            "{name}: {kind:?} old snapshot"
+        );
+    }
+    drop(before_update);
+
+    for kind in &kinds {
+        let now = get(s, owner("p"), *kind, "row").await.unwrap();
+        assert_eq!(text_of(&now.entity), other, "{name}: {kind:?} after update");
+        assert_eq!(now.revision.get(), 2, "{name}: {kind:?}");
+    }
+    s.write(
+        owner("p"),
+        Lane::Entities,
+        Box::new(move |u| {
+            for kind in kinds {
+                u.delete(kind, "row", Revision::ONE.next()?)?;
+            }
+            Ok(())
+        }),
+    )
+    .await
+    .unwrap();
+    expired_kind
 }
 
 pub async fn text_over_the_limit_stays_whole_when_rows_projects_and_aborted_work_share_it(
