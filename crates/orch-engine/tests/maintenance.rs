@@ -1,9 +1,11 @@
 //! The daily `events.prune` job (R62) over the real SQLite adapter. Runs are
 //! seeded and read back through the storage port only.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use orch_core::RunUsage;
@@ -11,13 +13,18 @@ use orch_core::clock::{Clock, iso_from_epoch_ms};
 use orch_core::store::events::SequencedEvent;
 use orch_core::store::finish::{RunFinish, RunOutcome, RunResult, TotalsDelta};
 use orch_core::store::leases::ClaimedRunOutcome;
-use orch_core::store::{Caller, EntityKind, Lane, Principal, Storage, StorageExt};
+use orch_core::store::{Caller, EntityKind, Lane, Principal, Storage, StorageExt, StoreError};
 use orch_core::test_support::assert_hermetic;
 use orch_domain::{Run, RunEvent, RunEventType, RunStatus};
+use orch_engine::maintenance::driver::{Driver, JobError, Stopped};
+use orch_engine::maintenance::handlers::{DueTimes, Handlers, LeaseExpiry};
+use orch_engine::maintenance::jobs::wal::WalCheckpoint;
 use orch_engine::maintenance::prune::{self, EventPruner, Pruned, Retention};
+use orch_engine::maintenance::timer::Job;
 use orch_infra::data_dir::{DataDir, Holder, LockKind};
 use orch_infra::sqlite::test_support::{self, CommitControl, CommitFault};
 use orch_infra::sqlite::{SqliteStorage, StorageOptions};
+use tokio_util::sync::CancellationToken;
 
 const DAY: i64 = 86_400_000;
 /// 2026-01-01T00:00:00Z, when every finished run of these tests finished.
@@ -129,6 +136,22 @@ impl Fixture {
 
     fn at(&self, now: i64) {
         self.clock.now.store(now, Ordering::SeqCst);
+    }
+
+    /// Close the database and open it again, as a restart does.
+    async fn reopen(self) -> Self {
+        let Self {
+            root,
+            clock,
+            pruner,
+        } = self;
+        pruner.0.close().await.unwrap();
+        let pruner = open(root.path(), &clock);
+        Self {
+            root,
+            clock,
+            pruner,
+        }
     }
 
     /// A claimed run with `events` events, finished at [`FINISH`] unless
@@ -364,18 +387,7 @@ async fn an_interrupted_prune_resumes() {
     // One transaction holds at most 1,000 rows, events and run updates alike.
     assert!(left < EVENTS && left > EVENTS - 1_000, "{left}");
 
-    let Fixture {
-        root,
-        clock,
-        pruner,
-    } = fixture;
-    pruner.0.close().await.unwrap();
-    let pruner = open(root.path(), &clock);
-    let fixture = Fixture {
-        root,
-        clock,
-        pruner,
-    };
+    let fixture = fixture.reopen().await;
     assert_eq!(
         fixture.pass("p", Retention::default()).await,
         pruned(1, left)
@@ -384,13 +396,205 @@ async fn an_interrupted_prune_resumes() {
     assert_eq!(fixture.pass("p", Retention::default()).await, pruned(0, 0));
 }
 
+/// How a save of a due time fails.
+#[derive(Debug, Clone, Copy)]
+enum SaveFault {
+    /// It stores nothing and reports a failure.
+    Refused,
+    /// It stores the time and reports a failure.
+    ReplyLost,
+}
+
+/// The stored due times. Nothing in the product stores them yet, so these live
+/// here and outlive the database instance, as stored ones would.
+#[derive(Default)]
+struct Due {
+    stored: Mutex<BTreeMap<Job, i64>>,
+    /// The jobs that asked for a save since this daemon started.
+    asked: Mutex<Vec<Job>>,
+    /// Applies to every save while set, so that no retry gets past it.
+    fault: Mutex<Option<SaveFault>>,
+}
+
+impl Due {
+    fn stored(&self, job: Job) -> i64 {
+        self.stored.lock().unwrap()[&job]
+    }
+}
+
+#[async_trait]
+impl DueTimes for Due {
+    async fn save(&self, job: Job, due_at: i64) -> orch_core::store::Result<()> {
+        self.asked.lock().unwrap().push(job);
+        let fault = *self.fault.lock().unwrap();
+        if !matches!(fault, Some(SaveFault::Refused)) {
+            self.stored.lock().unwrap().insert(job, due_at);
+        }
+        match fault {
+            None => Ok(()),
+            Some(_) => Err(StoreError::CounterExhausted),
+        }
+    }
+}
+
+/// The adapter's prune, recording what each completed pass deleted.
+struct Passes {
+    adapter: Sqlite,
+    done: Mutex<Vec<Pruned>>,
+}
+
+#[async_trait]
+impl EventPruner for Passes {
+    async fn prune(
+        &self,
+        caller: Caller,
+        retention: Retention,
+    ) -> orch_core::store::Result<Pruned> {
+        let done = self.adapter.prune(caller, retention).await?;
+        self.done.lock().unwrap().push(done);
+        Ok(done)
+    }
+}
+
+struct Unscheduled;
+
+#[async_trait]
+impl LeaseExpiry for Unscheduled {
+    async fn pass(&self) -> Result<i64, JobError> {
+        panic!("lease expiry is not scheduled here");
+    }
+}
+
+/// One daemon over the open database: it drives from the stored due times until
+/// the prune asks to save its next one, and is then stopped. Returns what it
+/// left and what its passes deleted. The stop comes from another worker thread,
+/// so a driver that never yields fails the test and does not hang it.
+async fn daemon(fixture: &Fixture, due: &Arc<Due>) -> (Stopped, Vec<Pruned>) {
+    let storage = fixture.pruner.0.clone();
+    let stop = CancellationToken::new();
+    let pruner = Arc::new(Passes {
+        adapter: Sqlite(storage.clone()),
+        done: Mutex::default(),
+    });
+    let handlers = Handlers {
+        storage: Arc::new(storage.clone()),
+        caller: owner("p"),
+        clock: fixture.clock.clone(),
+        pruner: pruner.clone(),
+        retention: Retention::default(),
+        expiry: Arc::new(Unscheduled),
+        wal: WalCheckpoint::new(
+            Arc::new(storage),
+            owner("p"),
+            fixture.clock.clone(),
+            stop.clone(),
+            i64::MAX,
+        ),
+        due: due.clone(),
+    };
+    due.asked.lock().unwrap().clear();
+    let driver = Driver::new(due.stored.lock().unwrap().clone());
+    let watch = tokio::spawn({
+        let (due, stop) = (due.clone(), stop.clone());
+        async move {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !due.asked.lock().unwrap().contains(&Job::PruneEvents)
+                && Instant::now() < deadline
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            stop.cancel();
+        }
+    });
+    let grace = Duration::from_secs(5);
+    let stopped = driver.run(&handlers, &*fixture.clock, stop, grace).await;
+    watch.await.unwrap();
+    let asked = due.asked.lock().unwrap().contains(&Job::PruneEvents);
+    assert!(asked, "the prune saved no due time");
+    let done = pruner.done.lock().unwrap().clone();
+    (stopped, done)
+}
+
+/// The events left of the succeeded, the failed and the running run.
+async fn left(fixture: &Fixture) -> [u64; 3] {
+    [
+        fixture.events("p", "succeeded").await,
+        fixture.events("p", "failed").await,
+        fixture.events("p", "running").await,
+    ]
+}
+
+/// A pass that pruned but could not confirm its next due time keeps the old one.
+/// After a restart the job runs at the time the store holds, deletes nothing a
+/// second time, and still takes what becomes old later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_prune_whose_due_save_failed_converges_after_a_restart() {
+    // Past the age of a successful run and short of that of a failed one.
+    const START: i64 = FINISH + 100 * DAY;
+    const LATER: i64 = FINISH + 366 * DAY;
+
+    for (fault, held) in [
+        (SaveFault::Refused, START),
+        (SaveFault::ReplyLost, START + DAY),
+    ] {
+        let fixture = Fixture::new();
+        for (id, status) in [
+            ("succeeded", RunStatus::Succeeded),
+            ("failed", RunStatus::Failed),
+            ("running", RunStatus::Running),
+        ] {
+            fixture.run("p", id, status, 3).await;
+        }
+        fixture.at(START);
+        let due = Arc::new(Due::default());
+        due.stored.lock().unwrap().insert(Job::PruneEvents, START);
+        *due.fault.lock().unwrap() = Some(fault);
+
+        let (stopped, passes) = daemon(&fixture, &due).await;
+        assert_eq!(passes[0], pruned(1, 3), "{fault:?}");
+        // The driver does not use a time whose save it could not confirm.
+        assert_eq!(stopped.due[&Job::PruneEvents], START, "{fault:?}");
+        assert_eq!(due.stored(Job::PruneEvents), held, "{fault:?}");
+        assert_eq!(left(&fixture).await, [0, 3, 3], "{fault:?}");
+        let view = fixture.pruner.0.read(owner("p")).await.unwrap();
+        let after_prune = view.get(EntityKind::Run, "succeeded").await.unwrap();
+        assert!(after_prune.is_some(), "{fault:?}");
+        drop(view);
+        *due.fault.lock().unwrap() = None;
+
+        let fixture = fixture.reopen().await;
+        assert_eq!(left(&fixture).await, [0, 3, 3], "{fault:?}");
+        fixture.at(held);
+        let (stopped, passes) = daemon(&fixture, &due).await;
+        assert_eq!(passes, [pruned(0, 0)], "{fault:?}");
+        assert_eq!(stopped.due[&Job::PruneEvents], held + DAY, "{fault:?}");
+        assert_eq!(due.stored(Job::PruneEvents), held + DAY, "{fault:?}");
+        assert_eq!(left(&fixture).await, [0, 3, 3], "{fault:?}");
+        let view = fixture.pruner.0.read(owner("p")).await.unwrap();
+        let after_retry = view.get(EntityKind::Run, "succeeded").await.unwrap();
+        assert_eq!(after_retry, after_prune, "{fault:?}");
+        drop(view);
+
+        let fixture = fixture.reopen().await;
+        fixture.at(LATER);
+        let (_, passes) = daemon(&fixture, &due).await;
+        assert_eq!(passes, [pruned(1, 3)], "{fault:?}");
+        assert_eq!(due.stored(Job::PruneEvents), LATER + DAY, "{fault:?}");
+        assert_eq!(left(&fixture).await, [0, 0, 3], "{fault:?}");
+        let view = fixture.pruner.0.read(owner("p")).await.unwrap();
+        for id in ["succeeded", "failed"] {
+            let result = view.read_run_result(id).await.unwrap().unwrap();
+            assert_eq!(result.summary, format!("result of {id}"), "{fault:?}");
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod owner_preview {
     use super::*;
     use orch_engine::container::{
         PrunePreview, PrunePreviewError, PruneSession, preview_event_prune,
     };
-    use tokio_util::sync::CancellationToken;
 
     async fn preview(
         fixture: &Fixture,
