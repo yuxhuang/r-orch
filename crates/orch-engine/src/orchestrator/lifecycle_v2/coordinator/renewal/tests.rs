@@ -503,9 +503,8 @@ enum At {
 
 #[derive(Debug)]
 struct TwoMembers {
-    /// The gate's result, if it finished while the writer was held again.
-    early: Option<Result<(), RenewalBlocked>>,
-    later: Option<Result<(), RenewalBlocked>>,
+    completed_while_held: bool,
+    result: Result<(), RenewalBlocked>,
     /// Deadlines while the writer is held again.
     first: i64,
     second: i64,
@@ -525,8 +524,8 @@ async fn raise(rig: &Rig, stop: Stop, shutdown: std::pin::Pin<&mut impl Future>)
 }
 
 /// Two supervised members and one gate. A second barrier queued behind the first
-/// renewal in its lane takes the writer as soon as that renewal settles, so a
-/// gate still pending then has handed over another.
+/// renewal in its lane takes the writer after that transaction settles. The
+/// first renewal's receipt may still be in transit when the barrier enters.
 async fn renew_two_members(stop: Stop, at: At) -> TwoMembers {
     retry_barrier_scene(async || renew_two_members_once(stop, at).await).await
 }
@@ -585,9 +584,10 @@ async fn observe_two_members(rig: &Rig, stop: Stop, at: At) -> Option<TwoMembers
         .await
         .expect("writer barrier joined")
         .expect("writer barrier commits");
-    let later = match early {
-        Some(_) => None,
-        None => Some(gate.await),
+    let completed_while_held = early.is_some();
+    let result = match early {
+        Some(result) => result,
+        None => gate.await,
     };
     let second_after = match stop {
         Stop::None | Stop::ClosedFlag => Some(rig.lease("tsk_second").await.expires_at),
@@ -599,8 +599,8 @@ async fn observe_two_members(rig: &Rig, stop: Stop, at: At) -> Option<TwoMembers
         tokio::time::pause();
     }
     Some(TwoMembers {
-        early,
-        later,
+        completed_while_held,
+        result,
         first,
         second,
         second_after,
@@ -614,8 +614,8 @@ const RENEWED: i64 = WAKE + LEASE_MS;
 #[tokio::test]
 async fn with_no_stop_the_second_renewal_follows_the_first() {
     let seen = renew_two_members(Stop::None, At::Committed).await;
-    assert!(seen.early.is_none(), "{seen:?}");
-    assert!(matches!(seen.later, Some(Ok(()))), "{seen:?}");
+    assert!(!seen.completed_while_held, "{seen:?}");
+    assert!(seen.result.is_ok(), "{seen:?}");
     assert_eq!((seen.first, seen.second), (RENEWED, UNRENEWED));
     assert_eq!(seen.second_after, Some(RENEWED));
 }
@@ -624,7 +624,7 @@ async fn with_no_stop_the_second_renewal_follows_the_first() {
 async fn a_shutdown_after_the_first_commit_hands_over_no_second() {
     let seen = renew_two_members(Stop::Shutdown, At::Committed).await;
     assert!(
-        matches!(seen.early, Some(Err(RenewalBlocked::Unavailable))),
+        matches!(seen.result, Err(RenewalBlocked::Unavailable)),
         "{seen:?}"
     );
     assert_eq!((seen.first, seen.second), (RENEWED, UNRENEWED));
@@ -636,10 +636,10 @@ async fn a_shutdown_after_the_first_commit_hands_over_no_second() {
 async fn a_shutdown_while_the_first_renewal_is_queued_renews_nothing() {
     let seen = renew_two_members(Stop::Shutdown, At::Queued).await;
     assert!(
-        matches!(&seen.early, Some(Err(RenewalBlocked::Member {
+        matches!(&seen.result, Err(RenewalBlocked::Member {
             task,
             cause: RenewError::Store(StoreError::StaleEpoch),
-        })) if task == "tsk_first"),
+        }) if task == "tsk_first"),
         "{seen:?}"
     );
     assert_eq!((seen.first, seen.second), (UNRENEWED, UNRENEWED));
@@ -649,7 +649,7 @@ async fn a_shutdown_while_the_first_renewal_is_queued_renews_nothing() {
 async fn a_closed_runtime_settles_the_queued_renewal_and_hands_over_no_more() {
     let seen = renew_two_members(Stop::ClosedFlag, At::Queued).await;
     assert!(
-        matches!(seen.early, Some(Err(RenewalBlocked::Unavailable))),
+        matches!(seen.result, Err(RenewalBlocked::Unavailable)),
         "{seen:?}"
     );
     assert_eq!((seen.first, seen.second), (RENEWED, UNRENEWED));
@@ -660,7 +660,7 @@ async fn a_closed_runtime_settles_the_queued_renewal_and_hands_over_no_more() {
 async fn a_cancelled_member_token_is_not_handed_to_the_writer() {
     let seen = renew_two_members(Stop::SecondToken, At::Committed).await;
     assert!(
-        matches!(seen.early, Some(Err(RenewalBlocked::CustodyChanged))),
+        matches!(seen.result, Err(RenewalBlocked::CustodyChanged)),
         "{seen:?}"
     );
     assert_eq!((seen.first, seen.second), (RENEWED, UNRENEWED));
