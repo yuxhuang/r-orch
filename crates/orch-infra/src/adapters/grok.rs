@@ -22,7 +22,9 @@ use orch_core::process::{DEFAULT_KILL_GRACE, ProcessManager, SpawnOptions, Stdio
 use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 
-use super::util::{error_event, probe_version, stringify, system_clock, version_probe_failure};
+use super::util::{
+    error_event, probe_version, reported_failure, stringify, system_clock, version_probe_failure,
+};
 use crate::process::line_reader::read_lines;
 use crate::process::spawn::{ChildIo, StderrPolicy, spawn_child};
 
@@ -192,6 +194,7 @@ fn grok_events(
 
     Box::pin(async_stream::try_stream! {
         let mut got_done_event = false;
+        let mut terminal_report = None;
         let mut state = TextState::default();
 
         if let Some(stdout) = stdout {
@@ -225,6 +228,10 @@ fn grok_events(
                                 yield flushed;
                             }
                             got_done_event = true;
+                            terminal_report = None;
+                        } else if event.kind == AgentEventKind::Error {
+                            terminal_report =
+                                Some(reported_failure(&event, "Grok reported an error".into()));
                         }
                         yield event;
                     }
@@ -256,14 +263,17 @@ fn grok_events(
                     Some(code),
                 ))?;
             }
-            // A clean exit with no `end` record still owes the orchestrator a
-            // terminal event.
+            // Preserve the final text at clean EOF. Only a provider `end`
+            // can clear a reported failure.
             if code == 0 && !got_done_event && !cancel.is_cancelled() {
                 yield AgentEvent::new(
                     AgentEventKind::Done,
                     clock.now_iso(),
                     serde_json::json!({ "result": state.final_text }),
                 );
+            }
+            if code == 0 && !cancel.is_cancelled() && let Some(failure) = terminal_report {
+                Err(failure)?;
             }
         }
     })

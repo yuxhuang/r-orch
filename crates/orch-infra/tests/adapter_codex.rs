@@ -388,7 +388,7 @@ async fn nested_provider_errors_keep_usage_corrections_and_restart_legacy_tokens
         .map(|record| record.to_string()),
     ))
     .await;
-    collected.expect_ok();
+    assert_eq!(collected.error_message(), message);
     assert_eq!(
         collected.kinds(),
         [
@@ -524,7 +524,7 @@ async fn a_model_metadata_warning_restarts_failure_dedup_and_preserves_usage() {
             records[..prefix].iter().map(|record| record.to_string()),
         ))
         .await;
-        collected.expect_ok();
+        assert_eq!(collected.error_message(), "Synthetic provider failure");
 
         let mut emitted_usage = RunUsage::default();
         for event in &collected.events {

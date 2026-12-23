@@ -17,5 +17,9 @@
       }
     }
   ],
-  "error": null
+  "error": {
+    "message": "Claude reported an error",
+    "kind": "auth_failed",
+    "exitCode": 0
+  }
 }

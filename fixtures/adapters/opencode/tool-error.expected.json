@@ -18,5 +18,9 @@
       "errorKind": "unknown"
     }
   ],
-  "error": null
+  "error": {
+    "message": "OpenCode reported a failed step",
+    "kind": "unknown",
+    "exitCode": 0
+  }
 }

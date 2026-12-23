@@ -664,12 +664,14 @@ fn the_shared_stream_json_parser_still_reports_a_failed_result_as_done() {
 }
 
 #[tokio::test]
-async fn an_ordinary_error_event_with_a_clean_exit_remains_telemetry() {
+async fn a_provider_error_at_exit_zero_fails_and_keeps_its_event() {
     let collected = run(Script::lines([
         r#"{"type":"error","error":"temporary diagnostic"}"#,
     ]))
     .await;
-    assert_eq!(collected.expect_ok().kinds(), [AgentEventKind::Error]);
+    assert_eq!(collected.error_message(), "Claude reported an error");
+    assert_eq!(collected.kinds(), [AgentEventKind::Error]);
+    assert_eq!(collected.first().data, json!("temporary diagnostic"));
 }
 
 #[tokio::test]

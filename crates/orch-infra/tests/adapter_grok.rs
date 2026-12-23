@@ -123,7 +123,7 @@ async fn aggregates_text_deltas_and_emits_done_on_end() {
 }
 
 #[tokio::test]
-async fn tool_and_error_events_pass_through() {
+async fn tool_and_error_events_pass_through_before_the_failure() {
     let collected = run(Script::lines([
         json!({ "type": "tool_call", "name": "edit" }).to_string(),
         json!({ "type": "tool_use", "name": "write" }).to_string(),
@@ -143,6 +143,7 @@ async fn tool_and_error_events_pass_through() {
             AgentEventKind::Done,
         ]
     );
+    assert_eq!(collected.error_message(), "Grok reported an error");
     assert_eq!(
         collected.events[3].error_kind,
         Some(AdapterErrorKind::Unknown)

@@ -50,6 +50,7 @@ pub(super) struct Landed {
     pub(super) totals: orch_core::store::finish::ProjectTotals,
     pub(super) second_run: bool,
     pub(super) leases: usize,
+    retried: bool,
 }
 
 /// One run's durable record at three points.
@@ -153,6 +154,7 @@ async fn read(storage: &dyn Storage) -> Check<Landed> {
         )?
         .is_some(),
         leases: stored("read leases", view.read_leases().await)?.len(),
+        retried: stored("read retry", view.read_retry(TASK).await)?.is_some(),
     })
 }
 
@@ -194,7 +196,17 @@ async fn reopened(kind: &str, f: Fixture) -> Check<Landed> {
 
 /// One dispatched run of `adapter`, whose synthetic child `command` runs the
 /// shell `body`.
-pub(super) async fn run_once(kind: &str, adapter: &'static str, command: &str, body: &str) -> Seen {
+pub(super) async fn run_once(kind: &str, adapter: &str, command: &str, body: &str) -> Seen {
+    run_with_attempts(kind, adapter, command, body, 1).await
+}
+
+async fn run_with_attempts(
+    kind: &str,
+    adapter: &str,
+    command: &str,
+    body: &str,
+    max_attempts: u32,
+) -> Seen {
     let root = tempfile::tempdir().unwrap();
     orch_core::test_support::assert_hermetic(root.path());
     std::fs::create_dir(root.path().join(".orchestry")).unwrap();
@@ -206,18 +218,19 @@ pub(super) async fn run_once(kind: &str, adapter: &'static str, command: &str, b
     let env: indexmap::IndexMap<String, String> = [("PATH".to_owned(), sealed_path(&bin))].into();
     let ports = crate::container::diagnostic_fixture::native_runtime_ports(root.path()).await;
     let f = Fixture::new(kind).await;
+    let adapter = adapter.to_owned();
     let seed = f.storage.transaction(caller(), Lane::Entities, move |u| {
         let mut task = orch_core::test_support::make_task();
         task.id = TASK.into();
         task.status = TaskStatus::Todo;
         task.assignee = None;
         task.attempts = 0;
-        task.max_attempts = 1;
+        task.max_attempts = max_attempts;
         task.workspace_mode = Some(orch_domain::WorkspaceMode::Shared);
         u.create(Entity::Task(Box::new(task)))?;
         let mut agent = orch_core::test_support::make_agent();
         agent.id = AGENT.into();
-        agent.adapter = adapter.into();
+        agent.adapter = adapter;
         agent.status = orch_domain::AgentStatus::Idle;
         agent.current_task = None;
         agent.config.model = Some(REQUESTED.into());
@@ -582,5 +595,89 @@ async fn a_failure_with_no_pi_report_keeps_unknown_counters_and_the_requested_mo
             },
             "{kind}: the original Pi child must exit with code 1"
         );
+    }
+}
+
+#[tokio::test]
+async fn reported_terminal_outcomes_file() {
+    assert_reported_terminal_outcomes("file").await;
+}
+
+#[tokio::test]
+async fn reported_terminal_outcomes_sqlite() {
+    assert_reported_terminal_outcomes("sqlite").await;
+}
+
+async fn assert_reported_terminal_outcomes(backend: &str) {
+    #[derive(serde::Deserialize)]
+    struct Case {
+        name: String,
+        adapter: String,
+        reports: Vec<serde_json::Value>,
+        diagnostic: serde_json::Value,
+        kind: String,
+        failed: bool,
+        #[serde(default)]
+        exit_code: i32,
+        model: Option<String>,
+        input: Option<i64>,
+    }
+
+    for line in include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/adapters/terminal-outcomes.jsonl"
+    ))
+    .lines()
+    {
+        let case: Case = serde_json::from_str(line).unwrap();
+        let mut script = String::from("/bin/cat <<'REPORTS'\n");
+        for report in &case.reports {
+            script.push_str(&report.to_string());
+            script.push('\n');
+        }
+        script.push_str("REPORTS\n");
+        let command = if case.adapter == "cursor" {
+            "cursor-agent"
+        } else {
+            &case.adapter
+        };
+        let body = format!(
+            "{script}printf '%s\\n' 'synthetic interrupted stream' >&2\nexit {}",
+            case.exit_code
+        );
+        let Seen {
+            settled,
+            replayed,
+            exit,
+            ..
+        } = run_with_attempts(backend, &case.adapter, command, &body, 2).await;
+        let label = format!("{backend}: {}", case.name);
+        let status = if case.failed {
+            RunStatus::Failed
+        } else {
+            RunStatus::Succeeded
+        };
+        assert_eq!(exit.code, Some(case.exit_code), "{label}");
+        assert_eq!(settled.status, status, "{label}");
+        assert_eq!(settled.retried, case.failed, "{label}");
+        assert_eq!(settled.leases, 0, "{label}");
+        assert_eq!(settled, replayed, "{label}");
+        let diagnostic = settled
+            .events
+            .iter()
+            .map(|entry| &entry.event)
+            .find(|event| event.event_type.as_str() == case.kind);
+        assert_eq!(
+            diagnostic.map(|event| &event.data),
+            Some(&case.diagnostic),
+            "{label}"
+        );
+        let usage = settled.usage.unwrap();
+        assert_eq!(
+            usage.model.as_deref(),
+            case.model.as_deref().or(Some(REQUESTED)),
+            "{label}"
+        );
+        assert_eq!(usage.tokens_input, case.input, "{label}");
     }
 }
