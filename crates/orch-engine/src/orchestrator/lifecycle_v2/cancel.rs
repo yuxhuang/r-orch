@@ -1,14 +1,19 @@
-//! Inactive R37 settlement for tasks without a run lease.
+//! Inactive R37 cancellation of a task, with or without a run lease. It signals
+//! nothing: a recorded process is stopped by the `process.stop` intent that the
+//! same transaction writes, which R28 replays after the commit.
 use std::sync::Arc;
 
 use orch_core::{
     clock::{Clock, iso_from_epoch_ms},
     store::{
-        Caller, Entity, EntityKind, Lane, Revision, StorageExt, StoreError,
+        Caller, Entity, EntityKind, Lane, Record, Revision, Storage, StorageExt, StoreError,
+        UnitOfWork,
+        intents::IntentPayload,
+        leases::Lease,
         request_keys::{KeyCheck, RequestScope},
     },
 };
-use orch_domain::{TaskStatus, can_transition};
+use orch_domain::{AgentStatus, RunStatus, TaskStatus, can_transition};
 
 use super::super::claim_v2;
 use crate::container::{held_launch::request_hash, restart_authority::Authority};
@@ -58,6 +63,10 @@ impl Transaction {
     pub(super) async fn apply(&self, request: Request) -> Result<Outcome, StoreError> {
         self.authority.sample()?;
         let storage = self.authority.storage(&self.caller)?;
+        self.commit(storage.as_ref(), request).await
+    }
+
+    async fn commit(&self, storage: &dyn Storage, request: Request) -> Result<Outcome, StoreError> {
         let scope = RequestScope::of(&self.caller, &request.key)?;
         let body = serde_json::to_vec(&(&request.task, request.revision))
             .map_err(|_| StoreError::Unrepresentable)?;
@@ -82,12 +91,19 @@ impl Transaction {
                 let Entity::Task(mut task) = row.entity else {
                     return Err(StoreError::Unrepresentable);
                 };
-                // Even an expired lease still belongs to its run. Its finish,
-                // recovery and stop authority must be settled by the run owner.
-                if task.status == TaskStatus::InProgress || unit.get_lease(&request.task)?.is_some()
-                {
-                    return Ok(Outcome::ActiveExecution);
-                }
+                // Expiry does not end a lease, so an expired one still names
+                // the run to end. A running task without a lease, a lease
+                // without a running task, and rows that disagree are custody
+                // that recovery or the run's supervisor settles.
+                let running = task.status == TaskStatus::InProgress;
+                let execution = match unit.get_lease(&request.task)? {
+                    Some(lease) if running => match Execution::of(unit, lease)? {
+                        Some(execution) => Some(execution),
+                        None => return Ok(Outcome::ActiveExecution),
+                    },
+                    None if !running => None,
+                    _ => return Ok(Outcome::ActiveExecution),
+                };
                 if !can_transition(task.status, TaskStatus::Cancelled) {
                     return Ok(Outcome::NotCancellable);
                 }
@@ -96,6 +112,9 @@ impl Transaction {
                 task.updated_at = iso_from_epoch_ms(now);
                 unit.update(Entity::Task(task), row.revision)?;
                 unit.delete_retry(&request.task)?;
+                if let Some(execution) = execution {
+                    execution.end(unit, now)?;
+                }
                 unit.store_request_key(&scope, OP, &hash, "cancelled", now)?;
                 Ok(Outcome::Cancelled)
             })
@@ -103,5 +122,63 @@ impl Transaction {
     }
 }
 
+/// The one execution a task's lease stands for, as its run and its agent agree.
+struct Execution {
+    lease: Lease,
+    run: Record,
+    agent: Record,
+}
+
+impl Execution {
+    fn of(unit: &dyn UnitOfWork, lease: Lease) -> Result<Option<Self>, StoreError> {
+        let (Some(run), Some(agent)) = (
+            unit.get(EntityKind::Run, &lease.run)?,
+            unit.get(EntityKind::Agent, &lease.agent)?,
+        ) else {
+            return Ok(None);
+        };
+        let (Entity::Run(stored), Entity::Agent(bound)) = (&run.entity, &agent.entity) else {
+            return Err(StoreError::Unrepresentable);
+        };
+        // A running process without a recorded PID could never be stopped.
+        let live = match stored.status {
+            RunStatus::Preparing => true,
+            RunStatus::Running => stored.pid.is_some(),
+            _ => false,
+        };
+        let agreed = stored.task_id == lease.task
+            && stored.agent_id == lease.agent
+            && bound.current_task.as_deref() == Some(lease.task.as_str());
+        Ok((live && agreed).then_some(Self { lease, run, agent }))
+    }
+
+    /// End the run, free the agent and release the lease. No workspace removal
+    /// is asked for: the directory stays.
+    fn end(self, unit: &mut dyn UnitOfWork, now: i64) -> Result<(), StoreError> {
+        let (Entity::Run(mut run), Entity::Agent(mut agent)) = (self.run.entity, self.agent.entity)
+        else {
+            return Err(StoreError::Unrepresentable);
+        };
+        run.status = RunStatus::Cancelled;
+        run.finished_at = Some(iso_from_epoch_ms(now));
+        // A start that recorded no PID aborts its own held child once the
+        // lease is gone, and replay could never complete a stop for it.
+        let recorded = run.pid.is_some();
+        let id = run.id.clone();
+        unit.update(Entity::Run(run), self.run.revision)?;
+        agent.status = AgentStatus::Idle;
+        agent.current_task = None;
+        unit.update(Entity::Agent(agent), self.agent.revision)?;
+        if recorded {
+            // The port takes the intent only while the lease still names it.
+            unit.add_intent(&IntentPayload::ProcessStop { run: id }, now)?;
+        }
+        unit.release_lease(&self.lease.task, &self.lease.lineage, self.lease.epoch)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod assembled;
 #[cfg(test)]
 mod tests;
