@@ -1,8 +1,6 @@
 //! A fixture built on the SQLite adapter waits out a busy writer or a full reader pool, so a
 //! loaded host does not fail it as `overloaded`. A fixture that proves the production limits
 //! asks for them. A release build has no longer wait to give.
-#![cfg(debug_assertions)]
-
 use orch_core::store::{Caller, Lane, Principal, ReadSnapshot, Storage, StorageExt};
 use orch_infra::{
     data_dir::{DataDir, Holder, LockKind},
@@ -76,20 +74,38 @@ async fn take_every_reader(storage: &SqliteStorage) -> Vec<Box<dyn ReadSnapshot>
 }
 
 #[tokio::test]
-async fn a_fixture_waits_out_a_busy_writer_and_busy_readers() {
+async fn default_admission_matches_the_compiled_fixture_option() {
     let root = tempfile::tempdir().unwrap();
     let storage = open(&root, StorageOptions::default());
+    let has_fixture_admission = StorageOptions::HAS_FIXTURE_ADMISSION;
     for lane in [Lane::Claims, Lane::Entities] {
-        behind_a_busy_writer(&storage, lane)
-            .await
-            .unwrap_or_else(|error| panic!("{lane:?}: {error}"));
+        let result = behind_a_busy_writer(&storage, lane).await;
+        if has_fixture_admission {
+            result.unwrap_or_else(|error| panic!("{lane:?}: {error}"));
+        } else {
+            assert_eq!(result.unwrap_err().to_string(), "overloaded", "{lane:?}");
+        }
     }
     let held = take_every_reader(&storage).await;
     let mut answer = std::pin::pin!(storage.read(caller()));
     assert!(futures::poll!(answer.as_mut()).is_pending());
-    tokio::time::sleep(BUSY).await;
-    drop(held);
-    drop(answer.await.unwrap());
+    if has_fixture_admission {
+        tokio::time::sleep(BUSY).await;
+        drop(held);
+        drop(
+            tokio::time::timeout(WATCHDOG, answer)
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+    } else {
+        let refused = tokio::time::timeout(WATCHDOG, answer).await;
+        assert_eq!(
+            refused.unwrap().map(drop).unwrap_err().to_string(),
+            "overloaded"
+        );
+        drop(held);
+    }
     storage.close().await.unwrap();
 }
 

@@ -283,6 +283,10 @@ pub struct StorageOptions {
 }
 #[cfg(any(test, feature = "test-support"))]
 impl StorageOptions {
+    /// Whether this adapter was compiled with the fixture admission option.
+    pub const HAS_FIXTURE_ADMISSION: bool =
+        cfg!(all(fixture_admission, debug_assertions, not(test)));
+
     /// Keep the production admission limits.
     #[cfg_attr(
         any(test, not(all(fixture_admission, debug_assertions))),
