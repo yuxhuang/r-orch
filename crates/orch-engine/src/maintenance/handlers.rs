@@ -21,7 +21,8 @@ const INTENTS_PERIOD_MS: NonZeroU64 =
     NonZeroU64::new(30 * 1_000).expect("thirty seconds is not zero");
 
 /// The checked lease-expiry pass. It owns its due time and commits it with the
-/// pass, by the writer's clock. Nothing implements this yet.
+/// pass, by the writer's clock. The coordinator's inactive expiry binding
+/// implements it, and the daemon does not build that binding.
 #[async_trait]
 pub trait LeaseExpiry: Send + Sync {
     /// Run the pass if it is due, and return the due time that is now

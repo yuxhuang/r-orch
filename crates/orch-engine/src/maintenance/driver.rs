@@ -1,6 +1,7 @@
 //! The loop that drives the maintenance jobs from one timer (R43) and ends at
-//! a stop (R139). Inactive: nothing in the daemon calls it, and no job and no
-//! store of due times is wired to it.
+//! a stop (R139). Inactive: nothing in the daemon calls it. `handlers` gives it
+//! the jobs that are built, the daemon builds no handlers, and no store of due
+//! times is implemented.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
