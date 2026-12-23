@@ -570,7 +570,7 @@ fn port_sort(sort: Sort) -> store::Sort {
 /// first page, which the cursor carries to the later ones.
 fn is_timed(req: &Request) -> bool {
     match req {
-        Request::ContextList(_) => true,
+        Request::ContextList(_) | Request::MessageInbox(_) => true,
         Request::RunList(a) => a.since_ms.is_some(),
         _ => false,
     }
@@ -602,6 +602,10 @@ fn filter_for(req: &Request, as_of: i64) -> Result<Filter, ErrorBody> {
         Request::MessageList(a) => Filter::Messages {
             recipient: None,
             participant: a.agent_id.as_ref().map(|a| a.as_str().to_owned()),
+        },
+        Request::MessageInbox(a) => Filter::PendingMessages {
+            recipient: a.agent_id.as_str().to_owned(),
+            now: iso_from_epoch_ms(as_of),
         },
         _ => return Err(refuse("this operation is not a paged list")),
     })
@@ -734,16 +738,27 @@ pub async fn dispatch_list<S: Storage + ?Sized>(
     list_page(storage, authority.caller.clone(), request).await
 }
 
-/// The inactive terminal reply for `run.list` and `message.list`. The caller
-/// supplies the trusted authority and the daemon's observed commit ordinal.
+/// The inactive terminal reply for a supported entity list. The caller supplies
+/// the trusted authority and the daemon's observed commit ordinal.
 pub async fn dispatch_list_reply<S: Storage + ?Sized>(
     storage: &S,
     authority: &Authority<'_>,
     request: &RequestFrame3,
     commit_seq: u64,
 ) -> Result<OkFrame3, ErrorBody> {
-    if !matches!(request.req, Request::RunList(_) | Request::MessageList(_)) {
-        return Err(refuse("this operation has no run or message list reply"));
+    if !matches!(
+        request.req,
+        Request::TaskList(_)
+            | Request::GoalTasks(_)
+            | Request::GoalList(_)
+            | Request::AgentList(_)
+            | Request::TeamList(_)
+            | Request::ContextList(_)
+            | Request::RunList(_)
+            | Request::MessageList(_)
+            | Request::MessageInbox(_)
+    ) {
+        return Err(refuse("this operation has no entity list reply"));
     }
     let page = dispatch_list(storage, authority, request).await?;
     let body = serde_json::value::to_raw_value(&page).map_err(|_| {
@@ -777,6 +792,9 @@ pub async fn dispatch_get<S: Storage + ?Sized>(
 }
 
 #[cfg(test)]
+mod list_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use orch_core::storage::ContextEntry;
@@ -792,9 +810,9 @@ mod tests {
     use super::super::OpContext;
 
     // 2026-01-10T00:00:00.000Z
-    const NOW: i64 = 1_768_003_200_000;
+    pub(super) const NOW: i64 = 1_768_003_200_000;
 
-    fn owner() -> Caller {
+    pub(super) fn owner() -> Caller {
         Caller {
             principal: Principal::Owner {
                 identity: "owner".into(),
@@ -803,7 +821,7 @@ mod tests {
         }
     }
 
-    async fn sqlite(rows: Vec<Entity>) -> (SqliteStorage, tempfile::TempDir) {
+    pub(super) async fn sqlite(rows: Vec<Entity>) -> (SqliteStorage, tempfile::TempDir) {
         let root = tempfile::tempdir().unwrap();
         let data = DataDir::acquire(
             &root.path().join("data"),
@@ -828,7 +846,7 @@ mod tests {
         (storage, root)
     }
 
-    fn at(offset_ms: i64) -> String {
+    pub(super) fn at(offset_ms: i64) -> String {
         iso_from_epoch_ms(NOW + offset_ms)
     }
 
@@ -851,7 +869,7 @@ mod tests {
         }))
     }
 
-    fn context(key: &str, expires_at: Option<String>) -> Entity {
+    pub(super) fn context(key: &str, expires_at: Option<String>) -> Entity {
         Entity::Context(ContextEntry {
             key: key.into(),
             value: key.into(),
@@ -880,7 +898,7 @@ mod tests {
     }
 
     /// A list by the sort `id`, one row a page, with the count.
-    fn request(op: &str, args: &str, cursor: Option<&Cursor>) -> RequestFrame3 {
+    pub(super) fn request(op: &str, args: &str, cursor: Option<&Cursor>) -> RequestFrame3 {
         let cursor = cursor.map_or_else(String::new, |c| format!(r#","cursor":"{}""#, c.as_str()));
         RequestFrame3::parse(&format!(
             r#"{{"id":1,"req":{{"op":"{op}","args":{{{args}"limit":1,"sort":"id","with_count":true{cursor}}}}}}}"#
@@ -1024,7 +1042,7 @@ mod tests {
         }
     }
 
-    fn cli() -> OpContext {
+    pub(super) fn cli() -> OpContext {
         OpContext::new(Session {
             caller: SessionCaller {
                 kind: CallerKind::Cli,
@@ -1035,7 +1053,7 @@ mod tests {
         })
     }
 
-    fn list_authority<'a>(caller: &'a Caller, cli: &'a OpContext) -> Authority<'a> {
+    pub(super) fn list_authority<'a>(caller: &'a Caller, cli: &'a OpContext) -> Authority<'a> {
         Authority {
             project: "p",
             caller,
@@ -1044,7 +1062,7 @@ mod tests {
         }
     }
 
-    fn reply_body(reply: OkFrame3, request_id: u64, commit_seq: u64) -> Value {
+    pub(super) fn reply_body(reply: OkFrame3, request_id: u64, commit_seq: u64) -> Value {
         let wire = serde_json::to_value(reply).unwrap();
         assert_eq!(wire["id"], request_id);
         assert_eq!(wire["commit_seq"], commit_seq);
@@ -1187,8 +1205,18 @@ mod tests {
             project: "other".into(),
             ..owner()
         };
-        for op in ["run.list", "message.list"] {
-            let read = request(op, "", None);
+        for (op, args) in [
+            ("task.list", ""),
+            ("goal.tasks", r#""id":"goal_1","#),
+            ("goal.list", ""),
+            ("agent.list", ""),
+            ("team.list", ""),
+            ("context.list", ""),
+            ("run.list", ""),
+            ("message.list", ""),
+            ("message.inbox", r#""agent_id":"agt_1","#),
+        ] {
+            let read = request(op, args, None);
             for denied in [&worker, &foreign] {
                 let error = dispatch_list_reply(&Unread, &list_authority(denied, &cli), &read, 0)
                     .await
@@ -1199,29 +1227,39 @@ mod tests {
                 );
             }
         }
-        for outside in [
-            request("task.list", "", None),
-            request("context.list", "", None),
-            request("message.inbox", r#""agent_id":"agt_1","#, None),
+        let outside =
+            RequestFrame3::parse(r#"{"id":1,"req":{"op":"task.get","args":{"id":"tsk_1"}}}"#)
+                .unwrap();
+        let error = dispatch_list_reply(&Unread, &authority, &outside, 0)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (error.code, error.execution),
+            (ErrorCode::InvalidArguments, Execution::NotExecuted)
+        );
+        assert!(!is_invalid_cursor(&error));
+
+        let malformed = Cursor::new("file-1").unwrap();
+        for (op, args) in [
+            ("context.list", ""),
+            ("run.list", r#""since_ms":1,"#),
+            ("message.inbox", r#""agent_id":"agt_1","#),
         ] {
-            let error = dispatch_list_reply(&Unread, &authority, &outside, 0)
+            let timed = request(op, args, Some(&malformed));
+            let error = dispatch_list_reply(&Unread, &list_authority(&worker, &cli), &timed, 0)
                 .await
                 .unwrap_err();
             assert_eq!(
                 (error.code, error.execution),
-                (ErrorCode::InvalidArguments, Execution::NotExecuted)
+                (ErrorCode::NotPermitted, Execution::NotExecuted)
             );
-            assert!(!is_invalid_cursor(&error));
+            assert_eq!(
+                dispatch_list_reply(&Unread, &authority, &timed, 0)
+                    .await
+                    .unwrap_err(),
+                invalid_cursor_error()
+            );
         }
-
-        let malformed = Cursor::new("file-1").unwrap();
-        let timed = request("run.list", r#""since_ms":1,"#, Some(&malformed));
-        assert_eq!(
-            dispatch_list_reply(&Unread, &authority, &timed, 0)
-                .await
-                .unwrap_err(),
-            invalid_cursor_error()
-        );
     }
 
     /// A storage that must not be reached.
@@ -1257,7 +1295,11 @@ mod tests {
             "a000000000000271Afile-1",
         ] {
             let cursor = Cursor::new(text).unwrap();
-            for (op, args) in [("context.list", ""), ("run.list", r#""since_ms":1,"#)] {
+            for (op, args) in [
+                ("context.list", ""),
+                ("run.list", r#""since_ms":1,"#),
+                ("message.inbox", r#""agent_id":"agt_1","#),
+            ] {
                 let request = request(op, args, Some(&cursor));
                 assert_invalid(list_page_at(&Unread, owner(), &request, NOW).await, text);
             }

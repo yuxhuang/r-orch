@@ -11,6 +11,7 @@ mod authored;
 pub mod authorization;
 mod control;
 mod core;
+mod get_reply;
 mod lifetime;
 mod peripheral;
 pub mod protocol3;
