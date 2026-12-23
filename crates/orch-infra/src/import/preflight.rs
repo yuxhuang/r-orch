@@ -35,12 +35,14 @@ mod admission;
 pub(crate) use admission::{SQLITE_HEAP_BYTES, fresh_key_heap_refusal};
 mod check;
 mod inflight;
+mod legacy_change;
 mod names;
 mod probe;
 mod report;
 mod source;
 mod state_values;
 
+pub use legacy_change::{LegacyChangeError, changed_legacy_files};
 pub use probe::{ProcessProbe, SystemProbe};
 pub use report::{
     Capped, Confirmation, Counts, Finding, MEMORY_RULE, REPORT_LIMIT, Report,
