@@ -161,6 +161,7 @@ async fn p_f2_retained_run_resumes_after_deleted_300_byte_anchor() {
     let f = Filter::Runs {
         task: None,
         agent: Some("selected".into()),
+        finished_since: None,
     };
     let mut rows = Vec::new();
     for (id, started, agent) in [
@@ -365,10 +366,14 @@ fn families() -> Vec<Filter> {
         Filter::Runs {
             task: None,
             agent: None,
+            finished_since: None,
         },
-        Filter::Messages { recipient: None },
+        Filter::Messages {
+            recipient: None,
+            participant: None,
+        },
         Filter::Goals { status: None },
-        Filter::Context,
+        Filter::Context { live_at: None },
         Filter::Config,
         Filter::Templates,
     ]
@@ -459,17 +464,19 @@ async fn cursor_is_bound_to_project_filter_and_sort_for_all_eight_non_task_famil
                 Filter::Runs { .. } => Filter::Runs {
                     task: None,
                     agent: Some("other".into()),
+                    finished_since: None,
                 },
                 Filter::Messages { .. } => Filter::Messages {
                     recipient: Some("other".into()),
+                    participant: None,
                 },
                 Filter::Goals { .. } => Filter::Goals {
                     status: Some(GoalStatus::Active),
                 },
                 Filter::Agents => Filter::Teams,
-                Filter::Context => Filter::Config,
+                Filter::Context { .. } => Filter::Config,
                 Filter::Config => Filter::Templates,
-                Filter::Templates => Filter::Context,
+                Filter::Templates => Filter::Context { live_at: None },
                 _ => Filter::Agents,
             };
             for (project, filter, sort) in [
@@ -998,6 +1005,7 @@ fn capacity_cases() -> Vec<(Filter, Sort, usize)> {
     let task_runs = Filter::Runs {
         task: Some("t".into()),
         agent: None,
+        finished_since: None,
     };
     let pending = Filter::PendingMessages {
         recipient: "recipient".into(),
@@ -1008,7 +1016,7 @@ fn capacity_cases() -> Vec<(Filter, Sort, usize)> {
         (pending.clone(), Sort::Id, 230),
     ]);
     cases.extend([
-        (Filter::Context, Sort::Default, 230),
+        (Filter::Context { live_at: None }, Sort::Default, 230),
         (Filter::Config, Sort::Default, 230),
         (Filter::Templates, Sort::Default, 230),
         (Filter::Agents, Sort::Default, 222),
@@ -1019,6 +1027,7 @@ fn capacity_cases() -> Vec<(Filter, Sort, usize)> {
             Filter::Runs {
                 task: None,
                 agent: None,
+                finished_since: None,
             },
             Sort::Default,
             229,
@@ -1027,7 +1036,14 @@ fn capacity_cases() -> Vec<(Filter, Sort, usize)> {
         (task_runs, Sort::Attempt, 222),
         (Filter::Goals { status: None }, Sort::Default, 205),
         (Filter::Goals { status: None }, Sort::CreatedAt, 221),
-        (Filter::Messages { recipient: None }, Sort::Default, 221),
+        (
+            Filter::Messages {
+                recipient: None,
+                participant: None,
+            },
+            Sort::Default,
+            221,
+        ),
         (pending, Sort::Default, 221),
     ]);
     cases

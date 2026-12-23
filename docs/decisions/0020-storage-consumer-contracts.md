@@ -1053,3 +1053,34 @@ reference conformance reconciliation (#196) landed and #130 closed:
   crash, since those preserve the task, its retry row and the agent under either order. 1.0 is no source for the order: a
   local 1.0 run had no running entry while `preparing` (the pid-zero entry is the remote branch's) and was ended alone. Whether a remote run
   reaches the function is unverified, and no ownership of a remote run is assumed.
+
+## Amendment for T17 optional filters
+
+On 2026-12-23 (01:55:50 UTC), the owner approved E454 with “T17 - yes to both”.
+The AP1 approval covers three optional fields on existing storage filter variants for
+inactive protocol 3. The separate AP4 approval covers R51's write outcome rule.
+Protocol 2, activation, cursor limits, storage formats and any further port
+field, method or type fall outside the approval.
+
+The port adds `Runs.finished_since` as an optional pair of captured signed UTC
+milliseconds and the original unsigned interval in milliseconds. With the field
+present, apply the existing native UTC projection to finish times. Keep runs
+with absent or unprojectable finish times, or a projected finish at or above
+`as_of_ms.saturating_sub(min(since_ms, i64::MAX) as i64)`. Combine it with any
+task and agent filters. Use this projection only for the new v3 run predicate.
+
+`Messages.participant` matches the exact sender or recipient. Return a
+self-addressed message once and match a broadcast only by its sender. Reject a
+filter with both `recipient` and `participant` as `InvalidPage` before reading.
+
+`Context.live_at` is the captured time formatted as a UTC string. Apply
+Decision 1's inbox comparison to the stored expiry text. An absent expiry or
+one lexically greater than or equal to the captured string is live. Imported
+expiry text is compared verbatim. The inbox keeps its existing
+`PendingMessages` predicate.
+
+Apply the predicates in the snapshot before counting and cutting the page, on
+SQLite, the file reference and the in-memory fake. Preserve the encodings and
+behavior of all three filters when the new fields are omitted. See the [ADR
+0024 amendment](0024-non-task-cursors.md#amendment-for-t17-filter-and-time-binding)
+for continuation binding.

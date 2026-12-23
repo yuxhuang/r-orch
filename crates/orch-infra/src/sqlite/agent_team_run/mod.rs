@@ -1531,6 +1531,7 @@ mod tests {
                     Family::Run => Filter::Runs {
                         task: None,
                         agent: None,
+                        finished_since: None,
                     },
                 };
                 for id in ["good".to_owned(), id.clone()] {
@@ -1623,6 +1624,7 @@ mod tests {
                             Filter::Runs {
                                 task: None,
                                 agent: None,
+                                finished_since: None,
                             },
                         )
                     }
@@ -1725,10 +1727,12 @@ mod tests {
             Filter::Runs {
                 task: Some("other".into()),
                 agent: None,
+                finished_since: None,
             },
             Filter::Runs {
                 task: None,
                 agent: Some("other".into()),
+                finished_since: None,
             },
         ] {
             assert!(matches!(
@@ -1802,10 +1806,12 @@ mod tests {
             Filter::Runs {
                 task: None,
                 agent: None,
+                finished_since: None,
             },
             Filter::Runs {
                 task: Some("t".into()),
                 agent: None,
+                finished_since: None,
             },
         ] {
             assert!(matches!(
@@ -1879,6 +1885,7 @@ mod tests {
             let filter = Filter::Runs {
                 task: Some("t".into()),
                 agent: agent.clone(),
+                finished_since: None,
             };
             let expected = if agent.is_some() {
                 vec!["a", "b", "z"]
@@ -1894,6 +1901,7 @@ mod tests {
         let filter = Filter::Runs {
             task: Some("t".into()),
             agent: Some("a".into()),
+            finished_since: None,
         };
         let first = sql
             .select(selection(&filter, Sort::Default), None, 1)
@@ -1918,6 +1926,7 @@ mod tests {
         let filter = Filter::Runs {
             task: None,
             agent: Some("a".into()),
+            finished_since: None,
         };
         assert_eq!(
             page_ids(
@@ -1965,6 +1974,7 @@ mod tests {
         let all = Filter::Runs {
             task: None,
             agent: None,
+            finished_since: None,
         };
         assert_eq!(
             page_ids(
@@ -1992,6 +2002,7 @@ mod tests {
             let f = Filter::Runs {
                 task: Some(value.clone()),
                 agent: Some(value.clone()),
+                finished_since: None,
             };
             assert_eq!(
                 page_ids(&sql.select(selection(&f, Sort::Default), None, 100).unwrap()),
@@ -2289,6 +2300,7 @@ mod tests {
         let filter = Filter::Runs {
             task: None,
             agent: None,
+            finished_since: None,
         };
         assert_eq!(
             sql.select(selection(&filter, Sort::Default), None, 10)
@@ -3600,9 +3612,19 @@ impl NativeSelection<'_> {
                         .member
                         .is_none_or(|member| t.members.iter().any(|m| m.agent_id == member))
             }
-            (Entity::Run(r), Filter::Runs { task, agent }) => {
+            (
+                Entity::Run(r),
+                Filter::Runs {
+                    task,
+                    agent,
+                    finished_since,
+                },
+            ) => {
                 task.as_ref().is_none_or(|id| r.task_id == *id)
                     && agent.as_ref().is_none_or(|id| r.agent_id == *id)
+                    && finished_since.is_none_or(|since| {
+                        super::time_projection::finished_within(r.finished_at.as_deref(), since)
+                    })
             }
             _ => false,
         }

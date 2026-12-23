@@ -102,7 +102,7 @@ const FAMILIES: [Family; 4] = [
 ];
 fn filter(family: Family) -> Filter {
     match family {
-        Family::Context => Filter::Context,
+        Family::Context => Filter::Context { live_at: None },
         Family::Config => Filter::Config,
         Family::Template => Filter::Templates,
         Family::Goal => Filter::Goals { status: None },
@@ -238,7 +238,10 @@ fn ttl_and_expiry_are_independent_and_ttl_is_exact_through_u64_max() {
             "{ttl_ms:?}"
         );
     }
-    assert_eq!(list(&db, &Filter::Context, Sort::Default).len(), 8);
+    assert_eq!(
+        list(&db, &Filter::Context { live_at: None }, Sort::Default).len(),
+        8
+    );
 }
 
 #[test]
@@ -629,7 +632,7 @@ fn goal_default_order_puts_a_present_updated_at_before_an_absent_one() {
     let achieved = page.items[0].clone();
     for (f, sort) in [
         (&paused, Sort::Default),
-        (&Filter::Context, Sort::Default),
+        (&Filter::Context { live_at: None }, Sort::Default),
         (&all, Sort::UpdatedAt),
         (&Filter::Config, Sort::CreatedAt),
     ] {

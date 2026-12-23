@@ -4598,3 +4598,26 @@ remains; the withdrawn universal state ceiling remains withdrawn. No fixture or 
 promoted to a completed numeric resource/RSS envelope or linked successor test.
 
 At cutover, verify the installed commands, rollback instructions and final reader behavior before publishing the manual and organization-template guidance as shipped.
+
+## T17 AP1 optional filters
+
+Integrate the AP1 documentation patch before code in one inactive slice.
+Update all retained constructors to supply `None` and preserve absent filter
+serialization and cursor binding byte for byte. Implement the three
+predicates on SQLite, the file reference and the in-memory fake. Reuse the
+qualified shared time-prefix helper for timed wire cursors. Keep the existing
+native projection semantics and dependencies, schema, storage formats and
+protocol 2. The consumer slice adds
+`docs/changelog/unreleased/t17-optional-filters.changed.md`.
+
+Require these named Linux checks before accepting this slice. Run the
+membership and binding checks against all three stores.
+
+| Test | Required observations |
+|---|---|
+| `optional_filters_omitted_preserve_encoding_and_results` | Omitted fields preserve exact filter bytes, existing page results and untimed cursor compatibility. |
+| `finished_since_uses_native_projection_before_paging` | Before, at and after cutoff, absent finish, canonical, offset and unprojectable imported times. Combine task and agent with the run predicate. Use small pages and compare totals and order. |
+| `message_participant_matches_once_before_paging` | Sender, recipient, self, broadcast and unrelated rows. Refuse simultaneous recipient and participant before reads. Verify page positions and count. |
+| `context_live_at_uses_inbox_lexical_expiry_before_paging` | Missing expiry, before, equal and after, and odd imported expiry strings that distinguish lexical from parsed comparison. Resume with a moved clock and verify the original instant on every page. |
+| `optional_filter_cursor_rejects_changed_query` | Resume the original query, then change presence or any new field. Change original run interval or instant independently, including when the derived cutoff is equal. Cover supported cursor forms and preserve existing family, order and scope refusals. |
+| `timed_next_cursor_over_wire_limit_is_refused` | Exercise both 512-byte limits. With real inline ID ordering, cover a 221-byte identity that fits and a 222-byte identity that causes an oversize refusal. Verify the refusal terminates a full walk without restarting or emitting partial rows. |

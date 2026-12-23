@@ -6,6 +6,8 @@ use std::cmp::Reverse;
 use orch_core::store::{Entity, EntityKind, Filter, Record, Sort, StoreError};
 use orch_domain::{GoalStatus, MessageStatus, TaskStatus};
 
+use crate::sqlite::time_projection::finished_within;
+
 /// One comparable component of a sort key.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Part {
@@ -27,16 +29,38 @@ pub(super) fn matches(entity: &Entity, filter: &Filter) -> bool {
         (Entity::Goal(g), Filter::Goals { status }) => status.is_none_or(|s| s == g.status),
         (Entity::Agent(_), Filter::Agents)
         | (Entity::Team(_), Filter::Teams)
-        | (Entity::Context(_), Filter::Context)
         | (Entity::Config(_), Filter::Config)
         | (Entity::Template(_), Filter::Templates) => true,
-        (Entity::Run(r), Filter::Runs { task, agent }) => {
+        (
+            Entity::Run(r),
+            Filter::Runs {
+                task,
+                agent,
+                finished_since,
+            },
+        ) => {
             task.as_ref().is_none_or(|t| *t == r.task_id)
                 && agent.as_ref().is_none_or(|a| *a == r.agent_id)
+                && finished_since
+                    .is_none_or(|since| finished_within(r.finished_at.as_deref(), since))
         }
-        (Entity::Message(m), Filter::Messages { recipient }) => recipient
+        (
+            Entity::Message(m),
+            Filter::Messages {
+                recipient,
+                participant,
+            },
+        ) => {
+            recipient
+                .as_ref()
+                .is_none_or(|r| m.to_agent_id.as_ref() == Some(r))
+                && participant
+                    .as_ref()
+                    .is_none_or(|p| m.from_agent_id == *p || m.to_agent_id.as_ref() == Some(p))
+        }
+        (Entity::Context(c), Filter::Context { live_at }) => live_at
             .as_ref()
-            .is_none_or(|r| m.to_agent_id.as_ref() == Some(r)),
+            .is_none_or(|now| c.expires_at.as_ref().is_none_or(|deadline| deadline >= now)),
         (Entity::Message(m), Filter::PendingMessages { recipient, now }) => {
             m.to_agent_id.as_ref() == Some(recipient)
                 && m.status == MessageStatus::Pending
@@ -44,6 +68,20 @@ pub(super) fn matches(entity: &Entity, filter: &Filter) -> bool {
         }
         _ => false,
     }
+}
+
+/// Refusals that need no row.
+pub(super) fn check_filter(filter: &Filter) -> Result<(), StoreError> {
+    if let Filter::Messages {
+        recipient: Some(_),
+        participant: Some(_),
+    } = filter
+    {
+        return Err(StoreError::InvalidPage(
+            "recipient and participant cannot be combined".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Every list offers `Default` and `Id`; the rest is per family.

@@ -466,7 +466,13 @@ async fn default_orders_put_their_own_column_before_the_id_tie_breaker() {
     let snapshot = s.read(owner("p")).await.unwrap();
     for (filter, expected) in [
         (Filter::Teams, vec!["t-b-created-early", "t-a-created-late"]),
-        (Filter::Messages { recipient: None }, vec!["m-z", "m-a"]),
+        (
+            Filter::Messages {
+                recipient: None,
+                participant: None,
+            },
+            vec!["m-z", "m-a"],
+        ),
         (Filter::Agents, vec!["agent-z", "agent-a"]),
     ] {
         let page = snapshot

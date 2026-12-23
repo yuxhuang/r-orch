@@ -374,13 +374,20 @@ fn pending_messages_use_original_bytes_in_both_forms() {
     let past = format!("2026-{}", "9".repeat(65_541));
     assert!(!set(ids(&rig, pending("a", &past)).0).contains("long-expiry"));
     // Messages{recipient} is any status, the absent recipient is everyone.
-    let (all, total, _) = ids(&rig, Filter::Messages { recipient: None });
+    let (all, total, _) = ids(
+        &rig,
+        Filter::Messages {
+            recipient: None,
+            participant: None,
+        },
+    );
     assert_eq!((all.len() as u64, total), (14, 14));
     assert_eq!(
         ids(
             &rig,
             Filter::Messages {
-                recipient: Some("ab".into())
+                recipient: Some("ab".into()),
+                participant: None,
             }
         )
         .0,

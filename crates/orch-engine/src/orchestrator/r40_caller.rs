@@ -496,6 +496,7 @@ impl Owner {
                 &Filter::Runs {
                     task: None,
                     agent: None,
+                    finished_since: None,
                 },
                 &all,
             )
@@ -536,6 +537,7 @@ impl Owner {
                 &Filter::Runs {
                     task: Some(id.into()),
                     agent: None,
+                    finished_since: None,
                 },
                 &PageRequest::default(),
             )

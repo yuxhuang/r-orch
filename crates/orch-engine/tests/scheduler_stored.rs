@@ -1373,6 +1373,7 @@ async fn stored_rows(storage: &dyn Storage) -> Vec<Record> {
     let runs = Filter::Runs {
         task: None,
         agent: None,
+        finished_since: None,
     };
     let mut rows = Vec::new();
     for filter in [tasks, Filter::Agents, runs] {
@@ -3223,6 +3224,7 @@ mod tied_rotation_survives_a_refused_claim_and_reopens {
         let every_run = Filter::Runs {
             task: None,
             agent: None,
+            finished_since: None,
         };
         let page = ReadSnapshot::list(snapshot.as_ref(), &every_run, &PageRequest::default())
             .await

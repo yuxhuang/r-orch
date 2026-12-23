@@ -106,7 +106,7 @@ fn atr_key<'a>(f: &Filter, s: Sort, t: &'a Tuple) -> Result<atr::OrderKey<'a>> {
 fn cctg_key<'a>(f: &Filter, s: Sort, t: &'a Tuple) -> Result<cctg::OrderKey<'a>> {
     use cctg::OrderKey as K;
     Ok(match (f, s) {
-        (_, Sort::Id) | (Filter::Context | Filter::Config | Filter::Templates, _) => {
+        (_, Sort::Id) | (Filter::Context { .. } | Filter::Config | Filter::Templates, _) => {
             K::Id(string(t, 0)?)
         }
         (_, Sort::CreatedAt) => K::GoalCreated {
@@ -162,7 +162,7 @@ fn get(
         }
         _ => {
             let family = match f {
-                Filter::Context => cctg::Family::Context,
+                Filter::Context { .. } => cctg::Family::Context,
                 Filter::Config => cctg::Family::Config,
                 Filter::Templates => cctg::Family::Template,
                 _ => cctg::Family::Goal,
@@ -184,6 +184,15 @@ pub(super) fn page(
 ) -> Result<Page<Record>> {
     if !(1..=1000).contains(&p.limit) {
         return Err(StoreError::InvalidPage("limit must be between 1 and 1000".into()).into());
+    }
+    if let Filter::Messages {
+        recipient: Some(_),
+        participant: Some(_),
+    } = f
+    {
+        return Err(
+            StoreError::InvalidPage("recipient and participant cannot be combined".into()).into(),
+        );
     }
     if Layout::of(f, p.sort).is_none() {
         return Err(StoreError::InvalidPage("unsupported sort".into()).into());
