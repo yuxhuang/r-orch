@@ -1,0 +1,1 @@
+Add an inactive SQLite transaction that cancels a task holding a run lease: one write ends the run, frees the agent, releases the lease and records a stop for any recorded process, keeping the task workspace.

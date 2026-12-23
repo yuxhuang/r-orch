@@ -15,8 +15,11 @@ use serde_json::{Value, json};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
+use std::task::{Poll, ready};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, ReadHalf, WriteHalf};
+use tokio::task::JoinSet;
+use tokio::time::Instant;
 
 /// Upper bound for any single wait. Never a pacing delay.
 pub const DEADLINE: Duration = Duration::from_secs(20);
@@ -81,7 +84,11 @@ pub fn line(value: &Value) -> Vec<u8> {
 impl Raw {
     /// A fresh connection; nothing sent yet.
     pub async fn open(daemon: &DaemonHarness) -> Raw {
-        let stream = daemon.connect().await.expect("connect").into_stream();
+        Raw::over(daemon.connect().await.expect("connect").into_stream())
+    }
+
+    /// A client on any byte stream, for vectors that play the daemon's side.
+    pub fn over(stream: Box<dyn ClientStream>) -> Raw {
         let (read, writer) = tokio::io::split(stream);
         Raw {
             reader: BufReader::new(read),
@@ -164,6 +171,116 @@ pub fn err_code(frame: &Value) -> &str {
     frame["err"]["code"]
         .as_str()
         .unwrap_or_else(|| panic!("expected an error, got {frame}"))
+}
+
+/// How many sends of one request [`Raw::request_resent`] makes in all, the
+/// first included.
+pub const MAX_SENDS: u64 = 8;
+
+/// Whether the request answered by `reply`, after `sends` sends of it, is sent
+/// again. Only `overloaded` marked `not_executed` is: it proves nothing ran, so
+/// a resend cannot apply the change twice, and it says the daemon was busy. Any
+/// other code is a final answer, and any other `execution` may have written.
+pub fn resends(sends: u64, reply: &Value) -> bool {
+    sends < MAX_SENDS
+        && reply["err"]["code"] == "overloaded"
+        && reply["err"]["execution"] == "not_executed"
+}
+
+/// `work`, ended by `cutoff`, which comes before `work` whenever both are
+/// ready. The clock is read before every poll, so work resumed at or after the
+/// cutoff goes no further, and again when `work` returns, so a late result is
+/// not taken. `tokio::time::timeout_at` polls the work before it looks at its
+/// deadline, and its timer rounds up to the next millisecond: the timer here
+/// only wakes this task. `None` says the cutoff ended the work.
+async fn before<F: Future>(cutoff: Instant, work: F) -> Option<F::Output> {
+    let mut work = std::pin::pin!(work);
+    let mut expiry = std::pin::pin!(tokio::time::sleep_until(cutoff));
+    std::future::poll_fn(|cx| {
+        if Instant::now() >= cutoff || expiry.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(None);
+        }
+        let output = ready!(work.as_mut().poll(cx));
+        Poll::Ready((Instant::now() < cutoff).then_some(output))
+    })
+    .await
+}
+
+impl Raw {
+    /// [`Raw::request`], sent again while [`resends`] says so, all of it
+    /// [`before`] `cutoff`: nothing is written or read at or after it, and a
+    /// reply not taken by then is given up. `None` says the cutoff ended the
+    /// request. The connection is not used again after that, as a frame may be
+    /// half written or a reply half read. Each resend takes the next id,
+    /// because the daemon frees an id only after it has written the reply and
+    /// closes a session that reuses one still outstanding.
+    ///
+    /// Every send is written to stderr as `who`, when it leaves and again when
+    /// it is answered, with offsets from `since`: a send the cutoff ends still
+    /// has its first line.
+    pub async fn request_resent(
+        &mut self,
+        since: Instant,
+        cutoff: Instant,
+        who: &str,
+        id: u64,
+        op: &str,
+        args: Value,
+    ) -> Option<Value> {
+        let mut sends = 1;
+        loop {
+            // [`before`] would not start this send either. Asked here too, so
+            // that the report says it was not sent.
+            if Instant::now() >= cutoff {
+                eprintln!(
+                    "{who} send {sends}: not sent, the cutoff passed at +{:?}",
+                    since.elapsed()
+                );
+                return None;
+            }
+            eprintln!("{who} send {sends}: sent at +{:?}", since.elapsed());
+            let request = self.request(id + sends - 1, op, args.clone());
+            let Some(reply) = before(cutoff, request).await else {
+                eprintln!(
+                    "{who} send {sends}: no answer by the cutoff at +{:?}",
+                    since.elapsed()
+                );
+                return None;
+            };
+            let outcome = match reply.get("err") {
+                Some(err) => format!("{} {}", err["code"], err["execution"]),
+                None => "ok".to_owned(),
+            };
+            eprintln!(
+                "{who} send {sends}: answered at +{:?}: {outcome}",
+                since.elapsed()
+            );
+            if !resends(sends, &reply) {
+                return Some(reply);
+            }
+            sends += 1;
+        }
+    }
+}
+
+/// Run `setup`, which spawns writers into the set, then wait for every writer,
+/// all of it [`before`] the one `cutoff`. `None` says the cutoff ended the wait
+/// or a writer gave up. The set lives in this call, so a writer still running is
+/// aborted on every way out of it, a panic included.
+pub async fn writers_by(
+    cutoff: Instant,
+    setup: impl AsyncFnOnce(&mut JoinSet<Option<()>>),
+) -> Option<()> {
+    let mut writers = JoinSet::new();
+    before(cutoff, async {
+        setup(&mut writers).await;
+        while let Some(writer) = writers.join_next().await {
+            writer.unwrap()?;
+        }
+        Some(())
+    })
+    .await
+    .flatten()
 }
 
 // ---------------------------------------------------------------------------

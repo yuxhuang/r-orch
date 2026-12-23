@@ -22,7 +22,7 @@ use orch_core::{
 };
 use orch_domain::{AgentStatus, TaskStatus};
 use orch_infra::{
-    data_dir::DataDir,
+    data_dir::{DataDir, spool::finish_file_name},
     sqlite::{ConnectionRole, SqliteStorage, Synchronous, open_connection},
     storage::v2::{DiskBinding, DiskLease},
 };

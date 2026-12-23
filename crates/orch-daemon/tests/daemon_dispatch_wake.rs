@@ -30,10 +30,15 @@ use orch_daemon::testing::DaemonHarness;
 use orch_domain::{OrchestratorEvent, TaskStatus};
 use orch_engine::events::EventSubscription;
 use serde_json::{Value, json};
+use std::cell::Cell;
 use std::collections::HashSet;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::task::Poll;
 use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream};
+use tokio::sync::oneshot;
 use tokio::time::Instant;
 
 #[macro_use]
@@ -63,9 +68,9 @@ const REPORT_RESERVE_SECS: u64 = 15;
 /// is counted from entry to the test body in the child process; the child's
 /// own start-up before that is not covered.
 ///
-/// It caps only the waits that call [`step_deadline`] or [`capped`]. It does not
-/// cover the fixture, settling and agent creation before the task is created
-/// (they also count against it), the 20 serial writer-session handshakes, the
+/// It caps only the waits that call [`step_deadline`] or [`capped`], the
+/// writers' one cutoff among them. It does not cover the fixture, settling and
+/// agent creation before the task is created (they also count against it), the
 /// two 1.5 s quiet windows, or the shutdown after the last milestone. A stall
 /// in any of those can still outlast the parent's limit without a report.
 const VECTOR_BUDGET: Duration = Duration::from_secs(PARENT_LIMIT_SECS - REPORT_RESERVE_SECS);
@@ -954,21 +959,29 @@ async fn writes_during_the_wake_tick_cause_at_most_one_follow_up_tick() {
     .await
     .expect("the wake tick never reached external preparation within 10 s or the vector budget");
 
-    let mut writers = Vec::new();
-    for n in 0..20 {
-        let mut other = Raw::session(&fx.daemon, "cli", "normal").await;
-        writers.push(tokio::spawn(async move {
-            support::task(&mut other, &format!("during the tick {n}"), json!({})).await;
-        }));
-    }
-    tokio::time::timeout_at(capped(entered, Duration::from_secs(10)), async {
-        for writer in writers {
-            writer.await.unwrap();
+    // One cutoff for the writers' handshakes, sends and replies, set once while
+    // the tick is held at the probe: 25 s from here, never past the vector
+    // budget. The daemon refuses a write it has not started after 10 s, so this
+    // leaves a refused writer room to send again.
+    let cutoff = capped(entered, Duration::from_secs(25));
+    support::writers_by(cutoff, async |writers| {
+        for n in 0..20 {
+            let mut other = Raw::session(&fx.daemon, "cli", "normal").await;
+            writers.spawn(async move {
+                // A refusal that proves nothing ran is sent again (#892).
+                let args = json!({"title": format!("during the tick {n}")});
+                let who = format!("writer {n}");
+                let reply = other
+                    .request_resent(entered, cutoff, &who, 1_000_001, "task.create", args)
+                    .await?;
+                assert!(ok(&reply)["id"].is_string(), "{reply}");
+                Some(())
+            });
         }
     })
     .await
     .expect(
-        "writers cannot commit while the tick is held at the external probe, within 10 s or \
+        "writers cannot commit while the tick is held at the external probe, within 25 s or \
          the vector budget",
     );
     assert_eq!(
@@ -1268,5 +1281,341 @@ async fn a_stall_report_names_the_missing_step_the_limit_and_the_trace() {
          test; 45s into the test; events skipped by this subscriber so far: 0; ticks seen: 1; \
          spawns of tsk_example: 0; trace: [+1s the task is created; +3s writers acknowledged, \
          the probe opens]"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Which refusal the writers of the real-time vector send again (#892)
+// ---------------------------------------------------------------------------
+
+fn refusal(code: &str, execution: &str) -> Value {
+    json!({"id": 1, "err": {"code": code, "execution": execution}})
+}
+
+#[test]
+fn only_an_overload_that_proves_nothing_ran_is_resent() {
+    let resent: Vec<_> = [
+        ("overloaded", "not_executed"),
+        ("overloaded", "unknown"),
+        ("overloaded", "completed"),
+        ("conflict", "not_executed"),
+        ("shutting_down", "not_executed"),
+    ]
+    .into_iter()
+    .filter(|(code, execution)| support::resends(1, &refusal(code, execution)))
+    .collect();
+    assert_eq!(resent, [("overloaded", "not_executed")]);
+}
+
+#[test]
+fn an_accepted_request_is_not_sent_again() {
+    assert!(!support::resends(1, &json!({"id": 1, "ok": {}})));
+}
+
+#[test]
+fn an_unexecuted_overload_is_not_resent_past_the_send_limit() {
+    let refused = refusal("overloaded", "not_executed");
+    assert_eq!(
+        (
+            support::resends(support::MAX_SENDS - 1, &refused),
+            support::resends(support::MAX_SENDS, &refused),
+        ),
+        (true, false)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The writers' one cutoff and what a failed run keeps (paused clock, and the
+// test plays the daemon: nothing sleeps)
+// ---------------------------------------------------------------------------
+
+/// A client, and the daemon's end of its connection.
+fn scripted() -> (Raw, BufReader<DuplexStream>) {
+    let (client, daemon) = tokio::io::duplex(64 * 1024);
+    (Raw::over(Box::new(client)), BufReader::new(daemon))
+}
+
+/// Everything the client sent that the daemon had not read, to the close of the
+/// connection. The client must have been dropped.
+async fn rest_of(mut daemon: BufReader<DuplexStream>) -> String {
+    let mut sent = String::new();
+    daemon.read_to_string(&mut sent).await.unwrap();
+    sent
+}
+
+fn refused(id: u64) -> Value {
+    json!({"id": id, "err": {"code": "overloaded", "execution": "not_executed"}})
+}
+
+#[tokio::test(start_paused = true)]
+async fn nothing_is_sent_once_the_cutoff_has_passed() {
+    let (mut client, daemon) = scripted();
+    let now = Instant::now();
+    client
+        .request_resent(now, now, "probe", 1, "task.create", json!({}))
+        .await;
+    drop(client);
+    assert_eq!(rest_of(daemon).await, "");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refusal_ready_at_the_cutoff_is_not_sent_again() {
+    let (mut client, mut daemon) = scripted();
+    let began = Instant::now();
+    let cutoff = began + Duration::from_secs(10);
+    let writer = tokio::spawn(async move {
+        client
+            .request_resent(began, cutoff, "probe", 1, "task.create", json!({}))
+            .await
+    });
+    let mut first = String::new();
+    daemon.read_line(&mut first).await.unwrap();
+    daemon.write_all(&support::line(&refused(1))).await.unwrap();
+    // The writer has not run since: the refusal and the cutoff are both ready
+    // when it does.
+    tokio::time::advance(Duration::from_secs(10)).await;
+    writer.await.unwrap();
+    assert_eq!(rest_of(daemon).await, "");
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_resend_takes_the_next_request_id() {
+    let (mut client, mut daemon) = scripted();
+    for reply in [refused(41), refused(42), json!({"id": 43, "ok": {}})] {
+        daemon.write_all(&support::line(&reply)).await.unwrap();
+    }
+    let now = Instant::now();
+    let cutoff = now + Duration::from_secs(10);
+    client
+        .request_resent(now, cutoff, "probe", 41, "task.create", json!({}))
+        .await;
+    drop(client);
+    let ids: Vec<Value> = rest_of(daemon)
+        .await
+        .lines()
+        .map(|frame| serde_json::from_str::<Value>(frame).unwrap()["id"].clone())
+        .collect();
+    assert_eq!(ids, [41, 42, 43]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reply_still_missing_at_the_cutoff_ends_the_request() {
+    let (mut client, _daemon) = scripted();
+    let now = Instant::now();
+    // Short of the client's own frame deadline, which panics.
+    let cutoff = now + Duration::from_secs(10);
+    let reply = client
+        .request_resent(now, cutoff, "probe", 1, "task.create", json!({}))
+        .await;
+    assert_eq!(reply, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn writers_still_running_at_the_cutoff_are_cancelled() {
+    let (alive, gone) = oneshot::channel::<()>();
+    let cutoff = Instant::now() + Duration::from_secs(25);
+    support::writers_by(cutoff, async move |writers| {
+        writers.spawn(async move {
+            let _alive = alive;
+            std::future::pending().await
+        });
+    })
+    .await;
+    // The sender is dropped only when the writer's future is.
+    let dropped = tokio::time::timeout(support::DEADLINE, gone).await;
+    assert!(matches!(dropped, Ok(Err(_))), "{dropped:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_writer_that_gives_up_fails_the_wait() {
+    let cutoff = Instant::now() + Duration::from_secs(25);
+    let all = support::writers_by(cutoff, async |writers| {
+        writers.spawn(async { None });
+    })
+    .await;
+    assert_eq!(all, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn writer_setup_is_ended_by_the_same_cutoff() {
+    let began = Instant::now();
+    let cutoff = began + Duration::from_secs(25);
+    let setup = support::writers_by(cutoff, async |_| std::future::pending().await);
+    let end = tokio::time::timeout(Duration::from_secs(60), setup).await;
+    // Ended at its cutoff, not at whatever next happens to wake the task.
+    assert_eq!(
+        (end, began.elapsed() < Duration::from_secs(26)),
+        (Ok(None), true)
+    );
+}
+
+// Readiness and the cutoff at the same poll. Each future is held and polled by
+// hand, so what is ready at its next poll is the test's choice.
+
+/// A cutoff between two of the timer's milliseconds. With the paused clock
+/// advanced by exactly this, the cutoff has come and its timer has not fired:
+/// only reading the clock ends the work there.
+const BETWEEN_TICKS: Duration = Duration::from_micros(10_000_500);
+
+async fn poll_once<F: Future + Unpin>(future: &mut F) -> Poll<F::Output> {
+    std::future::poll_fn(|cx| Poll::Ready(Pin::new(&mut *future).poll(cx))).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_resend_whose_write_can_resume_at_the_cutoff_writes_nothing_more() {
+    let args = json!({"title": "t".repeat(100)});
+    let send = |id| support::line(&json!({"id": id, "req": {"op": "task.create", "args": args}}));
+    let (first, resend) = (send(1), send(2));
+    // A pipe that holds one frame and half of the next, so that the write of
+    // the resend stops half way while the first frame is unread.
+    let mut drained = vec![0; first.len() * 3 / 2];
+    let (client, mut daemon) = tokio::io::duplex(drained.len());
+    let mut client = Raw::over(Box::new(client));
+    let began = Instant::now();
+    let cutoff = began + BETWEEN_TICKS;
+    let mut request =
+        Box::pin(client.request_resent(began, cutoff, "probe", 1, "task.create", args.clone()));
+    assert!(poll_once(&mut request).await.is_pending());
+    daemon.write_all(&support::line(&refused(1))).await.unwrap();
+    assert!(poll_once(&mut request).await.is_pending());
+    // Room for the rest of the resend, and the cutoff, before the next poll.
+    daemon.read_exact(&mut drained).await.unwrap();
+    assert!(
+        resend.starts_with(&drained[first.len()..]),
+        "the resend was not being written"
+    );
+    tokio::time::advance(BETWEEN_TICKS).await;
+    let end = poll_once(&mut request).await;
+    drop(request);
+    drop(client);
+    assert_eq!(
+        (end, rest_of(BufReader::new(daemon)).await),
+        (Poll::Ready(None), String::new())
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reply_ready_at_the_cutoff_is_not_accepted() {
+    let (mut client, mut daemon) = scripted();
+    let began = Instant::now();
+    let cutoff = began + BETWEEN_TICKS;
+    let mut request =
+        Box::pin(client.request_resent(began, cutoff, "probe", 1, "task.create", json!({})));
+    assert!(poll_once(&mut request).await.is_pending());
+    let accepted = support::line(&json!({"id": 1, "ok": {}}));
+    daemon.write_all(&accepted).await.unwrap();
+    tokio::time::advance(BETWEEN_TICKS).await;
+    assert_eq!(poll_once(&mut request).await, Poll::Ready(None));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_writer_that_completes_at_the_cutoff_does_not_satisfy_the_wait() {
+    let (finish, finished) = oneshot::channel::<()>();
+    let (report, reported) = oneshot::channel::<()>();
+    let cutoff = Instant::now() + BETWEEN_TICKS;
+    let mut wait = Box::pin(support::writers_by(cutoff, async move |writers| {
+        writers.spawn(async move {
+            finished.await.ok()?;
+            report.send(()).ok()
+        });
+    }));
+    assert!(poll_once(&mut wait).await.is_pending());
+    tokio::time::advance(BETWEEN_TICKS).await;
+    finish.send(()).unwrap();
+    // One thread runs the test and the writer, so the writer has returned by
+    // the time the test runs again.
+    reported.await.unwrap();
+    assert_eq!(poll_once(&mut wait).await, Poll::Ready(None));
+}
+
+#[tokio::test(start_paused = true)]
+async fn writer_setup_that_can_resume_at_the_cutoff_is_not_resumed() {
+    let (release, released) = oneshot::channel::<()>();
+    let resumed = Cell::new(false);
+    let cutoff = Instant::now() + BETWEEN_TICKS;
+    let mut wait = Box::pin(support::writers_by(cutoff, async |_| {
+        released.await.unwrap();
+        resumed.set(true);
+    }));
+    assert!(poll_once(&mut wait).await.is_pending());
+    release.send(()).unwrap();
+    tokio::time::advance(BETWEEN_TICKS).await;
+    let end = poll_once(&mut wait).await;
+    assert_eq!((end, resumed.get()), (Poll::Ready(None), false));
+}
+
+#[tokio::test(start_paused = true)]
+async fn work_that_returns_after_the_cutoff_does_not_satisfy_the_wait() {
+    let cutoff = Instant::now() + BETWEEN_TICKS;
+    // The clock passes the cutoff inside the one poll that finishes the work.
+    let all = support::writers_by(cutoff, async |_| {
+        std::future::poll_fn(|cx| {
+            // `advance` moves the paused clock at its first poll; the yield
+            // that follows is not waited for.
+            let _ = std::pin::pin!(tokio::time::advance(BETWEEN_TICKS)).poll(cx);
+            Poll::Ready(())
+        })
+        .await;
+    })
+    .await;
+    assert_eq!(all, None);
+}
+
+/// The send lines reach a reader only through the output of a failed run, so
+/// this one fails a child on purpose and reads what the parent kept of it.
+#[test]
+fn a_failed_run_keeps_the_offset_and_outcome_of_each_send() {
+    let run = std::panic::catch_unwind(|| {
+        orch_daemon::testing::capture_test_output(
+            "a_failed_run_keeps_the_offset_and_outcome_of_each_send",
+        )
+    });
+    let report = match run {
+        // This is the child: one refused send, one accepted, then the failure.
+        Ok(false) => {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let (mut client, mut daemon) = scripted();
+                    for reply in [refused(1), json!({"id": 2, "ok": {}})] {
+                        daemon.write_all(&support::line(&reply)).await.unwrap();
+                    }
+                    let now = Instant::now();
+                    let cutoff = now + Duration::from_secs(10);
+                    client
+                        .request_resent(now, cutoff, "probe", 1, "task.create", json!({}))
+                        .await;
+                });
+            panic!("fails on purpose, so that the child's output is kept");
+        }
+        Ok(true) => panic!("the child passed"),
+        Err(panic) => *panic.downcast::<String>().expect("a formatted report"),
+    };
+    // The capture keeps the fixture of a failed child; this failure was wanted.
+    if let Some(kept) = report
+        .split("fixture retained: ")
+        .nth(1)
+        .and_then(|rest| rest.lines().next())
+        .filter(|path| path.starts_with("/tmp/orch-test-output-"))
+    {
+        std::fs::remove_dir_all(kept).unwrap();
+    }
+    // Offsets vary. Each outcome is read on the line of its own send.
+    let kept = |start: &str, end: &str| {
+        report
+            .lines()
+            .any(|line| line.starts_with(start) && line.ends_with(end))
+    };
+    assert!(
+        kept("child stderr | probe send 1: sent at +", "")
+            && kept(
+                "child stderr | probe send 1: answered at +",
+                ": \"overloaded\" \"not_executed\""
+            )
+            && kept("child stderr | probe send 2: sent at +", "")
+            && kept("child stderr | probe send 2: answered at +", ": ok"),
+        "{report}"
     );
 }
