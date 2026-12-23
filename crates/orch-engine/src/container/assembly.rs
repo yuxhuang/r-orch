@@ -6065,7 +6065,7 @@ pub(crate) mod native_facade {
         error::{Error, Result},
         store::{
             Caller, Entity, EntityKind, Filter, Lane, PageRequest, ReadSnapshot, Record, Storage,
-            StorageExt, StoreError, UnitOfWork,
+            StorageExt, StoreError,
         },
     };
     use orch_domain::{Agent, Message, MessageChannel, MessageStatus, RemoteConfig, RemoteStatus};
@@ -6078,7 +6078,7 @@ pub(crate) mod native_facade {
     #[derive(Debug, Clone)]
     pub(crate) enum MessagePhase {
         Done,
-        Outbox(Vec<Message>),
+        AckRefused,
         Ingest(Option<String>),
     }
     pub(crate) type MessageCompletion = Arc<std::result::Result<MessagePhase, StoreError>>;
@@ -6257,21 +6257,6 @@ pub(crate) mod native_facade {
             }
         }
     }
-    fn writer_rows(
-        unit: &dyn UnitOfWork,
-        filter: Filter,
-    ) -> std::result::Result<Vec<Record>, StoreError> {
-        let mut request = PageRequest::default();
-        let mut result = vec![];
-        loop {
-            let page = unit.list(&filter, &request)?;
-            result.extend(page.items);
-            match page.next_cursor {
-                Some(cursor) => request.cursor = Some(cursor),
-                None => return Ok(result),
-            }
-        }
-    }
     fn truncated(text: &str, max: usize) -> String {
         let mut units = 0;
         text.chars()
@@ -6389,51 +6374,72 @@ pub(crate) mod native_facade {
         }
         async fn outbox(&self, alias: &str) -> Result<Vec<Message>> {
             message_peer(alias)?;
-            let alias = alias.to_owned();
-            let storage = self.storage.clone();
-            let caller = self.caller.clone();
             let now = self.clock.now_iso();
-            match self
-                .phase(async move {
+            let snapshot = self
+                .storage
+                .read(self.caller.clone())
+                .await
+                .map_err(store_error)?;
+            let pending = rows(
+                snapshot.as_ref(),
+                Filter::Messages {
+                    recipient: None,
+                    participant: None,
+                },
+            )
+            .await
+            .map_err(store_error)?;
+            drop(snapshot);
+
+            let mut expired = Vec::new();
+            let mut messages = Vec::new();
+            for row in pending {
+                let Entity::Message(message) = row.entity else {
+                    return Err(store_error(StoreError::Unrepresentable));
+                };
+                // Other links can poll while this link holds received Acks.
+                // Only the recipient link may expire its own outbox rows.
+                if message.status != MessageStatus::Pending
+                    || !message
+                        .to_agent_id
+                        .as_deref()
+                        .and_then(|to| to.rsplit_once('@'))
+                        .is_some_and(|(_, dest)| dest == alias)
+                {
+                    continue;
+                }
+                if message.expires_at.as_ref().is_some_and(|at| at <= &now) {
+                    expired.push(message.id.clone());
+                } else {
+                    messages.push(*message);
+                }
+            }
+            if !expired.is_empty() {
+                // Expiry is a write. Recheck each row after releasing the
+                // snapshot and keep its errors distinct from read overload.
+                let storage = self.storage.clone();
+                let caller = self.caller.clone();
+                self.phase(async move {
                     storage
                         .transaction(caller, Lane::Entities, move |unit| {
-                            let mut messages = vec![];
-                            // Exhaust the snapshot before updating rows: message status can
-                            // change page membership, and no cursor crosses a write.
-                            for row in writer_rows(
-                                unit,
-                                Filter::Messages {
-                                    recipient: None,
-                                    participant: None,
-                                },
-                            )? {
-                                let Entity::Message(mut message) = row.entity else {
-                                    return Err(StoreError::Unrepresentable);
-                                };
-                                if message.status != MessageStatus::Pending {
-                                    continue;
-                                }
-                                if message.expires_at.as_ref().is_some_and(|at| at <= &now) {
+                            for id in expired {
+                                if let Some(row) = unit.get(EntityKind::Message, &id)?
+                                    && let Entity::Message(mut message) = row.entity
+                                    && message.status == MessageStatus::Pending
+                                    && message.expires_at.as_ref().is_some_and(|at| at <= &now)
+                                {
                                     message.status = MessageStatus::Expired;
                                     unit.update(Entity::Message(message), row.revision)?;
-                                } else if message
-                                    .to_agent_id
-                                    .as_deref()
-                                    .and_then(|to| to.rsplit_once('@'))
-                                    .is_some_and(|(_, dest)| dest == alias)
-                                {
-                                    messages.push(*message);
                                 }
                             }
-                            Ok(MessagePhase::Outbox(messages))
+                            Ok(MessagePhase::Done)
                         })
                         .await
                 })
-                .await?
-            {
-                MessagePhase::Outbox(messages) => Ok(messages),
-                _ => unreachable!(),
+                .await
+                .map_err(|error| Error::other(format!("expire peer outbox: {error}")))?;
             }
+            Ok(messages)
         }
         async fn ingest(
             &self,
@@ -6502,9 +6508,9 @@ pub(crate) mod native_facade {
             let now = self.clock.now_iso();
             let storage = self.storage.clone();
             let caller = self.caller.clone();
-            self.phase(async move {
-                storage
-                    .transaction(caller, Lane::Entities, move |unit| {
+            let phase = self
+                .phase(async move {
+                    let ack = storage.transaction(caller, Lane::Entities, move |unit| {
                         if let Some(row) = unit.get(EntityKind::Message, &id)? {
                             let Entity::Message(mut message) = row.entity else {
                                 return Err(StoreError::Unrepresentable);
@@ -6536,11 +6542,27 @@ pub(crate) mod native_facade {
                             }
                         }
                         Ok(MessagePhase::Done)
-                    })
-                    .await
-            })
-            .await
-            .map(|_| ())
+                    });
+                    let (result, not_started) =
+                        orch_infra::sqlite::SqliteStorage::observe_not_started(ack).await;
+                    // Carry the admission proof across the retained owner task.
+                    // A refused write has no failure to report during owner drain.
+                    if not_started && result.is_err() {
+                        Ok(MessagePhase::AckRefused)
+                    } else {
+                        result
+                    }
+                })
+                .await?;
+            match phase {
+                MessagePhase::Done => Ok(()),
+                MessagePhase::AckRefused => Err(Error::Io {
+                    context: "peer acknowledgement refused before start".into(),
+                    path: None,
+                    source: std::io::ErrorKind::WouldBlock.into(),
+                }),
+                MessagePhase::Ingest(_) => unreachable!(),
+            }
         }
         async fn enqueue_message(&self, message: &Message) -> Result<()> {
             let message = message.clone();
@@ -6614,6 +6636,16 @@ pub(crate) mod native_facade {
             Arc<NativeFacade>,
             orch_infra::sqlite::test_support::CommitControl,
         ) {
+            open_facade_with(root, StorageOptions::default()).await
+        }
+
+        async fn open_facade_with(
+            root: &std::path::Path,
+            options: StorageOptions,
+        ) -> (
+            Arc<NativeFacade>,
+            orch_infra::sqlite::test_support::CommitControl,
+        ) {
             let data = tokio::time::timeout(std::time::Duration::from_secs(5), async {
                 loop {
                     if let Ok(data) = DataDir::acquire(
@@ -6640,8 +6672,7 @@ pub(crate) mod native_facade {
                 },
             };
             let (storage, faults) =
-                orch_infra::sqlite::test_support::open(data.clone(), StorageOptions::default())
-                    .unwrap();
+                orch_infra::sqlite::test_support::open(data.clone(), options).unwrap();
             let storage = Arc::new(storage);
             let authority = Arc::new(
                 crate::container::restart_authority::Authority::begin(
@@ -6704,6 +6735,90 @@ pub(crate) mod native_facade {
                 reply_to: None,
             }
         }
+        #[tokio::test]
+        async fn native_facade_ack_admission_refusal_preserves_the_row_for_exactly_one_retry() {
+            use std::{future::poll_fn, task::Poll, time::Duration};
+
+            let temp = tempfile::tempdir().unwrap();
+            let (facade, _) = open_facade_with(
+                temp.path(),
+                StorageOptions {
+                    writer_capacity: 1,
+                    ..StorageOptions::default()
+                },
+            )
+            .await;
+            let pending = message("msg_refused1", "agent@worker");
+            facade.enqueue_message(&pending).await.unwrap();
+            let before = stored(&facade, &pending.id).await;
+
+            let (entered, active) = tokio::sync::oneshot::channel();
+            let (release, parked) = std::sync::mpsc::channel();
+            let storage = facade.storage.clone();
+            let caller = facade.caller.clone();
+            let writer = tokio::spawn(async move {
+                storage
+                    .transaction(caller, Lane::Entities, move |_| {
+                        entered.send(()).unwrap();
+                        parked.recv_timeout(Duration::from_secs(5)).unwrap();
+                        Ok(())
+                    })
+                    .await
+            });
+            tokio::time::timeout(Duration::from_secs(5), active)
+                .await
+                .unwrap()
+                .unwrap();
+            let mut queued = Box::pin(facade.storage.transaction(
+                facade.caller.clone(),
+                Lane::Entities,
+                |_| Ok(()),
+            ));
+            poll_fn(|cx| {
+                assert!(
+                    queued.as_mut().poll(cx).is_pending(),
+                    "the queue slot must be occupied"
+                );
+                Poll::Ready(())
+            })
+            .await;
+
+            let refused = facade
+                .acknowledge_message("worker", &pending.id, Some("first"))
+                .await;
+            let outbox = facade.outbox("worker").await;
+            let untouched = stored(&facade, &pending.id).await;
+            release.send(()).unwrap();
+            writer.await.unwrap().unwrap();
+            // The filler may expire on a loaded host and has no rows to mutate.
+            let _ = queued.await;
+            assert!(
+                matches!(refused, Err(Error::Io { context, path: None, source })
+                if context == "peer acknowledgement refused before start" && source.kind() == std::io::ErrorKind::WouldBlock)
+            );
+            assert_eq!(untouched, before);
+            assert_eq!(outbox.unwrap(), vec![pending.clone()]);
+
+            facade
+                .acknowledge_message("worker", &pending.id, Some("first"))
+                .await
+                .unwrap();
+            let delivered = stored(&facade, &pending.id).await;
+            assert_eq!(delivered.revision, before.revision.next().unwrap());
+            assert!(facade.message_delivered(&pending.id).await.unwrap());
+            facade
+                .acknowledge_message("worker", &pending.id, Some("again"))
+                .await
+                .unwrap();
+            assert_eq!(stored(&facade, &pending.id).await, delivered);
+            let settled = facade.shutdown().await;
+            assert!(
+                settled
+                    .iter()
+                    .all(|join| join.as_ref().is_ok_and(|phase| phase.is_ok()))
+            );
+        }
+
         #[tokio::test]
         async fn native_facade_incoming_duplicate_conflict_and_local_recipient() {
             let (_temp, facade) = fixture().await;

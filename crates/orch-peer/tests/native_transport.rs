@@ -2420,7 +2420,9 @@ mod r39 {
         OtherError(String),
     }
 
-    const OUTBOX_OVERLOAD: &str = "overloaded";
+    // R39's held-unsent control needs a fatal outbox phase. A bare read
+    // overload now leaves the socket live, so inject an expiry-write fault.
+    const OUTBOX_OVERLOAD: &str = "expire peer outbox: overloaded";
     const MISSING_CUSTODY: &str =
         "Peer execution authority unavailable: missing current negotiated custody";
 
@@ -2539,6 +2541,11 @@ mod r39 {
                 self.inner.outbox(alias).await
             };
             result.inspect_err(|error| {
+                if matches!(error, Error::Domain(orch_domain::DomainError::Other(reason))
+                    if reason == "overloaded")
+                {
+                    return;
+                }
                 self.link.note(
                     if alias == LINK_ALIAS
                         && matches!(error, Error::Domain(orch_domain::DomainError::Other(reason))
