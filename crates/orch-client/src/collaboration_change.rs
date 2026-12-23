@@ -1,7 +1,8 @@
 //! The inactive message, context and goal change entry of protocol 3 (spec R45
 //! to R48, R51, R134): `message.send`, `message.broadcast`,
-//! `message.mark_read`, `context.set`, `goal.create`, `goal.update` and
-//! `goal.status`. Nothing calls it: active frontends still use the v2 client.
+//! `message.mark_read`, `context.set`, `context.delete`, `goal.create`,
+//! `goal.update`, `goal.status` and `goal.delete`. Nothing calls it: active
+//! frontends still use the v2 client.
 //!
 //! One request is built from typed arguments and handed to
 //! [`protocol3::invoke`], so its resend rules, budget, frame limit and limits on
@@ -9,6 +10,12 @@
 //! generated or replaced here. To reconcile an unknown outcome the caller needs
 //! that key and the same arguments and revision, and the parent's limits on a
 //! key that predates a call apply.
+//!
+//! `context.delete` and `goal.delete` are destructive, and are built and resent
+//! as the other changes are. A replay gives what the daemon stored under the
+//! key, not that the entry is absent now. A key the daemon has dropped, after
+//! the hour, is a new request that acts on what is stored then: an old
+//! `context.delete` could remove an entry that was set again since.
 //!
 //! A reply to the only or first attempt is passed on as it came: a refusal keeps
 //! its code and execution, which may itself be unknown. The result body of an
@@ -21,18 +28,18 @@ use orch_proto::handshake::{Caller, SessionMode};
 use orch_proto::ops::{
     Request,
     args::{
-        ContextSetArgs, GoalCreateArgs, GoalStatusArgs, GoalUpdateArgs, MessageBroadcastArgs,
-        MessageMarkReadArgs, MessageSendArgs,
+        ContextDeleteArgs, ContextSetArgs, GoalCreateArgs, GoalDeleteArgs, GoalStatusArgs,
+        GoalUpdateArgs, MessageBroadcastArgs, MessageMarkReadArgs, MessageSendArgs,
     },
 };
 use orch_proto::v3::{
     key::RequestKey, request::RequestFrame3, response::OkFrame3, revision::Revision,
 };
 
-/// One change to a message, a context entry or a goal. `context.set` and the
-/// changes of a stored goal may name the revision they expect; without one they
-/// apply whatever the stored revision is. The other operations compare no stored
-/// revision, so they have no place for one.
+/// One change to a message, a context entry or a goal. `context.set`,
+/// `context.delete` and the changes of a stored goal may name the revision they
+/// expect; without one they apply whatever the stored revision is. The other
+/// operations compare no stored revision, so they have no place for one.
 #[derive(Debug, Clone)]
 pub enum CollaborationChange {
     MessageSend(MessageSendArgs),
@@ -49,6 +56,14 @@ pub enum CollaborationChange {
     },
     GoalStatus {
         args: GoalStatusArgs,
+        expected_revision: Option<Revision>,
+    },
+    ContextDelete {
+        args: ContextDeleteArgs,
+        expected_revision: Option<Revision>,
+    },
+    GoalDelete {
+        args: GoalDeleteArgs,
         expected_revision: Option<Revision>,
     },
 }
@@ -80,6 +95,14 @@ impl KeyedCollaborationChange {
                 args,
                 expected_revision,
             } => (Request::GoalStatus(args), expected_revision),
+            CollaborationChange::ContextDelete {
+                args,
+                expected_revision,
+            } => (Request::ContextDelete(args), expected_revision),
+            CollaborationChange::GoalDelete {
+                args,
+                expected_revision,
+            } => (Request::GoalDelete(args), expected_revision),
         };
         RequestFrame3 {
             id: self.id,
@@ -234,6 +257,42 @@ mod tests {
                     expected_revision: None,
                 },
                 r#"{"op":"goal.status","args":{"id":"goal_fixture","status":"achieved","force":false}}"#,
+            ),
+            (
+                CollaborationChange::ContextDelete {
+                    args: ContextDeleteArgs {
+                        key: id("fixture-entry"),
+                    },
+                    expected_revision: revision,
+                },
+                r#"{"op":"context.delete","args":{"key":"fixture-entry","expected_revision":12}}"#,
+            ),
+            (
+                CollaborationChange::ContextDelete {
+                    args: ContextDeleteArgs {
+                        key: id("fixture-entry"),
+                    },
+                    expected_revision: None,
+                },
+                r#"{"op":"context.delete","args":{"key":"fixture-entry"}}"#,
+            ),
+            (
+                CollaborationChange::GoalDelete {
+                    args: GoalDeleteArgs {
+                        id: id("goal_fixture"),
+                    },
+                    expected_revision: revision,
+                },
+                r#"{"op":"goal.delete","args":{"id":"goal_fixture","expected_revision":12}}"#,
+            ),
+            (
+                CollaborationChange::GoalDelete {
+                    args: GoalDeleteArgs {
+                        id: id("goal_fixture"),
+                    },
+                    expected_revision: None,
+                },
+                r#"{"op":"goal.delete","args":{"id":"goal_fixture"}}"#,
             ),
         ]
     }

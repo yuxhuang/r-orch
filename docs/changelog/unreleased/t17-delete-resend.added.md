@@ -1,0 +1,1 @@
+Add inactive protocol 3 client entries that cancel or delete a task and delete a context entry or a goal with the caller's request key and, when given, the expected revision, using the existing single resend of the same bytes after a lost reply. Nothing calls them yet.
