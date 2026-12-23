@@ -272,6 +272,33 @@ pub struct StorageOptions {
     pub(crate) daemon_ask_probe: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
     pub(crate) close_control: Option<Arc<CloseControl>>,
+    /// The least a write in any lane, or a snapshot open, waits for admission in a
+    /// fixture built on this adapter from outside its unit tests, so that a loaded
+    /// host does not refuse it. The unit tests here, a build without
+    /// `test-support` or debug assertions, and every release build (`build.rs`) have
+    /// only the production limits.
+    /// A fixture that proves those limits takes [`Self::with_production_admission`].
+    #[cfg(all(fixture_admission, debug_assertions, not(test)))]
+    pub fixture_admission: Option<Duration>,
+}
+#[cfg(any(test, feature = "test-support"))]
+impl StorageOptions {
+    /// Whether this adapter was compiled with the fixture admission option.
+    pub const HAS_FIXTURE_ADMISSION: bool =
+        cfg!(all(fixture_admission, debug_assertions, not(test)));
+
+    /// Keep the production admission limits.
+    #[cfg_attr(
+        any(test, not(all(fixture_admission, debug_assertions))),
+        allow(unused_mut, reason = "there is no longer wait to remove")
+    )]
+    pub fn with_production_admission(mut self) -> Self {
+        #[cfg(all(fixture_admission, debug_assertions, not(test)))]
+        {
+            self.fixture_admission = None;
+        }
+        self
+    }
 }
 #[cfg(test)]
 type WriterClockWait = (
@@ -371,6 +398,8 @@ impl Default for StorageOptions {
             daemon_ask_probe: None,
             #[cfg(test)]
             close_control: None,
+            #[cfg(all(fixture_admission, debug_assertions, not(test)))]
+            fixture_admission: Some(Duration::from_secs(10)),
         }
     }
 }
@@ -403,6 +432,8 @@ struct Shared {
     unbounded_read_admission: bool,
     #[cfg(test)]
     write_admission: Option<WriteAdmission>,
+    #[cfg(all(fixture_admission, debug_assertions, not(test)))]
+    fixture_admission: Option<Duration>,
     #[cfg(test)]
     write_observation_probe: Option<Arc<dyn Fn() -> Option<SqliteError> + Send + Sync>>,
     // Every worker and queued retained operation owns Shared.
@@ -698,6 +729,8 @@ impl SqliteStorage {
                     unbounded_read_admission: options.unbounded_read_admission,
                     #[cfg(test)]
                     write_admission: options.write_admission,
+                    #[cfg(all(fixture_admission, debug_assertions, not(test)))]
+                    fixture_admission: options.fixture_admission,
                     #[cfg(test)]
                     write_observation_probe: options.write_observation_probe,
                     #[cfg(test)]
@@ -1280,6 +1313,8 @@ impl SqliteStorage {
         let (commands, receiver) = mpsc::sync_channel(SNAPSHOT_CALL_CAPACITY);
         let (ready, answer) = oneshot::channel();
         let deadline = Instant::now() + Duration::from_millis(200);
+        #[cfg(all(fixture_admission, debug_assertions, not(test)))]
+        let deadline = self.owner.shared.fixture_deadline(deadline);
         let expired = Arc::new(AtomicBool::new(false));
         #[cfg(test)]
         self.owner.shared.bind_armed_idle_control(&expired);
@@ -1393,10 +1428,21 @@ impl Storage for SqliteStorage {
             .write_admission
             .as_ref()
             .map_or(deadline, |admit| admit(now, deadline));
+        #[cfg(all(fixture_admission, debug_assertions, not(test)))]
+        let deadline = deadline.map(|deadline| self.owner.shared.fixture_deadline(deadline));
         self.retained_write(caller, lane, deadline)
             .attempt(work)
             .await?
             .result
+    }
+}
+
+#[cfg(all(fixture_admission, debug_assertions, not(test)))]
+impl Shared {
+    /// `production`, or later when a fixture waits longer than that from now.
+    fn fixture_deadline(&self, production: Instant) -> Instant {
+        self.fixture_admission
+            .map_or(production, |wait| production.max(Instant::now() + wait))
     }
 }
 

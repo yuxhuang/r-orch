@@ -65,27 +65,11 @@ final-status-level = "fail"
 failure-output = "final"
 success-output = "never"
 
-# (a) Host-global observation. These binaries assert that *no* new `orch`
-# process exists anywhere on the host while a client runs, so any concurrent
-# test that starts the `orch` binary fails them:
-#   crates/orch-cli/tests/daemon_admission.rs:33,            via
-#     daemon_support/frontends.rs:379 `assert_only_clients` (unscoped
-#     `new_orch()`),
-#   crates/orch-cli/tests/daemon_lifecycle_nospawn.rs:28     ("the process
-#     table before/after has no new `orch` process", file docs lines 8-10),
-#   crates/orch-cli/tests/daemon_skew_two_binaries.rs:35,187 (`watch
-#     .new_orch().is_empty()`; the file's own comment says the watch "sees
-#     every `orch` process of the binary under test, including another test's
-#     daemon").
-# Under libtest these were serialised only because cargo runs one test binary
-# at a time; nextest needs it said out loud.
-[[profile.default.overrides]]
-filter = 'package(orch-cli) & binary(/^(daemon_admission|daemon_lifecycle_nospawn|daemon_skew_two_binaries)$/)'
-threads-required = "num-test-threads"
-# Exclusive work cannot overlap with anything, so run it first: scheduled late
-# it would drain the whole run once per test. At the start nothing is running
-# yet, so the drain is free.
-priority = 100
+# (a) No entry. `daemon_admission`, `daemon_lifecycle_nospawn` and
+# `daemon_skew_two_binaries` watch for started `orch` processes, but only those
+# of their own test: each runs the binary from a name of its own
+# (crates/orch-cli/tests/daemon_support/frontends.rs `Own`), so another test's
+# `orch` is not mistaken for theirs and they run beside anything.
 
 # (b) In-binary serialisation only. `crates/orch-cli/tests/
 # daemon_nodaemon_matrix.rs:36` takes a process-wide `SERIAL` mutex for every

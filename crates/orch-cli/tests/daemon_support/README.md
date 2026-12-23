@@ -11,6 +11,17 @@ but live test keeps the pipe open. This avoids polling a parent PID that can be
 reused or remain a zombie. Watchdog readiness checks pidfd support; unsupported
 Linux/Python versions fail fixture setup rather than silently omitting cleanup.
 
+## Telling one test's processes from another's
+
+`daemon_admission`, `daemon_lifecycle_nospawn` and `daemon_skew_two_binaries` assert that a client
+starts no `orch` process. They run beside other tests, so each case runs the binary from a hard link of
+its own in the build's temporary directory (`Sandbox::with_own_binary`, `frontends::Own`). The product
+starts `orch` again only through `current_exe()`, so a process left behind by a client, detached or not,
+runs from that link. The watch counts those, and the shared binary when it carries the case's
+`ORCH_SOCKET` or `ORCH_PROJECT_ROOT`. A case killed with SIGKILL can leave its `own-*` link directory.
+
+## Watchdog budget
+
 After EOF, observation and signalling have a five-second budget. Each scan accepts
 at most 100,000 `/proc` entries and 64 KiB of environment per candidate. A target
 must have the exact `ORCH_TEST_SOCKET_ROOT` entry for this unique private directory
