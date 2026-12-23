@@ -12,6 +12,7 @@ pub mod authorization;
 mod control;
 mod core;
 mod lifetime;
+mod metrics;
 mod peripheral;
 pub mod protocol3;
 mod transport;
