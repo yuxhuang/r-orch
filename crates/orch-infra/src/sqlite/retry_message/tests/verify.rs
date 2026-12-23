@@ -1,7 +1,10 @@
 //! The report-everything check: every fault in one snapshot, nothing opened.
+use std::ops::ControlFlow;
+
 use rusqlite::ffi::ErrorCode;
 use rusqlite::types::Type;
 
+use super::super::retries::RetryVerifyStop;
 use super::super::text::MAX_STORED_BYTES;
 use super::super::{RetryFinding, TaskName};
 use super::*;
@@ -27,11 +30,11 @@ fn walk(conn: &Connection, project: &str) -> (Result<u64, SqliteError>, Vec<Retr
     let mut found = Vec::new();
     let rows = RetryReader::with_objects(&tx, project, &NoObjects)
         .with_split(SPLIT)
-        .verify_retries(|finding| {
+        .verify_retries(usize::MAX, |finding| {
             found.push(finding);
             Ok(())
         });
-    (rows, found)
+    (rows.map(|status| status.continue_value().unwrap()), found)
 }
 
 fn verify(conn: &Connection, project: &str) -> Result<(u64, Vec<RetryFinding>), SqliteError> {
@@ -295,6 +298,81 @@ fn a_column_that_cannot_be_decoded_is_a_finding_and_the_walk_goes_on() {
     );
 }
 
+#[test]
+fn oversized_keys_are_redacted_and_later_findings_survive_the_incomplete_scan() {
+    let rig = rig();
+    // More bytes than the limit, but fewer characters. The NUL also makes a
+    // text length check undercount the value.
+    let oversized = format!("a\0{}", "é".repeat(MAX_STORED_BYTES / 2));
+    let orphan_key = format!("m{oversized}");
+    insert(&rig.conn, "p", &oversized, 1, 1, Some(INLINE));
+    insert_chunk(&rig.conn, "p", &oversized, 0);
+    insert_chunk(&rig.conn, "p", &orphan_key, 2);
+    insert(&rig.conn, "p", "b", 0, 1, Some(INLINE));
+    insert_chunk(&rig.conn, "p", "b", 0);
+    insert_chunk(&rig.conn, "p", "z_gone", 0);
+    let before = rig.conn.total_changes();
+
+    let tx = rig.conn.unchecked_transaction().unwrap();
+    let mut found = Vec::new();
+    let status = RetryReader::with_objects(&tx, "p", &NoObjects)
+        .verify_retries(7, |finding| {
+            found.push(finding);
+            Ok(())
+        })
+        .unwrap();
+
+    assert_eq!(status, ControlFlow::Break(RetryVerifyStop::KeyBytes));
+    assert_eq!(
+        found,
+        [
+            RetryFinding::Row {
+                task: TaskName::Oversized(oversized.len() as i64),
+                check: "task key size",
+            },
+            row("b", "attempt"),
+            headerless("b", 0),
+            RetryFinding::OversizedChunkKey {
+                bytes: oversized.len() as i64,
+                ordinal: 0,
+            },
+            RetryFinding::OversizedChunkKey {
+                bytes: orphan_key.len() as i64,
+                ordinal: 2,
+            },
+            orphan("z_gone", 0),
+        ]
+    );
+    assert_eq!(rig.conn.total_changes(), before);
+}
+
+#[test]
+fn the_finding_budget_is_shared_by_all_findings_and_distinguishes_incomplete() {
+    let rig = rig();
+    insert(&rig.conn, "p", "a", 0, 1, Some(INLINE));
+    insert_chunk(&rig.conn, "p", "a", 0);
+    insert_chunk(&rig.conn, "p", "gone", 0);
+    let tx = rig.conn.unchecked_transaction().unwrap();
+    let reader = RetryReader::with_objects(&tx, "p", &NoObjects);
+    let expected = [row("a", "attempt"), headerless("a", 0), orphan("gone", 0)];
+    for cap in 0..=expected.len() {
+        let mut found = Vec::new();
+        let status = reader
+            .verify_retries(cap, |finding| {
+                found.push(finding);
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(found, expected[..cap]);
+        if cap < expected.len() {
+            assert_eq!(status, ControlFlow::Break(RetryVerifyStop::Findings));
+        } else {
+            assert_eq!(status.continue_value(), Some(1));
+        }
+    }
+}
+
 /// Rebuilds the empty reference table without `STRICT`, so that it can hold the
 /// incompatible storage that the shipped table refuses on write.
 fn allow_any_ordinal(conn: &Connection) {
@@ -430,7 +508,7 @@ fn an_unreadable_ordinal_under_a_header_is_a_finding_and_the_walk_goes_on() {
 fn verification_requires_one_callers_snapshot() {
     let rig = rig();
     let result = RetryReader::with_objects(&rig.conn, "p", &NoObjects)
-        .verify_retries(|finding| panic!("{finding:?}"));
+        .verify_retries(usize::MAX, |finding| panic!("{finding:?}"));
     assert!(
         matches!(result, Err(SqliteError::TransactionAborted)),
         "{result:?}"
@@ -448,20 +526,21 @@ fn a_report_failure_on_any_kind_of_finding_stops_the_walk_and_is_returned() {
     // The row, its headerless chunk row, then the first of two orphans.
     for failing in 1..=3 {
         let mut calls = 0;
-        let result = RetryReader::with_objects(&tx, "p", &NoObjects).verify_retries(|_| {
-            calls += 1;
-            if calls == failing {
-                Err(SqliteError::Overloaded)
-            } else {
-                Ok(())
-            }
-        });
+        let result =
+            RetryReader::with_objects(&tx, "p", &NoObjects).verify_retries(usize::MAX, |_| {
+                calls += 1;
+                if calls == failing {
+                    Err(SqliteError::Overloaded)
+                } else {
+                    Ok(())
+                }
+            });
         assert!(matches!(result, Err(SqliteError::Overloaded)), "{result:?}");
         assert_eq!(calls, failing);
     }
 }
 
-fn error_code(result: Result<u64, SqliteError>) -> ErrorCode {
+fn error_code(result: Result<impl std::fmt::Debug, SqliteError>) -> ErrorCode {
     match result {
         Err(SqliteError::Sql(rusqlite::Error::SqliteFailure(failure, _))) => failure.code,
         other => panic!("expected a native read failure, got {other:?}"),
@@ -478,11 +557,12 @@ fn an_interrupted_walk_is_an_error_and_not_a_finding() {
     let tx = rig.conn.unchecked_transaction().unwrap();
     let interrupt = tx.get_interrupt_handle();
     let mut found = Vec::new();
-    let result = RetryReader::with_objects(&tx, "p", &NoObjects).verify_retries(|finding| {
-        found.push(finding);
-        interrupt.interrupt();
-        Ok(())
-    });
+    let result =
+        RetryReader::with_objects(&tx, "p", &NoObjects).verify_retries(usize::MAX, |finding| {
+            found.push(finding);
+            interrupt.interrupt();
+            Ok(())
+        });
     assert_eq!(error_code(result), ErrorCode::OperationInterrupted);
     assert_eq!(found, [row("a", "attempt")]);
 }
@@ -495,12 +575,12 @@ fn a_failed_chunk_read_is_an_error_and_not_a_bad_row() {
     let tx = rig.conn.unchecked_transaction().unwrap();
     let result = RetryReader::with_objects(&tx, "p", &NoObjects)
         .with_split(SPLIT)
-        .verify_retries(|finding| panic!("{finding:?}"));
+        .verify_retries(usize::MAX, |finding| panic!("{finding:?}"));
     assert_eq!(error_code(result), ErrorCode::Unknown);
 }
 
 #[test]
-fn a_damaged_database_page_is_an_error_in_either_pass() {
+fn sqlite_damage_finding_precedes_retry_findings() {
     for table in ["retry_queue", "retry_blob_refs"] {
         let (_temp, data) = test_data();
         let open = || {
@@ -515,13 +595,24 @@ fn a_damaged_database_page_is_an_error_in_either_pass() {
         conn.execute_batch(migrations::INITIAL_SCHEMA).unwrap();
         conn.execute_batch(include_str!("../../migrations/007_retry_occurrences.sql"))
             .unwrap();
-        insert(&conn, "p", "t", 1, 1, Some(INLINE));
+        insert(&conn, "p", "t", 0, 1, Some(INLINE));
         insert_chunk(&conn, "p", "gone", 0);
+        assert_eq!(
+            verify(&conn, "p").unwrap(),
+            (1, vec![row("t", "attempt"), orphan("gone", 0)])
+        );
         drop(conn);
         crate::sqlite::corrupt_root_page(&data, table);
         let conn = open();
         let tx = conn.unchecked_transaction().unwrap();
-        let result = RetryReader::with_objects(&tx, "p", &NoObjects).verify_retries(|_| Ok(()));
-        assert_eq!(error_code(result), ErrorCode::DatabaseCorrupt, "{table}");
+        let result = RetryReader::with_objects(&tx, "p", &NoObjects)
+            .verify_retries(usize::MAX, |finding| {
+                panic!("unexpected retry finding: {finding:?}")
+            });
+        assert_eq!(
+            result.unwrap(),
+            ControlFlow::Break(RetryVerifyStop::IntegrityCheck),
+            "{table}"
+        );
     }
 }
